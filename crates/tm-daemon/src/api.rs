@@ -155,7 +155,7 @@ use tokio::sync::{oneshot, watch};
 
 mod alerts;
 mod connect;
-mod desk;
+pub(crate) mod desk;
 mod hosts;
 mod ops;
 mod race;

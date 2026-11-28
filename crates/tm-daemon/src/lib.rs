@@ -83,7 +83,7 @@ mod telemetry;
 mod time;
 mod turns;
 pub mod provider_cache;
-mod undo;
+pub mod undo;
 pub mod web_access;
 
 #[cfg(test)]

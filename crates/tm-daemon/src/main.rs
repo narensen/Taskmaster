@@ -37,6 +37,7 @@
 // starts, approves and cancels runs through it. It listens on `127.0.0.1:8737` unless
 // `--bind` or `--tailscale` says otherwise.
 
+use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -251,7 +252,7 @@ async fn run() -> anyhow::Result<MainResult> {
             return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Help => {
-            println!("{}", tm_daemon::cli::CLI_USAGE);
+            tm_daemon::cli::print_cli_help(invoker_name() != "tm-daemon");
             return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Report { project, run, json, append } => {
@@ -886,7 +887,8 @@ fn providers_harness(argv: &[String]) -> anyhow::Result<Option<String>> {
                 }
                 harness = Some(name.clone());
             }
-            other => bail!("unknown argument `{other}`\nusage: tm-daemon providers [--harness <h>]"),
+            "--json" => {}
+            other => bail!("unknown argument `{other}`\nusage: tm-daemon providers [--harness <h>] [--json]"),
         }
     }
     Ok(harness)
@@ -897,7 +899,12 @@ async fn print_providers(harness: Option<&str>) -> anyhow::Result<()> {
         Some(id) => vec![provider_report(id).await],
         None => provider_reports().await,
     };
-    println!("{}", serde_json::to_string_pretty(&reports)?);
+    let force_json = std::env::args().any(|a| a == "--json");
+    if invoker_name() != "tm-daemon" && std::io::stdout().is_terminal() && !force_json {
+        println!("{}", tm_daemon::cli::render_providers_table(&reports));
+    } else {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+    }
     Ok(())
 }
 

@@ -815,11 +815,16 @@ pub async fn diff_stats(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String
 }
 
 /// What to compare against: the run branch while it exists, else the commit it ended on.
-pub fn run_head(app: &App, id: &str, branch: &str) -> Option<String> {
-    if git(&app.project(), &["rev-parse", "--verify", "--quiet", &format!("{branch}^{{commit}}")]).is_ok() {
+pub fn resolve_head(project: &Path, live: &crate::live::Live, id: &str, branch: &str) -> Option<String> {
+    if git(project, &["rev-parse", "--verify", "--quiet", &format!("{branch}^{{commit}}")]).is_ok() {
         return Some(branch.to_string());
     }
-    app.live.tip(id)
+    live.tip(id)
+}
+
+/// What to compare against: the run branch while it exists, else the commit it ended on.
+pub fn run_head(app: &App, id: &str, branch: &str) -> Option<String> {
+    resolve_head(&app.project(), &app.live, id, branch)
 }
 
 // The GitHub CLI. `TASKMASTER_GH` names another program, for tests.
@@ -828,7 +833,7 @@ fn gh_program() -> String {
     std::env::var("TASKMASTER_GH").unwrap_or_else(|_| "gh".into())
 }
 
-fn gh(project: &Path, args: &[&str]) -> Result<String, String> {
+pub fn gh(project: &Path, args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new(gh_program())
         .args(args)
         .current_dir(project)
@@ -843,7 +848,7 @@ fn gh(project: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// `{installed, account}`. The account is `None` when gh is not signed in.
-fn gh_account(project: &Path) -> Value {
+pub fn gh_account(project: &Path) -> Value {
     if which(&gh_program()).is_none() {
         return json!({ "installed": false, "account": null });
     }

@@ -285,23 +285,35 @@ export function useEditors() {
 
 // Actions.
 
-export async function openFile(full: string, ref: PathRef, editor?: string, reveal = false) {
+async function runOpen(body: { path: string; run?: string; line?: number; column?: number; editor?: string; reveal?: boolean }, fallbackLabel: string) {
   try {
-    await api.open({
+    await api.open(body);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 424) {
+      const reply = err.body as { command?: string; path?: string } | null;
+      toast(`\`${reply?.command ?? body.editor ?? "editor"}\` is not installed on the project machine`, reply?.path ?? fallbackLabel);
+    } else {
+      toast(err instanceof Error ? err.message : String(err), fallbackLabel);
+    }
+  }
+}
+
+export async function openFile(full: string, ref: PathRef, editor?: string, reveal = false) {
+  await runOpen(
+    {
       path: full,
       line: ref.line,
       column: ref.column,
       editor: editor ?? prefs().editor ?? undefined,
       reveal,
-    });
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 424) {
-      const body = err.body as { command?: string; path?: string } | null;
-      toast(`\`${body?.command ?? editor}\` is not installed on the project machine`, body?.path ?? full);
-    } else {
-      toast(err instanceof Error ? err.message : String(err), full);
-    }
-  }
+    },
+    full,
+  );
+}
+
+/** Open a run's worktree (or project root) in the chosen editor (defaults to VS Code). */
+export async function openRunInEditor(runId: string, editor = "vscode") {
+  await runOpen({ path: ".", run: runId, editor }, runId);
 }
 
 function copy(text: string) {

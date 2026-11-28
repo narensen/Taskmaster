@@ -3,7 +3,7 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowDown, Check, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertCircle, ArrowDown, Check, Code2, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
 import { takeAttachments } from "../App";
@@ -13,7 +13,7 @@ import { Composer, messageText, type ComposerHandle } from "../composer";
 import { phaseLabel, usd } from "../format";
 import { FilesPanel } from "../lazy";
 import { emit, Sheet, toast, undoable, useOn, type Chip } from "../overlay";
-import { ExternalLink, Rich, looksLikePath, resolvedPath } from "../paths";
+import { ExternalLink, Rich, looksLikePath, openRunInEditor, resolvedPath } from "../paths";
 import { markRunSeen, prefs, rememberRun, setPrefs, usePrefs } from "../prefs";
 import { useSettings } from "../query";
 import { Link, navigate } from "../router";
@@ -982,6 +982,16 @@ export function RunView({ id }: { id: string }) {
             </button>
           )}
           {pr && <ExternalLink href={pr}>pull request</ExternalLink>}
+          <button
+            type="button"
+            className="small"
+            data-testid="open-vscode"
+            title="Open this run in VS Code"
+            onClick={() => void openRunInEditor(id, "vscode")}
+          >
+            <Code2 size={13} strokeWidth={1.8} aria-hidden />
+            <span>VS Code</span>
+          </button>
           <button
             type="button"
             className={`small preview-open-btn ${previewView?.state === "running" ? "is-live" : ""}`}

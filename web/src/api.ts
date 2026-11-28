@@ -1638,7 +1638,7 @@ export const api = {
   ) => call<PreviewCapture>("POST", `/api/runs/${enc(id)}/preview/capture`, body),
   settings: () => call<DaemonSettings>("GET", "/api/settings"),
   editors: () => call<{ editors: EditorInfo[]; default: string }>("GET", "/api/editors"),
-  open: (body: { path: string; line?: number; column?: number; editor?: string; reveal?: boolean }) =>
+  open: (body: { path: string; run?: string; line?: number; column?: number; editor?: string; reveal?: boolean }) =>
     call<{ command: string; args: string[]; path: string }>("POST", "/api/open", body),
   paths: (paths: string[]) =>
     call<{ paths: Record<string, string | null>; project: string }>("POST", "/api/paths", { paths }),

@@ -118,6 +118,28 @@ fn home() -> Option<PathBuf> {
 /// file in the project; while the run still has its worktree, a file that is not in the
 /// project yet is found there.
 pub fn resolve(project: &Path, raw: &str) -> Option<PathBuf> {
+    resolve_with(project, raw, false)
+}
+
+/// Resolve a file or directory target for `POST /api/open`. When `run` is given and `raw`
+/// is empty or `.`, opens the run's active worktree if present, else the project root.
+pub fn resolve_open_target(project: &Path, raw: &str, run: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if let Some(run_id) = run.filter(|id| valid_key(id))
+        && (trimmed.is_empty() || trimmed == ".")
+    {
+        let tree = crate::git::worktree_dir(project, run_id, "tree");
+        if tree.is_dir()
+            && let Ok(full) = tree.canonicalize()
+        {
+            return Some(full);
+        }
+        return project.canonicalize().ok().filter(|p| p.is_dir());
+    }
+    resolve_with(project, raw, true)
+}
+
+fn resolve_with(project: &Path, raw: &str, allow_dir: bool) -> Option<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() || raw.len() > MAX_PATH || raw.contains('\0') {
         return None;
@@ -132,12 +154,23 @@ pub fn resolve(project: &Path, raw: &str) -> Option<PathBuf> {
     // `..` is resolved by the filesystem below, so a path cannot leave by it.
     let lexical = normalize(&path);
     if let Some((tree, inner)) = crate::git::in_worktree(project, &lexical) {
-        let in_project = project.join(&inner).canonicalize().ok().filter(|full| full.is_file() && full.starts_with(project));
-        let in_tree = || tree.join(&inner).canonicalize().ok().filter(|full| full.is_file() && full.starts_with(tree.canonicalize().unwrap_or(tree.clone())));
+        let valid = |p: &Path| p.is_file() || (allow_dir && p.is_dir());
+        let in_project = project
+            .join(&inner)
+            .canonicalize()
+            .ok()
+            .filter(|full| valid(full) && full.starts_with(project));
+        let in_tree = || {
+            let tree_root = tree.canonicalize().unwrap_or(tree.clone());
+            tree.join(&inner)
+                .canonicalize()
+                .ok()
+                .filter(|full| valid(full) && full.starts_with(&tree_root))
+        };
         return in_project.or_else(in_tree);
     }
     let full = path.canonicalize().ok()?;
-    if !full.is_file() {
+    if !(full.is_file() || (allow_dir && full.is_dir())) {
         return None;
     }
     let allowed = full.starts_with(project) || home().and_then(|h| h.canonicalize().ok()).is_some_and(|h| full.starts_with(h));
@@ -1115,15 +1148,19 @@ fn current_editor(app: &App) -> Option<Chosen> {
     choose_editor(&setting, env_editor("VISUAL").as_deref(), env_editor("EDITOR").as_deref())
 }
 
-/// The arguments that open `file` at a line and column, or show it in its folder.
+/// The arguments that open `file` (or directory) at a line and column, or show it in its folder.
 pub fn editor_args(style: Style, file: &Path, line: Option<u32>, column: Option<u32>, reveal: bool) -> Vec<String> {
     let path = file.display().to_string();
+    let is_dir = file.is_dir();
     let at = match (line, column) {
         (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
         (Some(line), None) => format!("{path}:{line}"),
         _ => path.clone(),
     };
     if reveal || style == Style::Files {
+        if is_dir && !reveal {
+            return vec![path];
+        }
         return if cfg!(target_os = "macos") {
             vec!["-R".into(), path]
         } else {
@@ -1131,6 +1168,7 @@ pub fn editor_args(style: Style, file: &Path, line: Option<u32>, column: Option<
         };
     }
     match style {
+        Style::Goto if is_dir && line.is_none() => vec![path],
         Style::Goto => vec!["-g".into(), at],
         Style::Suffix => vec![at],
         Style::JetBrains => {
@@ -1172,7 +1210,10 @@ pub async fn editors(State(app): State<Arc<App>>) -> Reply {
 
 #[derive(Deserialize)]
 pub struct OpenBody {
+    #[serde(default)]
     path: String,
+    #[serde(default)]
+    run: Option<String>,
     line: Option<u32>,
     column: Option<u32>,
     editor: Option<String>,
@@ -1185,10 +1226,10 @@ fn failed_dependency(message: String, command: &str, path: &str) -> Reply {
     Ok(axum::response::IntoResponse::into_response((StatusCode::FAILED_DEPENDENCY, Json(reply))))
 }
 
-/// Open a file in an editor on this machine, the one that holds the project.
+/// Open a file or workspace folder in an editor on this machine, the one that holds the project.
 pub async fn open(State(app): State<Arc<App>>, Json(body): Json<OpenBody>) -> Reply {
-    let Some(file) = resolve(&app.project(), &body.path) else {
-        return Err(fail(StatusCode::NOT_FOUND, format!("{} is not a file here", clip_text(&body.path))));
+    let Some(file) = resolve_open_target(&app.project(), &body.path, body.run.as_deref()) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("{} is not a path here", clip_text(&body.path))));
     };
     let full = file.display().to_string();
     let wanted = body.editor.as_deref().filter(|id| !id.is_empty());
@@ -2281,6 +2322,12 @@ mod tests {
         assert_eq!(resolve(&project, "./src/main.rs"), Some(project.join("src/main.rs")));
         assert_eq!(resolve(&project, "src/missing.rs"), None);
         assert_eq!(resolve(&project, "src"), None);
+        assert_eq!(resolve_open_target(&project, "src", None), Some(project.join("src")));
+        assert_eq!(resolve_open_target(&project, ".", Some("r1")), Some(project.clone()));
+        let tree = crate::git::worktree_dir(&project, "r1", "tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        assert_eq!(resolve_open_target(&project, ".", Some("r1")), Some(tree.canonicalize().unwrap()));
+        assert_eq!(editor_args(Style::Goto, &project, None, None, false), vec![project.display().to_string()]);
         assert_eq!(resolve(&project, "/etc/hostname"), None);
         assert!(valid_recipient("page:a") && valid_recipient("workers") && !valid_recipient("page:../x"));
     }

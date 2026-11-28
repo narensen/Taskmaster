@@ -33,6 +33,7 @@ import { Link, match, navigate, usePath } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
 import { ContextMenu, Toasts, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
+import { openRunInEditor } from "./paths";
 import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
 import { isRunUnread, markRunSeen, prefs, setPrefs, useMotion, usePrefs } from "./prefs";
@@ -318,6 +319,7 @@ const RunRow = memo(function RunRow({
   const unread = !on && isRunUnread(run, p.seenRuns);
   const menu = (x: number, y: number) =>
     openMenu(x, y, [
+      { label: "Open in VS Code", run: () => void openRunInEditor(run.id, "vscode") },
       { label: flags.pinned ? "Unpin" : "Pin", run: () => toggleFlag(run, "pinned") },
       { label: flags.settled ? "Unsettle" : "Settle", run: () => toggleFlag(run, "settled") },
       { label: flags.archived ? "Unarchive" : "Archive", run: () => toggleFlag(run, "archived") },

@@ -30,22 +30,47 @@ function ProviderColumns({
   providers: Provider[];
   loading?: boolean;
   value: RoleDefault | null;
-  onSelect: (pick: RoleDefault, close: boolean) => void;
+  onSelect: (pick: RoleDefault) => void;
   browse: string | null;
   setBrowse: (id: string | null) => void;
 }) {
+  const listRef = useRef<HTMLDivElement>(null);
   const models = useRef<HTMLDivElement>(null);
+  const hoverTimer = useRef<number | null>(null);
   const current = providers.find((p) => p.id === browse);
 
-  const pickProvider = (p: Provider) => {
+  const clearHover = () => {
+    if (hoverTimer.current !== null) {
+      window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  };
+  useEffect(() => clearHover, []);
+
+  const pickProvider = (p: Provider, fromKeyboard: boolean) => {
+    clearHover();
     setBrowse(p.id);
-    if (value?.harness !== p.id) onSelect({ harness: p.id, model: null }, false);
-    requestAnimationFrame(() => models.current?.querySelector<HTMLElement>("[data-rove]")?.focus());
+    if (fromKeyboard) {
+      requestAnimationFrame(() => models.current?.querySelector<HTMLElement>("[data-rove]")?.focus({ preventScroll: true }));
+    }
   };
 
   return (
     <div className="prov-cols">
-      <div className="prov-list" role="listbox" aria-label="Providers" onKeyDown={(e) => rove(e)}>
+      <div
+        className="prov-list"
+        ref={listRef}
+        role="listbox"
+        aria-label="Providers"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            models.current?.querySelector<HTMLElement>("[data-rove]")?.focus({ preventScroll: true });
+            return;
+          }
+          rove(e);
+        }}
+      >
         <div className="pop-label">Provider</div>
         {loading && !providers.length && (
           <>
@@ -63,9 +88,14 @@ function ProviderColumns({
             aria-selected={value?.harness === p.id}
             disabled={!p.installed}
             className={`pop-item ${browse === p.id ? "browsing" : ""}`}
-            onMouseEnter={() => p.installed && setBrowse(p.id)}
+            onMouseEnter={() => {
+              if (!p.installed) return;
+              clearHover();
+              hoverTimer.current = window.setTimeout(() => setBrowse(p.id), 120);
+            }}
+            onMouseLeave={clearHover}
             onFocus={() => p.installed && setBrowse(p.id)}
-            onClick={() => pickProvider(p)}
+            onClick={(e) => pickProvider(p, e.detail === 0)}
           >
             <ProviderLogo id={p.id} size={14} />
             <span className="grow clip">{p.name}</span>
@@ -73,7 +103,23 @@ function ProviderColumns({
           </button>
         ))}
       </div>
-      <div className="prov-models" ref={models} role="listbox" aria-label={`${current?.name ?? "Provider"} models`} onKeyDown={(e) => rove(e)}>
+      <div
+        className="prov-models"
+        ref={models}
+        role="listbox"
+        aria-label={`${current?.name ?? "Provider"} models`}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            const target =
+              listRef.current?.querySelector<HTMLElement>("[data-rove].browsing") ??
+              listRef.current?.querySelector<HTMLElement>("[data-rove]:not(:disabled)");
+            target?.focus({ preventScroll: true });
+            return;
+          }
+          rove(e);
+        }}
+      >
         <div className="pop-label">Model</div>
         {current ? (
           <>
@@ -83,7 +129,7 @@ function ProviderColumns({
               data-rove
               aria-selected={value?.harness === current.id && !value.model}
               className="pop-item"
-              onClick={() => onSelect({ harness: current.id, model: null }, true)}
+              onClick={() => onSelect({ harness: current.id, model: null })}
             >
               <span className="grow clip">
                 Provider default
@@ -99,7 +145,7 @@ function ProviderColumns({
                 data-rove
                 aria-selected={value?.harness === current.id && value.model === m.id}
                 className="pop-item"
-                onClick={() => onSelect({ harness: current.id, model: m.id }, true)}
+                onClick={() => onSelect({ harness: current.id, model: m.id })}
               >
                 <span className="grow clip">{m.name}</span>
                 {value?.harness === current.id && value.model === m.id && <Check size={13} aria-hidden />}
@@ -145,9 +191,13 @@ export function ProviderPicker({
 }) {
   const [open, setOpen] = useState(false);
   const [browse, setBrowse] = useState<string | null>(value?.harness ?? null);
+  const wasOpen = useRef(false);
   useEffect(() => {
-    if (open) setBrowse(value?.harness ?? providers.find((p) => p.installed)?.id ?? null);
-  }, [open, value?.harness, providers]);
+    if (open && (!wasOpen.current || !browse)) {
+      setBrowse(value?.harness ?? providers.find((p) => p.installed)?.id ?? null);
+    }
+    wasOpen.current = open;
+  }, [open, browse, value?.harness, providers]);
   // A resize while the menu is open moves the anchor. Close it rather than let it jump.
   useEffect(() => {
     if (!open) return;
@@ -165,18 +215,18 @@ export function ProviderPicker({
         {variant === "pill" ? (
           <button
             type="button"
-            className={`model-pill prov-pill-trigger ${open ? "on" : ""} ${!value ? "unset" : ""}`}
+            className={`model-pill prov-pill-trigger ${open ? "on" : ""} ${!value ? "empty" : ""}`}
             aria-label={`${label}: ${name ? `${name}, ${mLabel}` : "not chosen"}`}
             title={name ? `${prefix ? `${prefix}: ` : ""}${name} · ${mLabel}` : `Choose ${label.toLowerCase()}`}
             data-testid={testId}
           >
             <ProviderLogo id={value?.harness} size={13} />
-            <span className="clip">
-              {prefix && <span className="pill-prefix">{prefix}</span>}
+            <span className="prov-trigger-text">
+              {prefix && <span className="prov-pill-prefix">{prefix}</span>}
               {name ? (
                 <>
-                  <span>{name}</span>
-                  <span className="pill-model"> · {mLabel}</span>
+                  <span className="prov-pill-name">{name}</span>
+                  <span className="prov-trigger-model">· {mLabel}</span>
                 </>
               ) : (
                 <span>Choose {prefix ? prefix.toLowerCase() : "model"}</span>
@@ -216,9 +266,9 @@ export function ProviderPicker({
                 value={value}
                 browse={browse}
                 setBrowse={setBrowse}
-                onSelect={(pick, close) => {
+                onSelect={(pick) => {
                   onChange(pick);
-                  if (close) setOpen(false);
+                  setOpen(false);
                 }}
               />
               {onMoreRoles && (
@@ -270,9 +320,13 @@ export function WorkersPicker({
 }) {
   const [open, setOpen] = useState(false);
   const [browse, setBrowse] = useState<string | null>(value?.harness ?? null);
+  const wasOpen = useRef(false);
   useEffect(() => {
-    if (open) setBrowse(value?.harness ?? providers.find((p) => p.installed)?.id ?? null);
-  }, [open, value?.harness, providers]);
+    if (open && (!wasOpen.current || !browse)) {
+      setBrowse(value?.harness ?? providers.find((p) => p.installed)?.id ?? null);
+    }
+    wasOpen.current = open;
+  }, [open, browse, value?.harness, providers]);
   useEffect(() => {
     if (!open) return;
     const close = () => setOpen(false);
@@ -282,6 +336,7 @@ export function WorkersPicker({
 
   const chosen = value ? providers.find((p) => p.id === value.harness) : undefined;
   const workerName = value ? (chosen?.name ?? providerName(value.harness)) : null;
+  const mLabel = modelLabel(providers, value);
   const countLabel =
     pages == null
       ? "Workers"
@@ -299,16 +354,21 @@ export function WorkersPicker({
       <Popover.Trigger asChild>
         <button
           type="button"
-          className={`model-pill prov-pill-trigger composer-worker-pill ${open ? "on" : ""} ${!value || pages == null ? "unset" : ""}`}
-          aria-label={`Workers: ${countLabel}${workerName ? `, ${workerName}` : ""}`}
-          title="Worker provider, model, and parallel count"
+          className={`model-pill prov-pill-trigger composer-worker-pill ${open ? "on" : ""} ${!value || pages == null ? "empty" : ""}`}
+          aria-label={`Workers: ${countLabel}${workerName ? `, ${workerName}${value?.model ? `, ${mLabel}` : ""}` : ""}`}
+          title={workerName ? `Workers: ${countLabel} · ${workerName} · ${mLabel}` : "Worker provider, model, and parallel count"}
           data-testid="workers-picker"
         >
           <Users size={13} aria-hidden />
           {value?.harness && <ProviderLogo id={value.harness} size={13} />}
-          <span className="clip">
-            <span>{countLabel}</span>
-            {workerName && <span className="pill-model"> · {workerName}</span>}
+          <span className="prov-trigger-text">
+            <span className="prov-pill-name">{countLabel}</span>
+            {workerName && (
+              <span className="prov-trigger-model">
+                · {workerName}
+                {value?.model ? ` · ${mLabel}` : ""}
+              </span>
+            )}
           </span>
           <ChevronDown size={11} className="prov-chev" aria-hidden />
         </button>
@@ -317,9 +377,12 @@ export function WorkersPicker({
         <Popover.Portal>
           <Popover.Content asChild side={side} sideOffset={6} align={align} collisionPadding={12} sticky="always" hideWhenDetached>
             <div className="pop prov-pop workers-pop">
-              <div className="workers-pop-count">
-                <span className="pop-label">Parallel workers</span>
-                <div className="seg mini" role="radiogroup" aria-label="Parallel workers">
+              <div className="workers-count-bar">
+                <div className="workers-count-label">
+                  <span>Parallel workers</span>
+                  {pages === "max" && max !== null && <span className="muted">{max} on this machine</span>}
+                </div>
+                <div className="workers-count-seg" role="radiogroup" aria-label="Parallel workers">
                   {stepOptions.map((o) => {
                     const on = pages === o.v;
                     return (
@@ -329,10 +392,10 @@ export function WorkersPicker({
                         role="radio"
                         aria-checked={on}
                         disabled={o.off}
-                        className={`seg-item ${on ? "on" : ""}`}
+                        className={on ? "on" : ""}
                         onClick={() => onPages(o.v)}
                       >
-                        <span className="seg-text">{o.label}</span>
+                        {o.label}
                       </button>
                     );
                   })}
@@ -344,9 +407,9 @@ export function WorkersPicker({
                 value={value}
                 browse={browse}
                 setBrowse={setBrowse}
-                onSelect={(pick, close) => {
+                onSelect={(pick) => {
                   onChange(pick);
-                  if (close) setOpen(false);
+                  setOpen(false);
                 }}
               />
               {onMoreRoles && (

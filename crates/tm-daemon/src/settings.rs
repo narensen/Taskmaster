@@ -62,15 +62,39 @@ pub struct Settings {
     /// `input`, `output`, and optional `cached_input`). Empty/unset by default; can also be
     /// supplied via `TASKMASTER_PRICES` or `--prices <file>`.
     pub prices_file: String,
+    /// True RSI: ask before filing a redacted GitHub issue on errors.
+    pub rsi: RsiSettings,
+}
+
+/// True RSI: ask the user before filing a redacted GitHub issue when Taskmaster or an
+/// agent hits an error.
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RsiSettings {
+    /// Prompt the user to file a GitHub issue when a run or review fails.
+    pub ask_on_error: bool,
+    /// Target GitHub repository (`owner/repo`). Empty uses `narensen/Taskmaster`.
+    pub repo: String,
+}
+
+impl Default for RsiSettings {
+    fn default() -> Self {
+        Self {
+            ask_on_error: true,
+            repo: String::new(),
+        }
+    }
 }
 
 /// How devices reach this daemon.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ConnectSettings {
-    /// Also listen on this computer's local-network address, so a phone on the same Wi-Fi can
-    /// pair. Turned on from Connect; the pairing code is what keeps others out.
+    /// Also listen on this computer's local-network or tailnet address, so a phone or
+    /// another machine can pair. Turned on from Connect; the pairing code keeps others out.
     pub network: bool,
+    /// `"lan"`, `"tailscale"`, or `"local"`. When absent, `network: true` means `"lan"`.
+    pub mode: Option<String>,
 }
 
 /// Labs: features still being tried, each off by default.
@@ -481,6 +505,70 @@ impl Settings {
     }
 }
 
+/// Home directory if set.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// The settings file in use: the project's if it has one, else the home directory's, else
+/// the project's, to be created.
+pub fn settings_file(project: &Path) -> PathBuf {
+    let project_file = project.join(".taskmaster/config.json");
+    [Some(project_file.clone()), home_dir().map(|h| h.join(".taskmaster/config.json"))]
+        .into_iter()
+        .flatten()
+        .find(|path| path.is_file())
+        .unwrap_or(project_file)
+}
+
+/// The global user settings file (`~/.taskmaster/config.json`).
+pub fn global_settings_file() -> anyhow::Result<PathBuf> {
+    let home = home_dir().context("HOME is not set; pass a project directory or omit --global")?;
+    Ok(home.join(".taskmaster/config.json"))
+}
+
+/// Put `value` at `key` of the active settings file, replacing what was there.
+pub fn set_setting(project: &Path, key: &str, value: serde_json::Value) -> anyhow::Result<()> {
+    write_setting_at(&settings_file(project), key, value, false)
+}
+
+/// Merge `values` into the object at `key` of the active settings file.
+pub fn save_setting(project: &Path, key: &str, values: serde_json::Value) -> anyhow::Result<()> {
+    write_setting_at(&settings_file(project), key, values, true)
+}
+
+/// Update `key` inside an explicit settings `file` path.
+pub fn write_setting_at(
+    file: &Path,
+    key: &str,
+    values: serde_json::Value,
+    merge: bool,
+) -> anyhow::Result<()> {
+    let mut root: serde_json::Value = match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("{} is not a settings file", file.display()))?,
+        Err(_) => serde_json::json!({}),
+    };
+    let object = root
+        .as_object_mut()
+        .with_context(|| format!("{} is not a settings file", file.display()))?;
+    match (object.get_mut(key), values) {
+        (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(new)) if merge => {
+            existing.extend(new)
+        }
+        (_, values) => {
+            object.insert(key.into(), values);
+        }
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temp = file.with_extension("json.tmp");
+    std::fs::write(&temp, serde_json::to_string_pretty(&root)? + "\n")?;
+    std::fs::rename(&temp, file)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,5 +663,21 @@ mod tests {
         assert!(!example.web_access.roles.verifier.search && !example.web_access.roles.verifier.fetch);
         assert!(example.scout.enabled);
         assert_eq!(example.scout.min_files, crate::scout::DEFAULT_MIN_FILES);
+    }
+
+    #[test]
+    fn rsi_settings_default_to_asking_and_persist() {
+        let dir = std::env::temp_dir().join(format!("tm-rsi-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let def = Settings::load(&dir).unwrap();
+        assert!(def.rsi.ask_on_error);
+        assert!(def.rsi.repo.is_empty());
+
+        save_setting(&dir, "rsi", serde_json::json!({ "ask_on_error": false, "repo": "acme/tm" })).unwrap();
+        let updated = Settings::load(&dir).unwrap();
+        assert!(!updated.rsi.ask_on_error);
+        assert_eq!(updated.rsi.repo, "acme/tm");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

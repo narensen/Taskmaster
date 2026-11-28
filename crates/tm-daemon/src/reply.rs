@@ -1159,55 +1159,38 @@ pub fn limit_of(text: &str) -> Option<ProviderLimit> {
         return None;
     }
     let head = raw.lines().find(|line| !line.trim().is_empty()).unwrap_or(raw);
-<<<<<<< HEAD
-    // A harness appends its limit notice after whatever the agent already said, so a long
-    // reply is judged by its first line and by its last.
     let tail = raw.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or(raw);
-    let short = raw.chars().count() <= 1200;
-    let kind_of = |window: &str| {
-        let lower = window.to_ascii_lowercase();
+    if tail.trim_start().starts_with("RELEASE ") || tail.trim_start().starts_with("BLOCKED ") {
+        return None;
+    }
+    let non_empty_lines = raw.lines().filter(|line| !line.trim().is_empty()).count();
+    let window = if non_empty_lines <= 2 && raw.chars().count() <= 1200 { raw } else { head };
+    let balance_or_auth = |text: &str| {
+        let lower = text.to_ascii_lowercase();
         if balance_failure(&lower) {
             Some(LimitKind::Balance)
         } else if auth_failure(&lower) {
             Some(LimitKind::Auth)
-        } else if rate_failure(&lower) {
-            Some(LimitKind::RateLimit)
-        } else if quota_failure(&lower) {
-            Some(LimitKind::Quota)
         } else {
             None
         }
     };
-    let (kind, window) = if short {
-        (kind_of(raw)?, raw)
-    } else if let Some(kind) = kind_of(head) {
-        (kind, head)
-    } else {
-        (kind_of(tail)?, tail)
-=======
-    let window = if raw.chars().count() <= 1200 { raw } else { head };
-    let lower = window.to_ascii_lowercase();
-    let kind = if balance_failure(&lower) {
-        LimitKind::Balance
-    } else if auth_failure(&lower) {
-        LimitKind::Auth
-    } else {
-        let hit = tm_harness::detect_quota_or_rate_limit(raw)?;
-        return Some(ProviderLimit {
-            kind: if hit.is_rate_limit { LimitKind::RateLimit } else { LimitKind::Quota },
-            reset: hit.reset,
-            raw: hit.raw,
-        });
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
-    };
-    let raw = {
+    if let Some((kind, match_win)) = balance_or_auth(window)
+        .map(|k| (k, window))
+        .or_else(|| (non_empty_lines > 2 || raw.chars().count() > 1200).then(|| balance_or_auth(tail).map(|k| (k, tail))).flatten())
+    {
         let mut cut = raw.chars().take(2000).collect::<String>();
         if raw.chars().count() > 2000 {
             cut.push('…');
         }
-        cut
-    };
-    Some(ProviderLimit { kind, reset: tm_harness::extract_reset_time(window), raw })
+        return Some(ProviderLimit { kind, reset: tm_harness::extract_reset_time(match_win), raw: cut });
+    }
+    let hit = tm_harness::detect_quota_or_rate_limit(raw)?;
+    Some(ProviderLimit {
+        kind: if hit.is_rate_limit { LimitKind::RateLimit } else { LimitKind::Quota },
+        reset: hit.reset,
+        raw: hit.raw,
+    })
 }
 
 fn has_answer_json(text: &str) -> bool {
@@ -1260,50 +1243,6 @@ fn balance_failure(text: &str) -> bool {
     PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
-<<<<<<< HEAD
-fn rate_failure(text: &str) -> bool {
-    const PHRASES: &[&str] = &["rate limit", "rate_limit", "too many requests", "429 too many"];
-    PHRASES.iter().any(|phrase| text.contains(phrase))
-}
-
-fn quota_failure(text: &str) -> bool {
-    const PHRASES: &[&str] = &[
-        "usage limit",
-        "usage_limit",
-        "you've hit your usage",
-        "you have hit your usage",
-        "hit your limit",
-        "insufficient_quota",
-        "credit balance is too low",
-        "out of credits",
-        "spend limit",
-        "exceeded your current quota",
-        "quota reached",
-        "quota exceeded",
-        "quota exhausted",
-        "quota has been reached",
-        "quota has been exceeded",
-    ];
-    PHRASES.iter().any(|phrase| text.contains(phrase))
-}
-
-fn reset_time(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    for marker in ["resets at ", "reset at ", "resets ", "try again at ", "retry after ", "available again at "] {
-        let Some(at) = lower.find(marker) else { continue };
-        let rest = text[at + marker.len()..].trim();
-        let end = rest.find(['.', '\n']).unwrap_or(rest.len());
-        let phrase = rest[..end].trim().trim_matches(|c: char| c == ',' || c == ';');
-        if phrase.is_empty() || phrase.chars().count() > 40 {
-            continue;
-        }
-        return Some(phrase.to_string());
-    }
-    None
-}
-
-=======
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1440,6 +1379,8 @@ mod tests {
         assert_eq!(limit_of(&long).unwrap().kind, LimitKind::Quota);
         let prose = format!("Built the catalog.\n{}\nRELEASE page:a", "The quota reached in this test is a sample value. ".repeat(40));
         assert!(limit_of(&prose).is_none(), "a long reply that only mentions a quota mid-text is not a limit");
+        let short_release = "I fixed the image failure in js/horses.js.\n\n- Other horses: A direct fetch hit rate limiting (HTTP 429).\n- Tests: npm run test passes.\n\nRELEASE page:horse-tinder/horse-catalog-data";
+        assert!(limit_of(short_release).is_none(), "a short worker report mentioning HTTP 429 mid-text before RELEASE is not a provider limit");
 
         assert!(limit_of("{\"pages\":[]}").is_none());
         assert!(parse_plan("{\"pages\":[]}").is_ok());

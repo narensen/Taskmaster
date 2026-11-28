@@ -1345,6 +1345,21 @@ pub async fn preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) 
     ok(preview_view(&app, &id))
 }
 
+fn preview_branch_for_run(app: &App, id: &str, meta: Option<crate::store::Meta>) -> Option<String> {
+    let merged = app
+        .records()
+        .status(id)
+        .ok()
+        .flatten()
+        .and_then(|s| s["merged"].as_bool())
+        .unwrap_or(false);
+    crate::preview::Previews::resolve_run_branch(
+        &app.project(),
+        meta.as_ref().and_then(|m| m.branch.as_deref()),
+        merged,
+    )
+}
+
 pub async fn start_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let run = app.known(&id)?;
     let meta = app.records().meta(&id)?;
@@ -1354,8 +1369,21 @@ pub async fn start_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Str
     // A run still on its branch is previewed from that branch (a detached checkout, so it
     // works while the run builds: it shows what has passed so far); a merged one from the
     // project.
-    let branch = meta.and_then(|m| m.branch).filter(|branch| crate::git::branch_exists(&app.project(), branch));
+    let branch = preview_branch_for_run(&app, &id, meta);
     match app.previews.start(&id, branch.as_deref()).await {
+        Ok(_) => accepted(preview_view(&app, &id)),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
+pub async fn restart_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let run = app.known(&id)?;
+    let meta = app.records().meta(&id)?;
+    if meta.is_none() || matches!(run.phase, RunPhase::Planning | RunPhase::AwaitingApproval) && run.pages.values().all(|p| p.state != tm_core::PageState::Passed) {
+        return Err(fail(StatusCode::CONFLICT, "there is nothing to preview until the run has started building"));
+    }
+    let branch = preview_branch_for_run(&app, &id, meta);
+    match app.previews.restart(&id, branch.as_deref()).await {
         Ok(_) => accepted(preview_view(&app, &id)),
         Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
     }
@@ -1373,18 +1401,20 @@ pub async fn preview_proxy_root(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    preview_proxy_inner(app, id, String::new(), query, headers).await
+    preview_proxy_inner(app, id, String::new(), query, uri.query().map(str::to_string), headers).await
 }
 
 pub async fn preview_proxy_path(
     State(app): State<Arc<App>>,
     UrlPath((id, path)): UrlPath<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
-    preview_proxy_inner(app, id, path, query, headers).await
+    preview_proxy_inner(app, id, path, query, uri.query().map(str::to_string), headers).await
 }
 
 async fn preview_proxy_inner(
@@ -1392,6 +1422,7 @@ async fn preview_proxy_inner(
     id: String,
     rel_path: String,
     query: HashMap<String, String>,
+    raw_query: Option<String>,
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -1420,6 +1451,17 @@ async fn preview_proxy_inner(
     } else {
         format!("/{rel_path}")
     };
+    let forwarded_qs: Vec<&str> = raw_query
+        .as_deref()
+        .unwrap_or("")
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("token="))
+        .collect();
+    let request_uri = if forwarded_qs.is_empty() {
+        target_path
+    } else {
+        format!("{target_path}?{}", forwarded_qs.join("&"))
+    };
     let mut stream = match tokio::time::timeout(
         Duration::from_secs(3),
         tokio::net::TcpStream::connect(("127.0.0.1", port)),
@@ -1430,7 +1472,7 @@ async fn preview_proxy_inner(
         _ => return fail(StatusCode::BAD_GATEWAY, "could not reach the preview server").into_response(),
     };
     let req = format!(
-        "GET {target_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        "GET {request_uri} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).await.is_err() {
         return fail(StatusCode::BAD_GATEWAY, "preview write failed").into_response();
@@ -1444,6 +1486,7 @@ async fn preview_proxy_inner(
     let mut body = raw[split + 4..].to_vec();
     let mut status_code = StatusCode::OK;
     let mut content_type = "text/html; charset=utf-8".to_string();
+    let mut location: Option<String> = None;
     let mut chunked = false;
     for (idx, line) in head.lines().enumerate() {
         if idx == 0 {
@@ -1455,6 +1498,8 @@ async fn preview_proxy_inner(
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-type") {
                 content_type = v.trim().to_string();
+            } else if k.eq_ignore_ascii_case("location") {
+                location = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
             }
@@ -1463,19 +1508,84 @@ async fn preview_proxy_inner(
     if chunked {
         body = decode_chunked(&body);
     }
+    let proxy_prefix = format!("/api/runs/{id}/preview/proxy");
     if content_type.to_ascii_lowercase().starts_with("text/html") {
         let html = String::from_utf8_lossy(&body);
-        if !html.contains("<base ") {
-            let base = format!("<base href=\"/api/runs/{id}/preview/proxy/\">");
-            let rewritten = if let Some(pos) = html.to_ascii_lowercase().find("<head>") {
-                format!("{}{}{}", &html[..pos + 6], base, &html[pos + 6..])
+        let rewritten_attrs = rewrite_html_root_paths(&html, &proxy_prefix);
+        let with_base = if rewritten_attrs.contains("<base ") {
+            rewritten_attrs
+        } else {
+            let base = format!("<base href=\"{proxy_prefix}/\">");
+            let lower = rewritten_attrs.to_ascii_lowercase();
+            if let Some(pos) = lower.find("<head>") {
+                format!("{}{}{}", &rewritten_attrs[..pos + 6], base, &rewritten_attrs[pos + 6..])
+            } else if let Some(head_start) = lower.find("<head ") {
+                if let Some(rel_end) = rewritten_attrs[head_start..].find('>') {
+                    let insert_at = head_start + rel_end + 1;
+                    format!("{}{}{}", &rewritten_attrs[..insert_at], base, &rewritten_attrs[insert_at..])
+                } else {
+                    format!("{base}{rewritten_attrs}")
+                }
             } else {
-                format!("{base}{html}")
-            };
-            body = rewritten.into_bytes();
+                format!("{base}{rewritten_attrs}")
+            }
+        };
+        body = with_base.into_bytes();
+    }
+    let mut response = (status_code, [(axum::http::header::CONTENT_TYPE, content_type)], body).into_response();
+    if let Some(loc) = location {
+        let mut rewritten_loc = if loc.starts_with('/') && !loc.starts_with("//") && !loc.starts_with(&proxy_prefix) {
+            format!("{proxy_prefix}{loc}")
+        } else {
+            loc
+        };
+        if rewritten_loc.starts_with(&proxy_prefix)
+            && let Some(tok) = token.filter(|_| !rewritten_loc.contains("token="))
+        {
+            let sep = if rewritten_loc.contains('?') { '&' } else { '?' };
+            rewritten_loc.push_str(&format!("{sep}token={tok}"));
+        }
+        if let Ok(val) = axum::http::HeaderValue::from_str(&rewritten_loc) {
+            response.headers_mut().insert(axum::http::header::LOCATION, val);
         }
     }
-    (status_code, [(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
+    response
+}
+
+fn rewrite_html_root_paths(html: &str, proxy_prefix: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 128);
+    let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < html.len() {
+        let mut matched = false;
+        for attr in ["src=\"/", "href=\"/", "action=\"/", "src='/", "href='/", "action='/"] {
+            if bytes[i..].starts_with(attr.as_bytes()) {
+                let boundary_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'<';
+                let after_slash = i + attr.len();
+                let is_protocol_rel = html.as_bytes().get(after_slash) == Some(&b'/');
+                let already_proxied = html[after_slash - 1..].starts_with("/api/");
+                if boundary_ok && !is_protocol_rel && !already_proxied {
+                    // Preserve original attribute casing + quote, then insert proxy_prefix before `/`.
+                    out.push_str(&html[i..after_slash - 1]);
+                    out.push_str(proxy_prefix);
+                    out.push('/');
+                    i = after_slash;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            if let Some(ch) = html[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn decode_chunked(input: &[u8]) -> Vec<u8> {
@@ -1756,6 +1866,14 @@ pub struct SettingsBody {
     labs_suggest_next: Option<bool>,
     /// Brownfield scope-scout extractor: `{enabled?, min_files?}`.
     scout: Option<ScoutBody>,
+    /// True RSI: `{ask_on_error?, repo?}`.
+    rsi: Option<RsiBody>,
+}
+
+#[derive(Deserialize)]
+pub struct RsiBody {
+    ask_on_error: Option<bool>,
+    repo: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1893,6 +2011,26 @@ pub async fn update_settings(State(app): State<Arc<App>>, Json(body): Json<Setti
                 .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
         }
     }
+    if let Some(rsi) = &body.rsi {
+        let mut rsi_changes = serde_json::Map::new();
+        if let Some(on) = rsi.ask_on_error {
+            rsi_changes.insert("ask_on_error".into(), json!(on));
+        }
+        if let Some(repo) = &rsi.repo {
+            let trimmed = repo.trim();
+            if trimmed.is_empty() {
+                rsi_changes.insert("repo".into(), json!(""));
+            } else {
+                let clean = crate::rsi::validate_repo(trimmed)
+                    .map_err(|msg| fail(StatusCode::BAD_REQUEST, msg))?;
+                rsi_changes.insert("repo".into(), json!(clean));
+            }
+        }
+        if !rsi_changes.is_empty() {
+            save_setting(&app.project(), "rsi", Value::Object(rsi_changes))
+                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+        }
+    }
     if !changes.is_empty() {
         save_setting(&app.project(), "approvals", Value::Object(changes)).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
         app.live.approvals.set_policy(policy);
@@ -1900,49 +2038,7 @@ pub async fn update_settings(State(app): State<Arc<App>>, Json(body): Json<Setti
     settings(State(app)).await
 }
 
-/// The settings file in use: the project's if it has one, else the home directory's, else
-/// the project's, to be created.
-fn settings_file(project: &Path) -> PathBuf {
-    let project_file = project.join(".taskmaster/config.json");
-    [Some(project_file.clone()), home().map(|h| h.join(".taskmaster/config.json"))]
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_file())
-        .unwrap_or(project_file)
-}
-
-/// Put `value` at `key` of the settings file, replacing what was there.
-pub(super) fn set_setting(project: &Path, key: &str, value: Value) -> anyhow::Result<()> {
-    write_setting(project, key, value, false)
-}
-
-/// Merge `values` into the object at `key` of the settings file.
-pub(super) fn save_setting(project: &Path, key: &str, values: Value) -> anyhow::Result<()> {
-    write_setting(project, key, values, true)
-}
-
-fn write_setting(project: &Path, key: &str, values: Value, merge: bool) -> anyhow::Result<()> {
-    use anyhow::Context;
-    let file = settings_file(project);
-    let mut root: Value = match std::fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text).with_context(|| format!("{} is not a settings file", file.display()))?,
-        Err(_) => json!({}),
-    };
-    let object = root.as_object_mut().with_context(|| format!("{} is not a settings file", file.display()))?;
-    match (object.get_mut(key), values) {
-        (Some(Value::Object(existing)), Value::Object(new)) if merge => existing.extend(new),
-        (_, values) => {
-            object.insert(key.into(), values);
-        }
-    }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let temp = file.with_extension("json.tmp");
-    std::fs::write(&temp, serde_json::to_string_pretty(&root)? + "\n")?;
-    std::fs::rename(&temp, &file)?;
-    Ok(())
-}
+pub(super) use crate::settings::{save_setting, set_setting, settings_file};
 
 pub async fn settings(State(app): State<Arc<App>>) -> Reply {
     let project_config = app.project().join(".taskmaster/config.json");
@@ -2008,6 +2104,10 @@ pub async fn settings(State(app): State<Arc<App>>) -> Reply {
             "enabled": role_defaults.scout.enabled,
             "min_files": role_defaults.scout.min_files,
         },
+        "rsi": {
+            "ask_on_error": role_defaults.rsi.ask_on_error,
+            "repo": crate::rsi::target_repo(&role_defaults, None).unwrap_or_else(|_| crate::rsi::DEFAULT_REPO.into()),
+        },
         "editor": *app.editor.lock().unwrap(),
         "approvals": {
             "mode": app.live.approvals.policy().mode.id(),
@@ -2020,7 +2120,7 @@ pub async fn settings(State(app): State<Arc<App>>) -> Reply {
 }
 
 const SETTING_KEYS: &[&str] = &[
-    "store", "auth", "commons", "approvals", "preview", "search", "editor", "roles", "models", "checker", "code_mode", "telemetry", "agents", "sandbox", "web_access", "scout",
+    "store", "auth", "commons", "approvals", "preview", "search", "editor", "roles", "models", "checker", "code_mode", "telemetry", "agents", "sandbox", "web_access", "scout", "rsi",
 ];
 
 /// Tokens are not part of an export. Host connections live in another file and stay there.

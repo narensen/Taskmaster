@@ -10,7 +10,21 @@ import { SelectMenu } from "../components/SelectMenu";
 
 // Browser.
 
-export function BrowserTab({ run, detail, entries }: { run: string; detail: RunDetail | null; entries: AgentEntry[] }) {
+export function BrowserTab({
+  run,
+  detail,
+  entries,
+  liveRunning = false,
+  activeRoute,
+  onSelectRoute,
+}: {
+  run: string;
+  detail: RunDetail | null;
+  entries: AgentEntry[];
+  liveRunning?: boolean;
+  activeRoute?: string;
+  onSelectRoute?: (route: string) => void;
+}) {
   const routes = useMemo(() => {
     const fromPlan = detail?.plan?.pages.map((p) => ({ page: p.id, route: p.route })) ?? [];
     return fromPlan.length ? fromPlan : (detail?.pages ?? []).map((p) => ({ page: p.id, route: p.route ?? "/" }));
@@ -20,6 +34,7 @@ export function BrowserTab({ run, detail, entries }: { run: string; detail: RunD
   const [img, setImg] = useState<string | null>(null);
   const key = `taskmaster.preview.${run}`;
   const [base, setBase] = useState(() => localStorage.getItem(key) ?? "");
+  const [customOpen, setCustomOpen] = useState(() => Boolean(localStorage.getItem(key)));
   const [pane, setPane] = useState<string | null>(null);
   const checks = entries.filter((e) => e.kind === "preview");
 
@@ -29,6 +44,11 @@ export function BrowserTab({ run, detail, entries }: { run: string; detail: RunD
   useEffect(() => {
     if (!page && routes[0]) setPage(routes[0].page);
   }, [routes, page]);
+  useEffect(() => {
+    if (!activeRoute) return;
+    const matched = routes.find((r) => r.route === activeRoute);
+    if (matched && matched.page !== page) setPage(matched.page);
+  }, [activeRoute, page, routes]);
   useEffect(() => {
     setImg(null);
     if (!page || !shots.includes(page)) return;
@@ -48,6 +68,12 @@ export function BrowserTab({ run, detail, entries }: { run: string; detail: RunD
   const route = routes.find((r) => r.page === page)?.route ?? "/";
   const address = base ? base.replace(/\/+$/, "") + route : "";
 
+  const handleSelectPage = (nextPage: string) => {
+    setPage(nextPage);
+    const r = routes.find((item) => item.page === nextPage);
+    if (r) onSelectRoute?.(r.route);
+  };
+
   return (
     <div className="browser-tab">
       <div className="toolbar">
@@ -60,42 +86,72 @@ export function BrowserTab({ run, detail, entries }: { run: string; detail: RunD
             label: `${r.route} · ${r.page}`,
             note: shots.includes(r.page) ? undefined : "no picture",
           }))}
-          onChange={setPage}
+          onChange={handleSelectPage}
         />
-        <input
-          className="grow"
-          placeholder="Preview address, e.g. http://127.0.0.1:3000"
-          value={base}
-          onChange={(e) => {
-            setBase(e.target.value);
-            localStorage.setItem(key, e.target.value);
-          }}
-        />
+        {customOpen ? (
+          <>
+            <input
+              className="grow"
+              placeholder="Custom URL, e.g. http://127.0.0.1:3000"
+              value={base}
+              onChange={(e) => {
+                setBase(e.target.value);
+                localStorage.setItem(key, e.target.value);
+              }}
+            />
+            {base && (
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => {
+                  setBase("");
+                  setPane(null);
+                  localStorage.removeItem(key);
+                }}
+              >
+                Clear
+              </button>
+            )}
+            <button type="button" className="ghost small" onClick={() => setCustomOpen(false)}>
+              Hide
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => setCustomOpen(true)}
+            title="Optional: point route links at an external dev server address"
+          >
+            Custom URL
+          </button>
+        )}
       </div>
       <div className="muted small pad-x">
         {checks.length
-          ? `The daemon's browser check opened ${checks[checks.length - 1]!.routes?.length ?? 0} route(s); its screenshots are below.`
-          : "The daemon has not run a browser check for this run yet."}{" "}
-        This is the product's preview, not your desktop browser.
+          ? `Verification opened ${checks[checks.length - 1]!.routes?.length ?? 0} route(s); captures appear below.`
+          : "No verification screenshot captured yet."}{" "}
+        {liveRunning ? "Select a route below to switch both the live preview and its capture." : ""}
       </div>
       <div className="route-links small">
         {routes.map((r) => {
           const href = base ? base.replace(/\/+$/, "") + r.route : "";
+          const active = r.page === page || r.route === activeRoute;
           return (
             <a
               key={r.page}
-              className={href ? "link-word" : "muted"}
+              className={`${href || onSelectRoute ? "link-word" : "muted"}${active ? " on" : ""}`}
               href={href || undefined}
               onClick={(e) => {
                 e.preventDefault();
-                setPage(r.page);
+                handleSelectPage(r.page);
                 if (href) setPane(href);
               }}
               onContextMenu={(e) => {
                 if (!href) return;
                 e.preventDefault();
                 openMenu(e.clientX, e.clientY, [
-                  { label: "Open in the pane", run: () => (setPage(r.page), setPane(href)) },
+                  { label: "Open in the pane", run: () => (handleSelectPage(r.page), setPane(href)) },
                   { label: "Open in the system browser", run: () => window.open(href, "_blank", "noopener") },
                 ]);
               }}

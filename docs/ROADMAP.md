@@ -49,6 +49,50 @@ How a few of them landed, where it differs from the item text:
   transcript call. Masters, reviewers and verifiers still restart as before, and a stop or a
   crash still ends every agent; H2 resumes a builder whose holder entry is gone.
 
+## Next (Round 4 backlog)
+
+### R4.1. Standalone user CLI (`tm` / `taskmaster`) (L)
+
+- **Problem:** Today only `tm-daemon` and `tm-review` are installed (`scripts/install.sh`).
+  Everyday workflows (listing runs, approving plans, watching progress, steering, viewing
+  diffs, setup checks, config) require the web app, while `tm-daemon` requires explicit
+  `<project>` paths and low-level flags.
+- **What to build:**
+  - A dedicated standalone CLI binary (`tm`) installed alongside `tm-daemon`, defaulting to
+    the current working directory (`.`) and talking to a running `tm-daemon serve` daemon when
+    available (or running standalone in-process when not).
+  - First-class subcommands matching the web app:
+    - Run lifecycle: `tm run [<prompt>]`, `tm ls`, `tm status [<id>]`, `tm logs`/`tm watch`,
+      `tm approve` / `tm reject`, `tm note` (steer/queue), `tm cancel` / `tm resume`,
+      `tm diff`, `tm undo`, `tm pr`, and `tm preview` (wrapping `tm-daemon preview`).
+    - Setup & config: `tm init`, `tm doctor`, `tm config` (roles, models, approval policy),
+      and human-readable `tm providers` (keeping `--json` for scripts), plus interactive
+      confirmation/approval prompts and clean terminal progress.
+- **Test:** CLI command parsing, daemon-client vs standalone execution against a fixture
+  project, interactive `--yes` / approval prompting, and `install.sh` packaging.
+
+### R4.2. True RSI: ask the user to file an issue when Taskmaster or an agent hits an internal error (M)
+
+- **Problem:** Errorography records repeated model failures locally, but when Taskmaster
+  itself hits an internal failure, harness/protocol breakage, sandbox/tool error, or broken
+  agent execution, it only fails or stalls the run without closing the feedback loop back to
+  Taskmaster.
+- **What to build:**
+  - Detect Taskmaster-side and agent-harness errors (unhandled daemon/engine errors, harness
+    crashes or malformed streams, tool/sandbox gate failures, repeated stuck-repair failures)
+    and attach a structured incident draft (`error_signature`, component, harness/model,
+    Taskmaster version, OS, and minimal reproduction context).
+  - **Explicit user-approval gate:** Prompt the user in the Web UI (run failure / alert card)
+    and CLI (`tm` interactive prompt) asking whether they want to file an issue describing
+    the problem — never auto-filing or transmitting anything silently.
+  - **Strict redaction & privacy:** Scrub tokens, secrets, local paths, and private user code
+    via `secrets`/`redact` before previewing the exact issue title and body to the user; file
+    via `gh issue create` (or open a pre-filled GitHub issue URL when `gh` is unavailable)
+    and link the created issue URL back to the run.
+- **Test:** Fixture harness/engine failure produces a redacted issue draft and waits in an
+  explicit confirmation state; approving triggers issue creation with scrubbed payload and
+  blocks if unredacted secrets are present; declining leaves no external calls.
+
 ## Where we stand
 
 Landed this round (commits `b8fb298`..`c502d84`):

@@ -94,37 +94,66 @@ function Card({ id, icon, title, note, children }: { id: string; icon: ReactNode
   );
 }
 
-/** Where this daemon can be reached, and how to open it to the network when it cannot. */
-function Reach({ view }: { view: ConnectView | null }) {
+/** Where this daemon can be reached, and one-click buttons to open LAN or Tailscale access. */
+function Reach({ view, onChange }: { view: ConnectView | null; onChange: () => Promise<void> | void }) {
+  const [busy, setBusy] = useState<"local" | "lan" | "tailscale" | null>(null);
+  const [error, setError] = useState<unknown>(null);
   if (!view) return null;
-  const project = view.project || "<project>";
+  const mode = view.network_mode ?? (view.only_this_computer ? "local" : "lan");
+  const switchable = mode !== "all";
+  const switchMode = async (next: "local" | "lan" | "tailscale") => {
+    setBusy(next);
+    setError(null);
+    try {
+      await api.setConnectNetwork(next);
+      await onChange();
+      toast(
+        next === "lan" ? "LAN connected" : next === "tailscale" ? "Tailscale connected" : "Disconnected from network",
+        next === "local" ? "Only this computer can reach Taskmaster now." : undefined,
+        3000,
+      );
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
   return (
     <div className="connect-reach" data-testid="connect-reach">
-      <span className="connect-reach-label">
-        <Wifi size={13} aria-hidden /> Reachable at
-      </span>
-      {view.routes.map((route) => (
-        <span key={route.url} className={`connect-route kind-${route.kind}`} title={route.url}>
-          <span className="connect-route-kind">{ROUTE_NAME[route.kind]}</span>
-          <span className="mono">{route.address}</span>
+      <div className="connect-reach-main">
+        <span className="connect-reach-label">
+          <Wifi size={13} aria-hidden /> Reachable at
         </span>
-      ))}
-      {view.only_this_computer && (
-        <div className="connect-hint" data-testid="connect-only-here">
-          <p>
-            Only this computer can reach Taskmaster now. To pair a phone or another computer, start the daemon on your
-            network, or on your tailnet only:
-          </p>
-          <div className="connect-cmd-row">
-            <code className="mono clip">tm-daemon serve {project} --lan</code>
-            <CopyButton text={`tm-daemon serve ${project} --lan`} what="Command" />
-          </div>
-          <div className="connect-cmd-row">
-            <code className="mono clip">tm-daemon serve {project} --tailscale</code>
-            <CopyButton text={`tm-daemon serve ${project} --tailscale`} what="Command" />
+        {view.routes.map((route) => (
+          <span key={route.url} className={`connect-route kind-${route.kind}`} title={route.url}>
+            <span className="connect-route-kind">{ROUTE_NAME[route.kind]}</span>
+            <span className="mono">{route.address}</span>
+          </span>
+        ))}
+      </div>
+      {switchable && (
+        <div className="connect-reach-actions" data-testid="connect-only-here">
+          {view.only_this_computer && <span className="muted small">Only this computer can reach Taskmaster now.</span>}
+          <div className="connect-reach-buttons">
+            {mode !== "lan" && (
+              <button type="button" className="small" disabled={busy !== null} onClick={() => void switchMode("lan")} data-testid="connect-lan">
+                {busy === "lan" ? "Connecting…" : "LAN connect"}
+              </button>
+            )}
+            {mode !== "tailscale" && (
+              <button type="button" className="small" disabled={busy !== null} onClick={() => void switchMode("tailscale")} data-testid="connect-tailscale">
+                {busy === "tailscale" ? "Connecting…" : "Tailscale connect"}
+              </button>
+            )}
+            {!view.only_this_computer && view.can_disconnect !== false && (
+              <button type="button" className="ghost small" disabled={busy !== null} onClick={() => void switchMode("local")} data-testid="connect-local">
+                {busy === "local" ? "Disconnecting…" : "Disconnect"}
+              </button>
+            )}
           </div>
         </div>
       )}
+      <Problem error={error} />
     </div>
   );
 }
@@ -242,7 +271,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
               )}
             </p>
             {link.kind === "this-computer" && (
-              <p className="small connect-warn">Only a browser on this computer can open this address. {view?.only_this_computer ? "Start the daemon with --lan or --tailscale for other devices." : "Pick another address for a phone."}</p>
+              <p className="small connect-warn">Only a browser on this computer can open this address. {view?.only_this_computer ? "Use LAN connect or Tailscale connect above for other devices." : "Pick another address for a phone."}</p>
             )}
             <p className="muted small">Treat the link like a password: anyone who opens it first gets in.</p>
           </div>
@@ -474,7 +503,8 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
   const [test, setTest] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const routes = view?.routes ?? [];
-  const base = routes[route]?.url ?? (view ? view.mcp_url.replace(/mcp$/, "") : "");
+  const activeRoute = routes[route] ? route : 0;
+  const base = routes[activeRoute]?.url ?? (view ? view.mcp_url.replace(/mcp$/, "") : "");
   const url = `${base}mcp`;
   const agents = (devices ?? []).filter((d) => d.kind === "agent");
   const token = minted?.token ?? "<token>";
@@ -529,7 +559,7 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
             <span>It runs on</span>
             <SelectMenu
               ariaLabel="Where the agent runs"
-              value={String(route)}
+              value={String(activeRoute)}
               onChange={(v) => setRoute(Number(v))}
               options={routes.map((r, i) => ({
                 value: String(i),
@@ -590,8 +620,8 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
             <CopyButton text={skillCommand} what="Skill install" testId="agent-skill-copy" />
           </div>
         </div>
-        {routes[route]?.kind === "this-computer" && routes.length === 1 && (
-          <p className="muted small">The address is this computer's, so the agent must run here. For an agent on another machine, start the daemon with --lan or --tailscale.</p>
+        {routes[activeRoute]?.kind === "this-computer" && routes.length === 1 && (
+          <p className="muted small">The address is this computer's, so the agent must run here. Use LAN connect or Tailscale connect above for an agent on another machine.</p>
         )}
       </div>
       {agents.length > 0 && (
@@ -628,7 +658,7 @@ export function Connect() {
         </div>
       </header>
       <Problem error={view.error} onRetry={() => void view.reload()} />
-      <Reach view={view.data} />
+      <Reach view={view.data} onChange={() => view.reload()} />
       <div className="connect-grid">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />

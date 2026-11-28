@@ -45,10 +45,13 @@ for bin in tm-daemon tm-review tm-commons; do
   echo "bin $bindir/$bin" >> "$manifest.new"
   echo "  added    $bindir/$bin"
 done
-# `taskmaster` is tm-daemon by its product name: `taskmaster report`, `taskmaster serve .`.
+# `taskmaster` (`tm`) is tm-daemon by its product name: `taskmaster run`, `tm serve .`.
 ln -sf tm-daemon "$bindir/taskmaster"
 echo "bin $bindir/taskmaster" >> "$manifest.new"
 echo "  added    $bindir/taskmaster (the same program as tm-daemon)"
+ln -sf tm-daemon "$bindir/tm"
+echo "bin $bindir/tm" >> "$manifest.new"
+echo "  added    $bindir/tm (short alias for taskmaster)"
 
 rm -rf "$web.new"
 cp -R "$here/web" "$web.new"

@@ -496,7 +496,7 @@ export function ReviewLens({
         {/* Optional Split Live Preview */}
         {showPreview && (
           <aside className="review-preview-pane">
-            <LivePreview id={id} detail={detail} onCapture={onCapture} />
+            <LivePreview id={id} detail={detail} onCapture={onCapture} autoStart />
           </aside>
         )}
       </div>

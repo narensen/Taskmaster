@@ -4,6 +4,14 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "tm-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "taskmaster"
+path = "src/bin/taskmaster.rs"
+
 [dependencies]
 tm-core = { path = "../tm-core" }
 tm-dictionary = { path = "../tm-dictionary" }

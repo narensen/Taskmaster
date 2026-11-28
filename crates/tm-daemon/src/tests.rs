@@ -1848,6 +1848,7 @@ async fn a_template_gives_the_project_its_shared_files_and_the_planner_its_layou
     let world = World::new(Mode::Plan);
     let mut cfg = prompt_config(&tmp.0, "Build page a.", true);
     cfg.template = Some("next".into());
+    cfg.browser = false;
     assert_eq!(run(cfg, &world).await.unwrap(), Outcome::Finished { ok: true });
     let planner = planner_calls(&world).remove(0);
     assert!(planner.contains("`next` template") && planner.contains("app/<page id>/page.tsx"), "{planner}");
@@ -2460,6 +2461,50 @@ mod http {
             let (status, closed) = client.post("/api/connect/network", json!({ "open": false })).await;
             assert_eq!(status, 200, "{closed}");
             assert_eq!(closed["only_this_computer"], true, "{closed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_network_mode_supports_lan_tailscale_and_local() {
+        let tmp = repo("connect-mode");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code, "label": "Desk" })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        let (status, initial) = client.get("/api/connect").await;
+        assert_eq!(status, 200, "{initial}");
+        assert_eq!(initial["network_mode"], "local", "{initial}");
+        assert_eq!(initial["can_disconnect"], false, "{initial}");
+
+        let (status, bad) = client.post("/api/connect/network", json!({ "mode": "bluetooth" })).await;
+        assert_eq!(status, 400, "{bad}");
+
+        let (status, lan) = client.post("/api/connect/network", json!({ "mode": "lan" })).await;
+        if status == 200 {
+            assert_eq!(lan["network_mode"], "lan", "{lan}");
+            assert_eq!(lan["can_disconnect"], true, "{lan}");
+            let saved: Value = serde_json::from_str(&read(&tmp.0.join(".taskmaster/config.json"))).unwrap();
+            assert_eq!(saved["connect"]["mode"], "lan", "{saved}");
+
+            let (status, local) = client.post("/api/connect/network", json!({ "mode": "local" })).await;
+            assert_eq!(status, 200, "{local}");
+            assert_eq!(local["network_mode"], "local", "{local}");
+            assert_eq!(local["can_disconnect"], false, "{local}");
+        } else {
+            assert_eq!(status, 400, "{lan}");
+        }
+
+        let (ts_status, ts) = client.post("/api/connect/network", json!({ "mode": "tailscale" })).await;
+        if ts_status == 200 {
+            assert_eq!(ts["network_mode"], "tailscale", "{ts}");
+            assert_eq!(ts["can_disconnect"], true, "{ts}");
+            let (status, local) = client.post("/api/connect/network", json!({ "mode": "local" })).await;
+            assert_eq!(status, 200, "{local}");
+            assert_eq!(local["network_mode"], "local", "{local}");
+        } else {
+            assert_eq!(ts_status, 400, "{ts}");
+            assert!(ts["error"].as_str().is_some(), "{ts}");
         }
     }
 
@@ -4233,6 +4278,109 @@ mod http {
         until("the preview to run", || async { previews.status("run").unwrap().state == "running" }).await;
         let started = std::fs::read_to_string(&marker).unwrap();
         assert_eq!(started.lines().filter(|line| *line == "started").count(), 1, "{started}");
+    }
+
+    #[tokio::test]
+    async fn preview_serves_built_spa_and_restarts_cleanly() {
+        use crate::preview::Previews;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = repo("preview-spa");
+        let project = tmp.0.canonicalize().unwrap();
+        std::fs::create_dir_all(project.join("dist/assets")).unwrap();
+        std::fs::write(project.join("dist/index.html"), "<html><head></head><body><script src=\"/assets/app.js\"></script></body></html>").unwrap();
+        std::fs::write(project.join("dist/assets/app.js"), "console.log('v1');").unwrap();
+
+        let previews = Previews::new(project.clone(), String::new());
+        let first = previews.start("spa", None).await.unwrap();
+        assert_eq!(first.state, "running");
+        assert_eq!(first.command, "built-in SPA file server");
+
+        let get = |port: u16, path: &'static str| async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).await.unwrap();
+            text
+        };
+        assert!(get(first.port, "/assets/app.js").await.contains("console.log('v1')"));
+        assert!(get(first.port, "/dashboard/route").await.contains("<script src=\"/assets/app.js\">"));
+        assert!(get(first.port, "/missing.js").await.starts_with("HTTP/1.1 404"));
+
+        std::fs::write(project.join("dist/assets/app.js"), "console.log('v2');").unwrap();
+        let restarted = previews.restart("spa", None).await.unwrap();
+        assert_eq!(restarted.state, "running");
+        assert!(get(restarted.port, "/assets/app.js").await.contains("console.log('v2')"));
+        previews.stop("spa");
+    }
+
+    #[tokio::test]
+    async fn preview_restart_endpoint_picks_up_merged_project_root() {
+        let tmp = seeded("preview-merged-root");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        client.token = Some(client.post("/api/pair", json!({ "code": code })).await.1["token"].as_str().unwrap().to_string());
+
+        let planned = serde_json::to_value(plan(&[("a", &[])])).unwrap();
+        client.post("/api/runs", json!({ "id": "mr", "plan": planned, "yes": true })).await;
+        client.settled("mr", "done").await;
+
+        let (st_start, started) = client.post("/api/runs/mr/preview", json!({})).await;
+        assert_eq!(st_start, 202, "{started}");
+        let p1 = started["port"].as_u64().unwrap() as u16;
+        until("first preview running", || async { client.get("/api/runs/mr/preview").await.1["state"] == "running" }).await;
+
+        let (st_restart, restarted) = client.post("/api/runs/mr/preview/restart", json!({})).await;
+        assert_eq!(st_restart, 202, "{restarted}");
+        let p2 = restarted["port"].as_u64().unwrap() as u16;
+        until("restarted preview running", || async { client.get("/api/runs/mr/preview").await.1["state"] == "running" }).await;
+        assert!(fetch(p2, "/").await.is_some());
+        if p1 != p2 {
+            until("old port closed", || async { fetch(p1, "/").await.is_none() }).await;
+        }
+        client.post("/api/runs/mr/preview/stop", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn preview_proxy_rewrites_redirects_and_forwards_query_params() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = seeded("proxy-redirect");
+        std::fs::create_dir_all(tmp.0.join("app")).unwrap();
+        std::fs::write(tmp.0.join("app/index.html"), "<html><head></head><body><h1>App</h1></body></html>").unwrap();
+        git(&tmp.0, &["add", "-A"]);
+        git(&tmp.0, &["commit", "-q", "-m", "add app index"]);
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let token = client.post("/api/pair", json!({ "code": code })).await.1["token"].as_str().unwrap().to_string();
+        client.token = Some(token.clone());
+
+        let planned = serde_json::to_value(plan(&[("a", &[])])).unwrap();
+        client.post("/api/runs", json!({ "id": "redir", "plan": planned, "yes": true })).await;
+        client.settled("redir", "done").await;
+
+        let (st_start, _) = client.post("/api/runs/redir/preview", json!({})).await;
+        assert_eq!(st_start, 202);
+        until("preview running", || async { client.get("/api/runs/redir/preview").await.1["state"] == "running" }).await;
+
+        let mut stream = tokio::net::TcpStream::connect(&client.addr).await.unwrap();
+        let req = format!("GET /api/runs/redir/preview/proxy/?token={token}&view=1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", client.addr);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, _) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 307"), "expected 307 redirect, got:\n{head}");
+        let loc_line = head.lines().find(|l| l.to_ascii_lowercase().starts_with("location:")).unwrap_or("");
+        assert!(
+            loc_line.contains("/api/runs/redir/preview/proxy/app/index.html") && loc_line.contains(&format!("token={token}")),
+            "redirect Location was not rewritten cleanly: {loc_line}"
+        );
+        let loc_path = loc_line.split_once(':').unwrap().1.trim();
+        let mut follow = tokio::net::TcpStream::connect(&client.addr).await.unwrap();
+        let req2 = format!("GET {loc_path}&view=1 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", client.addr);
+        follow.write_all(req2.as_bytes()).await.unwrap();
+        let mut raw2 = String::new();
+        follow.read_to_string(&mut raw2).await.unwrap();
+        assert!(raw2.starts_with("HTTP/1.1 200") && raw2.contains("<h1>App</h1>"), "expected followed proxy response, got:\n{raw2}");
+        client.post("/api/runs/redir/preview/stop", json!({})).await;
     }
 
     #[tokio::test]
@@ -7202,7 +7350,7 @@ async fn o2_preview_design_mode_proxy_and_capture_routes_h1_to_page_worker() {
     let tmp = repo("o2-design-mode");
     std::fs::write(
         tmp.0.join("index.html"),
-        "<!doctype html><html><head><title>Demo</title></head><body><h1 data-source=\"app/a/page.ts\">Hello World</h1></body></html>",
+        "<!doctype html><html><head><title>Demo</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><h1 data-source=\"app/a/page.ts\">Hello World</h1><script src=\"/assets/app.js\"></script><script src=\"//cdn.test/x.js\"></script></body></html>",
     )
     .unwrap();
     git(&tmp.0, &["add", "index.html"]);
@@ -7274,7 +7422,7 @@ async fn o2_preview_design_mode_proxy_and_capture_routes_h1_to_page_worker() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Fetch via same-origin preview proxy with ?token=... and verify base tag + h1.
+    // Fetch via same-origin preview proxy with ?token=... and verify base tag, root-path rewriting, and h1.
     let (st_proxy, html) = call_raw(
         &addr,
         None,
@@ -7287,6 +7435,18 @@ async fn o2_preview_design_mode_proxy_and_capture_routes_h1_to_page_worker() {
     assert!(
         html.contains("<base href=\"/api/runs/r-o2/preview/proxy/\">"),
         "missing base tag in proxied html: {html}"
+    );
+    assert!(
+        html.contains("href=\"/api/runs/r-o2/preview/proxy/styles.css\""),
+        "root href was not rewritten: {html}"
+    );
+    assert!(
+        html.contains("src=\"/api/runs/r-o2/preview/proxy/assets/app.js\""),
+        "root src was not rewritten: {html}"
+    );
+    assert!(
+        html.contains("src=\"//cdn.test/x.js\""),
+        "protocol-relative src should stay untouched: {html}"
     );
     assert!(html.contains("Hello World"), "missing h1 content in proxied html: {html}");
 
@@ -10146,10 +10306,12 @@ async fn flow_preinjected_context_included_for_existing_files_and_later_wave_wit
         ) -> anyhow::Result<RunSummary> {
             self.briefs.lock().unwrap().push(task.brief.clone());
             if task.brief.contains("Build unit `store`") {
-                std::fs::write(
-                    task.cwd.join("pkg/store.py"),
-                    "from pkg.codec import encode_row\n\nclass StoreEngine:\n    def persist_row(self, row: dict) -> bytes:\n        if not row:\n            raise ValueError('empty')\n        return encode_row(row)\n",
-                )?;
+                let store_src = if task.brief.contains("imports pkg/codec.py") {
+                    "class StoreEngine:\n    def persist_row(self, row: dict) -> bytes:\n        if not row:\n            raise ValueError('empty')\n        return str(row).encode('utf-8')\n"
+                } else {
+                    "from pkg.codec import encode_row\n\nclass StoreEngine:\n    def persist_row(self, row: dict) -> bytes:\n        if not row:\n            raise ValueError('empty')\n        return encode_row(row)\n"
+                };
+                std::fs::write(task.cwd.join("pkg/store.py"), store_src)?;
             } else if task.brief.contains("Build unit `codec`") {
                 std::fs::write(
                     task.cwd.join("pkg/codec.py"),
@@ -15071,3 +15233,373 @@ async fn tb18_parked_early_integrator_waits_for_deps_before_acceptance_and_repai
         "cli CheckFailed must occur ONLY after both deps landed, followed by Passed"
     );
 }
+
+#[tokio::test]
+async fn focused_chrome_broken_image_rejects_noop_and_repairs_until_passing() {
+    if crate::runtime::chrome().is_none() {
+        eprintln!("no Chrome here; skipping");
+        return;
+    }
+    let tmp = seeded("chrome-broken-img-loop");
+    let plan = Plan {
+        kind: tm_core::ProjectKind::Web,
+        pages: vec![PagePlan {
+            id: "app".into(),
+            route: "/index.html".into(),
+            owned_glob: "*".into(),
+            brief: "Build index.html with a real loaded horse image.".into(),
+            done: "index.html renders cleanly with all images loaded.".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    // Valid 1x1 RGB PNG bytes.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    struct ChromeLoopFake {
+        calls: Arc<Mutex<Vec<String>>>,
+        turn: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl Harness for ChromeLoopFake {
+        fn id(&self) -> &'static str {
+            "antigravity"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.lock().unwrap().push(task.brief.clone());
+            let idx = self.turn.fetch_add(1, Ordering::SeqCst);
+            let page_html = |img_src: &str| {
+                format!(
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>HorseMatch</title>\
+                     <style>body{{font-family:system-ui;margin:2rem;background:#faf7f2;color:#222}}img{{width:240px;height:180px;display:block}}button{{font:inherit}}</style></head>\
+                     <body><h1>HorseMatch</h1><p>Meet horses near you with verified photography.</p>\
+                     <img src=\"{img_src}\" alt=\"Thunder\" width=\"240\" height=\"180\">\
+                     <button type=\"button\">Like</button></body></html>\n"
+                )
+            };
+            if idx == 0 {
+                // Attempt 1: initial build references a 404 image URL.
+                std::fs::write(task.cwd.join("index.html"), page_html("/missing-horse-404.jpg"))?;
+            } else if idx == 1 {
+                // Attempt 2: repair #1 makes NO file edits (must be rejected, never counted as Passed).
+            } else {
+                // Attempt 3: repair #2 provides a valid local PNG and updates index.html.
+                std::fs::write(task.cwd.join("horse.png"), PNG_1X1)?;
+                std::fs::write(task.cwd.join("index.html"), page_html("/horse.png"))?;
+            }
+            let _ = events.send(HarnessEvent::Text { text: "RELEASE page:app\n".into() }).await;
+            Ok(RunSummary { ok: true, usage: Usage::default(), cost_usd: None, denied: 0, freed: None, requests: Some(1) })
+        }
+    }
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let h: Arc<dyn Harness> = Arc::new(ChromeLoopFake {
+        calls: calls.clone(),
+        turn: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let harnesses = Harnesses { master: h.clone(), mid: h.clone(), worker: h.clone(), reviewer: h.clone(), verifier: h };
+    let mut cfg = config(&tmp.0, plan, true, 1);
+    cfg.run_id = "chrome-loop".into();
+    cfg.checks = false;
+    cfg.runtime_checks = true;
+    cfg.code_mode = false;
+    cfg.browser = true;
+
+    assert_eq!(drive(cfg, harnesses).await.unwrap(), Outcome::Finished { ok: true });
+    let seen_calls = calls.lock().unwrap().clone();
+    assert_eq!(seen_calls.len(), 3, "expected initial build + rejected noop repair + real fix: {}", seen_calls.len());
+    assert!(
+        seen_calls[1].contains("missing-horse-404.jpg"),
+        "first repair must receive the Chrome broken-image diagnostic:\n{}",
+        seen_calls[1]
+    );
+    assert!(
+        seen_calls[2].contains("The repair changed none of your files"),
+        "second repair must know its prior no-op repair was rejected:\n{}",
+        seen_calls[2]
+    );
+    let final_html = read(&tmp.0.join("index.html"));
+    assert!(final_html.contains("/horse.png") && !final_html.contains("missing-horse-404.jpg"), "{final_html}");
+}
+
+#[tokio::test]
+async fn invalid_file_path_flag_repairs_locked_non_test_file_without_crashing() {
+    let tmp = seeded("invalid-flag-key");
+    let plan = Plan {
+        kind: tm_core::ProjectKind::Cli,
+        summary: "Test invalid file-path flags".into(),
+        contracts: vec![ContractFile {
+            path: "package.json".into(),
+            content: "{\"name\":\"app\",\"scripts\":{\"test\":\"node --test tests/\"}}\n".into(),
+            phase: 0,
+        }],
+        pages: vec![PagePlan {
+            id: "core".into(),
+            owned_glob: "src/*.js".into(),
+            brief: "Implement src/app.js.".into(),
+            done: "src/app.js exists and tests pass.".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    struct InvalidFlagFake {
+        worker_calls: Mutex<Vec<String>>,
+        shared_repaired: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait]
+    impl Harness for InvalidFlagFake {
+        fn id(&self) -> &'static str {
+            "antigravity"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            if task.brief.contains("Shared files this run wrote fail") {
+                self.shared_repaired.store(true, Ordering::SeqCst);
+                std::fs::write(
+                    task.cwd.join("package.json"),
+                    "{\"name\":\"app\",\"scripts\":{\"test\":\"node --test\"}}\n",
+                )?;
+                let _ = events.send(HarnessEvent::Text { text: "fixed package.json".into() }).await;
+            } else {
+                let n = {
+                    let mut log = self.worker_calls.lock().unwrap();
+                    log.push(task.brief.clone());
+                    log.len()
+                };
+                if n == 1 {
+                    let _ = events
+                        .send(HarnessEvent::Text {
+                            text: r#"{"flag":{"key":"package.json","issue":"test script points to bare directory"}}"#.into(),
+                        })
+                        .await;
+                } else {
+                    std::fs::create_dir_all(task.cwd.join("src"))?;
+                    std::fs::write(task.cwd.join("src/app.js"), "export const ok = true;\n")?;
+                    let _ = events.send(HarnessEvent::Text { text: "RELEASE unit:core\n".into() }).await;
+                }
+            }
+            Ok(RunSummary { ok: true, usage: Usage::default(), cost_usd: None, denied: 0, freed: None, requests: Some(1) })
+        }
+    }
+
+    let h = Arc::new(InvalidFlagFake {
+        worker_calls: Mutex::new(Vec::new()),
+        shared_repaired: std::sync::atomic::AtomicBool::new(false),
+    });
+    let h_dyn: Arc<dyn Harness> = h.clone();
+    let harnesses = Harnesses {
+        master: h_dyn.clone(),
+        mid: h_dyn.clone(),
+        worker: h_dyn.clone(),
+        reviewer: h_dyn.clone(),
+        verifier: h_dyn,
+    };
+    let mut cfg = config(&tmp.0, plan, true, 1);
+    cfg.run_id = "invalid-flag-1".into();
+    cfg.checks = false;
+    cfg.runtime_checks = false;
+    cfg.code_mode = false;
+    cfg.browser = false;
+
+    assert_eq!(drive(cfg, harnesses).await.unwrap(), Outcome::Finished { ok: true });
+    assert!(h.shared_repaired.load(Ordering::SeqCst), "expected Master repair_shared on locked package.json");
+    assert!(
+        read(&tmp.0.join("package.json")).contains("\"node --test\""),
+        "locked package.json must be fixed by Master"
+    );
+    let calls = h.worker_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "expected flag attempt + follow-up build attempt: {calls:#?}");
+    assert!(calls[1].contains("Locked shared file `package.json`"), "{}", calls[1]);
+}
+
+#[tokio::test]
+async fn persistent_ui_audit_finding_keeps_failing_until_fixed() {
+    if crate::runtime::chrome().is_none() {
+        eprintln!("no Chrome or Chromium installed; skipping");
+        return;
+    }
+    let tmp = seeded("no-ui-waiver");
+    let plan = Plan {
+        kind: tm_core::ProjectKind::Web,
+        summary: "Loop repairs on persistent UI audit defect without waiving after 1 attempt".into(),
+        pages: vec![PagePlan {
+            id: "app".into(),
+            owned_glob: "{index.html}".into(),
+            route: "/".into(),
+            brief: "Create accessible index.html with descriptive button label and heading.".into(),
+            done: "Page passes UI audit cleanly.".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    struct PersistentUiBugFake {
+        turn: AtomicUsize,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Harness for PersistentUiBugFake {
+        fn id(&self) -> &'static str {
+            "antigravity"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.lock().unwrap().push(task.brief.clone());
+            let idx = self.turn.fetch_add(1, Ordering::SeqCst);
+            if idx < 2 {
+                // Attempt 0 (build) and Attempt 1 (first repair) include visible text (so NOT
+                // BLANK_PAGE), omit an accessible <h1>, and render an unlabelled <button>,
+                // triggering non-CRITICAL UI audit checks ([h1], [label]).
+                std::fs::write(
+                    task.cwd.join("index.html"),
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shop</title>\
+                     <style>body{font-family:system-ui;margin:2rem;color:#222}button{font:inherit}</style></head>\
+                     <body><main><p>Browse the catalog below.</p><button type=\"button\"></button></main></body></html>\n",
+                )?;
+            } else {
+                // Attempt 2 (second repair) fixes BOTH the heading and the button label.
+                std::fs::write(
+                    task.cwd.join("index.html"),
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Shop</title>\
+                     <style>body{font-family:system-ui;margin:2rem;color:#222}button{font:inherit}</style></head>\
+                     <body><main><h1>Shop Catalog</h1><p>Browse items below.</p><button type=\"button\">Add Item</button></main></body></html>\n",
+                )?;
+            }
+            let _ = events.send(HarnessEvent::Text { text: "RELEASE page:app\n".into() }).await;
+            Ok(RunSummary { ok: true, usage: Usage::default(), cost_usd: None, denied: 0, freed: None, requests: Some(1) })
+        }
+    }
+
+    let h = Arc::new(PersistentUiBugFake {
+        turn: AtomicUsize::new(0),
+        calls: Mutex::new(Vec::new()),
+    });
+    let h_dyn: Arc<dyn Harness> = h.clone();
+    let harnesses = Harnesses {
+        master: h_dyn.clone(),
+        mid: h_dyn.clone(),
+        worker: h_dyn.clone(),
+        reviewer: h_dyn.clone(),
+        verifier: h_dyn,
+    };
+    let mut cfg = config(&tmp.0, plan, true, 1);
+    cfg.run_id = "no-ui-waiver-1".into();
+    cfg.checks = false;
+    cfg.runtime_checks = true;
+    cfg.code_mode = false;
+    cfg.browser = true;
+
+    assert_eq!(drive(cfg, harnesses).await.unwrap(), Outcome::Finished { ok: true });
+    let calls = h.calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        3,
+        "must not waive non-critical UI audit finding after 1 repair; expected build + 2 repairs: {calls:#?}"
+    );
+    assert!(read(&tmp.0.join("index.html")).contains("Add Item"));
+}
+
+#[tokio::test]
+async fn rsi_endpoints_scrub_secrets_and_enforce_explicit_consent() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_raw(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let body = body.map(|v| v.to_string()).unwrap_or_default();
+        let auth = token.map(|t| format!("authorization: Bearer {t}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{auth}\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, body.to_string())
+    }
+
+    let tmp = repo("rsi-http");
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let opts = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(opts).await.unwrap();
+    let addr = server
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let (_, paired_raw) =
+        call_raw(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let paired: serde_json::Value = serde_json::from_str(&paired_raw).unwrap();
+    let token = paired["token"].as_str().unwrap().to_string();
+
+    // 1. Draft endpoint returns a redacted preview and clickable pre-filled URL.
+    let (st_draft, raw_draft) = call_raw(
+        &addr,
+        Some(&token),
+        "POST",
+        "/api/rsi/draft",
+        Some(serde_json::json!({
+            "kind": "run",
+            "error": "agent failed with bearer sk-testsecret987654321"
+        })),
+    )
+    .await;
+    assert_eq!(st_draft, 200, "draft failed: {raw_draft}");
+    let draft: serde_json::Value = serde_json::from_str(&raw_draft).unwrap();
+    assert_eq!(draft["repo"], "narensen/Taskmaster");
+    assert_eq!(draft["ask_on_error"], true);
+    assert!(!raw_draft.contains("sk-testsecret987654321"), "secret leaked in draft: {raw_draft}");
+    assert!(
+        draft["github_url"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("https://github.com/narensen/Taskmaster/issues/new?"))
+    );
+
+    // 2. Report endpoint must refuse submission when consent is false or omitted.
+    let (st_no_consent, raw_no_consent) = call_raw(
+        &addr,
+        Some(&token),
+        "POST",
+        "/api/rsi/report",
+        Some(serde_json::json!({
+            "repo": "narensen/Taskmaster",
+            "title": "Test bug",
+            "body": "Test details",
+            "consent": false
+        })),
+    )
+    .await;
+    assert_eq!(st_no_consent, 400, "expected 400 without consent: {raw_no_consent}");
+    assert!(raw_no_consent.contains("consent"), "{raw_no_consent}");
+}
+
+

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! GET  /api/connect               how this daemon can be reached: one route per address
-//! POST /api/connect/network       {open} listen on the local network too, or stop
+//! POST /api/connect/network       {mode?, open?} listen on LAN, Tailscale, or local only
 //! POST /api/pairing               {label?, kind?, ttl_secs?} -> a one-time code and a link per route
 //! GET  /api/devices               paired devices, with the caller marked `current`
 //! POST /api/devices/{id}/rename   {label}
@@ -123,7 +123,9 @@ pub fn routes(bind: SocketAddr, lan: Option<Ipv4Addr>, tailscale: Option<Ipv4Add
 async fn current_routes(app: &App) -> (Vec<Route>, Value) {
     let bind = app.addr;
     let wide = bind.ip().is_unspecified();
-    let tailnet_bound = matches!(bind.ip(), IpAddr::V4(ip) if super::is_tailscale(ip));
+    let net_addr = app.network.lock().unwrap().as_ref().map(|(addr, _)| *addr);
+    let tailnet_bound = matches!(bind.ip(), IpAddr::V4(ip) if super::is_tailscale(ip))
+        || matches!(net_addr.map(|a| a.ip()), Some(IpAddr::V4(ip)) if super::is_tailscale(ip));
     let (ts_ip, ts_dns) = if wide || tailnet_bound {
         tokio::task::spawn_blocking(tailscale_identity).await.unwrap_or((None, None))
     } else {
@@ -131,7 +133,7 @@ async fn current_routes(app: &App) -> (Vec<Route>, Value) {
     };
     let lan = if wide { lan_ipv4() } else { None };
     let mut routes = routes(bind, lan, ts_ip);
-    if let Some(net_addr) = app.network.lock().unwrap().as_ref().map(|(addr, _)| *addr) {
+    if let Some(net_addr) = net_addr {
         let url = url_for(net_addr.ip(), net_addr.port());
         if !routes.iter().any(|route| route.url == url) {
             routes.push(Route {
@@ -142,7 +144,14 @@ async fn current_routes(app: &App) -> (Vec<Route>, Value) {
         }
     }
     if let (Some(dns), true) = (&ts_dns, wide || tailnet_bound) {
-        routes.push(Route { kind: "tailscale", address: format!("{dns}:{}", bind.port()), url: format!("http://{dns}:{}/", bind.port()) });
+        let port = net_addr
+            .filter(|a| matches!(a.ip(), IpAddr::V4(ip) if super::is_tailscale(ip)))
+            .map(|a| a.port())
+            .unwrap_or_else(|| bind.port());
+        let url = format!("http://{dns}:{port}/");
+        if !routes.iter().any(|route| route.url == url) {
+            routes.push(Route { kind: "tailscale", address: format!("{dns}:{port}"), url });
+        }
     }
     let tailscale = json!({ "running": ts_ip.is_some(), "ip": ts_ip.map(|ip| ip.to_string()), "dns": ts_dns });
     (routes, tailscale)
@@ -159,50 +168,75 @@ pub(super) async fn phone_base(app: &App) -> String {
         .unwrap_or_else(|| url_for(app.addr.ip(), app.addr.port()))
 }
 
+fn addr_is_tailscale(addr: SocketAddr) -> bool {
+    matches!(addr.ip(), IpAddr::V4(ip) if super::is_tailscale(ip))
+}
+
 impl App {
-    /// Open a second listener on this computer's local-network IPv4 address so devices on
-    /// the same Wi-Fi can pair without restarting the daemon.
-    pub(super) async fn open_network(&self) -> anyhow::Result<SocketAddr> {
-        if !self.addr.ip().is_loopback() {
+    /// Open a secondary listener on this computer's LAN (`"lan"`) or Tailscale (`"tailscale"`)
+    /// IPv4 address so phones and other machines can connect without restarting the daemon.
+    pub(super) async fn open_network_mode(&self, mode: &str) -> anyhow::Result<SocketAddr> {
+        if self.addr.ip().is_unspecified() {
             return Ok(self.addr);
         }
-        if let Some((addr, _)) = self.network.lock().unwrap().as_ref() {
-            return Ok(*addr);
+        if mode == "tailscale" && addr_is_tailscale(self.addr) {
+            self.close_network();
+            return Ok(self.addr);
+        }
+        if mode == "lan" && !self.addr.ip().is_loopback() && !addr_is_tailscale(self.addr) {
+            self.close_network();
+            return Ok(self.addr);
+        }
+        if let Some((existing, _)) = self.network.lock().unwrap().as_ref() {
+            let matches_mode = match mode {
+                "tailscale" => addr_is_tailscale(*existing),
+                _ => !addr_is_tailscale(*existing),
+            };
+            if matches_mode {
+                return Ok(*existing);
+            }
         }
         let Some(router) = self.router.get().cloned() else {
             bail!("the server is not ready yet");
         };
-        let Some(ip) = lan_ipv4() else {
-            bail!("this computer has no local-network address");
+        let ip = match mode {
+            "tailscale" => tokio::task::spawn_blocking(super::tailscale_ipv4)
+                .await
+                .context("failed to check tailscale")??,
+            "lan" => lan_ipv4().context("this computer has no local-network address")?,
+            other => bail!("unknown network mode `{other}`"),
         };
+        let label = if mode == "tailscale" { "tailscale" } else { "local network" };
         let target = SocketAddr::from((IpAddr::V4(ip), self.addr.port()));
         let listener = match TcpListener::bind(target).await {
             Ok(listener) => listener,
             Err(_) => TcpListener::bind(SocketAddr::from((IpAddr::V4(ip), 0)))
                 .await
-                .with_context(|| format!("cannot bind local network address {ip}"))?,
+                .with_context(|| format!("cannot bind {label} address {ip}"))?,
         };
-        let bound = listener.local_addr().context("the local-network listener has no address")?;
+        let bound = listener.local_addr().with_context(|| format!("the {label} listener has no address"))?;
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
-        {
+        let replaced = {
             let mut slot = self.network.lock().unwrap();
-            if let Some((existing, _)) = slot.as_ref() {
-                task.abort();
-                return Ok(*existing);
-            }
+            let prev = slot.take();
             *slot = Some((bound, task));
+            prev
+        };
+        if let Some((old_addr, old_task)) = replaced {
+            old_task.abort();
+            crate::log::note(&format!("closed previous network listener at {}", url_for(old_addr.ip(), old_addr.port())));
         }
-        crate::log::note(&format!("opened local network at {}", url_for(bound.ip(), bound.port())));
+        crate::log::note(&format!("opened {label} at {}", url_for(bound.ip(), bound.port())));
         Ok(bound)
     }
 
-    /// Stop the secondary local-network listener, if one was opened from Connect.
+    /// Stop the secondary network listener, if one was opened from Connect.
     pub(super) fn close_network(&self) -> bool {
         if let Some((addr, task)) = self.network.lock().unwrap().take() {
             task.abort();
-            crate::log::note(&format!("closed local network at {}", url_for(addr.ip(), addr.port())));
+            crate::log::note(&format!("closed network listener at {}", url_for(addr.ip(), addr.port())));
             true
         } else {
             false
@@ -217,11 +251,23 @@ fn route_json(route: &Route) -> Value {
 pub async fn overview(State(app): State<Arc<App>>) -> Reply {
     let (routes, tailscale) = current_routes(&app).await;
     let only_here = routes.iter().all(|route| route.kind == "this-computer");
+    let net_addr = app.network.lock().unwrap().as_ref().map(|(addr, _)| *addr);
+    let network_mode = if app.addr.ip().is_unspecified() {
+        "all"
+    } else if addr_is_tailscale(app.addr) || net_addr.is_some_and(addr_is_tailscale) {
+        "tailscale"
+    } else if net_addr.is_some() || !only_here {
+        "lan"
+    } else {
+        "local"
+    };
     let base = routes.first().map(|route| route.url.clone()).unwrap_or_default();
     ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "bind": app.addr.to_string(),
         "only_this_computer": only_here,
+        "network_mode": network_mode,
+        "can_disconnect": net_addr.is_some(),
         "routes": routes.iter().map(route_json).collect::<Vec<_>>(),
         "tailscale": tailscale,
         "mcp_url": format!("{base}mcp"),
@@ -230,28 +276,51 @@ pub async fn overview(State(app): State<Arc<App>>) -> Reply {
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct NetworkBody {
-    open: bool,
+    open: Option<bool>,
+    mode: Option<String>,
 }
 
-/// `POST /api/connect/network`: open or close the secondary local-network listener and
-/// remember the choice in settings.
+/// `POST /api/connect/network`: open or switch the secondary LAN/Tailscale listener, or close
+/// back to this computer only, and remember the choice in settings.
 pub async fn set_network(State(app): State<Arc<App>>, Json(body): Json<NetworkBody>) -> Reply {
-    if body.open {
-        app.open_network().await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-        super::desk::save_setting(&app.project(), "connect", json!({ "network": true }))
-            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-    } else {
-        if app.addr.ip().is_unspecified() {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "this daemon was started on the local network; restart without --lan to close it",
-            ));
+    let action = match body.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        Some("lan") => "lan",
+        Some("tailscale") => "tailscale",
+        Some("local" | "off" | "none") => "local",
+        Some(other) => return Err(fail(StatusCode::BAD_REQUEST, format!("unknown network mode `{other}`"))),
+        None => match body.open {
+            Some(true) => "lan",
+            Some(false) => "local",
+            None => return Err(fail(StatusCode::BAD_REQUEST, "specify `mode` (`lan`, `tailscale`, or `local`) or `open`")),
+        },
+    };
+    match action {
+        "lan" | "tailscale" => {
+            app.open_network_mode(action).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+            super::desk::save_setting(&app.project(), "connect", json!({ "network": true, "mode": action }))
+                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
         }
-        app.close_network();
-        super::desk::save_setting(&app.project(), "connect", json!({ "network": false }))
-            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+        _ => {
+            let had_secondary = app.close_network();
+            if !app.addr.ip().is_loopback() && !had_secondary {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "this daemon was started on the network; restart without --lan or --tailscale to close it",
+                ));
+            }
+            let persist_mode = if app.addr.ip().is_loopback() {
+                "local"
+            } else if addr_is_tailscale(app.addr) {
+                "tailscale"
+            } else {
+                "lan"
+            };
+            super::desk::save_setting(&app.project(), "connect", json!({ "network": false, "mode": persist_mode }))
+                .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+        }
     }
     overview(State(app)).await
 }

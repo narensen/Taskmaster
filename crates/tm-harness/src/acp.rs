@@ -1293,7 +1293,9 @@ fn permission_request(tool_call: &Value) -> PermissionRequest {
 
 /// Taskmaster's browser tools, however the harness prefixes their names.
 pub fn is_browser_tool(name: &str) -> bool {
-    ["browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_console"].iter().any(|tool| name.ends_with(tool))
+    ["browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_console", "browser_audit"]
+        .iter()
+        .any(|tool| name.ends_with(tool))
 }
 
 /// Pick the one-off allow or reject option; never a standing "always" grant.

@@ -528,6 +528,18 @@ pub fn prepend_pythonpath(env: &mut Vec<(String, String)>, tree: &Path) {
     }
 }
 
+pub(crate) fn python_has_ensurepip(python: &str) -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::process::Command::new(python)
+            .args(["-c", "import ensurepip"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
 /// How a Python project's tests are run, in its own runner where it has one, in `venv`.
 fn python_steps(tree: &Path, venv: &Path) -> Vec<Step> {
     let pyproject = std::fs::read_to_string(tree.join("pyproject.toml")).unwrap_or_default();
@@ -560,10 +572,17 @@ fn python_steps(tree: &Path, venv: &Path) -> Vec<Step> {
         step.setup = true;
         step
     };
+    let has_ensurepip = python_has_ensurepip(python);
     // Never recreate an existing venv over a working `bin/python`: only create it when missing.
     if !python_bin.is_file() {
         // System packages stay visible underneath, so a machine with no network still has pytest.
-        out.push(setup(Step::new("setup", python, &["-m", "venv", "--system-site-packages", &venv.display().to_string()])));
+        let venv_str = venv.display().to_string();
+        let venv_args: &[&str] = if has_ensurepip {
+            &["-m", "venv", "--system-site-packages", &venv_str]
+        } else {
+            &["-m", "venv", "--without-pip", "--system-site-packages", &venv_str]
+        };
+        out.push(setup(Step::new("setup", python, venv_args)));
     }
     let venv_python = python_bin.display().to_string();
     let py_info = parse_pyproject_dep_info(&pyproject);
@@ -1353,7 +1372,7 @@ fn has_server_backend(tree: &Path) -> bool {
 }
 
 /// A built static SPA output directory (`dist/` or `build/`), when there is no backend server.
-fn built_spa_dir(tree: &Path) -> Option<PathBuf> {
+pub(crate) fn built_spa_dir(tree: &Path) -> Option<PathBuf> {
     if has_server_backend(tree) {
         return None;
     }
@@ -1708,7 +1727,7 @@ const DOM_HEALTH_JS: &str = r#"(async () => {
   return issues;
 })()"#;
 
-async fn dom_health_issues(browser: &mut Browser, session: &str) -> Vec<String> {
+pub(crate) async fn dom_health_issues(browser: &mut Browser, session: &str) -> Vec<String> {
     let Ok(out) = browser
         .call("Runtime.evaluate", json!({ "expression": DOM_HEALTH_JS, "returnByValue": true, "awaitPromise": true }), Some(session))
         .await
@@ -1721,6 +1740,44 @@ async fn dom_health_issues(browser: &mut Browser, session: &str) -> Vec<String> 
         .flatten()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect()
+}
+
+/// Resolve every planned UI `(page, route)` for a static site (`start` is e.g. `index.html` or
+/// `app/index.html`) so secondary pages (`/history`, `/settings.html`, ...) are visited too
+/// rather than discarded after the first route.
+fn resolve_static_routes(tree: &Path, start: &str, routes: &[(PageId, String)]) -> Vec<(PageId, String)> {
+    let start_prefix = Path::new(start)
+        .parent()
+        .and_then(|p| (!p.as_os_str().is_empty()).then(|| p.to_string_lossy().into_owned()));
+    let mut out = Vec::with_capacity(routes.len());
+    for (idx, (page, raw)) in routes.iter().enumerate() {
+        let trimmed = raw.trim();
+        let path = if trimmed.is_empty() || trimmed == "/" {
+            format!("/{start}")
+        } else {
+            let norm = if trimmed.starts_with('/') { trimmed.to_string() } else { format!("/{trimmed}") };
+            let rel = norm.trim_start_matches('/');
+            let mut candidates = vec![
+                format!("/{}.html", rel.trim_end_matches('/')),
+                format!("/{}/index.html", rel.trim_end_matches('/')),
+                norm.clone(),
+            ];
+            if let Some(prefix) = &start_prefix {
+                candidates.push(format!("/{prefix}/{}.html", rel.trim_end_matches('/')));
+                candidates.push(format!("/{prefix}/{}/index.html", rel.trim_end_matches('/')));
+                candidates.push(format!("/{prefix}/{rel}"));
+            }
+            if let Some(found) = candidates.into_iter().find(|c| crate::static_site::resolve(tree, c).is_some()) {
+                found
+            } else if idx == 0 {
+                format!("/{start}")
+            } else {
+                norm
+            }
+        };
+        out.push((page.clone(), path));
+    }
+    out
 }
 
 /// Open each page in Chrome. `None` when the project is not a browsable web app, or there
@@ -1775,9 +1832,8 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         },
     };
     let mut browser = Browser::launch(&chrome).await?;
-    // A static site has no routes of its own: its start page stands for the first page.
     let static_routes: Vec<(PageId, String)> = match static_start {
-        Some(start) => routes.first().map(|(page, _)| (page.clone(), format!("/{start}"))).into_iter().collect(),
+        Some(start) => resolve_static_routes(tree, start, routes),
         None => Vec::new(),
     };
     let routes = if static_start.is_some() { &static_routes[..] } else { routes };
@@ -1827,7 +1883,14 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         if doc_ok && !dynamic_404 {
             match tokio::time::timeout(AUDIT_TIMEOUT, crate::audit::audit(&mut browser, &session)).await {
                 Ok(Ok(audit)) => {
-                    browsed.audits.insert(page.clone(), audit);
+                    let entry = browsed.audits.entry(page.clone()).or_default();
+                    entry.probed |= audit.probed;
+                    entry.stored |= audit.stored;
+                    for f in audit.found {
+                        if !entry.found.contains(&f) {
+                            entry.found.push(f);
+                        }
+                    }
                 }
                 Ok(Err(err)) => browsed.notes.push(format!("the UI checks of {path} did not finish: {err:#}")),
                 Err(_) => browsed.notes.push(format!("the UI checks of {path} took longer than {} seconds", AUDIT_TIMEOUT.as_secs())),
@@ -1835,7 +1898,11 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         }
         if !found.is_empty() {
             let text = found.iter().map(|p| format!("In the browser at {path}: {p}")).collect::<Vec<_>>().join("\n");
-            browsed.pages.insert(page.clone(), text);
+            let entry = browsed.pages.entry(page.clone()).or_default();
+            if !entry.is_empty() {
+                entry.push('\n');
+            }
+            entry.push_str(&text);
         }
         let _ = browser.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
     }
@@ -2070,7 +2137,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         let venv = dir.join("venv");
-        let mut mk_args = vec!["-m", "venv"];
+        let mut mk_args = vec!["-m", "venv", "--without-pip"];
         if !system_has_pytest {
             mk_args.push("--system-site-packages");
         }
@@ -2594,6 +2661,34 @@ if __name__ == '__main__':\n\
             let found = steps(&dir, &venv);
             assert_eq!(found.iter().map(|s| s.line()).collect::<Vec<_>>(), vec!["npm run test"]);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_static_routes_maps_multipage_html_files() {
+        let dir = std::env::temp_dir().join(format!("tm-static-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app/sub")).unwrap();
+        std::fs::write(dir.join("app/index.html"), "<html><body>home</body></html>").unwrap();
+        std::fs::write(dir.join("app/history.html"), "<html><body>history</body></html>").unwrap();
+        std::fs::write(dir.join("app/sub/index.html"), "<html><body>sub</body></html>").unwrap();
+
+        let routes = vec![
+            ("home".into(), "/".into()),
+            ("history".into(), "/history".into()),
+            ("sub".into(), "/sub".into()),
+            ("missing".into(), "/missing".into()),
+        ];
+        let resolved = resolve_static_routes(&dir, "app/index.html", &routes);
+        assert_eq!(
+            resolved,
+            vec![
+                ("home".into(), "/app/index.html".into()),
+                ("history".into(), "/app/history.html".into()),
+                ("sub".into(), "/app/sub/index.html".into()),
+                ("missing".into(), "/missing".into()),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

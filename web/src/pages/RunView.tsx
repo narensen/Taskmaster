@@ -3,9 +3,9 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowDown, Check, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Network, PanelRight, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertCircle, ArrowDown, Check, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
-import { api, type DiffStats, type PreviewCapture, type ReviewJob, type RunDetail } from "../api";
+import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
 import { takeAttachments } from "../App";
 import { setRunContext } from "../commands";
 import { CancelControl, type ActiveWorkerItem } from "../components/CancelControl";
@@ -32,6 +32,7 @@ import { PastTurn } from "../run/Turns";
 import { SwitchProviders } from "../run/SwitchProviders";
 import { ModePicker, useRunMode, type PickMode } from "../components/ModePicker";
 import { GoalStatus, permissionLabel } from "../components/RunOptions";
+import { RsiPrompt } from "../components/RsiPrompt";
 import { BrowserTab, TerminalTab } from "../run/Tabs";
 import { useToolApprovals } from "../run/ToolApprovals";
 import { WebSources } from "../run/WebSources";
@@ -197,9 +198,14 @@ function ReviewAsk({ id, started }: { id: string; started: number }) {
         </span>
       )}
       {job?.status === "failed" && (
-        <p className="flow-fail" data-testid="review-error">
-          Review failed: {job.error}
-        </p>
+        <>
+          <p className="flow-fail" data-testid="review-error">
+            Review failed: {job.error}
+          </p>
+          {job.error !== "cancelled" && (
+            <RsiPrompt kind="review" review={job.id} error={job.error} compact />
+          )}
+        </>
       )}
       {job?.status === "done" && (
         <div data-testid="review-result">
@@ -222,7 +228,7 @@ function ReviewAsk({ id, started }: { id: string; started: number }) {
   );
 }
 
-function EndLine({ detail, onDiff, onRetry }: { detail: RunDetail; onDiff: () => void; onRetry: () => void }) {
+function EndLine({ detail, onDiff, onPreview, onRetry }: { detail: RunDetail; onDiff: () => void; onPreview: () => void; onRetry: () => void }) {
   const ok = detail.phase === "done";
   const passed = detail.pages.filter((p) => p.state === "passed").length;
   const word = detail.cancelled ? "Cancelled" : ok ? (detail.merged && detail.merge_commit ? `Merged into ${detail.base || "the project"}` : "Done") : "Failed";
@@ -243,10 +249,16 @@ function EndLine({ detail, onDiff, onRetry }: { detail: RunDetail; onDiff: () =>
           </p>
         )
       )}
+      {detail.phase === "failed" && !detail.cancelled && !detail.limit && (
+        <RsiPrompt kind="run" run={detail.id} error={detail.error ?? undefined} compact />
+      )}
       <p className="flow-life">
         {detail.pages.map((p) => `${p.id} ${p.state}`).join("  ·  ")}
       </p>
       <div className="flow-actions">
+        <button type="button" className="primary small" data-testid="done-preview" onClick={onPreview}>
+          <MonitorPlay size={13} aria-hidden /> Preview app
+        </button>
         <button type="button" className="small" onClick={onDiff}>
           View diff
         </button>
@@ -550,6 +562,22 @@ export function RunView({ id }: { id: string }) {
     },
     [narrow, setTab],
   );
+  const [previewLaunch, setPreviewLaunch] = useState(0);
+  const [previewRoute, setPreviewRoute] = useState("/");
+  const [previewView, setPreviewView] = useState<PreviewView | null>(null);
+  useEffect(() => {
+    setPreviewLaunch(0);
+    setPreviewRoute("/");
+    setPreviewView(null);
+  }, [id]);
+  const openLivePreview = useCallback(
+    (route?: string) => {
+      if (route) setPreviewRoute(route);
+      setPreviewLaunch((n) => n + 1);
+      openTab("preview");
+    },
+    [openTab],
+  );
 
   const approveNow = useCallback(async () => {
     await api.approve(id).catch((err) => toast(err.message));
@@ -814,8 +842,23 @@ export function RunView({ id }: { id: string }) {
         {panelReady && tab === "diff" && <DiffTab run={id} detail={detail} request={diffRequest} />}
         {panelReady && tab === "preview" && (
           <div className="preview-stack">
-            <LivePreview id={id} detail={detail} onCapture={handleDesignCapture} />
-            <BrowserTab run={id} detail={detail} entries={entries} />
+            <LivePreview
+              id={id}
+              detail={detail}
+              onCapture={handleDesignCapture}
+              autoStartNonce={previewLaunch}
+              route={previewRoute}
+              onRouteChange={setPreviewRoute}
+              onStatusChange={setPreviewView}
+            />
+            <BrowserTab
+              run={id}
+              detail={detail}
+              entries={entries}
+              liveRunning={previewView?.state === "running"}
+              activeRoute={previewRoute}
+              onSelectRoute={(route) => openLivePreview(route)}
+            />
           </div>
         )}
         {panelReady && tab === "terminal" && <TerminalTab run={id} entries={entries} project={settings.data?.project ?? ""} onRan={() => void data.catchUp()} />}
@@ -939,6 +982,17 @@ export function RunView({ id }: { id: string }) {
             </button>
           )}
           {pr && <ExternalLink href={pr}>pull request</ExternalLink>}
+          <button
+            type="button"
+            className={`small preview-open-btn ${previewView?.state === "running" ? "is-live" : ""}`}
+            data-testid="open-preview"
+            title="Start and open live app preview"
+            onClick={() => openLivePreview()}
+          >
+            {previewView?.state === "running" && <span className="preview-live-dot" aria-hidden />}
+            <MonitorPlay size={13} strokeWidth={1.8} aria-hidden />
+            <span>Preview</span>
+          </button>
           <button
             type="button"
             className="ghost small icon-btn"
@@ -1185,7 +1239,7 @@ export function RunView({ id }: { id: string }) {
                 </p>
               )
             )}
-            {settled && <EndLine detail={detail} onDiff={() => setLens("review")} onRetry={() => { void data.reload(); data.refollow(); }} />}
+            {settled && <EndLine detail={detail} onDiff={() => setLens("review")} onPreview={() => openLivePreview()} onRetry={() => { void data.reload(); data.refollow(); }} />}
             {settled && detail.branch && <ReviewAsk id={id} started={reviewStarted} />}
 
             {(pending.length > 0 || delivered.length > 0) && (

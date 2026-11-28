@@ -71,12 +71,12 @@ export function SelectMenu<V extends string = string>({
           data-testid={testId}
           data-value={value}
         >
-          {icon && <span className="select-ico" aria-hidden>{icon}</span>}
-          <span className="select-label clip">
-            {prefix ? <span className="select-prefix">{prefix}</span> : null}
-            {display}
+          {icon && <span className="select-trigger-ico" aria-hidden>{icon}</span>}
+          <span className="select-trigger-val">
+            {prefix ? <span className="select-trigger-prefix">{prefix}</span> : null}
+            <span className="clip">{display}</span>
           </span>
-          <ChevronDown size={12} className="select-chev" aria-hidden />
+          <ChevronDown size={12} className="select-trigger-chev" aria-hidden />
         </button>
       </Popover.Trigger>
       {open && (
@@ -91,31 +91,33 @@ export function SelectMenu<V extends string = string>({
             hideWhenDetached
           >
             <div className="pop select-pop" role="listbox" aria-label={ariaLabel} onKeyDown={(e) => rove(e)}>
-              {options.map((opt) => {
-                const selected = opt.value === value;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="option"
-                    data-rove
-                    data-value={opt.value}
-                    aria-selected={selected}
-                    disabled={opt.disabled}
-                    className={`pop-item ${selected ? "on" : ""}`}
-                    onClick={() => {
-                      onChange(opt.value);
-                      setOpen(false);
-                    }}
-                  >
-                    <span className="grow clip">
-                      {opt.label}
-                      {opt.note && <span className="pop-note"> · {opt.note}</span>}
-                    </span>
-                    {selected && <Check size={13} aria-hidden />}
-                  </button>
-                );
-              })}
+              <div className="select-list">
+                {options.map((opt) => {
+                  const selected = opt.value === value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="option"
+                      data-rove
+                      data-value={opt.value}
+                      aria-selected={selected}
+                      disabled={opt.disabled}
+                      className={`pop-item select-item ${selected ? "on" : ""}`}
+                      onClick={() => {
+                        onChange(opt.value);
+                        setOpen(false);
+                      }}
+                    >
+                      <span className="select-item-text">
+                        <span className="select-item-label">{opt.label}</span>
+                        {opt.note && <span className="select-item-hint">{opt.note}</span>}
+                      </span>
+                      {selected && <Check size={13} className="select-item-check" aria-hidden />}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </Popover.Content>
         </Popover.Portal>

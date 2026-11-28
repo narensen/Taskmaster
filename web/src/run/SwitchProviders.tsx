@@ -40,7 +40,16 @@ export function SwitchProviders({ id, detail, onSwitched }: { id: string; detail
         </button>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content className="run-opt-layer" side="top" align="start" sideOffset={6} collisionPadding={12}>
+        <Popover.Content
+          className="run-opt-layer"
+          side="top"
+          align="start"
+          sideOffset={6}
+          collisionPadding={12}
+          onInteractOutside={(e) => {
+            if ((e.target as HTMLElement | null)?.closest(".prov-pop")) e.preventDefault();
+          }}
+        >
           <div className="pop run-opt-pop switch-pop" role="dialog" aria-label="Switch providers" data-testid="switch-popover">
             <p className="run-opt-desc">The next turn uses the new provider. It cannot pick up the old one's session, so it starts from a handoff.</p>
             {seats.map((seat) => {

@@ -753,6 +753,8 @@ export interface DaemonSettings {
   settle?: { after_merge_mins: number; idle_days: number };
   /** Features still being tried, each off by default. */
   labs?: { suggest_next: boolean };
+  /** True RSI: ask before pulling a redacted GitHub issue on errors. */
+  rsi?: { ask_on_error: boolean; repo: string };
 }
 
 export type ApprovalMode = "always" | "risky" | "never";
@@ -944,6 +946,10 @@ export interface ConnectView {
   bind: string;
   /** Only this computer can reach the daemon: it listens on loopback. */
   only_this_computer: boolean;
+  /** Current network exposure mode. */
+  network_mode?: "local" | "lan" | "tailscale" | "all";
+  /** True when a secondary listener opened from Connect can be closed without restarting. */
+  can_disconnect?: boolean;
   routes: ConnectRoute[];
   tailscale: { running: boolean; ip: string | null; dns: string | null };
   mcp_url: string;
@@ -1001,7 +1007,7 @@ export async function pairAt(link: string, label: string): Promise<{ url: string
       body: JSON.stringify({ code: parsed.code, label, kind: "machine" }),
     });
   } catch {
-    throw new Error(`Cannot reach ${parsed.base}. Is it on this network, and listening there (tm-daemon serve --lan)?`);
+    throw new Error(`Cannot reach ${parsed.base}. Is it on this network, and is LAN connect or Tailscale connect enabled there?`);
   }
   const body = (await response.json().catch(() => null)) as { token?: string; error?: string } | null;
   if (!response.ok || !body?.token) throw new Error(body?.error ?? "That link was refused: it may be used or expired. Ask for a new one.");
@@ -1420,6 +1426,7 @@ export const api = {
   health: () => call<Health>("GET", "/api/health"),
   pair: (code: string, label?: string, kind?: DeviceKind) => call<{ token: string }>("POST", "/api/pair", { code, label: label ?? "", kind: kind ?? "" }),
   connect: () => call<ConnectView>("GET", "/api/connect"),
+  setConnectNetwork: (mode: "local" | "lan" | "tailscale") => call<ConnectView>("POST", "/api/connect/network", { mode }),
   createPairing: (body: { label?: string; kind?: DeviceKind; ttl_secs?: number }) => call<PairingOffer>("POST", "/api/pairing", body),
   devices: () => call<{ devices: Device[] }>("GET", "/api/devices").then((r) => r.devices),
   renameDevice: (id: string, label: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/rename`, { label }),
@@ -1605,10 +1612,17 @@ export const api = {
   resetSettings: () => call<DaemonSettings>("POST", "/api/settings/reset", {}),
   preview: (id: string) => call<PreviewView>("GET", `/api/runs/${enc(id)}/preview`),
   startPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview`, {}),
+  restartPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/restart`, {}),
   stopPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/stop`, {}),
-  previewProxyUrl: (id: string) => {
+  previewProxyUrl: (id: string, route = "/") => {
     const t = token();
-    return `/api/runs/${enc(id)}/preview/proxy/${t ? `?token=${enc(t)}` : ""}`;
+    const trimmed = route.trim() || "/";
+    const [rawPath, rawSearch] = trimmed.split("?", 2);
+    const normPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath}`;
+    const params = new URLSearchParams(rawSearch ?? "");
+    if (t) params.set("token", t);
+    const qs = params.toString();
+    return `${server()}/api/runs/${enc(id)}/preview/proxy${normPath}${qs ? `?${qs}` : ""}`;
   },
   previewCapture: (
     id: string,
@@ -1723,7 +1737,35 @@ export const api = {
   clearWebCache: () => call<{ removed: number; cache: WebCacheStats }>("POST", "/api/web-access/cache/clear", {}),
   runWebActivity: (id: string) =>
     call<{ items: WebActivityItem[] }>("GET", `/api/runs/${enc(id)}/web`).then((r) => r.items),
+
+  rsiDraft: (body: { kind?: string; run?: string; review?: string; title?: string; error?: string; notes?: string; repo?: string }) =>
+    call<RsiDraft>("POST", "/api/rsi/draft", body),
+  rsiReport: (body: { repo?: string; title: string; body: string; labels?: string[]; consent: boolean }) =>
+    call<RsiReportResponse>("POST", "/api/rsi/report", body),
+  setRsi: (body: { ask_on_error?: boolean; repo?: string }) =>
+    call<DaemonSettings>("POST", "/api/settings", { rsi: body }),
 };
+
+export interface RsiDraft {
+  repo: string;
+  title: string;
+  body: string;
+  labels: string[];
+  github_url: string;
+  can_post: boolean;
+  via: string | null;
+  account: string | null;
+  ask_on_error: boolean;
+  redacted_notes: string[];
+}
+
+export interface RsiReportResponse {
+  ok: boolean;
+  url: string;
+  number: number | null;
+  repo: string;
+  via: string;
+}
 
 /**
  * Follow a run's log as it grows. The daemon sends every event after `after`, then one

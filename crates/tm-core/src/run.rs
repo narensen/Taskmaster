@@ -1100,7 +1100,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn focused_mode_converges_across_distinct_errors_until_fixed_or_capped() {
         let (mut run, _) = started(&[("app", &[])], 1);
         run.focused = true;
@@ -1137,7 +1136,9 @@ mod tests {
         }
         assert_eq!(attempts, MAX_FOCUSED_PROGRESS_REPAIRS);
         assert_eq!(capped.phase, RunPhase::Failed);
-=======
+    }
+
+    #[test]
     fn wave_starts_critical_path_and_largest_units_first_under_parallel_limit() {
         // Mirror the n4 tinydb shape: 4 ready units competing for 2 slots.
         // - `leaf` has no dependents (downstream = 0) and small brief
@@ -1283,6 +1284,5 @@ mod tests {
         assert_eq!(run2.pages["u2"].state, PageState::Queued);
         let after_u1 = run2.step(finished("u1", WorkerOutcome::Passed));
         assert_eq!(after_u1, vec![spawn("u2", Tier::Worker, None)]);
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
     }
 }

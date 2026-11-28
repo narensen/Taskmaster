@@ -70,3 +70,22 @@ test("losing the daemon shows a line that clears when it answers again", async (
   await page.getByTestId("connection-banner").getByRole("button", { name: "Retry now" }).click();
   await expect(page.getByTestId("connection-banner")).toHaveCount(0);
 });
+
+test("connect page shows LAN connect and Tailscale connect buttons instead of CLI commands", async ({ open, page }) => {
+  await open("/connect");
+  const reach = page.getByTestId("connect-reach");
+  await expect(reach).toBeVisible();
+  await expect(reach).not.toContainText("tm-daemon serve");
+  await expect(page.getByTestId("connect-lan")).toBeVisible();
+  await expect(page.getByTestId("connect-tailscale")).toBeVisible();
+
+  await page.getByTestId("connect-lan").click();
+  // Either opens the local network route (and shows Disconnect) or reports why LAN is unavailable here.
+  await expect(page.getByTestId("connect-local").or(reach.locator(".problem"))).toBeVisible();
+  if (await page.getByTestId("connect-local").isVisible()) {
+    await expect(reach).toContainText("Local network");
+    await page.getByTestId("connect-local").click();
+    await expect(page.getByTestId("connect-lan")).toBeVisible();
+    await expect(reach).not.toContainText("Local network");
+  }
+});

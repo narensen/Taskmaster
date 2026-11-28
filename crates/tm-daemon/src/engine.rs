@@ -488,8 +488,6 @@ struct Driver {
     early: JoinSet<EarlyDone>,
     early_slots: Arc<Semaphore>,
     settling: HashMap<PageId, Settling>,
-    /// UI findings already sent to their page for one repair: (page, check).
-    ui_sent: BTreeSet<(PageId, String)>,
     /// Harnesses already reported as having no shell in this run.
     no_shell: BTreeSet<String>,
     /// PROJECT.md as it stands: the sketch and what each finished phase landed. Every
@@ -887,7 +885,6 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         early: JoinSet::new(),
         early_slots: Arc::new(Semaphore::new(EARLY_CHECKS_AT_ONCE)),
         settling: HashMap::new(),
-        ui_sent: BTreeSet::new(),
         no_shell: BTreeSet::new(),
         project_md: String::new(),
         repo_map: String::new(),
@@ -1388,6 +1385,7 @@ impl Driver {
         let master_notes = self.live.take_notes(&self.id, &["master"]);
         if self.config.mode == crate::RunMode::Agent {
             let mut plan = crate::turns::agent_plan(prompt, &master_notes, self.existing_files());
+            self.promote_existing_web_plan(&mut plan);
             self.settle_skills(&mut plan, prompt);
             self.records.save_plan(&self.id, &plan)?;
             eprintln!("taskmaster: agent mode: one agent owns the project (no master planning)");
@@ -1395,6 +1393,7 @@ impl Driver {
         }
         if self.config.mode != crate::RunMode::Code && self.lite_edit_pass(prompt) && master_notes.is_empty() {
             let mut plan = crate::small::lite_edit_plan(prompt);
+            self.promote_existing_web_plan(&mut plan);
             self.settle_skills(&mut plan, prompt);
             self.records.save_plan(&self.id, &plan)?;
             eprintln!("taskmaster: direct fast-path edit (skipped master planning; 1 worker + free checks)");
@@ -2920,7 +2919,7 @@ impl Driver {
                 self.agent_id(&page, unit)
             };
             self.tag(&mut request, &agent, tier_name(tier), Some(&page), Some(&units[unit_idx].owned_glob));
-            if !is_race && units.len() == 1 && matches!(exec, WorkerExec::Fresh) {
+            if !is_race && units.len() == 1 && !matches!(exec, WorkerExec::Reattach { .. }) {
                 self.offer_browser(&page, &worktree, &mut request);
             }
             // Every builder and every repair gets run_code when Code Mode is on, plus a race-safe
@@ -3069,27 +3068,6 @@ impl Driver {
             Joined::Early(done) => return self.finish_early(done.context("an early check panicked")?),
             Joined::Job(job) => job.context("a worker task panicked")?,
         };
-<<<<<<< HEAD
-        let mut product = match result {
-            Ok(WorkerJob::Finished(product)) => *product,
-            Ok(WorkerJob::Restarted(worktree)) => {
-                if let Some(browsers) = &self.browsers {
-                    browsers.detach(&page);
-                }
-                if let Some(code) = &self.code {
-                    code.detach_page(&page);
-                }
-=======
-        let shot = match (&self.browsers, self.config.checker && !self.checked.contains(&page)) {
-            (Some(browsers), true) => browsers.snapshot(&page).await,
-            _ => None,
-        };
-        if let Some(browsers) = &self.browsers {
-            browsers.detach(&page);
-        }
-        if let Some(code) = &self.code {
-            code.detach_page(&page);
-        }
         let wanted = self
             .race_pages
             .get(&page)
@@ -3101,7 +3079,7 @@ impl Driver {
                 self.charge(&product.bill, &product.answer)?;
                 // Recovery follow-ups when a Code Mode worker ends right after a `run_code` error
                 // or a refused native tool (`(use run_code)`), then W1 release gate if it changed
-                // files and skipped running tests.
+                // files and skipped running tests. Keep run_code attached until after follow-ups.
                 if !self.is_stale(&page)
                     && !self.race_pages.contains_key(&page)
                     && product.answer.ok
@@ -3118,11 +3096,29 @@ impl Driver {
                         self.maybe_release_gate_nudge(&page, index, &mut product).await?;
                     }
                 }
+                if wanted > 1
+                    && let Some(code) = &self.code
+                {
+                    let scope = if self.race_pages.contains_key(&page) {
+                        format!("{page}/race-{index}")
+                    } else {
+                        self.page(&page)
+                            .ok()
+                            .and_then(|p| p.work_units().get(index).map(|u| format!("{page}/{}", u.id)))
+                            .unwrap_or_else(|| page.clone())
+                    };
+                    code.detach(&scope);
+                }
                 self.batches.entry(page.clone()).or_default().push((index, product));
             }
             WorkerJob::Restarted(worktree) => {
+                if let Some(browsers) = &self.browsers {
+                    browsers.detach(&page);
+                }
+                if let Some(code) = &self.code {
+                    code.detach_page(&page);
+                }
                 self.active_syncs.remove(&page);
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
                 self.drop_worktree(&worktree);
                 self.race_pages.remove(&page);
                 self.batch_errors.remove(&page);
@@ -3148,18 +3144,6 @@ impl Driver {
                 }
                 return Ok(());
             }
-<<<<<<< HEAD
-            Err(err) => {
-                if let Some(browsers) = &self.browsers {
-                    browsers.detach(&page);
-                }
-                if let Some(code) = &self.code {
-                    code.detach_page(&page);
-                }
-                self.race_pages.remove(&page);
-                if let Some(map) = &self.config.worker_restarts {
-                    map.lock().unwrap().remove(&page);
-=======
             WorkerJob::Failed { err, worktree } => {
                 self.drop_worktree(&worktree);
                 let current_tier = self
@@ -3180,6 +3164,12 @@ impl Driver {
                 // Stalls, race candidates, and escalatable worker errors settle as failed checks
                 // so a single bad worker does not abort the whole batch or run.
                 if is_limit || self.should_cancel() || (!is_stalled && !can_escalate && !in_race) {
+                    if let Some(browsers) = &self.browsers {
+                        browsers.detach(&page);
+                    }
+                    if let Some(code) = &self.code {
+                        code.detach_page(&page);
+                    }
                     self.active_syncs.remove(&page);
                     self.race_pages.remove(&page);
                     self.batch_errors.remove(&page);
@@ -3193,53 +3183,27 @@ impl Driver {
                     }
                     self.persist()?;
                     return Err(err);
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
+                }
+                if wanted > 1
+                    && let Some(code) = &self.code
+                {
+                    let scope = if in_race {
+                        format!("{page}/race-{index}")
+                    } else {
+                        self.page(&page)
+                            .ok()
+                            .and_then(|p| p.work_units().get(index).map(|u| format!("{page}/{}", u.id)))
+                            .unwrap_or_else(|| page.clone())
+                    };
+                    code.detach(&scope);
                 }
                 eprintln!("taskmaster: {page} worker error ({err:#}); treating as a failed check");
                 self.batch_errors.entry(page.clone()).or_default().push(format!("worker error: {err:#}"));
             }
-<<<<<<< HEAD
-        };
-        self.charge(&product.bill, &product.answer)?;
-        // W1: Release gate — if a worker with a shell and available tests released without
-        // running them, send the nudge once as a follow-up turn before judging/checking.
-        // Keep run_code attached until after this nudge so the worker can still run tests.
-        if !self.is_stale(&page)
-            && !self.race_pages.contains_key(&page)
-            && product.answer.ok
-            && reply::parse_flag(&product.answer.text).is_none()
-        {
-            self.maybe_release_gate_nudge(&page, index, &mut product).await?;
-        }
-        let wanted = self
-            .race_pages
-            .get(&page)
-            .copied()
-            .unwrap_or_else(|| self.page(&page).map(|p| p.work_units().len()).unwrap_or(1));
-        // For multi-part pages, detach only this finished part's code scope so sibling
-        // parallel workers on the same page keep their run_code worktrees intact.
-        if wanted > 1
-            && let Some(code) = &self.code
-        {
-            let scope = if self.race_pages.contains_key(&page) {
-                format!("{page}/race-{index}")
-            } else {
-                self.page(&page)
-                    .ok()
-                    .and_then(|p| p.work_units().get(index).map(|u| format!("{page}/{}", u.id)))
-                    .unwrap_or_else(|| page.clone())
-            };
-            code.detach(&scope);
-        }
-        let batch = self.batches.entry(page.clone()).or_default();
-        batch.push((index, product));
-        if batch.len() < wanted {
-=======
         }
         let received = self.batches.get(&page).map_or(0, Vec::len)
             + self.batch_errors.get(&page).map_or(0, Vec::len);
         if received < wanted {
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
             return Ok(());
         }
         let shot = match (&self.browsers, self.config.checker && !self.checked.contains(&page)) {
@@ -3491,6 +3455,13 @@ impl Driver {
         req.brief.push_str(message);
         let glob = units.get(unit_idx).map(|u| u.owned_glob.as_str());
         self.tag(&mut req, agent_id, tier_name(tier), Some(page), glob);
+        if units_len == 1 {
+            if let Some(origin) = self.browsers.as_ref().and_then(|b| b.origin(page)) {
+                req.browser = Some(origin);
+            } else {
+                self.offer_browser(page, &product.worktree, &mut req);
+            }
+        }
         let scope = if units.len() > 1 {
             format!("{page}/{}", units[unit_idx].id)
         } else {
@@ -3655,7 +3626,8 @@ impl Driver {
         let concrete_failure = match self.check_no_change_unit(page, &product.worktree).await {
             Some(test_err) => test_err,
             None if self.last_gate_findings.contains_key(page) => return Ok(()),
-            None if !self.config.runtime_checks => clip(err_text, 2000),
+            None if product.answer.kept.is_some() && !err_text.trim().is_empty() => clip(err_text, 2000),
+            None if !self.config.runtime_checks && !err_text.trim().is_empty() => clip(err_text, 2000),
             None => return Ok(()),
         };
         let agent_id = product
@@ -3672,17 +3644,30 @@ impl Driver {
             Role::Master => Tier::Master,
             _ => Tier::Worker,
         };
+        let unit_route = self.page(page).map(|p| p.route.clone()).unwrap_or_else(|_| "/".to_string());
+        let has_browser = self.browsers.as_ref().is_some_and(|b| b.origin(page).is_some());
         let code_hint = if self.code.is_some() {
             let run_code_tool = tm_harness::run_code_tool_name(self.harness_for(tier).id(), "dictionary");
-            format!(" using `{run_code_tool}` (`edit`/`files` + `return await test()`)")
+            if has_browser {
+                format!(" using `{run_code_tool}` (`edit`/`files` + `return await test()` + `await browser(\"audit\", {{ path: \"{unit_route}\" }})`)")
+            } else {
+                format!(" using `{run_code_tool}` (`edit`/`files` + `return await test()`)")
+            }
+        } else if has_browser {
+            format!(" and re-run `browser_audit` on `{unit_route}`")
         } else {
             String::new()
+        };
+        let verify_step = if has_browser {
+            format!("verify tests pass and `browser_audit` (`{unit_route}`) reports `AUDIT_OK`")
+        } else {
+            "verify tests pass".to_string()
         };
         let msg = format!(
             "Your last repair turn changed none of your owned files (`{glob}`), and checks are still failing:\n\
              {concrete_failure}\n\
              Do not stop without editing your owned files to fix this failure. Apply the fix directly{code_hint}, \
-             verify tests pass, and end your reply with `{RELEASE} {agent_id}`."
+             {verify_step}, and end your reply with `{RELEASE} {agent_id}`."
         );
         eprintln!("taskmaster: {page} repair changed nothing while checks still fail; re-prompting warm session {agent_id}");
         let _ = self
@@ -3691,8 +3676,9 @@ impl Driver {
         Ok(())
     }
 
-    /// W1: If a worker had a shell (or Code Mode) and tests available, changed files, and
-    /// released without running tests, send the release-gate nudge once as a follow-up turn.
+    /// W1: If a worker changed files and released without running available tests or without
+    /// verifying its live browser preview (`browser_audit` / `browser_open`), send the release-gate
+    /// nudge once as a follow-up turn.
     async fn maybe_release_gate_nudge(
         &mut self,
         page: &str,
@@ -3705,8 +3691,14 @@ impl Driver {
             _ => Tier::Worker,
         };
         let has_shell = self.code.is_some() || (self.config.worker_shell && self.harness_for(tier).sandboxed_shell());
-        let has_tests = runtime::has_tests(&product.worktree) || runtime::python_tests(&product.worktree);
-        if !has_shell || !has_tests {
+        let can_run_tests = has_shell && (runtime::has_tests(&product.worktree) || runtime::python_tests(&product.worktree));
+        let unit_route = self.page(page).map(|p| p.route.clone()).unwrap_or_else(|_| "/".to_string());
+        let is_ui = self.plan().is_ok_and(|p| self.page(page).is_ok_and(|u| p.is_ui(u)));
+        let has_live_browser = is_ui
+            && !self.has_unlanded_ui_siblings(page)
+            && self.browsers.as_ref().is_some_and(|b| b.origin(page).is_some())
+            && (product.answer.kept.is_some() || self.code.is_some() || !self.config.runtime_checks);
+        if !can_run_tests && !has_live_browser {
             return Ok(());
         }
         // Only nudge workers that actually produced file changes.
@@ -3720,18 +3712,20 @@ impl Driver {
             .unwrap_or_else(|| self.agent_id(page, None));
         self.live.flush(&self.id);
         let (_, entries) = self.live.read(&self.id, 0);
-        let Some(nudge) = crate::gates::release_gate_nudge(
-            true,
+        let Some(nudge) = crate::gates::combined_release_gate_nudge(
+            can_run_tests,
+            has_live_browser,
             self.release_nudged.contains(&agent_id),
             &entries,
             &agent_id,
+            &unit_route,
         ) else {
             return Ok(());
         };
         self.release_nudged.insert(agent_id.clone());
-        eprintln!("taskmaster: release gate nudging {agent_id} to run tests once");
+        eprintln!("taskmaster: release gate nudging {agent_id} to verify tests/preview before releasing");
         let _ = self
-            .send_worker_followup(page, index, product, &agent_id, nudge, "release gate nudge")
+            .send_worker_followup(page, index, product, &agent_id, &nudge, "release gate nudge")
             .await?;
         Ok(())
     }
@@ -3985,37 +3979,40 @@ impl Driver {
         next_fingerprints: &mut BTreeMap<PageId, BTreeSet<String>>,
         waived_entries: &mut Vec<ChangeEntry>,
     ) {
+        let waivable = matches!(gate, "checker" | "mutation" | "verify_script");
         for (page, msg) in findings {
             let trimmed = msg.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let fp = gate_finding_fingerprint(gate, trimmed);
-            if self.waived_gate_findings.contains(&(page.clone(), fp.clone())) {
-                continue;
+            if waivable {
+                let fp = gate_finding_fingerprint(gate, trimmed);
+                if self.waived_gate_findings.contains(&(page.clone(), fp.clone())) {
+                    continue;
+                }
+                let repeated_after_noop = self.noop_repairs.contains(&page)
+                    && self
+                        .last_gate_findings
+                        .get(&page)
+                        .is_some_and(|prev| prev.contains(&fp));
+                if repeated_after_noop {
+                    self.waived_gate_findings.insert((page.clone(), fp));
+                    let summary = format!("waived identical {gate} gate finding after no-op repair: {trimmed}");
+                    eprintln!("taskmaster: {page}: {summary}");
+                    waived_entries.push(ChangeEntry {
+                        at: rfc3339_now(),
+                        kind: ChangeKind::GateWarning,
+                        page: Some(page),
+                        commit: None,
+                        model: None,
+                        files: vec![],
+                        keys: vec![],
+                        summary,
+                    });
+                    continue;
+                }
+                next_fingerprints.entry(page.clone()).or_default().insert(fp);
             }
-            let repeated_after_noop = self.noop_repairs.contains(&page)
-                && self
-                    .last_gate_findings
-                    .get(&page)
-                    .is_some_and(|prev| prev.contains(&fp));
-            if repeated_after_noop {
-                self.waived_gate_findings.insert((page.clone(), fp));
-                let summary = format!("waived identical {gate} gate finding after no-op repair: {trimmed}");
-                eprintln!("taskmaster: {page}: {summary}");
-                waived_entries.push(ChangeEntry {
-                    at: rfc3339_now(),
-                    kind: ChangeKind::GateWarning,
-                    page: Some(page),
-                    commit: None,
-                    model: None,
-                    files: vec![],
-                    keys: vec![],
-                    summary,
-                });
-                continue;
-            }
-            next_fingerprints.entry(page.clone()).or_default().insert(fp);
             let entry = failing.entry(page).or_default();
             if !entry.is_empty() && !entry.ends_with('\n') {
                 entry.push('\n');
@@ -4504,7 +4501,26 @@ impl Driver {
     ) -> anyhow::Result<WorkerOutcome> {
         for (_, product) in products {
             if let Some((key, issue)) = reply::parse_flag(&product.answer.text) {
-                return Ok(WorkerOutcome::Flagged(Flag { page: page.to_string(), key, issue }));
+                if tm_core::valid_key(&key) {
+                    return Ok(WorkerOutcome::Flagged(Flag { page: page.to_string(), key, issue }));
+                }
+                let rel = key.trim_start_matches("./");
+                if !rel.is_empty()
+                    && (self.is_locked_contract(rel) || self.locked_files().contains(rel))
+                    && !self.is_contract_test(rel)
+                    && self.shared_repairs() < MAX_SHARED_REPAIRS
+                {
+                    eprintln!(
+                        "taskmaster: {page} flagged locked shared file `{rel}` (not a Dictionary key); asking master to review/repair it"
+                    );
+                    let _ = self.repair_shared(&[(rel.to_string(), issue.clone())]).await?;
+                    return Ok(failed(format!(
+                        "Locked shared file `{rel}` was reviewed/updated by Master (`{issue}`). Re-read `{rel}`, finish and verify your work, and release."
+                    )));
+                }
+                return Ok(failed(format!(
+                    "Invalid flag key `{key}`: `flag.key` must be a cited Dictionary entry key, never a file path (`{key}`). Fix your own files against the contracts instead."
+                )));
             }
         }
         let plan = self.plan()?.clone();
@@ -4513,11 +4529,8 @@ impl Driver {
         let units = self.page(page)?.work_units();
         let mut all: Vec<(PathBuf, git::Change)> = Vec::new();
         let mut seen = BTreeSet::new();
-<<<<<<< HEAD
         let mut empty_units: Vec<String> = Vec::new();
-=======
         let mut dropped_stray: Vec<String> = Vec::new();
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
         for (index, product) in products {
             // A file the same as the run's tree is no change: a warm worktree holds what other
             // units built since, and a rewrite of a file to what it already was is nothing.
@@ -4633,14 +4646,6 @@ impl Driver {
                 )));
             }
             let ok = products.iter().all(|(_, p)| p.answer.ok);
-<<<<<<< HEAD
-            // The files were already right, from an earlier run, the plan, or a template: the
-            // unit is done. Its tests and the project's checks still run at verify. A run told
-            // to rebuild every page (an eval's baseline) still expects each to be written.
-            // A repair is different: it was sent a failure, and changing nothing cannot fix it.
-            let repairing = errors.as_deref().is_some_and(|e| !e.trim().is_empty());
-            if ok && !repairing && self.config.incremental && self.owned_files_exist(page) {
-=======
             let refused: Vec<String> = products.iter().flat_map(|(_, p)| p.answer.refused.iter().cloned()).collect();
             let run_code_tool = tm_harness::run_code_tool_name(self.harness_for(tier).id(), "dictionary");
             if let Some(redirect) = tm_harness::code_mode_redirect_message(&refused, &run_code_tool) {
@@ -4674,18 +4679,27 @@ impl Driver {
                          Implement the required changes in your owned files and verify tests pass."
                     )));
                 }
-                // On a repair turn for a concrete non-gate failure where no runtime test check ran
-                // to prove the failure is gone, never silently accept a zero-diff repair as done.
-                if let Some(err_text) = errors
+                // On a repair turn for a concrete non-gate failure, changing nothing cannot fix
+                // the failure (even if unit tests pass while browser/verify checks failed).
+                if let Some(err_text) = errors.as_deref().filter(|e| !e.trim().is_empty())
                     && !self.last_gate_findings.contains_key(page)
-                    && !self.config.runtime_checks
                 {
-                    eprintln!("taskmaster: {page} repair changed nothing without resolving failure; sending it back");
-                    return Ok(failed(format!(
-                        "The repair attempt changed none of your owned files, so the failure was not fixed:\n{}\n\
-                         Edit your owned files directly to resolve this failure.",
-                        clip(err_text, 2000)
-                    )));
+                    let said: String = products
+                        .iter()
+                        .map(|(_, p)| tail_chars(p.answer.text.trim(), 800))
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut why = format!(
+                        "The repair changed none of your files, so this failure is still there:\n{}\n\
+                         Change the file that causes it; describing a fix or re-checking is not a fix.",
+                        tail_chars(err_text.trim(), 1500)
+                    );
+                    if !said.is_empty() {
+                        why.push_str(&format!("\nWhat it said last:\n{said}"));
+                    }
+                    eprintln!("taskmaster: {page}: the repair changed no files; the failure stands");
+                    return Ok(failed(why));
                 }
                 // On an initial brownfield build whose owned files pre-existed before this run,
                 // never count a zero-diff turn as done when the task clearly asks for concrete edits
@@ -4715,30 +4729,12 @@ impl Driver {
                         missing.join(", ")
                     )));
                 }
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
                 eprintln!("taskmaster: {page} already has its files and its agent changed nothing; counting it as done");
                 if errors.is_some() {
                     self.noop_repairs.insert(page.to_string());
                 }
                 return Ok(WorkerOutcome::Passed);
             }
-<<<<<<< HEAD
-            if ok && repairing && self.owned_files_exist(page) {
-                let said: String = products.iter().map(|(_, p)| tail_chars(p.answer.text.trim(), 800)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-                let mut why = format!(
-                    "The repair changed none of your files, so this failure is still there:\n{}\n\
-                     Change the file that causes it; describing a fix or re-checking is not a fix.",
-                    tail_chars(errors.as_deref().unwrap_or_default().trim(), 1500)
-                );
-                if !said.is_empty() {
-                    why.push_str(&format!("\nWhat it said last:\n{said}"));
-                }
-                eprintln!("taskmaster: {page}: the repair changed no files; the failure stands");
-                return Ok(failed(why));
-            }
-            let refused: Vec<String> = products.iter().flat_map(|(_, p)| p.answer.refused.iter().cloned()).collect();
-=======
->>>>>>> f8ec87c12ada48009934f58c4b44d40e66c801e3
             // A refused shell command or fetch is refused again next time, on any tier: retrying
             // only spends the same tokens again. Say what it needed instead.
             let needs: Vec<&String> = refused.iter().filter(|r| needs_capability(r)).collect();
@@ -4879,6 +4875,26 @@ impl Driver {
 
     async fn arbitrate(&mut self, flag: Flag) -> anyhow::Result<Event> {
         eprintln!("taskmaster: arbitrating {} on {}", flag.key, flag.page);
+        if !tm_core::valid_key(&flag.key) {
+            let rel = flag.key.trim_start_matches("./");
+            if !rel.is_empty()
+                && (self.is_locked_contract(rel) || self.locked_files().contains(rel))
+                && !self.is_contract_test(rel)
+                && self.shared_repairs() < MAX_SHARED_REPAIRS
+            {
+                let _ = self.repair_shared(&[(rel.to_string(), flag.issue.clone())]).await?;
+            } else {
+                eprintln!(
+                    "taskmaster: ignoring invalid flag key `{}` on {} (must be a Dictionary key, not a file path)",
+                    flag.key, flag.page
+                );
+            }
+            return Ok(Event::FlagResolved {
+                page: flag.page,
+                key: flag.key,
+                resolution: FlagResolution::Conform,
+            });
+        }
         let entry = LocalStore::open(&self.dict)?.get(&flag.key)?;
         let current = match &entry {
             Some(entry) => format!("{} ({})\n{}", entry.summary, kind_name(entry.kind), entry.content),
@@ -5620,7 +5636,8 @@ impl Driver {
                 }
                 let routes: Vec<_> = routes.iter().map(|(page, route)| serde_json::json!({ "page": page, "route": route })).collect();
                 self.terminal("preview", serde_json::json!({ "routes": routes, "shots": browsed.screenshots.len() }));
-                self.terminal("output", serde_json::json!({ "ok": browsed.pages.is_empty(), "text": text.join("\n") }));
+                let clean = browsed.pages.is_empty() && browsed.audits.values().all(|a| a.found.is_empty());
+                self.terminal("output", serde_json::json!({ "ok": clean, "text": text.join("\n") }));
             }
             Ok(None) => self.terminal("output", serde_json::json!({ "ok": true, "text": "no browser check for this project" })),
             Err(err) => self.terminal("output", serde_json::json!({ "ok": false, "text": format!("the browser check did not run: {err:#}") })),
@@ -5641,25 +5658,18 @@ impl Driver {
                     browsed.pages.len()
                 );
                 ran.pages = browsed.pages;
-                // Heuristic UI findings go to their page once so a misread page cannot fail
-                // forever. Critical breakage (broken images, blank page, storage crash) keeps
-                // failing verification until actually resolved.
                 for (page, audit) in &browsed.audits {
-                    let mut first = Vec::new();
-                    for finding in &audit.found {
-                        let critical = crate::audit::CRITICAL_CHECKS.contains(&finding.check.as_str());
-                        if critical || self.ui_sent.insert((page.clone(), finding.check.clone())) {
-                            first.push(format!("In the browser: {}", finding.text));
-                        } else {
-                            eprintln!("taskmaster: {page} still has a UI problem after its repair, left as a warning: {}", finding.text);
-                        }
-                    }
-                    if !first.is_empty() {
+                    if !audit.found.is_empty() {
+                        let lines: Vec<String> = audit
+                            .found
+                            .iter()
+                            .map(|finding| format!("In the browser: [{}] {}", finding.check, finding.text))
+                            .collect();
                         let errors = ran.pages.entry(page.clone()).or_default();
                         if !errors.is_empty() {
                             errors.push('\n');
                         }
-                        errors.push_str(&first.join("\n"));
+                        errors.push_str(&lines.join("\n"));
                     }
                 }
                 let flagged: usize = browsed.audits.values().map(|a| a.found.len()).sum();
@@ -5669,6 +5679,8 @@ impl Driver {
             }
             Ok(None) => {
                 if !runtime::can_browse(&self.tree)
+                    && self.config.browser
+                    && has_web_project_files(&self.tree)
                     && runtime::chrome().is_some()
                     && (!self.tree.join("package.json").is_file() || steps.is_empty())
                     && let Some((page, _)) = routes.first()
@@ -5679,7 +5691,20 @@ impl Driver {
                     ran.pages.insert(page.clone(), msg);
                 }
             }
-            Err(err) => eprintln!("taskmaster: the browser check did not run: {err:#}"),
+            Err(err) => {
+                eprintln!("taskmaster: the browser check did not run: {err:#}");
+                if self.config.browser
+                    && runtime::chrome().is_some()
+                    && let Some((page, _)) = routes.first()
+                {
+                    ran.pages.insert(
+                        page.clone(),
+                        format!(
+                            "BROWSER_CHECK_FAILED: the browser smoke check failed or timed out ({err:#}). Fix whatever prevented the app or preview from starting cleanly."
+                        ),
+                    );
+                }
+            }
         }
         Ok(ran)
     }
@@ -5694,9 +5719,10 @@ impl Driver {
                 Some(Timing::with_reason("smoke", began.elapsed(), "skipped", "browser unavailable or app not servable")),
             ),
             Ok(Ok(Some(browsed))) => {
-                let timing = if browsed.pages.is_empty() && !browsed.screenshots.is_empty() {
+                let audit_clean = browsed.audits.values().all(|a| a.found.is_empty());
+                let timing = if browsed.pages.is_empty() && audit_clean && !browsed.screenshots.is_empty() {
                     Timing::new("smoke", began.elapsed(), "ok")
-                } else if browsed.pages.is_empty() {
+                } else if browsed.pages.is_empty() && audit_clean {
                     Timing::with_reason("smoke", began.elapsed(), "skipped", "no routes rendered")
                 } else {
                     Timing::new("smoke", began.elapsed(), "failed")
@@ -6506,6 +6532,21 @@ impl Driver {
         Some(ShellScope { writable: vec![scratch, cache], readable, env })
     }
 
+    /// True while at least one parallel UI sibling has not finished its initial build/merge yet,
+    /// meaning the preview for `page` does not yet include that sibling's files.
+    fn has_unlanded_ui_siblings(&self, page: &str) -> bool {
+        self.plan().is_ok_and(|plan| {
+            plan.pages.iter().any(|other| {
+                other.id != page
+                    && plan.is_ui(other)
+                    && self.run.pages.get(&other.id).is_none_or(|st| {
+                        st.repairs == 0
+                            && matches!(st.state, tm_core::PageState::Queued | tm_core::PageState::Building)
+                    })
+            })
+        })
+    }
+
     /// Serve the worktree as the page's preview and give the agent the browser on it, when
     /// this is a web project and Chrome is here.
     fn offer_browser(&self, page: &str, cwd: &Path, request: &mut AgentRequest) {
@@ -6517,18 +6558,40 @@ impl Driver {
         let Ok(origin) = browsers.attach(page, cwd) else { return };
         let route = self.page(page).map(|p| p.route.clone()).unwrap_or_else(|_| "/".into());
         let dev = crate::preview::dev_command(cwd, "", 0).is_some();
-        let path = if dev { route } else { "/ (files are served as they are in your worktree, such as /app/index.html)".to_string() };
+        let path = if dev { route.clone() } else { "/".to_string() };
+        let static_hint = if dev {
+            String::new()
+        } else {
+            " (static files are served as they are in your worktree, e.g. `/index.html` or `/app/index.html`)"
+                .to_string()
+        };
         let hid = request.harness.id();
         let open = tm_harness::mcp_tool_name(hid, "dictionary", "browser_open");
+        let audit = tm_harness::mcp_tool_name(hid, "dictionary", "browser_audit");
         let console = tm_harness::mcp_tool_name(hid, "dictionary", "browser_console");
         let shot = tm_harness::mcp_tool_name(hid, "dictionary", "browser_screenshot");
         let click = tm_harness::mcp_tool_name(hid, "dictionary", "browser_click");
         let ty = tm_harness::mcp_tool_name(hid, "dictionary", "browser_type");
-        request.brief.push_str(&format!(
-            "\nA browser is ready on your own page's preview, {origin}; nothing else opens in it. Before you reply that you are done, \
-             look at what you built: {open} with path {path}, then {console} for errors, and {shot} to see it. \
-             Fix what is wrong and look again. Use {click} and {ty} to try what the page does.\n"
-        ));
+        if self.has_unlanded_ui_siblings(page) {
+            let owned = self
+                .page(page)
+                .map(|p| p.owned_glob.as_str())
+                .unwrap_or("*");
+            request.brief.push_str(&format!(
+                "\nA browser is ready on your own page's preview, {origin}; nothing else opens in it{static_hint}. \
+                 Parallel UI siblings are still building and may not be merged here yet: inspect `{path}` with `{audit}` (or `{open}` + `{console}` + `{shot}`) \
+                 to verify behavior and runtime/UI issues caused by your owned files (`{owned}`), ignoring defects belonging strictly to unlanded sibling files.\n"
+            ));
+        } else if self.code.is_some() {
+            let run_code_tool = tm_harness::run_code_tool_name(hid, "dictionary");
+            request.brief.push_str(&format!(
+                "\nA browser is ready on your own page's preview, {origin}; nothing else opens in it{static_hint}. Before finishing, verify the rendered page inside `{run_code_tool}` with `await browser(\"audit\", {{ path: \"{path}\" }})` (or native `{audit}` / `{open}` + `{console}` + `{shot}`). Use `browser(\"click\", ...)` / `browser(\"type\", ...)` (`{click}` / `{ty}`) to test interactions, fix every console/network/broken-image/blank-page/UI audit error, and re-run `audit` in a loop until it reports `AUDIT_OK`.\n"
+            ));
+        } else {
+            request.brief.push_str(&format!(
+                "\nA browser is ready on your own page's preview, {origin}; nothing else opens in it{static_hint}. Before you reply that you are done, inspect what you built: run `{audit}` with path `{path}` (or `{open}` + `{console}` + `{shot}`), use `{click}` and `{ty}` to try interactive controls, fix every console, network, broken-image, blank-page, or UI audit issue, and re-run `{audit}` in a loop until it reports `AUDIT_OK`.\n"
+            ));
+        }
         request.browser = Some(origin);
     }
 
@@ -6557,6 +6620,32 @@ impl Driver {
         let Some(code) = &self.code else { return };
         code.attach_readonly(agent, cwd, gate_for(request));
         request.code_mode = true;
+    }
+
+    /// Promote a synthesized fast-path or agent-mode plan on an existing web repo from
+    /// `Migration` (no UI route) to `Web` (`route: "/"`, `ui: Some(true)`), so browser preview
+    /// attachment, the release-gate audit nudge, and the headless Chrome smoke/UI audit run.
+    fn promote_existing_web_plan(&self, plan: &mut Plan) {
+        if plan.has_ui() {
+            return;
+        }
+        let servable_web = crate::static_site::start_page(&self.tree).is_some()
+            || crate::preview::dev_command(&self.tree, "", 0).is_some();
+        if !servable_web {
+            return;
+        }
+        plan.kind = tm_core::ProjectKind::Web;
+        if let Some(unit) = plan.pages.first_mut() {
+            if unit.route.is_empty() {
+                unit.route = "/".into();
+            }
+            unit.ui = Some(true);
+            if !unit.context.contains("browser") {
+                unit.context.push_str(
+                    " Also verify the live preview with `browser(\"audit\", { path: \"/\" })` / `browser_audit` and loop fixes until `AUDIT_OK`.",
+                );
+            }
+        }
     }
 
     /// A project a browser can show: one with a package.json, an HTML start page, or plan
@@ -7471,18 +7560,36 @@ impl Driver {
         );
         brief.push_str(tm_core::digest(errors).trim_end());
         brief.push('\n');
-        if let Ok(unit_plan) = self.page(page) {
+        let unit_plan = self.page(page).ok();
+        if let Some(unit_plan) = unit_plan {
             brief.push_str(&self.todo(unit_plan, true));
         }
+        let ui_preview = units == 1
+            && self.browsers.is_some()
+            && unit_plan.is_some_and(|u| self.plan().is_ok_and(|p| p.is_ui(u)));
+        let route = unit_plan.map(|u| u.route.as_str()).unwrap_or("/");
         if self.code.is_some() {
             let run_code_tool = tm_harness::run_code_tool_name(self.harnesses.worker.id(), "dictionary");
+            if ui_preview {
+                brief.push_str(&format!(
+                    "Code Mode is active (native file tools see a read-only worktree): do NOT call native `read_file`/`write_file`/`edit_file`/`run_command` — \
+                     edit in `{run_code_tool}`, run `await test()` AND `await browser(\"audit\", {{ path: \"{route}\" }})`, and loop fixes until tests pass and `browser(\"audit\", ...)` reports `AUDIT_OK`.\n"
+                ));
+            } else {
+                brief.push_str(&format!(
+                    "Code Mode is active (native file tools see a read-only worktree): do NOT call native `read_file`/`write_file`/`edit_file`/`run_command` — \
+                     read, edit, and run `return await test()` via `{run_code_tool}`.\n"
+                ));
+            }
+        } else if ui_preview {
+            let audit = tm_harness::mcp_tool_name(self.harnesses.worker.id(), "dictionary", "browser_audit");
             brief.push_str(&format!(
-                "Code Mode is active (native file tools see a read-only worktree): do NOT call native `read_file`/`write_file`/`edit_file`/`run_command` — \
-                 read, edit, and run `return await test()` via `{run_code_tool}`.\n"
+                "Verify your fix against the live browser preview on `{route}` using `{audit}` (or `browser_open` + `browser_console`) and loop until it reports `AUDIT_OK`.\n"
             ));
         }
         brief.push_str(&format!(
-            "Once tests pass, stop immediately without trailing `git status` or redundant test re-runs, and end your reply with the line `{RELEASE} {agent}`.\n"
+            "Once tests pass{}, stop immediately without trailing `git status` or redundant test re-runs, and end your reply with the line `{RELEASE} {agent}`.\n",
+            if ui_preview { " and preview reports `AUDIT_OK`" } else { "" }
         ));
         brief
     }
@@ -9405,9 +9512,9 @@ fn leading_quoted_ident(text: &str) -> Option<String> {
 /// How an agent with Code Mode is told to work, in the shared prefix.
 const CODE_MODE_GUIDE: &str = "\nCode Mode is on — use run_code for ALL reads, writes, edits, and tests:\n\
 - Your worktree is mounted read-only to native file tools (`write_file`/`edit_file` fail with `read-only file system`, and native shell is blocked). Do NOT call native `read_file`, `write_file`, `edit_file`, or `run_command`; if any native tool errors or is refused, immediately use run_code instead of ending your turn.\n\
-- Write + test (1-2 calls): batch related owned files via `files` (`{\"path\":\"content\"}`, or `writeFile`, or `String.raw` with `write(path, { raw })`) in 1-2 write calls (combine small units in 1 call, or write implementation then concise unit tests in call 2), and end the last write call with `return await test(\"tests/test_<unit>.py\")` (or `return await test()` for full verification). Always `await` every helper call. Skip probing Python/venv or listing files.\n\
-- Fix + re-test (only if tests fail): batch targeted `readMany`/`edit`/`patch`/`applyPatch` (no whole-file rewrites) and end with `return await test(...)` / `return await test()`. On any run_code error, inspect partial edits, fix the script, and retry run_code.\n\
-- Helpers inside `code`: read, readMany, write, writeFile, edit, patch, applyPatch, grep, ls, diff, symbols, sh, test(paths?), testAffected(paths?), check, browser, and `.flow` (`await flow(\"find\", { query })`, `await flow(\"neighbors\", { id, k: 1, dir: \"in\" })`, `await flow(\"source\", { id })`, `await flow(\"batch\", { queries })`). Stop once tests pass (no `update_steps` or trailing `git status`).\n";
+- Write + test (1-2 calls): batch related owned files via `files` (`{\"path\":\"content\"}`, or `writeFile`, or `String.raw` with `write(path, { raw })`) in 1-2 write calls (combine small units in 1 call, or write implementation then concise unit tests in call 2), and end the last write call with `return await test(\"tests/test_<unit>.py\")` (or `return await test()` for full verification). For web UI units with a live preview, also run `await browser(\"audit\", { path: \"/\" })` inside `run_code`. Always `await` every helper call. Skip probing Python/venv or listing files.\n\
+- Fix + re-test (only if tests or preview fail): batch targeted `readMany`/`edit`/`patch`/`applyPatch` (no whole-file rewrites), run `await test()` and (for UI units) `await browser(\"audit\", { path: \"/\" })`, and loop fixes until tests pass and `audit` reports `AUDIT_OK`. On any run_code error, inspect partial edits, fix the script, and retry run_code.\n\
+- Helpers inside `code`: read, readMany, write, writeFile, edit, patch, applyPatch, grep, ls, diff, symbols, sh, test(paths?), testAffected(paths?), check, browser(action, args) [open|audit|console|click|type|screenshot], and `.flow` (`await flow(\"find\", { query })`, `await flow(\"neighbors\", { id, k: 1, dir: \"in\" })`, `await flow(\"source\", { id })`, `await flow(\"batch\", { queries })`). Stop once checks pass (no `update_steps` or trailing `git status`).\n";
 
 /// Expand an `owned_glob` (including `{a,b}` brace groups) into worktree-absolute path strings
 /// so harnesses whose native file tools require absolute paths (e.g. Antigravity) can write
@@ -10752,6 +10859,36 @@ fn same_model(harnesses: &Harnesses, models: &crate::Models) -> bool {
     let ids = [harnesses.worker.id(), harnesses.mid.id(), harnesses.master.id()];
     let picked = [&models.worker, &models.mid, &models.master];
     ids.iter().all(|id| *id == ids[0]) && picked.iter().all(|m| *m == picked[0])
+}
+
+/// True when `tree` contains genuine frontend artifacts (a non-empty `package.json` with
+/// dependencies/scripts, CSS/Svelte/Vue assets, or an HTML document) so a missing browser entry
+/// page is flagged instead of skipping verification on toy unit-test stubs.
+fn has_web_project_files(tree: &Path) -> bool {
+    if let Ok(text) = std::fs::read_to_string(tree.join("package.json"))
+        && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        let non_empty = |key: &str| pkg[key].as_object().is_some_and(|o| !o.is_empty());
+        if non_empty("dependencies") || non_empty("devDependencies") || non_empty("scripts") {
+            return true;
+        }
+    }
+    git::tracked_files(tree).unwrap_or_default().iter().any(|rel| {
+        if rel.starts_with(".taskmaster/") || rel.starts_with(".flow/") {
+            return false;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if [".css", ".scss", ".vue", ".svelte"].iter().any(|ext| lower.ends_with(ext)) {
+            return true;
+        }
+        if (lower.ends_with(".html") || lower.ends_with(".htm"))
+            && let Ok(body) = std::fs::read_to_string(tree.join(rel))
+        {
+            let b = body.to_ascii_lowercase();
+            return b.contains("<!doctype") || b.contains("<html") || b.contains("<body");
+        }
+        false
+    })
 }
 
 fn load_meta(records: &Records, project: &Path, config: &Config, resuming: bool, focused: bool) -> anyhow::Result<Meta> {

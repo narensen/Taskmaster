@@ -83,7 +83,8 @@ pub fn turn_mode(notes: &[Note], run_mode: RunMode) -> RunMode {
 
 const CONTEXT: &str = "You are the only agent: there is no master and there are no other workers, and you own every file in the project. \
 Inspect with `run_code` (`ls`, `readMany`, `grep`, `symbols`) before you change anything, make the edits across every file that needs one \
-(`edit`, `patch`, `applyPatch`, `write`), and verify with `test()` and `check()`. Keep what already works.";
+(`edit`, `patch`, `applyPatch`, `write`), and loop fix -> `check()` -> `test()` -> (when a browser preview is offered) `browser(\"audit\", { path: \"/\" })` / `browser_audit` \
+until tests pass (`ok: true`) and preview has zero console/DOM/UI errors (`AUDIT_OK`). Keep what already works.";
 
 /// The one unit of an agent's plan. A `route` makes it a page a browser shows.
 struct Unit {

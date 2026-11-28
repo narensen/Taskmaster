@@ -482,7 +482,10 @@ pub fn detect_quota_or_rate_limit(text: &str) -> Option<QuotaError> {
         "individual quota reached",
         "quota reached",
         "quota exceeded",
+        "quota exhausted",
         "quota_exhausted",
+        "quota has been reached",
+        "quota has been exceeded",
         "usage limit",
         "usage_limit",
         "you've hit your usage",
@@ -512,13 +515,25 @@ pub fn detect_quota_or_rate_limit(text: &str) -> Option<QuotaError> {
         return None;
     }
     let head = raw.lines().find(|line| !line.trim().is_empty()).unwrap_or(raw);
-    let window = if raw.chars().count() <= 1200 { raw } else { head };
-    let lower = window.to_ascii_lowercase();
-    let is_quota = QUOTA_PHRASES.iter().any(|p| lower.contains(p));
-    let is_rate = RATE_PHRASES.iter().any(|p| lower.contains(p));
-    if !is_quota && !is_rate {
-        return None;
-    }
+    // A harness appends its limit notice after whatever the agent already said, so a multi-line
+    // reply is judged by its first non-empty line and by its last (never middle prose bullets).
+    let tail = raw.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or(raw);
+    let non_empty_lines = raw.lines().filter(|line| !line.trim().is_empty()).count();
+    let classify = |window: &str| {
+        let lower = window.to_ascii_lowercase();
+        let is_quota = QUOTA_PHRASES.iter().any(|p| lower.contains(p));
+        let is_rate = RATE_PHRASES.iter().any(|p| lower.contains(p));
+        (is_quota || is_rate).then_some((is_quota, is_rate))
+    };
+    let (is_quota, is_rate, window) = if non_empty_lines <= 2 && raw.chars().count() <= 1200 {
+        let (q, r) = classify(raw)?;
+        (q, r, raw)
+    } else if let Some((q, r)) = classify(head) {
+        (q, r, head)
+    } else {
+        let (q, r) = classify(tail)?;
+        (q, r, tail)
+    };
     let mut clipped: String = raw.chars().take(2000).collect();
     if raw.chars().count() > 2000 {
         clipped.push('…');

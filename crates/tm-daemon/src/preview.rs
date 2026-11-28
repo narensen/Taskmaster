@@ -133,6 +133,17 @@ impl Previews {
         Previews { project: Mutex::new(project), command, runs: Mutex::new(HashMap::new()) }
     }
 
+    /// Resolve which branch worktree to preview for a run: `None` when already merged or when
+    /// no branch exists, otherwise `branch`.
+    pub fn resolve_run_branch(project: &Path, branch: Option<&str>, merged: bool) -> Option<String> {
+        if merged {
+            return None;
+        }
+        branch
+            .filter(|b| git::branch_exists(project, b))
+            .map(str::to_string)
+    }
+
     fn project(&self) -> PathBuf {
         self.project.lock().unwrap().clone()
     }
@@ -157,6 +168,19 @@ impl Previews {
     /// the project. A second start while that server is starting or running returns it
     /// instead of spawning another.
     pub async fn start(&self, run: &str, branch: Option<&str>) -> anyhow::Result<Status> {
+        self.start_on_port(run, branch, None).await
+    }
+
+    /// Stop any running preview for `run` and immediately start a fresh one against `branch`
+    /// (or the project root when `None`), picking up newly merged or edited files.
+    pub async fn restart(&self, run: &str, branch: Option<&str>) -> anyhow::Result<Status> {
+        self.stop(run);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        self.start_on_port(run, branch, None).await
+    }
+
+    /// Start the run's preview on a preferred `port` when given, or a free loopback port.
+    pub async fn start_on_port(&self, run: &str, branch: Option<&str>, preferred_port: Option<u16>) -> anyhow::Result<Status> {
         if let Some(status) = self.reserve(run).await {
             return Ok(status);
         }
@@ -166,7 +190,12 @@ impl Previews {
         // process can take the port in between. Pick outside the OS ephemeral port range so
         // concurrent `bind("127.0.0.1:0")` callers cannot steal the port after we drop it for
         // an external dev server.
-        let listener = reserve_port().await?;
+        let listener = match preferred_port {
+            Some(p) => tokio::net::TcpListener::bind(("127.0.0.1", p))
+                .await
+                .map_err(|err| anyhow::anyhow!("cannot bind 127.0.0.1:{p}: {err}"))?,
+            None => reserve_port().await?,
+        };
         let port = listener.local_addr()?.port();
         let proj = self.project();
         let loaded_yaml = crate::project_config::load(&proj).ok().flatten();
@@ -193,6 +222,9 @@ impl Previews {
                     .replace("${PORT}", &port.to_string())
             });
         let Some(command) = yaml_preview.or_else(|| dev_command(&dir, &self.command, port)) else {
+            if let Some(spa_dir) = crate::runtime::built_spa_dir(&dir) {
+                return self.start_spa(run, listener, spa_dir, tree, claim).await;
+            }
             return self.start_static(run, listener, dir, tree, claim).await;
         };
         let within = if command.contains(" install") && command.contains(" && ") { INSTALL_WITHIN } else { START_WITHIN };
@@ -299,10 +331,16 @@ impl Previews {
                 if let Some(listener) = listener {
                     let bound = listener.local_addr().map(|a| a.port()).unwrap_or(port);
                     let cleanup = Cleanup(project.clone(), tree.clone());
-                    let root = served.clone();
+                    let spa_dir = crate::runtime::built_spa_dir(&served);
+                    let is_spa = spa_dir.is_some();
+                    let root = spa_dir.unwrap_or_else(|| served.clone());
                     let task = tokio::spawn(async move {
                         let _cleanup = cleanup;
-                        crate::static_site::serve(listener, root).await;
+                        if is_spa {
+                            crate::static_site::serve_spa(listener, root).await;
+                        } else {
+                            crate::static_site::serve(listener, root).await;
+                        }
                     });
                     *slot.lock().unwrap() = Some(task.abort_handle());
                     let mut status = watched.lock().unwrap();
@@ -317,7 +355,7 @@ impl Previews {
                         status.port = bound;
                         status.url = format!("http://127.0.0.1:{bound}/");
                         status.reason = Some(format!("{why}{}; serving the project's files instead", if output.is_empty() { String::new() } else { format!(": {output}") }));
-                        status.command = "built-in static file server".into();
+                        status.command = if is_spa { "built-in SPA file server".into() } else { "built-in static file server".into() };
                     }
                     return;
                 }
@@ -338,6 +376,40 @@ impl Previews {
                 let _ = std::fs::remove_dir_all(&tree);
             }
         });
+        let status = status.lock().unwrap().clone();
+        Ok(status)
+    }
+
+    /// Serve a built SPA directory (`dist/`, `build/`, ...) with clean `index.html` fallback
+    /// for extensionless routes so relative/root assets resolve properly.
+    async fn start_spa(
+        &self,
+        run: &str,
+        listener: tokio::net::TcpListener,
+        spa_dir: PathBuf,
+        tree: Option<PathBuf>,
+        mut claim: ClearClaim<'_>,
+    ) -> anyhow::Result<Status> {
+        let cleanup = Cleanup(self.project(), tree);
+        let port = listener.local_addr()?.port();
+        let root = spa_dir.clone();
+        let task = tokio::spawn(async move {
+            let _cleanup = cleanup;
+            crate::static_site::serve_spa(listener, root).await;
+        });
+        let status = Arc::new(Mutex::new(Status {
+            state: "running",
+            port,
+            url: format!("http://127.0.0.1:{port}/"),
+            command: "built-in SPA file server".into(),
+            dir: spa_dir.display().to_string(),
+            started: rfc3339_now(),
+            reason: None,
+        }));
+        let log = Arc::new(Mutex::new(String::new()));
+        let slot = Arc::new(Mutex::new(Some(task.abort_handle())));
+        self.runs.lock().unwrap().insert(run.to_string(), Entry { status: status.clone(), pid: None, task: slot, log });
+        claim.live = false;
         let status = status.lock().unwrap().clone();
         Ok(status)
     }

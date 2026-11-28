@@ -13,8 +13,9 @@ command -v bwrap >/dev/null || echo "warning: bubblewrap (bwrap) is not installe
 
 cargo build --release --locked -p tm-daemon -p tm-review
 mkdir -p "$dir"
-install -m 755 target/release/tm-daemon target/release/tm-review "$dir/"
-echo "installed tm-daemon and tm-review in $dir"
+install -m 755 target/release/tm-daemon target/release/taskmaster target/release/tm-review "$dir/"
+ln -sf taskmaster "$dir/tm"
+echo "installed taskmaster (tm), tm-daemon and tm-review in $dir"
 
 # The app. `tm-daemon serve` finds it here.
 web="${XDG_DATA_HOME:-$HOME/.local/share}/taskmaster/web"

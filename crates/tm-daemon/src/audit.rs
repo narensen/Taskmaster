@@ -27,8 +27,8 @@ const SCRIPT: &str = include_str!("audit.js");
 /// Every check, in the order a score lists them.
 pub const CHECKS: [&str; 10] = ["h1", "images", "label", "controls", "focus", "narrow", "empty_state", "blank_input", "html_escape", "storage"];
 
-/// Checks that indicate hard runtime/media breakage and must NEVER be downgraded to warnings.
-pub const CRITICAL_CHECKS: [&str; 3] = ["images", "blank", "storage"];
+/// Checks that indicate hard runtime/media/safety breakage and must NEVER be downgraded to warnings.
+pub const CRITICAL_CHECKS: [&str; 5] = ["images", "blank", "storage", "html_escape", "blank_input"];
 
 /// Checks that need the page's add form; without one they are not run.
 pub const FORM_CHECKS: [&str; 3] = ["empty_state", "blank_input", "html_escape"];

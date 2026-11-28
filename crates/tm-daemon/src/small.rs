@@ -122,6 +122,7 @@ pub const PLAN_EXAMPLES: &str = concat!(
     "- migration: {\"kind\":\"migration\",\"summary\":\"...\",\"contracts\":[],\"units\":[{\"id\":\"upgrade\",\"owned_glob\":\"**\",\"brief\":\"...\",\"context\":\"...\",\"done\":\"... and the existing tests pass\"}],\"estimate\":{\"tokens\":0,\"usd\":0},\"dictionary\":[]}\n",
     "Only a `web` unit (or one with `\"ui\": true`) has a `route`, and only such a plan has a `design`. ",
     "A unit owns its own tests and its `done` names the command that runs them. ",
+    "For `package.json` Node test scripts, use `\"node --test tests/*.test.js\"` or `\"node --test\"` (never bare `\"node --test tests/\"`). ",
     "A Python contract sits inside the package the tests import (for example `tinydb/contract.py`), never loose at the project root.\n",
 );
 

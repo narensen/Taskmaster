@@ -1895,13 +1895,26 @@ pub fn standalone_test_command(path: &str) -> Option<Vec<String>> {
 // Item 2.6: Release Gate (ensure worker ran tests before releasing)
 // ---------------------------------------------------------------------------
 
-/// Inspect a worker's transcript entries (`agents.jsonl` style JSON values) to determine
-/// whether the worker ran tests before releasing.
+fn entry_matches_agent(entry: &serde_json::Value, agent_id: &str) -> bool {
+    entry["agent"]["id"].as_str() == Some(agent_id)
+        || entry["agent"]
+            .as_str()
+            .is_some_and(|s| s == agent_id || s.starts_with(&format!("{agent_id}#")))
+}
+
+fn latest_turn_start(entries: &[serde_json::Value], agent_id: &str) -> usize {
+    entries
+        .iter()
+        .rposition(|e| entry_matches_agent(e, agent_id) && e["kind"] == "start")
+        .unwrap_or(0)
+}
+
+/// Inspect a worker's transcript entries (`agents.jsonl` style JSON values) in its current
+/// turn to determine whether the worker ran tests before releasing.
 pub fn transcript_ran_tests(entries: &[serde_json::Value], agent_id: &str) -> bool {
-    for entry in entries {
-        let matches_agent = entry["agent"]["id"].as_str() == Some(agent_id)
-            || entry["agent"].as_str() == Some(agent_id);
-        if !matches_agent {
+    let start_idx = latest_turn_start(entries, agent_id);
+    for entry in &entries[start_idx..] {
+        if !entry_matches_agent(entry, agent_id) {
             continue;
         }
         let text = entry.to_string().to_ascii_lowercase();
@@ -1925,6 +1938,47 @@ pub fn transcript_ran_tests(entries: &[serde_json::Value], agent_id: &str) -> bo
     false
 }
 
+/// True when the worker's current turn verified the live browser preview AFTER its last file
+/// edit and did not end on an unresolved `AUDIT_FAILED` result.
+pub fn transcript_verified_preview(entries: &[serde_json::Value], agent_id: &str) -> bool {
+    let start_idx = latest_turn_start(entries, agent_id);
+    let mut verified = false;
+    for entry in &entries[start_idx..] {
+        if !entry_matches_agent(entry, agent_id) {
+            continue;
+        }
+        let lower = entry.to_string().to_ascii_lowercase();
+        let has_browser_check = lower.contains("browser_audit")
+            || lower.contains("browser_open")
+            || lower.contains("browser(\"audit\"")
+            || lower.contains("browser('audit'")
+            || lower.contains("browser(\"open\"")
+            || lower.contains("browser('open'")
+            || lower.contains("audit_ok:");
+        let has_audit_failure = lower.contains("audit_failed:")
+            || lower.contains("broken_image:")
+            || lower.contains("blank_page:");
+        let has_edit = entry["kind"] == "tool_diff"
+            || lower.contains("\"write_file\"")
+            || lower.contains("\"edit_file\"")
+            || lower.contains("writefile")
+            || lower.contains("applypatch")
+            || lower.contains("trypatch")
+            || lower.contains("await write(")
+            || lower.contains("await edit(")
+            || lower.contains("await patch(");
+
+        if has_audit_failure {
+            verified = false;
+        } else if has_browser_check {
+            verified = true;
+        } else if has_edit {
+            verified = false;
+        }
+    }
+    verified
+}
+
 /// If the worker could run tests, did not run any, and has not already been nudged once,
 /// return the single release-gate nudge prompt.
 pub fn release_gate_nudge(
@@ -1937,6 +1991,33 @@ pub fn release_gate_nudge(
         return None;
     }
     Some("Release gate: you have not run the unit's tests yet. Run the relevant tests now, fix any failure, and then finish.")
+}
+
+/// Combined release-gate nudge checking BOTH tests and live browser preview audit after the
+/// last edit, so UI workers cannot release without verifying their live preview & tests clean.
+pub fn combined_release_gate_nudge(
+    can_run_tests: bool,
+    has_browser: bool,
+    already_nudged: bool,
+    entries: &[serde_json::Value],
+    agent_id: &str,
+    route: &str,
+) -> Option<String> {
+    if already_nudged {
+        return None;
+    }
+    let missing_tests = can_run_tests && !transcript_ran_tests(entries, agent_id);
+    let missing_preview = has_browser && !transcript_verified_preview(entries, agent_id);
+    match (missing_tests, missing_preview) {
+        (false, false) => None,
+        (true, false) => Some("Release gate: you have not run the unit's tests yet in this turn. Run the relevant tests now, fix any failure in a loop until they pass, and then finish.".into()),
+        (false, true) => Some(format!(
+            "Release gate: you have not verified the live browser preview since your last edit (or the last browser audit reported errors). Run `browser(\"audit\", {{ path: \"{route}\" }})` (or `browser_audit`), fix every console/DOM/UI error in a loop until `AUDIT_OK`, and then finish."
+        )),
+        (true, true) => Some(format!(
+            "Release gate: before finishing, run the relevant tests AND verify the live browser preview with `browser(\"audit\", {{ path: \"{route}\" }})` (or `browser_audit`). Loop edits until tests pass and preview reports `AUDIT_OK`, and then finish."
+        )),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2651,5 +2732,56 @@ def test_isolated_and_catches_stub():
             ..Default::default()
         };
         assert!(!dependency_is_contract_only(&unshared, &unshared.pages[1], "frontend"));
+    }
+
+    #[test]
+    fn combined_release_gate_tracks_preview_audit_and_latest_turn() {
+        let agent = "page:app";
+        // Turn 1: worker edited + ran tests, but skipped browser audit -> nudges for preview only.
+        let mut entries = vec![
+            serde_json::json!({ "agent": { "id": "page:app" }, "kind": "start" }),
+            serde_json::json!({ "agent": { "id": "page:app" }, "kind": "tool", "tool": "write_file" }),
+            serde_json::json!({ "agent": { "id": "page:app" }, "kind": "tool", "command": "npm test" }),
+        ];
+        assert!(!transcript_verified_preview(&entries, agent));
+        let nudge1 = combined_release_gate_nudge(true, true, false, &entries, agent, "/app")
+            .expect("should nudge for missing preview audit");
+        assert!(nudge1.contains("browser(\"audit\", { path: \"/app\" })"), "{nudge1}");
+        assert!(!nudge1.contains("run the relevant tests"), "{nudge1}");
+
+        // browser_audit failed -> preview still unverified!
+        entries.push(serde_json::json!({
+            "agent": { "id": "page:app" },
+            "kind": "tool",
+            "tool": "browser_audit",
+            "result": "AUDIT_FAILED: BROKEN_IMAGE"
+        }));
+        assert!(!transcript_verified_preview(&entries, agent));
+        assert!(combined_release_gate_nudge(true, true, false, &entries, agent, "/app").is_some());
+
+        // Fix + test + browser_audit returning AUDIT_OK -> clean!
+        entries.push(serde_json::json!({ "agent": { "id": "page:app" }, "kind": "tool_diff" }));
+        entries.push(serde_json::json!({ "agent": { "id": "page:app" }, "kind": "tool", "command": "npm test" }));
+        entries.push(serde_json::json!({
+            "agent": { "id": "page:app" },
+            "kind": "tool",
+            "tool": "browser_audit",
+            "result": "AUDIT_OK: 0 console errors"
+        }));
+        assert!(transcript_verified_preview(&entries, agent));
+        assert!(combined_release_gate_nudge(true, true, false, &entries, agent, "/app").is_none());
+
+        // A later edit invalidates the prior AUDIT_OK until re-audited.
+        entries.push(serde_json::json!({ "agent": { "id": "page:app" }, "kind": "tool", "tool": "edit_file" }));
+        assert!(!transcript_verified_preview(&entries, agent));
+        assert!(combined_release_gate_nudge(true, true, false, &entries, agent, "/app").is_some());
+
+        // Starting a new turn (repair) ignores stale turn-1 test/audit passes.
+        entries.push(serde_json::json!({ "agent": { "id": "page:app" }, "kind": "start" }));
+        assert!(!transcript_ran_tests(&entries, agent));
+        assert!(!transcript_verified_preview(&entries, agent));
+        let nudge2 = combined_release_gate_nudge(true, true, false, &entries, agent, "/")
+            .expect("new turn without tests or preview should nudge for both");
+        assert!(nudge2.contains("relevant tests AND verify the live browser preview"), "{nudge2}");
     }
 }

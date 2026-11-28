@@ -63,6 +63,7 @@ const TABS: TabDef[] = [
       ["code-mode", "Code Mode"],
       ["sandbox", "Worker sandbox"],
       ["web-access", "Web access"],
+      ["rsi", "True RSI"],
       ["telemetry", "Telemetry"],
     ],
   },
@@ -851,7 +852,9 @@ export function Settings() {
 
   const roleProviders = useProviders();
   const saved = savedChoice(roleSettings.data);
+  const roleSaveSeq = useRef(0);
   const saveRole = (role: RoleName, pick: RoleDefault | null) => {
+    const seq = ++roleSaveSeq.current;
     const before = roleSettings.data;
     const next = { ...saved };
     if (pick) next[role] = pick;
@@ -866,7 +869,7 @@ export function Settings() {
     const request = pick ? rememberChoice(next) : api.setRoleDefaults({ roles: { [role]: "" } });
     request.then(
       (settings) => {
-        queryClient.setQueryData(qk.settings, settings);
+        if (seq === roleSaveSeq.current) queryClient.setQueryData(qk.settings, settings);
         toast(
           pick ? "Saved for this project" : "Choice forgotten",
           `${ROLES.find((r) => r.id === role)?.label}: ${pick ? pick.harness + (pick.model ? ` · ${pick.model}` : "") : "no provider"}`,
@@ -874,7 +877,7 @@ export function Settings() {
         );
       },
       (err) => {
-        if (before) queryClient.setQueryData(qk.settings, before);
+        if (seq === roleSaveSeq.current && before) queryClient.setQueryData(qk.settings, before);
         toast("The choice was not saved", err instanceof Error ? err.message : String(err));
       },
     );
@@ -1251,6 +1254,35 @@ export function Settings() {
               )}
 
               <WebAccessSection />
+
+              {daemon.data && (
+                <Section
+                  id="rsi"
+                  title="True RSI"
+                  note="When Taskmaster or an agent runs into an error, ask whether you want to preview and pull a redacted GitHub issue on narensen/Taskmaster (or a configured repository). Nothing is ever submitted without your explicit confirmation."
+                >
+                  <label className="row gap" data-testid="rsi-setting">
+                    <Switch
+                      on={daemon.data.rsi?.ask_on_error ?? true}
+                      label="Ask before pulling a GitHub issue on errors"
+                      onChange={(on) =>
+                        void api.setRsi({ ask_on_error: on }).then(
+                          (next) => {
+                            daemon.setData(next);
+                            toast(on ? "True RSI error prompts are on" : "True RSI error prompts are off");
+                          },
+                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
+                        )
+                      }
+                    />
+                    <span>
+                      {(daemon.data.rsi?.ask_on_error ?? true)
+                        ? `On — target ${daemon.data.rsi?.repo || "narensen/Taskmaster"}`
+                        : "Off"}
+                    </span>
+                  </label>
+                </Section>
+              )}
 
               {daemon.data && (
                 <Section

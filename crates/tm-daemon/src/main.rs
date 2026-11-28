@@ -1,41 +1,41 @@
-//! `tm-daemon`: carry out a Taskmaster plan.
-//!
-//! ```text
-//! tm-daemon providers [--harness <h>]
-//! tm-daemon report [<project>] [--run <id>] [--json]
-//! tm-daemon serve <project> [--bind <addr>] [--lan] [--tailscale] [--dictionary <dir>] [--commons <dir>]
-//!                 [--web <dir>]
-//! tm-daemon <project> [--plan <file> | --prompt <text> | --prompt-file <path>] [--yes]
-//!           [--worker <h>] [--mid <h>] [--master <h>]
-//!           [--reviewer <h>] [--verifier <h>]
-//!           [--worker-model <m>] [--mid-model <m>] [--master-model <m>]
-//!           [--reviewer-model <m>] [--verifier-model <m>]
-//!           [--parallel <n>] [--timeout <secs>] [--dictionary <dir>] [--commons <dir>]
-//!           [--run <id>] [--template <next | dir>] [--prices <file>] [--eval] [--baseline <h>] [--pair]
-//!           [--no-runtime-checks]
-//! ```
-//!
-//! Harnesses are `claude`, `agy`, `grok`, `codex` and `opencode`. There is no built-in
-//! choice: a role left off the command line takes the harness saved in the settings
-//! file, and the run stops if neither names one. `--master` chooses the Taskmaster harness. `providers` asks every harness for the
-//! models it offers right now and prints JSON the UI can use to install one and sign in.
-//! A model flag must name an id from that list. Leaving the flag off keeps the
-//! provider's own default and does not ask for the list.
-//! `--prompt` asks the Taskmaster harness to write the plan and its Dictionary entries.
-//! `--plan` skips that and uses the file. Without `--yes` the plan is recorded and
-//! printed; nothing is built until a later run passes `--yes`. A run resumes from
-//! `.taskmaster/runs/<id>/`. `--eval` runs the plan again with one model and writes
-//! `.taskmaster/evals/<id>.json`. A prompt is planned once and reused for the baseline.
-//! `--timeout 0` lets an agent call run with no time limit. The exit code is 0 when the
-//! run finishes clean, 1 when it fails, 2 when the plan waits for `--yes`, 3 when a
-//! provider requires sign-in or credit balance, and 75 (`EX_TEMPFAIL`) when a provider
-//! hits a quota limit or HTTP 429 rate limit (`RESOURCE_EXHAUSTED`): outer scripts can
-//! stop on 75 instead of launching doomed runs, and re-running the same command picks up
-//! where the run stopped once the reset time passes.
-//! `--pair` serves the API and the phone page on this machine's Tailscale address for as
-//! long as the run lasts. `serve` keeps the API up with no run of its own: a frontend
-//! starts, approves and cancels runs through it. It listens on `127.0.0.1:8737` unless
-//! `--bind` or `--tailscale` says otherwise.
+// `tm-daemon`: carry out a Taskmaster plan.
+//
+// ```text
+// tm-daemon providers [--harness <h>]
+// tm-daemon report [<project>] [--run <id>] [--json]
+// tm-daemon serve <project> [--bind <addr>] [--lan] [--tailscale] [--dictionary <dir>] [--commons <dir>]
+//                 [--web <dir>]
+// tm-daemon <project> [--plan <file> | --prompt <text> | --prompt-file <path>] [--yes]
+//           [--worker <h>] [--mid <h>] [--master <h>]
+//           [--reviewer <h>] [--verifier <h>]
+//           [--worker-model <m>] [--mid-model <m>] [--master-model <m>]
+//           [--reviewer-model <m>] [--verifier-model <m>]
+//           [--parallel <n>] [--timeout <secs>] [--dictionary <dir>] [--commons <dir>]
+//           [--run <id>] [--template <next | dir>] [--prices <file>] [--eval] [--baseline <h>] [--pair]
+//           [--no-runtime-checks]
+// ```
+//
+// Harnesses are `claude`, `agy`, `grok`, `codex` and `opencode`. There is no built-in
+// choice: a role left off the command line takes the harness saved in the settings
+// file, and the run stops if neither names one. `--master` chooses the Taskmaster harness. `providers` asks every harness for the
+// models it offers right now and prints JSON the UI can use to install one and sign in.
+// A model flag must name an id from that list. Leaving the flag off keeps the
+// provider's own default and does not ask for the list.
+// `--prompt` asks the Taskmaster harness to write the plan and its Dictionary entries.
+// `--plan` skips that and uses the file. Without `--yes` the plan is recorded and
+// printed; nothing is built until a later run passes `--yes`. A run resumes from
+// `.taskmaster/runs/<id>/`. `--eval` runs the plan again with one model and writes
+// `.taskmaster/evals/<id>.json`. A prompt is planned once and reused for the baseline.
+// `--timeout 0` lets an agent call run with no time limit. The exit code is 0 when the
+// run finishes clean, 1 when it fails, 2 when the plan waits for `--yes`, 3 when a
+// provider requires sign-in or credit balance, and 75 (`EX_TEMPFAIL`) when a provider
+// hits a quota limit or HTTP 429 rate limit (`RESOURCE_EXHAUSTED`): outer scripts can
+// stop on 75 instead of launching doomed runs, and re-running the same command picks up
+// where the run stopped once the reset time passes.
+// `--pair` serves the API and the phone page on this machine's Tailscale address for as
+// long as the run lasts. `serve` keeps the API up with no run of its own: a frontend
+// starts, approves and cancels runs through it. It listens on `127.0.0.1:8737` unless
+// `--bind` or `--tailscale` says otherwise.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -88,6 +88,13 @@ struct ServeArgs {
     web: Option<PathBuf>,
 }
 
+struct PreviewArgs {
+    project: PathBuf,
+    run: Option<String>,
+    port: Option<u16>,
+    open: bool,
+}
+
 enum EvalMode {
     Suite { dir: PathBuf, check_only: bool },
     Gate { baseline: PathBuf, candidate: PathBuf, max_cost_pct: f64 },
@@ -99,6 +106,31 @@ static HANDED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// The exit status of a daemon that handed off: `EX_TEMPFAIL`, "come back".
 const HANDED_OFF_EXIT: u8 = 75;
+
+enum MainResult {
+    Done(ExitCode),
+    FailedRun { project: PathBuf, run_id: String, reason: String },
+}
+
+fn outcome_to_main(outcome: Outcome, project: PathBuf, run_id: String) -> MainResult {
+    match outcome {
+        Outcome::Finished { ok: true } => MainResult::Done(ExitCode::SUCCESS),
+        Outcome::Finished { ok: false } => MainResult::FailedRun {
+            project,
+            run_id,
+            reason: "run finished with failures".into(),
+        },
+        Outcome::NeedsApproval { .. } | Outcome::Rejected => MainResult::Done(ExitCode::from(2)),
+    }
+}
+
+fn invoker_name() -> &'static str {
+    let is_tm = std::env::args()
+        .next()
+        .and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|name| name == "taskmaster" || name == "tm");
+    if is_tm { "taskmaster" } else { "tm-daemon" }
+}
 
 fn main() -> ExitCode {
     // `tm-daemon hold <socket>`: the holder that keeps builders across a daemon update (H3).
@@ -112,9 +144,15 @@ fn main() -> ExitCode {
         return ExitCode::from(HANDED_OFF_EXIT);
     }
     match outcome {
-        Ok(Outcome::Finished { ok: true }) => ExitCode::SUCCESS,
-        Ok(Outcome::Finished { ok: false }) => ExitCode::from(1),
-        Ok(Outcome::NeedsApproval { .. } | Outcome::Rejected) => ExitCode::from(2),
+        Ok(MainResult::Done(code)) => code,
+        Ok(MainResult::FailedRun { project, run_id, reason }) => {
+            tm_daemon::cli::maybe_prompt_rsi_on_error(Some(&project), Some(&run_id), &reason);
+            ExitCode::from(1)
+        }
+        Err(err) if err.downcast_ref::<tm_daemon::cli::CliUsageError>().is_some() => {
+            eprintln!("{err}");
+            ExitCode::from(2)
+        }
         // A provider stopped the run (quota / HTTP 429 rate limit -> exit 75 EX_TEMPFAIL;
         // auth / balance -> exit 3): the run is kept where it stopped so the same command resumes it.
         Err(err) if err.downcast_ref::<tm_daemon::reply::ReportedLimit>().is_some() => {
@@ -127,7 +165,9 @@ fn main() -> ExitCode {
             ExitCode::from(limit.exit_code())
         }
         Err(err) => {
-            eprintln!("taskmaster: {err:#}");
+            let msg = format!("{err:#}");
+            eprintln!("taskmaster: {msg}");
+            tm_daemon::cli::maybe_prompt_rsi_on_error(None, None, &msg);
             ExitCode::from(1)
         }
     }
@@ -173,27 +213,46 @@ fn holder() -> Option<tm_harness::hold::Holder> {
 }
 
 #[tokio::main]
-async fn run() -> anyhow::Result<Outcome> {
-    let args = match invocation_from(std::env::args().skip(1))? {
+async fn run() -> anyhow::Result<MainResult> {
+    let parsed = match invocation_from(std::env::args().skip(1)) {
+        Ok(inv) => inv,
+        Err(err) => {
+            if err.downcast_ref::<tm_daemon::cli::CliUsageError>().is_some() {
+                return Err(err);
+            }
+            return Err(anyhow::Error::new(tm_daemon::cli::CliUsageError(format!("{err:#}"))));
+        }
+    };
+    let args = match parsed {
+        Invocation::Cli(cmd) => match tm_daemon::cli::execute(cmd).await? {
+            tm_daemon::cli::CliResult::Exit(code) => return Ok(MainResult::Done(code)),
+            tm_daemon::cli::CliResult::RunOutcome { outcome, project, run_id } => {
+                return Ok(outcome_to_main(outcome, project, run_id));
+            }
+        },
         Invocation::Providers { harness } => {
             print_providers(harness.as_deref()).await?;
-            return Ok(Outcome::Finished { ok: true });
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Serve(args) => {
             serve(args).await?;
-            return Ok(Outcome::Finished { ok: true });
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
+        }
+        Invocation::Preview(args) => {
+            run_preview_cli(args).await?;
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Eval(mode) => {
             let ok = run_eval_cli(mode)?;
-            return Ok(Outcome::Finished { ok });
+            return Ok(MainResult::Done(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }));
         }
         Invocation::Version => {
-            println!("tm-daemon {}", env!("CARGO_PKG_VERSION"));
-            return Ok(Outcome::Finished { ok: true });
+            println!("{} {}", invoker_name(), env!("CARGO_PKG_VERSION"));
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Help => {
-            println!("{USAGE}");
-            return Ok(Outcome::Finished { ok: true });
+            println!("{}", tm_daemon::cli::CLI_USAGE);
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Report { project, run, json, append } => {
             let project = project.canonicalize().with_context(|| format!("cannot open {}", project.display()))?;
@@ -216,7 +275,7 @@ async fn run() -> anyhow::Result<Outcome> {
             } else {
                 print!("{}", tm_daemon::report::render(&report));
             }
-            return Ok(Outcome::Finished { ok: true });
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Drive(args) => *args,
     };
@@ -337,7 +396,7 @@ async fn run() -> anyhow::Result<Outcome> {
         tm_daemon::drive(config, harnesses).await?
     };
     drop(phone);
-    Ok(outcome)
+    Ok(outcome_to_main(outcome, project_root, args.run_id))
 }
 
 fn eval_line(side: &tm_daemon::EvalSide) -> String {
@@ -570,11 +629,13 @@ fn run_eval_cli(mode: EvalMode) -> anyhow::Result<bool> {
 }
 
 enum Invocation {
+    Cli(tm_daemon::cli::Command),
     Providers { harness: Option<String> },
     Version,
     Help,
     /// `tm-daemon report [<project>] [--run <id>] [--json] [--append <file>]`
     Report { project: PathBuf, run: String, json: bool, append: Option<PathBuf> },
+    Preview(PreviewArgs),
     Eval(EvalMode),
     Serve(ServeArgs),
     Drive(Box<Args>),
@@ -582,14 +643,20 @@ enum Invocation {
 
 fn invocation_from(argv: impl IntoIterator<Item = String>) -> anyhow::Result<Invocation> {
     let argv: Vec<String> = argv.into_iter().collect();
-    if argv.first().is_some_and(|arg| arg == "providers") {
-        return Ok(Invocation::Providers { harness: providers_harness(&argv[1..])? });
+    if argv.is_empty() {
+        return Ok(Invocation::Help);
     }
     if argv.first().is_some_and(|arg| arg == "--version" || arg == "-V") {
         return Ok(Invocation::Version);
     }
     if argv.first().is_some_and(|arg| arg == "--help" || arg == "-h" || arg == "help") {
         return Ok(Invocation::Help);
+    }
+    if let Some(parsed) = tm_daemon::cli::try_parse(&argv) {
+        return Ok(Invocation::Cli(parsed?));
+    }
+    if argv.first().is_some_and(|arg| arg == "providers") {
+        return Ok(Invocation::Providers { harness: providers_harness(&argv[1..])? });
     }
     if argv.first().is_some_and(|arg| arg == "eval") {
         return Ok(Invocation::Eval(eval_args(&argv[1..])?));
@@ -609,10 +676,133 @@ fn invocation_from(argv: impl IntoIterator<Item = String>) -> anyhow::Result<Inv
         }
         return Ok(Invocation::Report { project, run, json, append });
     }
+    if argv.first().is_some_and(|arg| arg == "preview") {
+        return Ok(Invocation::Preview(preview_args(&argv[1..])?));
+    }
     if argv.first().is_some_and(|arg| arg == "serve") {
         return Ok(Invocation::Serve(serve_args(&argv[1..])?));
     }
     Ok(Invocation::Drive(Box::new(args_from(argv)?)))
+}
+
+fn preview_args(argv: &[String]) -> anyhow::Result<PreviewArgs> {
+    let usage = "usage: tm-daemon preview [<project>] [--run <id>] [--port <n>] [--open]";
+    let mut args = PreviewArgs {
+        project: PathBuf::from("."),
+        run: None,
+        port: None,
+        open: false,
+    };
+    let mut rest = argv.iter().cloned();
+    let mut project_set = false;
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--run" => args.run = Some(need(&mut rest, "--run", usage)?),
+            "--port" => {
+                let raw = need(&mut rest, "--port", usage)?;
+                let port: u16 = raw.parse().with_context(|| format!("--port `{raw}` must be 1..=65535"))?;
+                if port == 0 {
+                    bail!("--port must be 1..=65535\n{usage}");
+                }
+                args.port = Some(port);
+            }
+            "--open" => args.open = true,
+            other if other.starts_with('-') => bail!("unknown argument `{other}`\n{usage}"),
+            path if !project_set => {
+                args.project = PathBuf::from(path);
+                project_set = true;
+            }
+            extra => bail!("unexpected argument `{extra}`\n{usage}"),
+        }
+    }
+    Ok(args)
+}
+
+async fn run_preview_cli(args: PreviewArgs) -> anyhow::Result<()> {
+    let project = args.project.canonicalize().with_context(|| format!("cannot open {}", args.project.display()))?;
+    let settings = Settings::load(&project)?;
+    let (key, branch) = match &args.run {
+        Some(run_id) => {
+            let records = settings.records(&project)?;
+            let events = records.events(run_id)?;
+            let meta = records.meta(run_id)?;
+            if events.is_empty() && meta.is_none() {
+                bail!("there is no run `{run_id}` in {}", project.display());
+            }
+            let merged = records
+                .status(run_id)?
+                .and_then(|s| s["merged"].as_bool())
+                .unwrap_or(false);
+            let branch = tm_daemon::preview::Previews::resolve_run_branch(
+                &project,
+                meta.as_ref().and_then(|m| m.branch.as_deref()),
+                merged,
+            );
+            (run_id.clone(), branch)
+        }
+        None => ("cli-preview".to_string(), None),
+    };
+    let previews = tm_daemon::preview::Previews::new(project.clone(), settings.preview.command.clone());
+    let mut status = previews.start_on_port(&key, branch.as_deref(), args.port).await?;
+    while status.state == "starting" {
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(120)) => {
+                if let Some(next) = previews.status(&key) {
+                    status = next;
+                }
+            }
+            res = wait_for_shutdown() => {
+                let _ = res;
+                previews.stop_all();
+                return Ok(());
+            }
+        }
+    }
+    if status.state == "failed" {
+        let out = previews.output(&key);
+        let reason = status.reason.unwrap_or_else(|| "preview server failed".to_string());
+        if out.is_empty() {
+            bail!("{reason}");
+        }
+        bail!("{reason}\n{out}");
+    }
+    println!("taskmaster: preview {}  ({})", status.url, status.command);
+    println!("taskmaster: directory {}", status.dir);
+    if let Some(note) = &status.reason {
+        println!("taskmaster: note {note}");
+    }
+    if args.open {
+        open_in_browser(&status.url);
+    }
+    println!("taskmaster: press Ctrl-C to stop");
+    let _ = wait_for_shutdown().await?;
+    previews.stop_all();
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
 }
 
 fn eval_args(argv: &[String]) -> anyhow::Result<EvalMode> {
@@ -713,6 +903,7 @@ async fn print_providers(harness: Option<&str>) -> anyhow::Result<()> {
 
 /// What `tm-daemon --help` prints, and what a wrong command line is answered with.
 const USAGE: &str = "usage: tm-daemon providers [--harness <h>]\n       \
+                     tm-daemon preview [<project>] [--run <id>] [--port <n>] [--open]\n       \
                      tm-daemon serve <project> [--bind <addr>] [--lan] [--tailscale] [--auto-resume] [--offline] [--web <dir>]\n       \
                      tm-daemon eval --suite <dir> [--check-only]\n       \
                      tm-daemon eval --gate <baseline.jsonl> <candidate.jsonl> [--max-cost-pct <n>]\n       \
@@ -912,8 +1103,10 @@ mod args_tests {
     fn providers_lists_models_without_a_project() {
         match invocation_from(["providers".to_string()]).unwrap() {
             Invocation::Providers { harness: None } => {}
-            Invocation::Drive(_)
+            Invocation::Cli(_)
+            | Invocation::Drive(_)
             | Invocation::Serve(_)
+            | Invocation::Preview(_)
             | Invocation::Report { .. }
             | Invocation::Eval(_)
             | Invocation::Version
@@ -922,6 +1115,11 @@ mod args_tests {
             }
             Invocation::Providers { harness: Some(name) } => panic!("unexpected filter {name}"),
         }
+        assert!(matches!(invocation_from(Vec::<String>::new()).unwrap(), Invocation::Help));
+        assert!(matches!(
+            invocation_from(["doctor".to_string()]).unwrap(),
+            Invocation::Cli(tm_daemon::cli::Command::Doctor(_))
+        ));
         match invocation_from(["providers".into(), "--harness".into(), "grok".into()]).unwrap() {
             Invocation::Providers { harness: Some(name) } => assert_eq!(name, "grok"),
             _ => panic!("expected one harness"),
@@ -931,6 +1129,41 @@ mod args_tests {
             Ok(_) => panic!("unknown harness was accepted"),
         };
         assert!(err.contains("unknown harness"), "{err}");
+    }
+
+    #[test]
+    fn preview_subcommand_parses_project_run_port_and_open() {
+        match invocation_from(["preview".into()]).unwrap() {
+            Invocation::Preview(args) => {
+                assert_eq!(args.project, PathBuf::from("."));
+                assert_eq!(args.run, None);
+                assert_eq!(args.port, None);
+                assert!(!args.open);
+            }
+            _ => panic!("expected Preview"),
+        }
+        match invocation_from([
+            "preview".into(),
+            "apps/web".into(),
+            "--run".into(),
+            "r-12".into(),
+            "--port".into(),
+            "4173".into(),
+            "--open".into(),
+        ])
+        .unwrap()
+        {
+            Invocation::Preview(args) => {
+                assert_eq!(args.project, PathBuf::from("apps/web"));
+                assert_eq!(args.run.as_deref(), Some("r-12"));
+                assert_eq!(args.port, Some(4173));
+                assert!(args.open);
+            }
+            _ => panic!("expected Preview"),
+        }
+        assert!(invocation_from(["preview".into(), "--port".into(), "0".into()]).is_err());
+        assert!(invocation_from(["preview".into(), "--bogus".into()]).is_err());
+        assert!(USAGE.contains("tm-daemon preview"));
     }
 
     #[test]

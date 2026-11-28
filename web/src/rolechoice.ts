@@ -3,7 +3,7 @@
 // left empty until they pick. The first time every role is picked, the answer is saved, so
 // the question is asked once.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DaemonSettings, Models, Provider, RoleName, Roles } from "./api";
 import { api } from "./api";
 import { prefs, setPrefs, usePrefs, type RoleDefault } from "./prefs";
@@ -97,8 +97,16 @@ export function useChoice(settings: DaemonSettings | null | undefined) {
   usePrefs();
   const [touched, setTouched] = useState(false);
   const [choice, setChoice] = useState<Choice>(() => startingChoice(settings));
+  const prevProject = useRef<string | undefined>(settings?.project);
   const seedKey = `${settings?.project ?? ""}|${JSON.stringify(settings?.roles ?? {})}|${JSON.stringify(settings?.models ?? {})}`;
   useEffect(() => {
+    const projectChanged = Boolean(prevProject.current && settings?.project && prevProject.current !== settings.project);
+    if (settings?.project) prevProject.current = settings.project;
+    if (projectChanged) {
+      setTouched(false);
+      setChoice(startingChoice(settings));
+      return;
+    }
     if (!touched) setChoice(startingChoice(settings));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seedKey, touched]);

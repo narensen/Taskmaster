@@ -3,8 +3,18 @@
 // daemon falls back to serving the project's files when there is no dev server, or when
 // the dev server dies, and says so here.
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Crosshair, MonitorPlay, Play, Square, ExternalLink as Out } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Crosshair,
+  ExternalLink as Out,
+  Monitor,
+  MonitorPlay,
+  Play,
+  RefreshCw,
+  RotateCw,
+  Smartphone,
+  Square,
+} from "lucide-react";
 import { api, type PreviewCapture, type PreviewView, type RunDetail } from "../api";
 import { toast } from "../overlay";
 
@@ -81,22 +91,80 @@ function previewRoutePath(id: string, pathname: string): string {
   return rel || "/";
 }
 
+function normalizeRoute(raw?: string | null): string {
+  const s = (raw ?? "/").trim();
+  if (!s) return "/";
+  return s.startsWith("/") ? s : `/${s}`;
+}
+
+function joinPreviewUrl(base: string, routePath: string): string {
+  const cleanBase = base.replace(/\/+$/, "");
+  const cleanRoute = normalizeRoute(routePath);
+  return cleanRoute === "/" ? `${cleanBase}/` : `${cleanBase}${cleanRoute}`;
+}
+
+function isLoopbackHost(): boolean {
+  const h = window.location.hostname;
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
 export function LivePreview({
   id,
   detail,
   onCapture,
+  autoStart = false,
+  autoStartNonce = 0,
+  route,
+  onRouteChange,
+  onStatusChange,
 }: {
   id: string;
   detail: RunDetail;
   onCapture?: (capture: PreviewCapture) => void;
+  autoStart?: boolean;
+  autoStartNonce?: number;
+  route?: string;
+  onRouteChange?: (route: string) => void;
+  onStatusChange?: (view: PreviewView | null) => void;
 }) {
   const [view, setView] = useState<PreviewView | null>(null);
   const [busy, setBusy] = useState(false);
-  const [frame, setFrame] = useState(false);
+  const [frame, setFrame] = useState(true);
   const [designMode, setDesignMode] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [internalRoute, setInternalRoute] = useState("/");
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const cleanupRef = useRef<(() => void) | null>(null);
+  const frameDismissedRef = useRef(false);
+  const autoKeyRef = useRef("");
+
+  const routes = useMemo(() => {
+    const fromPlan = detail.plan?.pages.map((p) => ({ id: p.id, route: normalizeRoute(p.route) })) ?? [];
+    const raw = fromPlan.length
+      ? fromPlan
+      : detail.pages.map((p) => ({ id: p.id, route: normalizeRoute(p.route) }));
+    const seen = new Set<string>();
+    return raw.filter((item) => {
+      if (seen.has(item.route)) return false;
+      seen.add(item.route);
+      return true;
+    });
+  }, [detail]);
+
+  const activeRoute = normalizeRoute(route ?? internalRoute);
+  const selectRoute = useCallback(
+    (nextRoute: string) => {
+      const norm = normalizeRoute(nextRoute);
+      setInternalRoute(norm);
+      onRouteChange?.(norm);
+      frameDismissedRef.current = false;
+      setFrame(true);
+    },
+    [onRouteChange],
+  );
+
   const live = view?.state === "starting" || view?.state === "running";
   const passed = detail.pages.some((p) => p.state === "passed");
   const building = (detail.phase === "planning" || detail.phase === "awaiting_approval") && !passed;
@@ -106,18 +174,84 @@ export function LivePreview({
   const load = useCallback(() => {
     api.preview(id).then(setView).catch(() => {});
   }, [id]);
+
   useEffect(() => {
     setView(null);
-    setFrame(false);
+    frameDismissedRef.current = false;
+    setFrame(true);
     setDesignMode(false);
+    setViewport("desktop");
+    setReloadNonce(0);
+    setInternalRoute(routes[0]?.route ?? "/");
+    autoKeyRef.current = "";
     load();
-  }, [load]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, load]);
+
+  useEffect(() => {
+    onStatusChange?.(view);
+  }, [view, onStatusChange]);
+
+  // Auto-embed once the preview server reports running unless the user explicitly collapsed it.
+  useEffect(() => {
+    if (view?.state === "running" && !frameDismissedRef.current) {
+      setFrame(true);
+    }
+  }, [view?.state]);
+
   // Follow the server from starting to running, or to its exit.
   useEffect(() => {
     if (!live) return;
     const t = window.setInterval(load, 1200);
     return () => window.clearInterval(t);
   }, [live, load]);
+
+  const act = useCallback(
+    async (action: "start" | "restart" | "stop") => {
+      setBusy(true);
+      try {
+        const next = await (action === "start"
+          ? api.startPreview(id)
+          : action === "restart"
+            ? api.restartPreview(id)
+            : api.stopPreview(id));
+        setView(next);
+        if (action === "stop") {
+          setFrame(false);
+          setDesignMode(false);
+        } else {
+          frameDismissedRef.current = false;
+          setFrame(true);
+          if (action === "restart") setReloadNonce((n) => n + 1);
+        }
+      } catch (err) {
+        const label =
+          action === "start"
+            ? "The preview did not start"
+            : action === "restart"
+              ? "The preview did not restart"
+              : "The preview did not stop";
+        toast(label, err instanceof Error ? err.message : String(err));
+        load();
+      } finally {
+        setBusy(false);
+      }
+    },
+    [id, load],
+  );
+
+  useEffect(() => {
+    if (!view || building || busy) return;
+    const key = autoStartNonce > 0 ? `nonce:${id}:${autoStartNonce}` : autoStart ? `auto:${id}` : "";
+    if (!key || autoKeyRef.current === key) return;
+    autoKeyRef.current = key;
+    if (view.state === "none" || view.state === "stopped") {
+      void act("start");
+    } else if (view.state === "running") {
+      frameDismissedRef.current = false;
+      setFrame(true);
+    }
+  }, [act, autoStart, autoStartNonce, building, busy, id, view]);
 
   const detachDesignListeners = useCallback(() => {
     cleanupRef.current?.();
@@ -223,34 +357,28 @@ export function LivePreview({
 
   if (!view) return null;
 
-  const act = async (start: boolean) => {
-    setBusy(true);
-    try {
-      setView(await (start ? api.startPreview(id) : api.stopPreview(id)));
-      setFrame(start);
-      if (!start) setDesignMode(false);
-    } catch (err) {
-      toast(start ? "The preview did not start" : "The preview did not stop", err instanceof Error ? err.message : String(err));
-      load();
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const toggleDesignMode = () => {
     setDesignMode((on) => {
       const next = !on;
-      if (next) setFrame(true);
+      if (next) {
+        frameDismissedRef.current = false;
+        setFrame(true);
+      }
       return next;
     });
   };
 
-  const frameSrc = designMode ? api.previewProxyUrl(id) : view.url ?? "";
+  const loopback = isLoopbackHost();
+  const useProxy = designMode || !loopback;
+  const directUrl = view.url ? joinPreviewUrl(view.url, activeRoute) : "";
+  const proxyUrl = api.previewProxyUrl(id, activeRoute);
+  const frameSrc = useProxy ? proxyUrl : directUrl;
+  const openUrl = loopback && directUrl ? directUrl : proxyUrl;
 
   return (
     <section className="live-preview" data-testid="live-preview" data-state={view.state}>
       <div className="row between gap wrap">
-        <div className="row gap">
+        <div className="row gap wrap">
           <span className="lp-ico" aria-hidden>
             <MonitorPlay size={14} />
           </span>
@@ -258,15 +386,61 @@ export function LivePreview({
           <span className={`badge ${TONE[view.state]}`} data-testid="live-preview-state">
             {view.state === "none" ? "not started" : view.state}
           </span>
-          {live && view.url && (
-            <a href={view.url} target="_blank" rel="noreferrer" className="small row gap lp-url mono" data-testid="live-preview-url">
-              {view.url} <Out size={12} aria-hidden />
+          {live && openUrl && (
+            <a
+              href={openUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="small row gap lp-url mono"
+              data-testid="live-preview-url"
+              title="Open preview in a separate browser tab"
+            >
+              {loopback && view.url ? view.url : "open tab"} <Out size={12} aria-hidden />
             </a>
           )}
         </div>
-        <div className="row gap">
+        <div className="row gap wrap">
           {live && view.state === "running" && (
             <>
+              <div className="seg mini" role="group" aria-label="Preview viewport">
+                <button
+                  type="button"
+                  className={viewport === "desktop" ? "on" : ""}
+                  onClick={() => setViewport("desktop")}
+                  title="Full width desktop preview"
+                  aria-label="Desktop viewport"
+                >
+                  <Monitor size={12} aria-hidden />
+                </button>
+                <button
+                  type="button"
+                  className={viewport === "mobile" ? "on" : ""}
+                  onClick={() => setViewport("mobile")}
+                  title="Mobile preview (360px)"
+                  aria-label="Mobile viewport"
+                >
+                  <Smartphone size={12} aria-hidden />
+                </button>
+              </div>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                title="Reload the preview frame"
+                data-testid="live-preview-reload"
+              >
+                <RotateCw size={12} aria-hidden /> Reload
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={busy}
+                onClick={() => void act("restart")}
+                title="Restart the preview server (picks up latest build or merged changes)"
+                data-testid="live-preview-restart"
+              >
+                <RefreshCw size={12} aria-hidden /> Restart
+              </button>
               <button
                 type="button"
                 className={`ghost small ${designMode ? "on" : ""}`}
@@ -278,22 +452,56 @@ export function LivePreview({
               >
                 <Crosshair size={12} aria-hidden /> {designMode ? "Design mode on" : "Design mode"}
               </button>
-              <button type="button" className="ghost small" onClick={() => setFrame((f) => !f)}>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() =>
+                  setFrame((f) => {
+                    const next = !f;
+                    frameDismissedRef.current = !next;
+                    return next;
+                  })
+                }
+              >
                 {frame ? "Hide frame" : "Show here"}
               </button>
             </>
           )}
           {live ? (
-            <button type="button" className="small" disabled={busy} onClick={() => void act(false)} data-testid="live-preview-stop">
+            <button type="button" className="small" disabled={busy} onClick={() => void act("stop")} data-testid="live-preview-stop">
               <Square size={12} aria-hidden /> Stop
             </button>
           ) : (
-            <button type="button" className="small" disabled={busy || !!reason} title={reason ?? "Start the project's dev server for this run"} onClick={() => void act(true)} data-testid="live-preview-start">
+            <button
+              type="button"
+              className="primary small"
+              disabled={busy || !!reason}
+              title={reason ?? "Start the preview server for this run"}
+              onClick={() => void act("start")}
+              data-testid="live-preview-start"
+            >
               <Play size={12} aria-hidden /> {view.state === "none" ? "Start preview" : "Start again"}
             </button>
           )}
         </div>
       </div>
+
+      {view.state === "running" && routes.length > 0 && (
+        <div className="lp-routes" role="group" aria-label="Preview routes">
+          {routes.map((r) => (
+            <button
+              key={r.route}
+              type="button"
+              className={`lp-route-chip mono ${activeRoute === r.route ? "on" : ""}`}
+              onClick={() => selectRoute(r.route)}
+              title={`Preview route ${r.route} (${r.id})`}
+            >
+              {r.route}
+            </button>
+          ))}
+        </div>
+      )}
+
       {designMode && live && view.state === "running" && (
         <div className="small muted" data-testid="design-mode-hint">
           Click any element in the preview to attach its CSS selector, HTML, and styles to the composer.
@@ -301,7 +509,11 @@ export function LivePreview({
       )}
       {!live && reason && <div className="muted small">{reason}</div>}
       {hint && <div className="muted small">{hint}</div>}
-      {live && view.reason && <div className="small lp-note" data-testid="live-preview-note">{view.reason}</div>}
+      {live && view.reason && (
+        <div className="small lp-note" data-testid="live-preview-note">
+          {view.reason}
+        </div>
+      )}
       {view.command && <div className="muted small clip mono lp-cmd">$ {view.command}</div>}
       {view.state === "failed" && (
         <div className="live-preview-fail small" data-testid="live-preview-failure">
@@ -311,18 +523,19 @@ export function LivePreview({
       )}
       {/* Only once it answers: a frame loaded while the server is starting stays broken. */}
       {frame && view.state === "running" && frameSrc && (
-        <iframe
-          ref={iframeRef}
-          key={`${designMode ? "proxy" : "direct"}:${view.url}:${view.started ?? ""}`}
-          className={`live-preview-frame ${designMode ? "is-design-mode" : ""}`}
-          title="Live preview"
-          src={frameSrc}
-          data-testid="live-preview-frame"
-          onLoad={() => {
-            if (designMode) attachDesignListeners();
-          }}
-          style={{ height: 320 }}
-        />
+        <div className={`lp-frame-stage ${viewport === "mobile" ? "is-mobile" : ""}`}>
+          <iframe
+            ref={iframeRef}
+            key={`${useProxy ? "proxy" : "direct"}:${activeRoute}:${view.url}:${view.started ?? ""}:${reloadNonce}`}
+            className={`live-preview-frame ${designMode ? "is-design-mode" : ""}`}
+            title="Live preview"
+            src={frameSrc}
+            data-testid="live-preview-frame"
+            onLoad={() => {
+              if (designMode) attachDesignListeners();
+            }}
+          />
+        </div>
       )}
     </section>
   );

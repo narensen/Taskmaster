@@ -219,8 +219,13 @@ fn auth_headers(kind: Kind, token: &str, user: &str) -> Result<Vec<(String, Stri
     Ok(headers)
 }
 
+/// Headers needed for authenticated GitHub API requests.
+pub fn github_headers(token: &str) -> Result<Vec<(String, String)>, String> {
+    auth_headers(Kind::Github, token, "")
+}
+
 /// GitHub.com uses `api.github.com`. A GitHub Enterprise host uses `{base}/api/v3`.
-fn github_api(base: &str) -> String {
+pub fn github_api(base: &str) -> String {
     if base == Kind::Github.default_base() { "https://api.github.com".into() } else { format!("{base}/api/v3") }
 }
 

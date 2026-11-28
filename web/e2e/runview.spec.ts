@@ -210,6 +210,43 @@ test("a finished run can give a seat to another provider for the next turn", asy
   await expect(page.getByText("Worker switched")).toBeVisible();
 });
 
+test("switching a seat to another provider lets you pick a specific model before submitting", async ({ openFixture, page, daemon }) => {
+  test.setTimeout(60_000);
+  await finishedRun(daemon.fixture!, "switch-model-run", "Pick another provider and specific model");
+  const providers = [
+    { id: "grok", name: "Grok", installed: true, install: "", login: "", error: null, models: [{ id: "grok-4", name: "Grok 4", default: true }] },
+    {
+      id: "codex",
+      name: "Codex",
+      installed: true,
+      install: "",
+      login: "",
+      error: null,
+      models: [
+        { id: "gpt-5.2-codex", name: "GPT-5.2 Codex", default: true },
+        { id: "gpt-5.1-codex-mini", name: "GPT-5.1 Codex Mini", default: false },
+      ],
+    },
+  ];
+  let sent: unknown = null;
+  await page.route("**/api/providers*", (route) => route.fulfill({ json: { providers } }));
+  await page.route("**/api/runs/switch-model-run/roles", async (route) => {
+    sent = route.request().postDataJSON();
+    await route.fulfill({ json: { roles: {}, models: {}, handoff: { to: { worker: "codex" } } } });
+  });
+  await openFixture("/runs/switch-model-run");
+  await page.getByTestId("switch-providers").click();
+  const pop = page.getByTestId("switch-popover");
+  await pop.getByRole("button", { name: /^Worker provider for the next turn/ }).click();
+  const prov = page.locator(".prov-pop").last();
+  await prov.getByRole("listbox", { name: "Providers" }).getByRole("option", { name: /Codex/ }).click();
+  // Clicking Codex must keep both popovers open so the user can choose a specific model.
+  await expect(prov).toBeVisible();
+  expect(sent).toBeNull();
+  await prov.getByRole("option", { name: "GPT-5.1 Codex Mini" }).click();
+  await expect.poll(() => sent).toEqual({ roles: { worker: "codex" }, models: { worker: "gpt-5.1-codex-mini" } });
+});
+
 test("Review sits in the mode picker of a finished run, not in a box after every turn", async ({ openFixture, page, daemon }) => {
   test.setTimeout(60_000);
   const fixture = daemon.fixture!;
@@ -230,3 +267,28 @@ test("Review sits in the mode picker of a finished run, not in a box after every
   const job = await (await fetch(`${fixture.url}/api/reviews/${mine.id}`, { headers })).json();
   expect(job.focus).toBe("Look hard at the cart totals");
 });
+
+test("one-click Preview opens the panel, starts and embeds the app, supports viewport toggle and restart", async ({ openFixture, page, daemon }) => {
+  test.setTimeout(60_000);
+  await finishedRun(daemon.fixture!, "preview-easy", "A simple page to preview");
+  await openFixture("/runs/preview-easy");
+
+  await expect(page.getByTestId("open-preview")).toBeVisible();
+  await expect(page.getByTestId("done-preview")).toBeVisible();
+
+  await page.getByTestId("open-preview").click();
+  await expect(page.getByTestId("live-preview")).toBeVisible();
+  await expect(page.getByTestId("live-preview-state")).toHaveText("running", { timeout: 15_000 });
+  await expect(page.getByTestId("live-preview-frame")).toBeVisible();
+  await expect(page.getByPlaceholder("Custom URL, e.g. http://127.0.0.1:3000")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Mobile viewport" }).click();
+  await expect(page.locator(".lp-frame-stage.is-mobile")).toBeVisible();
+
+  await page.getByTestId("live-preview-restart").click();
+  await expect(page.getByTestId("live-preview-state")).toHaveText("running", { timeout: 15_000 });
+
+  await page.getByTestId("live-preview-stop").click();
+  await expect(page.getByTestId("live-preview-state")).toHaveText("stopped");
+});
+

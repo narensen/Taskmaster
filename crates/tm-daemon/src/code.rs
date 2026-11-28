@@ -19,7 +19,7 @@
 //! await test(paths?)                  {ok, failed, output, targets, interpreter}: project tests (or explicit paths), in the sandbox
 //! await testAffected(paths?)          {ok, affectedFiles, testFiles, failed, output}: runs only affected tests matching paths/git status
 //! await check()                       problems the static checks find in the worktree
-//! await browser(action, args)         open | click | type | screenshot | console on the page's preview
+//! await browser(action, args)         open | click | type | screenshot | console | audit on the page's preview
 //! console.log(...)                    lines returned with the result
 //! ```
 //!
@@ -2151,7 +2151,7 @@ impl Extension for CodeTools {
         let description = if scope.read_only {
             "Async JS body over repo (relative paths). Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, status, wait, console.log."
         } else {
-            "Async JS body over worktree (relative paths; await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test(paths?), testAffected(paths?), check, browser, status, wait, console.log. Use `files` or `writeFile` for raw multi-line files; end with `return await test(...)`."
+            "Async JS body over worktree (relative paths; await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test(paths?), testAffected(paths?), check, browser(action, args), status, wait, console.log. Use `files`/`writeFile` for raw multi-line files; end with `return await test(...)` (or `browser(\"audit\")` for UI)."
         };
         let properties = if scope.read_only {
             json!({
@@ -3123,7 +3123,7 @@ mod tests {
         // Create an isolated shared venv WITHOUT pytest installed in it, then stamp it as if a
         // buggy host probe had approved it.
         let mk = std::process::Command::new("python3")
-            .args(["-m", "venv", &shared.display().to_string()])
+            .args(["-m", "venv", "--without-pip", &shared.display().to_string()])
             .status()
             .unwrap();
         assert!(mk.success());

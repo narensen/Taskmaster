@@ -72,7 +72,7 @@
 //! GET  /api/mcp                   user-configured MCP servers
 //! POST /api/mcp                   add or update a user MCP server
 //! POST /api/mcp/{name}/remove     remove a user MCP server
-//! POST /api/connect/network       {open} listen on the local network too, or stop
+//! POST /api/connect/network       {mode?, open?} listen on LAN, Tailscale, or local only
 //! GET  /api/push                  phone notifications: VAPID key, subscriptions, ntfy
 //! POST /api/push/subscribe        {endpoint, p256dh, auth, label?} a browser's Web Push subscription
 //! POST /api/push/unsubscribe      {endpoint}
@@ -97,6 +97,9 @@
 //! POST /api/runs/{id}/contracts/propose evaluate mid-flight Contract RFC (additive vs breaking)
 //! GET  /api/scorecard/stratified  stratified per-(model, difficulty, language) scorecard & auto-route
 //! GET  /api/eval/suite            list bench/suite evaluation tasks
+//! GET  /api/rsi/draft             build a redacted GitHub issue preview for a run/review error
+//! POST /api/rsi/draft             build a redacted GitHub issue preview from an error payload
+//! POST /api/rsi/report            file a confirmed GitHub issue (requires explicit consent: true)
 //! ```
 //!
 //! Installing, updating and signing in to harness CLIs is in `api/setup.rs`, and the
@@ -292,7 +295,7 @@ struct RunsTracker {
     entries: HashMap<(PathBuf, String), (String, u64)>,
 }
 
-struct App {
+pub(crate) struct App {
     /// Parent of the first project this daemon opened; new projects are created here.
     workspace: PathBuf,
     project_slot: Mutex<PathBuf>,
@@ -456,11 +459,19 @@ impl Server {
         let router = router(app.clone());
         let _ = app.router.set(router.clone());
         app.spawn_alerts();
-        // Opened to the local network from Connect before: open it again.
-        if crate::settings::Settings::load(&app.project()).is_ok_and(|s| s.connect.network)
-            && let Err(err) = app.open_network().await
-        {
-            eprintln!("taskmaster: the local network could not be opened: {err:#}");
+        // Opened to LAN or Tailscale from Connect before: open it again.
+        if let Ok(settings) = crate::settings::Settings::load(&app.project()) {
+            let mode = settings
+                .connect
+                .mode
+                .as_deref()
+                .filter(|m| matches!(*m, "lan" | "tailscale" | "local"))
+                .or(if settings.connect.network { Some("lan") } else { None });
+            if let Some(mode) = mode.filter(|m| *m == "lan" || *m == "tailscale")
+                && let Err(err) = app.open_network_mode(mode).await
+            {
+                eprintln!("taskmaster: the {mode} network could not be opened: {err:#}");
+            }
         }
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router)
@@ -526,6 +537,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/diff-stats", get(desk::diff_stats))
         .route("/api/runs/{id}/pr", post(desk::open_pr))
         .route("/api/runs/{id}/preview", get(desk::preview).post(desk::start_preview))
+        .route("/api/runs/{id}/preview/restart", post(desk::restart_preview))
         .route("/api/runs/{id}/preview/stop", post(desk::stop_preview))
         .route("/api/runs/{id}/preview/capture", post(desk::preview_capture))
         .route("/api/approvals", get(desk::approvals))
@@ -597,6 +609,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/contracts/propose", post(ops::propose_contract))
         .route("/api/scorecard/stratified", get(ops::stratified_scorecard))
         .route("/api/eval/suite", get(ops::eval_suite))
+        .route("/api/rsi/draft", get(crate::rsi::draft_get).post(crate::rsi::draft_post))
+        .route("/api/rsi/report", post(crate::rsi::report))
         .route("/api/web-access", get(ops::get_web_access).post(ops::update_web_access))
         .route("/api/web-access/cache/clear", post(ops::clear_web_cache))
         .route("/api/connect", get(connect::overview))
@@ -734,9 +748,9 @@ async fn json_errors(request: Request, next: Next) -> Response {
     reply
 }
 
-struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(StatusCode, String);
 
-fn fail(status: StatusCode, message: impl Into<String>) -> ApiError {
+pub(crate) fn fail(status: StatusCode, message: impl Into<String>) -> ApiError {
     ApiError(status, message.into())
 }
 
@@ -752,9 +766,9 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-type Reply = Result<Response, ApiError>;
+pub(crate) type Reply = Result<Response, ApiError>;
 
-fn ok(body: Value) -> Reply {
+pub(crate) fn ok(body: Value) -> Reply {
     Ok(Json(body).into_response())
 }
 
@@ -840,7 +854,7 @@ enum Decision {
 }
 
 impl App {
-    fn project(&self) -> PathBuf {
+    pub(crate) fn project(&self) -> PathBuf {
         self.project_slot.lock().unwrap().clone()
     }
 

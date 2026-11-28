@@ -3,6 +3,7 @@ import { ChevronRight, ClipboardList, GitCompare, Plus, X } from "lucide-react";
 import { api, type Judged } from "../api";
 import { useProviders, useSettings } from "../query";
 import { ProviderPicker } from "../components/ProviderPicker";
+import { RsiPrompt } from "../components/RsiPrompt";
 import { ago } from "../format";
 import { Link, navigate } from "../router";
 import { Badge, Code, Empty, Field, Loading, Problem, Spinner, useAction, useLoad } from "../ui";
@@ -213,6 +214,9 @@ export function ReviewView({ id }: { id: string }) {
         </div>
       )}
       {j.error && <p className="error-line">{j.error}</p>}
+      {j.status === "failed" && j.error !== "cancelled" && (
+        <RsiPrompt kind="review" review={j.id} error={j.error} />
+      )}
       {j.report && !j.report.reviewed && <Empty title="Nothing changed, so nothing was reviewed" icon={<GitCompare size={18} strokeWidth={1.5} />} />}
       {j.report?.reviewed && (
         <>

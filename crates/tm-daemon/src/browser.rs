@@ -8,7 +8,7 @@
 //! on the site. The permission gate allows the tool on that origin only.
 //!
 //! Tools, served beside the Dictionary under the page's token: `browser_open`,
-//! `browser_click`, `browser_type`, `browser_screenshot` and `browser_console`.
+//! `browser_click`, `browser_type`, `browser_screenshot`, `browser_console` and `browser_audit`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -235,11 +235,16 @@ pub struct PageBrowsers {
     sites: Mutex<HashMap<String, Arc<Site>>>,
 }
 
-const TOOL_NAMES: [&str; 5] = ["browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_console"];
+const TOOL_NAMES: [&str; 6] = ["browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_console", "browser_audit"];
 
 impl PageBrowsers {
     pub fn new(chrome: PathBuf, project: PathBuf) -> Arc<PageBrowsers> {
         Arc::new(PageBrowsers { chrome, project, browser: tokio::sync::Mutex::new(None), sites: Mutex::new(HashMap::new()) })
+    }
+
+    /// Return the current attached preview origin for `page`, if any.
+    pub fn origin(&self, page: &str) -> Option<String> {
+        self.site(page).map(|site| site.origin.clone())
     }
 
     /// Serve `root` for `page` on a port of its own, and return its origin. A page that is
@@ -401,7 +406,7 @@ impl PageBrowsers {
     }
 
     async fn run(&self, site: &Site, name: &str, args: &Value) -> anyhow::Result<Value> {
-        if name == "browser_open" {
+        if matches!(name, "browser_open" | "browser_audit") {
             self.ready(site).await?;
         }
         let mut slot = self.browser.lock().await;
@@ -409,29 +414,20 @@ impl PageBrowsers {
         match name {
             "browser_open" => {
                 let path = args["path"].as_str().or_else(|| args["url"].as_str()).unwrap_or("/");
-                let url = site_url(&site.origin, path)?;
-                browser.forget(&session);
-                browser.take_blocked(&session);
-                browser.call("Page.navigate", json!({ "url": url }), Some(&session)).await?;
-                let mine = session.clone();
-                browser.wait_for(Duration::from_secs(20), move |e| e["sessionId"] == mine.as_str() && e["method"] == "Page.loadEventFired").await;
-                browser.wait_for(Duration::from_millis(800), |_| false).await;
-                *site.last.lock().unwrap() = url.clone();
-                let status = browser
-                    .events
-                    .iter()
-                    .rev()
-                    .find(|e| e["sessionId"] == session.as_str() && e["method"] == "Network.responseReceived" && e["params"]["type"] == "Document")
-                    .and_then(|e| e["params"]["response"]["status"].as_u64());
-                let page = evaluate(browser, &session, PAGE_SUMMARY).await?;
-                let errors = problems(&browser.events, &session, &url, false).len() + browser.blocked.get(&session).map_or(0, Vec::len);
+                let (url, status, page, found) = open_and_collect(site, browser, &session, path).await?;
+                let detail = if found.is_empty() {
+                    "0 problems so far; call browser_audit for full DOM/UI checks.".to_string()
+                } else {
+                    let preview: String = found.iter().take(10).map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n");
+                    let extra = if found.len() > 10 { format!("\n... (+{} more; call browser_console or browser_audit)", found.len() - 10) } else { String::new() };
+                    format!("{} problem(s):\n{preview}{extra}", found.len())
+                };
                 Ok(text(format!(
-                    "Opened {url}{}\nTitle: {}\n{}\n\n{} problem{} so far; browser_console lists them.",
+                    "Opened {url}{}\nTitle: {}\n{}\n\n{}",
                     status.map(|s| format!(" (HTTP {s})")).unwrap_or_default(),
                     page["title"].as_str().unwrap_or(""),
                     page["text"].as_str().unwrap_or(""),
-                    errors,
-                    if errors == 1 { "" } else { "s" },
+                    detail,
                 )))
             }
             "browser_click" => {
@@ -480,15 +476,117 @@ impl PageBrowsers {
             "browser_console" => {
                 browser.wait_for(Duration::from_millis(200), |_| false).await;
                 let url = site.last.lock().unwrap().clone();
-                let mut found = problems(&browser.events, &session, &url, false);
-                for blocked in browser.blocked.get(&session).into_iter().flatten() {
-                    found.push(format!("blocked a request to another origin: {blocked}"));
+                let mut found = collect_problems(browser, &session, &url);
+                if !url.is_empty() {
+                    for issue in crate::runtime::dom_health_issues(browser, &session).await {
+                        if !found.contains(&issue) {
+                            found.push(issue);
+                        }
+                    }
+                    // Include any late failures uncovered while waiting for images.
+                    for p in collect_problems(browser, &session, &url) {
+                        if !found.contains(&p) {
+                            found.push(p);
+                        }
+                    }
                 }
                 Ok(text(if found.is_empty() { "No console errors, failed loads or blocked requests.".to_string() } else { found.join("\n") }))
+            }
+            "browser_audit" => {
+                let requested_path = args["path"].as_str().or_else(|| args["url"].as_str());
+                let current_last = site.last.lock().unwrap().clone();
+                let (url, doc_ok, mut issues) = if let Some(path) = requested_path {
+                    let (url, status, _page, found) = open_and_collect(site, browser, &session, path).await?;
+                    (url, status.is_none_or(|s| s < 400), found)
+                } else if current_last.is_empty() {
+                    let (url, status, _page, found) = open_and_collect(site, browser, &session, "/").await?;
+                    (url, status.is_none_or(|s| s < 400), found)
+                } else {
+                    let mut found = collect_problems(browser, &session, &current_last);
+                    for issue in crate::runtime::dom_health_issues(browser, &session).await {
+                        if !found.contains(&issue) {
+                            found.push(issue);
+                        }
+                    }
+                    for p in collect_problems(browser, &session, &current_last) {
+                        if !found.contains(&p) {
+                            found.push(p);
+                        }
+                    }
+                    (current_last, true, found)
+                };
+                if doc_ok {
+                    match tokio::time::timeout(Duration::from_secs(30), crate::audit::audit(browser, &session)).await {
+                        Ok(Ok(audit)) => {
+                            for finding in audit.found {
+                                issues.push(format!("[{}] {}", finding.check, finding.text));
+                            }
+                        }
+                        Ok(Err(err)) => issues.push(format!("[audit] UI audit error: {err:#}")),
+                        Err(_) => issues.push("[audit] UI audit timed out after 30s".to_string()),
+                    }
+                }
+                if issues.is_empty() {
+                    Ok(text(format!("AUDIT_OK: 0 errors, 0 DOM/UI defects on {url}.")))
+                } else {
+                    let lines: Vec<String> = issues.iter().map(|i| format!("- {i}")).collect();
+                    Ok(text(format!(
+                        "AUDIT_FAILED: {} issue(s) found on {url} — fix them and re-run browser_audit until AUDIT_OK:\n{}",
+                        issues.len(),
+                        lines.join("\n")
+                    )))
+                }
             }
             other => bail!("unknown browser tool `{other}`"),
         }
     }
+}
+
+fn collect_problems(browser: &Browser, session: &str, url: &str) -> Vec<String> {
+    let mut found = problems(&browser.events, session, url, false);
+    for blocked in browser.blocked.get(session).into_iter().flatten() {
+        let line = format!("blocked a request to another origin: {blocked}");
+        if !found.contains(&line) {
+            found.push(line);
+        }
+    }
+    found
+}
+
+async fn open_and_collect(
+    site: &Site,
+    browser: &mut Browser,
+    session: &str,
+    path: &str,
+) -> anyhow::Result<(String, Option<u64>, Value, Vec<String>)> {
+    let url = site_url(&site.origin, path)?;
+    browser.forget(session);
+    browser.take_blocked(session);
+    browser.call("Page.navigate", json!({ "url": url }), Some(session)).await?;
+    let mine = session.to_string();
+    browser.wait_for(Duration::from_secs(20), move |e| e["sessionId"] == mine.as_str() && e["method"] == "Page.loadEventFired").await;
+    browser.wait_for(Duration::from_millis(800), |_| false).await;
+    *site.last.lock().unwrap() = url.clone();
+    let status = browser
+        .events
+        .iter()
+        .rev()
+        .find(|e| e["sessionId"] == session && e["method"] == "Network.responseReceived" && e["params"]["type"] == "Document")
+        .and_then(|e| e["params"]["response"]["status"].as_u64());
+    let doc_ok = status.is_none_or(|s| s < 400);
+    let page = evaluate(browser, session, PAGE_SUMMARY).await?;
+    let dom_issues = if doc_ok {
+        crate::runtime::dom_health_issues(browser, session).await
+    } else {
+        Vec::new()
+    };
+    let mut found = collect_problems(browser, session, &url);
+    for issue in dom_issues {
+        if !found.contains(&issue) {
+            found.push(issue);
+        }
+    }
+    Ok((url, status, page, found))
 }
 
 const PAGE_SUMMARY: &str = r#"(() => {
@@ -573,6 +671,7 @@ impl Extension for PageBrowsers {
         let Some(site) = self.site(&grant.page) else { return Vec::new() };
         let on = format!("Only {} (this page's own preview) can be opened.", site.origin);
         let path = json!({ "type": "object", "properties": { "path": { "type": "string", "description": "A path on the preview, such as /" } }, "required": ["path"] });
+        let optional_path = json!({ "type": "object", "properties": { "path": { "type": "string", "description": "Optional path on the preview to open before auditing, such as /" } } });
         let target = |extra: Value| {
             let mut props = json!({
                 "selector": { "type": "string", "description": "A CSS selector" },
@@ -584,11 +683,12 @@ impl Extension for PageBrowsers {
             json!({ "type": "object", "properties": props })
         };
         vec![
-            json!({ "name": "browser_open", "description": format!("Open a path of the page you are building in a real browser. Returns its title, visible text and controls. {on}"), "inputSchema": path }),
+            json!({ "name": "browser_open", "description": format!("Open a path of the page you are building in a real browser. Returns its title, visible text, controls, and load/DOM problems. {on}"), "inputSchema": path }),
             json!({ "name": "browser_click", "description": "Click an element on the open page, found by CSS selector or by its visible text.", "inputSchema": target(json!({})) }),
             json!({ "name": "browser_type", "description": "Type into a field on the open page. `submit` presses Enter after.", "inputSchema": target(json!({ "text": { "type": "string", "description": "What to type" }, "label": { "type": "string", "description": "Visible label or placeholder of the field, when there is no selector" }, "submit": { "type": "boolean" } })) }),
             json!({ "name": "browser_screenshot", "description": "A screenshot of the open page, to check how it looks.", "inputSchema": { "type": "object", "properties": { "full_page": { "type": "boolean" } } } }),
-            json!({ "name": "browser_console", "description": "Console errors, uncaught exceptions, failed loads and blocked requests since the page was opened.", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "browser_console", "description": "Console errors, uncaught exceptions, failed loads, broken images/blank DOM, and blocked requests since the page was opened.", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "browser_audit", "description": format!("Run the full runtime, DOM, and UI quality audit on the open page (or an optional path) in a real browser: console errors, broken images, blank page, h1, labels, control styling, :focus-visible, 360px overflow, form probe, and localStorage corruption recovery. Loop fixes until it reports AUDIT_OK. {on}"), "inputSchema": optional_path }),
         ]
     }
 
@@ -637,7 +737,7 @@ mod tests {
         let other = Grant { run: "r".into(), page: "elsewhere".into(), unit: String::new() };
         let origin = browsers.attach("pantry", &dir).unwrap();
         assert!(browsers.attached("pantry"));
-        assert_eq!(browsers.tools(&mine).len(), 5);
+        assert_eq!(browsers.tools(&mine).len(), 6);
         assert!(browsers.tools(&other).is_empty(), "a page with no preview gets no browser");
         assert!(browsers.call(&mine, "cite", &json!({})).await.is_none(), "not a browser tool");
 
@@ -645,6 +745,7 @@ mod tests {
         let said = text_of(&opened);
         assert!(said.contains("Title: Pantry") && said.contains("0 jars") && said.contains("button[submit] \"Add jar\""), "{said}");
         assert!(said.contains(&origin));
+        assert!(said.contains("BROKEN_IMAGE") || said.contains("blocked a request"), "browser_open should surface inline problems: {said}");
 
         let typed = browsers.call(&mine, "browser_type", &json!({ "label": "Jar name", "text": "Quince" })).await.unwrap();
         assert_eq!(typed["isError"], false, "{typed}");
@@ -657,6 +758,10 @@ mod tests {
         let console = text_of(&browsers.call(&mine, "browser_console", &json!({})).await.unwrap());
         assert!(console.contains("shelf is full"), "{console}");
         assert!(console.contains("blocked a request to another origin: https://images.example.com/jar.png"), "{console}");
+
+        let audited = text_of(&browsers.call(&mine, "browser_audit", &json!({ "path": "/index.html" })).await.unwrap());
+        assert!(audited.contains("AUDIT_FAILED:"), "{audited}");
+        assert!(audited.contains("BROKEN_IMAGE") && audited.contains("[label]"), "{audited}");
 
         let shot = browsers.call(&mine, "browser_screenshot", &json!({})).await.unwrap();
         assert_eq!(shot["content"][0]["mimeType"], "image/jpeg");

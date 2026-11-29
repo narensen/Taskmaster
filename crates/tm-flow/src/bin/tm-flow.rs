@@ -10,7 +10,13 @@ fn usage() -> &'static str {
   tm-flow seed <dir> <plan.json>
   tm-flow update <dir> <rel-path>...
   tm-flow verify <dir>
-  tm-flow query <dir> <find|node|neighbors|source> [json-args] [--json]
+  tm-flow smart <dir> <query-or-id> [--budget <n>] [--depth <k>] [--workspace <dir>]... [--json]
+  tm-flow search <dir> <query> [--limit <n>] [--workspace <dir>]... [--json]
+  tm-flow impact <dir> <target> [--depth <k>] [--limit <n>] [--json]
+  tm-flow taint <dir> [<target>] [--depth <k>] [--json]
+  tm-flow bench [--repo <dir>] [--json]
+  tm-flow query <dir> <smart_context|search|find|node|neighbors|source|impact|taint|batch> [json-args] [--json]
+  tm-flow mcp <dir> [--workspace <dir>]...
   tm-flow unit-map <dir> <unit-id> [--owned <csv>] [--contracts <csv>] [--budget <n>] [--stats]
   tm-flow env <dir>"
 }
@@ -184,6 +190,235 @@ fn run() -> anyhow::Result<ExitCode> {
                     unit_id, chars, approx_tokens, budget
                 );
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        "smart" => {
+            let dir = require_arg(&args, 1, "smart <dir> <query-or-id>")?;
+            let query = require_arg(&args, 2, "smart <dir> <query-or-id>")?;
+            let mut budget = tm_flow::DEFAULT_SMART_CONTEXT_BUDGET;
+            let mut depth = 2usize;
+            let mut workspaces: Vec<std::path::PathBuf> = Vec::new();
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--budget" => {
+                        budget = require_arg(&args, i + 1, "--budget <n>")?.parse()?;
+                        i += 2;
+                    }
+                    "--depth" | "-k" => {
+                        depth = require_arg(&args, i + 1, "--depth <k>")?.parse()?;
+                        i += 2;
+                    }
+                    "--workspace" | "-w" => {
+                        workspaces.push(Path::new(require_arg(&args, i + 1, "--workspace <dir>")?).to_path_buf());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+            }
+            if !Path::new(dir).join(tm_flow::FLOW_DIR).is_dir() {
+                let _ = tm_flow::build(Path::new(dir));
+            }
+            let (res, text) = tm_flow::smart_context(Path::new(dir), query, budget, depth, true, &workspaces)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print!("{text}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "search" => {
+            let dir = require_arg(&args, 1, "search <dir> <query>")?;
+            let query = require_arg(&args, 2, "search <dir> <query>")?;
+            let mut limit = 20usize;
+            let mut workspaces: Vec<std::path::PathBuf> = vec![Path::new(dir).to_path_buf()];
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--limit" | "-n" => {
+                        limit = require_arg(&args, i + 1, "--limit <n>")?.parse()?;
+                        i += 2;
+                    }
+                    "--workspace" | "-w" => {
+                        workspaces.push(Path::new(require_arg(&args, i + 1, "--workspace <dir>")?).to_path_buf());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+            }
+            let (hits, text) = tm_flow::federated_search(&workspaces, query, limit)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else {
+                print!("{text}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "locate" => {
+            let dir = require_arg(&args, 1, "locate <dir> <query>")?;
+            let query = require_arg(&args, 2, "locate <dir> <query>")?;
+            let mut limit = 10usize;
+            let mut ablation: Option<String> = None;
+            let mut weights: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--limit" | "-n" => {
+                        limit = require_arg(&args, i + 1, "--limit <n>")?.parse()?;
+                        i += 2;
+                    }
+                    "--ablation" => {
+                        ablation = Some(require_arg(&args, i + 1, "--ablation <mode>")?.to_string());
+                        i += 2;
+                    }
+                    "--weights" => {
+                        weights = Some(require_arg(&args, i + 1, "--weights <b,a,r[,k]>")?.to_string());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+            }
+            let out = tm_flow::execute_op(
+                Path::new(dir),
+                "locate",
+                &serde_json::json!({
+                    "query": query,
+                    "limit": limit,
+                    "ablation": ablation,
+                    "weights": weights,
+                }),
+            )?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&out.json)?);
+            } else {
+                print!("{}", out.text);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "impact" => {
+            let dir = require_arg(&args, 1, "impact <dir> <target>")?;
+            let target = require_arg(&args, 2, "impact <dir> <target>")?;
+            let mut depth = 3usize;
+            let mut limit = 40usize;
+            let mut as_json = false;
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--depth" | "-k" => {
+                        depth = require_arg(&args, i + 1, "--depth <k>")?.parse()?;
+                        i += 2;
+                    }
+                    "--limit" | "-n" => {
+                        limit = require_arg(&args, i + 1, "--limit <n>")?.parse()?;
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+            }
+            if !Path::new(dir).join(tm_flow::FLOW_DIR).is_dir() {
+                let _ = tm_flow::build(Path::new(dir));
+            }
+            let (res, text) = tm_flow::blast_radius(Path::new(dir), target, depth, limit)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print!("{text}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "taint" => {
+            let dir = require_arg(&args, 1, "taint <dir> [<target>]")?;
+            let mut target: Option<String> = None;
+            let mut depth = 4usize;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--depth" | "-k" => {
+                        depth = require_arg(&args, i + 1, "--depth <k>")?.parse()?;
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => bail!("unknown flag `{other}`"),
+                    pos if target.is_none() => {
+                        target = Some(pos.to_string());
+                        i += 1;
+                    }
+                    extra => bail!("unexpected argument `{extra}`"),
+                }
+            }
+            if !Path::new(dir).join(tm_flow::FLOW_DIR).is_dir() {
+                let _ = tm_flow::build(Path::new(dir));
+            }
+            let (res, text) = tm_flow::trace_taint(Path::new(dir), target.as_deref(), depth)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                print!("{text}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "bench" => {
+            let mut real_repo: Option<std::path::PathBuf> = None;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--repo" => {
+                        real_repo = Some(Path::new(require_arg(&args, i + 1, "--repo <dir>")?).to_path_buf());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+            }
+            let report = tm_flow::run_full_benchmark(real_repo.as_deref())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", tm_flow::format_bench_markdown(&report));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "mcp" => {
+            let dir = require_arg(&args, 1, "mcp <dir> [--workspace <dir>]...")?;
+            let mut workspaces = Vec::new();
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--workspace" | "-w" => {
+                        workspaces.push(Path::new(require_arg(&args, i + 1, "--workspace <dir>")?).to_path_buf());
+                        i += 2;
+                    }
+                    other => bail!("unknown flag `{other}`"),
+                }
+            }
+            tm_flow::mcp::serve_stdio(Path::new(dir), &workspaces)?;
             Ok(ExitCode::SUCCESS)
         }
         "env" => {

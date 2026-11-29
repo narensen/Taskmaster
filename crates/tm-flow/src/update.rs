@@ -611,6 +611,7 @@ pub fn seed_from_plan(tree: &Path, plan: &Plan) -> anyhow::Result<SeedReport> {
             exported: true,
             doc: None,
             owner: Some(u.id.clone()),
+            anchors: None,
             status: NodeStatus::Built,
         });
     }
@@ -700,7 +701,8 @@ pub fn seed_from_plan(tree: &Path, plan: &Plan) -> anyhow::Result<SeedReport> {
                     exported: true,
                     doc: None,
                     owner: Some(page.id.clone()),
-                    status: NodeStatus::Planned,
+                    anchors: None,
+                status: NodeStatus::Planned,
                 });
                 planned_files_count += 1;
             }
@@ -777,7 +779,8 @@ pub fn seed_from_plan(tree: &Path, plan: &Plan) -> anyhow::Result<SeedReport> {
                         exported: true,
                         doc: None,
                         owner: target_owner.clone(),
-                        status: NodeStatus::Planned,
+                        anchors: None,
+                status: NodeStatus::Planned,
                     });
                     planned_count += 1;
                 }
@@ -892,6 +895,7 @@ pub fn seed_from_plan(tree: &Path, plan: &Plan) -> anyhow::Result<SeedReport> {
                 exported: true,
                 doc: None,
                 owner: Some(unit_id.to_string()),
+                anchors: None,
                 status: NodeStatus::Planned,
             };
             if parent.is_none() {

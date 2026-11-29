@@ -1002,7 +1002,9 @@ impl CodeTools {
                 self.allowed(scope, op, ToolKind::Read, Some(&scope.cwd), None).await?;
                 let sub_op = args["op"].as_str().unwrap_or("").trim().to_string();
                 if sub_op.is_empty() {
-                    bail!("flow(op, args) requires `op` (`find`, `node`, `neighbors`, or `source`)");
+                    bail!(
+                        "flow(op, args) requires `op` (`smart_context`, `search`, `find`, `node`, `neighbors`, `source`, `impact`, `taint`, or `batch`)"
+                    );
                 }
                 let sub_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
                 let root = self

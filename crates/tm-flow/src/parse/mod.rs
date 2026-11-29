@@ -8,7 +8,7 @@ pub mod rust;
 #[cfg(feature = "typescript")]
 pub mod typescript;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::model::{
@@ -62,6 +62,22 @@ pub fn detect_language(rel_path: &str) -> Option<Language> {
         "cc" | "cpp" | "cxx" | "hpp" | "hxx" | "hh" => Some(Language::Fallback("cpp")),
         "php" => Some(Language::Fallback("php")),
         "cs" => Some(Language::Fallback("csharp")),
+        "swift" => Some(Language::Fallback("swift")),
+        "scala" | "sc" => Some(Language::Fallback("scala")),
+        "zig" => Some(Language::Fallback("zig")),
+        "lua" => Some(Language::Fallback("lua")),
+        "sh" | "bash" | "zsh" => Some(Language::Fallback("shell")),
+        "dart" => Some(Language::Fallback("dart")),
+        "ex" | "exs" => Some(Language::Fallback("elixir")),
+        "hs" => Some(Language::Fallback("haskell")),
+        "ml" | "mli" => Some(Language::Fallback("ocaml")),
+        "r" => Some(Language::Fallback("r")),
+        "sql" => Some(Language::Fallback("sql")),
+        "graphql" | "gql" => Some(Language::Fallback("graphql")),
+        "proto" => Some(Language::Fallback("protobuf")),
+        "vue" => Some(Language::Fallback("vue")),
+        "svelte" => Some(Language::Fallback("svelte")),
+        "tf" => Some(Language::Fallback("terraform")),
         _ => None,
     }
 }
@@ -122,7 +138,7 @@ pub fn parse_file(rel_path: &str, source: &str) -> Option<ParsedFile> {
     let lang = detect_language(rel_path)?;
     let path = normalize_rel_path(rel_path);
     let blob = git_blob_sha(source.as_bytes());
-    let parsed = match lang {
+    let mut parsed = match lang {
         #[cfg(feature = "python")]
         Language::Python => python::parse(&path, source, &blob),
         #[cfg(not(feature = "python"))]
@@ -155,7 +171,131 @@ pub fn parse_file(rel_path: &str, source: &str) -> Option<ParsedFile> {
 
         Language::Fallback(name) => fallback::parse(&path, name, source, &blob),
     };
+    populate_node_anchors(&mut parsed.nodes, source);
     Some(parsed)
+}
+
+fn populate_node_anchors(nodes: &mut [Node], source: &str) {
+    let lines: Vec<&str> = source.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    for n in nodes {
+        if n.kind == NodeKind::File || n.kind == NodeKind::Unit || n.anchors.is_some() {
+            continue;
+        }
+        n.anchors = extract_high_signal_anchors(&lines, n.span);
+    }
+}
+
+fn extract_high_signal_anchors(lines: &[&str], span: [u32; 2]) -> Option<String> {
+    if span[0] == 0 || span[1] < span[0] {
+        return None;
+    }
+    let start = (span[0] as usize).saturating_sub(1).min(lines.len());
+    let end = (span[1] as usize).min(lines.len()).min(start + 180);
+    if start >= end {
+        return None;
+    }
+
+    let mut anchors: BTreeSet<String> = BTreeSet::new();
+    let mut in_triple = false;
+
+    for line in &lines[start..end] {
+        let trimmed = line.trim();
+        if trimmed.contains("\"\"\"") || trimmed.contains("'''") {
+            let count = trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
+            if count % 2 == 1 {
+                in_triple = !in_triple;
+            }
+            continue;
+        }
+        if in_triple || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+
+        // 1. Extract meaningful quoted string literals (CLI flags, error strings, keys, codes).
+        let bytes = trimmed.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() {
+            let q = bytes[idx];
+            if (q == b'"' || q == b'\'' || q == b'`')
+                && let Some(rel_end) = trimmed[idx + 1..].find(q as char)
+            {
+                let lit = trimmed[idx + 1..idx + 1 + rel_end].trim();
+                if (3..=56).contains(&lit.len())
+                    && !lit.contains("http://")
+                    && !lit.contains("https://")
+                    && lit.chars().any(|c| c.is_ascii_alphabetic())
+                {
+                    for tok in lit.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+                        if tok.len() >= 3 && !is_anchor_noise(tok) {
+                            anchors.insert(tok.to_string());
+                            if anchors.len() >= 24 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                idx += rel_end + 2;
+                continue;
+            }
+            idx += 1;
+        }
+        if anchors.len() >= 24 {
+            break;
+        }
+
+        // 2. Extract high-signal code identifiers (PascalCase types/errors, ALL_CAPS, multi-part snake_case).
+        for tok in trimmed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if tok.len() < 4 || is_anchor_noise(tok) {
+                continue;
+            }
+            let has_upper_mid = tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && tok.chars().any(|c| c.is_ascii_lowercase());
+            let all_caps = tok.len() >= 4
+                && tok.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+                && tok.chars().any(|c| c.is_ascii_uppercase());
+            let long_snake = tok.len() >= 9 && tok.contains('_');
+            if has_upper_mid || all_caps || long_snake {
+                anchors.insert(tok.to_string());
+                if anchors.len() >= 24 {
+                    break;
+                }
+            }
+        }
+        if anchors.len() >= 24 {
+            break;
+        }
+    }
+
+    if anchors.is_empty() {
+        return None;
+    }
+    let mut joined = String::new();
+    for a in anchors {
+        if joined.len() + a.len() + 1 > 240 {
+            break;
+        }
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(&a);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
+fn is_anchor_noise(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "self" | "cls" | "none" | "true" | "false" | "return" | "value" | "values"
+            | "args" | "kwargs" | "item" | "items" | "data" | "result" | "name" | "names"
+            | "path" | "file" | "line" | "text" | "error" | "assert" | "raise" | "except"
+            | "import" | "from" | "with" | "async" | "await" | "class" | "function" | "struct"
+            | "impl" | "pub" | "let" | "mut" | "const" | "static" | "type" | "string"
+            | "option" | "vec" | "str" | "int" | "bool" | "dict" | "list" | "tuple"
+            | "default" | "object" | "index" | "count" | "size" | "info" | "warn"
+    )
 }
 
 /// Tracks duplicate qualified names in source order to assign stable `~n` suffixes.
@@ -193,6 +333,7 @@ pub(crate) fn make_file_node(lang: &str, path: &str, source: &str, doc: Option<S
         body_hash: body_hash(source),
         exported: true,
         doc,
+        anchors: None,
         owner: None,
         status: NodeStatus::Built,
     }

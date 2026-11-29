@@ -98,8 +98,8 @@ pub struct QueryOutput {
 
 /// Query handle backed by `.flow/index.sqlite`.
 pub struct FlowQuery<'a> {
-    tree: &'a Path,
-    db: FlowDb,
+    pub(crate) tree: &'a Path,
+    pub(crate) db: FlowDb,
     moves: BTreeMap<String, String>,
 }
 
@@ -121,10 +121,24 @@ impl<'a> FlowQuery<'a> {
         cur
     }
 
-    /// Find nodes matching `query` by name, id, signature, docstring, or path.
+    /// Find nodes matching `query` by hybrid BM25 + identifier splitting + semantic trigram
+    /// vector + graph centrality.
     pub fn find(&self, query: &str, limit: usize) -> anyhow::Result<FindResult> {
         let cap = limit.clamp(1, MAX_QUERY_NODES);
-        let mut nodes = self.db.search_nodes(query, cap + 1)?;
+        if query.trim().is_empty() {
+            let mut nodes = self.db.search_nodes(query, cap + 1)?;
+            let truncated = nodes.len() > cap;
+            nodes.truncate(cap);
+            return Ok(FindResult {
+                query: query.to_string(),
+                nodes,
+                truncated,
+            });
+        }
+        let all_nodes = self.db.all_nodes()?;
+        let all_edges = self.db.all_edges()?;
+        let res = crate::search::hybrid_search(&all_nodes, &all_edges, query, cap + 1, true);
+        let mut nodes: Vec<Node> = res.hits.into_iter().map(|h| h.node).collect();
         let truncated = nodes.len() > cap;
         nodes.truncate(cap);
         Ok(FindResult {
@@ -288,39 +302,48 @@ impl<'a> FlowQuery<'a> {
         let Some(node) = self.db.get_node(resolved)? else {
             return Ok(None);
         };
-        if node.path.is_empty() || node.span[0] == 0 {
-            return Ok(Some(SourceSlice {
-                id: node.id,
-                path: node.path,
-                span: node.span,
-                code: format!("(no source span on disk; status: {}, sig: {})", node.status.as_str(), node.sig),
-                truncated: false,
-            }));
-        }
-        let full = self.tree.join(&node.path);
-        let text = std::fs::read_to_string(&full)?;
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.is_empty() {
-            return Ok(Some(SourceSlice {
-                id: node.id,
-                path: node.path,
-                span: node.span,
-                code: String::new(),
-                truncated: false,
-            }));
-        }
-        let start = (node.span[0].saturating_sub(1) as usize).min(lines.len().saturating_sub(1));
-        let end = (node.span[1] as usize).clamp(start + 1, lines.len());
-        let raw = lines[start..end].join("\n");
-        let (code, truncated) = clip_chars(&raw, MAX_QUERY_CHARS.saturating_sub(200));
-        Ok(Some(SourceSlice {
-            id: node.id,
-            path: node.path,
-            span: [start as u32 + 1, end as u32],
-            code,
-            truncated,
-        }))
+        read_node_source_slice(self.tree, &node).map(Some)
     }
+}
+
+/// Read the exact `[span[0], span[1]]` slice for an indexed `Node` from `tree`, capped cleanly.
+pub fn read_node_source_slice(tree: &Path, node: &Node) -> anyhow::Result<SourceSlice> {
+    if node.path.is_empty() || node.span[0] == 0 {
+        return Ok(SourceSlice {
+            id: node.id.clone(),
+            path: node.path.clone(),
+            span: node.span,
+            code: format!(
+                "(no source span on disk; status: {}, sig: {})",
+                node.status.as_str(),
+                node.sig
+            ),
+            truncated: false,
+        });
+    }
+    let full = tree.join(&node.path);
+    let text = std::fs::read_to_string(&full)?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Ok(SourceSlice {
+            id: node.id.clone(),
+            path: node.path.clone(),
+            span: node.span,
+            code: String::new(),
+            truncated: false,
+        });
+    }
+    let start = (node.span[0].saturating_sub(1) as usize).min(lines.len().saturating_sub(1));
+    let end = (node.span[1] as usize).clamp(start + 1, lines.len());
+    let raw = lines[start..end].join("\n");
+    let (code, truncated) = clip_chars(&raw, MAX_QUERY_CHARS.saturating_sub(200));
+    Ok(SourceSlice {
+        id: node.id.clone(),
+        path: node.path.clone(),
+        span: [start as u32 + 1, end as u32],
+        code,
+        truncated,
+    })
 }
 
 /// Dispatch one `flow_query` / Code Mode `flow(op, args)` operation with strict caps.
@@ -548,7 +571,144 @@ fn execute_single(q: &FlowQuery<'_>, op: &str, args: &Value) -> anyhow::Result<Q
                 }),
             }
         }
-        other => bail!("unknown flow op `{other}` (use find, node, neighbors, source, or batch)"),
+        "smart_context" => {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("q"))
+                .or_else(|| args.get("id"))
+                .or_else(|| args.get("target"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("`smart_context` requires a non-empty `query` or `id`"))?;
+            let budget = args
+                .get("budget")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(crate::retrieval::DEFAULT_SMART_CONTEXT_BUDGET);
+            let depth = args
+                .get("depth")
+                .or_else(|| args.get("k"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(2);
+            let include_tests = args
+                .get("include_tests")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let workspaces: Vec<std::path::PathBuf> = string_list(args.get("workspaces"))
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect();
+            let (res, text) = crate::retrieval::smart_context(
+                q.tree,
+                query,
+                budget,
+                depth,
+                include_tests,
+                &workspaces,
+            )?;
+            Ok(QueryOutput {
+                json: crate::retrieval::format_smart_context_json(&res),
+                text,
+            })
+        }
+        "search" => {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("q"))
+                .or_else(|| args.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut roots = vec![q.tree.to_path_buf()];
+            roots.extend(string_list(args.get("workspaces")).into_iter().map(std::path::PathBuf::from));
+            let (hits, text) = crate::retrieval::federated_search(&roots, query, limit)?;
+            Ok(QueryOutput {
+                json: json!({ "query": query, "hits": hits }),
+                text,
+            })
+        }
+        "impact" | "blast_radius" => {
+            let target = args
+                .get("target")
+                .or_else(|| args.get("id"))
+                .or_else(|| args.get("path"))
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("`impact` requires a non-empty `target`, `id`, or `path`"))?;
+            let depth = args
+                .get("depth")
+                .or_else(|| args.get("k"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(3);
+            let (res, text) = crate::retrieval::blast_radius(q.tree, target, depth, limit)?;
+            Ok(QueryOutput {
+                json: serde_json::to_value(&res)?,
+                text,
+            })
+        }
+        "taint" => {
+            let target = args
+                .get("target")
+                .or_else(|| args.get("id"))
+                .or_else(|| args.get("query"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let depth = args
+                .get("depth")
+                .or_else(|| args.get("k"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(4);
+            let (res, text) = crate::retrieval::trace_taint(q.tree, target, depth)?;
+            Ok(QueryOutput {
+                json: serde_json::to_value(&res)?,
+                text,
+            })
+        }
+        "locate" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("locate requires `query`"))?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 30))
+                .unwrap_or(10);
+            let nodes = q.db.all_nodes()?;
+            let edges = q.db.all_edges()?;
+            let mut cfg = match args.get("ablation").and_then(|v| v.as_str()).map(str::trim) {
+                Some("auto") | None => crate::search::SearchConfig::for_auto_language(&nodes),
+                Some(spec) => crate::search::SearchConfig::from_ablation(spec),
+            };
+            if let Some(weights) = args.get("weights").and_then(|v| v.as_str()) {
+                cfg = cfg.with_weights(weights);
+            }
+            let files = crate::search::hybrid_locate_files_in_tree_with_config(
+                q.tree, &nodes, &edges, query, limit, cfg,
+            );
+            let mut text = format!("locate `{query}` ({} files):\n", files.len());
+            for f in &files {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut text,
+                    format_args!("- {} (score={:.2}, hits={}, top={})\n", f.path, f.score, f.hit_count, f.top_symbols.join(", ")),
+                );
+            }
+            Ok(QueryOutput {
+                json: serde_json::to_value(&files)?,
+                text,
+            })
+        }
+        other => bail!(
+            "unknown flow op `{other}` (use smart_context, search, locate, find, node, neighbors, source, impact, taint, or batch)"
+        ),
     }
 }
 

@@ -305,6 +305,7 @@ impl FlowDb {
                  body_hash TEXT NOT NULL,
                  exported INTEGER NOT NULL,
                  doc TEXT,
+                 anchors TEXT,
                  owner TEXT,
                  status TEXT NOT NULL
              );
@@ -330,8 +331,8 @@ impl FlowDb {
             )?;
             let mut ins_node = tx.prepare(
                 "INSERT OR REPLACE INTO nodes \
-                 (id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             let mut ins_edge = tx.prepare(
                 "INSERT OR IGNORE INTO edges (from_id, to_id, kind, conf) VALUES (?1, ?2, ?3, ?4)",
@@ -353,6 +354,7 @@ impl FlowDb {
                         n.body_hash,
                         if n.exported { 1i64 } else { 0i64 },
                         n.doc,
+                        n.anchors,
                         n.owner,
                         n.status.as_str(),
                     ])?;
@@ -367,8 +369,8 @@ impl FlowDb {
             // Planned/unit nodes use INSERT OR IGNORE so any built shard node with the same ID wins.
             let mut ins_planned = tx.prepare(
                 "INSERT OR IGNORE INTO nodes \
-                 (id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 (id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             let mut ins_edge = tx.prepare(
                 "INSERT OR IGNORE INTO edges (from_id, to_id, kind, conf) VALUES (?1, ?2, ?3, ?4)",
@@ -387,6 +389,7 @@ impl FlowDb {
                     n.body_hash,
                     if n.exported { 1i64 } else { 0i64 },
                     n.doc,
+                    n.anchors,
                     n.owner,
                     n.status.as_str(),
                 ])?;
@@ -411,7 +414,7 @@ impl FlowDb {
     pub fn get_node(&self, id: &str) -> anyhow::Result<Option<Node>> {
         self.conn
             .query_row(
-                "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status \
+                "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status \
                  FROM nodes WHERE id = ?1",
                 params![id],
                 row_to_node,
@@ -423,7 +426,7 @@ impl FlowDb {
     /// Exact (case-insensitive) name lookup.
     pub fn find_by_name(&self, name: &str, limit: usize) -> anyhow::Result<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status \
+            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status \
              FROM nodes WHERE lower(name) = lower(?1) \
              ORDER BY exported DESC, path ASC, start_line ASC, id ASC LIMIT ?2",
         )?;
@@ -436,7 +439,7 @@ impl FlowDb {
         let q = query.trim();
         if q.is_empty() {
             let mut stmt = self.conn.prepare(
-                "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status \
+                "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status \
                  FROM nodes WHERE kind != 'file' \
                  ORDER BY exported DESC, path ASC, start_line ASC, id ASC LIMIT ?1",
             )?;
@@ -447,7 +450,7 @@ impl FlowDb {
         let like = format!("%{lower}%");
         let prefix = format!("{lower}%");
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status, \
+            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status, \
                 CASE \
                   WHEN lower(name) = ?1 THEN 0 \
                   WHEN lower(id) = ?1 THEN 1 \
@@ -490,7 +493,7 @@ impl FlowDb {
 
     pub fn nodes_by_owner(&self, owner: &str) -> anyhow::Result<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status \
+            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status \
              FROM nodes WHERE owner = ?1 \
              ORDER BY path ASC, start_line ASC, id ASC",
         )?;
@@ -500,7 +503,7 @@ impl FlowDb {
 
     pub fn nodes_by_path(&self, path: &str) -> anyhow::Result<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status \
+            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status \
              FROM nodes WHERE path = ?1 \
              ORDER BY start_line ASC, end_line ASC, id ASC",
         )?;
@@ -518,7 +521,7 @@ impl FlowDb {
 
     pub fn all_nodes(&self) -> anyhow::Result<Vec<Node>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, owner, status \
+            "SELECT id, kind, name, path, parent, start_line, end_line, sig, sig_hash, body_hash, exported, doc, anchors, owner, status \
              FROM nodes ORDER BY path ASC, start_line ASC, id ASC",
         )?;
         let rows = stmt.query_map([], row_to_node)?;
@@ -562,7 +565,7 @@ fn is_index_fresh(conn: &Connection, expected_fp: &str) -> bool {
 
 fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     let kind_str: String = row.get(1)?;
-    let status_str: String = row.get(13)?;
+    let status_str: String = row.get(14)?;
     let exported: i64 = row.get(10)?;
     Ok(Node {
         id: row.get(0)?,
@@ -576,7 +579,8 @@ fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
         body_hash: row.get(9)?,
         exported: exported != 0,
         doc: row.get(11)?,
-        owner: row.get(12)?,
+        anchors: row.get(12)?,
+        owner: row.get(13)?,
         status: NodeStatus::parse(&status_str).unwrap_or(NodeStatus::Built),
     })
 }
@@ -632,6 +636,7 @@ mod tests {
                 exported: true,
                 doc: Some("Adds two numbers.".into()),
                 owner: Some("math".into()),
+                anchors: None,
                 status: NodeStatus::Built,
             }],
             edges: vec![],
@@ -669,6 +674,7 @@ mod tests {
                 exported: true,
                 doc: None,
                 owner: Some("app".into()),
+                anchors: None,
                 status: NodeStatus::Built,
             }],
             edges: vec![Edge {

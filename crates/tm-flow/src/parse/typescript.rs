@@ -299,6 +299,7 @@ impl<'a> TsCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 
@@ -359,6 +360,7 @@ impl<'a> TsCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 
@@ -400,6 +402,7 @@ impl<'a> TsCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
     }
@@ -429,6 +432,7 @@ impl<'a> TsCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 
@@ -479,6 +483,7 @@ impl<'a> TsCtx<'a> {
             exported: parent_exported && !is_private,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 
@@ -571,6 +576,7 @@ impl<'a> TsCtx<'a> {
                 exported,
                 doc,
                 owner: None,
+                anchors: None,
                 status: NodeStatus::Built,
             });
 

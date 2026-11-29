@@ -200,6 +200,7 @@ impl<'a> RustCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
     }
@@ -246,6 +247,7 @@ impl<'a> RustCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 
@@ -275,6 +277,7 @@ impl<'a> RustCtx<'a> {
                                     exported,
                                     doc: mdoc,
                                     owner: None,
+                                    anchors: None,
                                     status: NodeStatus::Built,
                                 });
                             }
@@ -311,6 +314,7 @@ impl<'a> RustCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
     }
@@ -380,6 +384,7 @@ impl<'a> RustCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 

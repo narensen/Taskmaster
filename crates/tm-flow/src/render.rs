@@ -185,8 +185,8 @@ pub fn unit_map(
                     test_nodes.insert(target.id.as_str(), target);
                     continue;
                 }
-                if (edge.conf.is_high() || target.status == NodeStatus::Planned)
-                    && (target.kind != NodeKind::File || target.status == NodeStatus::Planned)
+                if (target.status == NodeStatus::Planned
+                    || (edge.conf.is_high() && target.kind != NodeKind::File))
                     && seen_cross.insert(format!("out:{}:{}", edge.kind.as_str(), target.id))
                 {
                     cross_lines.push(format_cross_outgoing(unit_id, edge, target));
@@ -206,8 +206,8 @@ pub fn unit_map(
                 test_nodes.insert(src.id.as_str(), src);
                 continue;
             }
-            if (edge.conf.is_high() || src.status == NodeStatus::Planned)
-                && (src.kind != NodeKind::File || src.status == NodeStatus::Planned)
+            if (src.status == NodeStatus::Planned
+                || (edge.conf.is_high() && src.kind != NodeKind::File))
                 && seen_cross.insert(format!("in:{}:{}", edge.kind.as_str(), src.id))
             {
                 let my_target = node_by_id

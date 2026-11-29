@@ -144,6 +144,7 @@ impl<'a> PyCtx<'a> {
             exported: !ident.starts_with('_'),
             doc: None,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
     }
@@ -177,6 +178,7 @@ impl<'a> PyCtx<'a> {
             exported: !name.starts_with('_'),
             doc: None,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
     }
@@ -243,6 +245,7 @@ impl<'a> PyCtx<'a> {
             exported: !qual.starts_with('_'),
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 
@@ -316,6 +319,7 @@ impl<'a> PyCtx<'a> {
             exported,
             doc,
             owner: None,
+            anchors: None,
             status: NodeStatus::Built,
         });
 

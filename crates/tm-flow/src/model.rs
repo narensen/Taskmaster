@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 pub const FLOW_DIR: &str = ".flow";
 
 /// Current `.flow` on-disk schema version. Bumping this forces a clean rebuild.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Builder version stamped into `.flow/meta.json`.
 pub const BUILDER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -189,6 +189,8 @@ pub struct Node {
     pub exported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     #[serde(default)]
@@ -535,6 +537,7 @@ mod tests {
                     body_hash: body_hash("def run(self): pass"),
                     exported: true,
                     doc: Some("Run query.".into()),
+                    anchors: None,
                     owner: Some("executor".into()),
                     status: NodeStatus::Built,
                 },
@@ -550,6 +553,7 @@ mod tests {
                     body_hash: body_hash("class Executor: pass"),
                     exported: true,
                     doc: None,
+                    anchors: None,
                     owner: Some("executor".into()),
                     status: NodeStatus::Built,
                 },

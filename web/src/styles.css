@@ -10908,3 +10908,81 @@ button.panel-tab-name:hover:not(:disabled) {
     grid-template-columns: 1fr;
   }
 }
+
+/* Override global button defaults inside the Computer conversational bot UI */
+.comp-bot-page button.comp-icon-btn,
+.comp-bot-page button.comp-send-btn {
+  padding: 0;
+  min-height: 0;
+  box-shadow: none;
+  flex-shrink: 0;
+}
+.comp-bot-page button.comp-thread-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 0;
+  white-space: normal;
+  overflow: hidden;
+  box-shadow: none;
+  padding: 9px 10px;
+}
+.comp-bot-page .comp-thread-head {
+  width: 100%;
+  overflow: hidden;
+}
+.comp-bot-page .comp-thread-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.comp-bot-page .comp-thread-meta {
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.comp-bot-page button.comp-suggestion-chip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 0;
+  padding: 11px 14px;
+  white-space: normal;
+  text-align: left;
+  overflow: hidden;
+  box-shadow: none;
+  font-weight: 400;
+}
+.comp-bot-page button.comp-steps-toggle {
+  justify-content: flex-start;
+  min-height: 0;
+  box-shadow: none;
+  overflow: hidden;
+}
+.comp-bot-page button.comp-inline-shot {
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 0;
+  white-space: normal;
+  box-shadow: none;
+}
+.comp-bot-page button.comp-head-pill,
+.comp-bot-page button.comp-pill-action {
+  min-height: 0;
+  box-shadow: none;
+}
+.comp-bot-page .comp-composer textarea.comp-composer-input {
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+.comp-bot-page .comp-composer textarea.comp-composer-input:focus {
+  border: 0;
+  box-shadow: none;
+}

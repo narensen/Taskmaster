@@ -196,6 +196,10 @@ struct AgentRequest {
     permission_mode: Option<tm_harness::PermissionMode>,
     /// Start the agent in the holder so it outlives a daemon update (H3).
     hold: Option<tm_harness::hold::HoldSpec>,
+    /// Optional JSON Schema enforced on the agent's final output.
+    output_schema: Option<serde_json::Value>,
+    /// User-configured stdio MCP servers enabled for this role.
+    user_mcp_servers: Vec<tm_harness::UserMcpSpec>,
 }
 
 /// When a planner has looked and thought long enough. It is stopped after `tools` tool
@@ -299,7 +303,7 @@ impl AgentRequest {
             native_search_cap: None,
             keep: false,
             permission_mode: None,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         }
     }
 
@@ -318,6 +322,8 @@ impl AgentRequest {
             permission_mode: self.permission_mode,
             native_search: self.native_search,
             hold: self.hold.clone(),
+            output_schema: self.output_schema.clone(),
+            user_mcp_servers: self.user_mcp_servers.clone(),
         }
     }
 
@@ -477,6 +483,12 @@ struct Driver {
     code: Option<Arc<crate::code::CodeTools>>,
     /// Local `.flow` code-graph MCP extension (`flow_query`).
     flow_tools: Arc<crate::flow_tools::FlowTools>,
+    /// LSP, PR/CI/Issue, and managed background process MCP tools.
+    dev_tools: Arc<crate::dev_tools::DevTools>,
+    /// Interactive `ask_user`, `request_secret`, and `delegate_task` MCP tools.
+    agent_tools: Arc<crate::agent_tools::AgentTools>,
+    /// Schema-enforced `submit_plan` MCP extension for the planner.
+    plan_tools: Arc<crate::plan_tools::PlanTools>,
     /// Status-line MCP extension (O6) always available to every agent.
     status_tools: Arc<crate::code::StatusTools>,
     /// Mid-tier checks running beside the build (see `checker.rs`).
@@ -784,8 +796,22 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         live.clone(),
         records.clone(),
     );
+    web_tools.set_role_has_native_search(crate::web_access::WebRole::Planner, harnesses.master.has_native_search());
+    web_tools.set_role_has_native_search(crate::web_access::WebRole::Worker, harnesses.worker.has_native_search());
+    web_tools.set_role_has_native_search(crate::web_access::WebRole::Reviewer, harnesses.reviewer.has_native_search());
     // Local `.flow` code-graph MCP extension (`flow_query`), decoupled from web access.
     let flow_tools = crate::flow_tools::FlowTools::new(project.clone(), live.clone());
+    // LSP, PR/CI/Issue, and managed background process MCP tools.
+    let dev_tools = crate::dev_tools::DevTools::new(project.clone());
+    // Interactive `ask_user`, `request_secret`, and `delegate_task` MCP tools.
+    let agent_tools = crate::agent_tools::AgentTools::new(
+        project.clone(),
+        live.clone(),
+        harnesses.master.clone(),
+        config.models.master.clone(),
+    );
+    // Schema-enforced `submit_plan` MCP tool for the planner.
+    let plan_tools = crate::plan_tools::PlanTools::new();
     let mut extensions: Vec<Arc<dyn tm_dictionary::Extension>> = Vec::new();
     if let Some(browsers) = &browsers {
         extensions.push(browsers.clone());
@@ -796,6 +822,9 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     extensions.push(status_tools.clone());
     extensions.push(web_tools);
     extensions.push(flow_tools.clone());
+    extensions.push(dev_tools.clone());
+    extensions.push(agent_tools.clone());
+    extensions.push(plan_tools.clone());
     mcp.extend(Arc::new(crate::code::Extensions(extensions)));
     mcp.on_reply({
         let live = live.clone();
@@ -879,6 +908,9 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         browsers,
         code,
         flow_tools,
+        dev_tools,
+        agent_tools,
+        plan_tools,
         status_tools,
         checks: JoinSet::new(),
         checked: BTreeSet::new(),
@@ -920,6 +952,8 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     };
     driver.open_tree(meta.base.as_deref())?;
     driver.flow_tools.set_flow_root(driver.tree.clone());
+    driver.dev_tools.set_root(driver.tree.clone());
+    driver.agent_tools.set_root(driver.tree.clone());
     if let Some(code) = &driver.code {
         code.set_flow_root(driver.tree.clone());
         code.set_project_root(driver.project.clone());
@@ -1625,20 +1659,29 @@ impl Driver {
     /// so an immediate [`ask_repair`] can reuse the warm planner context instead of resending
     /// the whole brief and plan JSON.
     async fn ask_planner(&mut self, prompt: &str, errors: &[String], notes: &[String]) -> anyhow::Result<(Answer, Option<PathBuf>)> {
-        let brief = self.with_notes(self.planner_brief(prompt, errors)?, notes);
+        self.plan_tools.reset(prompt);
+        let mut brief = self.with_notes(self.planner_brief(prompt, errors)?, notes);
         let cwd = self.planner_dir()?;
         let scratch = cwd != self.tree;
         let token = self.master_token.clone();
-        let mut request = self.read_request(&cwd, brief.clone(), self.harnesses.master.clone(), self.config.models.master.clone(), &token)?;
-        request.keep = true;
         self.small = self.small_pass(prompt);
         let quick = !self.small && self.quick_edit_pass(prompt);
         let single_phase = !self.small && self.single_phase_pass(prompt);
         let fresh = self.fresh_project(prompt)?;
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
-        if self.small || (fresh && !self.web_access.planner_can_research()) {
-            // Every stored entry is in the brief and web research is off, so the master needs no tools.
+        let no_tools_plan = self.small || (fresh && !self.web_access.planner_can_research());
+        if !no_tools_plan {
+            brief.push_str(
+                "\n\nStructured JSON submission: when ready, call the `submit_plan` MCP tool with your plan JSON object \
+                 for immediate inline validation (fixing any reported issues before finishing your turn).\n",
+            );
+        }
+        let mut request = self.read_request(&cwd, brief.clone(), self.harnesses.master.clone(), self.config.models.master.clone(), &token)?;
+        request.keep = true;
+        if no_tools_plan {
+            // Every stored entry is in the brief and web research is off, so enforce strict JSON schema directly.
             request.dictionary = None;
+            request.output_schema = Some(crate::plan_tools::plan_json_schema());
         } else if has_flow_summary {
             // Brownfield repo with a `.flow` summary + touched-symbol map: block direct file
             // reading (`read_file`/`ls`/`grep`/`readMany`) so the planner plans directly from
@@ -1671,6 +1714,7 @@ impl Driver {
             eprintln!("taskmaster: the planner was stopped ({why}); asking it to write the plan now");
             let mut quick_req = self.read_request(&cwd, commit_brief(&brief, &why, &notes), self.harnesses.master.clone(), self.config.models.master.clone(), &token)?;
             quick_req.dictionary = None;
+            quick_req.output_schema = Some(crate::plan_tools::plan_json_schema());
             quick_req.keep = true;
             quick_req.effort = if !self.config.effort_routing || self.harnesses.master.id() == "antigravity" {
                 None
@@ -1735,6 +1779,7 @@ impl Driver {
         let brief = crate::small::repair_brief(prompt, json, errors);
         let mut request = self.read_request(&cwd, brief, self.harnesses.master.clone(), self.config.models.master.clone(), &token)?;
         request.dictionary = None;
+        request.output_schema = Some(crate::plan_tools::plan_json_schema());
         request.keep = true;
         request.effort = if !self.config.effort_routing || self.harnesses.master.id() == "antigravity" {
             None
@@ -1798,15 +1843,19 @@ impl Driver {
     /// A rejection comes with the reasons and, when the reply had a plan in it, that plan
     /// as JSON for the repair call.
     fn accept_plan(&self, text: &str, prompt: &str, base: Option<&Plan>) -> Result<(Plan, Vec<DraftEntry>), Rejected> {
-        let (mut plan, mut drafts) = match reply::parse_plan(text) {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let candidate = if err.downcast_ref::<reply::ProviderLimit>().is_none() {
-                    reply::extract_json_object_candidate(text)
-                } else {
-                    None
-                };
-                return Err((vec![format!("{err:#}")], candidate));
+        let (mut plan, mut drafts) = if let Some(submitted) = self.plan_tools.take_submitted() {
+            submitted
+        } else {
+            match reply::parse_plan(text) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let candidate = if err.downcast_ref::<reply::ProviderLimit>().is_none() {
+                        reply::extract_json_object_candidate(text)
+                    } else {
+                        None
+                    };
+                    return Err((vec![format!("{err:#}")], candidate));
+                }
             }
         };
         if let Some(base) = base {
@@ -7739,6 +7788,10 @@ impl Driver {
             };
             request.native_search = allow;
             request.native_search_cap = allow.then_some(cap).flatten();
+        }
+        if request.dictionary.is_some() {
+            let vault = crate::web_access::default_vault();
+            request.user_mcp_servers = crate::mcp_user::resolved_servers_for_role(&self.project, &vault, role);
         }
         let owned_glob = glob.map(str::to_string).or_else(|| page.and_then(|id| self.page(id).ok()).map(|page| page.owned_glob.clone()));
         let tag = serde_json::json!({

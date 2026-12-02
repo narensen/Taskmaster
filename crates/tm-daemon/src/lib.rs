@@ -14,6 +14,7 @@
 //! [`tm_dictionary::CommonsRemote`] (another daemon over HTTP). [`settings`] chooses.
 //! [`api`] is the HTTP surface a frontend talks to.
 
+pub mod agent_tools;
 pub mod api;
 pub mod approvals;
 pub mod atlas;
@@ -23,6 +24,7 @@ mod browser;
 pub mod audit;
 pub mod checkpoints;
 pub mod commons;
+pub mod dev_tools;
 mod checker;
 mod code;
 mod checks;
@@ -49,6 +51,7 @@ pub mod merge_queue;
 pub mod mesh;
 pub mod metrics;
 pub mod notify;
+pub mod plan_tools;
 pub mod policy;
 pub mod pr_loop;
 pub mod preview;

@@ -123,6 +123,36 @@ pub fn servers_for_role(project: &Path, role: &str) -> Vec<UserMcpServer> {
         .collect()
 }
 
+/// Resolve enabled user MCP servers for `role` into harness-ready specs, hydrating any
+/// secret environment variables from `vault` and registering them for log redaction.
+pub fn resolved_servers_for_role(
+    project: &Path,
+    vault: &dyn SecretVault,
+    role: &str,
+) -> Vec<tm_harness::UserMcpSpec> {
+    servers_for_role(project, role)
+        .into_iter()
+        .map(|srv| {
+            let mut env: Vec<(String, String)> =
+                srv.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            for key in &srv.secret_env_keys {
+                if let Ok(Some(val)) = vault.get("taskmaster-mcp", &format!("{}:{key}", srv.name))
+                    && !val.trim().is_empty()
+                {
+                    crate::secrets::register_secret(&val);
+                    env.push((key.clone(), val));
+                }
+            }
+            tm_harness::UserMcpSpec {
+                name: srv.name,
+                command: srv.command,
+                args: srv.args,
+                env,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

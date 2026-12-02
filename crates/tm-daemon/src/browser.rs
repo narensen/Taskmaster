@@ -235,7 +235,20 @@ pub struct PageBrowsers {
     sites: Mutex<HashMap<String, Arc<Site>>>,
 }
 
-const TOOL_NAMES: [&str; 6] = ["browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_console", "browser_audit"];
+const TOOL_NAMES: [&str; 12] = [
+    "browser_open",
+    "browser_snapshot",
+    "browser_click",
+    "browser_hover",
+    "browser_type",
+    "browser_press",
+    "browser_scroll",
+    "browser_viewport",
+    "browser_appearance",
+    "browser_screenshot",
+    "browser_console",
+    "browser_audit",
+];
 
 impl PageBrowsers {
     pub fn new(chrome: PathBuf, project: PathBuf) -> Arc<PageBrowsers> {
@@ -537,6 +550,95 @@ impl PageBrowsers {
                     )))
                 }
             }
+            "browser_snapshot" => {
+                let snap = evaluate(browser, &session, A11Y_SNAPSHOT).await?;
+                let url = site.last.lock().unwrap().clone();
+                let issues = collect_problems(browser, &session, &url);
+                let mut body = format!(
+                    "URL: {}\nTitle: {}\nViewport: {}x{}\n\nAccessibility tree (use locator=\"aria-ref=<ref>\" in click/type/hover):\n{}",
+                    snap["url"].as_str().unwrap_or(&url),
+                    snap["title"].as_str().unwrap_or(""),
+                    snap["width"].as_u64().unwrap_or(1280),
+                    snap["height"].as_u64().unwrap_or(800),
+                    snap["tree"].as_str().unwrap_or("(empty)"),
+                );
+                if !issues.is_empty() {
+                    body.push_str("\n\nProblems:\n");
+                    for issue in &issues {
+                        body.push_str("- ");
+                        body.push_str(issue);
+                        body.push('\n');
+                    }
+                }
+                Ok(text(body))
+            }
+            "browser_hover" => {
+                let script = find_script(args, "text")?;
+                let hit = evaluate(browser, &session, &script).await?;
+                if let Some(err) = hit["error"].as_str() {
+                    bail!("{err}");
+                }
+                let (x, y) = (hit["x"].as_f64().unwrap_or(0.0), hit["y"].as_f64().unwrap_or(0.0));
+                browser.call("Input.dispatchMouseEvent", json!({ "type": "mouseMoved", "x": x, "y": y }), Some(&session)).await?;
+                browser.wait_for(Duration::from_millis(250), |_| false).await;
+                Ok(text(format!("Hovered {}", hit["label"].as_str().unwrap_or("element"))))
+            }
+            "browser_press" => {
+                let key = args["key"].as_str().context("give `key`, e.g. Enter, Escape, Tab, ArrowDown")?;
+                browser.call("Input.dispatchKeyEvent", json!({ "type": "keyDown", "key": key }), Some(&session)).await?;
+                browser.call("Input.dispatchKeyEvent", json!({ "type": "keyUp", "key": key }), Some(&session)).await?;
+                browser.wait_for(Duration::from_millis(250), |_| false).await;
+                Ok(text(format!("Pressed {key}")))
+            }
+            "browser_scroll" => {
+                let dx = args["delta_x"].as_f64().unwrap_or(0.0);
+                let dy = args["delta_y"].as_f64().unwrap_or(400.0);
+                let locator = args["locator"].as_str().or(args["selector"].as_str());
+                let script = format!(
+                    r#"(() => {{
+  const loc = {loc};
+  const el = loc ? (loc.startsWith("aria-ref=") ? document.querySelector(`[data-tm-ref="${{loc.slice(9)}}"]`) : document.querySelector(loc)) : null;
+  if (el) {{ el.scrollBy({dx}, {dy}); return {{ x: el.scrollLeft, y: el.scrollTop }}; }}
+  window.scrollBy({dx}, {dy});
+  return {{ x: window.scrollX, y: window.scrollY }};
+}})()"#,
+                    loc = serde_json::to_string(&locator)?,
+                );
+                let pos = evaluate(browser, &session, &script).await?;
+                Ok(text(format!("Scrolled to ({}, {})", pos["x"], pos["y"])))
+            }
+            "browser_viewport" => {
+                let (w, h) = match args["preset"].as_str().unwrap_or("") {
+                    "mobile" | "iphone" => (390u64, 844u64),
+                    "tablet" | "ipad" => (768u64, 1024u64),
+                    "desktop" => (1280u64, 800u64),
+                    _ => (
+                        args["width"].as_u64().unwrap_or(1280).clamp(320, 3840),
+                        args["height"].as_u64().unwrap_or(800).clamp(320, 2160),
+                    ),
+                };
+                let mobile = w <= 500;
+                browser
+                    .call(
+                        "Emulation.setDeviceMetricsOverride",
+                        json!({ "width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile }),
+                        Some(&session),
+                    )
+                    .await?;
+                Ok(text(format!("Viewport set to {w}x{h}")))
+            }
+            "browser_appearance" => {
+                let scheme = args["color_scheme"].as_str().unwrap_or("system");
+                let features = match scheme {
+                    "dark" => json!([{ "name": "prefers-color-scheme", "value": "dark" }]),
+                    "light" => json!([{ "name": "prefers-color-scheme", "value": "light" }]),
+                    _ => json!([]),
+                };
+                browser
+                    .call("Emulation.setEmulatedMedia", json!({ "features": features }), Some(&session))
+                    .await?;
+                Ok(text(format!("prefers-color-scheme set to {scheme}")))
+            }
             other => bail!("unknown browser tool `{other}`"),
         }
     }
@@ -604,22 +706,64 @@ const PAGE_SUMMARY: &str = r#"(() => {
   return { title: document.title, text: `Text:\n${text}\n\nControls:\n${controls.join("\n") || "none"}` };
 })()"#;
 
-/// A script that finds the element `args` names (`selector`, or visible `text`) and returns
-/// its centre, after scrolling it into view.
+const A11Y_SNAPSHOT: &str = r#"(() => {
+  let seq = 1;
+  const lines = [];
+  const roleOf = (el) => {
+    const r = el.getAttribute("role");
+    if (r) return r;
+    const t = el.tagName.toLowerCase();
+    if (t === "a" && el.hasAttribute("href")) return "link";
+    if (t === "button") return "button";
+    if (t === "input") return el.type === "checkbox" ? "checkbox" : el.type === "radio" ? "radio" : "textbox";
+    if (t === "textarea") return "textbox";
+    if (t === "select") return "combobox";
+    if (/^h[1-6]$/.test(t)) return `heading[level=${t[1]}]`;
+    if (t === "img") return "img";
+    return t;
+  };
+  const nodes = [...document.querySelectorAll("h1,h2,h3,h4,h5,h6,a[href],button,input,select,textarea,img,[role],[tabindex]")]
+    .filter((el) => el.offsetParent !== null || el.tagName === "BODY");
+  for (const el of nodes.slice(0, 120)) {
+    const ref = `e${seq++}`;
+    el.setAttribute("data-tm-ref", ref);
+    const label = (el.getAttribute("aria-label") || el.innerText || el.value || el.placeholder || el.alt || el.name || el.id || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80);
+    const extra = el.disabled ? " [disabled]" : el.checked ? " [checked]" : "";
+    lines.push(`- [${ref}] ${roleOf(el)} "${label}"${extra}`);
+  }
+  return {
+    url: location.href,
+    title: document.title,
+    width: window.innerWidth,
+    height: window.innerHeight,
+    tree: lines.join("\n"),
+  };
+})()"#;
+
+/// A script that finds the element `args` names (`locator` e.g. `aria-ref=e1`, `selector`, or
+/// visible `text`) and returns its centre, after scrolling it into view.
 /// `key` is the argument that names the element by its text: `text` for a click, `label`
 /// for typing (where `text` is what is typed).
 fn find_script(args: &Value, key: &str) -> anyhow::Result<String> {
+    let locator = args["locator"].as_str();
     let selector = args["selector"].as_str();
     let wanted = args[key].as_str().or(args["label"].as_str());
-    if selector.is_none() && wanted.is_none() {
-        bail!("give `selector` or `{key}`");
+    if locator.is_none() && selector.is_none() && wanted.is_none() {
+        bail!("give `locator`, `selector`, or `{key}`");
     }
     Ok(format!(
         r#"(() => {{
+  const locator = {locator};
   const selector = {selector};
   const wanted = {wanted};
   let el = null;
-  if (selector) el = document.querySelector(selector);
+  if (locator) {{
+    const ref = locator.startsWith("aria-ref=") ? locator.slice(9) : locator;
+    el = document.querySelector(`[data-tm-ref="${{ref}}"]`) || document.querySelector(locator);
+  }} else if (selector) el = document.querySelector(selector);
   else {{
     const all = [...document.querySelectorAll("a, button, input, select, textarea, label, [role=button], [role=link], [tabindex]")];
     const norm = (s) => (s || "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -627,12 +771,13 @@ fn find_script(args: &Value, key: &str) -> anyhow::Result<String> {
     el = all.find((e) => norm(e.innerText || e.value || e.getAttribute("aria-label") || e.placeholder) === w)
       || all.find((e) => norm(e.innerText || e.value || e.getAttribute("aria-label") || e.placeholder).includes(w));
   }}
-  if (!el) return {{ error: selector ? `no element matches ${{selector}}` : `nothing says "${{wanted}}"` }};
+  if (!el) return {{ error: locator ? `no element matches ${{locator}}` : selector ? `no element matches ${{selector}}` : `nothing says "${{wanted}}"` }};
   el.scrollIntoView({{ block: "center" }});
   /*FOCUS*/
   const r = el.getBoundingClientRect();
   return {{ x: r.left + r.width / 2, y: r.top + r.height / 2, label: `${{el.tagName.toLowerCase()}} "${{(el.innerText || el.value || el.placeholder || "").trim().slice(0, 40)}}"` }};
 }})()"#,
+        locator = serde_json::to_string(&locator)?,
         selector = serde_json::to_string(&selector)?,
         wanted = serde_json::to_string(&wanted)?,
     ))
@@ -674,8 +819,9 @@ impl Extension for PageBrowsers {
         let optional_path = json!({ "type": "object", "properties": { "path": { "type": "string", "description": "Optional path on the preview to open before auditing, such as /" } } });
         let target = |extra: Value| {
             let mut props = json!({
+                "locator": { "type": "string", "description": "An aria-ref from browser_snapshot, e.g. aria-ref=e1" },
                 "selector": { "type": "string", "description": "A CSS selector" },
-                "text": { "type": "string", "description": "Visible text or label of the element, when there is no selector" },
+                "text": { "type": "string", "description": "Visible text or label of the element, when there is no locator or selector" },
             });
             if let (Some(props), Some(extra)) = (props.as_object_mut(), extra.as_object()) {
                 props.extend(extra.clone());
@@ -684,8 +830,14 @@ impl Extension for PageBrowsers {
         };
         vec![
             json!({ "name": "browser_open", "description": format!("Open a path of the page you are building in a real browser. Returns its title, visible text, controls, and load/DOM problems. {on}"), "inputSchema": path }),
-            json!({ "name": "browser_click", "description": "Click an element on the open page, found by CSS selector or by its visible text.", "inputSchema": target(json!({})) }),
-            json!({ "name": "browser_type", "description": "Type into a field on the open page. `submit` presses Enter after.", "inputSchema": target(json!({ "text": { "type": "string", "description": "What to type" }, "label": { "type": "string", "description": "Visible label or placeholder of the field, when there is no selector" }, "submit": { "type": "boolean" } })) }),
+            json!({ "name": "browser_snapshot", "description": "Capture an accessibility tree snapshot of the open page with stable aria-ref locators (e.g. aria-ref=e1), viewport size, and any console/DOM problems.", "inputSchema": { "type": "object", "properties": {} } }),
+            json!({ "name": "browser_click", "description": "Click an element on the open page, found by aria-ref locator, CSS selector, or visible text.", "inputSchema": target(json!({})) }),
+            json!({ "name": "browser_hover", "description": "Hover over an element (to open menus or tooltips), found by aria-ref locator, CSS selector, or visible text.", "inputSchema": target(json!({})) }),
+            json!({ "name": "browser_type", "description": "Type into a field on the open page. `submit` presses Enter after.", "inputSchema": target(json!({ "text": { "type": "string", "description": "What to type" }, "label": { "type": "string", "description": "Visible label or placeholder of the field, when there is no locator/selector" }, "submit": { "type": "boolean" } })) }),
+            json!({ "name": "browser_press", "description": "Send a keyboard key (e.g. Enter, Escape, Tab, ArrowDown) to the focused element.", "inputSchema": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" } } } }),
+            json!({ "name": "browser_scroll", "description": "Scroll the page or a specific container (positive delta_y scrolls down).", "inputSchema": { "type": "object", "properties": { "locator": { "type": "string" }, "selector": { "type": "string" }, "delta_x": { "type": "number" }, "delta_y": { "type": "number" } } } }),
+            json!({ "name": "browser_viewport", "description": "Resize the browser viewport by preset (`mobile`, `tablet`, `desktop`) or explicit width/height.", "inputSchema": { "type": "object", "properties": { "preset": { "type": "string", "enum": ["mobile", "tablet", "desktop"] }, "width": { "type": "integer" }, "height": { "type": "integer" } } } }),
+            json!({ "name": "browser_appearance", "description": "Emulate prefers-color-scheme (`dark`, `light`, or `system`).", "inputSchema": { "type": "object", "required": ["color_scheme"], "properties": { "color_scheme": { "type": "string", "enum": ["dark", "light", "system"] } } } }),
             json!({ "name": "browser_screenshot", "description": "A screenshot of the open page, to check how it looks.", "inputSchema": { "type": "object", "properties": { "full_page": { "type": "boolean" } } } }),
             json!({ "name": "browser_console", "description": "Console errors, uncaught exceptions, failed loads, broken images/blank DOM, and blocked requests since the page was opened.", "inputSchema": { "type": "object", "properties": {} } }),
             json!({ "name": "browser_audit", "description": format!("Run the full runtime, DOM, and UI quality audit on the open page (or an optional path) in a real browser: console errors, broken images, blank page, h1, labels, control styling, :focus-visible, 360px overflow, form probe, and localStorage corruption recovery. Loop fixes until it reports AUDIT_OK. {on}"), "inputSchema": optional_path }),
@@ -737,7 +889,7 @@ mod tests {
         let other = Grant { run: "r".into(), page: "elsewhere".into(), unit: String::new() };
         let origin = browsers.attach("pantry", &dir).unwrap();
         assert!(browsers.attached("pantry"));
-        assert_eq!(browsers.tools(&mine).len(), 6);
+        assert_eq!(browsers.tools(&mine).len(), 12);
         assert!(browsers.tools(&other).is_empty(), "a page with no preview gets no browser");
         assert!(browsers.call(&mine, "cite", &json!({})).await.is_none(), "not a browser tool");
 

@@ -211,6 +211,27 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
     ok(json!({ "removed": removed }))
 }
 
+// --- Agent Interactions (`ask_user` / `request_secret`) ---
+
+#[derive(Deserialize)]
+pub(super) struct InteractionReplyBody {
+    value: String,
+}
+
+pub(super) async fn list_interactions() -> Reply {
+    ok(json!({ "interactions": crate::agent_tools::InteractionBroker::global().pending(None) }))
+}
+
+pub(super) async fn respond_interaction(
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<InteractionReplyBody>,
+) -> Reply {
+    let info = crate::agent_tools::InteractionBroker::global()
+        .respond(&id, body.value)
+        .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "id": info.id, "kind": info.kind }))
+}
+
 // --- Notifications (Item 4.5) ---
 
 pub(super) async fn get_notifications(State(app): State<Arc<App>>) -> Reply {

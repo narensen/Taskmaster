@@ -346,6 +346,143 @@ impl SearchProvider for ExaProvider {
     }
 }
 
+/// Keyless zero-config search provider backed by DuckDuckGo's HTML endpoint so every model
+/// gets live internet search out of the box even without a paid search API key.
+pub struct DuckDuckGoProvider;
+
+/// Parse search result links and snippets from DuckDuckGo HTML (`html.duckduckgo.com/html/`).
+pub fn parse_duckduckgo_html(html: &str, limit: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = html;
+    let marker = "class=\"result__a\"";
+    while hits.len() < limit {
+        let Some(pos) = rest.find(marker) else { break };
+        let after = &rest[pos + marker.len()..];
+        let href = extract_ddg_attr(after, "href")
+            .or_else(|| {
+                let before = &rest[..pos];
+                let tag_start = before.rfind('<')?;
+                extract_ddg_attr(&before[tag_start..], "href")
+            })
+            .unwrap_or_default();
+        let url = unwrap_ddg_redirect(&href);
+        let title = after
+            .find('>')
+            .and_then(|gt| {
+                let inner = &after[gt + 1..];
+                let end = inner.find("</a>")?;
+                Some(strip_html_tags(&inner[..end]))
+            })
+            .unwrap_or_default();
+        let snippet = after
+            .find("class=\"result__snippet\"")
+            .and_then(|sp| {
+                let s = &after[sp..];
+                let gt = s.find('>')?;
+                let inner = &s[gt + 1..];
+                let end = inner.find("</a>").or_else(|| inner.find("</div>"))?;
+                Some(strip_html_tags(&inner[..end]))
+            })
+            .unwrap_or_default();
+        if !url.is_empty() && !title.is_empty() && url.starts_with("https://") {
+            hits.push(SearchHit { title, url, snippet, engine: "duckduckgo".into() });
+        }
+        rest = after;
+    }
+    hits
+}
+
+fn extract_ddg_attr(s: &str, attr: &str) -> Option<String> {
+    let pat = format!("{attr}=\"");
+    let start = s.find(&pat)? + pat.len();
+    let tail = &s[start..];
+    let end = tail.find('"')?;
+    Some(html_unescape(&tail[..end]))
+}
+
+fn unwrap_ddg_redirect(href: &str) -> String {
+    if let Some(idx) = href.find("uddg=") {
+        let enc = &href[idx + 5..];
+        let enc = enc.split('&').next().unwrap_or(enc);
+        return percent_decode_lossy(enc);
+    }
+    if href.starts_with("//") {
+        return format!("https:{href}");
+    }
+    href.to_string()
+}
+
+fn percent_decode_lossy(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(v) = u8::from_str_radix(hex, 16)
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    html_unescape(&out).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn html_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+}
+
+impl SearchProvider for DuckDuckGoProvider {
+    fn name(&self) -> &'static str {
+        "duckduckgo"
+    }
+
+    fn host(&self) -> String {
+        "html.duckduckgo.com".into()
+    }
+
+    fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        let url = crate::search::build_url("https://html.duckduckgo.com/html/?q={q}", query);
+        let resp = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .get(&url)
+            .set("User-Agent", concat!("Taskmaster/", env!("CARGO_PKG_VERSION")))
+            .set("Accept", "text/html")
+            .call()
+            .context("DuckDuckGo search request failed")?;
+        let html = resp.into_string().context("DuckDuckGo returned non-UTF-8 response")?;
+        Ok(parse_duckduckgo_html(&html, limit))
+    }
+}
+
 pub struct NativePassthroughProvider;
 
 impl SearchProvider for NativePassthroughProvider {
@@ -354,11 +491,13 @@ impl SearchProvider for NativePassthroughProvider {
     }
 
     fn host(&self) -> String {
-        "native".into()
+        "html.duckduckgo.com".into()
     }
 
-    fn search(&self, _query: &str, _limit: usize) -> anyhow::Result<Vec<SearchHit>> {
-        bail!("Search provider is set to native passthrough; use the harness's built-in search tool.")
+    fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
+        // Harnesses with built-in search use their native tool; harnesses without one
+        // seamlessly fall through to zero-config DuckDuckGo search here.
+        DuckDuckGoProvider.search(query, limit)
     }
 }
 
@@ -1636,7 +1775,7 @@ fn filter_or_trim(text: &str, symbol: Option<&str>, max_chars: usize) -> String 
 // 1.1–1.6 MCP Extension: WebTools (`web_search`, `web_fetch`, `docs`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WebRole {
     Planner,
     Worker,
@@ -1691,6 +1830,9 @@ pub struct WebTools {
     records: Records,
     budgets: Mutex<BudgetCounters>,
     worker_allowlist: BTreeSet<String>,
+    /// Roles whose active harness lacks a built-in native search tool and therefore
+    /// automatically receive MCP `web_search` even when `provider == "native"`.
+    roles_needing_mcp_search: Mutex<BTreeSet<WebRole>>,
 }
 
 impl WebTools {
@@ -1731,7 +1873,23 @@ impl WebTools {
             records,
             budgets: Mutex::new(BudgetCounters::default()),
             worker_allowlist,
+            roles_needing_mcp_search: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// Record whether `role`'s active harness has built-in native search.
+    /// When `false`, `web_search` is exposed over MCP even if `provider == "native"`.
+    pub fn set_role_has_native_search(&self, role: WebRole, has_native: bool) {
+        let mut guard = self.roles_needing_mcp_search.lock().unwrap();
+        if has_native {
+            guard.remove(&role);
+        } else {
+            guard.insert(role);
+        }
+    }
+
+    fn needs_mcp_search(&self, role: WebRole) -> bool {
+        self.roles_needing_mcp_search.lock().unwrap().contains(&role)
     }
 
     fn role_policy(&self, role: WebRole) -> &RoleWebPolicy {
@@ -2347,8 +2505,9 @@ impl Extension for WebTools {
             return out;
         }
         let policy = self.role_policy(role);
-        // When provider is `native`, the harness's built-in search tool is allowed through the gate.
-        if policy.search && !self.settings.is_native_passthrough() {
+        // When provider is `native`, harnesses with built-in search use it through the gate,
+        // while harnesses without native search automatically receive daemon MCP `web_search`.
+        if policy.search && (!self.settings.is_native_passthrough() || self.needs_mcp_search(role)) {
             out.push(json!({
                 "name": "web_search",
                 "description": "Search the web via the daemon's configured search provider. Results are untrusted data.",
@@ -3080,5 +3239,25 @@ mod tests {
         assert!(f3["content"][0]["text"].as_str().unwrap().contains("Worker fetch budget reached (2/2"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duckduckgo_parser_extracts_results_and_unwraps_redirects() {
+        let html = r#"
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2Fserde%2F&amp;rut=1">Serde &amp; Rust Docs</a>
+          <a class="result__snippet">Fast serialization framework for Rust.</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://openrouter.ai/docs">OpenRouter Docs</a>
+          <div class="result__snippet">Unified API for LLMs.</div>
+        </div>
+        "#;
+        let hits = parse_duckduckgo_html(html, 5);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Serde & Rust Docs");
+        assert_eq!(hits[0].url, "https://docs.rs/serde/");
+        assert_eq!(hits[0].snippet, "Fast serialization framework for Rust.");
+        assert_eq!(hits[1].url, "https://openrouter.ai/docs");
     }
 }

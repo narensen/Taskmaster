@@ -22,9 +22,18 @@ use crate::live::Live;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
 
 static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
 
 pub fn last_capture() -> Option<(String, String)> {
     LAST_CAPTURE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+fn last_capture_raw() -> Option<Vec<u8>> {
+    LAST_CAPTURE_RAW
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap()
@@ -389,7 +398,7 @@ else:
     cr.set_source_surface(src, 0, 0)
     cr.paint()
     scale = 1.0
-    step = 200
+    step = 100
     ox, oy, span_w, span_h = 0, 0, sw, sh
 
 # Reset transform to draw crisp 1px coordinate grid in global screen pixel units
@@ -512,6 +521,7 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
+    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes);
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
     Ok((b64, info))
 }
@@ -532,6 +542,7 @@ fn capture_screen_for_agent(
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let clean_info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", raw_bytes.len());
+    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw_bytes.clone());
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
 
     let annotated = annotate_grid_png(&raw_bytes, region).unwrap_or(raw_bytes);
@@ -539,9 +550,248 @@ fn capture_screen_for_agent(
     let grid_note = if let Some((x, y, w, h)) = region {
         format!("Zoomed region ({x},{y} {w}x{h}) with 50px global-pixel coordinate grid.")
     } else {
-        "Overlaid with 200px pixel coordinate grid (x,y labels match exact computer_act click coordinates). Click the CENTER of the actual button/control, not static heading text.".into()
+        "Overlaid with 100px pixel coordinate grid. For any labeled button/link, prefer computer_act(action='click_text', text='<exact button label>') for exact OCR-grounded center clicks.".into()
     };
     Ok((agent_b64, format!("{clean_info} {grid_note}")))
+}
+
+#[derive(Debug, Clone)]
+struct OcrMatch {
+    cx: i64,
+    cy: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    matched: String,
+    exact: bool,
+}
+
+/// Locate exact pixel bounding boxes of `query` on a PNG screenshot using local Tesseract OCR
+/// (automatically handling both dark-mode and light-mode UIs).
+fn ocr_find_text(raw_png: &[u8], query: &str) -> anyhow::Result<Vec<OcrMatch>> {
+    const SCRIPT: &str = r#"
+import io, json, re, subprocess, sys
+from PIL import Image, ImageOps, ImageStat
+
+raw = sys.stdin.buffer.read()
+query = sys.argv[1].strip()
+if not query:
+    print("[]")
+    sys.exit(0)
+
+def norm(s):
+    return re.sub(r'[^a-z0-9]+', '', s.lower())
+
+q_tokens = [norm(t) for t in query.split() if norm(t)]
+q_joined = ' '.join(q_tokens)
+if not q_tokens:
+    print("[]")
+    sys.exit(0)
+
+img = Image.open(io.BytesIO(raw)).convert('RGB')
+gray = img.convert('L')
+is_dark = ImageStat.Stat(gray).mean[0] < 128
+
+def run_ocr(im):
+    buf = io.BytesIO()
+    im.save(buf, format='PNG')
+    p = subprocess.run(
+        ['tesseract', 'stdin', 'stdout', '--psm', '11', 'tsv'],
+        input=buf.getvalue(),
+        capture_output=True,
+    )
+    words = []
+    if p.returncode != 0:
+        return words
+    for line in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:
+        cols = line.split('\t')
+        if len(cols) < 12:
+            continue
+        txt = cols[11].strip()
+        if not txt:
+            continue
+        nt = norm(txt)
+        if not nt:
+            continue
+        try:
+            left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+        except ValueError:
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        words.append({
+            'text': txt,
+            'norm': nt,
+            'x': left,
+            'y': top,
+            'w': w,
+            'h': h,
+            'cy': top + h / 2.0,
+        })
+    return words
+
+def match_words(words):
+    # Group words into visual rows (within +-14px vertical center) sorted left-to-right
+    words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
+    rows = []
+    for w in words_sorted:
+        placed = False
+        for row in rows:
+            if abs(w['cy'] - row[0]['cy']) <= max(14.0, row[0]['h'] * 0.85):
+                row.append(w)
+                placed = True
+                break
+        if not placed:
+            rows.append([w])
+    hits = []
+    n = len(q_tokens)
+    for row in rows:
+        row.sort(key=lambda item: item['x'])
+        for i in range(len(row)):
+            if i + n <= len(row):
+                span = row[i:i+n]
+                # Ensure words belong to the same UI element (no huge horizontal gap > 90px)
+                contiguous = True
+                for k in range(len(span) - 1):
+                    gap = span[k+1]['x'] - (span[k]['x'] + span[k]['w'])
+                    if gap > 90:
+                        contiguous = False
+                        break
+                if not contiguous:
+                    continue
+                norms = [s['norm'] for s in span]
+                exact = (norms == q_tokens)
+                partial = (not exact) and all(qt in sn for qt, sn in zip(q_tokens, norms))
+                if exact or partial:
+                    x1 = min(s['x'] for s in span)
+                    y1 = min(s['y'] for s in span)
+                    x2 = max(s['x'] + s['w'] for s in span)
+                    y2 = max(s['y'] + s['h'] for s in span)
+                    hits.append({
+                        'cx': int(round((x1 + x2) / 2.0)),
+                        'cy': int(round((y1 + y2) / 2.0)),
+                        'x': int(x1),
+                        'y': int(y1),
+                        'w': int(x2 - x1),
+                        'h': int(y2 - y1),
+                        'matched': ' '.join(s['text'] for s in span),
+                        'exact': bool(exact),
+                    })
+    return hits
+
+# Pass 1: invert if dark theme so Tesseract reads light text on dark background crisply
+primary = ImageOps.invert(gray) if is_dark else gray
+hits = match_words(run_ocr(primary))
+# Pass 2: fallback to opposite polarity (handles light modal on dark page, or colored buttons)
+if not hits:
+    alt = gray if is_dark else ImageOps.invert(gray)
+    hits = match_words(run_ocr(alt))
+# Pass 3: high-contrast red/colored button boost (e.g. GitHub red Danger Zone button text on dark bg)
+if not hits:
+    r, g, b = img.split()
+    max_ch = Image.fromarray(
+        bytes(max(rv, gv, bv) for rv, gv, bv in zip(r.tobytes(), g.tobytes(), b.tobytes()))
+    ) if False else ImageOps.autocontrast(ImageOps.invert(r) if is_dark else r)
+    hits = match_words(run_ocr(max_ch))
+
+# Deduplicate near-identical hits
+dedup = []
+for h in hits:
+    if not any(abs(h['cx'] - d['cx']) <= 12 and abs(h['cy'] - d['cy']) <= 12 for d in dedup):
+        dedup.append(h)
+
+print(json.dumps(dedup))
+"#;
+    let mut child = Command::new("python3")
+        .args(["-c", SCRIPT, query])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not spawn OCR helper")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(raw_png);
+    }
+    let out = child.wait_with_output().context("OCR helper failed")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("OCR failed: {stderr}");
+    }
+    let arr: Vec<Value> = serde_json::from_slice(&out.stdout).context("invalid OCR JSON")?;
+    let mut matches = Vec::new();
+    for item in arr {
+        if let (Some(cx), Some(cy), Some(x), Some(y), Some(w), Some(h)) = (
+            item.get("cx").and_then(Value::as_i64),
+            item.get("cy").and_then(Value::as_i64),
+            item.get("x").and_then(Value::as_i64),
+            item.get("y").and_then(Value::as_i64),
+            item.get("w").and_then(Value::as_i64),
+            item.get("h").and_then(Value::as_i64),
+        ) {
+            matches.push(OcrMatch {
+                cx,
+                cy,
+                x,
+                y,
+                w,
+                h,
+                matched: item.get("matched").and_then(Value::as_str).unwrap_or(query).to_string(),
+                exact: item.get("exact").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+    }
+    Ok(matches)
+}
+
+fn ensure_raw_screenshot() -> anyhow::Result<Vec<u8>> {
+    if let Some(raw) = last_capture_raw() {
+        return Ok(raw);
+    }
+    let caps = detect_capabilities(true);
+    let backend = caps
+        .screenshot_backend
+        .context("no screenshot backend available for OCR grounding")?;
+    let raw = capture_screen_bytes(&backend)?;
+    if let Some((w, h)) = png_dimensions(&raw) {
+        crate::wayland_input::record_screen_dims(w, h);
+    }
+    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw.clone());
+    Ok(raw)
+}
+
+fn pick_ocr_match<'a>(matches: &'a [OcrMatch], args: &Value) -> &'a OcrMatch {
+    // Prefer exact matches if any exist.
+    let exact_pool: Vec<&OcrMatch> = matches.iter().filter(|m| m.exact).collect();
+    let pool: Vec<&OcrMatch> = if !exact_pool.is_empty() {
+        exact_pool
+    } else {
+        matches.iter().collect()
+    };
+    if let (Some(nx), Some(ny)) = (
+        args.get("near_x").and_then(Value::as_i64),
+        args.get("near_y").and_then(Value::as_i64),
+    ) {
+        return pool
+            .into_iter()
+            .min_by_key(|m| (m.cx - nx).pow(2) + (m.cy - ny).pow(2))
+            .unwrap();
+    }
+    if let Some(occ) = args.get("occurrence").and_then(Value::as_i64) {
+        if occ < 0 {
+            return pool[pool.len() - 1];
+        }
+        let idx = ((occ - 1) as usize).min(pool.len() - 1);
+        return pool[idx];
+    }
+    match args.get("prefer").and_then(Value::as_str) {
+        Some("right") => pool.into_iter().max_by_key(|m| m.cx).unwrap(),
+        Some("left") => pool.into_iter().min_by_key(|m| m.cx).unwrap(),
+        Some("bottom") => pool.into_iter().max_by_key(|m| m.cy).unwrap(),
+        Some("top") => pool.into_iter().min_by_key(|m| m.cy).unwrap(),
+        _ => pool[0],
+    }
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -660,6 +910,41 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             .clamp(0.2, 8.0);
         std::thread::sleep(std::time::Duration::from_secs_f64(secs));
         return Ok(format!("waited {secs:.1}s"));
+    }
+    if action == "find_text" {
+        let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for find_text")?;
+        let raw = ensure_raw_screenshot()?;
+        let matches = ocr_find_text(&raw, query)?;
+        if matches.is_empty() {
+            return Ok(format!("No visible match found for `{query}` on the current screenshot."));
+        }
+        let summary: Vec<String> = matches
+            .iter()
+            .enumerate()
+            .map(|(i, m)| format!("#{} `{}` center=({}, {}) box=({},{} {}x{})", i + 1, m.matched, m.cx, m.cy, m.x, m.y, m.w, m.h))
+            .collect();
+        return Ok(format!("Found {} match(es) for `{query}`: {}", matches.len(), summary.join("; ")));
+    }
+    if action == "click_text" {
+        let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for click_text")?;
+        let raw = ensure_raw_screenshot()?;
+        let matches = ocr_find_text(&raw, query)?;
+        if matches.is_empty() {
+            bail!("Could not find `{query}` on the current screenshot via OCR. Take a fresh computer_screen or scroll so `{query}` is visible, or click by (x, y).");
+        }
+        let best = pick_ocr_match(&matches, args);
+        let click_args = json!({
+            "action": "click",
+            "x": best.cx,
+            "y": best.cy,
+            "button": args.get("button").and_then(Value::as_str).unwrap_or("left"),
+            "clicks": args.get("clicks").and_then(Value::as_u64).unwrap_or(1),
+        });
+        let click_res = run_computer_action("click", &click_args)?;
+        return Ok(format!(
+            "OCR grounded `{}` at exact center ({}, {}) [box {},{} {}x{}, {} total match(es)] -> {}",
+            best.matched, best.cx, best.cy, best.x, best.y, best.w, best.h, matches.len(), click_res
+        ));
     }
     if matches!(action, "move" | "click" | "drag" | "scroll")
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
@@ -951,9 +1236,13 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": ["click_text", "find_text", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
                         },
                         "seconds": { "type": "number", "description": "Seconds to wait for action=wait (0.2 to 8, default 2)" },
+                        "near_x": { "type": "integer", "description": "Optional approximate X pixel to disambiguate multiple matches for click_text" },
+                        "near_y": { "type": "integer", "description": "Optional approximate Y pixel to disambiguate multiple matches for click_text" },
+                        "prefer": { "type": "string", "enum": ["right", "left", "top", "bottom"], "description": "Optional tie-breaker when click_text matches multiple spots (e.g. 'right' for right-aligned action buttons)" },
+                        "occurrence": { "type": "integer", "description": "Optional 1-based occurrence index (or -1 for last) for click_text" },
                         "x": { "type": "integer", "description": "Screen X coordinate" },
                         "y": { "type": "integer", "description": "Screen Y coordinate" },
                         "to_x": { "type": "integer", "description": "Drag destination X" },

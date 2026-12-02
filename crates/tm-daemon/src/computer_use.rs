@@ -1649,7 +1649,19 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let raw_key = args.get("key").and_then(Value::as_str).context("`key` is required")?;
             validate_key_chord(raw_key)?;
         }
-        return crate::wayland_input::execute(action, args);
+        let msg = crate::wayland_input::execute(action, args)?;
+        if action == "type"
+            && args
+                .get("press_enter")
+                .or_else(|| args.get("submit"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            crate::wayland_input::execute("press", &json!({ "key": "Return" }))?;
+            return Ok(format!("{msg} + pressed Enter"));
+        }
+        return Ok(msg);
     }
     match action {
         "cursor_pos" => get_cursor_pos(),
@@ -1735,17 +1747,42 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         "type" => {
             let text = args.get("text").and_then(Value::as_str).context("`text` is required")?;
-            if has_bin("xdotool") {
+            let press_enter = args
+                .get("press_enter")
+                .or_else(|| args.get("submit"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let typed = if has_bin("xdotool") {
                 run_cmd_checked("xdotool", &["type".into(), "--clearmodifiers".into(), "--delay".into(), "12".into(), "--".into(), text.into()])?;
-                return Ok(format!("typed {} chars", text.chars().count()));
-            }
-            if has_bin("wtype") {
+                if press_enter {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), "Return".into()])?;
+                }
+                true
+            } else if has_bin("wtype") {
                 run_cmd_checked("wtype", &["--".into(), text.into()])?;
-                return Ok(format!("typed {} chars", text.chars().count()));
-            }
-            if has_bin("ydotool") {
+                if press_enter {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    run_cmd_checked("wtype", &["-k".into(), "Return".into()])?;
+                }
+                true
+            } else if has_bin("ydotool") {
                 run_cmd_checked("ydotool", &["type".into(), "--".into(), text.into()])?;
-                return Ok(format!("typed {} chars", text.chars().count()));
+                if press_enter {
+                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    run_cmd_checked("ydotool", &["key".into(), "28:1".into(), "28:0".into()])?;
+                }
+                true
+            } else {
+                false
+            };
+            if typed {
+                let n = text.chars().count();
+                return Ok(if press_enter {
+                    format!("typed {n} chars + pressed Enter")
+                } else {
+                    format!("typed {n} chars")
+                });
             }
             bail!("no keyboard tool installed (install xdotool, wtype, or ydotool)")
         }
@@ -1951,7 +1988,8 @@ impl Extension for ComputerTools {
                         "button": { "type": "string", "enum": ["left", "right", "middle"] },
                         "clicks": { "type": "integer", "minimum": 1, "maximum": 3 },
                         "text": { "type": "string", "description": "Text to type or copy to clipboard" },
-                        "key": { "type": "string", "description": "Key or OS shortcut chord, e.g. Super, Win, Alt+Tab, Super+Up, Super+d, Ctrl+l, Ctrl+t, Page_Down, Return, Escape" },
+                        "press_enter": { "type": "boolean", "description": "For action=type: automatically press Enter right after typing (fast submit/send for search bars, URLs, forms, and chat boxes without needing a separate screenshot or Send click)" },
+                        "key": { "type": "string", "description": "Key or OS shortcut chord, e.g. Enter, Return, Esc, Escape, Ctrl+Enter, Tab, Super, Win, Alt+Tab, Super+Up, Super+d, Ctrl+l, Ctrl+t, Page_Down" },
                         "delta_y": { "type": "integer", "description": "Scroll amount (positive down, negative up)" },
                         "title": { "type": "string", "description": "Window title substring for focus_window" },
                         "app": { "type": "string", "description": "App name for switch_app or open_app, e.g. chrome, cursor, code, firefox, files, terminal" },

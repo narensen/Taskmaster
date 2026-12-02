@@ -30,8 +30,27 @@ use crate::{
 
 pub const DEFAULT_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4";
+pub const DEFAULT_MAX_TOKENS: u64 = 16384;
 const MAX_TOOL_ROUNDS: usize = 40;
 const MAX_FILE_READ_BYTES: usize = 256 * 1024;
+
+fn configured_max_tokens() -> u64 {
+    std::env::var("OPENROUTER_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(DEFAULT_MAX_TOKENS)
+}
+
+/// Extract the affordable token cap from OpenRouter's HTTP 402 message
+/// (`"... can only afford 8500"`).
+fn parse_affordable_tokens(body: &str) -> Option<u64> {
+    let lower = body.to_ascii_lowercase();
+    let idx = lower.find("can only afford ")?;
+    let rest = &lower[idx + "can only afford ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
 
 /// Path where the OpenRouter API key is persisted (mode `0600`) when not set in the environment.
 pub fn api_key_path() -> Option<PathBuf> {
@@ -194,6 +213,7 @@ pub fn build_request_body(
     let mut body = json!({
         "model": model,
         "messages": messages,
+        "max_tokens": configured_max_tokens(),
         "stream": true,
         "stream_options": { "include_usage": true },
     });
@@ -744,29 +764,61 @@ impl OpenRouterSession {
 
                 let turn = tokio::task::spawn_blocking(move || -> anyhow::Result<StreamTurn> {
                     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build();
-                    let resp = match agent
-                        .post(&url)
-                        .set("Authorization", &format!("Bearer {api_key}"))
-                        .set("Content-Type", "application/json")
-                        .set("HTTP-Referer", "https://taskmaster.dev")
-                        .set("X-Title", "Taskmaster")
-                        .send_json(body)
-                    {
+                    let send_req = |payload: &Value| {
+                        agent
+                            .post(&url)
+                            .set("Authorization", &format!("Bearer {api_key}"))
+                            .set("Content-Type", "application/json")
+                            .set("HTTP-Referer", "https://taskmaster.dev")
+                            .set("X-Title", "Taskmaster")
+                            .send_json(payload.clone())
+                    };
+                    let mut req_body = body;
+                    let resp = match send_req(&req_body) {
                         Ok(r) => r,
-                        Err(ureq::Error::Status(code, r)) => {
-                            let body = r.into_string().unwrap_or_default();
-                            if code == 429 || code == 402 {
+                        Err(ureq::Error::Status(402, r)) => {
+                            let err_body = r.into_string().unwrap_or_default();
+                            if let Some(afford) = parse_affordable_tokens(&err_body)
+                                && afford >= 512
+                            {
+                                let capped = afford.saturating_sub(256).max(512);
+                                req_body["max_tokens"] = json!(capped);
+                                match send_req(&req_body) {
+                                    Ok(r2) => r2,
+                                    Err(ureq::Error::Status(code2, r2)) => {
+                                        let b2 = r2.into_string().unwrap_or_default();
+                                        return Err(QuotaError {
+                                            is_rate_limit: code2 == 429,
+                                            reset: crate::extract_reset_time(&b2),
+                                            raw: b2.chars().take(1000).collect(),
+                                        }
+                                        .into());
+                                    }
+                                    Err(err) => bail!("OpenRouter request failed: {err}"),
+                                }
+                            } else {
                                 return Err(QuotaError {
-                                    is_rate_limit: code == 429,
-                                    reset: crate::extract_reset_time(&body),
-                                    raw: body.chars().take(1000).collect(),
+                                    is_rate_limit: false,
+                                    reset: crate::extract_reset_time(&err_body),
+                                    raw: err_body.chars().take(1000).collect(),
                                 }
                                 .into());
                             }
-                            if let Some(q) = detect_quota_or_rate_limit(&body) {
+                        }
+                        Err(ureq::Error::Status(code, r)) => {
+                            let err_body = r.into_string().unwrap_or_default();
+                            if code == 429 {
+                                return Err(QuotaError {
+                                    is_rate_limit: true,
+                                    reset: crate::extract_reset_time(&err_body),
+                                    raw: err_body.chars().take(1000).collect(),
+                                }
+                                .into());
+                            }
+                            if let Some(q) = detect_quota_or_rate_limit(&err_body) {
                                 return Err(q.into());
                             }
-                            bail!("OpenRouter HTTP {code}: {}", body.chars().take(400).collect::<String>());
+                            bail!("OpenRouter HTTP {code}: {}", err_body.chars().take(400).collect::<String>());
                         }
                         Err(err) => bail!("OpenRouter request failed: {err}"),
                     };

@@ -714,12 +714,12 @@ impl ComputerTeamManager {
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
              This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}\n\n\
              Available tools:\n\
-             - `computer_screen`: capture the desktop screen (returns 1280x720 JPEG + exact 1920x1080 pixel grid). Use SPARINGLY.\n\
-             - `computer_act`: physically drive the user's desktop with your dedicated Taskmaster cursor & OS keys:\n\
+             - `computer_screen`: capture the desktop screen overlaid with a **normalized 0–1000 coordinate grid** (`(0,0)` top-left, `(500,500)` center, `(999,999)` bottom-right) PLUS a `Visible UI elements` text map with exact `0–1000` click coordinates. Use SPARINGLY.\n\
+             - `computer_act`: physically drive the desktop using **normalized 0–1000 coordinates** (automatically scaled to the real monitor pixels):\n\
                • `switch_app(app, maximize=true, wait_after=0.8, capture_after=true)`: BEST WAY to focus/unminimize/open ANY app (e.g. `chrome`, `cursor`, `code`, `firefox`, `files`, `terminal`)! Presses the Windows/Super key, searches the app, focuses it cleanly, and maximizes it (`Super+Up`) so it is NEVER minimized or misaligned.\n\
                • `press(key)`: hardware OS keys & shortcuts (`Super`/`Win`, `Alt+Tab`, `Super+Up`, `Super+d`, `Ctrl+l`, `Ctrl+t`, `Ctrl+w`, `Page_Down`, `Return`, `Escape`).\n\
-               • `click_text(text, prefer?, near_x?, near_y?, wait_after?, capture_after?)`: EXACT OCR-grounded optical-center click on any visible button/link label (automatically refreshes stale frames!).\n\
-               • `click(box=[left,top,right,bottom])` or `click(x, y)`, `move`, `drag`, `type(text)`, `scroll(delta_y)`, `open_url(url)`, `batch(steps)`, `wait(seconds)`.\n\
+               • `click_text(text, prefer?, near_x?, near_y?, wait_after?, capture_after?)`: EXACT OCR-grounded optical-center click on any visible button/link label (instant `<1ms` on cached frame, auto-refreshes stale frames!).\n\
+               • `click(x, y)` or `click(box=[left,top,right,bottom])` in **0–1000 normalized units**, `move`, `drag`, `type(text)`, `scroll(delta_y)`, `open_url(url)`, `batch(steps)`, `wait(seconds)`.\n\
              - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, GitHub sudo/passkey/2FA confirmation, credit card / payment, CAPTCHA). The user completes it and clicks `Done`.\n\
              - `spawn_agent` / `spawn_agents`: delegate genuinely parallel independent subtasks (up to {MAX_SPECIALISTS_PER_SESSION}).\n\
              - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\

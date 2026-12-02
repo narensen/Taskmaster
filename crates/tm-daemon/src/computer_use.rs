@@ -301,11 +301,29 @@ impl ComputerTools {
             }
         }
         let region = args.get("region").and_then(|r| {
-            let x = r.get("x").and_then(Value::as_i64)?;
-            let y = r.get("y").and_then(Value::as_i64)?;
-            let w = r.get("width").and_then(Value::as_i64)?;
-            let h = r.get("height").and_then(Value::as_i64)?;
-            (w > 40 && h > 40).then_some((x, y, w, h))
+            let x = r.get("x").and_then(Value::as_f64)?;
+            let y = r.get("y").and_then(Value::as_f64)?;
+            let w = r.get("width").and_then(Value::as_f64)?;
+            let h = r.get("height").and_then(Value::as_f64)?;
+            if w <= 20.0 || h <= 20.0 {
+                return None;
+            }
+            let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+            let is_pixels = args.get("coord_space").and_then(Value::as_str) == Some("pixels")
+                || x > 1000.0
+                || y > 1000.0
+                || w > 1000.0
+                || h > 1000.0;
+            if is_pixels {
+                Some((x.round() as i64, y.round() as i64, w.round() as i64, h.round() as i64))
+            } else {
+                Some((
+                    ((x / 1000.0) * sw as f64).round() as i64,
+                    ((y / 1000.0) * sh as f64).round() as i64,
+                    ((w / 1000.0) * sw as f64).round() as i64,
+                    ((h / 1000.0) * sh as f64).round() as i64,
+                ))
+            }
         });
         let caps = detect_capabilities(self.enabled);
         let Some(backend) = caps.screenshot_backend.clone() else {
@@ -382,7 +400,15 @@ impl ComputerTools {
             }
         }
         self.audit(grant, action, args.clone());
-        let args_owned = args.clone();
+        // MCP agents operate in the native 0–1000 normalized coordinate space by default
+        // (matching Gemini Computer Use / UI-TARS grounding) unless `coord_space: "pixels"` is set.
+        let mut args_owned = args.clone();
+        if let Some(obj) = args_owned.as_object_mut()
+            && !obj.contains_key("coord_space")
+            && obj.get("normalized").and_then(Value::as_bool) != Some(false)
+        {
+            obj.insert("coord_space".into(), json!("normalized"));
+        }
         let action_owned = action.to_string();
         let enabled = self.enabled;
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>)> {
@@ -569,32 +595,44 @@ def draw_tag(tx, ty, text):
     cr.move_to(tx + pad - 1, ty)
     cr.show_text(text)
 
-start_x = ((ox // step) + 1) * step
-for gx in range(start_x, ox + span_w, step):
+# Draw normalized 0–1000 coordinate grid (100-unit steps full-screen, 50-unit steps on zoom)
+# matching Gemini Computer Use / UI-TARS native 0..999 spatial grounding regardless of screen size.
+n_step = 50 if region else 100
+nx_start = int(((ox / float(sw)) * 1000.0) // n_step + 1) * n_step
+nx_end = int(((ox + span_w) / float(sw)) * 1000.0)
+for nx in range(nx_start, min(1000, nx_end + 1), n_step):
+    gx = (nx / 1000.0) * sw
     lx = (gx - ox) * scale
-    cr.set_source_rgba(0.25, 0.85, 1.0, 0.22)
-    cr.set_line_width(1.0)
-    cr.move_to(lx + 0.5, 0)
-    cr.line_to(lx + 0.5, out_h)
-    cr.stroke()
-    draw_tag(lx + 2, 14, str(gx))
+    if 0 <= lx <= out_w:
+        cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+        cr.set_line_width(1.0)
+        cr.move_to(lx + 0.5, 0)
+        cr.line_to(lx + 0.5, out_h)
+        cr.stroke()
+        draw_tag(lx + 2, 14, str(nx))
 
-start_y = ((oy // step) + 1) * step
-for gy in range(start_y, oy + span_h, step):
+ny_start = int(((oy / float(sh)) * 1000.0) // n_step + 1) * n_step
+ny_end = int(((oy + span_h) / float(sh)) * 1000.0)
+for ny in range(ny_start, min(1000, ny_end + 1), n_step):
+    gy = (ny / 1000.0) * sh
     ly = (gy - oy) * scale
-    cr.set_source_rgba(0.25, 0.85, 1.0, 0.22)
-    cr.set_line_width(1.0)
-    cr.move_to(0, ly + 0.5)
-    cr.line_to(out_w, ly + 0.5)
-    cr.stroke()
-    draw_tag(3, ly + 4, str(gy))
+    if 0 <= ly <= out_h:
+        cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+        cr.set_line_width(1.0)
+        cr.move_to(0, ly + 0.5)
+        cr.line_to(out_w, ly + 0.5)
+        cr.stroke()
+        draw_tag(3, ly + 4, str(ny))
 
-label_step = step * 2
-for gx in range(((ox // label_step) + 1) * label_step, ox + span_w, label_step):
-    for gy in range(((oy // label_step) + 1) * label_step, oy + span_h, label_step):
-        lx = (gx - ox) * scale
-        ly = (gy - oy) * scale
-        draw_tag(lx + 3, ly + 4, f"{gx},{gy}")
+label_step = n_step * 2
+lx_start = int(((ox / float(sw)) * 1000.0) // label_step + 1) * label_step
+ly_start = int(((oy / float(sh)) * 1000.0) // label_step + 1) * label_step
+for nx in range(lx_start, min(1000, nx_end + 1), label_step):
+    for ny in range(ly_start, min(1000, ny_end + 1), label_step):
+        lx = ((nx / 1000.0) * sw - ox) * scale
+        ly = ((ny / 1000.0) * sh - oy) * scale
+        if 16 <= lx <= out_w - 40 and 16 <= ly <= out_h - 16:
+            draw_tag(lx + 3, ly + 4, f"{nx},{ny}")
 
 png_buf = io.BytesIO()
 surf.write_to_png(png_buf)
@@ -685,7 +723,9 @@ if not region:
                     continue
                 if len(label) > 36:
                     label = label[:35] + '…'
-                elements.append((y1, x1, f'"{label}" ({cx},{cy})'))
+                nx = max(0, min(999, int(round((cx / float(sw)) * 1000.0))))
+                ny = max(0, min(999, int(round((cy / float(sh)) * 1000.0))))
+                elements.append((y1, x1, f'"{label}" ({nx},{ny})'))
             elements.sort(key=lambda item: (item[0] // 24, item[1]))
             elements = [e[2] for e in elements[:55]]
     except Exception:
@@ -845,15 +885,15 @@ fn capture_screen_for_agent(
     };
     let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
     let grid_note = if let Some((x, y, w, h)) = region {
-        format!("Zoomed region ({x},{y} {w}x{h}) with 50px global-pixel grid.")
+        format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.")
     } else if !elements_text.is_empty() {
         format!(
-            "Compact {}KB 100px grid.\nVisible UI elements (exact click centers — use directly with click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
+            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
             encoded.len() / 1024
         )
     } else {
         format!(
-            "Compact {}KB 100px global-pixel grid image. Prefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) to click & observe in one step.",
+            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right). Prefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) or pass 0–1000 coordinates to click(x,y).",
             encoded.len() / 1024
         )
     };
@@ -1381,9 +1421,33 @@ fn resolve_box_center(args: &Value) -> Option<(i64, i64)> {
     Some((((x1 + x2) / 2.0).round() as i64, ((y1 + y2) / 2.0).round() as i64))
 }
 
+fn is_normalized_coords(args: &Value) -> bool {
+    args.get("coord_space").and_then(Value::as_str) == Some("normalized")
+        || args.get("normalized").and_then(Value::as_bool) == Some(true)
+}
+
+fn denorm_xy(nx: f64, ny: f64, sw: u32, sh: u32) -> (i64, i64) {
+    let sw = sw.max(1) as f64;
+    let sh = sh.max(1) as f64;
+    let px = ((nx.clamp(0.0, 1000.0) / 1000.0) * sw).round() as i64;
+    let py = ((ny.clamp(0.0, 1000.0) / 1000.0) * sh).round() as i64;
+    (px.clamp(0, sw as i64 - 1), py.clamp(0, sh as i64 - 1))
+}
+
+fn norm_xy(px: i64, py: i64, sw: u32, sh: u32) -> (i64, i64) {
+    let sw = sw.max(1) as f64;
+    let sh = sh.max(1) as f64;
+    let nx = ((px as f64 / sw) * 1000.0).round() as i64;
+    let ny = ((py as f64 / sh) * 1000.0).round() as i64;
+    (nx.clamp(0, 999), ny.clamp(0, 999))
+}
+
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
-    // If the model supplied a button bounding `box: [left, top, right, bottom]`, compute its
-    // exact geometric center `(cx, cy)` so clicks always land dead-center inside the button.
+    let normalized = is_normalized_coords(args);
+    let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+
+    // Resolve `box: [left, top, right, bottom]` geometric center, and denormalize `0..1000`
+    // coordinates into real screen pixels when `coord_space == "normalized"`.
     let mut normalized_args = args.clone();
     if matches!(action, "click" | "move" | "scroll")
         && let Some((cx, cy)) = resolve_box_center(args)
@@ -1391,6 +1455,27 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     {
         obj.insert("x".into(), json!(cx));
         obj.insert("y".into(), json!(cy));
+    }
+    if normalized
+        && matches!(action, "click" | "move" | "scroll" | "drag")
+        && let Some(obj) = normalized_args.as_object_mut()
+    {
+        if let (Some(nx), Some(ny)) = (
+            obj.get("x").and_then(Value::as_f64),
+            obj.get("y").and_then(Value::as_f64),
+        ) {
+            let (px, py) = denorm_xy(nx, ny, sw, sh);
+            obj.insert("x".into(), json!(px));
+            obj.insert("y".into(), json!(py));
+        }
+        if let (Some(tnx), Some(tny)) = (
+            obj.get("to_x").and_then(Value::as_f64),
+            obj.get("to_y").and_then(Value::as_f64),
+        ) {
+            let (tpx, tpy) = denorm_xy(tnx, tny, sw, sh);
+            obj.insert("to_x".into(), json!(tpx));
+            obj.insert("to_y".into(), json!(tpy));
+        }
     }
     let args = &normalized_args;
     if action == "batch" {
@@ -1406,7 +1491,15 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             if sub_act == "batch" {
                 bail!("nested batch is not allowed");
             }
-            let r = run_computer_action(sub_act, step)?;
+            let mut sub_step = step.clone();
+            if normalized
+                && let Some(obj) = sub_step.as_object_mut()
+                && !obj.contains_key("coord_space")
+                && obj.get("normalized").and_then(Value::as_bool) != Some(false)
+            {
+                obj.insert("coord_space".into(), json!("normalized"));
+            }
+            let r = run_computer_action(sub_act, &sub_step)?;
             results.push(format!("{}. {r}", i + 1));
         }
         return Ok(results.join(" | "));
@@ -1426,10 +1519,18 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         if matches.is_empty() {
             return Ok(format!("No visible match found for `{query}` on the current screenshot."));
         }
+        let (cur_sw, cur_sh) = crate::wayland_input::last_screen_dims().unwrap_or((sw, sh));
         let summary: Vec<String> = matches
             .iter()
             .enumerate()
-            .map(|(i, m)| format!("#{} `{}` center=({}, {}) box=({},{} {}x{})", i + 1, m.matched, m.cx, m.cy, m.x, m.y, m.w, m.h))
+            .map(|(i, m)| {
+                if normalized {
+                    let (nx, ny) = norm_xy(m.cx, m.cy, cur_sw, cur_sh);
+                    format!("#{} `{}` norm=({}, {}) [px {},{}]", i + 1, m.matched, nx, ny, m.cx, m.cy)
+                } else {
+                    format!("#{} `{}` center=({}, {}) box=({},{} {}x{})", i + 1, m.matched, m.cx, m.cy, m.x, m.y, m.w, m.h)
+                }
+            })
             .collect();
         return Ok(format!("Found {} match(es) for `{query}`: {}", matches.len(), summary.join("; ")));
     }
@@ -1440,18 +1541,33 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             crate::log::note(&format!("computer: click_text missed `{query}` after fresh OCR"));
             bail!("Could not find `{query}` on the current screenshot via OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
         }
-        let best = pick_ocr_match(&matches, args);
+        let (cur_sw, cur_sh) = crate::wayland_input::last_screen_dims().unwrap_or((sw, sh));
+        let mut pick_args = args.clone();
+        if normalized
+            && let Some(obj) = pick_args.as_object_mut()
+            && let (Some(nx), Some(ny)) = (
+                obj.get("near_x").and_then(Value::as_f64),
+                obj.get("near_y").and_then(Value::as_f64),
+            )
+        {
+            let (px, py) = denorm_xy(nx, ny, cur_sw, cur_sh);
+            obj.insert("near_x".into(), json!(px));
+            obj.insert("near_y".into(), json!(py));
+        }
+        let best = pick_ocr_match(&matches, &pick_args);
         let click_args = json!({
             "action": "click",
             "x": best.cx,
             "y": best.cy,
+            "coord_space": "pixels",
             "button": args.get("button").and_then(Value::as_str).unwrap_or("left"),
             "clicks": args.get("clicks").and_then(Value::as_u64).unwrap_or(1),
         });
         let click_res = run_computer_action("click", &click_args)?;
+        let (nx, ny) = norm_xy(best.cx, best.cy, cur_sw, cur_sh);
         return Ok(format!(
-            "OCR grounded `{}` at exact center ({}, {}) [box {},{} {}x{}, {} total match(es)] -> {}",
-            best.matched, best.cx, best.cy, best.x, best.y, best.w, best.h, matches.len(), click_res
+            "OCR grounded `{}` at norm ({nx}, {ny}) [px ({}, {}), {} total match(es)] -> {}",
+            best.matched, best.cx, best.cy, matches.len(), click_res
         ));
     }
     let virtual_display = crate::virtual_desktop::active_virtual_display();
@@ -1779,19 +1895,19 @@ impl Extension for ComputerTools {
         vec![
             json!({
                 "name": "computer_screen",
-                "description": "Capture a screenshot of the local desktop overlaid with an exact (x,y) pixel coordinate grid so you can read the exact center of clickable buttons. Optionally pass `region` to zoom into a tight area with a 50px grid.",
+                "description": "Capture the desktop screen overlaid with a normalized 0–1000 coordinate grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right) plus a text map of visible UI labels & exact 0–1000 coordinates. Optionally pass `region` in 0–1000 units to zoom with a 50-unit grid.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "region": {
                             "type": "object",
-                            "description": "Optional zoom crop in global screen pixels",
+                            "description": "Optional zoom crop in normalized 0–1000 screen units",
                             "required": ["x", "y", "width", "height"],
                             "properties": {
-                                "x": { "type": "integer" },
-                                "y": { "type": "integer" },
-                                "width": { "type": "integer" },
-                                "height": { "type": "integer" }
+                                "x": { "type": "integer", "minimum": 0, "maximum": 999 },
+                                "y": { "type": "integer", "minimum": 0, "maximum": 999 },
+                                "width": { "type": "integer", "minimum": 20, "maximum": 1000 },
+                                "height": { "type": "integer", "minimum": 20, "maximum": 1000 }
                             }
                         }
                     }
@@ -1799,7 +1915,7 @@ impl Extension for ComputerTools {
             }),
             json!({
                 "name": "computer_act",
-                "description": "Control the local computer: move/click/drag the cursor, type text, press keys/hotkeys, scroll, list or focus windows (e.g. Cursor, VS Code), launch apps, or read/write the clipboard.",
+                "description": "Control the local computer using normalized 0–1000 coordinates (0,0 top-left -> 500,500 center -> 999,999 bottom-right, automatically scaled to the real screen): move/click/drag, type text, press keys/hotkeys, scroll, switch apps, open URLs, or read/write the clipboard.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
@@ -1811,27 +1927,27 @@ impl Extension for ComputerTools {
                         "maximize": { "type": "boolean", "description": "For switch_app: whether to maximize the focused window via Super+Up (default true) so buttons are unclipped and full-screen" },
                         "steps": {
                             "type": "array",
-                            "description": "Up to 6 sequential action objects to execute in one fast turn when action=batch (e.g. [{action:'click_text', text:'...'}, {action:'wait', seconds:1}])",
+                            "description": "Up to 6 sequential action objects to execute in one fast turn when action=batch (all coordinates in normalized 0–1000 space)",
                             "items": { "type": "object" }
                         },
                         "wait_after": { "type": "number", "description": "Optional seconds (0-8) to wait right after this action before returning/capturing (saves an extra wait turn)" },
-                        "capture_after": { "type": "boolean", "description": "If true, automatically capture and return the updated screen right after this action + wait_after (saves a separate computer_screen turn!)" },
+                        "capture_after": { "type": "boolean", "description": "If true, automatically capture and return the updated screen + Visible UI elements map right after this action + wait_after" },
                         "seconds": { "type": "number", "description": "Seconds to wait for action=wait (0.2 to 8, default 2)" },
-                        "near_x": { "type": "integer", "description": "Optional approximate X pixel to disambiguate multiple matches for click_text" },
-                        "near_y": { "type": "integer", "description": "Optional approximate Y pixel to disambiguate multiple matches for click_text" },
+                        "near_x": { "type": "integer", "description": "Optional approximate normalized X (0–999) to disambiguate multiple matches for click_text" },
+                        "near_y": { "type": "integer", "description": "Optional approximate normalized Y (0–999) to disambiguate multiple matches for click_text" },
                         "prefer": { "type": "string", "enum": ["right", "left", "top", "bottom"], "description": "Optional tie-breaker when click_text matches multiple spots (e.g. 'right' for right-aligned action buttons)" },
                         "occurrence": { "type": "integer", "description": "Optional 1-based occurrence index (or -1 for last) for click_text" },
-                        "x": { "type": "integer", "description": "Exact center X screen pixel coordinate" },
-                        "y": { "type": "integer", "description": "Exact center Y screen pixel coordinate" },
+                        "x": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Normalized X coordinate in 0–999 (0=left edge, 500=center, 999=right edge)" },
+                        "y": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Normalized Y coordinate in 0–999 (0=top edge, 500=center, 999=bottom edge)" },
                         "box": {
                             "type": "array",
-                            "description": "Preferred for coordinate clicks: exact button bounding box [left, top, right, bottom] in screen pixels; Taskmaster automatically computes the exact geometric center pixel so clicks never hit the top edge",
+                            "description": "Optional button bounding box [left, top, right, bottom] in normalized 0–1000 coordinates; Taskmaster computes the exact center and scales to real screen pixels",
                             "items": { "type": "number" },
                             "minItems": 4,
                             "maxItems": 4
                         },
-                        "to_x": { "type": "integer", "description": "Drag destination X" },
-                        "to_y": { "type": "integer", "description": "Drag destination Y" },
+                        "to_x": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Drag destination normalized X (0–999)" },
+                        "to_y": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Drag destination normalized Y (0–999)" },
                         "button": { "type": "string", "enum": ["left", "right", "middle"] },
                         "clicks": { "type": "integer", "minimum": 1, "maximum": 3 },
                         "text": { "type": "string", "description": "Text to type or copy to clipboard" },
@@ -1914,5 +2030,28 @@ mod tests {
         assert!(err_xy.to_string().contains("top HUD pill"), "{err_xy:#}");
         let err_box = run_computer_action("click", &json!({ "box": [900, 10, 1020, 44] })).unwrap_err();
         assert!(err_box.to_string().contains("top HUD pill"), "{err_box:#}");
+    }
+
+    #[test]
+    fn maps_normalized_0_to_1000_coordinates_to_real_pixels_and_guards_hud() {
+        assert_eq!(denorm_xy(0.0, 0.0, 1920, 1080), (0, 0));
+        assert_eq!(denorm_xy(500.0, 500.0, 1920, 1080), (960, 540));
+        assert_eq!(denorm_xy(999.0, 999.0, 1920, 1080), (1918, 1079));
+        assert_eq!(norm_xy(960, 540, 1920, 1080), (500, 500));
+
+        // Normalized (500, 18) -> (960, 19) px on 1920x1080, which must trigger TopPill guard.
+        let err_norm = run_computer_action(
+            "click",
+            &json!({ "x": 500, "y": 18, "coord_space": "normalized" }),
+        )
+        .unwrap_err();
+        assert!(err_norm.to_string().contains("top HUD pill"), "{err_norm:#}");
+
+        let err_norm_box = run_computer_action(
+            "click",
+            &json!({ "box": [470, 5, 530, 35], "coord_space": "normalized" }),
+        )
+        .unwrap_err();
+        assert!(err_norm_box.to_string().contains("top HUD pill"), "{err_norm_box:#}");
     }
 }

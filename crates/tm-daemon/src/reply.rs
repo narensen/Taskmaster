@@ -1125,6 +1125,7 @@ pub fn provider_label(id: &str) -> String {
         "grok" | "grok-build" => "Grok".into(),
         "cursor" => "Cursor".into(),
         "opencode" => "OpenCode".into(),
+        "openrouter" => "OpenRouter".into(),
         "agy" | "antigravity" => "Antigravity".into(),
         "kiro" => "Kiro".into(),
         "" => "The provider".into(),

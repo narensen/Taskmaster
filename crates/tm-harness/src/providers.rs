@@ -71,7 +71,7 @@ impl Provider {
     }
 }
 
-pub(crate) const PROVIDERS: [Provider; 5] = [
+pub(crate) const PROVIDERS: [Provider; 6] = [
     Provider {
         id: "claude",
         name: "Claude Code",
@@ -138,6 +138,19 @@ pub(crate) const PROVIDERS: [Provider; 5] = [
         latest: Latest::Npm("opencode-ai"),
         needs: &[],
     },
+    Provider {
+        id: "openrouter",
+        name: "OpenRouter",
+        binary: "openrouter",
+        install: "echo 'OpenRouter runs directly over HTTPS. Set OPENROUTER_API_KEY or paste your key in Providers.'",
+        login_args: &["key"],
+        update: &["--api"],
+        version: &["--api"],
+        status: &["--api"],
+        auth: AuthProbe::OpenRouterKey,
+        latest: Latest::Unknown,
+        needs: &[],
+    },
 ];
 
 pub(crate) fn spec(id: &str) -> Option<&'static Provider> {
@@ -146,14 +159,15 @@ pub(crate) fn spec(id: &str) -> Option<&'static Provider> {
 
 /// Ask every harness which models it offers right now.
 pub async fn provider_reports() -> Vec<ProviderReport> {
-    let (claude, agy, grok, codex, opencode) = tokio::join!(
+    let (claude, agy, grok, codex, opencode, openrouter) = tokio::join!(
         provider_report("claude"),
         provider_report("agy"),
         provider_report("grok"),
         provider_report("codex"),
         provider_report("opencode"),
+        provider_report("openrouter"),
     );
-    vec![claude, agy, grok, codex, opencode]
+    vec![claude, agy, grok, codex, opencode, openrouter]
 }
 
 /// Ask one harness which models it offers right now.
@@ -169,7 +183,7 @@ pub async fn provider_report(id: &str) -> ProviderReport {
             error: Some(format!("unknown harness `{id}`")),
         };
     };
-    if resolve_binary(spec.binary).is_err() {
+    if spec.id != "openrouter" && resolve_binary(spec.binary).is_err() {
         return report(spec, false, Vec::new(), None);
     }
     match list_models(spec).await {
@@ -227,6 +241,16 @@ async fn list_models(spec: &Provider) -> anyhow::Result<(Vec<ModelChoice>, Optio
         "grok" => list_text(spec.binary, &["models"], parse_grok_models).await,
         "codex" => list_codex().await,
         "opencode" => list_text(spec.binary, &["models"], parse_opencode_models).await,
+        "openrouter" => {
+            let base = std::env::var("OPENROUTER_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| crate::openrouter::DEFAULT_BASE_URL.to_string());
+            let models = crate::openrouter::fetch_models(&base).await?;
+            let note = (!crate::openrouter::has_api_key())
+                .then(|| "Set OPENROUTER_API_KEY or paste your API key in Providers to run OpenRouter models".to_string());
+            Ok((models, note))
+        }
         other => bail!("unknown harness `{other}`"),
     }
 }

@@ -1505,6 +1505,8 @@ export const api = {
       warning_threshold_pct: number;
     }>("GET", "/api/providers/usage"),
   setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup"),
+  setProviderKey: (id: string, api_key: string) =>
+    call<{ ok: boolean; configured: boolean }>("POST", `/api/setup/providers/${enc(id)}/key`, { api_key }),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
   installRuntime: (id: string) => call<SetupJob>("POST", `/api/setup/runtimes/${enc(id)}/install`, {}),
   job: (id: string) => call<SetupJob>("GET", `/api/setup/jobs/${enc(id)}`),

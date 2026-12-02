@@ -11,3 +11,4 @@ tokio.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 libc = "0.2"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }

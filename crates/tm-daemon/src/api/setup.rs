@@ -55,6 +55,31 @@ pub async fn provider_action(State(app): State<Arc<App>>, UrlPath((id, action)):
     started(app.jobs.start(Target::Provider(&id), action))
 }
 
+#[derive(Deserialize)]
+pub struct ApiKeyBody {
+    api_key: String,
+}
+
+/// Save or clear an API key for an API-backed provider (such as `openrouter`).
+/// The key is persisted with `0600` permissions and registered for log redaction; never returned.
+pub async fn set_provider_key(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ApiKeyBody>,
+) -> Reply {
+    if id != "openrouter" {
+        return Err(fail(StatusCode::NOT_FOUND, format!("provider `{id}` does not use an API key")));
+    }
+    let trimmed = body.api_key.trim();
+    if !trimmed.is_empty() {
+        crate::secrets::register_secret(trimmed);
+    }
+    tm_harness::openrouter::save_api_key(trimmed)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    app.forget_provider(&id);
+    ok(json!({ "ok": true, "configured": tm_harness::openrouter::has_api_key() }))
+}
+
 pub async fn runtime_install(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     if tm_harness::setup::runtime(&id).is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no runtime `{id}`")));

@@ -285,7 +285,7 @@ async fn ask(
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None,
+        hold: None, output_schema: None, user_mcp_servers: Vec::new()
     };
     let (tx, mut rx) = mpsc::channel(256);
     let beat = Arc::new(AtomicU64::new(0));

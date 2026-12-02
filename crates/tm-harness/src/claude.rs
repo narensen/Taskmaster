@@ -114,14 +114,40 @@ impl ClaudeCode {
         if let Some(effort) = &task.effort {
             args.extend(["--effort".into(), effort.clone()]);
         }
-        if let Some(dict) = &task.dictionary {
-            let config = json!({ "mcpServers": { &dict.name: {
-                "type": "http",
-                "url": dict.url,
-                "headers": { "Authorization": format!("Bearer {}", dict.bearer_token) },
-            }}});
+        if let Some(schema) = &task.output_schema {
+            args.extend(["--json-schema".into(), schema.to_string()]);
+        }
+        if task.dictionary.is_some() || !task.user_mcp_servers.is_empty() {
+            let mut servers = serde_json::Map::new();
+            if let Some(dict) = &task.dictionary {
+                servers.insert(
+                    dict.name.clone(),
+                    json!({
+                        "type": "http",
+                        "url": dict.url,
+                        "headers": { "Authorization": format!("Bearer {}", dict.bearer_token) },
+                    }),
+                );
+                allowed.push(format!("mcp__{}", dict.name));
+            }
+            for srv in &task.user_mcp_servers {
+                let env_map: serde_json::Map<String, Value> = srv
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                servers.insert(
+                    srv.name.clone(),
+                    json!({
+                        "command": srv.command,
+                        "args": srv.args,
+                        "env": env_map,
+                    }),
+                );
+                allowed.push(format!("mcp__{}", srv.name));
+            }
+            let config = json!({ "mcpServers": servers });
             args.extend(["--mcp-config".into(), config.to_string()]);
-            allowed.push(format!("mcp__{}", dict.name));
         }
         if !allowed.is_empty() {
             args.push("--allowedTools".into());
@@ -395,6 +421,10 @@ impl Harness for ClaudeCode {
         self.sandbox.is_some()
     }
 
+    fn has_native_search(&self) -> bool {
+        true
+    }
+
     async fn run_kept(
         &self,
         task: WorkerTask,
@@ -613,7 +643,7 @@ mod tests {
             shell: shell.then(crate::ShellScope::default),
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         }
     }
 

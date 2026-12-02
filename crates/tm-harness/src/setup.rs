@@ -228,9 +228,15 @@ pub async fn runtime_statuses() -> Vec<RuntimeStatus> {
 
 pub async fn provider_statuses() -> Vec<ProviderStatus> {
     let ids = crate::HARNESSES;
-    let (a, b, c, d, e) =
-        tokio::join!(provider_status(ids[0]), provider_status(ids[1]), provider_status(ids[2]), provider_status(ids[3]), provider_status(ids[4]));
-    vec![a, b, c, d, e]
+    let (a, b, c, d, e, f) = tokio::join!(
+        provider_status(ids[0]),
+        provider_status(ids[1]),
+        provider_status(ids[2]),
+        provider_status(ids[3]),
+        provider_status(ids[4]),
+        provider_status(ids[5]),
+    );
+    vec![a, b, c, d, e, f]
 }
 
 pub async fn provider_status(id: &str) -> ProviderStatus {
@@ -238,6 +244,14 @@ pub async fn provider_status(id: &str) -> ProviderStatus {
         return ProviderStatus { id: id.into(), name: id.into(), notes: vec![format!("unknown harness `{id}`")], ..Default::default() };
     };
     let mut status = ProviderStatus { id: spec.id.into(), name: spec.name.into(), ..Default::default() };
+    if spec.id == "openrouter" {
+        let has_key = crate::openrouter::has_api_key();
+        status.installed = true;
+        status.version = Some("api".into());
+        status.signed_in = Some(has_key);
+        status.account = has_key.then(|| "API key configured".into());
+        return status;
+    }
     status.missing_runtimes =
         spec.needs.iter().filter_map(|n| runtime(n)).filter(|rt| resolve_binary(rt.binary).is_err()).map(|rt| rt.id.to_string()).collect();
     let Ok(path) = resolve_binary(spec.binary) else { return status };
@@ -285,9 +299,18 @@ pub enum AuthProbe {
     OpencodeList,
     /// `agy models` lists models only for a signed-in user.
     ListsModels,
+    /// OpenRouter uses an API key (`OPENROUTER_API_KEY` or `~/.taskmaster/openrouter.key`).
+    OpenRouterKey,
 }
 
 async fn auth_status(spec: &Provider, program: &str) -> anyhow::Result<Auth> {
+    if spec.auth == AuthProbe::OpenRouterKey {
+        let has_key = crate::openrouter::has_api_key();
+        return Ok(Auth {
+            signed_in: Some(has_key),
+            account: has_key.then(|| "API key configured".into()),
+        });
+    }
     let text = probe_any(program, spec.status).await;
     Ok(match spec.auth {
         AuthProbe::ClaudeJson => parse_claude_auth(&text?),
@@ -299,6 +322,7 @@ async fn auth_status(spec: &Provider, program: &str) -> anyhow::Result<Auth> {
             Ok(_) => Auth { signed_in: Some(false), account: None },
             Err(_) => Auth { signed_in: Some(false), account: None },
         },
+        AuthProbe::OpenRouterKey => unreachable!(),
     })
 }
 

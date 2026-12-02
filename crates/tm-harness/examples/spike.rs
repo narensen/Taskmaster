@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None,
+        hold: None, output_schema: None, user_mcp_servers: Vec::new()
     };
 
     let (tx, mut rx) = mpsc::channel(64);

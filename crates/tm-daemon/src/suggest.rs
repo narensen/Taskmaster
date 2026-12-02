@@ -81,7 +81,7 @@ pub async fn small_call(harness: Arc<dyn Harness>, model: Option<String>, scratc
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None,
+        hold: None, output_schema: None, user_mcp_servers: Vec::new()
     };
     let gate = Arc::new(WorktreeGate::new(scratch, vec![]).read_only());
     let (tx, mut rx) = mpsc::channel::<HarnessEvent>(256);

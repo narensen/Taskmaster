@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None,
+        hold: None, output_schema: None, user_mcp_servers: Vec::new()
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let printer = tokio::spawn(async move {

@@ -248,6 +248,24 @@ function ProviderCard({
 }) {
   const [hidden, setHidden] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const [apiKeyOpen, setApiKeyOpen] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const isApiKeyProvider = id === "openrouter";
+  const saveKey = async (value: string) => {
+    setSavingKey(true);
+    try {
+      const res = await api.setProviderKey(id, value);
+      setApiKeyDraft("");
+      setApiKeyOpen(false);
+      toast(res.configured ? `${name}: API key saved` : `${name}: API key cleared`);
+      onChanged();
+    } catch (err) {
+      toast("Could not save API key", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingKey(false);
+    }
+  };
   const [job, setJob] = useJob(latest, (done) => {
     if (done.state === "done") toast(`${name}: ${ACTION_DONE[done.action].toLowerCase()}`);
     onChanged();
@@ -275,28 +293,72 @@ function ProviderCard({
           <span className="muted">{id}</span>
         </span>
         <span className="provider-actions">
-          {!installed && (
-            <button className="primary small" disabled={busy || !status} onClick={() => void start("install")}>
-              Install
-            </button>
-          )}
-          {installed && status && status.update_available !== false && (
-            <button className="small" disabled={busy} onClick={() => void start("update")} title={status.update_available ? `Update to ${status.latest}` : "Run the CLI's own update"}>
-              Update
-            </button>
-          )}
-          {installed && (
-            <button
-              className={status?.signed_in === false ? "primary small" : "small"}
-              disabled={busy || confirming}
-              onClick={() => (status?.signed_in ? setConfirming(true) : void start("login"))}
-            >
-              {status?.signed_in ? "Sign in again" : "Sign in"}
-            </button>
+          {isApiKeyProvider ? (
+            <>
+              <button
+                className={status?.signed_in ? "small" : "primary small"}
+                disabled={savingKey}
+                onClick={() => setApiKeyOpen((v) => !v)}
+              >
+                {status?.signed_in ? "Update API key" : "Set API key"}
+              </button>
+              {status?.signed_in && (
+                <button className="ghost small" disabled={savingKey} onClick={() => void saveKey("")}>
+                  Clear key
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              {!installed && (
+                <button className="primary small" disabled={busy || !status} onClick={() => void start("install")}>
+                  Install
+                </button>
+              )}
+              {installed && status && status.update_available !== false && (
+                <button className="small" disabled={busy} onClick={() => void start("update")} title={status.update_available ? `Update to ${status.latest}` : "Run the CLI's own update"}>
+                  Update
+                </button>
+              )}
+              {installed && (
+                <button
+                  className={status?.signed_in === false ? "primary small" : "small"}
+                  disabled={busy || confirming}
+                  onClick={() => (status?.signed_in ? setConfirming(true) : void start("login"))}
+                >
+                  {status?.signed_in ? "Sign in again" : "Sign in"}
+                </button>
+              )}
+            </>
           )}
         </span>
       </header>
       <StatusRow status={status} />
+      {isApiKeyProvider && apiKeyOpen && (
+        <form
+          className="confirm-line small"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (apiKeyDraft.trim()) void saveKey(apiKeyDraft.trim());
+          }}
+        >
+          <input
+            type="password"
+            className="grow"
+            placeholder="sk-or-v1-…"
+            value={apiKeyDraft}
+            onChange={(e) => setApiKeyDraft(e.target.value)}
+            autoFocus
+            aria-label={`${name} API key`}
+          />
+          <button type="submit" className="small primary" disabled={savingKey || !apiKeyDraft.trim()}>
+            Save
+          </button>
+          <button type="button" className="small ghost" onClick={() => (setApiKeyOpen(false), setApiKeyDraft(""))}>
+            Cancel
+          </button>
+        </form>
+      )}
       {confirming && (
         <div className="confirm-line small" role="alert">
           <span className="grow">

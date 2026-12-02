@@ -8,6 +8,7 @@ import claude from "./logos/claude.svg?raw";
 import grok from "./logos/grok.svg?raw";
 import codex from "./logos/codex.svg?raw";
 import opencode from "./logos/opencode.svg?raw";
+import openrouter from "./logos/openrouter.svg?raw";
 import agy from "./logos/agy.svg?raw";
 
 interface Mark {
@@ -27,6 +28,7 @@ const MARKS: Record<string, Mark> = {
   grok: { svg: inner(grok), name: "Grok Build" },
   codex: { svg: inner(codex), name: "Codex" },
   opencode: { svg: inner(opencode), name: "OpenCode" },
+  openrouter: { svg: inner(openrouter), name: "OpenRouter" },
   agy: { svg: inner(agy), brand: "#60a5fa", name: "Antigravity" },
 };
 

@@ -11,6 +11,7 @@ pub mod claude;
 pub mod codex;
 pub mod gate;
 pub mod hold;
+pub mod openrouter;
 pub mod providers;
 pub mod pty;
 pub mod sandbox;
@@ -133,7 +134,7 @@ pub fn parent_session_vars() -> Vec<String> {
 }
 
 /// Every harness Taskmaster can drive, by the name used on the command line.
-pub const HARNESSES: [&str; 5] = ["claude", "agy", "grok", "codex", "opencode"];
+pub const HARNESSES: [&str; 6] = ["claude", "agy", "grok", "codex", "opencode", "openrouter"];
 
 /// Build the adapter for a harness named in [`HARNESSES`].
 pub fn harness(name: &str) -> anyhow::Result<Arc<dyn Harness>> {
@@ -143,6 +144,7 @@ pub fn harness(name: &str) -> anyhow::Result<Arc<dyn Harness>> {
         "grok" => Arc::new(acp::AcpHarness::grok()?),
         "opencode" => Arc::new(acp::AcpHarness::opencode()?),
         "codex" => Arc::new(codex::Codex::default()),
+        "openrouter" => Arc::new(openrouter::OpenRouter::default()),
         other => anyhow::bail!("unknown harness `{other}`: use one of {}", HARNESSES.join(", ")),
     })
 }
@@ -231,7 +233,16 @@ impl PermissionMode {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A user-configured stdio MCP server passed into a harness launch (wired from `mcp_user`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserMcpSpec {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct WorkerTask {
     pub brief: String,
     /// The worker's worktree. It is the only place the worker may read or write.
@@ -256,6 +267,11 @@ pub struct WorkerTask {
     pub native_search: bool,
     /// Start the agent in the holder, so it can outlive a daemon update (H3). `None` starts it here.
     pub hold: Option<hold::HoldSpec>,
+    /// Optional JSON Schema enforced on the agent's final output (Claude `--json-schema`,
+    /// Codex `--output-schema`, OpenRouter `response_format`).
+    pub output_schema: Option<Value>,
+    /// User-configured stdio MCP servers enabled for this role.
+    pub user_mcp_servers: Vec<UserMcpSpec>,
 }
 
 /// Standing instruction added when Code Mode (`run_code`) is active for a read-only agent.
@@ -822,6 +838,12 @@ pub trait Harness: Send + Sync {
     /// Whether a command this agent runs stays inside an OS sandbox confined to its worktree
     /// and [`ShellScope`]. Only then is it given a shell.
     fn sandboxed_shell(&self) -> bool {
+        false
+    }
+
+    /// Whether this harness has a built-in web search tool when `native_search` is enabled.
+    /// Harnesses returning `false` automatically receive the daemon's MCP `web_search` tool.
+    fn has_native_search(&self) -> bool {
         false
     }
 

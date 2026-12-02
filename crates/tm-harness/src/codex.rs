@@ -78,6 +78,16 @@ impl Codex {
             args.extend(["-c".into(), format!("mcp_servers.{}.url={:?}", dict.name, dict.url)]);
             args.extend(["-c".into(), format!("mcp_servers.{}.bearer_token_env_var={TOKEN_ENV:?}", dict.name)]);
         }
+        for srv in &task.user_mcp_servers {
+            args.extend(["-c".into(), format!("mcp_servers.{}.command={:?}", srv.name, srv.command)]);
+            if !srv.args.is_empty() {
+                let rendered = serde_json::to_string(&srv.args).unwrap_or_else(|_| "[]".into());
+                args.extend(["-c".into(), format!("mcp_servers.{}.args={rendered}", srv.name)]);
+            }
+            for (k, v) in &srv.env {
+                args.extend(["-c".into(), format!("mcp_servers.{}.env.{k}={v:?}", srv.name)]);
+            }
+        }
         if let Some(thread_id) = resume {
             args.push(thread_id.to_string());
         }
@@ -94,8 +104,35 @@ impl Codex {
         events: mpsc::Sender<HarnessEvent>,
         timeout: std::time::Duration,
     ) -> anyhow::Result<(RunSummary, Option<String>, Option<String>)> {
+        let mut args = self.args_with(task, prompt, persist, resume);
+        let schema_file = if resume.is_none()
+            && let Some(schema) = &task.output_schema
+        {
+            static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT_SCHEMA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("tm-codex-schema-{}-{seq}.json", std::process::id()));
+            if std::fs::write(&path, serde_json::to_vec(schema).unwrap_or_default()).is_ok() {
+                let insert_at = args.len().saturating_sub(1);
+                args.insert(insert_at, path.display().to_string());
+                args.insert(insert_at, "--output-schema".into());
+                Some(path)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        struct TempGuard(Option<std::path::PathBuf>);
+        impl Drop for TempGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let _schema_guard = TempGuard(schema_file);
         let mut cmd = Command::new(&self.binary);
-        cmd.args(self.args_with(task, prompt, persist, resume)).current_dir(&task.cwd);
+        cmd.args(args).current_dir(&task.cwd);
         if let Some(dict) = &task.dictionary {
             cmd.env(TOKEN_ENV, &dict.bearer_token);
         }
@@ -337,6 +374,10 @@ impl crate::Session for CodexSession {
 impl Harness for Codex {
     fn id(&self) -> &'static str {
         "codex"
+    }
+
+    fn has_native_search(&self) -> bool {
+        true
     }
 
     /// Codex runs every command in its own `workspace-write` sandbox: writes stay in the
@@ -587,6 +628,8 @@ mod tests {
             permission_mode: None,
             native_search: false,
             hold: Some(crate::hold::HoldSpec { holder: holder.clone(), key: "p/r/page:c".into(), meta: json!({}) }),
+            output_schema: None,
+            user_mcp_servers: Vec::new(),
         };
         let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(&dir, vec![]));
         let (tx, mut rx) = mpsc::channel(32);
@@ -669,7 +712,7 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let stateless = harness.args_with(&task, "initial", false, None);
         assert!(stateless.contains(&"--ephemeral".to_string()));
@@ -706,7 +749,7 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let args = harness.args_with(&task, "build", false, None);
         assert!(args.windows(2).any(|w| w == ["--disable", "shell_tool"]), "{args:?}");
@@ -776,7 +819,7 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate: Arc<dyn PermissionGate> = Arc::new(crate::gate::WorktreeGate::new(&dir, vec![]));
         let (tx, _rx) = mpsc::channel(8);
@@ -809,7 +852,7 @@ mod tests {
                 shell: None,
                 permission_mode: None,
             native_search: false,
-                hold: None,
+                hold: None, output_schema: None, user_mcp_servers: Vec::new()
             };
             let args = harness.args_with(&task, "build", false, None);
             assert!(

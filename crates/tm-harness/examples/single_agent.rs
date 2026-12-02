@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
         shell: None,
         permission_mode: None,
         native_search: false,
-        hold: None,
+        hold: None, output_schema: None, user_mcp_servers: Vec::new()
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<HarnessEvent>(1024);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });

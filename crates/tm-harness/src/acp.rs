@@ -512,7 +512,7 @@ impl Session {
         });
         self.call("initialize", init).await?;
 
-        let mcp_servers: Vec<Value> = task
+        let mut mcp_servers: Vec<Value> = task
             .dictionary
             .iter()
             .map(|d| {
@@ -525,6 +525,19 @@ impl Session {
                 })
             })
             .collect();
+        for srv in &task.user_mcp_servers {
+            let env: Vec<Value> = srv
+                .env
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            mcp_servers.push(json!({
+                "name": srv.name,
+                "command": srv.command,
+                "args": srv.args,
+                "env": env,
+            }));
+        }
 
         if let Some((session_id, prompt)) = resume {
             let load = json!({ "sessionId": session_id, "cwd": task.cwd, "mcpServers": mcp_servers });
@@ -1339,7 +1352,7 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         assert_eq!(harness.args_for(&task), ["agent", "stdio"]);
         task.effort = Some("low".into());
@@ -1444,7 +1457,7 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let (tx, _rx) = mpsc::channel(8);
         let started = std::time::Instant::now();
@@ -1477,7 +1490,7 @@ mod tests {
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(std::env::temp_dir(), vec![]));
         let (tx, mut rx) = mpsc::channel(32);
@@ -1560,6 +1573,8 @@ sleep 30"#,
             permission_mode: None,
             native_search: false,
             hold: Some(crate::hold::HoldSpec { holder: holder.clone(), key: "p/r/unit:a".into(), meta: json!({}) }),
+            output_schema: None,
+            user_mcp_servers: Vec::new(),
         };
         let (tx, mut rx) = mpsc::channel(32);
         let running = tokio::spawn({
@@ -1783,7 +1798,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
         let (tx, mut rx) = mpsc::channel(16);
@@ -1848,7 +1863,7 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
         let (tx, _rx) = mpsc::channel(16);
@@ -1908,7 +1923,7 @@ sleep 30
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
         let (tx, _rx) = mpsc::channel(16);
@@ -1972,7 +1987,7 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
                     shell: None,
                     permission_mode: None,
             native_search: false,
-                    hold: None,
+                    hold: None, output_schema: None, user_mcp_servers: Vec::new()
                 };
                 let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
                 let (tx, _rx) = mpsc::channel(16);
@@ -2062,7 +2077,7 @@ read l; echo '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
         let (tx, mut rx) = mpsc::channel(8);
@@ -2128,7 +2143,7 @@ read l; echo '{{"jsonrpc":"2.0","id":5,"result":{{"stopReason":"end_turn"}}}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate2 = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
         let (tx2, mut rx2) = mpsc::channel(8);
@@ -2195,7 +2210,7 @@ echo '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         // Turn 1 gate allows shell; turn 2 rebinds to a read-only gate that denies shell.
         let allow_gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]).with_shell());
@@ -2250,7 +2265,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]));
         let (tx, mut rx) = mpsc::channel(16);
@@ -2303,7 +2318,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
             shell: None,
             permission_mode: None,
             native_search: false,
-            hold: None,
+            hold: None, output_schema: None, user_mcp_servers: Vec::new()
         };
         let gate = Arc::new(crate::gate::WorktreeGate::new(PathBuf::from("/tmp"), vec![]).read_only());
         let (tx, mut rx) = mpsc::channel(16);

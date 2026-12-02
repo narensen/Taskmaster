@@ -478,14 +478,15 @@ for gy in range(start_y, oy + span_h, step):
     cr.move_to(0, ly + 0.5)
     cr.line_to(out_w, ly + 0.5)
     cr.stroke()
-    draw_tag(3, ly - 3 if ly > 18 else ly + 13, str(gy))
+    # Center the Y label vertically right ON the grid line so vision models don't read Y too high.
+    draw_tag(3, ly + 4, str(gy))
 
 label_step = step * 2
 for gx in range(((ox // label_step) + 1) * label_step, ox + span_w, label_step):
     for gy in range(((oy // label_step) + 1) * label_step, oy + span_h, label_step):
         lx = (gx - ox) * scale
         ly = (gy - oy) * scale
-        draw_tag(lx + 3, ly - 3, f"{gx},{gy}")
+        draw_tag(lx + 3, ly + 4, f"{gx},{gy}")
 
 png_buf = io.BytesIO()
 surf.write_to_png(png_buf)
@@ -745,10 +746,55 @@ if not hits:
     ) if False else ImageOps.autocontrast(ImageOps.invert(r) if is_dark else r)
     hits = match_words(run_ocr(max_ch))
 
-# Deduplicate near-identical hits
+def refine_button_center(rgb_img, x1, y1, x2, y2):
+    """Expand from a text box to detect a surrounding padded button container so the click
+    lands in the exact vertical & horizontal center of the button rather than on its top edge."""
+    w, h = rgb_img.size
+    cx = int(round((x1 + x2) / 2.0))
+    cy = int(round((y1 + y2) / 2.0))
+    # Sample background color just inside the padded button (2px below text bottom or 2px left of text)
+    bg_samples = []
+    for sx, sy in [(max(0, x1 - 4), cy), (min(w - 1, x2 + 4), cy), (cx, min(h - 1, y2 + 3))]:
+        bg_samples.append(rgb_img.getpixel((sx, sy)))
+    bg = tuple(int(sum(c[i] for c in bg_samples) / len(bg_samples)) for i in range(3))
+
+    def dist(p1, p2):
+        return abs(p1[0] - p2[0]) + abs(p1[1] - p2[1]) + abs(p1[2] - p2[2])
+
+    # Scan vertically from just above/below the text to find the top & bottom edges of the button box
+    btn_top = y1
+    for yy in range(max(0, y1 - 2), max(0, y1 - 26), -1):
+        p = rgb_img.getpixel((max(0, min(w - 1, x1 - 3)), yy))
+        if dist(p, bg) > 42:
+            btn_top = yy + 1
+            break
+    else:
+        btn_top = max(0, y1 - 6)
+
+    btn_bottom = y2
+    for yy in range(min(h - 1, y2 + 2), min(h - 1, y2 + 26)):
+        p = rgb_img.getpixel((max(0, min(w - 1, x1 - 3)), yy))
+        if dist(p, bg) > 42:
+            btn_bottom = yy - 1
+            break
+    else:
+        btn_bottom = min(h - 1, y2 + 6)
+
+    bh = btn_bottom - btn_top
+    if 20 <= bh <= 72:
+        cy = int(round((btn_top + btn_bottom) / 2.0))
+    else:
+        # Optical baseline nudge: Tesseract tight text boxes bias slightly toward ascenders (top)
+        cy = min(h - 1, int(round((y1 + y2) / 2.0)) + 2)
+    return cx, cy
+
+# Deduplicate near-identical hits and refine centers into true button vertical middle
 dedup = []
 for h in hits:
     if not any(abs(h['cx'] - d['cx']) <= 12 and abs(h['cy'] - d['cy']) <= 12 for d in dedup):
+        rcx, rcy = refine_button_center(img, h['x'], h['y'], h['x'] + h['w'], h['y'] + h['h'])
+        h['cx'] = rcx
+        h['cy'] = rcy
         dedup.append(h)
 
 print(json.dumps(dedup))
@@ -951,7 +997,33 @@ fn validate_open_url(url: &str) -> anyhow::Result<&str> {
     Ok(trimmed)
 }
 
+fn resolve_box_center(args: &Value) -> Option<(i64, i64)> {
+    let arr = args.get("box")?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let x1 = arr[0].as_f64()?;
+    let y1 = arr[1].as_f64()?;
+    let x2 = arr[2].as_f64()?;
+    let y2 = arr[3].as_f64()?;
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+    Some((((x1 + x2) / 2.0).round() as i64, ((y1 + y2) / 2.0).round() as i64))
+}
+
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
+    // If the model supplied a button bounding `box: [left, top, right, bottom]`, compute its
+    // exact geometric center `(cx, cy)` so clicks always land dead-center inside the button.
+    let mut normalized_args = args.clone();
+    if matches!(action, "click" | "move" | "scroll")
+        && let Some((cx, cy)) = resolve_box_center(args)
+        && let Some(obj) = normalized_args.as_object_mut()
+    {
+        obj.insert("x".into(), json!(cx));
+        obj.insert("y".into(), json!(cy));
+    }
+    let args = &normalized_args;
     if action == "batch" {
         let steps = args
             .get("steps")
@@ -1318,8 +1390,15 @@ impl Extension for ComputerTools {
                         "near_y": { "type": "integer", "description": "Optional approximate Y pixel to disambiguate multiple matches for click_text" },
                         "prefer": { "type": "string", "enum": ["right", "left", "top", "bottom"], "description": "Optional tie-breaker when click_text matches multiple spots (e.g. 'right' for right-aligned action buttons)" },
                         "occurrence": { "type": "integer", "description": "Optional 1-based occurrence index (or -1 for last) for click_text" },
-                        "x": { "type": "integer", "description": "Screen X coordinate" },
-                        "y": { "type": "integer", "description": "Screen Y coordinate" },
+                        "x": { "type": "integer", "description": "Exact center X screen pixel coordinate" },
+                        "y": { "type": "integer", "description": "Exact center Y screen pixel coordinate" },
+                        "box": {
+                            "type": "array",
+                            "description": "Preferred for coordinate clicks: exact button bounding box [left, top, right, bottom] in screen pixels; Taskmaster automatically computes the exact geometric center pixel so clicks never hit the top edge",
+                            "items": { "type": "number" },
+                            "minItems": 4,
+                            "maxItems": 4
+                        },
                         "to_x": { "type": "integer", "description": "Drag destination X" },
                         "to_y": { "type": "integer", "description": "Drag destination Y" },
                         "button": { "type": "string", "enum": ["left", "right", "middle"] },

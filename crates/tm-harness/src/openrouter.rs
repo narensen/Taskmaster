@@ -980,7 +980,9 @@ impl Harness for OpenRouter {
     }
 
     fn has_native_search(&self) -> bool {
-        true
+        // Paid OpenRouter web plugin is opt-in via OPENROUTER_WEB_PLUGIN=1; by default
+        // OpenRouter models use Taskmaster's free daemon MCP `web_search` and `web_fetch`.
+        std::env::var("OPENROUTER_WEB_PLUGIN").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
     }
 
     async fn run_kept(

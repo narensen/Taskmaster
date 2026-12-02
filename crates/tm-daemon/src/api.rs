@@ -601,7 +601,12 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/screen", post(ops::computer_screen))
         .route("/api/computer/act", post(ops::computer_act))
         .route("/api/computer/wayland/connect", post(ops::computer_wayland_connect))
-        .route("/api/computer/sessions", get(ops::list_computer_sessions).post(ops::start_computer_session))
+        .route(
+            "/api/computer/sessions",
+            get(ops::list_computer_sessions)
+                .post(ops::start_computer_session)
+                .delete(ops::clear_computer_sessions),
+        )
         .route("/api/computer/sessions/{id}", get(ops::get_computer_session))
         .route("/api/computer/sessions/{id}/resume", post(ops::resume_computer_session))
         .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))

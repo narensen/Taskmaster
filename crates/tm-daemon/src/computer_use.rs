@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
@@ -23,6 +24,11 @@ use crate::web_access::{WebRole, mcp_err, mcp_ok};
 
 static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+static LAST_CAPTURE_STALE: AtomicBool = AtomicBool::new(true);
+
+pub fn mark_capture_stale() {
+    LAST_CAPTURE_STALE.store(true, Ordering::Relaxed);
+}
 
 pub fn last_capture() -> Option<(String, String)> {
     LAST_CAPTURE
@@ -571,6 +577,7 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes);
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
+    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
     Ok((b64, info))
 }
 
@@ -592,6 +599,7 @@ fn capture_screen_for_agent(
     let clean_info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", raw_bytes.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw_bytes.clone());
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
+    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
 
     let (encoded, mime) = annotate_grid_jpeg(&raw_bytes, region).unwrap_or((raw_bytes, "image/png"));
     let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
@@ -842,19 +850,48 @@ print(json.dumps(dedup))
 }
 
 fn ensure_raw_screenshot() -> anyhow::Result<Vec<u8>> {
-    if let Some(raw) = last_capture_raw() {
+    if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+        && let Some(raw) = last_capture_raw()
+    {
         return Ok(raw);
     }
+    // Screen changed since the last screenshot — capture a fresh frame so OCR never uses
+    // stale coordinates from a minimized or previous window.
+    std::thread::sleep(std::time::Duration::from_millis(220));
     let caps = detect_capabilities(true);
     let backend = caps
         .screenshot_backend
         .context("no screenshot backend available for OCR grounding")?;
     let raw = capture_screen_bytes(&backend)?;
-    if let Some((w, h)) = png_dimensions(&raw) {
-        crate::wayland_input::record_screen_dims(w, h);
-    }
+    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    let dims = png_dimensions(&raw)
+        .map(|(w, h)| {
+            crate::wayland_input::record_screen_dims(w, h);
+            format!("screen: {w}x{h} ")
+        })
+        .unwrap_or_default();
+    let info = format!("Captured fresh OCR frame via {backend} ({dims}{} bytes).", raw.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw.clone());
+    *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, info));
+    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
     Ok(raw)
+}
+
+/// Filter out OCR matches that fall inside Taskmaster's own top HUD pill or 8px black frame.
+fn filter_non_overlay_matches(matches: Vec<OcrMatch>) -> Vec<OcrMatch> {
+    let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+    let sw = sw as i64;
+    let sh = sh as i64;
+    let pill_left = (sw / 2) - 290;
+    let pill_right = (sw / 2) + 290;
+    matches
+        .into_iter()
+        .filter(|m| {
+            let in_border = m.cx <= 10 || m.cx >= sw - 10 || m.cy <= 10 || m.cy >= sh - 10;
+            let in_pill = m.cy <= 52 && m.cx >= pill_left && m.cx <= pill_right;
+            !in_border && !in_pill
+        })
+        .collect()
 }
 
 fn pick_ocr_match<'a>(matches: &'a [OcrMatch], args: &Value) -> &'a OcrMatch {
@@ -1054,7 +1091,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     if action == "find_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for find_text")?;
         let raw = ensure_raw_screenshot()?;
-        let matches = ocr_find_text(&raw, query)?;
+        let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
         if matches.is_empty() {
             return Ok(format!("No visible match found for `{query}` on the current screenshot."));
         }
@@ -1068,9 +1105,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     if action == "click_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for click_text")?;
         let raw = ensure_raw_screenshot()?;
-        let matches = ocr_find_text(&raw, query)?;
+        let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
         if matches.is_empty() {
-            bail!("Could not find `{query}` on the current screenshot via OCR. Take a fresh computer_screen or scroll so `{query}` is visible, or click by (x, y).");
+            bail!("Could not find `{query}` on the current screenshot via OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
         }
         let best = pick_ocr_match(&matches, args);
         let click_args = json!({
@@ -1085,6 +1122,44 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             "OCR grounded `{}` at exact center ({}, {}) [box {},{} {}x{}, {} total match(es)] -> {}",
             best.matched, best.cx, best.cy, best.x, best.y, best.w, best.h, matches.len(), click_res
         ));
+    }
+    if action == "switch_app" {
+        let app = args
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("`app` is required for switch_app (e.g. 'chrome', 'cursor', 'firefox', 'files')")?;
+        mark_capture_stale();
+        if crate::wayland_input::is_wayland() {
+            return crate::wayland_input::execute("switch_app", args);
+        }
+        // X11 fallback: activate matching window via wmctrl/xdotool or launch app.
+        if has_bin("wmctrl") && run_cmd_checked("wmctrl", &["-a".into(), app.into()]).is_ok() {
+            return Ok(format!("switched to `{app}` via wmctrl"));
+        }
+        if has_bin("xdotool")
+            && run_cmd_checked("xdotool", &["search".into(), "--name".into(), app.into(), "windowactivate".into()]).is_ok()
+        {
+            return Ok(format!("switched to `{app}` via xdotool"));
+        }
+        return run_computer_action("open_app", &json!({ "app": app }));
+    }
+    // Guard: never let the agent click inside our own Top HUD pill (which holds Stop / Done).
+    if action == "click"
+        && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
+    {
+        let (sw, _) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+        let half = (sw as i64) / 2;
+        if y <= 50 && x >= half - 290 && x <= half + 290 {
+            bail!("Refused to click ({x}, {y}): that coordinate is inside Taskmaster's own top HUD pill.");
+        }
+    }
+    if matches!(
+        action,
+        "move" | "click" | "drag" | "scroll" | "type" | "press" | "open_url" | "open_app" | "focus_window"
+    ) {
+        mark_capture_stale();
     }
     if matches!(action, "move" | "click" | "drag" | "scroll")
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
@@ -1376,8 +1451,9 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["click_text", "find_text", "batch", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": ["switch_app", "click_text", "find_text", "batch", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
                         },
+                        "maximize": { "type": "boolean", "description": "For switch_app: whether to maximize the focused window via Super+Up (default true) so buttons are unclipped and full-screen" },
                         "steps": {
                             "type": "array",
                             "description": "Up to 6 sequential action objects to execute in one fast turn when action=batch (e.g. [{action:'click_text', text:'...'}, {action:'wait', seconds:1}])",
@@ -1404,10 +1480,10 @@ impl Extension for ComputerTools {
                         "button": { "type": "string", "enum": ["left", "right", "middle"] },
                         "clicks": { "type": "integer", "minimum": 1, "maximum": 3 },
                         "text": { "type": "string", "description": "Text to type or copy to clipboard" },
-                        "key": { "type": "string", "description": "Key or hotkey chord, e.g. Return, Escape, ctrl+s, alt+Tab" },
+                        "key": { "type": "string", "description": "Key or OS shortcut chord, e.g. Super, Win, Alt+Tab, Super+Up, Super+d, Ctrl+l, Ctrl+t, Page_Down, Return, Escape" },
                         "delta_y": { "type": "integer", "description": "Scroll amount (positive down, negative up)" },
                         "title": { "type": "string", "description": "Window title substring for focus_window" },
-                        "app": { "type": "string", "description": "Executable name for open_app, e.g. cursor, code, firefox" },
+                        "app": { "type": "string", "description": "App name for switch_app or open_app, e.g. chrome, cursor, code, firefox, files, terminal" },
                         "url": { "type": "string", "description": "HTTP(S) URL to open in the browser for open_url" }
                     }
                 }

@@ -3,13 +3,17 @@ import {
   AppWindow,
   ArrowUp,
   Camera,
+  CornerDownRight,
   ExternalLink,
   Hand,
+  History,
+  Keyboard,
   Monitor,
   MousePointer2,
   Play,
   RefreshCw,
   Square,
+  Trash2,
   Users,
 } from "lucide-react";
 import { api, type ProviderStatus } from "../api";
@@ -55,6 +59,7 @@ export function Computer() {
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<ComputerSession | null>(null);
+  const [followUpPrompt, setFollowUpPrompt] = useState("");
   const [handoffNote, setHandoffNote] = useState("");
   const [resuming, setResuming] = useState(false);
 
@@ -238,9 +243,10 @@ export function Computer() {
     setTimeout(() => void capture(), 350);
   };
 
-  const runComputerTask = async (e: FormEvent) => {
+  const runComputerTask = async (e: FormEvent, parentSessionId?: string) => {
     e.preventDefault();
-    const prompt = taskPrompt.trim();
+    const raw = parentSessionId ? followUpPrompt : taskPrompt;
+    const prompt = raw.trim();
     if (!prompt) return;
     setLaunching(true);
     setError(null);
@@ -255,15 +261,27 @@ export function Computer() {
         task: prompt,
         harness,
         model,
+        parent_session_id: parentSessionId,
       });
       setActiveSession(started);
-      setTaskPrompt("");
+      if (parentSessionId) {
+        setFollowUpPrompt("");
+      } else {
+        setTaskPrompt("");
+      }
       loadSessions();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLaunching(false);
     }
+  };
+
+  const clearHistory = async () => {
+    await api.clearComputerSessions();
+    if (!inSandbox) setActiveSession(null);
+    loadSessions();
+    toast("Computer history cleared");
   };
 
   const resumeHandoff = async (e?: FormEvent) => {
@@ -542,16 +560,44 @@ export function Computer() {
               </form>
 
               <div className="computer-apps">
-                <span className="small muted">Launch app:</span>
+                <span className="small muted">Switch app (Super):</span>
                 {QUICK_APPS.map((app) => (
                   <button
                     key={app.id}
                     type="button"
                     className="ghost small"
                     disabled={!caps?.enabled}
-                    onClick={() => void act({ action: "open_app", app: app.id }, `Launched ${app.label}`)}
+                    onClick={() =>
+                      void act(
+                        { action: "switch_app", app: app.label.toLowerCase(), maximize: true },
+                        `Switched to ${app.label}`,
+                      )
+                    }
                   >
                     {app.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="computer-apps">
+                <span className="small muted">
+                  <Keyboard size={11} aria-hidden style={{ marginRight: 4, verticalAlign: "-1px" }} />
+                  OS keys:
+                </span>
+                {[
+                  { label: "Win / Super", key: "Super" },
+                  { label: "Alt+Tab", key: "Alt+Tab" },
+                  { label: "Maximize", key: "Super+Up" },
+                  { label: "Show Desktop", key: "Super+d" },
+                ].map((k) => (
+                  <button
+                    key={k.key}
+                    type="button"
+                    className="ghost small"
+                    disabled={!caps?.enabled}
+                    onClick={() => void act({ action: "press", key: k.key }, `Pressed ${k.label}`)}
+                  >
+                    {k.label}
                   </button>
                 ))}
               </div>
@@ -643,27 +689,80 @@ export function Computer() {
                   ))}
                 </div>
 
-                {sessions.length > 1 && (
-                  <div className="computer-sessions-bar small">
-                    <span className="muted">Recent:</span>
-                    {sessions.slice(0, 6).map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className={s.id === activeSession.id ? "link strong" : "link muted"}
-                        onClick={() => void api.getComputerSession(s.id).then(setActiveSession, () => {})}
-                      >
-                        {s.task.slice(0, 32)}
-                        {s.task.length > 32 ? "…" : ""}
-                      </button>
-                    ))}
+                {activeSession.steps && activeSession.steps.length > 0 && (
+                  <div className="computer-steps-block">
+                    <div className="small muted">Action timeline ({activeSession.steps.length})</div>
+                    <ol className="computer-steps-list small mono">
+                      {activeSession.steps.slice(-14).map((st) => (
+                        <li key={st.seq}>
+                          <span className="muted">{st.seq}.</span> <span>{st.summary}</span>
+                        </li>
+                      ))}
+                    </ol>
                   </div>
+                )}
+
+                {!inSandbox && (
+                  <form
+                    className="computer-followup-form"
+                    onSubmit={(e) => void runComputerTask(e, activeSession.id)}
+                  >
+                    <input
+                      className="grow"
+                      value={followUpPrompt}
+                      onChange={(e) => setFollowUpPrompt(e.target.value)}
+                      placeholder="Continue from this session (keeps full history)…"
+                      aria-label="Follow-up computer task"
+                    />
+                    <button
+                      type="submit"
+                      className="small"
+                      disabled={launching || !followUpPrompt.trim()}
+                    >
+                      <CornerDownRight size={12} /> Continue
+                    </button>
+                  </form>
                 )}
               </div>
             ) : (
               <p className="small muted">
-                Start a task above. The Main Agent coordinates specialist agents (Browser, Desktop, Research) who each execute one job, pause automatically for logins or payment forms, and report back here.
+                Start a task above. The Main Agent coordinates desktop actions (Super/Windows app switching, OCR-grounded clicks, scrolling, and Human Intervention handoffs) and saves full step history here.
               </p>
+            )}
+
+            {sessions.length > 0 && (
+              <div className="computer-history-panel">
+                <div className="row between">
+                  <span className="small muted">
+                    <History size={12} aria-hidden style={{ marginRight: 5, verticalAlign: "-2px" }} />
+                    Computer history ({sessions.length})
+                  </span>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => void clearHistory()}
+                    title="Clear saved computer session history"
+                  >
+                    <Trash2 size={11} /> Clear
+                  </button>
+                </div>
+                <ul className="computer-history-list small">
+                  {sessions.slice(0, 12).map((s) => (
+                    <li key={s.id} className={activeSession?.id === s.id ? "is-active" : ""}>
+                      <button
+                        type="button"
+                        className="computer-history-item"
+                        onClick={() => void api.getComputerSession(s.id).then(setActiveSession, () => {})}
+                      >
+                        <span className="clip">{s.task}</span>
+                        <span className="mono muted">
+                          {s.step_count} steps · {s.status.replace("_", " ")}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </section>
         </div>

@@ -31,7 +31,30 @@ use crate::web_access::WebTools;
 
 const MAX_SESSIONS: usize = 30;
 const MAX_ACTIVITY_PER_AGENT: usize = 40;
+const MAX_STEPS_PER_SESSION: usize = 80;
 const MAX_SPECIALISTS_PER_SESSION: usize = 4;
+
+fn history_file_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".taskmaster").join("computer-history.json"))
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerStep {
+    pub seq: usize,
+    pub ts: u64,
+    pub agent: String,
+    pub tool: String,
+    pub summary: String,
+    pub ok: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamAgent {
@@ -79,8 +102,13 @@ pub struct ComputerSession {
     /// "running" | "needs_human" | "done" | "failed" | "cancelled"
     pub status: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
     pub agents: Vec<TeamAgent>,
+    #[serde(default)]
+    pub steps: Vec<ComputerStep>,
     pub handoff: Option<HumanHandoff>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub latest_screen: Option<ScreenSnapshot>,
     pub final_reply: String,
     pub error: Option<String>,
@@ -95,6 +123,7 @@ pub struct ComputerSessionSummary {
     pub status: String,
     pub created_at: u64,
     pub agent_count: usize,
+    pub step_count: usize,
 }
 
 pub struct ComputerTeamManager {
@@ -112,12 +141,63 @@ impl Default for ComputerTeamManager {
 
 impl ComputerTeamManager {
     pub fn new() -> Self {
+        let mut sessions = HashMap::new();
+        let mut order = Vec::new();
+        if let Some(path) = history_file_path()
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(saved) = serde_json::from_str::<Vec<ComputerSession>>(&text)
+        {
+            for mut s in saved.into_iter().take(MAX_SESSIONS) {
+                if s.status == "running" || s.status == "needs_human" {
+                    s.status = "cancelled".into();
+                    s.handoff = None;
+                }
+                s.latest_screen = None;
+                order.push(s.id.clone());
+                sessions.insert(s.id.clone(), s);
+            }
+        }
         Self {
-            sessions: Mutex::new(HashMap::new()),
-            order: Mutex::new(Vec::new()),
+            sessions: Mutex::new(sessions),
+            order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn persist_history(&self) {
+        let Some(path) = history_file_path() else { return };
+        let order = self.order.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        let mut list = Vec::with_capacity(order.len());
+        for id in &order {
+            if let Some(s) = sessions.get(id) {
+                let mut clean = s.clone();
+                clean.latest_screen = None;
+                list.push(clean);
+            }
+        }
+        drop(sessions);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&list) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn clear_history(&self) {
+        let active: Vec<String> = self.handles.lock().unwrap().keys().cloned().collect();
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let mut order = self.order.lock().unwrap();
+            sessions.retain(|id, _| active.contains(id));
+            order.retain(|id| active.contains(id));
+        }
+        self.persist_history();
     }
 
     pub fn list(&self) -> Vec<ComputerSessionSummary> {
@@ -134,6 +214,7 @@ impl ComputerTeamManager {
                     status: s.status.clone(),
                     created_at: s.created_at,
                     agent_count: s.agents.len(),
+                    step_count: s.steps.len(),
                 })
             })
             .collect()
@@ -159,23 +240,29 @@ impl ComputerTeamManager {
         if let Some(handle) = self.handles.lock().unwrap().remove(id) {
             handle.abort();
         }
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(session) = sessions.get_mut(id) {
-            if session.status == "running" || session.status == "needs_human" {
-                session.status = "cancelled".into();
-                session.handoff = None;
-                for agent in &mut session.agents {
-                    if agent.status == "working" || agent.status == "waiting_for_human" {
-                        agent.status = "failed".into();
-                        if agent.report.is_empty() {
-                            agent.report = "Cancelled by user.".into();
+        let mut cancelled_any = false;
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(session) = sessions.get_mut(id) {
+                if session.status == "running" || session.status == "needs_human" {
+                    session.status = "cancelled".into();
+                    session.handoff = None;
+                    for agent in &mut session.agents {
+                        if agent.status == "working" || agent.status == "waiting_for_human" {
+                            agent.status = "failed".into();
+                            if agent.report.is_empty() {
+                                agent.report = "Cancelled by user.".into();
+                            }
                         }
                     }
                 }
+                cancelled_any = true;
             }
-            return true;
         }
-        false
+        if cancelled_any {
+            self.persist_history();
+        }
+        cancelled_any
     }
 
     /// Resume a session paused for human intervention (login, credit card, CAPTCHA, etc.).
@@ -257,11 +344,85 @@ impl ComputerTeamManager {
         });
     }
 
+    fn record_step(&self, session_id: &str, agent: &str, tool: &str, summary: String, ok: bool) {
+        self.update_session(session_id, |s| {
+            let seq = s.steps.len() + 1;
+            if s.steps.len() >= MAX_STEPS_PER_SESSION {
+                s.steps.remove(0);
+            }
+            s.steps.push(ComputerStep {
+                seq,
+                ts: unix_now(),
+                agent: agent.to_string(),
+                tool: tool.to_string(),
+                summary,
+                ok,
+            });
+        });
+        self.persist_history();
+    }
+
+    fn build_history_context(&self, parent_session_id: Option<&str>, current_id: &str) -> String {
+        let order = self.order.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        let mut lines = Vec::new();
+        if let Some(pid) = parent_session_id
+            && let Some(prev) = sessions.get(pid)
+        {
+            lines.push(format!("CONTINUATION OF PRIOR COMPUTER SESSION `{}`:", prev.id));
+            lines.push(format!("- Previous task: {}", prev.task));
+            lines.push(format!("- Previous status: {}", prev.status));
+            if !prev.steps.is_empty() {
+                lines.push("- Actions already performed on this computer:".into());
+                for st in prev.steps.iter().rev().take(12).rev() {
+                    lines.push(format!("  {}. [{}] {}: {}", st.seq, st.agent, st.tool, st.summary));
+                }
+            }
+            if !prev.final_reply.is_empty() {
+                let clip: String = prev.final_reply.chars().take(500).collect();
+                lines.push(format!("- Previous result: {clip}"));
+            }
+            lines.push("Continue from the current desktop state — do NOT re-open apps or repeat steps that are already done unless needed.".into());
+            return lines.join("\n");
+        }
+        // Otherwise include a brief summary of the last 3 completed sessions so the agent
+        // knows what apps/pages were already opened recently on this computer.
+        let recent: Vec<&ComputerSession> = order
+            .iter()
+            .filter(|id| id.as_str() != current_id)
+            .filter_map(|id| sessions.get(id))
+            .take(3)
+            .collect();
+        if recent.is_empty() {
+            return String::new();
+        }
+        lines.push("Recent Computer History on this PC (for context — avoid duplicating already-open apps):".into());
+        for s in recent {
+            let last_steps: Vec<String> = s
+                .steps
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .map(|st| format!("{}({})", st.tool, st.summary))
+                .collect();
+            let steps_str = if last_steps.is_empty() {
+                String::new()
+            } else {
+                format!(" | steps: {}", last_steps.join(" -> "))
+            };
+            lines.push(format!("- [{}] \"{}\" ({}){}", s.id, s.task, s.status, steps_str));
+        }
+        lines.join("\n")
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         self: &Arc<Self>,
         task: String,
         harness_id: String,
         model: Option<String>,
+        parent_session_id: Option<String>,
         project: PathBuf,
         live: Arc<Live>,
         records: Records,
@@ -269,10 +430,7 @@ impl ComputerTeamManager {
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
         let id = format!("comp-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = unix_now();
         let session = ComputerSession {
             id: id.clone(),
             task: task.clone(),
@@ -280,6 +438,7 @@ impl ComputerTeamManager {
             model: model.clone(),
             status: "running".into(),
             created_at: now,
+            parent_session_id: parent_session_id.clone(),
             agents: vec![TeamAgent {
                 id: "main".into(),
                 name: "Main Agent".into(),
@@ -291,6 +450,7 @@ impl ComputerTeamManager {
                 activity: vec!["Starting Computer Team session…".into()],
                 report: String::new(),
             }],
+            steps: Vec::new(),
             handoff: None,
             latest_screen: None,
             final_reply: String::new(),
@@ -307,6 +467,8 @@ impl ComputerTeamManager {
                 }
             }
         }
+        self.persist_history();
+        let history_ctx = self.build_history_context(parent_session_id.as_deref(), &id);
         let mgr = Arc::clone(self);
         let run_id = id.clone();
         // Launch the native laptop black-border overlay (`● Taskmaster Running [Stop]` / `● Human Needed [Done]`).
@@ -325,7 +487,7 @@ impl ComputerTeamManager {
         }
         let join = tokio::spawn(async move {
             if let Err(err) = mgr
-                .drive_session(&run_id, task, harness, model, project, live, records)
+                .drive_session(&run_id, task, history_ctx, harness, model, project, live, records)
                 .await
             {
                 let msg = format!("{err:#}");
@@ -340,6 +502,7 @@ impl ComputerTeamManager {
                     }
                 });
             }
+            mgr.persist_history();
             crate::desktop_overlay::stop();
             mgr.handles.lock().unwrap().remove(&run_id);
         });
@@ -352,6 +515,7 @@ impl ComputerTeamManager {
         self: &Arc<Self>,
         session_id: &str,
         task: String,
+        history_ctx: String,
         harness: Arc<dyn Harness>,
         model: Option<String>,
         project: PathBuf,
@@ -419,19 +583,29 @@ impl ComputerTeamManager {
             let _ = axum::serve(listener, tm_dictionary::router(served)).await;
         });
 
+        let history_block = if history_ctx.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{history_ctx}")
+        };
         let brief = format!(
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
              This is NOT a software repository or code-generation task. Never create or edit project files.\n\n\
              Available tools:\n\
-             - `computer_screen`: capture the desktop screen (returns PNG image + exact `screen: WxH` resolution). Use SPARINGLY — each screenshot flashes the screen.\n\
-             - `computer_act`: physically drive the user's desktop with your dedicated Taskmaster cursor — `click_text(text, prefer?, near_x?, near_y?)` (EXACT OCR-grounded pixel-center click on any visible button/link label!), `find_text(text)`, `move(x, y)`, `click(x, y)`, `drag`, `type(text)`, `press(key)`, `scroll(delta_y)`, `open_url(url)`, `wait(seconds)`, `open_app(app)`, `windows`, `focus_window(title)`.\n\
+             - `computer_screen`: capture the desktop screen (returns 1280x720 JPEG + exact 1920x1080 pixel grid). Use SPARINGLY.\n\
+             - `computer_act`: physically drive the user's desktop with your dedicated Taskmaster cursor & OS keys:\n\
+               • `switch_app(app, maximize=true, wait_after=0.8, capture_after=true)`: BEST WAY to focus/unminimize/open ANY app (e.g. `chrome`, `cursor`, `code`, `firefox`, `files`, `terminal`)! Presses the Windows/Super key, searches the app, focuses it cleanly, and maximizes it (`Super+Up`) so it is NEVER minimized or misaligned.\n\
+               • `press(key)`: hardware OS keys & shortcuts (`Super`/`Win`, `Alt+Tab`, `Super+Up`, `Super+d`, `Ctrl+l`, `Ctrl+t`, `Ctrl+w`, `Page_Down`, `Return`, `Escape`).\n\
+               • `click_text(text, prefer?, near_x?, near_y?, wait_after?, capture_after?)`: EXACT OCR-grounded optical-center click on any visible button/link label (automatically refreshes stale frames!).\n\
+               • `click(box=[left,top,right,bottom])` or `click(x, y)`, `move`, `drag`, `type(text)`, `scroll(delta_y)`, `open_url(url)`, `batch(steps)`, `wait(seconds)`.\n\
              - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, GitHub sudo/passkey/2FA confirmation, credit card / payment, CAPTCHA). The user completes it and clicks `Done`.\n\
-             - `spawn_agent(name, role, task, harness?, model?)` / `spawn_agents(agents: [...])`: delegate focused jobs to up to {MAX_SPECIALISTS_PER_SESSION} specialist agents who execute them and report back to you.\n\
+             - `spawn_agent` / `spawn_agents`: delegate genuinely parallel independent subtasks (up to {MAX_SPECIALISTS_PER_SESSION}).\n\
              - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\
              Strict operating, safety & stopping rules:\n\
-             1. HUMAN INTERVENTION: Whenever you see a login page, GitHub sudo/password confirmation, 2FA/passkey prompt, CAPTCHA, credit card / billing / checkout form, or irreversible confirmation requiring user approval, NEVER guess passwords or try to bypass it — immediately call `request_human_intervention` and wait for the user to click `Done`.\n\
-             2. DEAD-CENTER CLICKING & FAST SINGLE-TURN ACTIONS: NEVER rush a single top-edge point! For any labeled button/tab/link (like `Change visibility`, `Change to public`, `Settings`, `Cleave`), ALWAYS use `computer_act(action='click_text', text='<exact button label>', prefer='right', wait_after=1.0, capture_after=true)` which OCR-grounds and optically centers inside the button container with 0px error. Whenever you click by coordinates (unlabeled icons or custom widgets), ALWAYS locate the full button bounding box `[left, top, right, bottom]` using the 100px grid and pass `box: [left, top, right, bottom]` so Taskmaster clicks the EXACT geometric centermost pixel (never the top edge). Always combine `wait_after` + `capture_after: true` (or `action='batch'`) to avoid separate wait/screenshot turns.\n\
-             3. ACT DIRECTLY & VERIFY VISIBLY ON SCREEN: For sequential desktop workflows on one screen, execute directly with `computer_act` instead of spawning a subagent (avoids CLI startup latency). Only call `spawn_agents` when there are genuinely independent parallel subtasks. When asked to examine a multi-page PDF (e.g. Overleaf), document, feed, or long page, ACTUALLY focus the viewer and scroll through it (`click`/`scroll`/`press Page_Down` with `capture_after: true`) so you visibly inspect every relevant page on screen — never stop after 1 static screenshot claiming completion if more pages exist, and cite concrete headings/page details from what you actually saw. Once the goal is truly done and verified on screen, STOP calling tools immediately and return a concise final reply.\n\n\
+             1. FOCUS / UNMINIMIZE FIRST: NEVER click blindly if the target app might be minimized, behind Taskmaster, or half-screen! Start by bringing the app cleanly to the foreground with `computer_act(action='switch_app', app='chrome', maximize=true, wait_after=0.8, capture_after=true)` (using the Windows/Super launcher) or `open_url` + `press(key='Super+Up')`.\n\
+             2. HUMAN INTERVENTION: Whenever you see a login page, GitHub sudo/password confirmation, 2FA/passkey prompt, CAPTCHA, credit card / billing / checkout form, or irreversible confirmation requiring user approval, NEVER guess passwords or try to bypass it — immediately call `request_human_intervention` and wait for the user to click `Done`.\n\
+             3. DEAD-CENTER CLICKING & FAST SINGLE-TURN ACTIONS: NEVER rush a single top-edge point! For any labeled button/tab/link, ALWAYS use `computer_act(action='click_text', text='<exact button label>', prefer='right', wait_after=1.0, capture_after=true)`. For unlabeled icons, measure the full button box and pass `box: [left, top, right, bottom]` so Taskmaster clicks the exact center pixel. Combine `wait_after` + `capture_after: true` (or `action='batch'`) to minimize turns.\n\
+             4. ACT DIRECTLY & VERIFY VISIBLY ON SCREEN: For sequential desktop workflows, execute directly instead of spawning a subagent. When asked to examine a multi-page PDF (e.g. Overleaf), document, feed, or long page, ACTUALLY focus the viewer and scroll through it (`click`/`scroll`/`press Page_Down` with `capture_after: true`) so you visibly inspect every relevant page on screen — never stop after 1 static screenshot claiming completion if more pages exist, and cite concrete headings/page details from what you actually saw. Once done and verified, STOP calling tools immediately and return a concise final reply.{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -468,8 +642,10 @@ impl ComputerTeamManager {
                     HarnessEvent::Text { text: chunk } => {
                         text.push_str(&chunk);
                     }
-                    HarnessEvent::ToolCall { name, .. } => {
-                        mgr_stream.push_activity(&sid_stream, "main", format!("Calling {name}"));
+                    HarnessEvent::ToolCall { name, input, .. } => {
+                        let summary = summarize_tool_call(&name, &input);
+                        mgr_stream.push_activity(&sid_stream, "main", summary.clone());
+                        mgr_stream.record_step(&sid_stream, "Main Agent", &name, summary, true);
                     }
                     HarnessEvent::ToolResult { text: out, .. } => {
                         let snippet: String = out.trim().chars().take(90).collect();
@@ -653,8 +829,10 @@ impl TeamTools {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     HarnessEvent::Text { text: chunk } => text.push_str(&chunk),
-                    HarnessEvent::ToolCall { name: tool, .. } => {
-                        mgr_stream.push_activity(&sid_stream, &aid_stream, format!("Calling {tool}"));
+                    HarnessEvent::ToolCall { name: tool, input, .. } => {
+                        let summary = summarize_tool_call(&tool, &input);
+                        mgr_stream.push_activity(&sid_stream, &aid_stream, summary.clone());
+                        mgr_stream.record_step(&sid_stream, &aid_stream, &tool, summary, true);
                     }
                     HarnessEvent::ToolResult { text: out, .. } => {
                         let snippet: String = out.trim().chars().take(90).collect();
@@ -900,6 +1078,34 @@ impl Extension for TeamTools {
             _ => None,
         }
     }
+}
+
+fn summarize_tool_call(name: &str, input: &Value) -> String {
+    let stripped = tm_dictionary::strip_dict_prefix(name);
+    if stripped == "computer_act" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("act");
+        let detail = input
+            .get("app")
+            .or_else(|| input.get("text"))
+            .or_else(|| input.get("url"))
+            .or_else(|| input.get("key"))
+            .or_else(|| input.get("title"))
+            .and_then(Value::as_str)
+            .map(|s| format!(" \"{s}\""))
+            .or_else(|| {
+                let x = input.get("x").and_then(Value::as_i64)?;
+                let y = input.get("y").and_then(Value::as_i64)?;
+                Some(format!(" ({x}, {y})"))
+            })
+            .unwrap_or_default();
+        return format!("{act}{detail}");
+    }
+    if stripped == "request_human_intervention" {
+        let cat = input.get("category").and_then(Value::as_str).unwrap_or("human");
+        let reason = input.get("reason").and_then(Value::as_str).unwrap_or("");
+        return format!("human({cat}): {reason}");
+    }
+    stripped.to_string()
 }
 
 fn mcp_ok(text: &str) -> Value {

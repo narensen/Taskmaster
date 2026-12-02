@@ -1593,9 +1593,12 @@ export const api = {
         status: string;
         created_at: number;
         agent_count: number;
+        step_count: number;
       }[];
     }>("GET", "/api/computer/sessions"),
-  startComputerSession: (body: { task: string; harness?: string; model?: string }) =>
+  clearComputerSessions: () =>
+    call<{ ok: boolean }>("DELETE", "/api/computer/sessions"),
+  startComputerSession: (body: { task: string; harness?: string; model?: string; parent_session_id?: string }) =>
     call<{
       id: string;
       task: string;
@@ -1603,6 +1606,7 @@ export const api = {
       model: string | null;
       status: string;
       created_at: number;
+      parent_session_id: string | null;
       agents: {
         id: string;
         name: string;
@@ -1613,6 +1617,14 @@ export const api = {
         status: string;
         activity: string[];
         report: string;
+      }[];
+      steps: {
+        seq: number;
+        ts: number;
+        agent: string;
+        tool: string;
+        summary: string;
+        ok: boolean;
       }[];
       handoff: {
         id: string;
@@ -1637,6 +1649,7 @@ export const api = {
       model: string | null;
       status: string;
       created_at: number;
+      parent_session_id: string | null;
       agents: {
         id: string;
         name: string;
@@ -1647,6 +1660,14 @@ export const api = {
         status: string;
         activity: string[];
         report: string;
+      }[];
+      steps: {
+        seq: number;
+        ts: number;
+        agent: string;
+        tool: string;
+        summary: string;
+        ok: boolean;
       }[];
       handoff: {
         id: string;
@@ -1671,6 +1692,7 @@ export const api = {
       model: string | null;
       status: string;
       created_at: number;
+      parent_session_id: string | null;
       agents: {
         id: string;
         name: string;
@@ -1681,6 +1703,14 @@ export const api = {
         status: string;
         activity: string[];
         report: string;
+      }[];
+      steps: {
+        seq: number;
+        ts: number;
+        agent: string;
+        tool: string;
+        summary: string;
+        ok: boolean;
       }[];
       handoff: {
         id: string;

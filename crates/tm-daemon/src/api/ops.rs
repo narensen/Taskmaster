@@ -338,10 +338,16 @@ pub(super) struct StartComputerSessionBody {
     task: String,
     harness: Option<String>,
     model: Option<String>,
+    parent_session_id: Option<String>,
 }
 
 pub(super) async fn list_computer_sessions(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "sessions": app.computer_team.list() }))
+}
+
+pub(super) async fn clear_computer_sessions(State(app): State<Arc<App>>) -> Reply {
+    app.computer_team.clear_history();
+    ok(json!({ "ok": true }))
 }
 
 pub(super) async fn start_computer_session(
@@ -376,9 +382,15 @@ pub(super) async fn start_computer_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let parent_session_id = body
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let session = app
         .computer_team
-        .start(task, harness, model, app.project(), app.live.clone(), app.records())
+        .start(task, harness, model, parent_session_id, app.project(), app.live.clone(), app.records())
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     ok(json!(session))
 }

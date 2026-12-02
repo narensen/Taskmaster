@@ -200,6 +200,47 @@ def smooth_move(tx, ty):
     time.sleep(0.025)
     cur_x, cur_y = tx, ty
 
+EVDEV_KEYCODES = {
+    'esc': 1, 'escape': 1,
+    '1': 2, '2': 3, '3': 4, '4': 5, '5': 6, '6': 7, '7': 8, '8': 9, '9': 10, '0': 11,
+    'minus': 12, 'equal': 13, 'backspace': 14, 'tab': 15,
+    'q': 16, 'w': 17, 'e': 18, 'r': 19, 't': 20, 'y': 21, 'u': 22, 'i': 23, 'o': 24, 'p': 25,
+    'return': 28, 'enter': 28,
+    'ctrl': 29, 'control': 29, 'control_l': 29,
+    'a': 30, 's': 31, 'd': 32, 'f': 33, 'g': 34, 'h': 35, 'j': 36, 'k': 37, 'l': 38,
+    'shift': 42, 'shift_l': 42,
+    'z': 44, 'x': 45, 'c': 46, 'v': 47, 'b': 48, 'n': 49, 'm': 50,
+    'alt': 56, 'alt_l': 56,
+    'space': 57,
+    'f1': 59, 'f2': 60, 'f3': 61, 'f4': 62, 'f5': 63, 'f6': 64,
+    'f7': 65, 'f8': 66, 'f9': 67, 'f10': 68, 'f11': 87, 'f12': 88,
+    'home': 102, 'up': 103, 'page_up': 104, 'prior': 104,
+    'left': 105, 'right': 106, 'end': 107, 'down': 108, 'page_down': 109, 'next': 109,
+    'delete': 111, 'del': 111,
+    'super': 125, 'super_l': 125, 'win': 125, 'windows': 125, 'meta': 125,
+}
+
+def press_evdev_chord(parts):
+    codes = []
+    for p in parts:
+        c = EVDEV_KEYCODES.get(p.lower())
+        if c is None:
+            return False
+        codes.append(c)
+    mods = codes[:-1]
+    main = codes[-1]
+    for m in mods:
+        rd.NotifyKeyboardKeycode(session_handle, {}, dbus.Int32(m), dbus.UInt32(1))
+        time.sleep(0.025)
+    rd.NotifyKeyboardKeycode(session_handle, {}, dbus.Int32(main), dbus.UInt32(1))
+    time.sleep(0.035)
+    rd.NotifyKeyboardKeycode(session_handle, {}, dbus.Int32(main), dbus.UInt32(0))
+    time.sleep(0.025)
+    for m in reversed(mods):
+        rd.NotifyKeyboardKeycode(session_handle, {}, dbus.Int32(m), dbus.UInt32(0))
+        time.sleep(0.02)
+    return True
+
 KEYSYMS = {
     'return': 0xff0d, 'enter': 0xff0d,
     'escape': 0xff1b, 'esc': 0xff1b,
@@ -213,7 +254,7 @@ KEYSYMS = {
     'ctrl': 0xffe3, 'control': 0xffe3, 'control_l': 0xffe3,
     'shift': 0xffe1, 'shift_l': 0xffe1,
     'alt': 0xffe9, 'alt_l': 0xffe9,
-    'super': 0xffeb, 'meta': 0xffeb, 'super_l': 0xffeb,
+    'super': 0xffeb, 'win': 0xffeb, 'windows': 0xffeb, 'meta': 0xffeb, 'super_l': 0xffeb,
 }
 for i in range(1, 13):
     KEYSYMS[f'f{i}'] = 0xffbd + i
@@ -298,6 +339,10 @@ def handle(req):
     if cmd == 'press':
         chord = str(req.get('key', ''))
         parts = [p.strip() for p in chord.split('+') if p.strip()]
+        # Prefer hardware evdev keycodes so GNOME Mutter compositor shortcuts
+        # (Super/Win, Alt+Tab, Super+Up, Ctrl+L, Page_Down) always trigger natively.
+        if parts and press_evdev_chord(parts):
+            return {'ok': True, 'result': f'pressed {chord} (evdev) via Wayland RemoteDesktop'}
         mods = []
         main_ks = None
         for idx, p in enumerate(parts):
@@ -313,13 +358,31 @@ def handle(req):
                 main_ks = ks
         for m in mods:
             rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(m), dbus.UInt32(1))
-            time.sleep(0.01)
+            time.sleep(0.015)
         if main_ks is not None:
             press_keysym(main_ks)
         for m in reversed(mods):
             rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(m), dbus.UInt32(0))
-            time.sleep(0.01)
+            time.sleep(0.015)
         return {'ok': True, 'result': f'pressed {chord} via Wayland RemoteDesktop'}
+    if cmd == 'switch_app':
+        app = str(req.get('app', '')).strip()
+        if not app:
+            return {'ok': False, 'error': '`app` is required for switch_app'}
+        maximize = bool(req.get('maximize', True))
+        # Press Windows/Super key to open GNOME Activities Overview, type app name, press Enter.
+        press_evdev_chord(['super'])
+        time.sleep(0.45)
+        for ch in app:
+            press_keysym(char_to_keysym(ch))
+            time.sleep(0.012)
+        time.sleep(0.40)
+        press_evdev_chord(['return'])
+        time.sleep(0.75)
+        if maximize:
+            press_evdev_chord(['super', 'up'])
+            time.sleep(0.25)
+        return {'ok': True, 'result': f'switched to `{app}` via Super launcher (maximize={maximize})'}
     return {'ok': False, 'error': f'unknown command `{cmd}`'}
 
 for line in sys.stdin:

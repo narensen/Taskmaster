@@ -1621,6 +1621,11 @@ export const api = {
         reason: string;
         instructions: string;
       } | null;
+      latest_screen: {
+        mime: string;
+        data: string;
+        info: string;
+      } | null;
       final_reply: string;
       error: string | null;
     }>("POST", "/api/computer/sessions", body),
@@ -1650,6 +1655,11 @@ export const api = {
         reason: string;
         instructions: string;
       } | null;
+      latest_screen: {
+        mime: string;
+        data: string;
+        info: string;
+      } | null;
       final_reply: string;
       error: string | null;
     }>("GET", `/api/computer/sessions/${enc(id)}`),
@@ -1678,6 +1688,11 @@ export const api = {
         category: string;
         reason: string;
         instructions: string;
+      } | null;
+      latest_screen: {
+        mime: string;
+        data: string;
+        info: string;
       } | null;
       final_reply: string;
       error: string | null;

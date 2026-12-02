@@ -150,6 +150,11 @@ def connect():
         'handle_token': dbus.String(h_start),
     }, timeout_sec=90)
     if code != 0:
+        if saved and TOKEN_PATH:
+            try:
+                os.remove(TOKEN_PATH)
+            except Exception:
+                pass
         return {'ok': False, 'error': 'Remote Desktop permission was cancelled or denied in the system dialog.'}
 
     new_tok = res.get('restore_token')
@@ -184,14 +189,15 @@ def smooth_move(tx, ty):
     global cur_x, cur_y
     sx, sy = cur_x, cur_y
     dx, dy = tx - sx, ty - sy
-    if abs(dx) + abs(dy) > 20:
-        steps = 8
+    if abs(dx) + abs(dy) > 16:
+        steps = 14
         for i in range(1, steps):
             ix = sx + dx * (i / float(steps))
             iy = sy + dy * (i / float(steps))
             rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(ix), dbus.Double(iy))
             time.sleep(0.018)
     rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
+    time.sleep(0.05)
     cur_x, cur_y = tx, ty
 
 KEYSYMS = {
@@ -240,7 +246,12 @@ def handle(req):
     if cmd == 'connect':
         return connect()
     if session_handle is None or stream_id is None:
-        return {'ok': False, 'error': 'Wayland Remote Desktop is not connected yet. Click "Grant Wayland cursor" on the Computer page once to approve system cursor control.'}
+        if load_token() is not None:
+            res = connect()
+            if not res.get('ok'):
+                return res
+        else:
+            return {'ok': False, 'error': 'Wayland Remote Desktop is not connected yet. Click "Grant Wayland cursor" on the Computer page once to approve system cursor control.'}
 
     sw = req.get('screen_w') or 0
     sh = req.get('screen_h') or 0

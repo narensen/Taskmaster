@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -20,6 +20,16 @@ use tm_dictionary::{Extension, Grant};
 
 use crate::live::Live;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
+
+static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+pub fn last_capture() -> Option<(String, String)> {
+    LAST_CAPTURE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ComputerCapabilities {
@@ -143,7 +153,7 @@ pub fn computer_use_env_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-const MAX_ACTS_PER_SESSION: usize = 14;
+const MAX_ACTS_PER_SESSION: usize = 24;
 const MAX_SCREENS_PER_SESSION: usize = 12;
 
 struct LastAction {
@@ -387,7 +397,9 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
         })
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
-    Ok((b64, format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len())))
+    let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
+    *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
+    Ok((b64, info))
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -498,6 +510,20 @@ fn validate_open_url(url: &str) -> anyhow::Result<&str> {
 }
 
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
+    if action == "wait" {
+        let secs = args
+            .get("seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(2.0)
+            .clamp(0.2, 8.0);
+        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+        return Ok(format!("waited {secs:.1}s"));
+    }
+    if matches!(action, "move" | "click" | "drag")
+        && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
+    {
+        crate::desktop_overlay::show_cursor(x, y, action == "click");
+    }
     // On Wayland, route pointer & keyboard actions through the native RemoteDesktop portal
     // instead of XWayland-only xdotool (which misaligns coordinates and clicks wrong tabs).
     if crate::wayland_input::is_wayland()
@@ -768,8 +794,9 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["move", "click", "drag", "type", "press", "scroll", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": ["move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
                         },
+                        "seconds": { "type": "number", "description": "Seconds to wait for action=wait (0.2 to 8, default 2)" },
                         "x": { "type": "integer", "description": "Screen X coordinate" },
                         "y": { "type": "integer", "description": "Screen Y coordinate" },
                         "to_x": { "type": "integer", "description": "Drag destination X" },

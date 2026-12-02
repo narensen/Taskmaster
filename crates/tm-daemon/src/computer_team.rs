@@ -64,6 +64,13 @@ pub struct HandoffDecision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenSnapshot {
+    pub mime: String,
+    pub data: String,
+    pub info: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerSession {
     pub id: String,
     pub task: String,
@@ -74,6 +81,7 @@ pub struct ComputerSession {
     pub created_at: u64,
     pub agents: Vec<TeamAgent>,
     pub handoff: Option<HumanHandoff>,
+    pub latest_screen: Option<ScreenSnapshot>,
     pub final_reply: String,
     pub error: Option<String>,
 }
@@ -132,10 +140,19 @@ impl ComputerTeamManager {
     }
 
     pub fn get(&self, id: &str) -> Option<ComputerSession> {
-        self.sessions.lock().unwrap().get(id).cloned()
+        let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
+        if let Some((b64, info)) = crate::computer_use::last_capture() {
+            s.latest_screen = Some(ScreenSnapshot {
+                mime: "image/png".into(),
+                data: b64,
+                info,
+            });
+        }
+        Some(s)
     }
 
     pub fn cancel(&self, id: &str) -> bool {
+        crate::desktop_overlay::stop();
         if let Some(tx) = self.handoffs.lock().unwrap().remove(id) {
             let _ = tx.send(HandoffDecision { resume: false, note: Some("Cancelled by user".into()) });
         }
@@ -164,6 +181,7 @@ impl ComputerTeamManager {
     /// Resume a session paused for human intervention (login, credit card, CAPTCHA, etc.).
     pub fn resume_handoff(&self, id: &str, note: Option<String>) -> bool {
         let tx = self.handoffs.lock().unwrap().remove(id);
+        crate::desktop_overlay::set_state("running", "");
         self.update_session(id, |s| {
             if s.status == "needs_human" {
                 s.status = "running".into();
@@ -195,6 +213,7 @@ impl ComputerTeamManager {
         let handoff_id = format!("ho-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
         let (tx, rx) = oneshot::channel::<HandoffDecision>();
         self.handoffs.lock().unwrap().insert(session_id.to_string(), tx);
+        crate::desktop_overlay::set_state("needs_human", &reason);
         self.update_session(session_id, |s| {
             s.status = "needs_human".into();
             s.handoff = Some(HumanHandoff {
@@ -273,6 +292,7 @@ impl ComputerTeamManager {
                 report: String::new(),
             }],
             handoff: None,
+            latest_screen: None,
             final_reply: String::new(),
             error: None,
         };
@@ -289,6 +309,20 @@ impl ComputerTeamManager {
         }
         let mgr = Arc::clone(self);
         let run_id = id.clone();
+        // Launch the native laptop black-border overlay (`● Taskmaster Running [Stop]` / `● Human Needed [Done]`).
+        {
+            let ov_mgr = Arc::clone(self);
+            let ov_id = id.clone();
+            crate::desktop_overlay::start(move |ev| match ev {
+                "stop" => {
+                    ov_mgr.cancel(&ov_id);
+                }
+                "done" => {
+                    ov_mgr.resume_handoff(&ov_id, Some("Completed by user".into()));
+                }
+                _ => {}
+            });
+        }
         let join = tokio::spawn(async move {
             if let Err(err) = mgr
                 .drive_session(&run_id, task, harness, model, project, live, records)
@@ -296,8 +330,9 @@ impl ComputerTeamManager {
             {
                 let msg = format!("{err:#}");
                 mgr.update_session(&run_id, |s| {
-                    if s.status == "running" {
+                    if s.status == "running" || s.status == "needs_human" {
                         s.status = "failed".into();
+                        s.handoff = None;
                         s.error = Some(msg.clone());
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                             main.status = "failed".into();
@@ -305,6 +340,7 @@ impl ComputerTeamManager {
                     }
                 });
             }
+            crate::desktop_overlay::stop();
             mgr.handles.lock().unwrap().remove(&run_id);
         });
         self.handles.lock().unwrap().insert(id, join.abort_handle());
@@ -387,16 +423,15 @@ impl ComputerTeamManager {
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
              This is NOT a software repository or code-generation task. Never create or edit project files.\n\n\
              Available tools:\n\
-             - `computer_screen`: capture the desktop screen (returns PNG image + exact `screen: WxH` resolution + cursor position).\n\
-             - `computer_act`: physically drive the user's desktop — `move(x, y)`, `click(x, y)`, `drag`, `type(text)`, `press(key)`, `scroll`, `open_url(url)`, `open_app(app)`, `windows`, `focus_window(title)`.\n\
-             - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, 2FA, credit card / payment, CAPTCHA, confirmation).\n\
+             - `computer_screen`: capture the desktop screen (returns PNG image + exact `screen: WxH` resolution). Use SPARINGLY — each screenshot flashes the screen.\n\
+             - `computer_act`: physically drive the user's desktop — `open_url(url)`, `wait(seconds)`, `move(x, y)`, `click(x, y)`, `drag`, `type(text)`, `press(key)`, `scroll(delta_y)`, `open_app(app)`, `windows`, `focus_window(title)`.\n\
+             - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, GitHub sudo/passkey/2FA confirmation, credit card / payment, CAPTCHA). The user completes it and clicks `Done`.\n\
              - `spawn_agent(name, role, task, harness?, model?)` / `spawn_agents(agents: [...])`: delegate focused jobs to up to {MAX_SPECIALISTS_PER_SESSION} specialist agents who execute them and report back to you.\n\
-             - `web_search` / `web_fetch`: fallback when you need to look up a webpage directly.\n\n\
+             - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\
              Strict operating, safety & stopping rules:\n\
-             1. HUMAN INTERVENTION: Whenever you encounter a login page, 2FA/OTP prompt, password field, CAPTCHA, credit card / billing / checkout screen, or destructive confirmation, NEVER guess credentials or try to bypass it — immediately call `request_human_intervention` and wait for the human to complete it and resume you.\n\
-             2. Whenever the user asks to open, click, navigate, search, or inspect something on their computer or browser, ACTUALLY use `computer_act` (`open_url`, `open_app`, `focus_window`, `move`, `click`, `type`, `press`) and `computer_screen` so the user sees the cursor and desktop respond.\n\
-             3. Use at most ONE wave of specialist agents when delegating. Once your specialists report back — or once you have completed the action and verified the result on screen — STOP calling tools immediately and return a concise, direct final reply.\n\
-             4. Never repeat a click that didn't work; never take endless follow-up screenshots; finish within 2–5 tool calls whenever possible.\n\n\
+             1. HUMAN INTERVENTION: Whenever you see a login page, GitHub sudo/password confirmation, 2FA/passkey prompt, CAPTCHA, credit card / billing / checkout form, or irreversible confirmation requiring user approval, NEVER guess passwords or try to bypass it — immediately call `request_human_intervention` and wait for the user to click `Done`.\n\
+             2. SMOOTH, MINIMAL SCREENSHOT FLOW: Jump directly to target pages with `computer_act(open_url, ...)` -> `computer_act(wait, seconds: 2.5)` -> take ONE `computer_screen` -> compute exact pixel coordinates from the `screen: WxH` image -> perform `click`/`scroll`/`type`/`press` -> `wait(1.5)` -> take ONE `computer_screen` to verify. NEVER take back-to-back screenshots without acting.\n\
+             3. STOP CLEANLY: Once the user's goal is completed and verified once on screen (or your specialist wave reported back), STOP calling tools immediately and return a concise, direct final reply.\n\n\
              User request:\n{task}"
         );
 

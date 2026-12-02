@@ -137,6 +137,9 @@ export function Computer() {
     const timer = window.setInterval(() => {
       void api.getComputerSession(id).then((next) => {
         setActiveSession(next);
+        if (next.latest_screen) {
+          setScreen(next.latest_screen);
+        }
         if (next.status !== "running" && next.status !== "needs_human") {
           loadSessions();
         }
@@ -144,26 +147,6 @@ export function Computer() {
     }, 1200);
     return () => window.clearInterval(timer);
   }, [activeSession?.id, activeSession?.status]);
-
-  // Live sandbox screen feed while Computer Team is actively running.
-  useEffect(() => {
-    if (!caps?.enabled || activeSession?.status !== "running") return;
-    let alive = true;
-    const snap = () => {
-      void api.computerScreen().then(
-        (shot) => {
-          if (alive) setScreen(shot);
-        },
-        () => {},
-      );
-    };
-    snap();
-    const timer = window.setInterval(snap, 2600);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [caps?.enabled, activeSession?.id, activeSession?.status]);
 
   const toggle = async (next: boolean) => {
     setToggling(true);
@@ -324,18 +307,20 @@ export function Computer() {
             />
             <span className="strong">
               {activeSession.status === "needs_human"
-                ? "Taskmaster Paused · Human Needed"
+                ? "Human Needed"
                 : "Taskmaster Running"}
             </span>
           </div>
           <div className="row gap small">
-            <span className="mono muted">
-              {activeSession.harness}
-              {activeSession.model ? ` · ${activeSession.model}` : ""}
-            </span>
-            <button type="button" className="ghost small" onClick={() => void stopSession()}>
-              <Square size={11} /> Stop
-            </button>
+            {activeSession.status === "needs_human" ? (
+              <button type="button" className="primary small" disabled={resuming} onClick={() => void resumeHandoff()}>
+                <Play size={11} /> {resuming ? "Resuming…" : "Done"}
+              </button>
+            ) : (
+              <button type="button" className="ghost small" onClick={() => void stopSession()}>
+                <Square size={11} /> Stop
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -485,13 +470,10 @@ export function Computer() {
                 className="grow"
                 value={handoffNote}
                 onChange={(e) => setHandoffNote(e.target.value)}
-                placeholder="Optional note after you complete it (e.g. Signed in, continue)…"
+                placeholder="Optional note after you complete it (e.g. Signed in)…"
               />
               <button type="submit" className="primary small" disabled={resuming}>
-                <Play size={12} /> {resuming ? "Resuming…" : "I've done it — Resume"}
-              </button>
-              <button type="button" className="ghost small" onClick={() => void stopSession()}>
-                <Square size={11} /> Stop
+                <Play size={12} /> {resuming ? "Resuming…" : "Done"}
               </button>
             </div>
           </form>

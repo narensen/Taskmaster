@@ -3,6 +3,61 @@
 What changed in each release, for the people who use Taskmaster. The section for a version is
 also its GitHub release notes (`scripts/release-notes.sh` takes it from here).
 
+## 2.1.0
+
+### Computer access
+
+- Opt-in local computer use (off by default in Settings → Local computer use): screen,
+  cursor, keyboard, and window tools, plus a Computer workspace in the sidebar (`/computer`).
+- A standalone Computer Team (a main agent plus specialist subagents), a conversational UI,
+  a model picker, follow-up memory, and a structured logs drawer.
+- **My Screen:** a visible sandbox with matte-black edge borders, a dedicated Taskmaster
+  agent cursor, and a `● Taskmaster Running | Stop` pill. On GNOME Wayland this uses
+  `xdg-desktop-portal` (`Screenshot` + `RemoteDesktop`); on X11 it uses `xdotool`, `scrot`,
+  `wmctrl`, and `xclip`. Wayland also supports evdev OS keys such as Super/Win and Alt+Tab.
+- **Virtual Computer:** an isolated 1920×1080 desktop (`Xvfb` + a lightweight window manager
+  such as openbox, and a separate Chrome profile) that does not share your host display,
+  with a Virtual / My Screen toggle.
+- OCR-grounded `click_text` and `find_text` in a 0–1000 normalized coordinate space,
+  `open_url`, batched `wait_after` / `capture_after` actions, and visual verification after
+  steps. Logins, 2FA, CAPTCHAs, and payment forms can pause the agent
+  (`request_human_intervention`) and switch the pill to `● Human Needed | Done`.
+
+### Documents
+
+- Built-in tools to create, inspect, and edit `.pptx` and `.docx` files, upload documents,
+  show an inline preview, and run a `doc_build_script` flow.
+
+### Providers and tools
+
+- OpenRouter is a first-class harness: it talks to `https://openrouter.ai/api/v1` directly
+  (no extra CLI), with a key on the Providers page, a live model catalog, a sensible
+  `max_tokens` default and a retry when a 402 credit cap is hit, daemon-mediated web search,
+  and forwarding of screenshot frames.
+- User-configured MCP servers, plus built-in LSP, PR/CI, process, accessibility-browser,
+  memory, git, HTTP, port, delegation, and `render_ui_preview` tools.
+- The planner can submit a plan as structured JSON (`submit_plan`) or as prose with
+  `<tm_plan>` tags, and can offer suggested role picks. `native_search` is set only when
+  the harness actually has built-in search.
+
+### Studio, CLI, and updates
+
+- `tm update` / `tm update --check` installs a newer GitHub release in place (binaries and
+  web assets). The same updater is available in Settings.
+- New Run, Gallery, and Settings were restyled (including a sticky Settings bar). Live
+  preview detects subfolder frontends and built SPAs. Delete run uses a Taskmaster confirm
+  dialog rather than `window.confirm`.
+- The README is rewritten with badges, Computer access, a honest install table, and a
+  standard MIT `LICENSE` file.
+
+### Fixes
+
+- `taskmaster --version` still prints a `tm-daemon <version>` line, so the Linux release
+  smoke test (which invokes the `taskmaster` symlink) can publish the server tarball.
+- Claude OAuth expiry and ACP "Authentication required" are treated as auth limits.
+- Wayland screenshots no longer go through X11 `scrot` (which captured black frames). A
+  portal crash when RemoteDesktop and ScreenCast shared `persist_mode` is avoided.
+
 ## 2.0.2
 
 ### Standalone CLI

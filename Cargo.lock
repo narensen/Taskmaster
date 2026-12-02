@@ -1836,7 +1836,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tm-commons"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "tm-core"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "globset",
  "serde",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "tm-daemon"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1894,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "tm-dictionary"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "tm-flow"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "globset",
@@ -1929,7 +1929,7 @@ dependencies = [
 
 [[package]]
 name = "tm-harness"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "tm-launcher"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "tm-review"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "tm-token"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "tm-verify"
-version = "2.0.2"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "globset",

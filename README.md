@@ -12,7 +12,7 @@
   <a href="https://github.com/narensen/Taskmaster/releases/latest"><img src="https://img.shields.io/github/v/release/narensen/Taskmaster?display_name=tag&style=flat-square" alt="Latest release" /></a>
   <a href="https://github.com/narensen/Taskmaster/releases"><img src="https://img.shields.io/github/downloads/narensen/Taskmaster/total?style=flat-square" alt="Release downloads" /></a>
   <a href="https://github.com/narensen/Taskmaster/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/narensen/Taskmaster/ci.yml?branch=main&label=CI&style=flat-square" alt="CI status" /></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT license" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/narensen/Taskmaster?style=flat-square" alt="MIT license" /></a>
   <a href="https://github.com/narensen/Taskmaster/releases/latest"><img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey?style=flat-square" alt="macOS, Windows, and Linux" /></a>
   <img src="https://img.shields.io/badge/rust-1.93-orange?logo=rust&style=flat-square" alt="Rust 1.93" />
   <img src="https://img.shields.io/badge/providers-Claude%20Code%20%7C%20Codex%20%7C%20Grok%20Build%20%7C%20Antigravity%20%7C%20OpenCode%20%7C%20OpenRouter-informational?style=flat-square" alt="Supported providers" />
@@ -66,7 +66,7 @@ Print the emblem with `tm logo`. Update an existing install with `tm update` (or
 
 ## Install
 
-Download a build from the [latest GitHub release](https://github.com/narensen/Taskmaster/releases/latest). The current release is **v2.0.2**. Verify checksums or signatures when the release attaches them.
+Download a build from the [latest GitHub release](https://github.com/narensen/Taskmaster/releases/latest). Verify checksums (`SHA256SUMS.txt`) or signatures when the release attaches them.
 
 | Platform | Asset | How to install |
 | --- | --- | --- |
@@ -75,11 +75,10 @@ Download a build from the [latest GitHub release](https://github.com/narensen/Ta
 | Ubuntu / Debian | `Taskmaster_<version>_amd64.deb` | `sudo apt install ./Taskmaster_<version>_amd64.deb`. `bubblewrap` and `python3-venv` are recommended. |
 | Linux (any) | `Taskmaster_<version>_amd64.AppImage` | `chmod +x Taskmaster_<version>_amd64.AppImage && ./Taskmaster_<version>_amd64.AppImage` |
 | Windows | `Taskmaster_<version>_x64-setup.exe` or `.msi` | Run the installer. |
+| Linux server (headless) | `taskmaster-v<version>-x86_64-linux.tar.gz` | Unpack and run `./install.sh` (`~/.local/bin` and `~/.local/share/taskmaster/web`). |
 | From source | — | `./scripts/install.sh` builds and installs `taskmaster`, `tm`, `tm-daemon`, `tm-review`, the web Studio, and a user service (`systemd` / `launchd`). |
 
 Windows and Intel/Apple-silicon macOS also have signed `Taskmaster_*.app.tar.gz` updater bundles and `latest.json` for the in-app updater.
-
-v2.0.2 does **not** include the headless Linux tarball (`taskmaster-v*-x86_64-linux.tar.gz`) or `SHA256SUMS.txt`; the linux packaging job built the tarball, then failed its install smoke test. Until a later release attaches them, use the `.deb`, the AppImage, or `./scripts/install.sh` on a server.
 
 Then run `taskmaster setup` (or `tm-daemon providers`) and sign in to at least one provider.
 
@@ -202,4 +201,4 @@ CI installs Rust **1.93.1**. See [docs/GUIDE.md](docs/GUIDE.md) for architecture
 
 ## License
 
-Licensed under **MIT** (`license = "MIT"` in `Cargo.toml`).
+Licensed under **MIT**. See [LICENSE](LICENSE).

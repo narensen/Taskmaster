@@ -407,6 +407,31 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 .with_context(|| format!("failed to launch `{app}`"))?;
             Ok(format!("launched `{app}`"))
         }
+        "open_url" => {
+            let url = args.get("url").and_then(Value::as_str).map(str::trim).context("`url` is required")?;
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                bail!("`url` must start with https:// or http://");
+            }
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else if has_bin("xdg-open") {
+                "xdg-open"
+            } else if has_bin("google-chrome") {
+                "google-chrome"
+            } else if has_bin("chromium") {
+                "chromium"
+            } else {
+                bail!("no URL opener found (install xdg-open or google-chrome)");
+            };
+            Command::new(opener)
+                .arg(url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to open `{url}` with `{opener}`"))?;
+            Ok(format!("opened {url} via {opener}"))
+        }
         "clipboard_read" => {
             if has_bin("wl-paste") {
                 return run_cmd_checked("wl-paste", &["--no-newline".into()]);
@@ -475,7 +500,7 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["move", "click", "drag", "type", "press", "scroll", "windows", "focus_window", "open_app", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": ["move", "click", "drag", "type", "press", "scroll", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
                         },
                         "x": { "type": "integer", "description": "Screen X coordinate" },
                         "y": { "type": "integer", "description": "Screen Y coordinate" },
@@ -487,7 +512,8 @@ impl Extension for ComputerTools {
                         "key": { "type": "string", "description": "Key or hotkey chord, e.g. Return, Escape, ctrl+s, alt+Tab" },
                         "delta_y": { "type": "integer", "description": "Scroll amount (positive down, negative up)" },
                         "title": { "type": "string", "description": "Window title substring for focus_window" },
-                        "app": { "type": "string", "description": "Executable name for open_app, e.g. cursor, code, firefox" }
+                        "app": { "type": "string", "description": "Executable name for open_app, e.g. cursor, code, firefox" },
+                        "url": { "type": "string", "description": "HTTP(S) URL to open in the browser for open_url" }
                     }
                 }
             }),

@@ -430,7 +430,7 @@ impl ComputerTeamManager {
              - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\
              Strict operating, safety & stopping rules:\n\
              1. HUMAN INTERVENTION: Whenever you see a login page, GitHub sudo/password confirmation, 2FA/passkey prompt, CAPTCHA, credit card / billing / checkout form, or irreversible confirmation requiring user approval, NEVER guess passwords or try to bypass it — immediately call `request_human_intervention` and wait for the user to click `Done`.\n\
-             2. SMOOTH, MINIMAL SCREENSHOT FLOW: Jump directly to target pages with `computer_act(open_url, ...)` -> `computer_act(wait, seconds: 2.5)` -> take ONE `computer_screen` -> compute exact pixel coordinates from the `screen: WxH` image -> perform `click`/`scroll`/`type`/`press` -> `wait(1.5)` -> take ONE `computer_screen` to verify. NEVER take back-to-back screenshots without acting.\n\
+             2. ACCURATE BUTTON TARGETING & MINIMAL SCREENSHOTS: Every `computer_screen` image has an overlaid cyan `(x,y)` pixel coordinate grid (200px spacing; 50px when passing `region: {{x,y,width,height}}`). Always read the exact `(x,y)` of the **actual clickable button/control box** (for example, on settings rows like GitHub Danger Zone, click the bordered button on the RIGHT side such as `[Change visibility]`, NEVER the static heading text on the left like `Change repository visibility`). Jump directly to target pages with `computer_act(open_url, ...)` -> `wait(2.5)` -> 1 `computer_screen` -> click exact button center -> `wait(1.5)` -> 1 `computer_screen` to verify. NEVER take back-to-back screenshots without acting.\n\
              3. STOP CLEANLY: Once the user's goal is completed and verified once on screen (or your specialist wave reported back), STOP calling tools immediately and return a concise, direct final reply.\n\n\
              User request:\n{task}"
         );
@@ -616,7 +616,7 @@ impl TeamTools {
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
              Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `request_human_intervention`, `web_search`, or `web_fetch`.\n\
              SAFETY: If you encounter a login page, password, 2FA, CAPTCHA, or credit card / payment form, NEVER enter secrets or bypass it — immediately call `request_human_intervention` and wait for the human to resume you.\n\
-             When desktop interaction is part of your task, actually move/click the cursor or open the app/URL on screen and verify once with `computer_screen`.\n\
+             When desktop interaction is part of your task, read the cyan `(x,y)` pixel coordinate grid on `computer_screen` (use `region: {{x,y,width,height}}` to zoom with a 50px grid if needed), always click the CENTER of the actual bordered button/control (e.g. `[Change visibility]` on the right, NEVER static heading text on the left), then `wait(1.5)` and verify once with `computer_screen`.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
         );

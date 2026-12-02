@@ -197,7 +197,7 @@ impl ComputerTools {
         );
     }
 
-    async fn handle_screen(&self, grant: &Grant) -> Value {
+    async fn handle_screen(&self, grant: &Grant, args: &Value) -> Value {
         {
             let mut g = self.guard.lock().unwrap();
             g.screens += 1;
@@ -213,13 +213,20 @@ impl ComputerTools {
                 );
             }
         }
+        let region = args.get("region").and_then(|r| {
+            let x = r.get("x").and_then(Value::as_i64)?;
+            let y = r.get("y").and_then(Value::as_i64)?;
+            let w = r.get("width").and_then(Value::as_i64)?;
+            let h = r.get("height").and_then(Value::as_i64)?;
+            (w > 40 && h > 40).then_some((x, y, w, h))
+        });
         let caps = detect_capabilities(self.enabled);
         let Some(backend) = caps.screenshot_backend.clone() else {
             let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
             return mcp_err(&format!("No screenshot tool installed. Install with: {hint}"));
         };
-        self.audit(grant, "screenshot", json!({ "backend": backend }));
-        let res = tokio::task::spawn_blocking(move || capture_screen(&backend)).await;
+        self.audit(grant, "screenshot", json!({ "backend": backend, "region": region }));
+        let res = tokio::task::spawn_blocking(move || capture_screen_for_agent(&backend, region)).await;
         match res {
             Ok(Ok((b64, cursor))) => json!({
                 "content": [
@@ -351,15 +358,118 @@ sys.stdout.write(path)
     Ok(bytes)
 }
 
-fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
-    let bytes = if backend == "xdg-desktop-portal" {
+fn annotate_grid_png(raw_png: &[u8], region: Option<(i64, i64, i64, i64)>) -> Option<Vec<u8>> {
+    const SCRIPT: &str = r#"
+import cairo, io, json, sys
+
+raw = sys.stdin.buffer.read()
+region = json.loads(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
+
+src = cairo.ImageSurface.create_from_png(io.BytesIO(raw))
+sw, sh = src.get_width(), src.get_height()
+
+if region:
+    rx, ry, rw, rh = [int(v) for v in region]
+    rx = max(0, min(sw - 40, rx))
+    ry = max(0, min(sh - 40, ry))
+    rw = max(40, min(sw - rx, rw))
+    rh = max(40, min(sh - ry, rh))
+    scale = 2.0 if rw <= 800 and rh <= 600 else 1.0
+    out_w, out_h = int(rw * scale), int(rh * scale)
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
+    cr = cairo.Context(surf)
+    cr.scale(scale, scale)
+    cr.set_source_surface(src, -rx, -ry)
+    cr.paint()
+    step = 50
+    ox, oy, span_w, span_h = rx, ry, rw, rh
+else:
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, sw, sh)
+    cr = cairo.Context(surf)
+    cr.set_source_surface(src, 0, 0)
+    cr.paint()
+    scale = 1.0
+    step = 200
+    ox, oy, span_w, span_h = 0, 0, sw, sh
+
+# Reset transform to draw crisp 1px coordinate grid in global screen pixel units
+cr.identity_matrix()
+cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+cr.set_font_size(12.0)
+
+def draw_tag(tx, ty, text):
+    ext = cr.text_extents(text)
+    pad = 3
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.72)
+    cr.rectangle(tx - 1, ty - ext.height - pad, ext.width + pad * 2, ext.height + pad * 2)
+    cr.fill()
+    cr.set_source_rgba(0.35, 0.92, 1.0, 0.96)
+    cr.move_to(tx + pad - 1, ty)
+    cr.show_text(text)
+
+start_x = ((ox // step) + 1) * step
+for gx in range(start_x, ox + span_w, step):
+    lx = (gx - ox) * scale
+    cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+    cr.set_line_width(1.0)
+    cr.move_to(lx + 0.5, 0)
+    cr.line_to(lx + 0.5, span_h * scale)
+    cr.stroke()
+    draw_tag(lx + 3, 16, str(gx))
+
+start_y = ((oy // step) + 1) * step
+for gy in range(start_y, oy + span_h, step):
+    ly = (gy - oy) * scale
+    cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+    cr.set_line_width(1.0)
+    cr.move_to(0, ly + 0.5)
+    cr.line_to(span_w * scale, ly + 0.5)
+    cr.stroke()
+    draw_tag(4, ly - 4 if ly > 20 else ly + 14, str(gy))
+
+# Intersection coordinate labels every 2 steps for instant visual reading
+label_step = step * 2
+for gx in range(((ox // label_step) + 1) * label_step, ox + span_w, label_step):
+    for gy in range(((oy // label_step) + 1) * label_step, oy + span_h, label_step):
+        lx = (gx - ox) * scale
+        ly = (gy - oy) * scale
+        draw_tag(lx + 4, ly - 4, f"{gx},{gy}")
+
+buf = io.BytesIO()
+surf.write_to_png(buf)
+sys.stdout.buffer.write(buf.getvalue())
+"#;
+    let region_arg = region
+        .map(|(x, y, w, h)| json!([x, y, w, h]).to_string())
+        .unwrap_or_default();
+    let mut child = Command::new("python3")
+        .args(["-c", SCRIPT, &region_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(raw_png);
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
+    if backend == "xdg-desktop-portal" {
         match capture_screen_portal() {
-            Ok(b) => b,
+            Ok(b) => Ok(b),
             Err(portal_err) => {
                 if has_bin("scrot") {
-                    return capture_screen("scrot");
+                    return capture_screen_bytes("scrot");
                 }
-                return Err(portal_err);
+                Err(portal_err)
             }
         }
     } else {
@@ -387,8 +497,12 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
         }
         let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
         let _ = std::fs::remove_file(&path);
-        bytes
-    };
+        Ok(bytes)
+    }
+}
+
+fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
+    let bytes = capture_screen_bytes(backend)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let dims = png_dimensions(&bytes)
         .map(|(w, h)| {
@@ -400,6 +514,34 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
     Ok((b64, info))
+}
+
+/// Capture desktop screen for an agent: caches clean image for the UI, and returns a
+/// pixel-coordinate gridded image (or zoomed `region`) so the model clicks buttons accurately.
+fn capture_screen_for_agent(
+    backend: &str,
+    region: Option<(i64, i64, i64, i64)>,
+) -> anyhow::Result<(String, String)> {
+    let raw_bytes = capture_screen_bytes(backend)?;
+    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+    let dims = png_dimensions(&raw_bytes)
+        .map(|(w, h)| {
+            crate::wayland_input::record_screen_dims(w, h);
+            format!("screen: {w}x{h} ")
+        })
+        .unwrap_or_default();
+    let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
+    let clean_info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", raw_bytes.len());
+    *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
+
+    let annotated = annotate_grid_png(&raw_bytes, region).unwrap_or(raw_bytes);
+    let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&annotated);
+    let grid_note = if let Some((x, y, w, h)) = region {
+        format!("Zoomed region ({x},{y} {w}x{h}) with 50px global-pixel coordinate grid.")
+    } else {
+        "Overlaid with 200px pixel coordinate grid (x,y labels match exact computer_act click coordinates). Click the CENTER of the actual button/control, not static heading text.".into()
+    };
+    Ok((agent_b64, format!("{clean_info} {grid_note}")))
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -782,8 +924,23 @@ impl Extension for ComputerTools {
         vec![
             json!({
                 "name": "computer_screen",
-                "description": "Capture a screenshot of the local desktop screen along with current cursor coordinates so you can see open apps (Cursor, VS Code, browser, native windows).",
-                "inputSchema": { "type": "object", "properties": {} }
+                "description": "Capture a screenshot of the local desktop overlaid with an exact (x,y) pixel coordinate grid so you can read the exact center of clickable buttons. Optionally pass `region` to zoom into a tight area with a 50px grid.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "region": {
+                            "type": "object",
+                            "description": "Optional zoom crop in global screen pixels",
+                            "required": ["x", "y", "width", "height"],
+                            "properties": {
+                                "x": { "type": "integer" },
+                                "y": { "type": "integer" },
+                                "width": { "type": "integer" },
+                                "height": { "type": "integer" }
+                            }
+                        }
+                    }
+                }
             }),
             json!({
                 "name": "computer_act",
@@ -824,7 +981,7 @@ impl Extension for ComputerTools {
             return None;
         }
         match tm_dictionary::strip_dict_prefix(name) {
-            "computer_screen" => Some(self.handle_screen(grant).await),
+            "computer_screen" => Some(self.handle_screen(grant, args).await),
             "computer_act" => Some(self.handle_act(grant, args).await),
             _ => None,
         }

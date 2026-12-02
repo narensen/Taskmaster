@@ -192,6 +192,22 @@ impl ComputerTools {
     }
 }
 
+/// Capture the current desktop screen as `(base64_png, cursor_info)` using the first
+/// detected screenshot backend.
+pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
+    let caps = detect_capabilities(true);
+    let Some(backend) = caps.screenshot_backend else {
+        let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
+        bail!("No screenshot tool installed. Install with: {hint}");
+    };
+    capture_screen(&backend)
+}
+
+/// Execute one validated [`computer_act`] action directly (used by both MCP and HTTP API).
+pub fn execute_action(action: &str, args: &Value) -> anyhow::Result<String> {
+    run_computer_action(action, args)
+}
+
 fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let path: PathBuf = std::env::temp_dir().join(format!(
         "tm-screen-{}-{}.png",

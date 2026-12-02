@@ -9757,3 +9757,89 @@ button.panel-tab-name:hover:not(:disabled) {
   border: none !important;
   background: transparent !important;
 }
+
+/* Computer workspace page (borderless monochrome editorial layout) */
+.computer-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  max-width: 980px;
+}
+
+.computer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.computer-head h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.computer-backends {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.computer-install-hint {
+  color: var(--ink);
+}
+
+.computer-task-form,
+.computer-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.computer-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 24px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.computer-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.computer-apps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.computer-win-list {
+  list-style: none;
+  padding-left: 12px;
+  border-left: 1.5px solid var(--line);
+  margin: 6px 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.computer-screen-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.computer-screen-img {
+  width: 100%;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  cursor: crosshair;
+  display: block;
+}

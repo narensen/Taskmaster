@@ -18,6 +18,7 @@ import {
   GitMerge,
   GitPullRequest,
   LayoutGrid,
+  Monitor,
   Pin,
   PinOff,
   Plug,
@@ -59,6 +60,7 @@ export { typing };
 const NAV: { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean }[] = [
   { to: "/", label: "Gallery", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
   { to: "/runs/new", label: "New run", icon: Plus },
+  { to: "/computer", label: "Computer", icon: Monitor },
   { to: "/files", label: "Files", icon: FolderTree },
   { to: "/knowledge", label: "Knowledge", icon: Compass },
   { to: "/dictionary", label: "Dictionary", icon: BookOpen },
@@ -113,6 +115,7 @@ const loaders = {
   errorography: () => import("./pages/Errorography"),
   knowledge: () => import("./pages/Knowledge"),
   newRun: () => import("./pages/NewRun"),
+  computer: () => import("./pages/Computer"),
   reviews: () => import("./pages/Reviews"),
   run: () => import("./pages/RunView"),
   providers: () => import("./pages/Providers"),
@@ -126,6 +129,7 @@ const Dictionary = lazy(() => loaders.dictionary().then((m) => ({ default: m.Dic
 const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m.Errorography })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
 const NewRun = lazy(() => loaders.newRun().then((m) => ({ default: m.NewRun })));
+const ComputerPage = lazy(() => loaders.computer().then((m) => ({ default: m.Computer })));
 const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
 const ReviewView = lazy(() => loaders.reviews().then((m) => ({ default: m.ReviewView })));
 const RunView = lazy(() => loaders.run().then((m) => ({ default: m.RunView })));
@@ -163,6 +167,7 @@ function Screen({ path }: { path: string }) {
   let params: Record<string, string> | null;
   if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
   if (path === "/runs/new") return <NewRun />;
+  if (path === "/computer") return <ComputerPage />;
   if (path === "/files") return <Files />;
   if (path === "/knowledge") return <Knowledge />;
   if ((params = match(path, "/runs/:id"))) return <RunView key={params.id} id={params.id!} />;
@@ -193,6 +198,7 @@ function projectName(project: string | undefined): string {
 
 const PAGE_NAMES: Record<string, string> = {
   "/runs/new": "New run",
+  "/computer": "Computer",
   "/files": "Files",
   "/knowledge": "Knowledge Hub",
   "/dictionary": "Dictionary",

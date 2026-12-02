@@ -293,6 +293,46 @@ pub(super) async fn computer_toggle(
     ok(json!(caps))
 }
 
+fn require_computer_use_enabled(app: &App) -> Result<(), super::ApiError> {
+    let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    if settings.computer_use || crate::computer_use::computer_use_env_enabled() {
+        Ok(())
+    } else {
+        Err(fail(
+            StatusCode::CONFLICT,
+            "Local computer use is off. Turn it on in Computer or Settings first.",
+        ))
+    }
+}
+
+pub(super) async fn computer_screen(State(app): State<Arc<App>>) -> Reply {
+    require_computer_use_enabled(&app)?;
+    let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "mime": "image/png", "data": data, "info": info }))
+}
+
+pub(super) async fn computer_act(
+    State(app): State<Arc<App>>,
+    Json(body): Json<serde_json::Value>,
+) -> Reply {
+    require_computer_use_enabled(&app)?;
+    let action = body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`action` is required"))?
+        .to_string();
+    let result = tokio::task::spawn_blocking(move || crate::computer_use::execute_action(&action, &body))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "result": result }))
+}
+
 // --- Notifications (Item 4.5) ---
 
 pub(super) async fn get_notifications(State(app): State<Arc<App>>) -> Reply {

@@ -1571,6 +1571,10 @@ export const api = {
       clipboard_backend: string | null;
       install_hint: string | null;
     }>("POST", "/api/computer/toggle", { enabled }),
+  computerScreen: () =>
+    call<{ mime: string; data: string; info: string }>("POST", "/api/computer/screen", {}),
+  computerAct: (body: Record<string, unknown>) =>
+    call<{ ok: boolean; result: string }>("POST", "/api/computer/act", body),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
   installRuntime: (id: string) => call<SetupJob>("POST", `/api/setup/runtimes/${enc(id)}/install`, {}),
   job: (id: string) => call<SetupJob>("GET", `/api/setup/jobs/${enc(id)}`),

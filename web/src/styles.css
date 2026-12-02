@@ -11127,3 +11127,58 @@ button.panel-tab-name:hover:not(:disabled) {
   font-size: var(--fs-sm);
   line-height: 1.45;
 }
+
+/* Custom Taskmaster confirmation dialog (replaces native OS window.confirm) */
+.tm-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.tm-confirm-card {
+  width: 100%;
+  max-width: 390px;
+  padding: 18px 20px 16px;
+  border-radius: var(--r-xl);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tm-confirm-title {
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  color: var(--ink);
+  word-break: break-word;
+}
+.tm-confirm-body {
+  margin: 0;
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--muted);
+}
+.tm-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+button.tm-confirm-danger {
+  background: var(--bad);
+  border-color: transparent;
+  color: #09090a;
+  font-weight: 600;
+}
+button.tm-confirm-danger:hover:not(:disabled) {
+  background: var(--bad);
+  opacity: 0.9;
+}

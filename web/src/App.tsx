@@ -34,7 +34,7 @@ import { api, setToken, token, tokenFromRedirect, type RunSummary } from "./api"
 import { Link, match, navigate, usePath } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
-import { ContextMenu, Toasts, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
+import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
@@ -326,7 +326,13 @@ const RunRow = memo(function RunRow({
   const flags = flagsOf(run);
   const unread = !on && isRunUnread(run, p.seenRuns);
   const removeRun = async () => {
-    if (!window.confirm(`Delete run "${run.id}" permanently?`)) return;
+    const ok = await confirmDialog({
+      title: `Delete ${run.id}?`,
+      body: "This permanently removes the run history, logs, and checkpoints from Taskmaster.",
+      confirmLabel: "Delete run",
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteRun(run.id);
       if (on) navigate("/");
@@ -881,6 +887,7 @@ export function App() {
             </Suspense>
           )}
           <ContextMenu />
+          <ConfirmDialog />
           <Toasts theme={p.theme} />
         </div>
       </RunsContext.Provider>

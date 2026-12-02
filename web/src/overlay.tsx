@@ -2,7 +2,7 @@
 // sheet, and a small
 // bus that lets any part of a run hand a chip to the composer or a file to the preview.
 
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Toaster, toast as sonner } from "sonner";
 
@@ -239,6 +239,101 @@ export function Sheet({ open, onClose, children }: { open: boolean; onClose: () 
       >
         <button type="button" className="sheet-grip" aria-label="Close panel" onClick={onClose} />
         {children}
+      </div>
+    </div>
+  );
+}
+
+export interface ConfirmOptions {
+  title: string;
+  body?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  danger?: boolean;
+}
+
+interface ConfirmRequest extends ConfirmOptions {
+  resolve: (ok: boolean) => void;
+}
+
+const confirmListeners = new Set<(req: ConfirmRequest | null) => void>();
+let activeConfirm: ConfirmRequest | null = null;
+
+function setConfirm(req: ConfirmRequest | null) {
+  activeConfirm = req;
+  for (const fn of confirmListeners) fn(req);
+}
+
+/** Custom monochrome Taskmaster confirmation modal (never uses browser/OS native alert dialogs). */
+export function confirmDialog(options: ConfirmOptions): Promise<boolean> {
+  if (activeConfirm) {
+    activeConfirm.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    setConfirm({ ...options, resolve });
+  });
+}
+
+export function ConfirmDialog() {
+  const [req, setReq] = useState<ConfirmRequest | null>(activeConfirm);
+
+  useEffect(() => {
+    confirmListeners.add(setReq);
+    return () => {
+      confirmListeners.delete(setReq);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!req) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        req.resolve(false);
+        setConfirm(null);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        req.resolve(true);
+        setConfirm(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [req]);
+
+  if (!req) return null;
+
+  const close = (ok: boolean) => {
+    req.resolve(ok);
+    setConfirm(null);
+  };
+
+  return (
+    <div className="tm-confirm-backdrop" onClick={() => close(false)}>
+      <div
+        className="tm-confirm-card"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="tm-confirm-title"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 id="tm-confirm-title" className="tm-confirm-title">
+          {req.title}
+        </h3>
+        {req.body && <p className="tm-confirm-body">{req.body}</p>}
+        <div className="tm-confirm-actions">
+          <button type="button" className="ghost small" onClick={() => close(false)}>
+            {req.cancelLabel ?? "Cancel"}
+          </button>
+          <button
+            type="button"
+            className={`small ${req.danger ? "tm-confirm-danger" : "primary"}`}
+            autoFocus
+            onClick={() => close(true)}
+          >
+            {req.confirmLabel ?? "Confirm"}
+          </button>
+        </div>
       </div>
     </div>
   );

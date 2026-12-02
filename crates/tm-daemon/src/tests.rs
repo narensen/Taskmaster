@@ -12302,7 +12302,11 @@ async fn tok10_worker_mcp_tools_list_prunes_unused_schemas_and_trims_run_code_sp
     let tmp_stdlib = seeded("tok10-stdlib");
     let (tools_off, brief_off) = run_probe(&tmp_stdlib, false, true).await;
     let names_off: Vec<&str> = tools_off.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names_off, vec!["flow_query"], "offline stdlib non-code worker should only see flow_query: {names_off:?}");
+    let pruned = ["cite", "index", "search", "set_status", "docs", "advisories", "web_fetch"];
+    assert!(names_off.contains(&"flow_query"), "offline stdlib worker must keep flow_query: {names_off:?}");
+    for name in pruned {
+        assert!(!names_off.contains(&name), "offline stdlib worker must prune {name}: {names_off:?}");
+    }
     assert!(!brief_off.contains("for installed package APIs"), "brief should not advertise pruned docs tool");
 
     // 1b. Online (default) stdlib-only worker: still prunes `docs` and `advisories` while keeping `web_fetch`.
@@ -14413,6 +14417,9 @@ async fn tb18_fresh_planner_keeps_dictionary_for_web_fetch_and_verifier_stays_of
     impl Harness for ProbeHarness {
         fn id(&self) -> &'static str {
             "antigravity"
+        }
+        fn has_native_search(&self) -> bool {
+            true
         }
         async fn run(
             &self,

@@ -782,6 +782,7 @@ impl OpenRouterSession {
 
                 let turn = tokio::task::spawn_blocking(move || -> anyhow::Result<StreamTurn> {
                     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(180)).build();
+                    #[allow(clippy::result_large_err)]
                     let send_req = |payload: &Value| {
                         agent
                             .post(&url)

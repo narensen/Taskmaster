@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState, type FormEvent, type MouseEvent } from "react";
-import { AppWindow, ArrowUp, Camera, ExternalLink, Monitor, RefreshCw } from "lucide-react";
+import { AppWindow, ArrowUp, Camera, ExternalLink, Monitor, RefreshCw, Square, Users } from "lucide-react";
 import { api } from "../api";
 import { toast } from "../overlay";
-import { navigate } from "../router";
 import { useProviders, useSettings } from "../query";
 import { startingChoice, suggestLineup } from "../rolechoice";
+
+type ComputerSession = Awaited<ReturnType<typeof api.getComputerSession>>;
+type ComputerSessionSummary = Awaited<ReturnType<typeof api.computerSessions>>["sessions"][number];
 
 const QUICK_APPS = [
   { id: "cursor", label: "Cursor" },
@@ -34,6 +36,8 @@ export function Computer() {
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
+  const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
+  const [activeSession, setActiveSession] = useState<ComputerSession | null>(null);
 
   const installedProviders = useMemo(
     () => (providers.data ?? []).filter((p) => p.installed),
@@ -76,9 +80,36 @@ export function Computer() {
     void api.computerStatus().then(setCaps, (err) => setError(err instanceof Error ? err.message : String(err)));
   };
 
+  const loadSessions = () => {
+    void api.computerSessions().then(
+      (res) => {
+        setSessions(res.sessions);
+        if (!activeSession && res.sessions[0]) {
+          void api.getComputerSession(res.sessions[0].id).then(setActiveSession, () => {});
+        }
+      },
+      () => {},
+    );
+  };
+
   useEffect(() => {
     loadStatus();
+    loadSessions();
   }, []);
+
+  useEffect(() => {
+    if (!activeSession || activeSession.status !== "running") return;
+    const id = activeSession.id;
+    const timer = window.setInterval(() => {
+      void api.getComputerSession(id).then((next) => {
+        setActiveSession(next);
+        if (next.status !== "running") {
+          loadSessions();
+        }
+      }, () => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [activeSession?.id, activeSession?.status]);
 
   const toggle = async (next: boolean) => {
     setToggling(true);
@@ -165,28 +196,29 @@ export function Computer() {
         const updated = await api.setComputerUse(true);
         setCaps(updated);
       }
-      const harness = selectedProvider || activeProvider?.id || "";
-      const model = selectedModel || "";
-      const roles = harness
-        ? { master: harness, mid: harness, worker: harness, reviewer: harness, verifier: harness }
-        : undefined;
-      const models = model
-        ? { master: model, mid: model, worker: model, reviewer: model, verifier: model }
-        : undefined;
-      const started = await api.createRun({
-        prompt: `Use the local computer tools (computer_screen, computer_act) to accomplish this task on the user's computer:\n\n${prompt}`,
-        mode: "agent",
-        yes: true,
-        roles,
-        models,
+      const harness = selectedProvider || activeProvider?.id || undefined;
+      const model = selectedModel || undefined;
+      const started = await api.startComputerSession({
+        task: prompt,
+        harness,
+        model,
       });
+      setActiveSession(started);
       setTaskPrompt("");
-      navigate(`/runs/${encodeURIComponent(started.id)}`);
+      loadSessions();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLaunching(false);
     }
+  };
+
+  const stopSession = async () => {
+    if (!activeSession) return;
+    await api.cancelComputerSession(activeSession.id);
+    const updated = await api.getComputerSession(activeSession.id);
+    setActiveSession(updated);
+    loadSessions();
   };
 
   return (
@@ -277,6 +309,95 @@ export function Computer() {
       </div>
 
       {error && <div className="error-line small">{error}</div>}
+
+      {activeSession && (
+        <section className="computer-team-panel" aria-label="Computer agent team">
+          <div className="computer-team-head">
+            <div className="row gap">
+              <Users size={14} aria-hidden />
+              <span className="strong">{activeSession.task}</span>
+            </div>
+            <div className="row gap small">
+              <span className="mono muted">
+                {activeSession.harness}
+                {activeSession.model ? ` · ${activeSession.model}` : ""}
+              </span>
+              <span className={`computer-status computer-status-${activeSession.status}`}>
+                {activeSession.status === "running" && <span className="spin" aria-hidden />}
+                {activeSession.status}
+              </span>
+              {activeSession.status === "running" && (
+                <button type="button" className="ghost small" onClick={() => void stopSession()}>
+                  <Square size={11} /> Stop
+                </button>
+              )}
+            </div>
+          </div>
+
+          {activeSession.error && (
+            <div className="error-line small">{activeSession.error}</div>
+          )}
+
+          {activeSession.final_reply && (
+            <div className="computer-final-reply">
+              <div className="small muted">Main Agent report</div>
+              <pre className="computer-reply-text">{activeSession.final_reply}</pre>
+            </div>
+          )}
+
+          <div className="computer-agents-list">
+            {activeSession.agents.map((agent) => (
+              <div key={agent.id} className="computer-agent-row">
+                <div className="row between">
+                  <div className="row gap small">
+                    <span className="strong">{agent.name}</span>
+                    <span className="muted">{agent.role}</span>
+                    <span className="mono muted">
+                      {agent.harness}
+                      {agent.model ? ` · ${agent.model}` : ""}
+                    </span>
+                  </div>
+                  <span className={`small computer-status computer-status-${agent.status}`}>
+                    {agent.status === "working" && <span className="spin" aria-hidden />}
+                    {agent.status}
+                  </span>
+                </div>
+                {agent.id !== "main" && (
+                  <div className="small muted">{agent.task}</div>
+                )}
+                {agent.activity.length > 0 && (
+                  <div className="computer-agent-activity small muted mono">
+                    {agent.activity.slice(-3).join("  ·  ")}
+                  </div>
+                )}
+                {agent.id !== "main" && agent.report && (
+                  <div className="computer-agent-report small">
+                    <span className="muted">Reported back to Main Agent: </span>
+                    <span>{agent.report}</span>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {sessions.length > 1 && (
+            <div className="computer-sessions-bar small">
+              <span className="muted">Recent:</span>
+              {sessions.slice(0, 6).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  className={s.id === activeSession.id ? "link strong" : "link muted"}
+                  onClick={() => void api.getComputerSession(s.id).then(setActiveSession, () => {})}
+                >
+                  {s.task.slice(0, 36)}
+                  {s.task.length > 36 ? "…" : ""}
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       <div className="computer-grid">
         <section className="computer-col">

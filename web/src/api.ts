@@ -1575,6 +1575,64 @@ export const api = {
     call<{ mime: string; data: string; info: string }>("POST", "/api/computer/screen", {}),
   computerAct: (body: Record<string, unknown>) =>
     call<{ ok: boolean; result: string }>("POST", "/api/computer/act", body),
+  computerSessions: () =>
+    call<{
+      sessions: {
+        id: string;
+        task: string;
+        harness: string;
+        model: string | null;
+        status: string;
+        created_at: number;
+        agent_count: number;
+      }[];
+    }>("GET", "/api/computer/sessions"),
+  startComputerSession: (body: { task: string; harness?: string; model?: string }) =>
+    call<{
+      id: string;
+      task: string;
+      harness: string;
+      model: string | null;
+      status: string;
+      created_at: number;
+      agents: {
+        id: string;
+        name: string;
+        role: string;
+        task: string;
+        harness: string;
+        model: string | null;
+        status: string;
+        activity: string[];
+        report: string;
+      }[];
+      final_reply: string;
+      error: string | null;
+    }>("POST", "/api/computer/sessions", body),
+  getComputerSession: (id: string) =>
+    call<{
+      id: string;
+      task: string;
+      harness: string;
+      model: string | null;
+      status: string;
+      created_at: number;
+      agents: {
+        id: string;
+        name: string;
+        role: string;
+        task: string;
+        harness: string;
+        model: string | null;
+        status: string;
+        activity: string[];
+        report: string;
+      }[];
+      final_reply: string;
+      error: string | null;
+    }>("GET", `/api/computer/sessions/${enc(id)}`),
+  cancelComputerSession: (id: string) =>
+    call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
   installRuntime: (id: string) => call<SetupJob>("POST", `/api/setup/runtimes/${enc(id)}/install`, {}),
   job: (id: string) => call<SetupJob>("GET", `/api/setup/jobs/${enc(id)}`),

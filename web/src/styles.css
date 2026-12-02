@@ -9869,3 +9869,74 @@ button.panel-tab-name:hover:not(:disabled) {
   font-size: inherit;
   max-width: 260px;
 }
+
+.computer-team-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.computer-team-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.computer-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.computer-status-done,
+.computer-status-reported {
+  color: var(--ink);
+}
+.computer-final-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.computer-reply-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+}
+.computer-agents-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.computer-agent-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+}
+.computer-agent-activity {
+  opacity: 0.78;
+}
+.computer-agent-report {
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink);
+}
+.computer-sessions-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}

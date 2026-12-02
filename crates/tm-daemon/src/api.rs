@@ -340,6 +340,8 @@ pub(crate) struct App {
     network: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     /// Force offline mode on runs started by this server.
     offline: bool,
+    /// Standalone Computer Team sessions (Main Agent + specialist subagents).
+    pub(crate) computer_team: Arc<crate::computer_team::ComputerTeamManager>,
 }
 
 type IdempotencyEntry = (Instant, StatusCode, Vec<u8>);
@@ -447,6 +449,7 @@ impl Server {
             router: std::sync::OnceLock::new(),
             network: Mutex::new(None),
             offline: options.offline,
+            computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
         });
         app.close_interrupted_reviews();
         // H3: runs whose agents the last daemon handed to this one go on at once.
@@ -597,6 +600,9 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/toggle", post(ops::computer_toggle))
         .route("/api/computer/screen", post(ops::computer_screen))
         .route("/api/computer/act", post(ops::computer_act))
+        .route("/api/computer/sessions", get(ops::list_computer_sessions).post(ops::start_computer_session))
+        .route("/api/computer/sessions/{id}", get(ops::get_computer_session))
+        .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))
         .route("/api/egress", get(ops::egress_log))
         .route("/api/gc", post(ops::run_gc))
         .route("/api/runners", get(ops::list_runners).post(ops::upsert_runner))

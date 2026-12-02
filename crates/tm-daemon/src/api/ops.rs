@@ -333,6 +333,77 @@ pub(super) async fn computer_act(
     ok(json!({ "ok": true, "result": result }))
 }
 
+#[derive(Deserialize)]
+pub(super) struct StartComputerSessionBody {
+    task: String,
+    harness: Option<String>,
+    model: Option<String>,
+}
+
+pub(super) async fn list_computer_sessions(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "sessions": app.computer_team.list() }))
+}
+
+pub(super) async fn start_computer_session(
+    State(app): State<Arc<App>>,
+    Json(body): Json<StartComputerSessionBody>,
+) -> Reply {
+    let task = body.task.trim().to_string();
+    if task.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`task` is required"));
+    }
+    let harness = body
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+            let w = settings.roles.get("worker").trim();
+            let m = settings.roles.get("master").trim();
+            if !w.is_empty() {
+                w.to_string()
+            } else if !m.is_empty() {
+                m.to_string()
+            } else {
+                "claude".to_string()
+            }
+        });
+    let model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let session = app
+        .computer_team
+        .start(task, harness, model, app.project(), app.live.clone(), app.records())
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(session))
+}
+
+pub(super) async fn get_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let session = app
+        .computer_team
+        .get(&id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
+    ok(json!(session))
+}
+
+pub(super) async fn cancel_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    if !app.computer_team.cancel(&id) {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")));
+    }
+    ok(json!({ "ok": true }))
+}
+
 // --- Notifications (Item 4.5) ---
 
 pub(super) async fn get_notifications(State(app): State<Arc<App>>) -> Reply {

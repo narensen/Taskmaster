@@ -26,6 +26,7 @@ import {
   MousePointer2,
   PanelLeft,
   PanelRight,
+  Paperclip,
   Play,
   Power,
   RefreshCw,
@@ -39,11 +40,13 @@ import {
   api,
   type ComputerSession,
   type ComputerSessionSummary,
+  type DocArtifact,
   type ProviderStatus,
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
 import { BotMarkdown } from "../components/BotMarkdown";
 import { ComputerLogsPanel } from "../components/ComputerLogsPanel";
+import { DocPreviewCard } from "../components/DocPreviewCard";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
@@ -58,9 +61,9 @@ const QUICK_APPS = [
 ];
 
 const QUICK_TASKS = [
+  "Create a 6-slide presentation on how lo-fi beats help deep study with charts & tips",
+  "Write an executive Word doc (.docx) summarizing our Q3 roadmap with a table",
   "Open Chrome and search YouTube for relaxing lo-fi beats",
-  "Switch to Chrome, inspect the open tab, and summarize every section",
-  "Focus Cursor and tell me what file is currently open",
   "Take a screenshot and list what windows are visible on my desktop",
 ];
 
@@ -163,6 +166,9 @@ export function Computer() {
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"screen" | "logs">("screen");
+  const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
+  const [uploadingFile, setUploadingFile] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const initialLoaded = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -504,6 +510,44 @@ export function Computer() {
     await act({ action: "click", x, y, wait_after: 0.4, capture_after: true }, `Clicked (${x}, ${y})`);
   };
 
+  const uploadFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    setUploadingFile(true);
+    setError(null);
+    try {
+      for (const file of files) {
+        if (file.size > 25 * 1024 * 1024) {
+          toast("File too large", `${file.name} exceeds 25 MB limit`);
+          continue;
+        }
+        const b64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const raw = String(reader.result ?? "");
+            const comma = raw.indexOf(",");
+            resolve(comma >= 0 ? raw.slice(comma + 1) : raw);
+          };
+          reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+          reader.readAsDataURL(file);
+        });
+        const uploaded = await api.uploadComputerFile({ name: file.name, data_base64: b64 });
+        setAttachedDocs((prev) => [...prev.filter((d) => d.id !== uploaded.id), uploaded]);
+        toast(
+          `Attached ${uploaded.filename}`,
+          uploaded.page_count > 0
+            ? `${uploaded.page_count} ${uploaded.kind === "pptx" ? "slides" : "pages"} indexed`
+            : "Ready to inspect & edit",
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploadingFile(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
   const sendPrompt = async (promptText: string, parentOverride?: string | null) => {
     const prompt = promptText.trim();
     if (!prompt || launching || inSandbox) return;
@@ -518,11 +562,13 @@ export function Computer() {
       const model = selectedModel || undefined;
       const parentId =
         parentOverride !== undefined ? (parentOverride ?? undefined) : activeSession?.id;
+      const attachmentIds = attachedDocs.map((d) => d.id);
       const started = await api.startComputerSession({
         task: prompt,
         harness,
         model,
         parent_session_id: parentId,
+        attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
       });
       setTurns((prev) => {
         if (!parentId) {
@@ -532,6 +578,7 @@ export function Computer() {
         return [...prev, started];
       });
       setDraft("");
+      setAttachedDocs([]);
       loadSessions();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -615,7 +662,52 @@ export function Computer() {
   };
 
   const composerElement = (
-    <form className="comp-composer" onSubmit={onComposerSubmit}>
+    <form
+      className="comp-composer"
+      onSubmit={onComposerSubmit}
+      onDragOver={(e) => {
+        e.preventDefault();
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        if (e.dataTransfer?.files?.length) {
+          void uploadFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pptx,.docx,.pdf,.xlsx,.csv,.md,.txt"
+        multiple
+        style={{ display: "none" }}
+        onChange={(e) => {
+          if (e.target.files?.length) void uploadFiles(e.target.files);
+        }}
+      />
+      {attachedDocs.length > 0 && (
+        <div className="comp-attach-row">
+          {attachedDocs.map((doc) => (
+            <span key={doc.id} className="comp-attach-chip mono">
+              <FileText size={11} aria-hidden />
+              <span className="clip">{doc.filename}</span>
+              {doc.page_count > 0 && (
+                <span className="muted">
+                  · {doc.page_count} {doc.kind === "pptx" ? "slides" : "pages"}
+                </span>
+              )}
+              <button
+                type="button"
+                className="comp-attach-rm"
+                onClick={() => setAttachedDocs((prev) => prev.filter((d) => d.id !== doc.id))}
+                aria-label={`Remove ${doc.filename}`}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       <textarea
         ref={textareaRef}
         className="comp-composer-input"
@@ -624,9 +716,11 @@ export function Computer() {
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={onComposerKeyDown}
         placeholder={
-          turns.length > 0
-            ? "Reply to continue from your current screen…"
-            : "Ask Taskmaster to do anything on your computer…"
+          attachedDocs.length > 0
+            ? "Describe how to edit or reformat the attached file(s)…"
+            : turns.length > 0
+              ? "Reply to continue, refine a slide/doc, or upload a template…"
+              : "Ask Taskmaster to create a presentation, edit a doc, or control your computer…"
         }
         aria-label="Computer message"
         disabled={launching}
@@ -669,6 +763,16 @@ export function Computer() {
               )}
             </>
           )}
+          <button
+            type="button"
+            className="comp-icon-btn"
+            disabled={uploadingFile || launching}
+            onClick={() => fileInputRef.current?.click()}
+            title="Upload .pptx, .docx, .pdf, or template to inspect & edit"
+            aria-label="Attach file"
+          >
+            <Paperclip size={14} />
+          </button>
           <button
             type="button"
             className="comp-icon-btn"
@@ -984,6 +1088,16 @@ export function Computer() {
                       {/* User Bubble */}
                       <div className="comp-msg-user-row">
                         <div className="comp-msg-user">
+                          {turn.attachments && turn.attachments.length > 0 && (
+                            <div className="comp-user-attaches">
+                              {turn.attachments.map((att) => (
+                                <span key={att.id} className="comp-user-attach-pill mono">
+                                  <FileText size={11} aria-hidden />
+                                  <span>{att.filename}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           <div className="comp-msg-user-text">{turn.task}</div>
                         </div>
                       </div>
@@ -1121,6 +1235,15 @@ export function Computer() {
                                 </button>
                               </div>
                             </form>
+                          )}
+
+                          {/* Generated / edited documents & slide decks inline preview */}
+                          {turn.artifacts && turn.artifacts.length > 0 && (
+                            <div className="comp-doc-stack">
+                              {turn.artifacts.map((art) => (
+                                <DocPreviewCard key={art.id} artifact={art} />
+                              ))}
+                            </div>
                           )}
 
                           {/* Final bot message */}

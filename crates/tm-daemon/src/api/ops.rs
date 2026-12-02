@@ -348,6 +348,8 @@ pub(super) struct StartComputerSessionBody {
     harness: Option<String>,
     model: Option<String>,
     parent_session_id: Option<String>,
+    #[serde(default)]
+    attachments: Vec<String>,
 }
 
 pub(super) async fn list_computer_sessions(State(app): State<Arc<App>>) -> Reply {
@@ -399,7 +401,16 @@ pub(super) async fn start_computer_session(
         .map(str::to_string);
     let session = app
         .computer_team
-        .start(task, harness, model, parent_session_id, app.project(), app.live.clone(), app.records())
+        .start(
+            task,
+            harness,
+            model,
+            parent_session_id,
+            body.attachments,
+            app.project(),
+            app.live.clone(),
+            app.records(),
+        )
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     ok(json!(session))
 }
@@ -548,6 +559,112 @@ pub(super) async fn clear_computer_logs() -> Reply {
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     ok(json!({ "ok": true }))
+}
+
+// --- Computer Document & Presentation Studio ---
+
+#[derive(Deserialize)]
+pub(super) struct UploadComputerFileBody {
+    name: String,
+    data_base64: String,
+}
+
+pub(super) async fn upload_computer_file(
+    Json(body): Json<UploadComputerFileBody>,
+) -> Reply {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`name` is required"));
+    }
+    let data = body.data_base64;
+    let artifact = tokio::task::spawn_blocking(move || crate::doc_tools::save_uploaded_file(&name, &data))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(artifact))
+}
+
+pub(super) async fn list_computer_docs() -> Reply {
+    let docs = tokio::task::spawn_blocking(|| crate::doc_tools::list_artifacts(60))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    ok(json!({ "docs": docs }))
+}
+
+pub(super) async fn get_computer_doc(UrlPath(id): UrlPath<String>) -> Reply {
+    let art = tokio::task::spawn_blocking(move || crate::doc_tools::get_artifact(&id))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "unknown computer document"))?;
+    ok(json!(art))
+}
+
+pub(super) async fn open_computer_doc(UrlPath(id): UrlPath<String>) -> Reply {
+    let opened = tokio::task::spawn_blocking(move || crate::doc_tools::open_artifact_locally(&id))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "path": opened }))
+}
+
+fn authorize_doc_asset(
+    app: &App,
+    headers: &axum::http::HeaderMap,
+    query: &std::collections::HashMap<String, String>,
+) -> Result<(), super::ApiError> {
+    let tok = super::bearer(headers).or_else(|| query.get("token").map(String::as_str));
+    match tok.and_then(|t| app.auth.identify(t)) {
+        Some(p) if p.is_agent() => Err(fail(StatusCode::FORBIDDEN, "an agent token works only on /mcp")),
+        Some(_) => Ok(()),
+        None => Err(fail(StatusCode::UNAUTHORIZED, "a token is required")),
+    }
+}
+
+pub(super) async fn computer_doc_page(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    UrlPath((id, page)): UrlPath<(String, usize)>,
+) -> Reply {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+
+    authorize_doc_asset(&app, &headers, &query)?;
+    let bytes = tokio::task::spawn_blocking(move || crate::doc_tools::read_artifact_page_png(&id, page))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    let mut res = bytes.into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    Ok(res)
+}
+
+pub(super) async fn download_computer_doc(
+    State(app): State<Arc<App>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+
+    authorize_doc_asset(&app, &headers, &query)?;
+    let (art, bytes) = tokio::task::spawn_blocking(move || crate::doc_tools::read_artifact_file(&id))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    let ct = crate::doc_tools::content_type_for(&art.filename);
+    let safe_disp = format!("attachment; filename=\"{}\"", art.filename.replace('"', ""));
+    let mut res = bytes.into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    if let Ok(hv) = HeaderValue::from_str(&safe_disp) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, hv);
+    }
+    Ok(res)
 }
 
 // --- Notifications (Item 4.5) ---

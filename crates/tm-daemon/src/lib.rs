@@ -29,6 +29,7 @@ pub mod computer_team;
 pub mod computer_use;
 pub mod desktop_overlay;
 pub mod dev_tools;
+pub mod doc_tools;
 mod checker;
 mod code;
 mod checks;

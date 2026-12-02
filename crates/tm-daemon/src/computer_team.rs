@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::computer_use::ComputerTools;
+use crate::doc_tools::{DocArtifact, DocTools};
 use crate::live::Live;
 use crate::reply;
 use crate::settings::Settings;
@@ -153,6 +154,10 @@ pub struct ComputerSession {
     pub limit: Option<ComputerLimit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<ComputerVerification>,
+    #[serde(default)]
+    pub attachments: Vec<DocArtifact>,
+    #[serde(default)]
+    pub artifacts: Vec<DocArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -517,6 +522,14 @@ impl ComputerTeamManager {
         });
     }
 
+    fn attach_artifact(&self, session_id: &str, art: DocArtifact) {
+        self.update_session(session_id, |s| {
+            s.artifacts.retain(|existing| existing.id != art.id);
+            s.artifacts.push(art);
+        });
+        self.persist_history();
+    }
+
     fn build_history_context(&self, parent_session_id: Option<&str>, current_id: &str) -> String {
         let order = self.order.lock().unwrap().clone();
         let sessions = self.sessions.lock().unwrap();
@@ -531,6 +544,28 @@ impl ComputerTeamManager {
                 lines.push("- Actions already performed on this computer:".into());
                 for st in prev.steps.iter().rev().take(12).rev() {
                     lines.push(format!("  {}. [{}] {}: {}", st.seq, st.agent, st.tool, st.summary));
+                }
+            }
+            if !prev.artifacts.is_empty() {
+                lines.push("- Documents/presentations already generated in this thread (pass `doc_id` to `doc_inspect`, `doc_edit_pptx`, or `doc_edit_docx`):".into());
+                for art in &prev.artifacts {
+                    lines.push(format!(
+                        "  • doc_id=`{}` file=`{}` kind={} pages={} path=`{}`",
+                        art.id,
+                        art.filename,
+                        art.kind,
+                        art.page_count,
+                        art.desktop_path.as_deref().unwrap_or(&art.path)
+                    ));
+                }
+            }
+            if !prev.attachments.is_empty() {
+                lines.push("- Files uploaded earlier in this thread:".into());
+                for att in &prev.attachments {
+                    lines.push(format!(
+                        "  • doc_id=`{}` file=`{}` kind={} pages={}",
+                        att.id, att.filename, att.kind, att.page_count
+                    ));
                 }
             }
             if !prev.final_reply.is_empty() {
@@ -578,12 +613,17 @@ impl ComputerTeamManager {
         harness_id: String,
         model: Option<String>,
         parent_session_id: Option<String>,
+        attachment_ids: Vec<String>,
         project: PathBuf,
         live: Arc<Live>,
         records: Records,
     ) -> Result<ComputerSession> {
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
+        let attachments: Vec<DocArtifact> = attachment_ids
+            .iter()
+            .filter_map(|aid| crate::doc_tools::get_artifact(aid))
+            .collect();
         let id = format!("comp-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
         let now = unix_now();
         let session = ComputerSession {
@@ -612,6 +652,8 @@ impl ComputerTeamManager {
             error: None,
             limit: None,
             verification: None,
+            attachments: attachments.clone(),
+            artifacts: Vec::new(),
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -652,7 +694,7 @@ impl ComputerTeamManager {
         }
         let join = tokio::spawn(async move {
             if let Err(err) = mgr
-                .drive_session(&run_id, task, history_ctx, harness, model, project, live, records)
+                .drive_session(&run_id, task, history_ctx, attachments, harness, model, project, live, records)
                 .await
             {
                 let msg = format!("{err:#}");
@@ -683,6 +725,7 @@ impl ComputerTeamManager {
         session_id: &str,
         task: String,
         history_ctx: String,
+        attachments: Vec<DocArtifact>,
         harness: Arc<dyn Harness>,
         model: Option<String>,
         project: PathBuf,
@@ -739,6 +782,11 @@ impl ComputerTeamManager {
             records.clone(),
         );
         let computer_tools = ComputerTools::new(settings.computer_use, live.clone());
+        let doc_mgr = Arc::clone(self);
+        let doc_sid = session_id.to_string();
+        let doc_tools = DocTools::new(Some(Arc::new(move |art| {
+            doc_mgr.attach_artifact(&doc_sid, art);
+        })));
         let team_tools = Arc::new(TeamTools {
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
@@ -751,7 +799,7 @@ impl ComputerTeamManager {
             log_tracker: Arc::clone(&log_tracker),
         });
 
-        let extensions: Vec<Arc<dyn Extension>> = vec![web_tools, computer_tools, team_tools];
+        let extensions: Vec<Arc<dyn Extension>> = vec![web_tools, computer_tools, doc_tools, team_tools];
         mcp.extend(Arc::new(crate::code::Extensions(extensions)));
 
         let served = mcp.clone();
@@ -772,10 +820,28 @@ impl ComputerTeamManager {
         } else {
             String::new()
         };
+        let attachments_block = if attachments.is_empty() {
+            String::new()
+        } else {
+            let mut lines = vec!["\n\nUPLOADED FILES ATTACHED TO THIS REQUEST (inspect with `doc_inspect(doc_id=...)` before editing!):".to_string()];
+            for att in &attachments {
+                lines.push(format!(
+                    "- doc_id=`{}` | filename=`{}` | kind=`{}` | pages={} | path=`{}`",
+                    att.id, att.filename, att.kind, att.page_count, att.path
+                ));
+            }
+            lines.join("\n")
+        };
         let brief = format!(
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
-             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}\n\n\
+             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{attachments_block}\n\n\
              Available tools:\n\
+             - **Document & Presentation Studio (USE THESE FOR ALL PPTX / DOCX CREATION & EDITING — NEVER click LibreOffice GUI to make decks/docs!):**\n\
+               • `doc_create_pptx(title, theme, slides, filename?)`: generates a designer-grade 16:9 PowerPoint (`.pptx`) with curated themes (`lofi`, `midnight`, `editorial`, `forest`, `minimal`, `corporate`, or custom hex colors), 10 visual layouts (`hero`, `stats`, `cards`, `two_column`, `chart`, `table`, `timeline`, `bullets`, `quote`, `closing`), embedded high-DPI matplotlib charts (`bar`, `hbar`, `line`, `pie`, `donut`), automatic LibreOffice slide preview rendering, and an interactive inline preview & download card shown directly to the user!\n\
+               • `doc_create_docx(title, theme, sections, subtitle?, kicker?, meta?, filename?)`: generates an executive-grade Word doc (`.docx`) with callout boxes, KPI strips, styled tables, embedded charts, running headers/page numbers, and inline page previews!\n\
+               • `doc_inspect(doc_id? | path?)`: inspects any uploaded or local `.pptx`, `.docx`, `.pdf`, `.xlsx`, `.md`, or `.txt` to read exact slide/shape indices, styles, theme colors, tables, and text.\n\
+               • `doc_edit_pptx(doc_id? | source_path?, operations, filename?)`: edits an uploaded or existing `.pptx` while preserving its exact Slide Master, theme colors, fonts, logos, and formatting (`replace_text`, `set_shape_text`, `update_table_cell`, `duplicate_slide`, `add_slide_from_layout`, `add_styled_slide`, `delete_slide`, `set_notes`).\n\
+               • `doc_edit_docx(doc_id? | source_path?, operations, filename?)`: edits an uploaded or existing `.docx` while preserving its exact styles, margins, headers/footers, and run formatting (`replace_text`, `update_paragraph`, `insert_paragraph`, `delete_paragraph`, `update_table_cell`, `add_table_row`, `append_section`).\n\
              - `computer_screen`: capture the desktop screen overlaid with a **normalized 0–1000 coordinate grid** (`(0,0)` top-left, `(500,500)` center, `(999,999)` bottom-right) PLUS a `Visible UI elements` text map with exact `0–1000` click coordinates. Use SPARINGLY.\n\
              - `computer_act`: physically drive the desktop using **normalized 0–1000 coordinates** (automatically scaled to the real monitor pixels):\n\
                • `switch_app(app, maximize=true, wait_after=0.8, capture_after=true)`: BEST WAY to focus/unminimize/open ANY app (e.g. `chrome`, `cursor`, `code`, `firefox`, `files`, `terminal`)! Presses the Windows/Super key, searches the app, focuses it cleanly, and maximizes it (`Super+Up`) so it is NEVER minimized or misaligned.\n\
@@ -792,7 +858,8 @@ impl ComputerTeamManager {
              4. INSTANT SPEED — USE `Enter`/`Esc`, RECALL SEEN BUTTONS, & BATCH: Every `computer_screen` or `capture_after: true` reply ALREADY includes a `Visible UI elements` text map with exact `0–1000` coordinates for every visible label! Read that map FIRST and click those exact coordinates (or `click_text`) — NEVER guess by eye, and DO NOT waste a turn calling `read_file` on the saved screenshot when the element is already in `Visible UI elements`. \n\
                 • **Prefer keyboard (`Enter` & `Esc`) when faster:** After typing in a search box, URL bar, login form, or chat composer, pass `press_enter: true` on `type` (or `press('Enter')`, or `press('Ctrl+Enter')` if `Enter` adds a newline) to submit/send immediately instead of taking another screenshot to hunt for a Send/Search button! Use `press('Esc')` to instantly dismiss popups, modals, dropdowns, cookie banners, or overlays instead of hunting for a tiny `×` button.\n\
                 • **Recall already-seen button coordinates:** If you ALREADY saw where a button (e.g. `Send`, `Post`, `Search`, `Next`) sits in an earlier screenshot or `Visible UI elements` map and the page layout has not changed, reuse those exact `0–1000` coordinates directly (e.g. chain `[click(input), type('...'), click(send_x, send_y)]` or `[click(input), type('...', press_enter=true)]` in ONE `batch` with `capture_after: true`) — do NOT waste an extra screenshot just to re-locate a button you already know! For unlabeled icons you haven't seen yet, inspect the screenshot and pass `box: [left, top, right, bottom]`.\n\
-             5. STRICT ANTI-LYING & MANDATORY VISUAL PROOF: You are STRICTLY FORBIDDEN from claiming you sent a message, submitted a form, or completed a task unless you BOTH (a) executed the final action (`type(..., press_enter=true)` / `press('Enter')` / `click_text('Send')` / clicking the recalled Send button), AND (b) captured a post-action screenshot (`capture_after: true` or `computer_screen`) and VISUALLY CONFIRMED the completed result on screen (e.g. seeing your sent message inside the conversation history, NOT just in the draft input or inbox list). When examining multi-page docs/PDFs, scroll through every relevant page and cite concrete details you saw. If anything stopped you before completion, report honestly what is currently on screen and why — NEVER pretend it succeeded.{history_block}\n\n\
+             5. STRICT ANTI-LYING & MANDATORY VISUAL PROOF: You are STRICTLY FORBIDDEN from claiming you sent a message, submitted a form, or completed a task unless you BOTH (a) executed the final action (`type(..., press_enter=true)` / `press('Enter')` / `click_text('Send')` / clicking the recalled Send button), AND (b) captured a post-action screenshot (`capture_after: true` or `computer_screen`) and VISUALLY CONFIRMED the completed result on screen (e.g. seeing your sent message inside the conversation history, NOT just in the draft input or inbox list). When examining multi-page docs/PDFs, scroll through every relevant page and cite concrete details you saw. If anything stopped you before completion, report honestly what is currently on screen and why — NEVER pretend it succeeded.\n\
+             6. DESIGNING GREAT PRESENTATIONS & DOCUMENTS: When creating a `.pptx`, ALWAYS vary layouts across slides (e.g. `hero` -> `stats` -> `chart` -> `cards` or `two_column` -> `timeline` or `table` -> `closing`) so NO two consecutive slides repeat the same layout! Include real structured data (charts, KPI metrics, comparison cards, tables) and pick a cohesive theme matching the topic (e.g. `lofi` for chill/music/study, `midnight` for tech/AI, `editorial` for essays/culture, `forest` for nature/wellness, `corporate` for business). When editing an uploaded `.pptx` or `.docx`, ALWAYS call `doc_inspect` first and use `doc_edit_pptx` / `doc_edit_docx` so you preserve the user's original template, fonts, logos, and formatting. Always state the saved file path (`~/Documents/Taskmaster/...`) and remind the user they can preview every slide/page or download it right in the card above.{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -1383,6 +1450,20 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
         let reason = input.get("reason").and_then(Value::as_str).unwrap_or("");
         return format!("human({cat}): {reason}");
     }
+    if matches!(
+        stripped,
+        "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx" | "doc_inspect"
+    ) {
+        let label = input
+            .get("filename")
+            .or_else(|| input.get("title"))
+            .or_else(|| input.get("doc_id"))
+            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .map(|s| format!(" \"{s}\""))
+            .unwrap_or_default();
+        return format!("{stripped}{label}");
+    }
     stripped.to_string()
 }
 
@@ -1405,6 +1486,13 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
     for (idx, st) in steps.iter().enumerate() {
         let tool = normalize_tool_name(&st.tool);
         if tool == "computer_screen" {
+            last_screen_idx = Some(idx);
+            continue;
+        }
+        if matches!(tool, "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx") {
+            action_count += 1;
+            mutating_actions += 1;
+            last_mut_idx = Some(idx);
             last_screen_idx = Some(idx);
             continue;
         }

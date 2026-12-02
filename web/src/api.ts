@@ -1576,8 +1576,24 @@ export const api = {
     call<{ ok: boolean }>("DELETE", "/api/computer/sessions"),
   deleteComputerSession: (id: string) =>
     call<{ ok: boolean; deleted: number }>("DELETE", `/api/computer/sessions/${enc(id)}`),
-  startComputerSession: (body: { task: string; harness?: string; model?: string; parent_session_id?: string }) =>
-    call<ComputerSession>("POST", "/api/computer/sessions", body),
+  startComputerSession: (body: {
+    task: string;
+    harness?: string;
+    model?: string;
+    parent_session_id?: string;
+    attachments?: string[];
+  }) => call<ComputerSession>("POST", "/api/computer/sessions", body),
+  uploadComputerFile: (body: { name: string; data_base64: string }) =>
+    call<DocArtifact>("POST", "/api/computer/files", body),
+  computerDocs: () => call<{ docs: DocArtifact[] }>("GET", "/api/computer/docs"),
+  openComputerDoc: (id: string) =>
+    call<{ ok: boolean; path: string }>("POST", `/api/computer/docs/${enc(id)}/open`, {}),
+  computerDocAssetUrl: (relPath: string) => {
+    const t = token();
+    const base = `${server()}${relPath.startsWith("/") ? relPath : `/${relPath}`}`;
+    if (!t) return base;
+    return `${base}${base.includes("?") ? "&" : "?"}token=${enc(t)}`;
+  },
   getComputerSession: (id: string) =>
     call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`),
   resumeComputerSession: (id: string, note?: string) =>
@@ -2086,6 +2102,23 @@ export interface ComputerSession {
   error: string | null;
   limit?: ComputerLimit | null;
   verification?: ComputerVerification | null;
+  attachments?: DocArtifact[];
+  artifacts?: DocArtifact[];
+}
+
+export interface DocArtifact {
+  id: string;
+  filename: string;
+  kind: "pptx" | "docx" | "pdf" | "xlsx" | "text" | "file" | string;
+  title: string;
+  path: string;
+  desktop_path?: string | null;
+  size_bytes: number;
+  page_count: number;
+  source: "generated" | "edited" | "uploaded" | string;
+  created_at: number;
+  preview_urls: string[];
+  download_url: string;
 }
 
 export interface ComputerStepLog {

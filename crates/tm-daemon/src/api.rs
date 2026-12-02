@@ -620,6 +620,14 @@ fn router(app: Arc<App>) -> Router {
             get(ops::get_computer_logs).delete(ops::clear_computer_logs),
         )
         .route("/api/computer/logs/export", get(ops::export_computer_logs))
+        .route(
+            "/api/computer/files",
+            post(ops::upload_computer_file)
+                .layer(axum::extract::DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route("/api/computer/docs", get(ops::list_computer_docs))
+        .route("/api/computer/docs/{id}", get(ops::get_computer_doc))
+        .route("/api/computer/docs/{id}/open", post(ops::open_computer_doc))
         .route("/api/egress", get(ops::egress_log))
         .route("/api/gc", post(ops::run_gc))
         .route("/api/runners", get(ops::list_runners).post(ops::upsert_runner))
@@ -670,6 +678,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/preview/proxy/{*path}", get(desk::preview_proxy_path))
         .route("/api/setup/jobs/{id}/stream", get(setup::stream_job))
         .route("/api/terminals/{id}/stream", get(terms::stream))
+        .route("/api/computer/docs/{id}/pages/{page}", get(ops::computer_doc_page))
+        .route("/api/computer/docs/{id}/download", get(ops::download_computer_doc))
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
         .route("/skill.md", get(connect::skill))

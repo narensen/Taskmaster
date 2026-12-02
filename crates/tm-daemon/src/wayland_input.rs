@@ -268,9 +268,9 @@ def handle(req):
         clicks = max(1, min(3, int(req.get('clicks', 1))))
         for _ in range(clicks):
             rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(1))
-            time.sleep(0.025)
+            time.sleep(0.045)
             rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(0))
-            time.sleep(0.04)
+            time.sleep(0.05)
         return {'ok': True, 'result': f'clicked {btn_name} x{clicks} at ({int(cur_x)}, {int(cur_y)}) via Wayland RemoteDesktop'}
     if cmd == 'drag':
         sx, sy = scale_xy(req['x'], req['y'], sw, sh)

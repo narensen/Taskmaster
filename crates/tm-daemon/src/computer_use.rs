@@ -661,7 +661,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         std::thread::sleep(std::time::Duration::from_secs_f64(secs));
         return Ok(format!("waited {secs:.1}s"));
     }
-    if matches!(action, "move" | "click" | "drag")
+    if matches!(action, "move" | "click" | "drag" | "scroll")
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
     {
         crate::desktop_overlay::show_cursor(x, y, action == "click");

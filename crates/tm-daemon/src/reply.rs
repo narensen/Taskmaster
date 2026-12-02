@@ -1388,9 +1388,15 @@ fn auth_failure(text: &str) -> bool {
         "not logged in",
         "not signed in",
         "sign in to",
+        "sign in again",
+        "auth login",
+        "failed to authenticate",
+        "login reached its time limit",
         "session expired",
         "auth expired",
         "authentication expired",
+        "oauth token expired",
+        "token has expired",
         "invalid api key",
         "invalid_api_key",
         "authentication_error",
@@ -1534,6 +1540,10 @@ mod tests {
         let hit = limit_of("Please run /login. Your session expired.").unwrap();
         assert_eq!(hit.kind, LimitKind::Auth);
         assert_eq!(ReportedLimit::new("claude", "Reviewer", hit).sentence(), "Claude needs a sign-in (Reviewer).");
+
+        let claude_oauth = "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs";
+        let hit = limit_of(claude_oauth).unwrap();
+        assert_eq!(hit.kind, LimitKind::Auth);
 
         // Recorded from Grok Build when its prepaid balance ran out, as the ACP error arrives.
         let grok = r#"`session/prompt` failed: {"code":-32603,"message":"API error (status 402 Payment Required): Grok Build usage balance exhausted","data":null}"#;

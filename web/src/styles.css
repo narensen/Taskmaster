@@ -9843,3 +9843,29 @@ button.panel-tab-name:hover:not(:disabled) {
   cursor: crosshair;
   display: block;
 }
+
+.computer-task-form {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.computer-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.computer-model-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.computer-model-row select {
+  background: transparent;
+  color: var(--ink);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 2px 4px;
+  font-size: inherit;
+  max-width: 260px;
+}

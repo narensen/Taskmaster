@@ -4703,6 +4703,10 @@ impl Driver {
                 )));
             }
             let ok = products.iter().all(|(_, p)| p.answer.ok);
+            if ok && page == "computer" {
+                eprintln!("taskmaster: {page} finished its computer task with no repository edits; counting it as done");
+                return Ok(WorkerOutcome::Passed);
+            }
             let refused: Vec<String> = products.iter().flat_map(|(_, p)| p.answer.refused.iter().cloned()).collect();
             let run_code_tool = tm_harness::run_code_tool_name(self.harness_for(tier).id(), "dictionary");
             if let Some(redirect) = tm_harness::code_mode_redirect_message(&refused, &run_code_tool) {

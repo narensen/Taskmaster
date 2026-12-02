@@ -1,10 +1,10 @@
-import { useEffect, useState, type FormEvent, type MouseEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type MouseEvent } from "react";
 import { AppWindow, ArrowUp, Camera, ExternalLink, Monitor, RefreshCw } from "lucide-react";
 import { api } from "../api";
 import { toast } from "../overlay";
 import { navigate } from "../router";
 import { useProviders, useSettings } from "../query";
-import { startingChoice, suggestLineup, toRequest } from "../rolechoice";
+import { startingChoice, suggestLineup } from "../rolechoice";
 
 const QUICK_APPS = [
   { id: "cursor", label: "Cursor" },
@@ -32,6 +32,45 @@ export function Computer() {
   const [taskPrompt, setTaskPrompt] = useState("");
   const [launching, setLaunching] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState("");
+  const [selectedModel, setSelectedModel] = useState("");
+
+  const installedProviders = useMemo(
+    () => (providers.data ?? []).filter((p) => p.installed),
+    [providers.data],
+  );
+
+  useEffect(() => {
+    if (selectedProvider || installedProviders.length === 0) return;
+    const saved = startingChoice(settings.data);
+    const suggested = suggestLineup(installedProviders);
+    const initial =
+      saved.worker ?? saved.master ?? suggested?.worker.pick ?? suggested?.master.pick ?? null;
+    const picked =
+      (initial?.harness && installedProviders.find((p) => p.id === initial.harness)) ||
+      installedProviders[0];
+    if (picked) {
+      setSelectedProvider(picked.id);
+      const defModel =
+        (initial?.harness === picked.id && initial.model) ||
+        picked.models.find((m) => m.default)?.id ||
+        picked.models[0]?.id ||
+        "";
+      setSelectedModel(defModel);
+    }
+  }, [installedProviders, settings.data, selectedProvider]);
+
+  const activeProvider = useMemo(
+    () => installedProviders.find((p) => p.id === selectedProvider) ?? null,
+    [installedProviders, selectedProvider],
+  );
+
+  const onProviderChange = (nextId: string) => {
+    setSelectedProvider(nextId);
+    const p = installedProviders.find((item) => item.id === nextId);
+    const defModel = p?.models.find((m) => m.default)?.id || p?.models[0]?.id || "";
+    setSelectedModel(defModel);
+  };
 
   const loadStatus = () => {
     void api.computerStatus().then(setCaps, (err) => setError(err instanceof Error ? err.message : String(err)));
@@ -126,18 +165,14 @@ export function Computer() {
         const updated = await api.setComputerUse(true);
         setCaps(updated);
       }
-      let choice = startingChoice(settings.data);
-      const suggested = suggestLineup(providers.data ?? []);
-      if (suggested && (!choice.master?.harness || !choice.worker?.harness)) {
-        choice = {
-          master: choice.master ?? suggested.master.pick,
-          mid: choice.mid ?? suggested.mid.pick,
-          worker: choice.worker ?? suggested.worker.pick,
-          reviewer: choice.reviewer ?? suggested.checker.pick,
-          verifier: choice.verifier ?? suggested.checker.pick,
-        };
-      }
-      const { roles, models } = toRequest(choice);
+      const harness = selectedProvider || activeProvider?.id || "";
+      const model = selectedModel || "";
+      const roles = harness
+        ? { master: harness, mid: harness, worker: harness, reviewer: harness, verifier: harness }
+        : undefined;
+      const models = model
+        ? { master: model, mid: model, worker: model, reviewer: model, verifier: model }
+        : undefined;
       const started = await api.createRun({
         prompt: `Use the local computer tools (computer_screen, computer_act) to accomplish this task on the user's computer:\n\n${prompt}`,
         mode: "agent",
@@ -189,17 +224,48 @@ export function Computer() {
       )}
 
       <form className="computer-task-form" onSubmit={(e) => void runComputerTask(e)}>
-        <input
-          className="grow"
-          value={taskPrompt}
-          onChange={(e) => setTaskPrompt(e.target.value)}
-          placeholder="Tell Taskmaster what to do on your computer (e.g. open Chrome and search YouTube…)"
-          aria-label="Computer task"
-        />
-        <button type="submit" className="primary small" disabled={launching || !taskPrompt.trim()}>
-          {launching ? <span className="spin" aria-hidden /> : <ArrowUp size={14} />}
-          <span>Run on computer</span>
-        </button>
+        <div className="computer-task-row">
+          <input
+            className="grow"
+            value={taskPrompt}
+            onChange={(e) => setTaskPrompt(e.target.value)}
+            placeholder="Tell Taskmaster what to do on your computer (e.g. open Chrome and search YouTube…)"
+            aria-label="Computer task"
+          />
+          <button type="submit" className="primary small" disabled={launching || !taskPrompt.trim()}>
+            {launching ? <span className="spin" aria-hidden /> : <ArrowUp size={14} />}
+            <span>Run on computer</span>
+          </button>
+        </div>
+        {installedProviders.length > 0 && (
+          <div className="computer-model-row small">
+            <span className="muted">Model</span>
+            <select
+              aria-label="Computer agent provider"
+              value={selectedProvider}
+              onChange={(e) => onProviderChange(e.target.value)}
+            >
+              {installedProviders.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {activeProvider && activeProvider.models.length > 0 && (
+              <select
+                aria-label="Computer agent model"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+              >
+                {activeProvider.models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name || m.id}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+        )}
       </form>
 
       <div className="ask-ideas" aria-label="Computer task ideas">

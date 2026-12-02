@@ -129,10 +129,25 @@ fn headline(text: &str) -> String {
     line
 }
 
+/// Whether `prompt` is a local Computer Agent task launched from the Computer workspace.
+pub fn is_computer_task(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    trimmed.starts_with("Use the local computer tools")
+        || trimmed.starts_with("[computer]")
+}
+
+const COMPUTER_CONTEXT: &str = "You are Taskmaster's Computer Agent. You have local desktop control tools \
+ (`computer_screen`, `computer_act`) as well as web and browser tools (`web_search`, `web_fetch`, \
+ `browser_open`, `browser_snapshot`, `browser_act`, `browser_evaluate`). Use `computer_screen` to \
+ inspect the desktop and `computer_act` (`open_url`, `open_app`, `focus_window`, `click`, `type`, \
+ `key`, `scroll`, `windows`) to act on the user's computer. If desktop CLI tools are unavailable or \
+ the task is web-only (such as checking a GitHub profile or web page), you may also use `web_fetch`, \
+ `web_search`, or `browser_*` directly. Do NOT create or edit repository files unless the user \
+ explicitly asked to edit code. Report what you observed and accomplished clearly in your final reply.";
+
 /// The plan of a new run in Agent mode: one unit, owning the whole project, no planning call.
 /// `notes` are what the person queued for the master before it started.
 pub fn agent_plan(prompt: &str, notes: &[String], existing_files: usize) -> Plan {
-    let web = existing_files == 0 && looks_like_web(prompt);
     let mut brief = prompt.trim().to_string();
     if !notes.is_empty() {
         brief.push_str("\n\nNotes from the person running Taskmaster:\n");
@@ -140,6 +155,25 @@ pub fn agent_plan(prompt: &str, notes: &[String], existing_files: usize) -> Plan
             brief.push_str(&format!("- {}\n", note.trim()));
         }
     }
+    if is_computer_task(prompt) {
+        let label = prompt
+            .trim()
+            .strip_prefix("Use the local computer tools (computer_screen, computer_act) to accomplish this task on the user's computer:")
+            .or_else(|| prompt.trim().strip_prefix("[computer]"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(prompt);
+        return one_unit(Unit {
+            id: "computer".into(),
+            brief,
+            context: COMPUTER_CONTEXT.into(),
+            done: "The computer task is complete and the findings are reported clearly.",
+            route: None,
+            design: String::new(),
+            summary: format!("Computer agent: {}", headline(label)),
+        });
+    }
+    let web = existing_files == 0 && looks_like_web(prompt);
     let mut context = String::from(CONTEXT);
     if existing_files == 0 {
         context.push_str(" The project is empty: you build all of it, file by file.");

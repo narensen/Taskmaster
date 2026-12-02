@@ -70,6 +70,26 @@ pub struct Previews {
     runs: Mutex<HashMap<String, Entry>>,
 }
 
+/// Standard frontend subdirectories checked when the repository root has no `package.json` dev script.
+const FRONTEND_SUBDIRS: [&str; 6] = ["web", "frontend", "client", "app", "ui", "site"];
+
+/// Like [`dev_command`], but also searches standard frontend subdirectories (`web/`, `frontend/`,
+/// `client/`, `app/`, `ui/`, `site/`) when the repo root has no dev script of its own.
+pub fn dev_command_and_dir(dir: &Path, configured: &str, port: u16) -> Option<(PathBuf, String)> {
+    if let Some(cmd) = dev_command(dir, configured, port) {
+        return Some((dir.to_path_buf(), cmd));
+    }
+    for sub in FRONTEND_SUBDIRS {
+        let candidate = dir.join(sub);
+        if candidate.join("package.json").is_file()
+            && let Some(cmd) = dev_command(&candidate, "", port)
+        {
+            return Some((candidate, cmd));
+        }
+    }
+    None
+}
+
 /// The command that starts a dev server in `dir` on `port`: the settings' command, or the
 /// project's `dev` script, else its `start` or `preview` script. Packages are installed
 /// first when `package.json` lists some and `node_modules` is missing.
@@ -221,9 +241,20 @@ impl Previews {
                 cmd.replace("$PORT", &port.to_string())
                     .replace("${PORT}", &port.to_string())
             });
-        let Some(command) = yaml_preview.or_else(|| dev_command(&dir, &self.command, port)) else {
+        let Some((cmd_dir, command)) = yaml_preview
+            .map(|c| (dir.clone(), c))
+            .or_else(|| dev_command_and_dir(&dir, &self.command, port))
+        else {
             if let Some(spa_dir) = crate::runtime::built_spa_dir(&dir) {
                 return self.start_spa(run, listener, spa_dir, tree, claim).await;
+            }
+            for sub in FRONTEND_SUBDIRS {
+                let candidate = dir.join(sub);
+                if candidate.is_dir()
+                    && let Some(spa_dir) = crate::runtime::built_spa_dir(&candidate)
+                {
+                    return self.start_spa(run, listener, spa_dir, tree, claim).await;
+                }
             }
             return self.start_static(run, listener, dir, tree, claim).await;
         };
@@ -234,7 +265,7 @@ impl Previews {
         process
             .arg("-c")
             .arg(&command)
-            .current_dir(&dir)
+            .current_dir(&cmd_dir)
             .env("PORT", port.to_string())
             .env("HOST", "127.0.0.1")
             .env("BROWSER", "none")

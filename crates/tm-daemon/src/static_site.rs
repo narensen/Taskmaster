@@ -13,7 +13,21 @@ use axum::response::{IntoResponse, Redirect, Response};
 /// Where a static site starts, relative to its root: `index.html`, or else the first of
 /// the usual folders that has one.
 pub fn start_page(root: &Path) -> Option<&'static str> {
-    ["index.html", "app/index.html", "public/index.html", "dist/index.html", "src/index.html"]
+    [
+        "index.html",
+        "app/index.html",
+        "public/index.html",
+        "dist/index.html",
+        "build/index.html",
+        "out/index.html",
+        "src/index.html",
+        "web/dist/index.html",
+        "web/index.html",
+        "frontend/dist/index.html",
+        "frontend/index.html",
+        "client/dist/index.html",
+        "client/index.html",
+    ]
         .into_iter()
         .find(|page| root.join(page).is_file())
 }
@@ -219,6 +233,7 @@ mod tests {
         assert_eq!(start_page(&site("a", &["index.html", "app/index.html"])), Some("index.html"));
         assert_eq!(start_page(&site("b", &["src/index.html", "public/index.html"])), Some("public/index.html"));
         assert_eq!(start_page(&site("c", &["app/index.html", "dist/index.html"])), Some("app/index.html"));
+        assert_eq!(start_page(&site("c2", &["web/dist/index.html"])), Some("web/dist/index.html"));
         assert_eq!(start_page(&site("d", &["readme.md"])), None);
     }
 

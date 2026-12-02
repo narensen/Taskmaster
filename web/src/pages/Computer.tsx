@@ -327,13 +327,33 @@ export function Computer() {
     }
   };
 
+  const toggleRail = () => {
+    setRailOpen((prev) => {
+      const next = !prev;
+      if (next && typeof window !== "undefined" && window.innerWidth < 1440) {
+        setDrawerOpen(false);
+      }
+      return next;
+    });
+  };
+
+  const toggleDrawer = (force?: boolean) => {
+    setDrawerOpen((prev) => {
+      const next = force !== undefined ? force : !prev;
+      if (next && typeof window !== "undefined" && window.innerWidth < 1440) {
+        setRailOpen(false);
+      }
+      return next;
+    });
+  };
+
   const capture = async (openDrawer = true) => {
     setCapturing(true);
     setError(null);
     try {
       const shot = await api.computerScreen();
       setScreen(shot);
-      if (openDrawer) setDrawerOpen(true);
+      if (openDrawer) toggleDrawer(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -649,7 +669,7 @@ export function Computer() {
             <button
               type="button"
               className="comp-icon-btn"
-              onClick={() => setRailOpen((v) => !v)}
+              onClick={toggleRail}
               title={railOpen ? "Hide history" : "Show history"}
               aria-label={railOpen ? "Hide history" : "Show history"}
             >
@@ -713,7 +733,7 @@ export function Computer() {
             <button
               type="button"
               className={`comp-head-pill ${drawerOpen ? "is-open" : ""}`}
-              onClick={() => setDrawerOpen((v) => !v)}
+              onClick={() => toggleDrawer()}
               title="Toggle Live Screen & Quick Controls"
             >
               <PanelRight size={13} aria-hidden />
@@ -878,7 +898,7 @@ export function Computer() {
                               className="comp-inline-shot"
                               onClick={() => {
                                 if (turn.latest_screen) setScreen(turn.latest_screen);
-                                setDrawerOpen(true);
+                                toggleDrawer(true);
                               }}
                               title="Open in Live Screen drawer"
                             >

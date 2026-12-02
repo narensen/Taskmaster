@@ -333,6 +333,210 @@ impl DevTools {
             None => mcp_err(&format!("unknown proc_id `{id}`")),
         }
     }
+
+    async fn handle_git_tool(&self, args: &Value) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
+        let root = self.active_root();
+        let path_arg = args.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = path_arg
+            && !tm_core::safe_rel(p)
+        {
+            return mcp_err("`path` must be relative to the project root");
+        }
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(15).clamp(1, 50);
+        let mut git_args: Vec<String> = match action {
+            "status" => vec!["status".into(), "--short".into(), "--branch".into()],
+            "diff" => {
+                let mut v = vec!["diff".into(), "--stat".into()];
+                if args.get("full").and_then(Value::as_bool).unwrap_or(false) {
+                    v = vec!["diff".into()];
+                }
+                if let Some(p) = path_arg {
+                    v.push("--".into());
+                    v.push(p.to_string());
+                }
+                v
+            }
+            "log" => vec!["log".into(), format!("-n{limit}"), "--oneline".into(), "--decorate".into()],
+            "branches" => vec!["branch".into(), "-a".into(), "--no-color".into()],
+            "blame" => {
+                let Some(p) = path_arg else {
+                    return mcp_err("`path` is required for git_tool(action=\"blame\")");
+                };
+                vec!["blame".into(), "-L".into(), format!("1,{limit}"), "--".into(), p.to_string()]
+            }
+            other => return mcp_err(&format!("unknown git_tool action `{other}`")),
+        };
+        let mut cmd = Command::new("git");
+        cmd.args(&git_args)
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let _ = &mut git_args;
+        match tokio::time::timeout(Duration::from_secs(15), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let clipped: String = text.chars().take(16_000).collect();
+                mcp_ok(if clipped.trim().is_empty() { "(clean / empty)" } else { &clipped })
+            }
+            Ok(Ok(out)) => mcp_err(&format!("git {action} failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Ok(Err(err)) => mcp_err(&format!("could not run git: {err}")),
+            Err(_) => mcp_err("git timed out"),
+        }
+    }
+
+    async fn handle_pr_tool(&self, args: &Value) -> Value {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return mcp_err("`action` is required (create | comment | ci_rerun)");
+        };
+        match action {
+            "create" => {
+                let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`title` is required for pr_tool(create)");
+                };
+                let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+                let mut gh_args = vec!["pr", "create", "--title", title, "--body", body];
+                if args.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+                    gh_args.push("--draft");
+                }
+                match self.run_gh(&gh_args).await {
+                    Ok(out) => mcp_ok(&out),
+                    Err(err) => mcp_err(&format!("pr create failed: {err:#}")),
+                }
+            }
+            "comment" => {
+                let Some(body) = args.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`body` is required for pr_tool(comment)");
+                };
+                let num_str = args.get("number").and_then(Value::as_u64).map(|n| n.to_string());
+                let mut gh_args = vec!["pr", "comment"];
+                if let Some(ref n) = num_str {
+                    gh_args.push(n.as_str());
+                }
+                gh_args.extend(["--body", body]);
+                match self.run_gh(&gh_args).await {
+                    Ok(out) => mcp_ok(if out.trim().is_empty() { "comment posted" } else { &out }),
+                    Err(err) => mcp_err(&format!("pr comment failed: {err:#}")),
+                }
+            }
+            "ci_rerun" => {
+                let Some(run_id) = args.get("run_id").and_then(Value::as_u64) else {
+                    return mcp_err("`run_id` is required for pr_tool(ci_rerun)");
+                };
+                let id_str = run_id.to_string();
+                match self.run_gh(&["run", "rerun", &id_str, "--failed"]).await {
+                    Ok(out) => mcp_ok(if out.trim().is_empty() { "re-triggered failed CI jobs" } else { &out }),
+                    Err(err) => mcp_err(&format!("ci_rerun failed: {err:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown pr_tool action `{other}`")),
+        }
+    }
+
+    async fn handle_http_probe(&self, args: &Value) -> Value {
+        let Some(raw_url) = args.get("url").and_then(Value::as_str).map(str::trim) else {
+            return mcp_err("`url` is required (must be http://127.0.0.1:<port>/... or http://localhost:<port>/...)");
+        };
+        if !is_loopback_http_url(raw_url) {
+            return mcp_err("http_probe is strictly confined to local loopback URLs (http://127.0.0.1:<port>/... or http://localhost:<port>/...); use web_fetch for external HTTPS URLs");
+        }
+        let method = args.get("method").and_then(Value::as_str).unwrap_or("GET").to_ascii_uppercase();
+        let url = raw_url.to_string();
+        let body = args.get("body").cloned();
+        let headers: Vec<(String, String)> = args
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .unwrap_or_default();
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+            let mut req = agent.request(&method, &url);
+            for (k, v) in headers {
+                req = req.set(&k, &v);
+            }
+            let resp = match body {
+                Some(Value::String(s)) => req.send_string(&s),
+                Some(v) if !v.is_null() => req.send_json(v),
+                _ => req.call(),
+            };
+            let resp = match resp {
+                Ok(r) => r,
+                Err(ureq::Error::Status(_, r)) => r,
+                Err(err) => anyhow::bail!("http_probe failed: {err}"),
+            };
+            let status = resp.status();
+            let content_type = resp.header("content-type").unwrap_or("").to_string();
+            let text = resp.into_string().unwrap_or_default();
+            let clipped: String = text.chars().take(12_000).collect();
+            Ok(json!({ "status": status, "content_type": content_type, "body": clipped }))
+        })
+        .await;
+        match res {
+            Ok(Ok(val)) => mcp_ok(&serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string())),
+            Ok(Err(err)) => mcp_err(&format!("{err:#}")),
+            Err(err) => mcp_err(&format!("http_probe panicked: {err}")),
+        }
+    }
+
+    async fn handle_port_inspect(&self) -> Value {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "command -v ss >/dev/null && ss -tlnp || (command -v lsof >/dev/null && lsof -nP -iTCP -sTCP:LISTEN) || echo 'neither ss nor lsof available'"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+            Ok(Ok(out)) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let clipped: String = text.chars().take(8000).collect();
+                mcp_ok(clipped.trim())
+            }
+            Ok(Err(err)) => mcp_err(&format!("port_inspect failed: {err}")),
+            Err(_) => mcp_err("port_inspect timed out"),
+        }
+    }
+
+    fn handle_memory_tool(&self, args: &Value) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("read");
+        let path = self.active_root().join(".taskmaster").join("memory.md");
+        match action {
+            "read" => match std::fs::read_to_string(&path) {
+                Ok(text) if !text.trim().is_empty() => mcp_ok(&text),
+                _ => mcp_ok("(no project memory recorded yet)"),
+            },
+            "append" => {
+                let Some(note) = args.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`note` is required for memory_tool(append)");
+                };
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let mut existing = std::fs::read_to_string(&path).unwrap_or_default();
+                if !existing.is_empty() && !existing.ends_with('\n') {
+                    existing.push('\n');
+                }
+                existing.push_str("- ");
+                existing.push_str(note);
+                existing.push('\n');
+                match std::fs::write(&path, existing) {
+                    Ok(()) => mcp_ok("Appended note to .taskmaster/memory.md"),
+                    Err(err) => mcp_err(&format!("could not write memory.md: {err}")),
+                }
+            }
+            other => mcp_err(&format!("unknown memory_tool action `{other}`")),
+        }
+    }
+}
+
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.trim().strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("").to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn push_capped(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
@@ -428,10 +632,71 @@ impl Extension for DevTools {
                     "properties": { "url": { "type": "string" } }
                 }
             }),
+            json!({
+                "name": "git_tool",
+                "description": "Structured git inspection without shell: status, diff, log, branches, or blame.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["status", "diff", "log", "branches", "blame"] },
+                        "path": { "type": "string", "description": "Optional relative file path (required for blame)" },
+                        "full": { "type": "boolean", "description": "Full patch diff instead of --stat" },
+                        "limit": { "type": "integer", "description": "Max commits or lines (default 15)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "memory_tool",
+                "description": "Read or append durable project conventions and gotchas in .taskmaster/memory.md.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["read", "append"] },
+                        "note": { "type": "string", "description": "One-line convention or pitfall to append" }
+                    }
+                }
+            }),
         ];
 
         if matches!(role, WebRole::Worker | WebRole::Planner) {
             out.extend([
+                json!({
+                    "name": "pr_tool",
+                    "description": "Write-side PR & CI actions: open a PR, post a PR comment, or re-run failed CI jobs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["create", "comment", "ci_rerun"] },
+                            "title": { "type": "string" },
+                            "body": { "type": "string" },
+                            "draft": { "type": "boolean" },
+                            "number": { "type": "integer" },
+                            "run_id": { "type": "integer" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "http_probe",
+                    "description": "Test a local dev API server on http://127.0.0.1:<port> or http://localhost:<port> (GET/POST/PUT/PATCH/DELETE + headers + JSON body).",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["url"],
+                        "properties": {
+                            "url": { "type": "string" },
+                            "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+                            "headers": { "type": "object" },
+                            "body": {}
+                        }
+                    }
+                }),
+                json!({
+                    "name": "port_inspect",
+                    "description": "List listening TCP ports on this machine and the processes holding them.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }),
                 json!({
                     "name": "proc_start",
                     "description": "Start a managed background process (e.g. dev server or test watcher) inside the workspace.",
@@ -485,6 +750,11 @@ impl Extension for DevTools {
             "pr_read" => Some(self.handle_pr_read(args).await),
             "ci_logs" => Some(self.handle_ci_logs(args).await),
             "issue_read" => Some(self.handle_issue_read(args).await),
+            "git_tool" => Some(self.handle_git_tool(args).await),
+            "memory_tool" => Some(self.handle_memory_tool(args)),
+            "pr_tool" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_pr_tool(args).await),
+            "http_probe" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_http_probe(args).await),
+            "port_inspect" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_port_inspect().await),
             "proc_start" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_start(args).await),
             "proc_status" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_status(args).await),
             "proc_list" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_list()),
@@ -527,6 +797,16 @@ mod tests {
         assert!(status["content"][0]["text"].as_str().unwrap().contains("hi_from_proc"));
         let killed = tools.call(&worker, "proc_kill", &json!({ "proc_id": proc_id })).await.unwrap();
         assert!(killed["content"][0]["text"].as_str().unwrap().contains("killed"));
+
+        // Memory tool round-trip & loopback HTTP probe guard
+        let mem_w = tools.call(&worker, "memory_tool", &json!({ "action": "append", "note": "Always run cargo clippy -D warnings" })).await.unwrap();
+        assert_ne!(mem_w["isError"], true);
+        let mem_r = tools.call(&verifier, "memory_tool", &json!({ "action": "read" })).await.unwrap();
+        assert!(mem_r["content"][0]["text"].as_str().unwrap().contains("Always run cargo clippy"));
+        let blocked_probe = tools.call(&worker, "http_probe", &json!({ "url": "https://example.com" })).await.unwrap();
+        assert_eq!(blocked_probe["isError"], true);
+        assert!(is_loopback_http_url("http://127.0.0.1:8737/api/health"));
+        assert!(!is_loopback_http_url("http://169.254.169.254/latest"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

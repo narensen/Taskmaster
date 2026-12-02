@@ -254,12 +254,42 @@ fn mouse_button_code(button: &str) -> &'static str {
     }
 }
 
+fn validate_coords(x: i64, y: i64) -> anyhow::Result<()> {
+    if !(0..=16384).contains(&x) || !(0..=16384).contains(&y) {
+        bail!("coordinates ({x}, {y}) out of valid screen range 0..=16384");
+    }
+    Ok(())
+}
+
+fn validate_key_chord(key: &str) -> anyhow::Result<&str> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        bail!("key chord must be 1..=64 characters");
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '-')) {
+        bail!("invalid key chord `{trimmed}`");
+    }
+    Ok(trimmed)
+}
+
+fn validate_open_url(url: &str) -> anyhow::Result<&str> {
+    let trimmed = url.trim();
+    if (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+        || trimmed.len() > 2048
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        bail!("`url` must be a valid http(s):// URL without whitespace");
+    }
+    Ok(trimmed)
+}
+
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     match action {
         "cursor_pos" => get_cursor_pos(),
         "move" => {
             let x = args.get("x").and_then(Value::as_i64).context("`x` is required")?;
             let y = args.get("y").and_then(Value::as_i64).context("`y` is required")?;
+            validate_coords(x, y)?;
             if has_bin("xdotool") {
                 run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()])?;
                 return Ok(format!("moved cursor to ({x}, {y})"));
@@ -273,6 +303,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         "click" => {
             let x = args.get("x").and_then(Value::as_i64);
             let y = args.get("y").and_then(Value::as_i64);
+            if let (Some(cx), Some(cy)) = (x, y) {
+                validate_coords(cx, cy)?;
+            }
             let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
             let clicks = args.get("clicks").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
             if has_bin("xdotool") {
@@ -310,6 +343,8 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let y = args.get("y").and_then(Value::as_i64).context("`y` is required")?;
             let to_x = args.get("to_x").and_then(Value::as_i64).context("`to_x` is required")?;
             let to_y = args.get("to_y").and_then(Value::as_i64).context("`to_y` is required")?;
+            validate_coords(x, y)?;
+            validate_coords(to_x, to_y)?;
             if has_bin("xdotool") {
                 run_cmd_checked(
                     "xdotool",
@@ -349,7 +384,8 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             bail!("no keyboard tool installed (install xdotool, wtype, or ydotool)")
         }
         "press" => {
-            let key = args.get("key").and_then(Value::as_str).context("`key` is required (e.g. Return, Escape, ctrl+s)")?;
+            let raw_key = args.get("key").and_then(Value::as_str).context("`key` is required (e.g. Return, Escape, ctrl+s)")?;
+            let key = validate_key_chord(raw_key)?;
             if has_bin("xdotool") {
                 run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), key.into()])?;
                 return Ok(format!("pressed {key}"));
@@ -408,10 +444,8 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             Ok(format!("launched `{app}`"))
         }
         "open_url" => {
-            let url = args.get("url").and_then(Value::as_str).map(str::trim).context("`url` is required")?;
-            if !url.starts_with("https://") && !url.starts_with("http://") {
-                bail!("`url` must start with https:// or http://");
-            }
+            let raw_url = args.get("url").and_then(Value::as_str).context("`url` is required")?;
+            let url = validate_open_url(raw_url)?;
             let opener = if cfg!(target_os = "macos") {
                 "open"
             } else if has_bin("xdg-open") {
@@ -558,5 +592,23 @@ mod tests {
         let names: Vec<String> = on.tools(&master).into_iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
         assert_eq!(names, vec!["computer_screen", "computer_act"]);
         assert!(on.tools(&verifier).is_empty());
+    }
+
+    #[test]
+    fn validates_coords_keys_and_urls_strictly() {
+        assert!(validate_coords(0, 0).is_ok());
+        assert!(validate_coords(1920, 1080).is_ok());
+        assert!(validate_coords(-1, 10).is_err());
+        assert!(validate_coords(99999, 10).is_err());
+
+        assert!(validate_key_chord("ctrl+s").is_ok());
+        assert!(validate_key_chord("Return").is_ok());
+        assert!(validate_key_chord("").is_err());
+        assert!(validate_key_chord("ctrl+c; rm -rf /").is_err());
+
+        assert!(validate_open_url("https://www.youtube.com/results?search_query=rust").is_ok());
+        assert!(validate_open_url("file:///etc/passwd").is_err());
+        assert!(validate_open_url("javascript:alert(1)").is_err());
+        assert!(validate_open_url("https://example.com bad").is_err());
     }
 }

@@ -235,7 +235,7 @@ pub struct PageBrowsers {
     sites: Mutex<HashMap<String, Arc<Site>>>,
 }
 
-const TOOL_NAMES: [&str; 12] = [
+const TOOL_NAMES: [&str; 14] = [
     "browser_open",
     "browser_snapshot",
     "browser_click",
@@ -243,6 +243,8 @@ const TOOL_NAMES: [&str; 12] = [
     "browser_type",
     "browser_press",
     "browser_scroll",
+    "browser_wait_for",
+    "browser_evaluate",
     "browser_viewport",
     "browser_appearance",
     "browser_screenshot",
@@ -607,6 +609,49 @@ impl PageBrowsers {
                 let pos = evaluate(browser, &session, &script).await?;
                 Ok(text(format!("Scrolled to ({}, {})", pos["x"], pos["y"])))
             }
+            "browser_wait_for" => {
+                let locator = args["locator"].as_str().or(args["selector"].as_str());
+                let want_text = args["text"].as_str();
+                let url_inc = args["url_includes"].as_str();
+                if locator.is_none() && want_text.is_none() && url_inc.is_none() {
+                    bail!("give at least one of `locator`, `selector`, `text`, or `url_includes`");
+                }
+                let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(8000).clamp(250, 20_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                let script = format!(
+                    r#"(() => {{
+  const loc = {loc};
+  const txt = {txt};
+  const u = {u};
+  if (loc) {{
+    const el = loc.startsWith("aria-ref=") ? document.querySelector(`[data-tm-ref="${{loc.slice(9)}}"]`) : document.querySelector(loc);
+    if (!el || el.offsetParent === null) return false;
+  }}
+  if (txt && !(document.body && document.body.innerText.includes(txt))) return false;
+  if (u && !location.href.includes(u)) return false;
+  return true;
+}})()"#,
+                    loc = serde_json::to_string(&locator)?,
+                    txt = serde_json::to_string(&want_text)?,
+                    u = serde_json::to_string(&url_inc)?,
+                );
+                loop {
+                    if evaluate(browser, &session, &script).await?.as_bool() == Some(true) {
+                        return Ok(text("Condition matched.".into()));
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("timed out after {timeout_ms}ms waiting for condition");
+                    }
+                    browser.wait_for(Duration::from_millis(150), |_| false).await;
+                }
+            }
+            "browser_evaluate" => {
+                let expr = args["expression"].as_str().context("`expression` is required")?;
+                let val = evaluate(browser, &session, expr).await?;
+                let rendered = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                let clipped: String = rendered.chars().take(16_000).collect();
+                Ok(text(clipped))
+            }
             "browser_viewport" => {
                 let (w, h) = match args["preset"].as_str().unwrap_or("") {
                     "mobile" | "iphone" => (390u64, 844u64),
@@ -836,6 +881,8 @@ impl Extension for PageBrowsers {
             json!({ "name": "browser_type", "description": "Type into a field on the open page. `submit` presses Enter after.", "inputSchema": target(json!({ "text": { "type": "string", "description": "What to type" }, "label": { "type": "string", "description": "Visible label or placeholder of the field, when there is no locator/selector" }, "submit": { "type": "boolean" } })) }),
             json!({ "name": "browser_press", "description": "Send a keyboard key (e.g. Enter, Escape, Tab, ArrowDown) to the focused element.", "inputSchema": { "type": "object", "required": ["key"], "properties": { "key": { "type": "string" } } } }),
             json!({ "name": "browser_scroll", "description": "Scroll the page or a specific container (positive delta_y scrolls down).", "inputSchema": { "type": "object", "properties": { "locator": { "type": "string" }, "selector": { "type": "string" }, "delta_x": { "type": "number" }, "delta_y": { "type": "number" } } } }),
+            json!({ "name": "browser_wait_for", "description": "Wait until a locator/selector, visible text, or URL substring matches in the open preview page.", "inputSchema": { "type": "object", "properties": { "locator": { "type": "string" }, "selector": { "type": "string" }, "text": { "type": "string" }, "url_includes": { "type": "string" }, "timeout_ms": { "type": "integer" } } } }),
+            json!({ "name": "browser_evaluate", "description": "Evaluate a JavaScript expression in the open preview page and return its JSON value.", "inputSchema": { "type": "object", "required": ["expression"], "properties": { "expression": { "type": "string" } } } }),
             json!({ "name": "browser_viewport", "description": "Resize the browser viewport by preset (`mobile`, `tablet`, `desktop`) or explicit width/height.", "inputSchema": { "type": "object", "properties": { "preset": { "type": "string", "enum": ["mobile", "tablet", "desktop"] }, "width": { "type": "integer" }, "height": { "type": "integer" } } } }),
             json!({ "name": "browser_appearance", "description": "Emulate prefers-color-scheme (`dark`, `light`, or `system`).", "inputSchema": { "type": "object", "required": ["color_scheme"], "properties": { "color_scheme": { "type": "string", "enum": ["dark", "light", "system"] } } } }),
             json!({ "name": "browser_screenshot", "description": "A screenshot of the open page, to check how it looks.", "inputSchema": { "type": "object", "properties": { "full_page": { "type": "boolean" } } } }),
@@ -889,7 +936,7 @@ mod tests {
         let other = Grant { run: "r".into(), page: "elsewhere".into(), unit: String::new() };
         let origin = browsers.attach("pantry", &dir).unwrap();
         assert!(browsers.attached("pantry"));
-        assert_eq!(browsers.tools(&mine).len(), 12);
+        assert_eq!(browsers.tools(&mine).len(), 14);
         assert!(browsers.tools(&other).is_empty(), "a page with no preview gets no browser");
         assert!(browsers.call(&mine, "cite", &json!({})).await.is_none(), "not a browser tool");
 

@@ -532,6 +532,9 @@ export interface ReviewJob {
   verifier: string;
   run?: string | null;
   text?: string;
+  title?: string;
+  html?: string;
+  height?: number;
   report?: ReviewReport;
   error?: string;
 }
@@ -634,10 +637,15 @@ export interface AgentEntry {
     | "web_search"
     | "web_fetch"
     | "docs"
+    | "html_render"
+    | "interaction_requested"
     | "advisories";
   /** Tool call id, on a `tool_call` and on the `output` that belongs to it. */
   id?: string;
   text?: string;
+  title?: string;
+  html?: string;
+  height?: number;
   /** Unified diff attached to an `output`, when the harness sent one. */
   diff?: string;
   brief?: string;
@@ -708,6 +716,9 @@ export interface CommandOutputFrame {
   mode: "append" | "replace";
   chunk?: string;
   text?: string;
+  title?: string;
+  html?: string;
+  height?: number;
   next_offset: number;
   bytes: number;
   truncated?: boolean;

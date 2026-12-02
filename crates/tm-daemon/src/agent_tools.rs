@@ -205,6 +205,33 @@ impl AgentTools {
         }
     }
 
+    fn handle_render_ui_preview(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(html) = args.get("html").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`html` is required");
+        };
+        if html.len() > 256 * 1024 {
+            return mcp_err("`html` exceeds 256 KB limit");
+        }
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UI Preview");
+        let height = args.get("height").and_then(Value::as_u64).unwrap_or(520).clamp(120, 1600);
+        self.live.push(
+            &grant.run,
+            &WebRole::agent_tag(grant),
+            "html_render",
+            json!({
+                "title": title,
+                "html": html,
+                "height": height,
+            }),
+        );
+        mcp_ok(&format!("Rendered `{title}` inline in the run stream ({height}px)."))
+    }
+
     async fn handle_delegate_task(&self, _grant: &Grant, args: &Value) -> Value {
         let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return mcp_err("`task` is required");
@@ -305,6 +332,19 @@ impl Extension for AgentTools {
                 }
             }),
             json!({
+                "name": "render_ui_preview",
+                "description": "Render an interactive self-contained HTML UI mockup, component preview, diagram, or chart inline in the run stream so the user can visually inspect it immediately.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["title", "html"],
+                    "properties": {
+                        "title": { "type": "string", "description": "Short caption for the visual" },
+                        "html": { "type": "string", "description": "Self-contained HTML (inline <style>/<script>); use CSS vars --background, --foreground, --muted, --border, --ink, --line" },
+                        "height": { "type": "integer", "description": "Frame height in CSS pixels (120-1600, default 520)" }
+                    }
+                }
+            }),
+            json!({
                 "name": "delegate_task",
                 "description": "Delegate a focused read-only research or review task to a specialist subagent on any configured harness (claude, codex, openrouter, agy, grok, opencode) and model.",
                 "inputSchema": {
@@ -329,6 +369,7 @@ impl Extension for AgentTools {
         match tm_dictionary::strip_dict_prefix(name) {
             "ask_user" => Some(self.handle_ask_user(grant, args).await),
             "request_secret" => Some(self.handle_request_secret(grant, args).await),
+            "render_ui_preview" => Some(self.handle_render_ui_preview(grant, args)),
             "delegate_task" => Some(self.handle_delegate_task(grant, args).await),
             _ => None,
         }

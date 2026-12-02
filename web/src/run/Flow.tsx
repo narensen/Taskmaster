@@ -257,6 +257,38 @@ const DraftingPlan = memo(function DraftingPlan({ draft }: { draft: DraftPlan })
   );
 });
 
+function HtmlPreviewBlock({ title, html, height }: { title: string; html: string; height: number }) {
+  const srcDoc = useMemo(() => {
+    const style = getComputedStyle(document.documentElement);
+    const vars = [
+      `--background: ${style.getPropertyValue("--bg").trim() || "#0b0b0c"};`,
+      `--foreground: ${style.getPropertyValue("--ink").trim() || "#f4f4f5"};`,
+      `--ink: ${style.getPropertyValue("--ink").trim() || "#f4f4f5"};`,
+      `--muted: ${style.getPropertyValue("--muted").trim() || "#8b8b93"};`,
+      `--muted-foreground: ${style.getPropertyValue("--muted").trim() || "#8b8b93"};`,
+      `--border: ${style.getPropertyValue("--line").trim() || "rgba(255,255,255,0.1)"};`,
+      `--line: ${style.getPropertyValue("--line").trim() || "rgba(255,255,255,0.1)"};`,
+      `--secondary: rgba(255,255,255,0.06);`,
+      `--font-sans: ${style.getPropertyValue("--sans").trim() || "Inter, system-ui, sans-serif"};`,
+      `--font-mono: ${style.getPropertyValue("--mono").trim() || "ui-monospace, monospace"};`,
+    ].join(" ");
+    const inject = `<style>:root{${vars}}html,body{background:transparent;color:var(--foreground);font-family:var(--font-sans);margin:0;}</style>`;
+    return html.includes("</head>") ? html.replace("</head>", `${inject}</head>`) : `${inject}${html}`;
+  }, [html]);
+  return (
+    <div className="inline-html-preview" data-testid="inline-html-preview">
+      <div className="inline-html-caption small muted">{title}</div>
+      <iframe
+        className="inline-html-frame"
+        title={title}
+        sandbox="allow-scripts"
+        srcDoc={srcDoc}
+        style={{ height }}
+      />
+    </div>
+  );
+}
+
 const Step = memo(function Step({
   runId,
   item,
@@ -746,6 +778,8 @@ const AgentActivity = memo(function AgentActivity({
       <p key={row.key} className="flow-life">
         {row.item.text}
       </p>
+    ) : row.item.t === "html" ? (
+      <HtmlPreviewBlock key={row.key} title={row.item.title} html={row.item.html} height={row.item.height} />
     ) : row.item.t === "tool" ? (
       <Step
         key={row.key}

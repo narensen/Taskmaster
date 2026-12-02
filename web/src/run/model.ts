@@ -46,6 +46,7 @@ export type Item =
   | { t: "text"; text: string; at: string }
   | { t: "thought"; text: string; at: string }
   | { t: "life"; text: string; at: string }
+  | { t: "html"; title: string; html: string; height: number; at: string }
   | ToolItem;
 
 export interface Call {
@@ -495,6 +496,17 @@ export class SurfaceBuilder {
           }
           break;
         }
+        case "html_render":
+          if (e.html) {
+            call.items.push({
+              t: "html",
+              title: e.title ?? "UI Preview",
+              html: e.html,
+              height: typeof e.height === "number" ? Math.max(120, Math.min(1600, e.height)) : 520,
+              at: e.at,
+            });
+          }
+          break;
         case "stalled":
           call.items.push({ t: "life", text: `Stalled waiting on its model; fresh agent ${e.restart ?? 1} started.`, at: e.at });
           break;

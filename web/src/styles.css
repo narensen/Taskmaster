@@ -9419,3 +9419,215 @@ button.panel-tab-name:hover:not(:disabled) {
   color: var(--ink);
   border-color: var(--ink);
 }
+
+/* ============================================================================
+   Borderless Editorial Run UI (kills boxes & squares across stream, planner,
+   and top/VS Code bar while keeping monochrome --ink / --muted / --line)
+   ============================================================================ */
+
+/* 1. Top / VS Code / Lens bars: ultra-clean hairline chrome, no square buttons */
+.titlebar,
+.flow-top,
+.lens-bar,
+.panel-tabs {
+  background: transparent;
+  box-shadow: none;
+}
+
+.tb-btn,
+.git-chip,
+.flow-top-perm,
+.lens-tab,
+.filter-chip,
+.panel-tab,
+.panel-tab-name {
+  border-color: transparent !important;
+  background: transparent;
+  box-shadow: none;
+}
+
+.tb-btn:hover,
+.git-chip:hover,
+.lens-tab:hover,
+.filter-chip:hover,
+.panel-tab:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.lens-tab.on,
+.panel-tab.on {
+  color: var(--ink);
+  background: transparent;
+  border-bottom: 1.5px solid var(--ink) !important;
+  border-radius: 0;
+}
+
+.filter-chip.on {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  border-radius: 999px;
+}
+
+.lens-badge {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 0 2px;
+}
+
+/* 2. Editorial User Prompt (open canvas typography, no heavy box) */
+.user-prompt {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 4px 0 12px !important;
+  border-radius: 0 !important;
+}
+
+.user-prompt-body {
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  line-height: 1.5;
+}
+
+/* 3. Borderless Planner: prose directly on canvas + single left hairline rail */
+.plan-card,
+.plan-card.plan-drafting {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  padding: 6px 0 10px !important;
+}
+
+.plan-card-head {
+  border: none !important;
+  padding: 0 0 8px !important;
+  background: transparent !important;
+}
+
+.plan-pill,
+.plan-dep-pill {
+  border: none !important;
+  background: transparent !important;
+  color: var(--muted);
+  padding: 0 4px !important;
+}
+
+.plan-workers {
+  margin-left: 4px;
+  padding-left: 16px;
+  border-left: 1.5px solid var(--line);
+  gap: 10px !important;
+}
+
+.plan-worker {
+  border: none !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+  padding: 2px 0 !important;
+  box-shadow: none !important;
+}
+
+.plan-worker:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent) !important;
+  border-radius: 6px !important;
+}
+
+/* 4. Fluid Timeline Stream: no boxed worker cards, no boxed tool rectangles */
+.agent-card,
+.agent-card.is-master,
+.agent-card.is-worker,
+.agent-card.is-open,
+.past-turn {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+.agent-card + .agent-card {
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent) !important;
+  padding-top: 14px !important;
+}
+
+.agent-head-row,
+.agent-headline-bar,
+.past-turn-head {
+  background: transparent !important;
+  border: none !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+}
+
+.agent-activity,
+.agent-thought-body {
+  margin-left: 6px;
+  padding-left: 14px !important;
+  border-left: 1px solid var(--line) !important;
+  border-top: none !important;
+  border-right: none !important;
+  border-bottom: none !important;
+  background: transparent !important;
+}
+
+.agent-thought-row,
+.step {
+  border: none !important;
+  background: transparent !important;
+  border-radius: 5px;
+}
+
+.step:hover,
+.agent-thought-toggle:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+
+.step-body,
+.step-io {
+  border: none !important;
+  background: color-mix(in srgb, var(--ink) 4%, transparent) !important;
+  border-radius: 6px;
+}
+
+.agent-file-chip,
+.agent-diff-btn {
+  border: none !important;
+  background: transparent !important;
+  padding: 1px 4px !important;
+}
+
+.agent-file-chip:hover,
+.agent-diff-btn:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent) !important;
+  border-radius: 4px;
+}
+
+.workers-group {
+  border: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+}
+
+/* 5. Inline HTML UI Preview (rendered from `render_ui_preview` MCP tool) */
+.inline-html-preview {
+  margin: 10px 0 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.inline-html-caption {
+  font-size: 11.5px;
+  letter-spacing: 0.01em;
+}
+
+.inline-html-frame {
+  width: 100%;
+  border: none;
+  background: transparent;
+  display: block;
+}

@@ -458,7 +458,7 @@ function RuntimeRow({ rt, job: latest, onChanged }: { rt: RuntimeStatus; job: Se
   );
 }
 
-const ORDER = ["claude", "grok", "agy", "codex", "opencode"];
+const ORDER = ["claude", "grok", "agy", "codex", "opencode", "openrouter"];
 
 export function Providers() {
   const setup = useLoad(() => api.setup(), []);

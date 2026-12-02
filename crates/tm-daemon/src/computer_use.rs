@@ -22,12 +22,40 @@ use tm_dictionary::{Extension, Grant};
 use crate::live::Live;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
 
+#[derive(Debug, Clone)]
+struct CachedOcrWord {
+    text: String,
+    norm: String,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    cy: f64,
+}
+
 static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+static LAST_CAPTURE_OCR: OnceLock<Mutex<Option<Vec<CachedOcrWord>>>> = OnceLock::new();
 static LAST_CAPTURE_STALE: AtomicBool = AtomicBool::new(true);
 
 pub fn mark_capture_stale() {
     LAST_CAPTURE_STALE.store(true, Ordering::Relaxed);
+}
+
+fn clear_cached_ocr() {
+    *LAST_CAPTURE_OCR.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+}
+
+fn set_cached_ocr(words: Vec<CachedOcrWord>) {
+    *LAST_CAPTURE_OCR.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(words);
+}
+
+fn get_cached_ocr() -> Option<Vec<CachedOcrWord>> {
+    LAST_CAPTURE_OCR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 pub fn last_capture() -> Option<(String, String)> {
@@ -476,13 +504,23 @@ sys.stdout.write(path)
     Ok(bytes)
 }
 
-/// Render a crisp 100px global-coordinate grid onto `raw_png`, downscaling full-screen
-/// images to 1280px wide JPEG (q=78, ~10x smaller than raw 1920x1080 PNG) for fast LLM
-/// vision inference while preserving exact global pixel labels and full-res OCR cache.
-fn annotate_grid_jpeg(raw_png: &[u8], region: Option<(i64, i64, i64, i64)>) -> Option<(Vec<u8>, &'static str)> {
+struct GridAndOcrResult {
+    jpeg_bytes: Vec<u8>,
+    words: Vec<CachedOcrWord>,
+    elements_text: String,
+}
+
+/// Render a crisp 100px global-coordinate grid onto `raw_png` (downscaled to 1280px JPEG)
+/// AND run a single fast OCR pass in the same Python invocation so the agent immediately
+/// receives a compact text map of visible UI labels + exact `(x, y)` click centers without
+/// needing an extra `read_file` turn, and subsequent `find_text`/`click_text` calls run in <1ms.
+fn annotate_grid_and_ocr(
+    raw_png: &[u8],
+    region: Option<(i64, i64, i64, i64)>,
+) -> Option<GridAndOcrResult> {
     const SCRIPT: &str = r#"
-import cairo, io, json, sys
-from PIL import Image
+import base64, cairo, io, json, re, subprocess, sys
+from PIL import Image, ImageOps, ImageStat
 
 raw = sys.stdin.buffer.read()
 region = json.loads(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
@@ -517,7 +555,6 @@ else:
     step = 100
     ox, oy, span_w, span_h = 0, 0, sw, sh
 
-# Draw 1px coordinate grid labeled in GLOBAL original screen pixels (e.g. 0..1920, 0..1080)
 cr.identity_matrix()
 cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
 cr.set_font_size(11.0)
@@ -550,7 +587,6 @@ for gy in range(start_y, oy + span_h, step):
     cr.move_to(0, ly + 0.5)
     cr.line_to(out_w, ly + 0.5)
     cr.stroke()
-    # Center the Y label vertically right ON the grid line so vision models don't read Y too high.
     draw_tag(3, ly + 4, str(gy))
 
 label_step = step * 2
@@ -563,10 +599,103 @@ for gx in range(((ox // label_step) + 1) * label_step, ox + span_w, label_step):
 png_buf = io.BytesIO()
 surf.write_to_png(png_buf)
 png_buf.seek(0)
-im = Image.open(png_buf).convert('RGB')
+im_grid = Image.open(png_buf).convert('RGB')
 jpg_buf = io.BytesIO()
-im.save(jpg_buf, format='JPEG', quality=78, optimize=True)
-sys.stdout.buffer.write(jpg_buf.getvalue())
+im_grid.save(jpg_buf, format='JPEG', quality=74, optimize=True)
+jpeg_b64 = base64.b64encode(jpg_buf.getvalue()).decode('ascii')
+
+# Single-pass fast OCR element index on full-res screenshot (skip on zoomed crops)
+words = []
+elements = []
+if not region:
+    try:
+        orig = Image.open(io.BytesIO(raw)).convert('RGB')
+        gray = orig.convert('L')
+        is_dark = ImageStat.Stat(gray).mean[0] < 128
+        ocr_im = ImageOps.invert(gray) if is_dark else gray
+        obuf = io.BytesIO()
+        ocr_im.save(obuf, format='PNG')
+        p = subprocess.run(
+            ['tesseract', 'stdin', 'stdout', '--psm', '11', 'tsv'],
+            input=obuf.getvalue(),
+            capture_output=True,
+            timeout=4,
+        )
+        if p.returncode == 0:
+            for line in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:
+                cols = line.split('\t')
+                if len(cols) < 12:
+                    continue
+                txt = cols[11].strip()
+                if not txt:
+                    continue
+                nt = re.sub(r'[^a-z0-9]+', '', txt.lower())
+                if not nt:
+                    continue
+                try:
+                    conf = float(cols[10])
+                    left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
+                except ValueError:
+                    continue
+                if w <= 0 or h <= 0 or conf < 30:
+                    continue
+                cy = top + h / 2.0
+                words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': cy})
+
+            # Group nearby words into compact UI phrases (break phrase when horizontal gap > 26px)
+            words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
+            rows = []
+            for wd in words_sorted:
+                placed = False
+                for row in rows:
+                    if abs(wd['cy'] - row[0]['cy']) <= max(12.0, row[0]['h'] * 0.8):
+                        row.append(wd)
+                        placed = True
+                        break
+                if not placed:
+                    rows.append([wd])
+
+            pill_l, pill_r = (sw // 2) - 290, (sw // 2) + 290
+            phrases = []
+            for row in rows:
+                row.sort(key=lambda item: item['x'])
+                cur = []
+                for wd in row:
+                    if cur and (wd['x'] - (cur[-1]['x'] + cur[-1]['w'])) > 26:
+                        phrases.append(cur)
+                        cur = [wd]
+                    else:
+                        cur.append(wd)
+                if cur:
+                    phrases.append(cur)
+
+            for ph in phrases:
+                x1 = min(w['x'] for w in ph)
+                y1 = min(w['y'] for w in ph)
+                x2 = max(w['x'] + w['w'] for w in ph)
+                y2 = max(w['y'] + w['h'] for w in ph)
+                cx = int(round((x1 + x2) / 2.0))
+                cy = int(round((y1 + y2) / 2.0)) + 2
+                if cx <= 10 or cx >= sw - 10 or cy <= 10 or cy >= sh - 10:
+                    continue
+                if cy <= 52 and pill_l <= cx <= pill_r:
+                    continue
+                label = ' '.join(w['t'] for w in ph).strip()
+                if len(label) < 2:
+                    continue
+                if len(label) > 36:
+                    label = label[:35] + '…'
+                elements.append((y1, x1, f'"{label}" ({cx},{cy})'))
+            elements.sort(key=lambda item: (item[0] // 24, item[1]))
+            elements = [e[2] for e in elements[:55]]
+    except Exception:
+        pass
+
+print(json.dumps({
+    'jpeg_b64': jpeg_b64,
+    'words': words,
+    'elements_text': ' | '.join(elements),
+}))
 "#;
     let region_arg = region
         .map(|(x, y, w, h)| json!([x, y, w, h]).to_string())
@@ -583,11 +712,43 @@ sys.stdout.buffer.write(jpg_buf.getvalue())
         let _ = stdin.write_all(raw_png);
     }
     let out = child.wait_with_output().ok()?;
-    if out.status.success() && !out.stdout.is_empty() {
-        Some((out.stdout, "image/jpeg"))
-    } else {
-        None
+    if !out.status.success() || out.stdout.is_empty() {
+        return None;
     }
+    let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let jpeg_b64 = parsed.get("jpeg_b64")?.as_str()?;
+    let jpeg_bytes = base64::engine::general_purpose::STANDARD.decode(jpeg_b64).ok()?;
+    let mut words = Vec::new();
+    if let Some(arr) = parsed.get("words").and_then(Value::as_array) {
+        for item in arr {
+            let (Some(text), Some(norm), Some(x), Some(y), Some(w), Some(h), Some(cy)) = (
+                item.get("t").and_then(Value::as_str),
+                item.get("n").and_then(Value::as_str),
+                item.get("x").and_then(Value::as_i64),
+                item.get("y").and_then(Value::as_i64),
+                item.get("w").and_then(Value::as_i64),
+                item.get("h").and_then(Value::as_i64),
+                item.get("cy").and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            words.push(CachedOcrWord {
+                text: text.to_string(),
+                norm: norm.to_string(),
+                x,
+                y,
+                w,
+                h,
+                cy,
+            });
+        }
+    }
+    let elements_text = parsed
+        .get("elements_text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some(GridAndOcrResult { jpeg_bytes, words, elements_text })
 }
 
 fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
@@ -643,12 +804,13 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes);
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
+    clear_cached_ocr();
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
     Ok((b64, info))
 }
 
-/// Capture desktop screen for an agent: caches clean image for the UI, and returns a
-/// pixel-coordinate gridded image (or zoomed `region`) so the model clicks buttons accurately.
+/// Capture desktop screen for an agent: caches clean image for the UI, returns a compact
+/// gridded JPEG AND a text map of visible UI labels + exact `(x, y)` click centers.
 fn capture_screen_for_agent(
     backend: &str,
     region: Option<(i64, i64, i64, i64)>,
@@ -667,10 +829,28 @@ fn capture_screen_for_agent(
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
 
-    let (encoded, mime) = annotate_grid_jpeg(&raw_bytes, region).unwrap_or((raw_bytes, "image/png"));
+    let (encoded, mime, elements_text) = match annotate_grid_and_ocr(&raw_bytes, region) {
+        Some(res) => {
+            if !res.words.is_empty() {
+                set_cached_ocr(res.words);
+            } else {
+                clear_cached_ocr();
+            }
+            (res.jpeg_bytes, "image/jpeg", res.elements_text)
+        }
+        None => {
+            clear_cached_ocr();
+            (raw_bytes, "image/png", String::new())
+        }
+    };
     let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
     let grid_note = if let Some((x, y, w, h)) = region {
         format!("Zoomed region ({x},{y} {w}x{h}) with 50px global-pixel grid.")
+    } else if !elements_text.is_empty() {
+        format!(
+            "Compact {}KB 100px grid.\nVisible UI elements (exact click centers — use directly with click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
+            encoded.len() / 1024
+        )
     } else {
         format!(
             "Compact {}KB 100px global-pixel grid image. Prefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) to click & observe in one step.",
@@ -915,6 +1095,89 @@ print(json.dumps(dedup))
     Ok(matches)
 }
 
+fn norm_ocr_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Instant (<1ms) in-Rust lookup against the cached OCR word index produced during the last
+/// `capture_screen_for_agent` call — avoids spawning Python/Tesseract again on hits.
+fn match_cached_ocr_words(words: &[CachedOcrWord], query: &str) -> Vec<OcrMatch> {
+    let q_tokens: Vec<String> = query
+        .split_whitespace()
+        .map(norm_ocr_token)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if q_tokens.is_empty() || words.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&CachedOcrWord> = words.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ra = (a.cy / 12.0).round() as i64;
+        let rb = (b.cy / 12.0).round() as i64;
+        ra.cmp(&rb).then(a.x.cmp(&b.x))
+    });
+    let mut rows: Vec<Vec<&CachedOcrWord>> = Vec::new();
+    for w in sorted {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| (w.cy - r[0].cy).abs() <= (r[0].h as f64 * 0.85).max(14.0))
+        {
+            row.push(w);
+        } else {
+            rows.push(vec![w]);
+        }
+    }
+    let n = q_tokens.len();
+    let mut hits: Vec<OcrMatch> = Vec::new();
+    for mut row in rows {
+        row.sort_by_key(|w| w.x);
+        if row.len() < n {
+            continue;
+        }
+        for i in 0..=(row.len() - n) {
+            let span = &row[i..i + n];
+            let mut contiguous = true;
+            for k in 0..(n - 1) {
+                let gap = span[k + 1].x - (span[k].x + span[k].w);
+                if gap > 90 {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if !contiguous {
+                continue;
+            }
+            let exact = span.iter().zip(&q_tokens).all(|(s, qt)| s.norm == *qt);
+            let partial = !exact && span.iter().zip(&q_tokens).all(|(s, qt)| s.norm.contains(qt.as_str()));
+            if exact || partial {
+                let x1 = span.iter().map(|s| s.x).min().unwrap();
+                let y1 = span.iter().map(|s| s.y).min().unwrap();
+                let x2 = span.iter().map(|s| s.x + s.w).max().unwrap();
+                let y2 = span.iter().map(|s| s.y + s.h).max().unwrap();
+                let cx = ((x1 + x2) as f64 / 2.0).round() as i64;
+                let cy = ((y1 + y2) as f64 / 2.0).round() as i64 + 2;
+                let matched = span.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ");
+                if !hits.iter().any(|h| (h.cx - cx).abs() <= 12 && (h.cy - cy).abs() <= 12) {
+                    hits.push(OcrMatch {
+                        cx,
+                        cy,
+                        x: x1,
+                        y: y1,
+                        w: x2 - x1,
+                        h: y2 - y1,
+                        matched,
+                        exact,
+                    });
+                }
+            }
+        }
+    }
+    hits
+}
+
 fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
     if settle_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(settle_ms));
@@ -934,6 +1197,7 @@ fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
     let info = format!("Captured fresh OCR frame via {backend} ({dims}{} bytes).", raw.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw.clone());
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, info));
+    clear_cached_ocr();
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
     Ok(raw)
 }
@@ -947,12 +1211,21 @@ fn ensure_raw_screenshot() -> anyhow::Result<(Vec<u8>, bool)> {
     }
     // Screen changed since the last screenshot — capture a fresh frame so OCR never uses
     // stale coordinates from a minimized or previous window.
-    Ok((capture_fresh_raw_screenshot(220)?, false))
+    Ok((capture_fresh_raw_screenshot(150)?, false))
 }
 
-/// Run OCR lookup, and if a cached (non-stale) screenshot returned zero matches (e.g. an
-/// async browser navigation finished rendering after the last capture), auto-refresh once.
+/// Run OCR lookup: first tries instant (<1ms) in-Rust match against cached OCR words,
+/// then falls back to multi-pass Python OCR, and auto-refreshes once if a cached frame
+/// returned zero matches (e.g. an async page finished loading after the last capture).
 fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>> {
+    if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+        && let Some(cached_words) = get_cached_ocr()
+    {
+        let fast_hits = filter_non_overlay_matches(match_cached_ocr_words(&cached_words, query));
+        if !fast_hits.is_empty() {
+            return Ok(fast_hits);
+        }
+    }
     let (raw, was_cached) = ensure_raw_screenshot()?;
     let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
     if !matches.is_empty() || !was_cached {
@@ -961,7 +1234,7 @@ fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>>
     crate::log::note(&format!(
         "computer: ocr 0 matches for `{query}` on cached frame; capturing fresh screenshot"
     ));
-    let fresh = capture_fresh_raw_screenshot(150)?;
+    let fresh = capture_fresh_raw_screenshot(120)?;
     Ok(filter_non_overlay_matches(ocr_find_text(&fresh, query)?))
 }
 

@@ -190,11 +190,11 @@ def snap_to(tx, ty):
     hover points from any previous cursor state, then settle before clicking."""
     global cur_x, cur_y
     rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
-    time.sleep(0.055)
+    time.sleep(0.038)
     # Re-assert exact target pixel so GNOME Mutter / Chrome hit-test is locked onto (tx, ty)
     # even if a frame coalesced or the previous cursor state differed.
     rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
-    time.sleep(0.020)
+    time.sleep(0.015)
     cur_x, cur_y = tx, ty
 
 def drag_glide(sx, sy, tx, ty):
@@ -319,9 +319,9 @@ def handle(req):
         clicks = max(1, min(3, int(req.get('clicks', 1))))
         for _ in range(clicks):
             rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(1))
-            time.sleep(0.05)
+            time.sleep(0.035)
             rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(0))
-            time.sleep(0.055)
+            time.sleep(0.035)
         return {'ok': True, 'result': f'clicked {btn_name} x{clicks} at ({int(cur_x)}, {int(cur_y)}) via Wayland RemoteDesktop'}
     if cmd == 'drag':
         sx, sy = scale_xy(req['x'], req['y'], sw, sh)
@@ -344,7 +344,7 @@ def handle(req):
         text = str(req.get('text', ''))
         for ch in text:
             press_keysym(char_to_keysym(ch))
-            time.sleep(0.012)
+            time.sleep(0.007)
         return {'ok': True, 'result': f'typed {len(text)} chars via Wayland RemoteDesktop'}
     if cmd == 'press':
         chord = str(req.get('key', ''))
@@ -382,16 +382,16 @@ def handle(req):
         maximize = bool(req.get('maximize', True))
         # Press Windows/Super key to open GNOME Activities Overview, type app name, press Enter.
         press_evdev_chord(['super'])
-        time.sleep(0.45)
+        time.sleep(0.30)
         for ch in app:
             press_keysym(char_to_keysym(ch))
-            time.sleep(0.012)
-        time.sleep(0.40)
+            time.sleep(0.008)
+        time.sleep(0.25)
         press_evdev_chord(['return'])
-        time.sleep(0.75)
+        time.sleep(0.45)
         if maximize:
             press_evdev_chord(['super', 'up'])
-            time.sleep(0.25)
+            time.sleep(0.15)
         return {'ok': True, 'result': f'switched to `{app}` via Super launcher (maximize={maximize})'}
     return {'ok': False, 'error': f'unknown command `{cmd}`'}
 

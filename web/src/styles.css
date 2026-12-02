@@ -11088,3 +11088,42 @@ button.panel-tab-name:hover:not(:disabled) {
   color: var(--ask);
   flex-shrink: 0;
 }
+
+/* Clean Markdown rendering inside Computer bot messages */
+.comp-md {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.comp-md-p {
+  margin: 0;
+  line-height: 1.6;
+}
+.comp-md strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+.comp-md-heading {
+  font-weight: 600;
+  font-size: var(--fs-md);
+  color: var(--ink);
+  margin-top: 2px;
+}
+.comp-md-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.55;
+}
+.comp-md-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  overflow-x: auto;
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}

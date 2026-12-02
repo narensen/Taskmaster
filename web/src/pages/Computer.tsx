@@ -41,6 +41,7 @@ import {
   type ProviderStatus,
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
+import { BotMarkdown } from "../components/BotMarkdown";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
@@ -1042,7 +1043,11 @@ export function Computer() {
                                       {sp.status}
                                     </span>
                                   </div>
-                                  {sp.report && <p className="comp-specialist-report">{sp.report}</p>}
+                                  {sp.report && (
+                                    <div className="comp-specialist-report">
+                                      <BotMarkdown text={sp.report} />
+                                    </div>
+                                  )}
                                 </div>
                               ))}
                             </div>
@@ -1103,7 +1108,9 @@ export function Computer() {
 
                           {/* Final bot message */}
                           {turn.final_reply && (
-                            <div className="comp-bot-reply">{turn.final_reply}</div>
+                            <div className="comp-bot-reply">
+                              <BotMarkdown text={turn.final_reply} />
+                            </div>
                           )}
 
                           {/* Anti-lying visual verification status */}

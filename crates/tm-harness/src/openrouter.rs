@@ -398,8 +398,14 @@ async fn discover_mcp_tools(dict: &DictionaryAccess) -> Vec<Value> {
     .unwrap_or_default()
 }
 
+struct McpToolReply {
+    text: String,
+    /// `(mime_type, base64_data)` images returned by multimodal MCP tools like `computer_screen`.
+    images: Vec<(String, String)>,
+}
+
 /// Invoke one tool on the daemon's MCP server (`task.dictionary`).
-async fn call_mcp_tool(dict: &DictionaryAccess, name: &str, args: Value) -> anyhow::Result<String> {
+async fn call_mcp_tool(dict: &DictionaryAccess, name: &str, args: Value) -> anyhow::Result<McpToolReply> {
     let url = dict.url.clone();
     let token = dict.bearer_token.clone();
     let name = name.to_string();
@@ -423,18 +429,30 @@ async fn call_mcp_tool(dict: &DictionaryAccess, name: &str, args: Value) -> anyh
             bail!("{msg}");
         }
         let mut parts = Vec::new();
+        let mut images = Vec::new();
         if let Some(content) = val.pointer("/result/content").and_then(Value::as_array) {
             for item in content {
                 if let Some(t) = item.get("text").and_then(Value::as_str) {
                     parts.push(t.to_string());
+                } else if item.get("type").and_then(Value::as_str) == Some("image")
+                    && let Some(data) = item.get("data").and_then(Value::as_str)
+                    && !data.is_empty()
+                {
+                    let mime = item
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image/jpeg")
+                        .to_string();
+                    images.push((mime, data.to_string()));
                 }
             }
         }
-        if parts.is_empty() {
-            Ok(val.get("result").map(|r| r.to_string()).unwrap_or_default())
+        let text = if parts.is_empty() {
+            val.get("result").map(|r| r.to_string()).unwrap_or_default()
         } else {
-            Ok(parts.join("\n"))
-        }
+            parts.join("\n")
+        };
+        Ok(McpToolReply { text, images })
     })
     .await
     .context("MCP tool task panicked")?
@@ -889,6 +907,7 @@ impl OpenRouterSession {
                     "tool_calls": assistant_calls,
                 }));
 
+                let mut round_images: Vec<(String, String)> = Vec::new();
                 for (i, tc) in turn.tool_calls.into_iter().enumerate() {
                     let call_id = if tc.id.is_empty() { format!("call_{requests}_{i}") } else { tc.id };
                     let parsed_args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
@@ -903,7 +922,10 @@ impl OpenRouterSession {
                     let output = if self.mcp_tool_names.iter().any(|n| n == &tc.name) {
                         if let Some(dict) = &self.dictionary {
                             match call_mcp_tool(dict, &tc.name, parsed_args).await {
-                                Ok(out) => out,
+                                Ok(reply) => {
+                                    round_images.extend(reply.images);
+                                    reply.text
+                                }
                                 Err(err) => format!("error: {err:#}"),
                             }
                         } else {
@@ -937,6 +959,31 @@ impl OpenRouterSession {
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": clipped,
+                    }));
+                }
+                if !round_images.is_empty() {
+                    // Replace earlier screenshot user messages with a short placeholder so
+                    // vision turns stay fast and never bloat context with old frames.
+                    for msg in &mut self.messages {
+                        if msg.get("role").and_then(Value::as_str) == Some("user")
+                            && msg.get("content").and_then(Value::as_array).is_some()
+                        {
+                            msg["content"] = json!("[Earlier screenshot omitted to keep context fast]");
+                        }
+                    }
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": "Captured desktop screenshot from the tool call above:"
+                    })];
+                    for (mime, data) in round_images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": format!("data:{mime};base64,{data}") }
+                        }));
+                    }
+                    self.messages.push(json!({
+                        "role": "user",
+                        "content": parts,
                     }));
                 }
             }

@@ -165,6 +165,8 @@ pub fn computer_use_env_enabled() -> bool {
 const MAX_ACTS_PER_SESSION: usize = 24;
 const MAX_SCREENS_PER_SESSION: usize = 12;
 
+type AgentShot = (String, &'static str, String);
+
 struct LastAction {
     action: String,
     x: Option<i64>,
@@ -237,9 +239,9 @@ impl ComputerTools {
         self.audit(grant, "screenshot", json!({ "backend": backend, "region": region }));
         let res = tokio::task::spawn_blocking(move || capture_screen_for_agent(&backend, region)).await;
         match res {
-            Ok(Ok((b64, cursor))) => json!({
+            Ok(Ok((b64, mime, cursor))) => json!({
                 "content": [
-                    { "type": "image", "data": b64, "mimeType": "image/png" },
+                    { "type": "image", "data": b64, "mimeType": mime },
                     { "type": "text", "text": cursor }
                 ],
                 "isError": false
@@ -253,6 +255,12 @@ impl ComputerTools {
         let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return mcp_err("`action` is required");
         };
+        let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(false);
+        let wait_after = args
+            .get("wait_after")
+            .and_then(Value::as_f64)
+            .map(|s| s.clamp(0.0, 8.0))
+            .unwrap_or(0.0);
         {
             let mut g = self.guard.lock().unwrap();
             g.consecutive_screens = 0;
@@ -270,14 +278,18 @@ impl ComputerTools {
                 .or_else(|| args.get("url"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let repeated = if let Some(ref prev) = g.last_action {
-                prev.action == action
-                    && prev.text == text_or_key
-                    && match (x, y, prev.x, prev.y) {
-                        (Some(ax), Some(ay), Some(bx), Some(by)) => (ax - bx).abs() <= 14 && (ay - by).abs() <= 14,
-                        (None, None, None, None) => true,
-                        _ => false,
-                    }
+            let repeated = if action != "batch" {
+                if let Some(ref prev) = g.last_action {
+                    prev.action == action
+                        && prev.text == text_or_key
+                        && match (x, y, prev.x, prev.y) {
+                            (Some(ax), Some(ay), Some(bx), Some(by)) => (ax - bx).abs() <= 14 && (ay - by).abs() <= 14,
+                            (None, None, None, None) => true,
+                            _ => false,
+                        }
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -296,9 +308,34 @@ impl ComputerTools {
         self.audit(grant, action, args.clone());
         let args_owned = args.clone();
         let action_owned = action.to_string();
-        let res = tokio::task::spawn_blocking(move || run_computer_action(&action_owned, &args_owned)).await;
+        let enabled = self.enabled;
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>)> {
+            let msg = run_computer_action(&action_owned, &args_owned)?;
+            if wait_after > 0.05 {
+                std::thread::sleep(std::time::Duration::from_secs_f64(wait_after));
+            }
+            let shot = if capture_after {
+                let caps = detect_capabilities(enabled);
+                if let Some(backend) = caps.screenshot_backend {
+                    capture_screen_for_agent(&backend, None).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Ok((msg, shot))
+        })
+        .await;
         match res {
-            Ok(Ok(msg)) => mcp_ok(&msg),
+            Ok(Ok((msg, Some((b64, mime, info))))) => json!({
+                "content": [
+                    { "type": "image", "data": b64, "mimeType": mime },
+                    { "type": "text", "text": format!("{msg}\n{info}") }
+                ],
+                "isError": false
+            }),
+            Ok(Ok((msg, None))) => mcp_ok(&msg),
             Ok(Err(err)) => mcp_err(&format!("computer_act({action}) failed: {err:#}")),
             Err(err) => mcp_err(&format!("computer_act({action}) panicked: {err}")),
         }
@@ -367,9 +404,13 @@ sys.stdout.write(path)
     Ok(bytes)
 }
 
-fn annotate_grid_png(raw_png: &[u8], region: Option<(i64, i64, i64, i64)>) -> Option<Vec<u8>> {
+/// Render a crisp 100px global-coordinate grid onto `raw_png`, downscaling full-screen
+/// images to 1280px wide JPEG (q=78, ~10x smaller than raw 1920x1080 PNG) for fast LLM
+/// vision inference while preserving exact global pixel labels and full-res OCR cache.
+fn annotate_grid_jpeg(raw_png: &[u8], region: Option<(i64, i64, i64, i64)>) -> Option<(Vec<u8>, &'static str)> {
     const SCRIPT: &str = r#"
 import cairo, io, json, sys
+from PIL import Image
 
 raw = sys.stdin.buffer.read()
 region = json.loads(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
@@ -383,7 +424,7 @@ if region:
     ry = max(0, min(sh - 40, ry))
     rw = max(40, min(sw - rx, rw))
     rh = max(40, min(sh - ry, rh))
-    scale = 2.0 if rw <= 800 and rh <= 600 else 1.0
+    scale = 1.5 if rw <= 700 and rh <= 500 else 1.0
     out_w, out_h = int(rw * scale), int(rh * scale)
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
     cr = cairo.Context(surf)
@@ -393,22 +434,25 @@ if region:
     step = 50
     ox, oy, span_w, span_h = rx, ry, rw, rh
 else:
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, sw, sh)
+    target_w = 1280 if sw > 1280 else sw
+    scale = target_w / float(sw)
+    out_w, out_h = int(round(sw * scale)), int(round(sh * scale))
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
     cr = cairo.Context(surf)
+    cr.scale(scale, scale)
     cr.set_source_surface(src, 0, 0)
     cr.paint()
-    scale = 1.0
     step = 100
     ox, oy, span_w, span_h = 0, 0, sw, sh
 
-# Reset transform to draw crisp 1px coordinate grid in global screen pixel units
+# Draw 1px coordinate grid labeled in GLOBAL original screen pixels (e.g. 0..1920, 0..1080)
 cr.identity_matrix()
 cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-cr.set_font_size(12.0)
+cr.set_font_size(11.0)
 
 def draw_tag(tx, ty, text):
     ext = cr.text_extents(text)
-    pad = 3
+    pad = 2
     cr.set_source_rgba(0.0, 0.0, 0.0, 0.72)
     cr.rectangle(tx - 1, ty - ext.height - pad, ext.width + pad * 2, ext.height + pad * 2)
     cr.fill()
@@ -419,34 +463,37 @@ def draw_tag(tx, ty, text):
 start_x = ((ox // step) + 1) * step
 for gx in range(start_x, ox + span_w, step):
     lx = (gx - ox) * scale
-    cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+    cr.set_source_rgba(0.25, 0.85, 1.0, 0.22)
     cr.set_line_width(1.0)
     cr.move_to(lx + 0.5, 0)
-    cr.line_to(lx + 0.5, span_h * scale)
+    cr.line_to(lx + 0.5, out_h)
     cr.stroke()
-    draw_tag(lx + 3, 16, str(gx))
+    draw_tag(lx + 2, 14, str(gx))
 
 start_y = ((oy // step) + 1) * step
 for gy in range(start_y, oy + span_h, step):
     ly = (gy - oy) * scale
-    cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+    cr.set_source_rgba(0.25, 0.85, 1.0, 0.22)
     cr.set_line_width(1.0)
     cr.move_to(0, ly + 0.5)
-    cr.line_to(span_w * scale, ly + 0.5)
+    cr.line_to(out_w, ly + 0.5)
     cr.stroke()
-    draw_tag(4, ly - 4 if ly > 20 else ly + 14, str(gy))
+    draw_tag(3, ly - 3 if ly > 18 else ly + 13, str(gy))
 
-# Intersection coordinate labels every 2 steps for instant visual reading
 label_step = step * 2
 for gx in range(((ox // label_step) + 1) * label_step, ox + span_w, label_step):
     for gy in range(((oy // label_step) + 1) * label_step, oy + span_h, label_step):
         lx = (gx - ox) * scale
         ly = (gy - oy) * scale
-        draw_tag(lx + 4, ly - 4, f"{gx},{gy}")
+        draw_tag(lx + 3, ly - 3, f"{gx},{gy}")
 
-buf = io.BytesIO()
-surf.write_to_png(buf)
-sys.stdout.buffer.write(buf.getvalue())
+png_buf = io.BytesIO()
+surf.write_to_png(png_buf)
+png_buf.seek(0)
+im = Image.open(png_buf).convert('RGB')
+jpg_buf = io.BytesIO()
+im.save(jpg_buf, format='JPEG', quality=78, optimize=True)
+sys.stdout.buffer.write(jpg_buf.getvalue())
 "#;
     let region_arg = region
         .map(|(x, y, w, h)| json!([x, y, w, h]).to_string())
@@ -464,7 +511,7 @@ sys.stdout.buffer.write(buf.getvalue())
     }
     let out = child.wait_with_output().ok()?;
     if out.status.success() && !out.stdout.is_empty() {
-        Some(out.stdout)
+        Some((out.stdout, "image/jpeg"))
     } else {
         None
     }
@@ -531,7 +578,7 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
 fn capture_screen_for_agent(
     backend: &str,
     region: Option<(i64, i64, i64, i64)>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, &'static str, String)> {
     let raw_bytes = capture_screen_bytes(backend)?;
     let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
     let dims = png_dimensions(&raw_bytes)
@@ -545,14 +592,17 @@ fn capture_screen_for_agent(
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw_bytes.clone());
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
 
-    let annotated = annotate_grid_png(&raw_bytes, region).unwrap_or(raw_bytes);
-    let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&annotated);
+    let (encoded, mime) = annotate_grid_jpeg(&raw_bytes, region).unwrap_or((raw_bytes, "image/png"));
+    let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
     let grid_note = if let Some((x, y, w, h)) = region {
-        format!("Zoomed region ({x},{y} {w}x{h}) with 50px global-pixel coordinate grid.")
+        format!("Zoomed region ({x},{y} {w}x{h}) with 50px global-pixel grid.")
     } else {
-        "Overlaid with 100px pixel coordinate grid. For any labeled button/link, prefer computer_act(action='click_text', text='<exact button label>') for exact OCR-grounded center clicks.".into()
+        format!(
+            "Compact {}KB 100px global-pixel grid image. Prefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) to click & observe in one step.",
+            encoded.len() / 1024
+        )
     };
-    Ok((agent_b64, format!("{clean_info} {grid_note}")))
+    Ok((agent_b64, mime, format!("{clean_info} {grid_note}")))
 }
 
 #[derive(Debug, Clone)]
@@ -902,6 +952,24 @@ fn validate_open_url(url: &str) -> anyhow::Result<&str> {
 }
 
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
+    if action == "batch" {
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .context("`steps` array is required for action=batch")?;
+        let mut results = Vec::new();
+        for (i, step) in steps.iter().take(6).enumerate() {
+            let Some(sub_act) = step.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                bail!("batch step {} is missing `action`", i + 1);
+            };
+            if sub_act == "batch" {
+                bail!("nested batch is not allowed");
+            }
+            let r = run_computer_action(sub_act, step)?;
+            results.push(format!("{}. {r}", i + 1));
+        }
+        return Ok(results.join(" | "));
+    }
     if action == "wait" {
         let secs = args
             .get("seconds")
@@ -1236,8 +1304,15 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["click_text", "find_text", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": ["click_text", "find_text", "batch", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
                         },
+                        "steps": {
+                            "type": "array",
+                            "description": "Up to 6 sequential action objects to execute in one fast turn when action=batch (e.g. [{action:'click_text', text:'...'}, {action:'wait', seconds:1}])",
+                            "items": { "type": "object" }
+                        },
+                        "wait_after": { "type": "number", "description": "Optional seconds (0-8) to wait right after this action before returning/capturing (saves an extra wait turn)" },
+                        "capture_after": { "type": "boolean", "description": "If true, automatically capture and return the updated screen right after this action + wait_after (saves a separate computer_screen turn!)" },
                         "seconds": { "type": "number", "description": "Seconds to wait for action=wait (0.2 to 8, default 2)" },
                         "near_x": { "type": "integer", "description": "Optional approximate X pixel to disambiguate multiple matches for click_text" },
                         "near_y": { "type": "integer", "description": "Optional approximate Y pixel to disambiguate multiple matches for click_text" },

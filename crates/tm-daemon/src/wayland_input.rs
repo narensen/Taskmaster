@@ -190,14 +190,14 @@ def smooth_move(tx, ty):
     sx, sy = cur_x, cur_y
     dx, dy = tx - sx, ty - sy
     if abs(dx) + abs(dy) > 16:
-        steps = 14
+        steps = 7
         for i in range(1, steps):
             ix = sx + dx * (i / float(steps))
             iy = sy + dy * (i / float(steps))
             rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(ix), dbus.Double(iy))
-            time.sleep(0.018)
+            time.sleep(0.012)
     rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
-    time.sleep(0.05)
+    time.sleep(0.025)
     cur_x, cur_y = tx, ty
 
 KEYSYMS = {

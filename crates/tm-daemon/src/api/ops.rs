@@ -232,6 +232,40 @@ pub(super) async fn respond_interaction(
     ok(json!({ "ok": true, "id": info.id, "kind": info.kind }))
 }
 
+// --- Direct GitHub Release Self-Updater ---
+
+#[derive(Deserialize, Default)]
+pub(super) struct UpdateParams {
+    repo: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+pub(super) async fn check_update(
+    axum::extract::Query(params): axum::extract::Query<UpdateParams>,
+) -> Reply {
+    let repo = params.repo;
+    let pre = params.prerelease;
+    let check = tokio::task::spawn_blocking(move || crate::updater::check_release(repo.as_deref(), pre))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_GATEWAY, format!("{err:#}")))?;
+    ok(json!(check))
+}
+
+pub(super) async fn apply_update(Json(body): Json<UpdateParams>) -> Reply {
+    let repo = body.repo;
+    let pre = body.prerelease;
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<crate::updater::UpdateResult> {
+        let check = crate::updater::check_release(repo.as_deref(), pre)?;
+        crate::updater::apply_update(&check, None)
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+    .map_err(|err| fail(StatusCode::BAD_GATEWAY, format!("{err:#}")))?;
+    ok(json!(result))
+}
+
 // --- Notifications (Item 4.5) ---
 
 pub(super) async fn get_notifications(State(app): State<Arc<App>>) -> Reply {

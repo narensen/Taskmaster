@@ -1507,6 +1507,35 @@ export const api = {
   setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup"),
   setProviderKey: (id: string, api_key: string) =>
     call<{ ok: boolean; configured: boolean }>("POST", `/api/setup/providers/${enc(id)}/key`, { api_key }),
+  checkUpdate: (params?: { repo?: string; prerelease?: boolean }) => {
+    const q = new URLSearchParams();
+    if (params?.repo?.trim()) q.set("repo", params.repo.trim());
+    if (params?.prerelease) q.set("prerelease", "true");
+    const qs = q.toString();
+    return call<{
+      repo: string;
+      current_version: string;
+      latest_version: string;
+      tag: string;
+      update_available: boolean;
+      prerelease: boolean;
+      release_url: string;
+      published_at: string | null;
+      notes: string;
+      asset_name: string | null;
+      asset_url: string | null;
+      sha256sums_url: string | null;
+    }>("GET", `/api/update/check${qs ? `?${qs}` : ""}`);
+  },
+  applyUpdate: (body?: { repo?: string; prerelease?: boolean }) =>
+    call<{
+      repo: string;
+      updated_from: string;
+      updated_to: string;
+      bin_dir: string;
+      restart_required: boolean;
+      verified_sha256: boolean;
+    }>("POST", "/api/update/apply", body ?? {}),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
   installRuntime: (id: string) => call<SetupJob>("POST", `/api/setup/runtimes/${enc(id)}/install`, {}),
   job: (id: string) => call<SetupJob>("GET", `/api/setup/jobs/${enc(id)}`),

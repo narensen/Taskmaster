@@ -229,6 +229,121 @@ function Updates() {
   );
 }
 
+function DaemonUpdates() {
+  const [repo, setRepo] = useState("narensen/Taskmaster");
+  const [prerelease, setPrerelease] = useState(false);
+  const [state, setState] = useState<"idle" | "checking" | "latest" | "available" | "installing" | "done" | "failed">("idle");
+  const [info, setInfo] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
+  const [applied, setApplied] = useState<Awaited<ReturnType<typeof api.applyUpdate>> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const check = async () => {
+    setState("checking");
+    setError(null);
+    setApplied(null);
+    try {
+      const found = await api.checkUpdate({ repo: repo.trim() || undefined, prerelease });
+      setInfo(found);
+      setState(found.update_available ? "available" : "latest");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setState("failed");
+    }
+  };
+
+  const apply = async () => {
+    setState("installing");
+    setError(null);
+    try {
+      const res = await api.applyUpdate({ repo: repo.trim() || undefined, prerelease });
+      setApplied(res);
+      setState("done");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setState("failed");
+    }
+  };
+
+  return (
+    <Section
+      id="updates"
+      title="Updates"
+      note="Check GitHub Releases and update tm-daemon, taskmaster, and the bundled web app in place (verified against SHA256SUMS.txt) without reinstalling."
+    >
+      <div className="update-box" data-testid="updates" aria-live="polite">
+        <div className="row gap wrap">
+          <span>
+            Taskmaster <span className="mono">{info?.current_version ?? "daemon"}</span>
+          </span>
+          {state === "checking" && (
+            <span className="muted">
+              <span className="spin" aria-hidden /> Checking GitHub…
+            </span>
+          )}
+          {state === "latest" && info && (
+            <span className="muted">Up to date ({info.latest_version}).</span>
+          )}
+          {state === "available" && info && (
+            <span className="strong">Update available: {info.latest_version}</span>
+          )}
+          {state === "done" && applied && (
+            <span className="strong">
+              Updated {applied.updated_from} → {applied.updated_to} ({applied.verified_sha256 ? "SHA-256 verified" : "installed"}). Restart tm-daemon to apply.
+            </span>
+          )}
+          <span className="grow" />
+          <button
+            type="button"
+            className="small"
+            onClick={() => void check()}
+            disabled={state === "checking" || state === "installing"}
+          >
+            Check for updates
+          </button>
+        </div>
+        <div className="row gap wrap" style={{ marginTop: 8 }}>
+          <input
+            className="mono small"
+            style={{ minWidth: 220 }}
+            value={repo}
+            onChange={(e) => setRepo(e.target.value)}
+            placeholder="owner/repo"
+            aria-label="GitHub repository for updates"
+          />
+          <label className="small muted row gap" style={{ cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={prerelease}
+              onChange={(e) => setPrerelease(e.target.checked)}
+            />
+            <span>Include pre-releases</span>
+          </label>
+        </div>
+        {state === "available" && info && (
+          <div className="update-notes">
+            {info.published_at && <div className="muted small">Released {info.published_at.slice(0, 10)}</div>}
+            {info.notes && <pre className="update-notes-text">{info.notes}</pre>}
+            <button
+              type="button"
+              className="primary small"
+              disabled={!info.asset_url}
+              onClick={() => void apply()}
+            >
+              {info.asset_url ? "Update now" : "No release tarball for this platform"}
+            </button>
+          </div>
+        )}
+        {state === "installing" && (
+          <div className="muted small">
+            <span className="spin" aria-hidden /> Downloading release tarball, verifying SHA-256, and updating binaries in place…
+          </div>
+        )}
+        {error && <div className="error-line small">{error}</div>}
+      </div>
+    </Section>
+  );
+}
+
 function Logs() {
   const logs = useLoad(api.logs, []);
   return (
@@ -984,7 +1099,7 @@ export function Settings() {
         <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
           {tab === "agents" && (
             <>
-              {isDesktop() && <Updates />}
+              {isDesktop() ? <Updates /> : <DaemonUpdates />}
 
               <Section title="Providers for each role" note="Kept for this project by the daemon. New Run starts from these, and you can change any of them there for one run. Nothing is chosen for you.">
                 <Problem error={roleProviders.error} onRetry={() => void roleProviders.refetch()} />

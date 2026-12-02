@@ -77,6 +77,7 @@ mod static_site;
 pub mod search;
 pub mod settings;
 pub mod skills;
+pub mod updater;
 pub mod usage;
 pub mod sqlite;
 pub mod store;

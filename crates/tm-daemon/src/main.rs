@@ -133,12 +133,77 @@ fn invoker_name() -> &'static str {
     if is_tm { "taskmaster" } else { "tm-daemon" }
 }
 
+fn run_update_cli(args: &[String]) -> ExitCode {
+    let mut check_only = false;
+    let mut prerelease = false;
+    let mut repo: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check_only = true,
+            "--prerelease" => prerelease = true,
+            "--repo" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    repo = Some(val.clone());
+                } else {
+                    eprintln!("usage: taskmaster update [--check] [--prerelease] [--repo owner/name]");
+                    return ExitCode::from(2);
+                }
+            }
+            "-h" | "--help" => {
+                println!("usage: taskmaster update [--check] [--prerelease] [--repo owner/name]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("unknown flag `{other}`\nusage: taskmaster update [--check] [--prerelease] [--repo owner/name]");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+    let check = match tm_daemon::updater::check_release(repo.as_deref(), prerelease) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("update check failed: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !check.update_available {
+        println!("Taskmaster {} is already up to date (latest on {}: {}).", check.current_version, check.repo, check.latest_version);
+        return ExitCode::SUCCESS;
+    }
+    println!("Update available on {}: {} -> {}", check.repo, check.current_version, check.latest_version);
+    if check_only {
+        if !check.release_url.is_empty() {
+            println!("Release: {}", check.release_url);
+        }
+        return ExitCode::SUCCESS;
+    }
+    match tm_daemon::updater::apply_update(&check, None) {
+        Ok(res) => {
+            println!(
+                "Updated Taskmaster {} -> {} in {} (SHA-256 verified: {}). Restart tm-daemon to use the new build.",
+                res.updated_from, res.updated_to, res.bin_dir, res.verified_sha256
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("update failed: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // `tm-daemon hold <socket>`: the holder that keeps builders across a daemon update (H3).
     // It is started by the daemon itself and runs its own small runtime.
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().is_some_and(|arg| arg == "hold") {
         return hold(argv.get(1).map(PathBuf::from));
+    }
+    if argv.first().is_some_and(|arg| arg == "update") {
+        return run_update_cli(&argv[1..]);
     }
     let outcome = run();
     if HANDED_OFF.load(std::sync::atomic::Ordering::SeqCst) {

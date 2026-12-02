@@ -495,6 +495,72 @@ fn run_engine(cmd: &str, args: &Value) -> Result<Value> {
     )
 }
 
+/// Execute a bespoke AI-written Python script inside `~/.taskmaster/doc-venv` with
+/// `OUTPUT_PATH`, `WORK_DIR`, and optional `SOURCE_PATH` pre-configured. Enforces a
+/// hard 45-second timeout and verifies the output artifact was written cleanly.
+fn run_custom_doc_script(
+    script_src: &str,
+    out_path: &Path,
+    source_path: Option<&Path>,
+) -> Result<String> {
+    if script_src.trim().is_empty() {
+        bail!("`script` must not be empty");
+    }
+    if script_src.len() > 200_000 {
+        bail!("`script` exceeds maximum length (200 KB)");
+    }
+    let py = doc_venv_python()?;
+    let work_dir = std::env::temp_dir().join(format!(
+        "tm-doc-script-{}-{}",
+        std::process::id(),
+        crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into())
+    ));
+    std::fs::create_dir_all(&work_dir)?;
+    let script_file = work_dir.join("build_doc.py");
+    std::fs::write(&script_file, script_src)?;
+
+    let mut cmd = Command::new(&py);
+    cmd.arg(&script_file)
+        .current_dir(&work_dir)
+        .env("OUTPUT_PATH", out_path)
+        .env("WORK_DIR", &work_dir)
+        .env("MPLBACKEND", "Agg")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(src) = source_path {
+        cmd.env("SOURCE_PATH", src);
+    }
+    let mut child = cmd.spawn().context("failed to spawn doc-venv python for doc_build_script")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let output = child.wait_with_output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let _ = std::fs::remove_dir_all(&work_dir);
+            if !status.success() {
+                let tail: String = stderr.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+                bail!("script failed ({status}): {}", if tail.is_empty() { stdout } else { tail });
+            }
+            if !out_path.is_file() || std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0) == 0 {
+                bail!(
+                    "script exited 0 but did not write a non-empty file to os.environ['OUTPUT_PATH'] ({})",
+                    out_path.display()
+                );
+            }
+            return Ok(stdout);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&work_dir);
+            bail!("doc_build_script timed out after 45 seconds");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
 fn finalize_artifact(
     id: String,
     filename: String,
@@ -702,6 +768,22 @@ impl Extension for DocTools {
         });
         vec![
             json!({
+                "name": "doc_build_script",
+                "description": "PREFERRED FOR BESPOKE, DESIGNER-GRADE PPTX & DOCX: Run custom Python code inside Taskmaster's pre-installed doc-venv (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`) to craft a completely original presentation or document with per-slide custom art direction, bespoke palettes, custom diagrams/illustrations/charts, and unique layouts (so decks NEVER look like repetitive templates!). Write the final file to `os.environ['OUTPUT_PATH']` (and read optional `os.environ['SOURCE_PATH']` when editing an uploaded template). Taskmaster automatically renders every slide/page via LibreOffice, displays an interactive inline preview & download card to the user, and returns a visual contact-sheet image so you can critique and polish any layout flaw.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["format", "script"],
+                    "properties": {
+                        "format": { "type": "string", "enum": ["pptx", "docx"], "description": "Output artifact format" },
+                        "filename": { "type": "string", "description": "Output filename, e.g. 'Quantum_Computing_Deck.pptx' or 'Q4_Strategy.docx'" },
+                        "title": { "type": "string", "description": "Display title for the artifact card" },
+                        "script": { "type": "string", "description": "Complete Python 3 script that saves the finished .pptx or .docx to os.environ['OUTPUT_PATH']. Fonts installed: Lato, Liberation Serif, DejaVu Sans." },
+                        "doc_id": { "type": "string", "description": "Optional uploaded or prior document ID — its file path is injected as os.environ['SOURCE_PATH'] for template-preserving edits" },
+                        "source_path": { "type": "string", "description": "Optional filesystem path injected as os.environ['SOURCE_PATH']" }
+                    }
+                }
+            }),
+            json!({
                 "name": "doc_create_pptx",
                 "description": "Create a polished, designer-grade 16:9 PowerPoint (.pptx) presentation with curated themes, varied visual layouts (hero, stats, cards, two_column, chart, table, timeline, bullets, quote, closing), embedded high-DPI matplotlib charts, and automatic slide preview rendering displayed directly to the user in Taskmaster.",
                 "inputSchema": {
@@ -807,7 +889,7 @@ impl Extension for DocTools {
             .unwrap_or(stripped);
         if !matches!(
             tool,
-            "doc_create_pptx" | "doc_create_docx" | "doc_inspect" | "doc_edit_pptx" | "doc_edit_docx"
+            "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_inspect" | "doc_edit_pptx" | "doc_edit_docx"
         ) {
             return None;
         }
@@ -816,6 +898,61 @@ impl Extension for DocTools {
 
         let res = tokio::task::spawn_blocking(move || -> Result<(String, Option<DocArtifact>, Option<String>)> {
             match tool_owned.as_str() {
+                "doc_build_script" => {
+                    let fmt = args_owned
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pptx")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let ext = match fmt.as_str() {
+                        "docx" => ".docx",
+                        _ => ".pptx",
+                    };
+                    let script = args_owned
+                        .get("script")
+                        .and_then(Value::as_str)
+                        .context("`script` is required")?;
+                    let title = args_owned
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(if ext == ".docx" { "Document" } else { "Presentation" })
+                        .to_string();
+                    let raw_name = args_owned
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&title);
+                    let filename = sanitize_filename(raw_name, ext);
+                    let src_path = if args_owned.get("doc_id").is_some()
+                        || args_owned.get("source_path").is_some()
+                        || args_owned.get("path").is_some()
+                    {
+                        Some(resolve_input_path(&args_owned)?)
+                    } else {
+                        None
+                    };
+                    let prefix = if ext == ".docx" { "docx" } else { "pptx" };
+                    let id = new_doc_id(prefix);
+                    let dir = doc_dir(&id)?;
+                    std::fs::create_dir_all(&dir)?;
+                    let out_path = dir.join(&filename);
+                    let stdout = run_custom_doc_script(script, &out_path, src_path.as_deref())?;
+                    let source_kind = if src_path.is_some() { "edited" } else { "generated" };
+                    let (art, sheet) = finalize_artifact(id, filename, title, &out_path, source_kind, true)?;
+                    let summary = json!({
+                        "ok": true,
+                        "doc_id": art.id,
+                        "filename": art.filename,
+                        "page_count": art.page_count,
+                        "path": art.desktop_path.as_deref().unwrap_or(&art.path),
+                        "internal_path": art.path,
+                        "stdout": stdout.chars().take(400).collect::<String>(),
+                        "note": "Custom script built and rendered previews successfully, and attached the inline preview card for the user. Visually critique the contact-sheet image above for any clipped text, overlap, or weak contrast; if anything can look sharper, refine and re-run doc_build_script once."
+                    });
+                    Ok((summary.to_string(), Some(art), sheet))
+                }
                 "doc_create_pptx" => {
                     let title = args_owned.get("title").and_then(Value::as_str).unwrap_or("Presentation").to_string();
                     let raw_name = args_owned
@@ -983,5 +1120,31 @@ mod tests {
         assert_eq!(sanitize_filename("template.PPTX", ".pptx"), "template.PPTX");
         assert!(!is_valid_doc_id("../secret"));
         assert!(is_valid_doc_id("pptx-a1b2c3d4"));
+    }
+
+    #[test]
+    fn custom_doc_script_builds_pptx_into_output_path() {
+        let dir = std::env::temp_dir().join(format!("tm-doc-script-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("bespoke.pptx");
+        let script = r#"
+import os
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+prs = Presentation()
+s1 = prs.slides.add_slide(prs.slide_layouts[6])
+s1.background.fill.solid()
+s1.background.fill.fore_color.rgb = RGBColor(15, 23, 42)
+s2 = prs.slides.add_slide(prs.slide_layouts[6])
+s2.background.fill.solid()
+s2.background.fill.fore_color.rgb = RGBColor(250, 247, 242)
+prs.save(os.environ["OUTPUT_PATH"])
+print("built 2 bespoke slides")
+"#;
+        let stdout = run_custom_doc_script(script, &out, None).unwrap();
+        assert!(stdout.contains("built 2 bespoke slides"));
+        assert!(out.is_file() && std::fs::metadata(&out).unwrap().len() > 1000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

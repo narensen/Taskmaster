@@ -963,7 +963,9 @@ function HelpTab() {
 
 export function Settings() {
   const [tab, setTab] = useState<TabId>(initialTab);
+  const [visited, setVisited] = useState<Set<TabId>>(() => new Set([initialTab()]));
   const [filter, setFilter] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const roleSettings = useSettings();
   const daemon = {
     data: roleSettings.data,
@@ -997,6 +999,12 @@ export function Settings() {
   };
 
   const selectTab = (next: TabId, scrollToId?: string) => {
+    setVisited((prev) => {
+      if (prev.has(next)) return prev;
+      const copy = new Set(prev);
+      copy.add(next);
+      return copy;
+    });
     setTab(next);
     const url = next === "agents" && !scrollToId ? "/settings" : `/settings?tab=${next}${scrollToId ? `#${scrollToId}` : ""}`;
     window.history.replaceState(null, "", url);
@@ -1016,6 +1024,7 @@ export function Settings() {
     const id = decodeURIComponent(window.location.hash.slice(1));
     const owner = SECTION_TO_TAB[id];
     if (owner && owner !== tab) {
+      setVisited((prev) => (prev.has(owner) ? prev : new Set(prev).add(owner)));
       setTab(owner);
       return;
     }
@@ -1071,32 +1080,39 @@ export function Settings() {
   }, [filter]);
 
   return (
-    <div className="page settings">
-      <header className="page-head">
+    <div className="page settings settings-modern">
+      <header className="page-head settings-top-head">
         <div className="grow">
           <h1>Settings</h1>
           <p className="page-lede">{activeTabDef.note}</p>
         </div>
-      </header>
-
-      <div className="settings-layout">
-        <nav className="settings-toc" aria-label="Settings sections">
-          <div className="settings-filter">
+        <div className="settings-search-wrap">
+          <div className="settings-filter settings-search-pill">
             <Search size={13} aria-hidden />
             <input
+              ref={searchInputRef}
               type="search"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setFilter("");
+                  searchInputRef.current?.blur();
+                } else if (e.key === "Enter" && matches && matches.length > 0) {
+                  e.preventDefault();
+                  const first = matches[0]!;
+                  setFilter("");
+                  selectTab(first.tabId, first.id);
+                }
+              }}
               placeholder="Find a setting…"
               aria-label="Find a setting"
             />
           </div>
-
-          {matches ? (
-            <div className="toc-group">
-              <div className="toc-label">Matches</div>
+          {matches && (
+            <div className="settings-search-pop" role="listbox" aria-label="Matching settings">
               {matches.length === 0 ? (
-                <div className="muted small" style={{ padding: "4px 8px" }}>
+                <div className="muted small" style={{ padding: "8px 10px" }}>
                   No matching settings.
                 </div>
               ) : (
@@ -1116,50 +1132,54 @@ export function Settings() {
                 ))
               )}
             </div>
-          ) : (
-            <div className="settings-tabs" role="tablist" aria-label="Settings categories" aria-orientation="vertical">
-              {TABS.map((t) => {
-                const Icon = t.icon;
-                const active = tab === t.id;
-                return (
-                  <div key={t.id} className="toc-cat">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      className={`toc-tab ${active ? "on" : ""}`}
-                      data-testid={`settings-tab-${t.id}`}
-                      onClick={() => selectTab(t.id)}
-                    >
-                      <Icon size={14} aria-hidden />
-                      <span>{t.label}</span>
-                    </button>
-                    {active && t.items.length > 1 && (
-                      <div className="toc-sub">
-                        {t.items.map(([id, title]) => (
-                          <a
-                            key={id}
-                            href={`#${id}`}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-                            }}
-                          >
-                            {title}
-                          </a>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
           )}
-        </nav>
+        </div>
+      </header>
 
+      <nav className="settings-bar-sticky" aria-label="Settings sections">
+        <div className="settings-bar-tabs" role="tablist" aria-label="Settings categories">
+          {TABS.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`settings-bar-tab ${active ? "on" : ""}`}
+                data-testid={`settings-tab-${t.id}`}
+                onClick={() => selectTab(t.id)}
+              >
+                <Icon size={13} aria-hidden />
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {activeTabDef.items.length > 1 && (
+          <div className="settings-bar-jumps" aria-label={`${activeTabDef.label} sections`}>
+            {activeTabDef.items.map(([id, title]) => (
+              <a
+                key={id}
+                href={`#${id}`}
+                className="settings-jump-pill"
+                onClick={(e) => {
+                  e.preventDefault();
+                  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                }}
+              >
+                {title}
+              </a>
+            ))}
+          </div>
+        )}
+      </nav>
+
+      <div className="settings-content-wrap">
         <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
-          {tab === "agents" && (
-            <>
+          {visited.has("agents") && (
+            <div hidden={tab !== "agents"} className="settings-tab-pane">
               {isDesktop() ? <Updates /> : <DaemonUpdates />}
               <ComputerUseSection />
 
@@ -1485,15 +1505,39 @@ export function Settings() {
                   </label>
                 </Section>
               )}
-            </>
+            </div>
           )}
 
-          {tab === "connection" && <ConnectionTab daemon={daemon.data} />}
-          {tab === "tools" && <ToolsTab onImported={(next) => daemon.setData(next)} />}
-          {tab === "operations" && <OperationsTab />}
-          {tab === "appearance" && <AppearanceTab />}
-          {tab === "alerts" && <AlertsTab />}
-          {tab === "help" && <HelpTab />}
+          {visited.has("connection") && (
+            <div hidden={tab !== "connection"} className="settings-tab-pane">
+              <ConnectionTab daemon={daemon.data} />
+            </div>
+          )}
+          {visited.has("tools") && (
+            <div hidden={tab !== "tools"} className="settings-tab-pane">
+              <ToolsTab onImported={(next) => daemon.setData(next)} />
+            </div>
+          )}
+          {visited.has("operations") && (
+            <div hidden={tab !== "operations"} className="settings-tab-pane">
+              <OperationsTab />
+            </div>
+          )}
+          {visited.has("appearance") && (
+            <div hidden={tab !== "appearance"} className="settings-tab-pane">
+              <AppearanceTab />
+            </div>
+          )}
+          {visited.has("alerts") && (
+            <div hidden={tab !== "alerts"} className="settings-tab-pane">
+              <AlertsTab />
+            </div>
+          )}
+          {visited.has("help") && (
+            <div hidden={tab !== "help"} className="settings-tab-pane">
+              <HelpTab />
+            </div>
+          )}
         </div>
       </div>
     </div>

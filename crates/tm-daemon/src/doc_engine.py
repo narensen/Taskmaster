@@ -1007,7 +1007,14 @@ def cmd_create_pptx(args):
 
     total = len(slides_spec)
     for idx, s_spec in enumerate(slides_spec, start=1):
-        render_styled_slide(prs, s_spec, theme, title, idx, total)
+        # Allow per-slide theme/palette overrides so every page can carry its own mood.
+        slide_theme = dict(theme)
+        if s_spec.get("theme"):
+            slide_theme = resolve_pptx_theme(s_spec["theme"])
+        for k in ("bg", "surface", "surface_alt", "border", "primary", "accent", "text", "muted", "on_primary"):
+            if s_spec.get(k):
+                slide_theme[k] = clean_hex(s_spec[k], slide_theme[k])
+        render_styled_slide(prs, s_spec, slide_theme, title, idx, total)
 
     prs.save(str(out_path))
     return {

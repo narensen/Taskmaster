@@ -3,7 +3,7 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowDown, Check, Code2, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertCircle, ArrowDown, ArrowUp, Check, Code2, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
 import { takeAttachments } from "../App";
@@ -1397,8 +1397,8 @@ export function RunView({ id }: { id: string }) {
             if (next !== null) void api.editNote(id, lastQueued.id, next || undefined).then(data.reloadNotes);
           }}
           footer={
-            <div className="composer-foot run-composer-foot">
-              <div className="composer-actions">
+            <div className="composer-foot-unified run-composer-foot">
+              <div className="composer-group">
                 <ModePicker<PickMode>
                   value={reviewPicked && settled && detail.branch ? "review" : runMode}
                   onChange={(m) => {
@@ -1410,13 +1410,26 @@ export function RunView({ id }: { id: string }) {
                 />
                 {settled && <SwitchProviders id={id} detail={detail} onSwitched={() => void data.reload()} />}
               </div>
-              <span className="muted small">
-                {settled
-                  ? "Enter to send"
-                  : p.chatSendMode === "steer"
-                    ? "Enter: Steer · ⌘↵: Queue · Alt+↑: edit last"
-                    : "Enter: Queue · ⌘↵: Steer · Alt+↑: edit last"}
-              </span>
+              <div className="composer-group composer-end-actions">
+                <span className="muted small run-composer-hint">
+                  {settled
+                    ? "Enter to send"
+                    : p.chatSendMode === "steer"
+                      ? "Enter: Steer · ⌘↵: Queue"
+                      : "Enter: Queue · ⌘↵: Steer"}
+                </span>
+                <button
+                  type="button"
+                  className="send-btn"
+                  aria-label="Send message"
+                  onClick={() => {
+                    const msg = composer.current?.read();
+                    if (msg && messageText(msg)) void send(msg);
+                  }}
+                >
+                  <ArrowUp size={15} />
+                </button>
+              </div>
             </div>
           }
         />

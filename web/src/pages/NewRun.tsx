@@ -290,91 +290,86 @@ export function NewRun() {
           }
           onSend={(m) => submit(m)}
           footer={
-            <div className="composer-foot-stack">
-              <div className="composer-foot-row">
-                <div className="composer-group">
-                  <ModePicker value={runMode} onChange={setRunMode} />
-                  <PermissionPicker value={permission} onChange={setPermission} />
-                  <GoalButton value={goal} onChange={setGoal} />
-                  <RaceButton providers={list} value={race} onChange={setRace} />
-                </div>
-                <div className="composer-group composer-utils">
-                  <button
-                    type="button"
-                    className="icon composer-util-btn"
-                    aria-label="Attach"
-                    title="Attach files or screenshots"
-                    onClick={() => fileInput.current?.click()}
-                  >
-                    <Paperclip size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`icon composer-util-btn ${issueOpen ? "on" : ""}`}
-                    aria-label="Import issue"
-                    title="Import a GitHub or GitLab issue URL"
-                    aria-expanded={issueOpen}
-                    onClick={() => setIssueOpen((v) => !v)}
-                  >
-                    <Link2 size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon composer-util-btn"
-                    aria-label="Copy a link to this prompt"
-                    title="Copy a link that opens New Run with this prompt (it never sends on its own)"
-                    data-testid="copy-prompt-link"
-                    onClick={() => {
-                      const text = composer.current ? messageText(composer.current.read()) : "";
-                      if (!text.trim()) {
-                        toast("Write a prompt first", "The link carries the text in the composer.");
-                        return;
-                      }
-                      void navigator.clipboard?.writeText(promptLink(text, runMode)).then(() => toast("Prompt link copied", undefined, 2000));
-                    }}
-                  >
-                    <ListChecks size={14} />
-                  </button>
-                </div>
+            <div className="composer-foot-unified">
+              <div className="composer-group composer-models">
+                <ProviderPicker
+                  label="Quick master model"
+                  variant="pill"
+                  prefix="Master"
+                  side="top"
+                  providers={list}
+                  loading={providers.isLoading}
+                  value={master}
+                  onChange={(pick) => setSeat("master", pick)}
+                  onMoreRoles={() => setAdvanced(true)}
+                  testId="master-model-picker"
+                />
+                <WorkersPicker
+                  providers={list}
+                  loading={providers.isLoading}
+                  value={worker}
+                  onChange={(pick) => setSeat("worker", pick)}
+                  pages={pages}
+                  onPages={setPages}
+                  max={max}
+                  side="top"
+                  onMoreRoles={() => setAdvanced(true)}
+                />
+                <span className="composer-pill-sep" aria-hidden />
+                <ModePicker value={runMode} onChange={setRunMode} />
+                <PermissionPicker value={permission} onChange={setPermission} />
+                <GoalButton value={goal} onChange={setGoal} />
+                <RaceButton providers={list} value={race} onChange={setRace} />
+                <SelectMenu
+                  ariaLabel="Run budget cap"
+                  title="Maximum USD spend cap for this run"
+                  variant="pill"
+                  side="top"
+                  icon={<Coins size={13} />}
+                  prefix="Cap: "
+                  value={budgetCap}
+                  options={budgetOptions}
+                  onChange={setBudgetCap}
+                  testId="budget-cap-picker"
+                />
               </div>
-              <div className="composer-foot-row composer-foot-bottom">
-                <div className="composer-group composer-models">
-                  <ProviderPicker
-                    label="Quick master model"
-                    variant="pill"
-                    prefix="Master"
-                    side="top"
-                    providers={list}
-                    loading={providers.isLoading}
-                    value={master}
-                    onChange={(pick) => setSeat("master", pick)}
-                    onMoreRoles={() => setAdvanced(true)}
-                    testId="master-model-picker"
-                  />
-                  <WorkersPicker
-                    providers={list}
-                    loading={providers.isLoading}
-                    value={worker}
-                    onChange={(pick) => setSeat("worker", pick)}
-                    pages={pages}
-                    onPages={setPages}
-                    max={max}
-                    side="top"
-                    onMoreRoles={() => setAdvanced(true)}
-                  />
-                  <SelectMenu
-                    ariaLabel="Run budget cap"
-                    title="Maximum USD spend cap for this run"
-                    variant="pill"
-                    side="top"
-                    icon={<Coins size={13} />}
-                    prefix="Cap: "
-                    value={budgetCap}
-                    options={budgetOptions}
-                    onChange={setBudgetCap}
-                    testId="budget-cap-picker"
-                  />
-                </div>
+              <div className="composer-group composer-end-actions">
+                <button
+                  type="button"
+                  className="comp-icon-btn"
+                  aria-label="Attach"
+                  title="Attach files or screenshots"
+                  onClick={() => fileInput.current?.click()}
+                >
+                  <Paperclip size={14} />
+                </button>
+                <button
+                  type="button"
+                  className={`comp-icon-btn ${issueOpen ? "is-active" : ""}`}
+                  aria-label="Import issue"
+                  title="Import a GitHub or GitLab issue URL"
+                  aria-expanded={issueOpen}
+                  onClick={() => setIssueOpen((v) => !v)}
+                >
+                  <Link2 size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="comp-icon-btn"
+                  aria-label="Copy a link to this prompt"
+                  title="Copy a link that opens New Run with this prompt (it never sends on its own)"
+                  data-testid="copy-prompt-link"
+                  onClick={() => {
+                    const text = composer.current ? messageText(composer.current.read()) : "";
+                    if (!text.trim()) {
+                      toast("Write a prompt first", "The link carries the text in the composer.");
+                      return;
+                    }
+                    void navigator.clipboard?.writeText(promptLink(text, runMode)).then(() => toast("Prompt link copied", undefined, 2000));
+                  }}
+                >
+                  <ListChecks size={14} />
+                </button>
                 <button
                   type="button"
                   className="send-btn"

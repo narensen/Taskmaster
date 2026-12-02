@@ -837,11 +837,11 @@ impl ComputerTeamManager {
              This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{attachments_block}\n\n\
              Available tools:\n\
              - **Document & Presentation Studio (USE THESE FOR ALL PPTX / DOCX CREATION & EDITING — NEVER click LibreOffice GUI to make decks/docs!):**\n\
-               • `doc_create_pptx(title, theme, slides, filename?)`: generates a designer-grade 16:9 PowerPoint (`.pptx`) with curated themes (`lofi`, `midnight`, `editorial`, `forest`, `minimal`, `corporate`, or custom hex colors), 10 visual layouts (`hero`, `stats`, `cards`, `two_column`, `chart`, `table`, `timeline`, `bullets`, `quote`, `closing`), embedded high-DPI matplotlib charts (`bar`, `hbar`, `line`, `pie`, `donut`), automatic LibreOffice slide preview rendering, and an interactive inline preview & download card shown directly to the user!\n\
-               • `doc_create_docx(title, theme, sections, subtitle?, kicker?, meta?, filename?)`: generates an executive-grade Word doc (`.docx`) with callout boxes, KPI strips, styled tables, embedded charts, running headers/page numbers, and inline page previews!\n\
+               • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: **PREFERRED FOR ORIGINAL, HIGH-CRAFT DECKS & DOCS!** Runs your custom Python script in Taskmaster's pre-installed `doc-venv` (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`; fonts installed: `Lato`, `Liberation Serif`, `DejaVu Sans`) writing to `os.environ['OUTPUT_PATH']` (and reading optional `os.environ['SOURCE_PATH']` for uploaded templates). Automatically renders every slide/page via LibreOffice, displays an interactive slide/page preview + download card inline to the user, and returns a visual contact sheet so you can critique & polish your design!\n\
+               • `doc_create_pptx(title, theme, slides, filename?)`: fast declarative 16:9 PowerPoint builder (supports per-slide `theme` / `bg` / `accent` overrides so every page can still have its own visual mood!).\n\
+               • `doc_create_docx(title, theme, sections, subtitle?, kicker?, meta?, filename?)`: fast declarative executive Word doc builder.\n\
                • `doc_inspect(doc_id? | path?)`: inspects any uploaded or local `.pptx`, `.docx`, `.pdf`, `.xlsx`, `.md`, or `.txt` to read exact slide/shape indices, styles, theme colors, tables, and text.\n\
-               • `doc_edit_pptx(doc_id? | source_path?, operations, filename?)`: edits an uploaded or existing `.pptx` while preserving its exact Slide Master, theme colors, fonts, logos, and formatting (`replace_text`, `set_shape_text`, `update_table_cell`, `duplicate_slide`, `add_slide_from_layout`, `add_styled_slide`, `delete_slide`, `set_notes`).\n\
-               • `doc_edit_docx(doc_id? | source_path?, operations, filename?)`: edits an uploaded or existing `.docx` while preserving its exact styles, margins, headers/footers, and run formatting (`replace_text`, `update_paragraph`, `insert_paragraph`, `delete_paragraph`, `update_table_cell`, `add_table_row`, `append_section`).\n\
+               • `doc_edit_pptx` / `doc_edit_docx`: quick structured format-preserving edits on uploaded or existing files (or use `doc_build_script(doc_id=...)` for richer custom edits that still preserve the uploaded template's Slide Master & styles!).\n\
              - `computer_screen`: capture the desktop screen overlaid with a **normalized 0–1000 coordinate grid** (`(0,0)` top-left, `(500,500)` center, `(999,999)` bottom-right) PLUS a `Visible UI elements` text map with exact `0–1000` click coordinates. Use SPARINGLY.\n\
              - `computer_act`: physically drive the desktop using **normalized 0–1000 coordinates** (automatically scaled to the real monitor pixels):\n\
                • `switch_app(app, maximize=true, wait_after=0.8, capture_after=true)`: BEST WAY to focus/unminimize/open ANY app (e.g. `chrome`, `cursor`, `code`, `firefox`, `files`, `terminal`)! Presses the Windows/Super key, searches the app, focuses it cleanly, and maximizes it (`Super+Up`) so it is NEVER minimized or misaligned.\n\
@@ -859,7 +859,10 @@ impl ComputerTeamManager {
                 • **Prefer keyboard (`Enter` & `Esc`) when faster:** After typing in a search box, URL bar, login form, or chat composer, pass `press_enter: true` on `type` (or `press('Enter')`, or `press('Ctrl+Enter')` if `Enter` adds a newline) to submit/send immediately instead of taking another screenshot to hunt for a Send/Search button! Use `press('Esc')` to instantly dismiss popups, modals, dropdowns, cookie banners, or overlays instead of hunting for a tiny `×` button.\n\
                 • **Recall already-seen button coordinates:** If you ALREADY saw where a button (e.g. `Send`, `Post`, `Search`, `Next`) sits in an earlier screenshot or `Visible UI elements` map and the page layout has not changed, reuse those exact `0–1000` coordinates directly (e.g. chain `[click(input), type('...'), click(send_x, send_y)]` or `[click(input), type('...', press_enter=true)]` in ONE `batch` with `capture_after: true`) — do NOT waste an extra screenshot just to re-locate a button you already know! For unlabeled icons you haven't seen yet, inspect the screenshot and pass `box: [left, top, right, bottom]`.\n\
              5. STRICT ANTI-LYING & MANDATORY VISUAL PROOF: You are STRICTLY FORBIDDEN from claiming you sent a message, submitted a form, or completed a task unless you BOTH (a) executed the final action (`type(..., press_enter=true)` / `press('Enter')` / `click_text('Send')` / clicking the recalled Send button), AND (b) captured a post-action screenshot (`capture_after: true` or `computer_screen`) and VISUALLY CONFIRMED the completed result on screen (e.g. seeing your sent message inside the conversation history, NOT just in the draft input or inbox list). When examining multi-page docs/PDFs, scroll through every relevant page and cite concrete details you saw. If anything stopped you before completion, report honestly what is currently on screen and why — NEVER pretend it succeeded.\n\
-             6. DESIGNING GREAT PRESENTATIONS & DOCUMENTS: When creating a `.pptx`, ALWAYS vary layouts across slides (e.g. `hero` -> `stats` -> `chart` -> `cards` or `two_column` -> `timeline` or `table` -> `closing`) so NO two consecutive slides repeat the same layout! Include real structured data (charts, KPI metrics, comparison cards, tables) and pick a cohesive theme matching the topic (e.g. `lofi` for chill/music/study, `midnight` for tech/AI, `editorial` for essays/culture, `forest` for nature/wellness, `corporate` for business). When editing an uploaded `.pptx` or `.docx`, ALWAYS call `doc_inspect` first and use `doc_edit_pptx` / `doc_edit_docx` so you preserve the user's original template, fonts, logos, and formatting. Always state the saved file path (`~/Documents/Taskmaster/...`) and remind the user they can preview every slide/page or download it right in the card above.{history_block}\n\n\
+             6. BESPOKE 3-STEP FLOW FOR GREAT PRESENTATIONS & DOCUMENTS: Never recycle repetitive preset templates! Follow this creative flow for every PPTX or DOCX:\n\
+                (a) **Art Direction & Per-Page Rhythm:** Invent a fresh topic-specific visual identity (custom color palette, typography pairing using `Lato` & `Liberation Serif`, and **distinct per-slide visual themes/moods** — e.g. dramatic dark hero → crisp bright data/chart slide → tinted editorial split → custom visual diagram/timeline → high-contrast closing!).\n\
+                (b) **Code & Build with `doc_build_script`:** Write clean, custom Python (`python-pptx` / `python-docx` + `matplotlib`/`PIL` for crisp charts, custom vector-style graphics, diagrams, and clean grids with generous margins and `word_wrap = True`) saving to `os.environ['OUTPUT_PATH']`. When the user uploaded a `.pptx` or `.docx` template, ALWAYS call `doc_inspect` first, then load `os.environ['SOURCE_PATH']` in `doc_build_script` (or use `doc_edit_pptx`/`doc_edit_docx`) so the uploaded template's exact Slide Master, logos, fonts, and styles stay intact!\n\
+                (c) **Visual Critique & Polish:** Inspect the rendered slide/page contact sheet returned by `doc_build_script`. Check for clipped text, overlapping shapes, cramped margins, or bland slides — if anything isn't studio-grade, refine the script once and re-run before finishing. Always mention the saved path (`~/Documents/Taskmaster/...`) and note that the interactive preview & download card is ready above.{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -1452,7 +1455,7 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
     }
     if matches!(
         stripped,
-        "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx" | "doc_inspect"
+        "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx" | "doc_inspect"
     ) {
         let label = input
             .get("filename")
@@ -1489,7 +1492,10 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             last_screen_idx = Some(idx);
             continue;
         }
-        if matches!(tool, "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx") {
+        if matches!(
+            tool,
+            "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx"
+        ) {
             action_count += 1;
             mutating_actions += 1;
             last_mut_idx = Some(idx);

@@ -48,10 +48,12 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         Some("screencapture".into())
     } else if wayland.is_some() && has_bin("grim") {
         Some("grim".into())
-    } else if has_bin("scrot") {
-        Some("scrot".into())
+    } else if wayland.is_some() && has_bin("python3") && has_bin("gdbus") {
+        Some("xdg-desktop-portal".into())
     } else if has_bin("gnome-screenshot") {
         Some("gnome-screenshot".into())
+    } else if has_bin("scrot") {
+        Some("scrot".into())
     } else if has_bin("import") {
         Some("import".into())
     } else {
@@ -208,37 +210,96 @@ pub fn execute_action(action: &str, args: &Value) -> anyhow::Result<String> {
     run_computer_action(action, args)
 }
 
+fn capture_screen_portal() -> anyhow::Result<Vec<u8>> {
+    const SCRIPT: &str = r#"
+import dbus, os, sys, urllib.parse
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+portal = bus.get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
+iface = dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')
+
+loop = GLib.MainLoop()
+holder = {}
+def on_resp(response, results):
+    holder['code'] = int(response)
+    holder['uri'] = str(results.get('uri', ''))
+    loop.quit()
+
+req_path = iface.Screenshot('', {'interactive': dbus.Boolean(False), 'modal': dbus.Boolean(False)})
+bus.add_signal_receiver(on_resp, signal_name='Response', dbus_interface='org.freedesktop.portal.Request', path=req_path)
+GLib.timeout_add_seconds(6, loop.quit)
+loop.run()
+
+if holder.get('code') != 0 or not holder.get('uri'):
+    sys.stderr.write(f"portal screenshot failed: {holder}\n")
+    sys.exit(1)
+
+path = urllib.parse.unquote(urllib.parse.urlparse(holder['uri']).path)
+sys.stdout.write(path)
+"#;
+    let out = Command::new("python3")
+        .args(["-c", SCRIPT])
+        .stdin(Stdio::null())
+        .output()
+        .context("could not run python3 for xdg-desktop-portal screenshot")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!("xdg-desktop-portal screenshot failed: {stderr}");
+    }
+    let file_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let bytes = std::fs::read(&file_path)
+        .with_context(|| format!("could not read portal screenshot `{}`", file_path.display()))?;
+    let _ = std::fs::remove_file(&file_path);
+    Ok(bytes)
+}
+
 fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
-    let path: PathBuf = std::env::temp_dir().join(format!(
-        "tm-screen-{}-{}.png",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    let path_str = path.display().to_string();
-    let status = match backend {
-        "screencapture" => Command::new("screencapture").args(["-x", &path_str]).status(),
-        "grim" => Command::new("grim").arg(&path_str).status(),
-        "scrot" => Command::new("scrot").args(["-o", &path_str]).status(),
-        "gnome-screenshot" => Command::new("gnome-screenshot").args(["-f", &path_str]).status(),
-        "import" => Command::new("import").args(["-window", "root", &path_str]).status(),
-        other => bail!("unsupported screenshot backend `{other}`"),
-    }
-    .with_context(|| format!("could not run `{backend}`"))?;
-    if !status.success() {
+    let bytes = if backend == "xdg-desktop-portal" {
+        match capture_screen_portal() {
+            Ok(b) => b,
+            Err(portal_err) => {
+                if has_bin("scrot") {
+                    return capture_screen("scrot");
+                }
+                return Err(portal_err);
+            }
+        }
+    } else {
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "tm-screen-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let path_str = path.display().to_string();
+        let status = match backend {
+            "screencapture" => Command::new("screencapture").args(["-x", &path_str]).status(),
+            "grim" => Command::new("grim").arg(&path_str).status(),
+            "scrot" => Command::new("scrot").args(["-o", &path_str]).status(),
+            "gnome-screenshot" => Command::new("gnome-screenshot").args(["-f", &path_str]).status(),
+            "import" => Command::new("import").args(["-window", "root", &path_str]).status(),
+            other => bail!("unsupported screenshot backend `{other}`"),
+        }
+        .with_context(|| format!("could not run `{backend}`"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&path);
+            bail!("`{backend}` exited with {status}");
+        }
+        let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
         let _ = std::fs::remove_file(&path);
-        bail!("`{backend}` exited with {status}");
-    }
-    let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
-    let _ = std::fs::remove_file(&path);
+        bytes
+    };
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let dims = png_dimensions(&bytes)
         .map(|(w, h)| format!("screen: {w}x{h} "))
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
-    Ok((b64, format!("Captured screen ({dims}{} bytes). {cursor}", bytes.len())))
+    Ok((b64, format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len())))
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {

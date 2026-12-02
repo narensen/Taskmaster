@@ -394,6 +394,39 @@ pub(super) async fn get_computer_session(
     ok(json!(session))
 }
 
+pub(super) async fn computer_wayland_connect(State(app): State<Arc<App>>) -> Reply {
+    require_computer_use_enabled(&app)?;
+    let status = tokio::task::spawn_blocking(crate::wayland_input::connect)
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(status))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResumeComputerSessionBody {
+    note: Option<String>,
+}
+
+pub(super) async fn resume_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ResumeComputerSessionBody>,
+) -> Reply {
+    let note = body.note.and_then(|s| {
+        let t = s.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    });
+    if !app.computer_team.resume_handoff(&id, note) {
+        return Err(fail(StatusCode::CONFLICT, "This computer session is not waiting for human intervention."));
+    }
+    let session = app
+        .computer_team
+        .get(&id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
+    ok(json!(session))
+}
+
 pub(super) async fn cancel_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,

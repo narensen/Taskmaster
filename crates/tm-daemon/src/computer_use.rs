@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -26,6 +26,7 @@ pub struct ComputerCapabilities {
     pub enabled: bool,
     pub display: Option<String>,
     pub wayland: Option<String>,
+    pub wayland_remote_connected: bool,
     pub screenshot_backend: Option<String>,
     pub pointer_backend: Option<String>,
     pub keyboard_backend: Option<String>,
@@ -60,7 +61,12 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
-    let pointer_backend = if has_bin("xdotool") {
+    let wayland_portal_ready = wayland.is_some() && has_bin("python3") && has_bin("gdbus");
+    let wayland_remote_connected = wayland_portal_ready && crate::wayland_input::is_connected();
+
+    let pointer_backend = if wayland_portal_ready {
+        Some("wayland-portal".into())
+    } else if has_bin("xdotool") {
         Some("xdotool".into())
     } else if has_bin("ydotool") {
         Some("ydotool".into())
@@ -70,7 +76,9 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
-    let keyboard_backend = if wayland.is_some() && has_bin("wtype") {
+    let keyboard_backend = if wayland_portal_ready {
+        Some("wayland-portal".into())
+    } else if wayland.is_some() && has_bin("wtype") {
         Some("wtype".into())
     } else if has_bin("xdotool") {
         Some("xdotool".into())
@@ -120,6 +128,7 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         enabled,
         display,
         wayland,
+        wayland_remote_connected,
         screenshot_backend,
         pointer_backend,
         keyboard_backend,
@@ -134,10 +143,30 @@ pub fn computer_use_env_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+const MAX_ACTS_PER_SESSION: usize = 14;
+const MAX_SCREENS_PER_SESSION: usize = 12;
+
+struct LastAction {
+    action: String,
+    x: Option<i64>,
+    y: Option<i64>,
+    text: Option<String>,
+}
+
+#[derive(Default)]
+struct ActionGuard {
+    acts: usize,
+    screens: usize,
+    consecutive_screens: usize,
+    last_action: Option<LastAction>,
+    repeat_count: usize,
+}
+
 /// Daemon MCP extension exposing `computer_screen` and `computer_act`.
 pub struct ComputerTools {
     enabled: bool,
     live: Arc<Live>,
+    guard: Mutex<ActionGuard>,
 }
 
 impl ComputerTools {
@@ -145,6 +174,7 @@ impl ComputerTools {
         Arc::new(Self {
             enabled: enabled || computer_use_env_enabled(),
             live,
+            guard: Mutex::new(ActionGuard::default()),
         })
     }
 
@@ -158,6 +188,21 @@ impl ComputerTools {
     }
 
     async fn handle_screen(&self, grant: &Grant) -> Value {
+        {
+            let mut g = self.guard.lock().unwrap();
+            g.screens += 1;
+            g.consecutive_screens += 1;
+            if g.screens > MAX_SCREENS_PER_SESSION {
+                return mcp_err(
+                    "CIRCUIT_BREAKER: Screenshot limit reached for this session. STOP taking screenshots and either report your findings or call `request_human_intervention`.",
+                );
+            }
+            if g.consecutive_screens >= 3 {
+                return mcp_err(
+                    "CIRCUIT_BREAKER: You took 3 screenshots in a row with no action in between. STOP looping — either perform a concrete action, call `request_human_intervention`, or give your final answer now.",
+                );
+            }
+        }
         let caps = detect_capabilities(self.enabled);
         let Some(backend) = caps.screenshot_backend.clone() else {
             let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
@@ -182,6 +227,46 @@ impl ComputerTools {
         let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return mcp_err("`action` is required");
         };
+        {
+            let mut g = self.guard.lock().unwrap();
+            g.consecutive_screens = 0;
+            g.acts += 1;
+            if g.acts > MAX_ACTS_PER_SESSION {
+                return mcp_err(
+                    "CIRCUIT_BREAKER: Action budget reached for this session. STOP calling `computer_act` and immediately report what you accomplished or call `request_human_intervention` if blocked.",
+                );
+            }
+            let x = args.get("x").and_then(Value::as_i64);
+            let y = args.get("y").and_then(Value::as_i64);
+            let text_or_key = args
+                .get("key")
+                .or_else(|| args.get("text"))
+                .or_else(|| args.get("url"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let repeated = if let Some(ref prev) = g.last_action {
+                prev.action == action
+                    && prev.text == text_or_key
+                    && match (x, y, prev.x, prev.y) {
+                        (Some(ax), Some(ay), Some(bx), Some(by)) => (ax - bx).abs() <= 14 && (ay - by).abs() <= 14,
+                        (None, None, None, None) => true,
+                        _ => false,
+                    }
+            } else {
+                false
+            };
+            if repeated {
+                g.repeat_count += 1;
+                if g.repeat_count >= 2 {
+                    return mcp_err(
+                        "CIRCUIT_BREAKER: Repeated identical action with no progress. STOP clicking the same spot — try a keyboard shortcut / `open_url`, call `request_human_intervention` if a login/UI blocks you, or finish and report to the user.",
+                    );
+                }
+            } else {
+                g.repeat_count = 0;
+                g.last_action = Some(LastAction { action: action.to_string(), x, y, text: text_or_key });
+            }
+        }
         self.audit(grant, action, args.clone());
         let args_owned = args.clone();
         let action_owned = action.to_string();
@@ -296,7 +381,10 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     };
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let dims = png_dimensions(&bytes)
-        .map(|(w, h)| format!("screen: {w}x{h} "))
+        .map(|(w, h)| {
+            crate::wayland_input::record_screen_dims(w, h);
+            format!("screen: {w}x{h} ")
+        })
         .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     Ok((b64, format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len())))
@@ -410,6 +498,27 @@ fn validate_open_url(url: &str) -> anyhow::Result<&str> {
 }
 
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
+    // On Wayland, route pointer & keyboard actions through the native RemoteDesktop portal
+    // instead of XWayland-only xdotool (which misaligns coordinates and clicks wrong tabs).
+    if crate::wayland_input::is_wayland()
+        && matches!(action, "move" | "click" | "drag" | "scroll" | "type" | "press")
+    {
+        if let Some(x) = args.get("x").and_then(Value::as_i64)
+            && let Some(y) = args.get("y").and_then(Value::as_i64)
+        {
+            validate_coords(x, y)?;
+        }
+        if let Some(tx) = args.get("to_x").and_then(Value::as_i64)
+            && let Some(ty) = args.get("to_y").and_then(Value::as_i64)
+        {
+            validate_coords(tx, ty)?;
+        }
+        if action == "press" {
+            let raw_key = args.get("key").and_then(Value::as_str).context("`key` is required")?;
+            validate_key_chord(raw_key)?;
+        }
+        return crate::wayland_input::execute(action, args);
+    }
     match action {
         "cursor_pos" => get_cursor_pos(),
         "move" => {

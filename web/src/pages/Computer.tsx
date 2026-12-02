@@ -1,5 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
-import { AppWindow, ArrowUp, Camera, ExternalLink, Monitor, RefreshCw, Square, Users } from "lucide-react";
+import {
+  AppWindow,
+  ArrowUp,
+  Camera,
+  ExternalLink,
+  Hand,
+  Monitor,
+  MousePointer2,
+  Play,
+  RefreshCw,
+  Square,
+  Users,
+} from "lucide-react";
 import { api, type ProviderStatus } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
 import { ProviderLogo } from "../providers/logos";
@@ -28,6 +40,7 @@ export function Computer() {
   const providers = useProviders();
   const [caps, setCaps] = useState<Awaited<ReturnType<typeof api.computerStatus>> | null>(null);
   const [toggling, setToggling] = useState(false);
+  const [connectingWayland, setConnectingWayland] = useState(false);
   const [screen, setScreen] = useState<{ mime: string; data: string; info: string } | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [urlInput, setUrlInput] = useState("");
@@ -42,6 +55,8 @@ export function Computer() {
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<ComputerSession | null>(null);
+  const [handoffNote, setHandoffNote] = useState("");
+  const [resuming, setResuming] = useState(false);
 
   const installedProviders = useMemo(
     () => (providers.data ?? []).filter((p) => p.installed),
@@ -56,7 +71,6 @@ export function Computer() {
 
   useEffect(() => {
     if (userPicked.current || installedProviders.length === 0) return;
-    // Prefer a signed-in provider when nothing has been picked yet (or if the initial default is signed out and a signed-in one just loaded).
     const currentStatus = selectedProvider ? statusById.get(selectedProvider) : undefined;
     if (selectedProvider && currentStatus?.signed_in !== false) return;
     const signedIn = installedProviders.find((p) => statusById.get(p.id)?.signed_in === true);
@@ -115,19 +129,41 @@ export function Computer() {
     void api.setup().then((res) => setProviderStatuses(res.providers), () => {});
   }, []);
 
+  const inSandbox = activeSession?.status === "running" || activeSession?.status === "needs_human";
+
   useEffect(() => {
-    if (!activeSession || activeSession.status !== "running") return;
+    if (!activeSession || (activeSession.status !== "running" && activeSession.status !== "needs_human")) return;
     const id = activeSession.id;
     const timer = window.setInterval(() => {
       void api.getComputerSession(id).then((next) => {
         setActiveSession(next);
-        if (next.status !== "running") {
+        if (next.status !== "running" && next.status !== "needs_human") {
           loadSessions();
         }
       }, () => {});
     }, 1200);
     return () => window.clearInterval(timer);
   }, [activeSession?.id, activeSession?.status]);
+
+  // Live sandbox screen feed while Computer Team is actively running.
+  useEffect(() => {
+    if (!caps?.enabled || activeSession?.status !== "running") return;
+    let alive = true;
+    const snap = () => {
+      void api.computerScreen().then(
+        (shot) => {
+          if (alive) setScreen(shot);
+        },
+        () => {},
+      );
+    };
+    snap();
+    const timer = window.setInterval(snap, 2600);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [caps?.enabled, activeSession?.id, activeSession?.status]);
 
   const toggle = async (next: boolean) => {
     setToggling(true);
@@ -140,6 +176,22 @@ export function Computer() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setToggling(false);
+    }
+  };
+
+  const connectWayland = async () => {
+    setConnectingWayland(true);
+    setError(null);
+    try {
+      const res = await api.computerWaylandConnect();
+      if (res.connected) {
+        toast("Wayland cursor access granted", `${res.width}×${res.height}`);
+        loadStatus();
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingWayland(false);
     }
   };
 
@@ -231,6 +283,23 @@ export function Computer() {
     }
   };
 
+  const resumeHandoff = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!activeSession) return;
+    setResuming(true);
+    setError(null);
+    try {
+      const next = await api.resumeComputerSession(activeSession.id, handoffNote.trim() || undefined);
+      setActiveSession(next);
+      setHandoffNote("");
+      toast("Control returned to Taskmaster");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResuming(false);
+    }
+  };
+
   const stopSession = async () => {
     if (!activeSession) return;
     await api.cancelComputerSession(activeSession.id);
@@ -240,295 +309,382 @@ export function Computer() {
   };
 
   return (
-    <div className="page computer-page" data-testid="computer-page">
-      <header className="computer-head">
-        <div className="row gap">
-          <Monitor size={18} strokeWidth={1.75} aria-hidden />
-          <h1>Computer</h1>
-          <span className="muted small">Direct desktop, browser &amp; app control</span>
-        </div>
-        <label className="row gap small" style={{ cursor: "pointer" }}>
-          <input
-            type="checkbox"
-            checked={Boolean(caps?.enabled)}
-            disabled={toggling || !caps}
-            onChange={(e) => void toggle(e.target.checked)}
-          />
-          <span className="strong">{caps?.enabled ? "Enabled" : "Disabled"}</span>
-        </label>
-      </header>
-
-      {caps && (
-        <div className="computer-backends small muted">
-          <span>screen: <code className="mono">{caps.screenshot_backend ?? "missing"}</code></span>
-          <span>cursor: <code className="mono">{caps.pointer_backend ?? "missing"}</code></span>
-          <span>keyboard: <code className="mono">{caps.keyboard_backend ?? "missing"}</code></span>
-          <span>windows: <code className="mono">{caps.window_backend ?? "missing"}</code></span>
-          <span>clipboard: <code className="mono">{caps.clipboard_backend ?? "missing"}</code></span>
-          {caps.install_hint && (
-            <span className="computer-install-hint">
-              Install: <code className="mono">{caps.install_hint}</code>
+    <div
+      className={`page computer-page ${inSandbox ? "computer-sandbox-active" : ""}`}
+      data-testid="computer-page"
+    >
+      {inSandbox && activeSession && (
+        <div className="computer-sandbox-bar" role="status" aria-live="polite">
+          <div className="computer-sandbox-pill">
+            <span
+              className={`computer-running-dot ${
+                activeSession.status === "needs_human" ? "dot-human" : "dot-live"
+              }`}
+              aria-hidden
+            />
+            <span className="strong">
+              {activeSession.status === "needs_human"
+                ? "Taskmaster Paused · Human Needed"
+                : "Taskmaster Running"}
             </span>
-          )}
+          </div>
+          <div className="row gap small">
+            <span className="mono muted">
+              {activeSession.harness}
+              {activeSession.model ? ` · ${activeSession.model}` : ""}
+            </span>
+            <button type="button" className="ghost small" onClick={() => void stopSession()}>
+              <Square size={11} /> Stop
+            </button>
+          </div>
         </div>
       )}
 
-      <form className="computer-task-form" onSubmit={(e) => void runComputerTask(e)}>
-        <div className="computer-task-row">
-          <input
-            className="grow"
-            value={taskPrompt}
-            onChange={(e) => setTaskPrompt(e.target.value)}
-            placeholder="Tell Taskmaster what to do on your computer (e.g. open Chrome and search YouTube…)"
-            aria-label="Computer task"
-          />
-          <button type="submit" className="primary small" disabled={launching || !taskPrompt.trim()}>
-            {launching ? <span className="spin" aria-hidden /> : <ArrowUp size={14} />}
-            <span>Run on computer</span>
-          </button>
-        </div>
-        {installedProviders.length > 0 && (
-          <div className="computer-model-row small">
-            <span className="muted">Team model</span>
-            <SelectMenu
-              ariaLabel="Computer agent provider"
-              variant="pill"
-              value={selectedProvider}
-              icon={selectedProvider ? <ProviderLogo id={selectedProvider} size={13} /> : undefined}
-              options={installedProviders.map((p) => {
-                const st = statusById.get(p.id);
-                const note =
-                  st?.signed_in === true
-                    ? st.account ? `Signed in · ${st.account}` : "Signed in"
-                    : st?.signed_in === false
-                      ? "Not signed in"
-                      : undefined;
-                return { value: p.id, label: p.name, note };
-              })}
-              onChange={(val) => onProviderChange(val)}
-            />
-            {activeProvider && activeProvider.models.length > 0 && (
-              <SelectMenu
-                ariaLabel="Computer agent model"
-                variant="pill"
-                value={selectedModel}
-                options={activeProvider.models.map((m) => ({
-                  value: m.id,
-                  label: m.name || m.id,
-                  note: m.default ? "Default" : undefined,
-                }))}
-                onChange={(val) => setSelectedModel(val)}
+      <div className={inSandbox ? "computer-sandbox-inner" : "computer-standard-inner"}>
+        <header className="computer-head">
+          <div className="row gap">
+            <Monitor size={18} strokeWidth={1.75} aria-hidden />
+            <h1>Computer</h1>
+            <span className="muted small">Team of desktop &amp; browser agents inside a live sandbox</span>
+          </div>
+          <div className="row gap">
+            {caps?.wayland && (
+              <button
+                type="button"
+                className={caps.wayland_remote_connected ? "ghost small" : "small"}
+                disabled={!caps.enabled || connectingWayland}
+                onClick={() => void connectWayland()}
+                title="Grant native GNOME Wayland RemoteDesktop cursor & keyboard control"
+              >
+                <MousePointer2 size={12} aria-hidden />
+                <span>
+                  {connectingWayland
+                    ? "Waiting for system dialog…"
+                    : caps.wayland_remote_connected
+                      ? "Wayland cursor connected"
+                      : "Grant Wayland cursor"}
+                </span>
+              </button>
+            )}
+            <label className="row gap small" style={{ cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={Boolean(caps?.enabled)}
+                disabled={toggling || !caps}
+                onChange={(e) => void toggle(e.target.checked)}
               />
+              <span className="strong">{caps?.enabled ? "Enabled" : "Disabled"}</span>
+            </label>
+          </div>
+        </header>
+
+        {caps && (
+          <div className="computer-backends small muted">
+            <span>screen: <code className="mono">{caps.screenshot_backend ?? "missing"}</code></span>
+            <span>
+              cursor:{" "}
+              <code className="mono">
+                {caps.pointer_backend ?? "missing"}
+                {caps.pointer_backend === "wayland-portal"
+                  ? caps.wayland_remote_connected
+                    ? " (connected)"
+                    : " (click Grant Wayland cursor)"
+                  : ""}
+              </code>
+            </span>
+            <span>keyboard: <code className="mono">{caps.keyboard_backend ?? "missing"}</code></span>
+            <span>windows: <code className="mono">{caps.window_backend ?? "missing"}</code></span>
+            <span>clipboard: <code className="mono">{caps.clipboard_backend ?? "missing"}</code></span>
+            {caps.install_hint && (
+              <span className="computer-install-hint">
+                Install: <code className="mono">{caps.install_hint}</code>
+              </span>
             )}
           </div>
         )}
-      </form>
 
-      <div className="ask-ideas" aria-label="Computer task ideas">
-        {QUICK_TASKS.map((t) => (
-          <button key={t} type="button" className="idea" onClick={() => setTaskPrompt(t)}>
-            {t}
-          </button>
-        ))}
-      </div>
-
-      {error && <div className="error-line small">{error}</div>}
-
-      {activeSession && (
-        <section className="computer-team-panel" aria-label="Computer agent team">
-          <div className="computer-team-head">
-            <div className="row gap">
-              <Users size={14} aria-hidden />
-              <span className="strong">{activeSession.task}</span>
-            </div>
-            <div className="row gap small">
-              <span className="mono muted">
-                {activeSession.harness}
-                {activeSession.model ? ` · ${activeSession.model}` : ""}
-              </span>
-              <span className={`computer-status computer-status-${activeSession.status}`}>
-                {activeSession.status === "running" && <span className="spin" aria-hidden />}
-                {activeSession.status}
-              </span>
-              {activeSession.status === "running" && (
-                <button type="button" className="ghost small" onClick={() => void stopSession()}>
-                  <Square size={11} /> Stop
-                </button>
+        <form className="computer-task-form" onSubmit={(e) => void runComputerTask(e)}>
+          <div className="computer-task-row">
+            <input
+              className="grow"
+              value={taskPrompt}
+              onChange={(e) => setTaskPrompt(e.target.value)}
+              placeholder="Tell Taskmaster what to do on your computer (e.g. open Chrome and search YouTube…)"
+              aria-label="Computer task"
+            />
+            <button type="submit" className="primary small" disabled={launching || !taskPrompt.trim()}>
+              {launching ? <span className="spin" aria-hidden /> : <ArrowUp size={14} />}
+              <span>Run on computer</span>
+            </button>
+          </div>
+          {installedProviders.length > 0 && (
+            <div className="computer-model-row small">
+              <span className="muted">Team model</span>
+              <SelectMenu
+                ariaLabel="Computer agent provider"
+                variant="pill"
+                value={selectedProvider}
+                icon={selectedProvider ? <ProviderLogo id={selectedProvider} size={13} /> : undefined}
+                options={installedProviders.map((p) => {
+                  const st = statusById.get(p.id);
+                  const note =
+                    st?.signed_in === true
+                      ? st.account ? `Signed in · ${st.account}` : "Signed in"
+                      : st?.signed_in === false
+                        ? "Not signed in"
+                        : undefined;
+                  return { value: p.id, label: p.name, note };
+                })}
+                onChange={(val) => onProviderChange(val)}
+              />
+              {activeProvider && activeProvider.models.length > 0 && (
+                <SelectMenu
+                  ariaLabel="Computer agent model"
+                  variant="pill"
+                  value={selectedModel}
+                  options={activeProvider.models.map((m) => ({
+                    value: m.id,
+                    label: m.name || m.id,
+                    note: m.default ? "Default" : undefined,
+                  }))}
+                  onChange={(val) => setSelectedModel(val)}
+                />
               )}
             </div>
+          )}
+        </form>
+
+        {!inSandbox && (
+          <div className="ask-ideas" aria-label="Computer task ideas">
+            {QUICK_TASKS.map((t) => (
+              <button key={t} type="button" className="idea" onClick={() => setTaskPrompt(t)}>
+                {t}
+              </button>
+            ))}
           </div>
+        )}
 
-          {activeSession.error && (
-            <div className="error-line small">{activeSession.error}</div>
-          )}
+        {error && <div className="error-line small">{error}</div>}
 
-          {activeSession.final_reply && (
-            <div className="computer-final-reply">
-              <div className="small muted">Main Agent report</div>
-              <pre className="computer-reply-text">{activeSession.final_reply}</pre>
+        {activeSession?.handoff && (
+          <form className="computer-handoff-banner" onSubmit={(e) => void resumeHandoff(e)}>
+            <div className="row between">
+              <div className="row gap">
+                <Hand size={15} aria-hidden />
+                <span className="strong">Human intervention required</span>
+                <span className="computer-handoff-tag mono">{activeSession.handoff.category}</span>
+              </div>
+              <span className="small muted">Paused by {activeSession.handoff.agent_name}</span>
             </div>
-          )}
+            <div className="strong small">{activeSession.handoff.reason}</div>
+            <p className="small muted" style={{ margin: 0 }}>
+              {activeSession.handoff.instructions}
+            </p>
+            <div className="computer-handoff-actions">
+              <input
+                className="grow"
+                value={handoffNote}
+                onChange={(e) => setHandoffNote(e.target.value)}
+                placeholder="Optional note after you complete it (e.g. Signed in, continue)…"
+              />
+              <button type="submit" className="primary small" disabled={resuming}>
+                <Play size={12} /> {resuming ? "Resuming…" : "I've done it — Resume"}
+              </button>
+              <button type="button" className="ghost small" onClick={() => void stopSession()}>
+                <Square size={11} /> Stop
+              </button>
+            </div>
+          </form>
+        )}
 
-          <div className="computer-agents-list">
-            {activeSession.agents.map((agent) => (
-              <div key={agent.id} className="computer-agent-row">
+        <div className={inSandbox ? "computer-sandbox-grid" : "computer-grid"}>
+          <section className="computer-col computer-stage-col">
+            <div className="row between">
+              <h2 className="section-title">
+                {inSandbox ? "Live sandbox screen" : "Live screen"}
+              </h2>
+              <button
+                type="button"
+                className="small"
+                disabled={!caps?.enabled || capturing}
+                onClick={() => void capture()}
+              >
+                <Camera size={12} /> {capturing ? "Capturing…" : "Capture screen"}
+              </button>
+            </div>
+            {screen ? (
+              <div className="computer-screen-wrap">
+                <img
+                  src={`data:${screen.mime};base64,${screen.data}`}
+                  alt="Local desktop screen"
+                  className="computer-screen-img"
+                  title="Click anywhere on the image to click there on your screen"
+                  onClick={(e) => void onScreenClick(e)}
+                />
+                <div className="small muted mono">{screen.info} · click image to click screen</div>
+              </div>
+            ) : (
+              <p className="small muted">
+                {caps?.enabled
+                  ? "Click Capture screen to view your desktop and interact directly."
+                  : "Enable Computer access above to capture the screen or control apps."}
+              </p>
+            )}
+
+            <div className="computer-quick-block">
+              <h2 className="section-title">Quick actions</h2>
+              <form className="computer-inline-form" onSubmit={(e) => void searchYouTube(e)}>
+                <input
+                  className="grow"
+                  value={ytQuery}
+                  onChange={(e) => setYtQuery(e.target.value)}
+                  placeholder="Search YouTube in Chrome…"
+                  disabled={!caps?.enabled}
+                />
+                <button type="submit" className="small" disabled={!caps?.enabled || !ytQuery.trim()}>
+                  <ExternalLink size={12} /> YouTube
+                </button>
+              </form>
+
+              <form className="computer-inline-form" onSubmit={(e) => void openUrl(e)}>
+                <input
+                  className="grow mono"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="https://…"
+                  disabled={!caps?.enabled}
+                />
+                <button type="submit" className="small" disabled={!caps?.enabled || !urlInput.trim()}>
+                  Open URL
+                </button>
+              </form>
+
+              <div className="computer-apps">
+                <span className="small muted">Launch app:</span>
+                {QUICK_APPS.map((app) => (
+                  <button
+                    key={app.id}
+                    type="button"
+                    className="ghost small"
+                    disabled={!caps?.enabled}
+                    onClick={() => void act({ action: "open_app", app: app.id }, `Launched ${app.label}`)}
+                  >
+                    {app.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="computer-windows">
                 <div className="row between">
-                  <div className="row gap small">
-                    <span className="strong">{agent.name}</span>
-                    <span className="muted">{agent.role}</span>
-                    <span className="mono muted">
-                      {agent.harness}
-                      {agent.model ? ` · ${agent.model}` : ""}
-                    </span>
-                  </div>
-                  <span className={`small computer-status computer-status-${agent.status}`}>
-                    {agent.status === "working" && <span className="spin" aria-hidden />}
-                    {agent.status}
+                  <span className="small muted">
+                    <AppWindow size={12} aria-hidden /> Open windows
                   </span>
+                  <button type="button" className="ghost small" disabled={!caps?.enabled} onClick={() => void refreshWindows()}>
+                    <RefreshCw size={12} /> Refresh
+                  </button>
                 </div>
-                {agent.id !== "main" && (
-                  <div className="small muted">{agent.task}</div>
+                {windows.length > 0 && (
+                  <ul className="computer-win-list small">
+                    {windows.slice(0, 12).map((line, i) => {
+                      const title = line.split(/\s+/).slice(3).join(" ") || line;
+                      return (
+                        <li key={i}>
+                          <button
+                            type="button"
+                            className="link small clip"
+                            onClick={() => void act({ action: "focus_window", title }, `Focused ${title}`)}
+                          >
+                            {title}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
                 )}
-                {agent.activity.length > 0 && (
-                  <div className="computer-agent-activity small muted mono">
-                    {agent.activity.slice(-3).join("  ·  ")}
+              </div>
+            </div>
+          </section>
+
+          <section className="computer-col computer-team-col" aria-label="Computer agent team">
+            <div className="row between">
+              <h2 className="section-title">
+                <Users size={13} aria-hidden style={{ marginRight: 6, verticalAlign: "-2px" }} />
+                Agent team
+              </h2>
+              {activeSession && (
+                <span className={`computer-status computer-status-${activeSession.status}`}>
+                  {activeSession.status === "running" && <span className="spin" aria-hidden />}
+                  {activeSession.status.replace("_", " ")}
+                </span>
+              )}
+            </div>
+
+            {activeSession ? (
+              <div className="computer-team-panel">
+                <div className="strong small">{activeSession.task}</div>
+
+                {activeSession.error && <div className="error-line small">{activeSession.error}</div>}
+
+                {activeSession.final_reply && (
+                  <div className="computer-final-reply">
+                    <div className="small muted">Main Agent report</div>
+                    <pre className="computer-reply-text">{activeSession.final_reply}</pre>
                   </div>
                 )}
-                {agent.id !== "main" && agent.report && (
-                  <div className="computer-agent-report small">
-                    <span className="muted">Reported back to Main Agent: </span>
-                    <span>{agent.report}</span>
+
+                <div className="computer-agents-list">
+                  {activeSession.agents.map((agent) => (
+                    <div key={agent.id} className="computer-agent-row">
+                      <div className="row between">
+                        <div className="row gap small">
+                          <span className="strong">{agent.name}</span>
+                          <span className="muted">{agent.role}</span>
+                        </div>
+                        <span className={`small computer-status computer-status-${agent.status}`}>
+                          {agent.status === "working" && <span className="spin" aria-hidden />}
+                          {agent.status.replace(/_/g, " ")}
+                        </span>
+                      </div>
+                      {agent.id !== "main" && <div className="small muted">{agent.task}</div>}
+                      {agent.activity.length > 0 && (
+                        <div className="computer-agent-activity small muted mono">
+                          {agent.activity.slice(-3).join("  ·  ")}
+                        </div>
+                      )}
+                      {agent.id !== "main" && agent.report && (
+                        <div className="computer-agent-report small">
+                          <span className="muted">Reported back: </span>
+                          <span>{agent.report}</span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {sessions.length > 1 && (
+                  <div className="computer-sessions-bar small">
+                    <span className="muted">Recent:</span>
+                    {sessions.slice(0, 6).map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        className={s.id === activeSession.id ? "link strong" : "link muted"}
+                        onClick={() => void api.getComputerSession(s.id).then(setActiveSession, () => {})}
+                      >
+                        {s.task.slice(0, 32)}
+                        {s.task.length > 32 ? "…" : ""}
+                      </button>
+                    ))}
                   </div>
                 )}
               </div>
-            ))}
-          </div>
-
-          {sessions.length > 1 && (
-            <div className="computer-sessions-bar small">
-              <span className="muted">Recent:</span>
-              {sessions.slice(0, 6).map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className={s.id === activeSession.id ? "link strong" : "link muted"}
-                  onClick={() => void api.getComputerSession(s.id).then(setActiveSession, () => {})}
-                >
-                  {s.task.slice(0, 36)}
-                  {s.task.length > 36 ? "…" : ""}
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      <div className="computer-grid">
-        <section className="computer-col">
-          <h2 className="section-title">Quick actions</h2>
-
-          <form className="computer-inline-form" onSubmit={(e) => void searchYouTube(e)}>
-            <input
-              className="grow"
-              value={ytQuery}
-              onChange={(e) => setYtQuery(e.target.value)}
-              placeholder="Search YouTube in Chrome…"
-              disabled={!caps?.enabled}
-            />
-            <button type="submit" className="small" disabled={!caps?.enabled || !ytQuery.trim()}>
-              <ExternalLink size={12} /> YouTube
-            </button>
-          </form>
-
-          <form className="computer-inline-form" onSubmit={(e) => void openUrl(e)}>
-            <input
-              className="grow mono"
-              value={urlInput}
-              onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="https://…"
-              disabled={!caps?.enabled}
-            />
-            <button type="submit" className="small" disabled={!caps?.enabled || !urlInput.trim()}>
-              Open URL
-            </button>
-          </form>
-
-          <div className="computer-apps">
-            <span className="small muted">Launch app:</span>
-            {QUICK_APPS.map((app) => (
-              <button
-                key={app.id}
-                type="button"
-                className="ghost small"
-                disabled={!caps?.enabled}
-                onClick={() => void act({ action: "open_app", app: app.id }, `Launched ${app.label}`)}
-              >
-                {app.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="computer-windows">
-            <div className="row between">
-              <span className="small muted">
-                <AppWindow size={12} aria-hidden /> Open windows
-              </span>
-              <button type="button" className="ghost small" disabled={!caps?.enabled} onClick={() => void refreshWindows()}>
-                <RefreshCw size={12} /> Refresh
-              </button>
-            </div>
-            {windows.length > 0 && (
-              <ul className="computer-win-list small">
-                {windows.slice(0, 12).map((line, i) => {
-                  const title = line.split(/\s+/).slice(3).join(" ") || line;
-                  return (
-                    <li key={i}>
-                      <button
-                        type="button"
-                        className="link small clip"
-                        onClick={() => void act({ action: "focus_window", title }, `Focused ${title}`)}
-                      >
-                        {title}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+            ) : (
+              <p className="small muted">
+                Start a task above. The Main Agent coordinates specialist agents (Browser, Desktop, Research) who each execute one job, pause automatically for logins or payment forms, and report back here.
+              </p>
             )}
-          </div>
-        </section>
-
-        <section className="computer-col">
-          <div className="row between">
-            <h2 className="section-title">Live screen</h2>
-            <button
-              type="button"
-              className="small"
-              disabled={!caps?.enabled || capturing}
-              onClick={() => void capture()}
-            >
-              <Camera size={12} /> {capturing ? "Capturing…" : "Capture screen"}
-            </button>
-          </div>
-          {screen ? (
-            <div className="computer-screen-wrap">
-              <img
-                src={`data:${screen.mime};base64,${screen.data}`}
-                alt="Local desktop screen"
-                className="computer-screen-img"
-                title="Click anywhere on the image to click there on your screen"
-                onClick={(e) => void onScreenClick(e)}
-              />
-              <div className="small muted mono">{screen.info} · click image to click screen</div>
-            </div>
-          ) : (
-            <p className="small muted">
-              {caps?.enabled
-                ? "Click Capture screen to view your desktop and interact directly."
-                : "Enable Computer access above to capture the screen or control apps."}
-            </p>
-          )}
-        </section>
+          </section>
+        </div>
       </div>
     </div>
   );

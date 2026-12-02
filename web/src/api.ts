@@ -1552,6 +1552,7 @@ export const api = {
       enabled: boolean;
       display: string | null;
       wayland: string | null;
+      wayland_remote_connected: boolean;
       screenshot_backend: string | null;
       pointer_backend: string | null;
       keyboard_backend: string | null;
@@ -1564,6 +1565,7 @@ export const api = {
       enabled: boolean;
       display: string | null;
       wayland: string | null;
+      wayland_remote_connected: boolean;
       screenshot_backend: string | null;
       pointer_backend: string | null;
       keyboard_backend: string | null;
@@ -1571,6 +1573,12 @@ export const api = {
       clipboard_backend: string | null;
       install_hint: string | null;
     }>("POST", "/api/computer/toggle", { enabled }),
+  computerWaylandConnect: () =>
+    call<{ available: boolean; connected: boolean; width: number; height: number; has_saved_token: boolean }>(
+      "POST",
+      "/api/computer/wayland/connect",
+      {},
+    ),
   computerScreen: () =>
     call<{ mime: string; data: string; info: string }>("POST", "/api/computer/screen", {}),
   computerAct: (body: Record<string, unknown>) =>
@@ -1606,6 +1614,13 @@ export const api = {
         activity: string[];
         report: string;
       }[];
+      handoff: {
+        id: string;
+        agent_name: string;
+        category: string;
+        reason: string;
+        instructions: string;
+      } | null;
       final_reply: string;
       error: string | null;
     }>("POST", "/api/computer/sessions", body),
@@ -1628,9 +1643,45 @@ export const api = {
         activity: string[];
         report: string;
       }[];
+      handoff: {
+        id: string;
+        agent_name: string;
+        category: string;
+        reason: string;
+        instructions: string;
+      } | null;
       final_reply: string;
       error: string | null;
     }>("GET", `/api/computer/sessions/${enc(id)}`),
+  resumeComputerSession: (id: string, note?: string) =>
+    call<{
+      id: string;
+      task: string;
+      harness: string;
+      model: string | null;
+      status: string;
+      created_at: number;
+      agents: {
+        id: string;
+        name: string;
+        role: string;
+        task: string;
+        harness: string;
+        model: string | null;
+        status: string;
+        activity: string[];
+        report: string;
+      }[];
+      handoff: {
+        id: string;
+        agent_name: string;
+        category: string;
+        reason: string;
+        instructions: string;
+      } | null;
+      final_reply: string;
+      error: string | null;
+    }>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
   cancelComputerSession: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),

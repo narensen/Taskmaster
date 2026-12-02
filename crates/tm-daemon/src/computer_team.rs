@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant, LocalStore, McpState};
 use tm_harness::{DictionaryAccess, Harness, HarnessEvent, PermissionGate, WorkerTask, WorktreeGate};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::computer_use::ComputerTools;
@@ -48,15 +48,32 @@ pub struct TeamAgent {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanHandoff {
+    pub id: String,
+    pub agent_name: String,
+    /// "login" | "payment" | "captcha" | "confirmation" | "blocked"
+    pub category: String,
+    pub reason: String,
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandoffDecision {
+    pub resume: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerSession {
     pub id: String,
     pub task: String,
     pub harness: String,
     pub model: Option<String>,
-    /// "running" | "done" | "failed" | "cancelled"
+    /// "running" | "needs_human" | "done" | "failed" | "cancelled"
     pub status: String,
     pub created_at: u64,
     pub agents: Vec<TeamAgent>,
+    pub handoff: Option<HumanHandoff>,
     pub final_reply: String,
     pub error: Option<String>,
 }
@@ -76,6 +93,7 @@ pub struct ComputerTeamManager {
     sessions: Mutex<HashMap<String, ComputerSession>>,
     order: Mutex<Vec<String>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
+    handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
 }
 
 impl Default for ComputerTeamManager {
@@ -90,6 +108,7 @@ impl ComputerTeamManager {
             sessions: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             handles: Mutex::new(HashMap::new()),
+            handoffs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -117,15 +136,19 @@ impl ComputerTeamManager {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
+        if let Some(tx) = self.handoffs.lock().unwrap().remove(id) {
+            let _ = tx.send(HandoffDecision { resume: false, note: Some("Cancelled by user".into()) });
+        }
         if let Some(handle) = self.handles.lock().unwrap().remove(id) {
             handle.abort();
         }
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.get_mut(id) {
-            if session.status == "running" {
+            if session.status == "running" || session.status == "needs_human" {
                 session.status = "cancelled".into();
+                session.handoff = None;
                 for agent in &mut session.agents {
-                    if agent.status == "working" {
+                    if agent.status == "working" || agent.status == "waiting_for_human" {
                         agent.status = "failed".into();
                         if agent.report.is_empty() {
                             agent.report = "Cancelled by user.".into();
@@ -136,6 +159,66 @@ impl ComputerTeamManager {
             return true;
         }
         false
+    }
+
+    /// Resume a session paused for human intervention (login, credit card, CAPTCHA, etc.).
+    pub fn resume_handoff(&self, id: &str, note: Option<String>) -> bool {
+        let tx = self.handoffs.lock().unwrap().remove(id);
+        self.update_session(id, |s| {
+            if s.status == "needs_human" {
+                s.status = "running".into();
+                s.handoff = None;
+                for agent in &mut s.agents {
+                    if agent.status == "waiting_for_human" {
+                        agent.status = "working".into();
+                    }
+                }
+            }
+        });
+        if let Some(tx) = tx {
+            let _ = tx.send(HandoffDecision { resume: true, note });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn wait_for_human(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        agent_name: String,
+        category: String,
+        reason: String,
+        instructions: String,
+    ) -> HandoffDecision {
+        let handoff_id = format!("ho-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
+        let (tx, rx) = oneshot::channel::<HandoffDecision>();
+        self.handoffs.lock().unwrap().insert(session_id.to_string(), tx);
+        self.update_session(session_id, |s| {
+            s.status = "needs_human".into();
+            s.handoff = Some(HumanHandoff {
+                id: handoff_id,
+                agent_name: agent_name.clone(),
+                category: category.clone(),
+                reason: reason.clone(),
+                instructions: instructions.clone(),
+            });
+            if let Some(a) = s.agents.iter_mut().find(|a| a.id == agent_id) {
+                a.status = "waiting_for_human".into();
+                a.activity.push(format!("Paused for human ({category}): {reason}"));
+            }
+        });
+        match tokio::time::timeout(Duration::from_secs(15 * 60), rx).await {
+            Ok(Ok(decision)) => decision,
+            _ => {
+                self.handoffs.lock().unwrap().remove(session_id);
+                HandoffDecision {
+                    resume: false,
+                    note: Some("Human intervention timed out after 15 minutes.".into()),
+                }
+            }
+        }
     }
 
     fn update_session(&self, id: &str, f: impl FnOnce(&mut ComputerSession)) {
@@ -189,6 +272,7 @@ impl ComputerTeamManager {
                 activity: vec!["Starting Computer Team session…".into()],
                 report: String::new(),
             }],
+            handoff: None,
             final_reply: String::new(),
             error: None,
         };
@@ -305,12 +389,14 @@ impl ComputerTeamManager {
              Available tools:\n\
              - `computer_screen`: capture the desktop screen (returns PNG image + exact `screen: WxH` resolution + cursor position).\n\
              - `computer_act`: physically drive the user's desktop — `move(x, y)`, `click(x, y)`, `drag`, `type(text)`, `press(key)`, `scroll`, `open_url(url)`, `open_app(app)`, `windows`, `focus_window(title)`.\n\
+             - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, 2FA, credit card / payment, CAPTCHA, confirmation).\n\
              - `spawn_agent(name, role, task, harness?, model?)` / `spawn_agents(agents: [...])`: delegate focused jobs to up to {MAX_SPECIALISTS_PER_SESSION} specialist agents who execute them and report back to you.\n\
              - `web_search` / `web_fetch`: fallback when you need to look up a webpage directly.\n\n\
-             Strict operating & stopping rules:\n\
-             1. Whenever the user asks to open, click, navigate, search, or inspect something on their computer or browser, ACTUALLY use `computer_act` (such as `open_url`, `open_app`, `focus_window`, `move`, `click`, `type`, `press`) and `computer_screen` so the user sees the cursor and desktop respond.\n\
-             2. Use at most ONE wave of specialist agents when delegating. Once your specialists report back — or once you have completed the action and verified the result on screen — STOP calling tools immediately and return a concise, direct final reply.\n\
-             3. Never repeat an action that already succeeded, never take endless follow-up screenshots, and finish within 2–5 tool calls whenever possible.\n\n\
+             Strict operating, safety & stopping rules:\n\
+             1. HUMAN INTERVENTION: Whenever you encounter a login page, 2FA/OTP prompt, password field, CAPTCHA, credit card / billing / checkout screen, or destructive confirmation, NEVER guess credentials or try to bypass it — immediately call `request_human_intervention` and wait for the human to complete it and resume you.\n\
+             2. Whenever the user asks to open, click, navigate, search, or inspect something on their computer or browser, ACTUALLY use `computer_act` (`open_url`, `open_app`, `focus_window`, `move`, `click`, `type`, `press`) and `computer_screen` so the user sees the cursor and desktop respond.\n\
+             3. Use at most ONE wave of specialist agents when delegating. Once your specialists report back — or once you have completed the action and verified the result on screen — STOP calling tools immediately and return a concise, direct final reply.\n\
+             4. Never repeat a click that didn't work; never take endless follow-up screenshots; finish within 2–5 tool calls whenever possible.\n\n\
              User request:\n{task}"
         );
 
@@ -324,8 +410,8 @@ impl ComputerTeamManager {
                 url: mcp_url,
                 bearer_token: main_token,
             }),
-            timeout: Duration::from_secs(180),
-            stall: Some(Duration::from_secs(60)),
+            timeout: Duration::from_secs(600),
+            stall: Some(Duration::from_secs(75)),
             read_only: true,
             code_mode: false,
             shell: None,
@@ -493,7 +579,8 @@ impl TeamTools {
 
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `web_search`, or `web_fetch`.\n\
+             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `request_human_intervention`, `web_search`, or `web_fetch`.\n\
+             SAFETY: If you encounter a login page, password, 2FA, CAPTCHA, or credit card / payment form, NEVER enter secrets or bypass it — immediately call `request_human_intervention` and wait for the human to resume you.\n\
              When desktop interaction is part of your task, actually move/click the cursor or open the app/URL on screen and verify once with `computer_screen`.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
@@ -509,8 +596,8 @@ impl TeamTools {
                 url: self.mcp_url.clone(),
                 bearer_token: self.worker_token.clone(),
             }),
-            timeout: Duration::from_secs(90),
-            stall: Some(Duration::from_secs(45)),
+            timeout: Duration::from_secs(600),
+            stall: Some(Duration::from_secs(60)),
             read_only: true,
             code_mode: false,
             shell: None,
@@ -614,10 +701,26 @@ impl TeamTools {
 #[async_trait::async_trait]
 impl Extension for TeamTools {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
+        let mut out = vec![json!({
+            "name": "request_human_intervention",
+            "description": "Pause execution and hand control to the human user whenever login, 2FA, password, credit card / payment details, CAPTCHA, or sensitive confirmation is required. Waits until the user clicks Resume.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["category", "reason", "instructions"],
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["login", "payment", "captcha", "confirmation", "blocked"]
+                    },
+                    "reason": { "type": "string", "description": "Short headline, e.g. 'GitHub login required' or 'Credit card details needed'" },
+                    "instructions": { "type": "string", "description": "Clear instructions for what the human should do before clicking Resume" }
+                }
+            }
+        })];
         if grant.page != "main" {
-            return Vec::new();
+            return out;
         }
-        vec![
+        out.extend([
             json!({
                 "name": "spawn_agent",
                 "description": "Spawn one specialist agent to perform a focused task on the user's computer or the web and report back to the Main Agent.",
@@ -657,14 +760,50 @@ impl Extension for TeamTools {
                     }
                 }
             }),
-        ]
+        ]);
+        out
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        let stripped = tm_dictionary::strip_dict_prefix(name);
+        if stripped == "request_human_intervention" {
+            let category = args.get("category").and_then(Value::as_str).unwrap_or("blocked").trim().to_string();
+            let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Human action needed").trim().to_string();
+            let instructions = args
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or("Complete this step on your computer, then click Resume in Taskmaster.")
+                .trim()
+                .to_string();
+            let agent_id = if grant.page == "main" { "main" } else { "worker" };
+            let agent_name = if grant.page == "main" { "Main Agent".to_string() } else { "Specialist Agent".to_string() };
+            let decision = self
+                .manager
+                .wait_for_human(&self.session_id, agent_id, agent_name, category, reason, instructions)
+                .await;
+            if decision.resume {
+                let note = decision.note.unwrap_or_default();
+                return Some(mcp_ok(
+                    &json!({
+                        "resumed": true,
+                        "human_note": note,
+                        "instruction": "The human completed the requested step and handed control back. Take one fresh `computer_screen` to inspect the updated screen and finish the task."
+                    })
+                    .to_string(),
+                ));
+            } else {
+                return Some(mcp_err(
+                    decision
+                        .note
+                        .as_deref()
+                        .unwrap_or("Human cancelled the intervention. Stop now."),
+                ));
+            }
+        }
         if grant.page != "main" {
             return None;
         }
-        match tm_dictionary::strip_dict_prefix(name) {
+        match stripped {
             "spawn_agent" => {
                 let agent_name = args.get("name").and_then(Value::as_str).unwrap_or("Specialist").trim().to_string();
                 let role = args.get("role").and_then(Value::as_str).unwrap_or("specialist").trim().to_string();

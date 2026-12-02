@@ -1,0 +1,453 @@
+//! Native Wayland pointer & keyboard control via `org.freedesktop.portal.RemoteDesktop`.
+//!
+//! On GNOME/Wayland (`WAYLAND_DISPLAY` set), X11 tools like `xdotool` only reach XWayland
+//! windows and misalign on scaled monitors. This module maintains a single persistent
+//! Python D-Bus helper bound to `org.freedesktop.portal.RemoteDesktop` + `ScreenCast`
+//! (with `persist_mode: 2` restore-token persistence in `~/.taskmaster/wayland-remote.token`)
+//! so cursor motion, clicks, drags, scrolls, and keystrokes drive the real Wayland cursor
+//! at exact screen coordinates across every window.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+const HELPER_SCRIPT: &str = r#"
+import dbus, json, os, sys, time
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+DBusGMainLoop(set_as_default=True)
+bus = dbus.SessionBus()
+portal = bus.get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
+rd = dbus.Interface(portal, 'org.freedesktop.portal.RemoteDesktop')
+sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
+
+TOKEN_PATH = os.environ.get('TM_WAYLAND_TOKEN_PATH', '')
+
+def call_portal(fn, *args, timeout_sec=60):
+    loop = GLib.MainLoop()
+    holder = {'code': -1, 'results': {}}
+    def on_resp(response, results):
+        holder['code'] = int(response)
+        holder['results'] = results
+        loop.quit()
+    req_path = fn(*args)
+    sig = bus.add_signal_receiver(
+        on_resp,
+        signal_name='Response',
+        dbus_interface='org.freedesktop.portal.Request',
+        path=req_path,
+    )
+    tid = GLib.timeout_add_seconds(timeout_sec, loop.quit)
+    loop.run()
+    try:
+        GLib.source_remove(tid)
+    except Exception:
+        pass
+    try:
+        sig.remove()
+    except Exception:
+        pass
+    return holder['code'], holder['results']
+
+session_handle = None
+stream_id = None
+stream_w = 0
+stream_h = 0
+cur_x = 0.0
+cur_y = 0.0
+
+def load_token():
+    if TOKEN_PATH and os.path.isfile(TOKEN_PATH):
+        try:
+            t = open(TOKEN_PATH, 'r').read().strip()
+            return t or None
+        except Exception:
+            return None
+    return None
+
+def save_token(tok):
+    if not TOKEN_PATH or not tok:
+        return
+    try:
+        os.makedirs(os.path.dirname(TOKEN_PATH), exist_ok=True)
+        with open(TOKEN_PATH, 'w') as f:
+            f.write(str(tok).strip() + '\n')
+        os.chmod(TOKEN_PATH, 0o600)
+    except Exception:
+        pass
+
+def connect():
+    global session_handle, stream_id, stream_w, stream_h, cur_x, cur_y
+    if session_handle is not None and stream_id is not None:
+        return {'ok': True, 'connected': True, 'stream': int(stream_id), 'width': int(stream_w), 'height': int(stream_h)}
+
+    tok_suffix = f"tm_{os.getpid()}_{int(time.time() * 1000) % 100000}"
+    code, res = call_portal(rd.CreateSession, {
+        'handle_token': dbus.String(f'h_create_{tok_suffix}'),
+        'session_handle_token': dbus.String(f's_{tok_suffix}'),
+    })
+    if code != 0 or 'session_handle' not in res:
+        return {'ok': False, 'error': f'CreateSession failed (code={code})'}
+    sh = str(res['session_handle'])
+
+    sel_opts = {
+        'handle_token': dbus.String(f'h_dev_{tok_suffix}'),
+        'types': dbus.UInt32(3), # Keyboard (1) | Pointer (2)
+        'persist_mode': dbus.UInt32(2),
+    }
+    saved = load_token()
+    if saved:
+        sel_opts['restore_token'] = dbus.String(saved)
+    code, _ = call_portal(rd.SelectDevices, dbus.ObjectPath(sh), sel_opts)
+    if code != 0:
+        return {'ok': False, 'error': f'SelectDevices failed (code={code})'}
+
+    sc_opts = {
+        'handle_token': dbus.String(f'h_sc_{tok_suffix}'),
+        'types': dbus.UInt32(1), # Monitor
+        'multiple': dbus.Boolean(False),
+        'persist_mode': dbus.UInt32(2),
+    }
+    code, _ = call_portal(sc.SelectSources, dbus.ObjectPath(sh), sc_opts)
+    if code != 0:
+        return {'ok': False, 'error': f'SelectSources failed (code={code})'}
+
+    code, res = call_portal(rd.Start, dbus.ObjectPath(sh), '', {
+        'handle_token': dbus.String(f'h_start_{tok_suffix}'),
+    }, timeout_sec=90)
+    if code != 0:
+        return {'ok': False, 'error': 'Remote Desktop permission was cancelled or denied in the system dialog.'}
+
+    new_tok = res.get('restore_token')
+    if new_tok:
+        save_token(str(new_tok))
+
+    streams = res.get('streams', [])
+    if not streams:
+        return {'ok': False, 'error': 'Remote Desktop started with no monitor stream.'}
+    node_id, props = streams[0]
+    size = props.get('size', (0, 0))
+    session_handle = dbus.ObjectPath(sh)
+    stream_id = dbus.UInt32(int(node_id))
+    stream_w = int(size[0]) if len(size) >= 2 else 0
+    stream_h = int(size[1]) if len(size) >= 2 else 0
+    cur_x = stream_w / 2.0 if stream_w else 0.0
+    cur_y = stream_h / 2.0 if stream_h else 0.0
+    return {'ok': True, 'connected': True, 'stream': int(stream_id), 'width': stream_w, 'height': stream_h}
+
+def scale_xy(x, y, sw, sh):
+    fx, fy = float(x), float(y)
+    if stream_w > 0 and stream_h > 0 and sw and sh and (sw != stream_w or sh != stream_h):
+        fx = fx * (stream_w / float(sw))
+        fy = fy * (stream_h / float(sh))
+    if stream_w > 0:
+        fx = max(0.0, min(float(stream_w - 1), fx))
+    if stream_h > 0:
+        fy = max(0.0, min(float(stream_h - 1), fy))
+    return fx, fy
+
+def smooth_move(tx, ty):
+    global cur_x, cur_y
+    sx, sy = cur_x, cur_y
+    dx, dy = tx - sx, ty - sy
+    if abs(dx) + abs(dy) > 20:
+        steps = 8
+        for i in range(1, steps):
+            ix = sx + dx * (i / float(steps))
+            iy = sy + dy * (i / float(steps))
+            rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(ix), dbus.Double(iy))
+            time.sleep(0.018)
+    rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
+    cur_x, cur_y = tx, ty
+
+KEYSYMS = {
+    'return': 0xff0d, 'enter': 0xff0d,
+    'escape': 0xff1b, 'esc': 0xff1b,
+    'tab': 0xff09,
+    'backspace': 0xff08,
+    'delete': 0xffff, 'del': 0xffff,
+    'space': 0x0020,
+    'up': 0xff52, 'down': 0xff54, 'left': 0xff51, 'right': 0xff53,
+    'home': 0xff50, 'end': 0xff57,
+    'page_up': 0xff55, 'prior': 0xff55, 'page_down': 0xff56, 'next': 0xff56,
+    'ctrl': 0xffe3, 'control': 0xffe3, 'control_l': 0xffe3,
+    'shift': 0xffe1, 'shift_l': 0xffe1,
+    'alt': 0xffe9, 'alt_l': 0xffe9,
+    'super': 0xffeb, 'meta': 0xffeb, 'super_l': 0xffeb,
+}
+for i in range(1, 13):
+    KEYSYMS[f'f{i}'] = 0xffbd + i
+
+def char_to_keysym(ch):
+    code = ord(ch)
+    if ch == '\n':
+        return 0xff0d
+    if ch == '\t':
+        return 0xff09
+    if 0x20 <= code <= 0x7e:
+        return code
+    return 0x01000000 | code
+
+def press_keysym(ks):
+    rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(ks), dbus.UInt32(1))
+    time.sleep(0.012)
+    rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(ks), dbus.UInt32(0))
+
+def handle(req):
+    cmd = req.get('cmd')
+    if cmd == 'status':
+        return {
+            'ok': True,
+            'connected': session_handle is not None and stream_id is not None,
+            'width': stream_w,
+            'height': stream_h,
+            'has_saved_token': load_token() is not None,
+        }
+    if cmd == 'connect':
+        return connect()
+    if session_handle is None or stream_id is None:
+        return {'ok': False, 'error': 'Wayland Remote Desktop is not connected yet. Click "Grant Wayland cursor" on the Computer page once to approve system cursor control.'}
+
+    sw = req.get('screen_w') or 0
+    sh = req.get('screen_h') or 0
+    if cmd == 'move':
+        tx, ty = scale_xy(req['x'], req['y'], sw, sh)
+        smooth_move(tx, ty)
+        return {'ok': True, 'result': f'moved Wayland cursor to ({int(tx)}, {int(ty)})'}
+    if cmd == 'click':
+        if req.get('x') is not None and req.get('y') is not None:
+            tx, ty = scale_xy(req['x'], req['y'], sw, sh)
+            smooth_move(tx, ty)
+        btn_name = req.get('button', 'left')
+        btn = 0x111 if btn_name == 'right' else (0x112 if btn_name == 'middle' else 0x110)
+        clicks = max(1, min(3, int(req.get('clicks', 1))))
+        for _ in range(clicks):
+            rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(1))
+            time.sleep(0.025)
+            rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(0))
+            time.sleep(0.04)
+        return {'ok': True, 'result': f'clicked {btn_name} x{clicks} at ({int(cur_x)}, {int(cur_y)}) via Wayland RemoteDesktop'}
+    if cmd == 'drag':
+        sx, sy = scale_xy(req['x'], req['y'], sw, sh)
+        tx, ty = scale_xy(req['to_x'], req['to_y'], sw, sh)
+        smooth_move(sx, sy)
+        rd.NotifyPointerButton(session_handle, {}, dbus.Int32(0x110), dbus.UInt32(1))
+        time.sleep(0.03)
+        smooth_move(tx, ty)
+        rd.NotifyPointerButton(session_handle, {}, dbus.Int32(0x110), dbus.UInt32(0))
+        return {'ok': True, 'result': f'dragged ({int(sx)}, {int(sy)}) -> ({int(tx)}, {int(ty)}) via Wayland RemoteDesktop'}
+    if cmd == 'scroll':
+        if req.get('x') is not None and req.get('y') is not None:
+            tx, ty = scale_xy(req['x'], req['y'], sw, sh)
+            smooth_move(tx, ty)
+        dy = int(req.get('delta_y', 3))
+        steps = max(-20, min(20, dy))
+        rd.NotifyPointerAxisDiscrete(session_handle, {}, dbus.UInt32(0), dbus.Int32(steps))
+        return {'ok': True, 'result': f'scrolled {steps} via Wayland RemoteDesktop'}
+    if cmd == 'type':
+        text = str(req.get('text', ''))
+        for ch in text:
+            press_keysym(char_to_keysym(ch))
+            time.sleep(0.008)
+        return {'ok': True, 'result': f'typed {len(text)} chars via Wayland RemoteDesktop'}
+    if cmd == 'press':
+        chord = str(req.get('key', ''))
+        parts = [p.strip() for p in chord.split('+') if p.strip()]
+        mods = []
+        main_ks = None
+        for idx, p in enumerate(parts):
+            low = p.lower()
+            ks = KEYSYMS.get(low)
+            if ks is None and len(p) == 1:
+                ks = char_to_keysym(p)
+            if ks is None:
+                return {'ok': False, 'error': f'unsupported key `{p}`'}
+            if idx < len(parts) - 1:
+                mods.append(ks)
+            else:
+                main_ks = ks
+        for m in mods:
+            rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(m), dbus.UInt32(1))
+            time.sleep(0.01)
+        if main_ks is not None:
+            press_keysym(main_ks)
+        for m in reversed(mods):
+            rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(m), dbus.UInt32(0))
+            time.sleep(0.01)
+        return {'ok': True, 'result': f'pressed {chord} via Wayland RemoteDesktop'}
+    return {'ok': False, 'error': f'unknown command `{cmd}`'}
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        resp = handle(req)
+    except Exception as e:
+        resp = {'ok': False, 'error': str(e)}
+    sys.stdout.write(json.dumps(resp) + '\n')
+    sys.stdout.flush()
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WaylandInputStatus {
+    pub available: bool,
+    pub connected: bool,
+    pub width: u32,
+    pub height: u32,
+    pub has_saved_token: bool,
+}
+
+struct HelperProcess {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+static HELPER: OnceLock<Mutex<Option<HelperProcess>>> = OnceLock::new();
+static LAST_SCREEN_DIMS: OnceLock<Mutex<Option<(u32, u32)>>> = OnceLock::new();
+
+pub fn record_screen_dims(w: u32, h: u32) {
+    *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((w, h));
+}
+
+pub fn last_screen_dims() -> Option<(u32, u32)> {
+    *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap()
+}
+
+pub fn is_wayland() -> bool {
+    std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn token_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".taskmaster").join("wayland-remote.token"))
+}
+
+fn send_req(req: Value) -> Result<Value> {
+    let slot = HELPER.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap();
+    if guard.is_none() {
+        let mut cmd = Command::new("python3");
+        cmd.args(["-u", "-c", HELPER_SCRIPT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(p) = token_path() {
+            cmd.env("TM_WAYLAND_TOKEN_PATH", p);
+        }
+        let mut child = cmd.spawn().context("could not spawn Wayland RemoteDesktop helper")?;
+        let stdin = child.stdin.take().context("helper missing stdin")?;
+        let stdout = BufReader::new(child.stdout.take().context("helper missing stdout")?);
+        *guard = Some(HelperProcess { _child: child, stdin, stdout });
+    }
+    let helper = guard.as_mut().unwrap();
+    let payload = format!("{}\n", req);
+    if let Err(err) = helper.stdin.write_all(payload.as_bytes()).and_then(|_| helper.stdin.flush()) {
+        *guard = None;
+        bail!("Wayland helper write failed: {err}");
+    }
+    let mut line = String::new();
+    match helper.stdout.read_line(&mut line) {
+        Ok(0) => {
+            *guard = None;
+            bail!("Wayland RemoteDesktop helper exited unexpectedly");
+        }
+        Ok(_) => serde_json::from_str(&line).context("invalid JSON from Wayland helper"),
+        Err(err) => {
+            *guard = None;
+            bail!("Wayland helper read failed: {err}");
+        }
+    }
+}
+
+pub fn status() -> WaylandInputStatus {
+    if !is_wayland() {
+        return WaylandInputStatus::default();
+    }
+    let slot = HELPER.get_or_init(|| Mutex::new(None));
+    let has_running = slot.lock().unwrap().is_some();
+    if !has_running {
+        let has_saved = token_path().is_some_and(|p| p.is_file());
+        return WaylandInputStatus {
+            available: true,
+            connected: false,
+            width: 0,
+            height: 0,
+            has_saved_token: has_saved,
+        };
+    }
+    match send_req(json!({ "cmd": "status" })) {
+        Ok(v) => WaylandInputStatus {
+            available: true,
+            connected: v.get("connected").and_then(Value::as_bool).unwrap_or(false),
+            width: v.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+            height: v.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+            has_saved_token: v.get("has_saved_token").and_then(Value::as_bool).unwrap_or(false),
+        },
+        Err(_) => WaylandInputStatus {
+            available: true,
+            connected: false,
+            ..Default::default()
+        },
+    }
+}
+
+pub fn connect() -> Result<WaylandInputStatus> {
+    if !is_wayland() {
+        bail!("Not running in a Wayland session");
+    }
+    let resp = send_req(json!({ "cmd": "connect" }))?;
+    if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let msg = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Wayland RemoteDesktop connection failed");
+        bail!("{msg}");
+    }
+    Ok(WaylandInputStatus {
+        available: true,
+        connected: true,
+        width: resp.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
+        height: resp.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+        has_saved_token: token_path().is_some_and(|p| p.is_file()),
+    })
+}
+
+pub fn is_connected() -> bool {
+    status().connected
+}
+
+pub fn execute(action: &str, args: &Value) -> Result<String> {
+    let mut payload = args.clone();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("cmd".into(), json!(action));
+        if let Some((w, h)) = last_screen_dims() {
+            obj.insert("screen_w".into(), json!(w));
+            obj.insert("screen_h".into(), json!(h));
+        }
+    }
+    let resp = send_req(payload)?;
+    if resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        Ok(resp
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("ok")
+            .to_string())
+    } else {
+        let msg = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Wayland RemoteDesktop action failed");
+        bail!("{msg}")
+    }
+}

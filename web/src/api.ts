@@ -1584,6 +1584,24 @@ export const api = {
     call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
   cancelComputerSession: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
+  computerLogs: (opts?: { limit?: number; session_id?: string; only_issues?: boolean; issue?: string }) => {
+    const q = new URLSearchParams();
+    if (opts?.limit) q.set("limit", String(opts.limit));
+    if (opts?.session_id) q.set("session_id", opts.session_id);
+    if (opts?.only_issues) q.set("only_issues", "true");
+    if (opts?.issue) q.set("issue", opts.issue);
+    const qs = q.toString();
+    return call<ComputerLogsReport>("GET", `/api/computer/logs${qs ? `?${qs}` : ""}`);
+  },
+  clearComputerLogs: () => call<{ ok: boolean }>("DELETE", "/api/computer/logs"),
+  exportComputerLogs: async (): Promise<string> => {
+    const headers: Record<string, string> = {};
+    const t = token();
+    if (t) headers.Authorization = `Bearer ${t}`;
+    const res = await fetch(`${server()}/api/computer/logs/export`, { headers });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    return res.text();
+  },
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
   installRuntime: (id: string) => call<SetupJob>("POST", `/api/setup/runtimes/${enc(id)}/install`, {}),
   job: (id: string) => call<SetupJob>("GET", `/api/setup/jobs/${enc(id)}`),
@@ -2068,4 +2086,67 @@ export interface ComputerSession {
   error: string | null;
   limit?: ComputerLimit | null;
   verification?: ComputerVerification | null;
+}
+
+export interface ComputerStepLog {
+  ts: string;
+  session_id: string;
+  agent: string;
+  seq: number;
+  tool: string;
+  action: string;
+  summary: string;
+  input: Record<string, unknown>;
+  ok: boolean;
+  duration_ms: number;
+  result_preview: string;
+  issue_tag?: string | null;
+}
+
+export interface ComputerSessionLog {
+  ts: string;
+  session_id: string;
+  task: string;
+  mode: string;
+  harness: string;
+  model?: string | null;
+  status: string;
+  duration_ms: number;
+  step_count: number;
+  screen_count: number;
+  act_count: number;
+  read_file_count: number;
+  error_count: number;
+  ocr_miss_count: number;
+  circuit_breaker_count: number;
+  verified?: boolean | null;
+  verification_note?: string | null;
+  limit_kind?: string | null;
+  error?: string | null;
+  final_reply_preview: string;
+  issues: string[];
+  steps: ComputerStepLog[];
+}
+
+export interface ComputerLogStats {
+  total_sessions: number;
+  done_sessions: number;
+  failed_sessions: number;
+  cancelled_sessions: number;
+  unverified_sessions: number;
+  avg_duration_ms: number;
+  avg_steps: number;
+  total_steps: number;
+  total_errors: number;
+  total_ocr_misses: number;
+  total_circuit_breakers: number;
+  total_read_file_offloads: number;
+  top_issues: { tag: string; count: number }[];
+  top_errors: { message: string; count: number }[];
+}
+
+export interface ComputerLogsReport {
+  path: string | null;
+  stats: ComputerLogStats;
+  sessions: ComputerSessionLog[];
 }

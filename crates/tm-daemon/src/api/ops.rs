@@ -496,6 +496,60 @@ pub(super) async fn cancel_computer_session(
     ok(json!({ "ok": true }))
 }
 
+#[derive(Deserialize)]
+pub(super) struct ComputerLogsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    only_issues: Option<bool>,
+    #[serde(default)]
+    issue: Option<String>,
+}
+
+pub(super) async fn get_computer_logs(
+    axum::extract::Query(q): axum::extract::Query<ComputerLogsQuery>,
+) -> Reply {
+    let limit = q.limit.unwrap_or(80).clamp(1, 200);
+    let session_id = q.session_id.filter(|s| !s.trim().is_empty());
+    let only_issues = q.only_issues.unwrap_or(false);
+    let issue = q.issue.filter(|s| !s.trim().is_empty());
+    let report = tokio::task::spawn_blocking(move || {
+        crate::computer_logs::query(limit, session_id.as_deref(), only_issues, issue.as_deref())
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    ok(json!(report))
+}
+
+pub(super) async fn export_computer_logs() -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+
+    let body = tokio::task::spawn_blocking(crate::computer_logs::export_raw_jsonl)
+        .await
+        .unwrap_or_default();
+    let mut res = body.into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
+    );
+    res.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"taskmaster-computer-logs.jsonl\""),
+    );
+    res
+}
+
+pub(super) async fn clear_computer_logs() -> Reply {
+    tokio::task::spawn_blocking(crate::computer_logs::clear_logs)
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "ok": true }))
+}
+
 // --- Notifications (Item 4.5) ---
 
 pub(super) async fn get_notifications(State(app): State<Arc<App>>) -> Reply {

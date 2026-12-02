@@ -17,6 +17,7 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  FileText,
   Hand,
   Keyboard,
   Laptop,
@@ -42,6 +43,7 @@ import {
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
 import { BotMarkdown } from "../components/BotMarkdown";
+import { ComputerLogsPanel } from "../components/ComputerLogsPanel";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
@@ -160,6 +162,7 @@ export function Computer() {
     typeof window !== "undefined" ? window.innerWidth >= 1040 : true,
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<"screen" | "logs">("screen");
   const initialLoaded = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -422,7 +425,12 @@ export function Computer() {
     });
   };
 
-  const toggleDrawer = (force?: boolean) => {
+  const toggleDrawer = (force?: boolean, tab?: "screen" | "logs") => {
+    if (tab && drawerOpen && drawerTab !== tab && force === undefined) {
+      setDrawerTab(tab);
+      return;
+    }
+    if (tab) setDrawerTab(tab);
     setDrawerOpen((prev) => {
       const next = force !== undefined ? force : !prev;
       if (next && typeof window !== "undefined" && window.innerWidth < 1440) {
@@ -875,8 +883,17 @@ export function Computer() {
             )}
             <button
               type="button"
-              className={`comp-head-pill ${drawerOpen ? "is-open" : ""}`}
-              onClick={() => toggleDrawer()}
+              className={`comp-head-pill ${drawerOpen && drawerTab === "logs" ? "is-open" : ""}`}
+              onClick={() => toggleDrawer(undefined, "logs")}
+              title="Open Computer Use Diagnostic Logs Collector"
+            >
+              <FileText size={12} aria-hidden />
+              <span>Logs</span>
+            </button>
+            <button
+              type="button"
+              className={`comp-head-pill ${drawerOpen && drawerTab === "screen" ? "is-open" : ""}`}
+              onClick={() => toggleDrawer(undefined, "screen")}
               title="Toggle Live Screen & Quick Controls"
             >
               <PanelRight size={13} aria-hidden />
@@ -1060,7 +1077,7 @@ export function Computer() {
                               className="comp-inline-shot"
                               onClick={() => {
                                 if (turn.latest_screen) setScreen(turn.latest_screen);
-                                toggleDrawer(true);
+                                toggleDrawer(true, "screen");
                               }}
                               title="Open in Live Screen drawer"
                             >
@@ -1179,20 +1196,35 @@ export function Computer() {
         )}
       </div>
 
-      {/* Collapsible Right Drawer: Live Screen / Virtual Monitor & Direct Desktop Controls */}
+      {/* Collapsible Right Drawer: Live Screen / Virtual Monitor & Diagnostic Logs Collector */}
       {drawerOpen && (
         <aside
-          className={`comp-drawer ${isVirtual ? "is-virtual" : ""}`}
-          aria-label="Live screen and desktop controls"
+          className={`comp-drawer ${isVirtual && drawerTab === "screen" ? "is-virtual" : ""}`}
+          aria-label="Live screen, desktop controls, and diagnostic logs"
         >
           <div className="comp-drawer-head">
             <div className="row gap small">
-              <span className="strong">
-                {isVirtual
-                  ? `Virtual Computer (${caps?.virtual_desktop?.display ?? "Xvfb"})`
-                  : "Screen & desktop tools"}
-              </span>
-              {isVirtual && (
+              <div className="comp-drawer-tabs" role="tablist" aria-label="Drawer view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "screen"}
+                  className={`comp-drawer-tab ${drawerTab === "screen" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("screen")}
+                >
+                  {isVirtual ? `Virtual (${caps?.virtual_desktop?.display ?? "Xvfb"})` : "Screen"}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "logs"}
+                  className={`comp-drawer-tab ${drawerTab === "logs" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("logs")}
+                >
+                  Logs
+                </button>
+              </div>
+              {drawerTab === "screen" && isVirtual && (
                 <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
                   <input
                     type="checkbox"
@@ -1204,7 +1236,7 @@ export function Computer() {
               )}
             </div>
             <div className="row gap">
-              {isVirtual && (
+              {drawerTab === "screen" && isVirtual && (
                 <button
                   type="button"
                   className="ghost small"
@@ -1215,19 +1247,21 @@ export function Computer() {
                   <Power size={12} /> Off
                 </button>
               )}
-              <button
-                type="button"
-                className="ghost small"
-                disabled={!caps?.enabled || capturing}
-                onClick={() => void capture(true)}
-              >
-                <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
-              </button>
+              {drawerTab === "screen" && (
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={!caps?.enabled || capturing}
+                  onClick={() => void capture(true)}
+                >
+                  <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
+                </button>
+              )}
               <button
                 type="button"
                 className="comp-icon-btn"
                 onClick={() => setDrawerOpen(false)}
-                aria-label="Close screen drawer"
+                aria-label="Close drawer"
               >
                 <X size={14} />
               </button>
@@ -1235,6 +1269,15 @@ export function Computer() {
           </div>
 
           <div className="comp-drawer-body">
+            {drawerTab === "logs" ? (
+              <ComputerLogsPanel
+                refreshKey={
+                  sessions.length * 1000 +
+                  sessions.filter((s) => s.status !== "running").length
+                }
+              />
+            ) : (
+              <>
             {screen ? (
               <div className="comp-drawer-screen">
                 <img
@@ -1431,6 +1474,8 @@ export function Computer() {
                 <div>clipboard: {caps.clipboard_backend ?? "missing"}</div>
                 {caps.install_hint && <div>install: {caps.install_hint}</div>}
               </div>
+            )}
+              </>
             )}
           </div>
         </aside>

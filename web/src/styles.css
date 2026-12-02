@@ -11182,3 +11182,293 @@ button.tm-confirm-danger:hover:not(:disabled) {
   background: var(--bad);
   opacity: 0.9;
 }
+
+/* Computer Use Logs Collector (monochrome dark-safe tokens only) */
+.comp-drawer-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+}
+
+.comp-drawer-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  line-height: 1.25;
+}
+
+.comp-drawer-tab.is-on {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.comp-logs-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.comp-logs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.comp-logs-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.comp-logs-stat {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.comp-logs-stat-label {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.comp-logs-stat-val {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.comp-logs-stat-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.comp-logs-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.comp-log-chip {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 3px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  line-height: 1.25;
+}
+
+.comp-log-chip:hover {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+
+.comp-log-chip.is-on {
+  background: var(--ink);
+  color: var(--bg);
+  border-color: var(--ink);
+}
+
+.comp-logs-errors {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.comp-logs-err-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.comp-logs-err-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.comp-logs-err-cnt {
+  flex: none;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.comp-logs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.comp-log-session {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.comp-log-session-head {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+}
+
+.comp-log-session-head:hover {
+  background: var(--panel);
+}
+
+.comp-log-chevron {
+  flex: none;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.comp-log-session-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.comp-log-session-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.comp-log-session-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.comp-log-status {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.comp-log-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.comp-log-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--ink);
+  background: var(--panel);
+}
+
+.comp-log-session-body {
+  border-top: 1px solid var(--line);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.comp-log-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  color: var(--muted);
+}
+
+.comp-log-note {
+  color: var(--ink);
+  border-left: 2px solid var(--line);
+  padding-left: 8px;
+  word-break: break-word;
+}
+
+.comp-log-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.comp-log-step {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.comp-log-step.has-issue {
+  border-color: var(--ink);
+}
+
+.comp-log-step-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.comp-log-step-sum {
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.comp-log-step-res {
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.comp-logs-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}

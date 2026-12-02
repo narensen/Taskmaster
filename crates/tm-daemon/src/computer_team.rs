@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -343,6 +343,7 @@ impl ComputerTeamManager {
             handle.abort();
         }
         let mut cancelled_any = false;
+        let mut cancelled_snapshot: Option<ComputerSession> = None;
         {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(session) = sessions.get_mut(id) {
@@ -357,9 +358,53 @@ impl ComputerTeamManager {
                             }
                         }
                     }
+                    cancelled_snapshot = Some(session.clone());
                 }
                 cancelled_any = true;
             }
+        }
+        if let Some(snap) = cancelled_snapshot {
+            let elapsed_ms = unix_now().saturating_sub(snap.created_at).saturating_mul(1000);
+            let mode = if crate::virtual_desktop::active_virtual_display().is_some() {
+                "virtual"
+            } else {
+                "host"
+            };
+            crate::computer_logs::record_session(crate::computer_logs::SessionLogEntry {
+                ts: crate::time::rfc3339_now(),
+                session_id: snap.id,
+                task: snap.task,
+                mode: mode.into(),
+                harness: snap.harness,
+                model: snap.model,
+                status: "cancelled".into(),
+                duration_ms: elapsed_ms,
+                step_count: snap.steps.len(),
+                screen_count: snap
+                    .steps
+                    .iter()
+                    .filter(|s| normalize_tool_name(&s.tool) == "computer_screen" || s.summary.contains("[+screen]"))
+                    .count(),
+                act_count: snap
+                    .steps
+                    .iter()
+                    .filter(|s| normalize_tool_name(&s.tool) == "computer_act")
+                    .count(),
+                read_file_count: snap
+                    .steps
+                    .iter()
+                    .filter(|s| normalize_tool_name(&s.tool) == "read_file")
+                    .count(),
+                error_count: snap.steps.iter().filter(|s| !s.ok).count(),
+                ocr_miss_count: 0,
+                circuit_breaker_count: 0,
+                verified: None,
+                verification_note: None,
+                limit_kind: None,
+                error: Some("Cancelled by user.".into()),
+                final_reply_preview: snap.final_reply,
+                issues: Vec::new(),
+            });
         }
         if cancelled_any {
             self.persist_history();
@@ -462,6 +507,14 @@ impl ComputerTeamManager {
             });
         });
         self.persist_history();
+    }
+
+    fn mark_step_failed(&self, session_id: &str, seq: usize) {
+        self.update_session(session_id, |s| {
+            if let Some(st) = s.steps.iter_mut().find(|st| st.seq == seq) {
+                st.ok = false;
+            }
+        });
     }
 
     fn build_history_context(&self, parent_session_id: Option<&str>, current_id: &str) -> String {
@@ -670,6 +723,14 @@ impl ComputerTeamManager {
             },
         );
 
+        let session_started_at = Instant::now();
+        let mode_label = if crate::virtual_desktop::active_virtual_display().is_some() {
+            "virtual".to_string()
+        } else {
+            "host".to_string()
+        };
+        let log_tracker = Arc::new(Mutex::new(SessionLogTracker::new(session_id.to_string())));
+
         let web_tools = WebTools::new(
             project.clone(),
             settings.web_access.clone(),
@@ -687,6 +748,7 @@ impl ComputerTeamManager {
             mcp_url: mcp_url.clone(),
             worker_token: worker_token.clone(),
             next_idx: Arc::new(Mutex::new(1)),
+            log_tracker: Arc::clone(&log_tracker),
         });
 
         let extensions: Vec<Arc<dyn Extension>> = vec![web_tools, computer_tools, team_tools];
@@ -760,6 +822,7 @@ impl ComputerTeamManager {
         let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
         let mgr_stream = Arc::clone(self);
         let sid_stream = session_id.to_string();
+        let tracker_stream = Arc::clone(&log_tracker);
         let collector = tokio::spawn(async move {
             let mut text = String::new();
             while let Some(ev) = rx.recv().await {
@@ -767,20 +830,27 @@ impl ComputerTeamManager {
                     HarnessEvent::Text { text: chunk } => {
                         text.push_str(&chunk);
                     }
-                    HarnessEvent::ToolCall { name, input, .. } => {
+                    HarnessEvent::ToolCall { id, name, input } => {
                         let summary = summarize_tool_call(&name, &input);
                         mgr_stream.push_activity(&sid_stream, "main", summary.clone());
-                        mgr_stream.record_step(&sid_stream, "Main Agent", &name, summary, true);
+                        mgr_stream.record_step(&sid_stream, "Main Agent", &name, summary.clone(), true);
+                        tracker_stream.lock().unwrap().on_call(id, "Main Agent", &name, summary, input);
                     }
-                    HarnessEvent::ToolResult { text: out, .. } => {
+                    HarnessEvent::ToolResult { id, text: out, .. } => {
                         let snippet: String = out.trim().chars().take(90).collect();
                         if !snippet.is_empty() {
                             mgr_stream.push_activity(&sid_stream, "main", format!("Result: {snippet}"));
+                        }
+                        if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
+                            && !ok
+                        {
+                            mgr_stream.mark_step_failed(&sid_stream, seq);
                         }
                     }
                     _ => {}
                 }
             }
+            tracker_stream.lock().unwrap().flush_pending();
             text
         });
 
@@ -869,6 +939,33 @@ impl ComputerTeamManager {
                 });
             }
         }
+        // Emit structured session log summary to the Computer Use logs collector.
+        if let Some(snap) = self.get(session_id) {
+            let tr = log_tracker.lock().unwrap();
+            crate::computer_logs::record_session(crate::computer_logs::SessionLogEntry {
+                ts: crate::time::rfc3339_now(),
+                session_id: snap.id,
+                task: snap.task,
+                mode: mode_label,
+                harness: snap.harness,
+                model: snap.model,
+                status: snap.status,
+                duration_ms: session_started_at.elapsed().as_millis() as u64,
+                step_count: tr.total_steps.max(snap.steps.len()),
+                screen_count: tr.screen_count,
+                act_count: tr.act_count,
+                read_file_count: tr.read_file_count,
+                error_count: tr.error_count,
+                ocr_miss_count: tr.ocr_miss_count,
+                circuit_breaker_count: tr.circuit_breaker_count,
+                verified: snap.verification.as_ref().map(|v| v.verified),
+                verification_note: snap.verification.as_ref().map(|v| v.note.clone()),
+                limit_kind: snap.limit.as_ref().map(|l| l.kind.clone()),
+                error: snap.error,
+                final_reply_preview: snap.final_reply,
+                issues: Vec::new(),
+            });
+        }
         Ok(())
     }
 }
@@ -883,6 +980,7 @@ struct TeamTools {
     mcp_url: String,
     worker_token: String,
     next_idx: Arc<Mutex<usize>>,
+    log_tracker: Arc<Mutex<SessionLogTracker>>,
 }
 
 impl TeamTools {
@@ -972,25 +1070,33 @@ impl TeamTools {
         let mgr_stream = Arc::clone(&self.manager);
         let sid_stream = self.session_id.clone();
         let aid_stream = agent_id.clone();
+        let tracker_stream = Arc::clone(&self.log_tracker);
         let collector = tokio::spawn(async move {
             let mut text = String::new();
             while let Some(ev) = rx.recv().await {
                 match ev {
                     HarnessEvent::Text { text: chunk } => text.push_str(&chunk),
-                    HarnessEvent::ToolCall { name: tool, input, .. } => {
+                    HarnessEvent::ToolCall { id, name: tool, input } => {
                         let summary = summarize_tool_call(&tool, &input);
                         mgr_stream.push_activity(&sid_stream, &aid_stream, summary.clone());
-                        mgr_stream.record_step(&sid_stream, &aid_stream, &tool, summary, true);
+                        mgr_stream.record_step(&sid_stream, &aid_stream, &tool, summary.clone(), true);
+                        tracker_stream.lock().unwrap().on_call(id, &aid_stream, &tool, summary, input);
                     }
-                    HarnessEvent::ToolResult { text: out, .. } => {
+                    HarnessEvent::ToolResult { id, text: out, .. } => {
                         let snippet: String = out.trim().chars().take(90).collect();
                         if !snippet.is_empty() {
                             mgr_stream.push_activity(&sid_stream, &aid_stream, format!("Result: {snippet}"));
+                        }
+                        if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
+                            && !ok
+                        {
+                            mgr_stream.mark_step_failed(&sid_stream, seq);
                         }
                     }
                     _ => {}
                 }
             }
+            tracker_stream.lock().unwrap().flush_pending();
             text
         });
 
@@ -1375,4 +1481,154 @@ fn mcp_err(message: &str) -> Value {
         "content": [{ "type": "text", "text": message }],
         "isError": true,
     })
+}
+
+struct PendingLogStep {
+    seq: usize,
+    started_at: Instant,
+    agent: String,
+    tool: String,
+    action: String,
+    summary: String,
+    input: Value,
+}
+
+struct SessionLogTracker {
+    session_id: String,
+    total_steps: usize,
+    screen_count: usize,
+    act_count: usize,
+    read_file_count: usize,
+    error_count: usize,
+    ocr_miss_count: usize,
+    circuit_breaker_count: usize,
+    pending: HashMap<String, PendingLogStep>,
+    last_pending_id: Option<String>,
+}
+
+impl SessionLogTracker {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            total_steps: 0,
+            screen_count: 0,
+            act_count: 0,
+            read_file_count: 0,
+            error_count: 0,
+            ocr_miss_count: 0,
+            circuit_breaker_count: 0,
+            pending: HashMap::new(),
+            last_pending_id: None,
+        }
+    }
+
+    fn on_call(&mut self, id: String, agent: &str, raw_tool: &str, summary: String, input: Value) {
+        self.total_steps += 1;
+        let seq = self.total_steps;
+        let tool = normalize_tool_name(raw_tool).to_string();
+        let action = if tool == "computer_act" {
+            input
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("act")
+                .to_string()
+        } else {
+            tool.clone()
+        };
+        if tool == "computer_screen"
+            || (tool == "computer_act" && input.get("capture_after").and_then(Value::as_bool) == Some(true))
+        {
+            self.screen_count += 1;
+        }
+        if tool == "computer_act" {
+            self.act_count += 1;
+        } else if tool == "read_file" {
+            self.read_file_count += 1;
+        }
+        let key = if id.is_empty() { format!("step-{seq}") } else { id };
+        self.last_pending_id = Some(key.clone());
+        self.pending.insert(
+            key,
+            PendingLogStep {
+                seq,
+                started_at: Instant::now(),
+                agent: agent.to_string(),
+                tool,
+                action,
+                summary,
+                input,
+            },
+        );
+    }
+
+    fn on_result(&mut self, id: &str, out: &str) -> Option<(usize, bool)> {
+        let pending = self
+            .pending
+            .remove(id)
+            .or_else(|| self.last_pending_id.take().and_then(|k| self.pending.remove(&k)))?;
+        let duration_ms = pending.started_at.elapsed().as_millis() as u64;
+        let ok = !result_looks_failed(out);
+        let issue_tag = crate::computer_logs::classify_step_issue(&pending.tool, ok, duration_ms, out);
+        if !ok {
+            self.error_count += 1;
+        }
+        if issue_tag.as_deref() == Some("ocr_miss") {
+            self.ocr_miss_count += 1;
+        } else if issue_tag.as_deref() == Some("circuit_breaker") {
+            self.circuit_breaker_count += 1;
+        }
+        let seq = pending.seq;
+        crate::computer_logs::record_step(crate::computer_logs::StepLogEntry {
+            ts: crate::time::rfc3339_now(),
+            session_id: self.session_id.clone(),
+            agent: pending.agent,
+            seq,
+            tool: pending.tool,
+            action: pending.action,
+            summary: pending.summary,
+            input: pending.input,
+            ok,
+            duration_ms,
+            result_preview: out.to_string(),
+            issue_tag,
+        });
+        Some((seq, ok))
+    }
+
+    fn flush_pending(&mut self) {
+        let mut leftover: Vec<PendingLogStep> = self.pending.drain().map(|(_, v)| v).collect();
+        self.last_pending_id = None;
+        leftover.sort_by_key(|p| p.seq);
+        for pending in leftover {
+            let duration_ms = pending.started_at.elapsed().as_millis() as u64;
+            crate::computer_logs::record_step(crate::computer_logs::StepLogEntry {
+                ts: crate::time::rfc3339_now(),
+                session_id: self.session_id.clone(),
+                agent: pending.agent,
+                seq: pending.seq,
+                tool: pending.tool,
+                action: pending.action,
+                summary: pending.summary,
+                input: pending.input,
+                ok: true,
+                duration_ms,
+                result_preview: String::new(),
+                issue_tag: None,
+            });
+        }
+    }
+}
+
+fn result_looks_failed(out: &str) -> bool {
+    let low = out.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    low.contains("circuit_breaker:")
+        || (low.starts_with("computer_act(") && low.contains("failed:"))
+        || (low.starts_with("computer_screen") && low.contains("failed:"))
+        || low.contains("refused to click")
+        || low.contains("wayland remote desktop is not connected")
+        || low.contains("\"iserror\":true")
+        || low.contains("\"iserror\": true")
 }

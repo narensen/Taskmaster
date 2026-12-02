@@ -615,6 +615,11 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/api/computer/sessions/{id}/resume", post(ops::resume_computer_session))
         .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))
+        .route(
+            "/api/computer/logs",
+            get(ops::get_computer_logs).delete(ops::clear_computer_logs),
+        )
+        .route("/api/computer/logs/export", get(ops::export_computer_logs))
         .route("/api/egress", get(ops::egress_log))
         .route("/api/gc", post(ops::run_gc))
         .route("/api/runners", get(ops::list_runners).post(ops::upsert_runner))

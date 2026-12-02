@@ -23,26 +23,48 @@ from gi.repository import GLib
 
 DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
-portal = bus.get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
-rd = dbus.Interface(portal, 'org.freedesktop.portal.RemoteDesktop')
-sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
+sender_token = bus.get_unique_name()[1:].replace('.', '_')
+rd = None
+sc = None
 
 TOKEN_PATH = os.environ.get('TM_WAYLAND_TOKEN_PATH', '')
 
-def call_portal(fn, *args, timeout_sec=60):
+def ensure_portal():
+    global rd, sc
+    try:
+        bus.start_service_by_name('org.freedesktop.portal.Desktop')
+    except Exception:
+        pass
+    portal = bus.get_object(
+        'org.freedesktop.portal.Desktop',
+        '/org/freedesktop/portal/desktop',
+        follow_name_owner_changes=True,
+    )
+    rd = dbus.Interface(portal, 'org.freedesktop.portal.RemoteDesktop')
+    sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
+
+def call_portal(fn, handle_token, *args, timeout_sec=60):
     loop = GLib.MainLoop()
     holder = {'code': -1, 'results': {}}
+    req_path = f'/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}'
     def on_resp(response, results):
         holder['code'] = int(response)
         holder['results'] = results
         loop.quit()
-    req_path = fn(*args)
     sig = bus.add_signal_receiver(
         on_resp,
         signal_name='Response',
         dbus_interface='org.freedesktop.portal.Request',
         path=req_path,
     )
+    try:
+        fn(*args)
+    except Exception:
+        try:
+            sig.remove()
+        except Exception:
+            pass
+        raise
     tid = GLib.timeout_add_seconds(timeout_sec, loop.quit)
     loop.run()
     try:
@@ -87,39 +109,45 @@ def connect():
     if session_handle is not None and stream_id is not None:
         return {'ok': True, 'connected': True, 'stream': int(stream_id), 'width': int(stream_w), 'height': int(stream_h)}
 
+    ensure_portal()
     tok_suffix = f"tm_{os.getpid()}_{int(time.time() * 1000) % 100000}"
-    code, res = call_portal(rd.CreateSession, {
-        'handle_token': dbus.String(f'h_create_{tok_suffix}'),
+    h_create = f'h_create_{tok_suffix}'
+    code, res = call_portal(rd.CreateSession, h_create, {
+        'handle_token': dbus.String(h_create),
         'session_handle_token': dbus.String(f's_{tok_suffix}'),
     })
     if code != 0 or 'session_handle' not in res:
         return {'ok': False, 'error': f'CreateSession failed (code={code})'}
     sh = str(res['session_handle'])
 
+    h_dev = f'h_dev_{tok_suffix}'
     sel_opts = {
-        'handle_token': dbus.String(f'h_dev_{tok_suffix}'),
+        'handle_token': dbus.String(h_dev),
         'types': dbus.UInt32(3), # Keyboard (1) | Pointer (2)
         'persist_mode': dbus.UInt32(2),
     }
     saved = load_token()
     if saved:
         sel_opts['restore_token'] = dbus.String(saved)
-    code, _ = call_portal(rd.SelectDevices, dbus.ObjectPath(sh), sel_opts)
+    code, _ = call_portal(rd.SelectDevices, h_dev, dbus.ObjectPath(sh), sel_opts)
     if code != 0:
         return {'ok': False, 'error': f'SelectDevices failed (code={code})'}
 
+    # NOTE: Do NOT pass `persist_mode` to ScreenCast.SelectSources on a combined
+    # RemoteDesktop session — xdg-desktop-portal 1.18 segfaults when both set it.
+    h_sc = f'h_sc_{tok_suffix}'
     sc_opts = {
-        'handle_token': dbus.String(f'h_sc_{tok_suffix}'),
+        'handle_token': dbus.String(h_sc),
         'types': dbus.UInt32(1), # Monitor
         'multiple': dbus.Boolean(False),
-        'persist_mode': dbus.UInt32(2),
     }
-    code, _ = call_portal(sc.SelectSources, dbus.ObjectPath(sh), sc_opts)
+    code, _ = call_portal(sc.SelectSources, h_sc, dbus.ObjectPath(sh), sc_opts)
     if code != 0:
         return {'ok': False, 'error': f'SelectSources failed (code={code})'}
 
-    code, res = call_portal(rd.Start, dbus.ObjectPath(sh), '', {
-        'handle_token': dbus.String(f'h_start_{tok_suffix}'),
+    h_start = f'h_start_{tok_suffix}'
+    code, res = call_portal(rd.Start, h_start, dbus.ObjectPath(sh), '', {
+        'handle_token': dbus.String(h_start),
     }, timeout_sec=90)
     if code != 0:
         return {'ok': False, 'error': 'Remote Desktop permission was cancelled or denied in the system dialog.'}

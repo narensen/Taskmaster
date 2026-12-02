@@ -185,9 +185,13 @@ impl Jobs {
         let (cancel, cancelled) = watch::channel(false);
         let job = Arc::new(Job { view: Mutex::new(view.clone()), writer: Mutex::new(None), cancel, changed: watch::channel(0).0 });
         self.jobs.lock().unwrap().insert(id.clone(), job.clone());
+        let login_provider = match (target, action) {
+            (Target::Provider(id), Action::Login) => Some(id.to_string()),
+            _ => None,
+        };
         let jobs = self.clone();
         tokio::spawn(async move {
-            let outcome = run(&job, steps, action, cancelled).await;
+            let outcome = run(&job, steps, action, login_provider, cancelled).await;
             *job.writer.lock().unwrap() = None;
             job.update(|v| {
                 v.accepts_input = false;
@@ -238,9 +242,20 @@ fn env() -> Vec<(&'static str, std::ffi::OsString)> {
     ]
 }
 
-async fn run(job: &Arc<Job>, steps: Vec<Step>, action: Action, mut cancelled: watch::Receiver<bool>) -> Result<(), Stop> {
+async fn run(
+    job: &Arc<Job>,
+    steps: Vec<Step>,
+    action: Action,
+    login_provider: Option<String>,
+    mut cancelled: watch::Receiver<bool>,
+) -> Result<(), Stop> {
     let screen = Arc::new(Mutex::new(Screen::new(ROWS, COLS)));
     let limit = if action == Action::Login { Duration::from_secs(15 * 60) } else { Duration::from_secs(20 * 60) };
+    let initial_signed_in = match &login_provider {
+        Some(id) => tm_harness::setup::provider_status(id).await.signed_in == Some(true),
+        None => false,
+    };
+    let watch_auth = login_provider.is_some() && !initial_signed_in;
     for (index, step) in steps.into_iter().enumerate() {
         job.update(|v| v.steps[index].state = "running");
         screen.lock().unwrap().feed(format!("\r\n$ {}\r\n", step.command_line()).as_bytes());
@@ -257,7 +272,13 @@ async fn run(job: &Arc<Job>, steps: Vec<Step>, action: Action, mut cancelled: wa
             job.update(|v| v.accepts_input = true);
         }
         let deadline = tokio::time::Instant::now() + limit;
+        let mut auth_poll = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(3),
+            Duration::from_secs(3),
+        );
+        auth_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut exit = None;
+        let mut signed_in_detected = false;
         let mut open = true;
         loop {
             tokio::select! {
@@ -287,6 +308,19 @@ async fn run(job: &Arc<Job>, steps: Vec<Step>, action: Action, mut cancelled: wa
                     job.update(|v| v.output = output);
                     break;
                 }
+                _ = auth_poll.tick(), if watch_auth => {
+                    if let Some(id) = &login_provider {
+                        let st = tm_harness::setup::provider_status(id).await;
+                        if st.signed_in == Some(true) {
+                            signed_in_detected = true;
+                            screen.lock().unwrap().feed(b"\r\nSign-in detected - closing login terminal.\r\n");
+                            let output = screen.lock().unwrap().tail(SHOW_LINES);
+                            job.update(|v| v.output = output);
+                            drop(child);
+                            break;
+                        }
+                    }
+                }
                 _ = cancelled.changed() => {
                     drop(child);
                     job.update(|v| v.steps[index].state = "failed");
@@ -301,8 +335,19 @@ async fn run(job: &Arc<Job>, steps: Vec<Step>, action: Action, mut cancelled: wa
         }
         *job.writer.lock().unwrap() = None;
         job.update(|v| v.accepts_input = false);
+        if signed_in_detected {
+            job.update(|v| v.steps[index].state = "done");
+            return Ok(());
+        }
         let code = exit.flatten();
         if code != Some(0) {
+            // Some login CLIs exit non-zero after completing OAuth; verify live auth status before failing.
+            if let Some(id) = &login_provider
+                && tm_harness::setup::provider_status(id).await.signed_in == Some(true)
+            {
+                job.update(|v| v.steps[index].state = "done");
+                return Ok(());
+            }
             job.update(|v| v.steps[index].state = "failed");
             let why = match code {
                 Some(code) => format!("{} exited with code {code}", step.label),

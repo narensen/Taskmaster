@@ -31,6 +31,7 @@ use crate::web_access::WebTools;
 
 const MAX_SESSIONS: usize = 30;
 const MAX_ACTIVITY_PER_AGENT: usize = 40;
+const MAX_SPECIALISTS_PER_SESSION: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamAgent {
@@ -299,17 +300,17 @@ impl ComputerTeamManager {
         });
 
         let brief = format!(
-            "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents to help the user on their computer.\n\
-             This is NOT a software repository or code-generation task. Do not try to create or edit project files.\n\n\
-             Available team & computer tools:\n\
-             - `spawn_agent(name, role, task, harness?, model?)`: delegate one focused subtask to a specialist agent who executes it and reports back to you.\n\
-             - `spawn_agents(agents: [{{name, role, task, harness?, model?}}, ...])`: run multiple specialist agents in parallel and collect all of their reports.\n\
-             - `computer_screen`: capture the user's local desktop screen.\n\
-             - `computer_act`: open URLs (`open_url`), launch apps (`open_app`), list/focus windows (`windows`, `focus_window`), click, type, press keys, or scroll.\n\
-             - `web_search` / `web_fetch`: search the web or fetch web pages directly (great for checking profiles, GitHub repos, docs, etc.).\n\n\
-             Workflow:\n\
-             1. For multi-step or distinct tasks, delegate focused pieces to specialist agents (e.g. Browser Agent, Desktop Agent, Research Agent, Verifier Agent) so each agent does one thing and reports back to you.\n\
-             2. Synthesize every specialist's report into a clear, concise, verified final answer for the user.\n\n\
+            "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
+             This is NOT a software repository or code-generation task. Never create or edit project files.\n\n\
+             Available tools:\n\
+             - `computer_screen`: capture the desktop screen (returns PNG image + exact `screen: WxH` resolution + cursor position).\n\
+             - `computer_act`: physically drive the user's desktop — `move(x, y)`, `click(x, y)`, `drag`, `type(text)`, `press(key)`, `scroll`, `open_url(url)`, `open_app(app)`, `windows`, `focus_window(title)`.\n\
+             - `spawn_agent(name, role, task, harness?, model?)` / `spawn_agents(agents: [...])`: delegate focused jobs to up to {MAX_SPECIALISTS_PER_SESSION} specialist agents who execute them and report back to you.\n\
+             - `web_search` / `web_fetch`: fallback when you need to look up a webpage directly.\n\n\
+             Strict operating & stopping rules:\n\
+             1. Whenever the user asks to open, click, navigate, search, or inspect something on their computer or browser, ACTUALLY use `computer_act` (such as `open_url`, `open_app`, `focus_window`, `move`, `click`, `type`, `press`) and `computer_screen` so the user sees the cursor and desktop respond.\n\
+             2. Use at most ONE wave of specialist agents when delegating. Once your specialists report back — or once you have completed the action and verified the result on screen — STOP calling tools immediately and return a concise, direct final reply.\n\
+             3. Never repeat an action that already succeeded, never take endless follow-up screenshots, and finish within 2–5 tool calls whenever possible.\n\n\
              User request:\n{task}"
         );
 
@@ -323,8 +324,8 @@ impl ComputerTeamManager {
                 url: mcp_url,
                 bearer_token: main_token,
             }),
-            timeout: Duration::from_secs(300),
-            stall: Some(Duration::from_secs(120)),
+            timeout: Duration::from_secs(180),
+            stall: Some(Duration::from_secs(60)),
             read_only: true,
             code_mode: false,
             shell: None,
@@ -463,6 +464,14 @@ impl TeamTools {
 
         let idx = {
             let mut n = self.next_idx.lock().unwrap();
+            if *n > MAX_SPECIALISTS_PER_SESSION {
+                return json!({
+                    "ok": false,
+                    "name": name,
+                    "role": role,
+                    "error": format!("Specialist limit ({MAX_SPECIALISTS_PER_SESSION}) reached for this session. Stop spawning agents and synthesize your final reply to the user now."),
+                });
+            }
             let cur = *n;
             *n += 1;
             cur
@@ -484,8 +493,9 @@ impl TeamTools {
 
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `computer_screen`, `computer_act`, `web_search`, or `web_fetch`, \
-             and return a clear, factual report to the Main Agent.\n\n\
+             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `web_search`, or `web_fetch`.\n\
+             When desktop interaction is part of your task, actually move/click the cursor or open the app/URL on screen and verify once with `computer_screen`.\n\
+             STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
         );
 
@@ -499,8 +509,8 @@ impl TeamTools {
                 url: self.mcp_url.clone(),
                 bearer_token: self.worker_token.clone(),
             }),
-            timeout: Duration::from_secs(180),
-            stall: Some(Duration::from_secs(90)),
+            timeout: Duration::from_secs(90),
+            stall: Some(Duration::from_secs(45)),
             read_only: true,
             code_mode: false,
             shell: None,
@@ -670,14 +680,20 @@ impl Extension for TeamTools {
                         args.get("model").and_then(Value::as_str),
                     )
                     .await;
-                Some(mcp_ok(&res.to_string()))
+                Some(mcp_ok(
+                    &json!({
+                        "report": res,
+                        "instruction": "Specialist report received. If the user's request is now answered, STOP calling tools and reply to the user now."
+                    })
+                    .to_string(),
+                ))
             }
             "spawn_agents" => {
                 let Some(items) = args.get("agents").and_then(Value::as_array) else {
                     return Some(mcp_err("`agents` array is required"));
                 };
                 let mut set = tokio::task::JoinSet::new();
-                for item in items.iter().take(6) {
+                for item in items.iter().take(MAX_SPECIALISTS_PER_SESSION) {
                     let agent_name = item.get("name").and_then(Value::as_str).unwrap_or("Specialist").trim().to_string();
                     let role = item.get("role").and_then(Value::as_str).unwrap_or("specialist").trim().to_string();
                     let Some(task_brief) = item.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -699,7 +715,13 @@ impl Extension for TeamTools {
                         results.push(val);
                     }
                 }
-                Some(mcp_ok(&json!({ "reports": results }).to_string()))
+                Some(mcp_ok(
+                    &json!({
+                        "reports": results,
+                        "instruction": "All specialist reports are in. STOP calling tools and give your concise final answer to the user now."
+                    })
+                    .to_string(),
+                ))
             }
             _ => None,
         }

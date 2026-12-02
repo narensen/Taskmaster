@@ -234,8 +234,57 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
     let _ = std::fs::remove_file(&path);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let dims = png_dimensions(&bytes)
+        .map(|(w, h)| format!("screen: {w}x{h} "))
+        .unwrap_or_default();
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
-    Ok((b64, format!("Captured screen ({} bytes). {cursor}", bytes.len())))
+    Ok((b64, format!("Captured screen ({dims}{} bytes). {cursor}", bytes.len())))
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((w, h))
+}
+
+fn current_mouse_xy() -> Option<(i64, i64)> {
+    let out = Command::new("xdotool").args(["getmouselocation", "--shell"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut x = None;
+    let mut y = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("X=") {
+            x = v.trim().parse::<i64>().ok();
+        } else if let Some(v) = line.strip_prefix("Y=") {
+            y = v.trim().parse::<i64>().ok();
+        }
+    }
+    Some((x?, y?))
+}
+
+/// Glide the X11 cursor smoothly in small steps so the user can visibly follow cursor movement.
+fn smooth_move_xdotool(target_x: i64, target_y: i64) -> anyhow::Result<()> {
+    if let Some((start_x, start_y)) = current_mouse_xy() {
+        let dx = target_x - start_x;
+        let dy = target_y - start_y;
+        if dx.abs() + dy.abs() > 24 {
+            const STEPS: i64 = 6;
+            for step in 1..STEPS {
+                let ix = start_x + (dx * step) / STEPS;
+                let iy = start_y + (dy * step) / STEPS;
+                let _ = run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), ix.to_string(), iy.to_string()]);
+                std::thread::sleep(std::time::Duration::from_millis(22));
+            }
+        }
+    }
+    run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), target_x.to_string(), target_y.to_string()])?;
+    Ok(())
 }
 
 fn get_cursor_pos() -> anyhow::Result<String> {
@@ -307,7 +356,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let y = args.get("y").and_then(Value::as_i64).context("`y` is required")?;
             validate_coords(x, y)?;
             if has_bin("xdotool") {
-                run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()])?;
+                smooth_move_xdotool(x, y)?;
                 return Ok(format!("moved cursor to ({x}, {y})"));
             }
             if has_bin("ydotool") {
@@ -325,16 +374,15 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
             let clicks = args.get("clicks").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
             if has_bin("xdotool") {
-                let mut cmd = Vec::new();
-                if let (Some(x), Some(y)) = (x, y) {
-                    cmd.extend(["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()]);
+                if let (Some(cx), Some(cy)) = (x, y) {
+                    smooth_move_xdotool(cx, cy)?;
                 }
-                cmd.extend([
+                let cmd = vec![
                     "click".into(),
                     "--repeat".into(),
                     clicks.to_string(),
                     mouse_button_code(button).into(),
-                ]);
+                ];
                 run_cmd_checked("xdotool", &cmd)?;
                 return Ok(format!("clicked {button} x{clicks}"));
             }

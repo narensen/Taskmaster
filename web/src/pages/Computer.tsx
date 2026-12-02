@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from "react";
 import { AppWindow, ArrowUp, Camera, ExternalLink, Monitor, RefreshCw, Square, Users } from "lucide-react";
-import { api } from "../api";
+import { api, type ProviderStatus } from "../api";
+import { SelectMenu } from "../components/SelectMenu";
+import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
 import { startingChoice, suggestLineup } from "../rolechoice";
@@ -36,6 +38,8 @@ export function Computer() {
   const [error, setError] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
+  const userPicked = useRef(false);
+  const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [activeSession, setActiveSession] = useState<ComputerSession | null>(null);
 
@@ -44,13 +48,25 @@ export function Computer() {
     [providers.data],
   );
 
+  const statusById = useMemo(() => {
+    const map = new Map<string, ProviderStatus>();
+    for (const s of providerStatuses) map.set(s.id, s);
+    return map;
+  }, [providerStatuses]);
+
   useEffect(() => {
-    if (selectedProvider || installedProviders.length === 0) return;
+    if (userPicked.current || installedProviders.length === 0) return;
+    // Prefer a signed-in provider when nothing has been picked yet (or if the initial default is signed out and a signed-in one just loaded).
+    const currentStatus = selectedProvider ? statusById.get(selectedProvider) : undefined;
+    if (selectedProvider && currentStatus?.signed_in !== false) return;
+    const signedIn = installedProviders.find((p) => statusById.get(p.id)?.signed_in === true);
+    if (selectedProvider && !signedIn) return;
     const saved = startingChoice(settings.data);
     const suggested = suggestLineup(installedProviders);
     const initial =
       saved.worker ?? saved.master ?? suggested?.worker.pick ?? suggested?.master.pick ?? null;
     const picked =
+      signedIn ||
       (initial?.harness && installedProviders.find((p) => p.id === initial.harness)) ||
       installedProviders[0];
     if (picked) {
@@ -62,7 +78,7 @@ export function Computer() {
         "";
       setSelectedModel(defModel);
     }
-  }, [installedProviders, settings.data, selectedProvider]);
+  }, [installedProviders, settings.data, selectedProvider, statusById]);
 
   const activeProvider = useMemo(
     () => installedProviders.find((p) => p.id === selectedProvider) ?? null,
@@ -70,6 +86,7 @@ export function Computer() {
   );
 
   const onProviderChange = (nextId: string) => {
+    userPicked.current = true;
     setSelectedProvider(nextId);
     const p = installedProviders.find((item) => item.id === nextId);
     const defModel = p?.models.find((m) => m.default)?.id || p?.models[0]?.id || "";
@@ -95,6 +112,7 @@ export function Computer() {
   useEffect(() => {
     loadStatus();
     loadSessions();
+    void api.setup().then((res) => setProviderStatuses(res.providers), () => {});
   }, []);
 
   useEffect(() => {
@@ -271,30 +289,36 @@ export function Computer() {
         </div>
         {installedProviders.length > 0 && (
           <div className="computer-model-row small">
-            <span className="muted">Model</span>
-            <select
-              aria-label="Computer agent provider"
+            <span className="muted">Team model</span>
+            <SelectMenu
+              ariaLabel="Computer agent provider"
+              variant="pill"
               value={selectedProvider}
-              onChange={(e) => onProviderChange(e.target.value)}
-            >
-              {installedProviders.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              icon={selectedProvider ? <ProviderLogo id={selectedProvider} size={13} /> : undefined}
+              options={installedProviders.map((p) => {
+                const st = statusById.get(p.id);
+                const note =
+                  st?.signed_in === true
+                    ? st.account ? `Signed in · ${st.account}` : "Signed in"
+                    : st?.signed_in === false
+                      ? "Not signed in"
+                      : undefined;
+                return { value: p.id, label: p.name, note };
+              })}
+              onChange={(val) => onProviderChange(val)}
+            />
             {activeProvider && activeProvider.models.length > 0 && (
-              <select
-                aria-label="Computer agent model"
+              <SelectMenu
+                ariaLabel="Computer agent model"
+                variant="pill"
                 value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-              >
-                {activeProvider.models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name || m.id}
-                  </option>
-                ))}
-              </select>
+                options={activeProvider.models.map((m) => ({
+                  value: m.id,
+                  label: m.name || m.id,
+                  note: m.default ? "Default" : undefined,
+                }))}
+                onChange={(val) => setSelectedModel(val)}
+              />
             )}
           </div>
         )}

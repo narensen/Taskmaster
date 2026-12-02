@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ProviderLogo } from "../providers/logos";
-import { ArrowUp, ArrowDown, Check, CircleAlert, CircleCheck, CircleDashed, CircleArrowUp, Copy, ExternalLink, RefreshCw, Square } from "lucide-react";
+import { ArrowUp, ArrowDown, Check, CircleAlert, CircleCheck, CircleDashed, CircleArrowUp, Copy, ExternalLink, Maximize2, Minimize2, RefreshCw, Square } from "lucide-react";
 import {
   api,
   followJob,
@@ -63,14 +63,24 @@ function StateLine({ job }: { job: SetupJob }) {
   return <span className="job-state bad">{job.error ?? "Failed"}</span>;
 }
 
-function JobPanel({ job, onClose }: { job: SetupJob; onClose: () => void }) {
+function JobPanel({ job, onClose, onCheckAuth }: { job: SetupJob; onClose: () => void; onCheckAuth?: () => void }) {
   const out = useRef<HTMLPreElement>(null);
   const [typed, setTyped] = useState("");
   const [sending, setSending] = useState(false);
+  const login = job.action === "login";
+  const [fullscreen, setFullscreen] = useState(login && job.state === "running");
+
   useEffect(() => {
     const el = out.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [job.output]);
+  }, [job.output, fullscreen]);
+
+  useEffect(() => {
+    if (job.state === "done" && fullscreen) {
+      setFullscreen(false);
+    }
+  }, [job.state, fullscreen]);
+
   const send = async (body: { text?: string; key?: TerminalKey }) => {
     setSending(true);
     try {
@@ -87,18 +97,69 @@ function JobPanel({ job, onClose }: { job: SetupJob; onClose: () => void }) {
     setTyped("");
     void send(text ? { text, key: "enter" } : { key: "enter" });
   };
-  const login = job.action === "login";
-  return (
-    <div className="job" data-testid="job" aria-label={`${job.action} ${job.target}`}>
+  const onTerminalKeyDown = (e: KeyboardEvent<HTMLPreElement>) => {
+    if (!login || !job.accepts_input) return;
+    if (e.ctrlKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      void send({ key: "interrupt" });
+      return;
+    }
+    const map: Record<string, TerminalKey> = {
+      Enter: "enter",
+      ArrowUp: "up",
+      ArrowDown: "down",
+      ArrowLeft: "left",
+      ArrowRight: "right",
+      Tab: "tab",
+      Escape: "escape",
+      Backspace: "backspace",
+    };
+    const mapped = map[e.key];
+    if (mapped) {
+      e.preventDefault();
+      void send({ key: mapped });
+      return;
+    }
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      void send({ text: e.key });
+    }
+  };
+
+  const panel = (
+    <div className={`job ${fullscreen ? "job-fullscreen" : ""}`} data-testid="job" aria-label={`${job.action} ${job.target}`}>
       <div className="job-head">
         <StateLine job={job} />
+        <span className="muted small mono">{job.target}</span>
         <span className="grow" />
+        {login && onCheckAuth && (
+          <button type="button" className="ghost small" onClick={onCheckAuth} title="Re-check whether sign-in completed">
+            <RefreshCw size={12} aria-hidden /> Check sign-in
+          </button>
+        )}
+        <button
+          type="button"
+          className="ghost small"
+          onClick={() => setFullscreen((v) => !v)}
+          aria-label={fullscreen ? "Exit full screen" : "Full screen terminal"}
+          title={fullscreen ? "Exit full screen" : "Full screen terminal"}
+        >
+          {fullscreen ? <Minimize2 size={12} aria-hidden /> : <Maximize2 size={12} aria-hidden />}
+          <span>{fullscreen ? "Minimize" : "Full screen"}</span>
+        </button>
         {job.state === "running" ? (
-          <button className="ghost small" onClick={() => void api.cancelJob(job.id)}>
+          <button type="button" className="ghost small" onClick={() => void api.cancelJob(job.id)}>
             <Square size={12} aria-hidden /> Stop
           </button>
         ) : (
-          <button className="ghost small" onClick={onClose}>
+          <button
+            type="button"
+            className="ghost small"
+            onClick={() => {
+              setFullscreen(false);
+              onClose();
+            }}
+          >
             Hide
           </button>
         )}
@@ -133,22 +194,31 @@ function JobPanel({ job, onClose }: { job: SetupJob; onClose: () => void }) {
         </div>
       )}
 
-      <ol className="job-steps">
-        {job.steps.map((s, i) => (
-          <li key={i} className={`job-step ${s.state}`}>
-            <span className="job-step-mark" aria-hidden>
-              {s.state === "done" ? <Check size={12} /> : s.state === "failed" ? <CircleAlert size={12} /> : s.state === "running" ? <span className="spin" /> : <CircleDashed size={12} />}
-            </span>
-            <span>{s.label}</span>
-            <code className="muted job-step-cmd" title={s.command}>
-              {s.command.split("\n")[0]}
-            </code>
-            <span className="sr-only">{s.state}</span>
-          </li>
-        ))}
-      </ol>
+      {!fullscreen && (
+        <ol className="job-steps">
+          {job.steps.map((s, i) => (
+            <li key={i} className={`job-step ${s.state}`}>
+              <span className="job-step-mark" aria-hidden>
+                {s.state === "done" ? <Check size={12} /> : s.state === "failed" ? <CircleAlert size={12} /> : s.state === "running" ? <span className="spin" /> : <CircleDashed size={12} />}
+              </span>
+              <span>{s.label}</span>
+              <code className="muted job-step-cmd" title={s.command}>
+                {s.command.split("\n")[0]}
+              </code>
+              <span className="sr-only">{s.state}</span>
+            </li>
+          ))}
+        </ol>
+      )}
 
-      <pre ref={out} className="job-output" tabIndex={0} aria-label="Output">
+      <pre
+        ref={out}
+        className="job-output"
+        tabIndex={0}
+        aria-label="Output"
+        onKeyDown={onTerminalKeyDown}
+        title={login && job.accepts_input ? "Click here and type directly, or use arrow keys / Enter / Tab / Esc" : undefined}
+      >
         {job.output || "Waiting for output"}
       </pre>
 
@@ -161,13 +231,13 @@ function JobPanel({ job, onClose }: { job: SetupJob; onClose: () => void }) {
             id={`type-${job.id}`}
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
-            placeholder="Paste a code or answer the prompt"
+            placeholder="Paste a code or answer the prompt (or click terminal above to type directly)"
             autoComplete="off"
             spellCheck={false}
             maxLength={512}
           />
           <button type="submit" className="small" disabled={sending}>
-            Send
+            Enter
           </button>
           <span className="job-keys" role="group" aria-label="Keys">
             <button type="button" className="icon" aria-label="Up" title="Up" onClick={() => void send({ key: "up" })}>
@@ -176,14 +246,25 @@ function JobPanel({ job, onClose }: { job: SetupJob; onClose: () => void }) {
             <button type="button" className="icon" aria-label="Down" title="Down" onClick={() => void send({ key: "down" })}>
               <ArrowDown size={14} aria-hidden />
             </button>
+            <button type="button" className="ghost small" onClick={() => void send({ key: "tab" })}>
+              Tab
+            </button>
             <button type="button" className="ghost small" onClick={() => void send({ key: "escape" })}>
               Esc
+            </button>
+            <button type="button" className="ghost small" onClick={() => void send({ key: "interrupt" })}>
+              Ctrl+C
             </button>
           </span>
         </form>
       )}
     </div>
   );
+
+  if (fullscreen) {
+    return <div className="job-fullscreen-backdrop">{panel}</div>;
+  }
+  return panel;
 }
 
 function StatusRow({ status }: { status: ProviderStatus | undefined }) {
@@ -372,7 +453,7 @@ function ProviderCard({
           </button>
         </div>
       )}
-      {job && hidden !== job.id && <JobPanel job={job} onClose={() => setHidden(job.id)} />}
+      {job && hidden !== job.id && <JobPanel job={job} onClose={() => setHidden(job.id)} onCheckAuth={onChanged} />}
       {status?.notes.length ? (
         <ul className="provider-notes small muted">
           {status.notes.map((n) => (

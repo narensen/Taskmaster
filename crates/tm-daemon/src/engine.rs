@@ -7791,8 +7791,9 @@ impl Driver {
                     Some(self.web_access.native_search_max_worker),
                 ),
             };
-            request.native_search = allow;
-            request.native_search_cap = allow.then_some(cap).flatten();
+            let native_ok = allow && request.harness.has_native_search();
+            request.native_search = native_ok;
+            request.native_search_cap = native_ok.then_some(cap).flatten();
         }
         if request.dictionary.is_some() {
             let vault = crate::web_access::default_vault();

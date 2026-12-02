@@ -35,9 +35,9 @@ taskmaster: starting run `run-e5ec5ba5` in /workspace/app
   <img src=".github/readme/hero.webp" width="100%" alt="The Taskmaster Run Studio with the composer and a finished run" />
 </p>
 
-> **Taskmaster** is a local, multi-model coding harness and Run Studio. Describe what you want once — from the terminal (`taskmaster` / `tm`), the desktop app, the Web UI, or a GitHub/GitLab issue — and it plans, locks shared contracts, splits work across isolated git worktrees, checks every unit incrementally, and verifies the whole build before calling it done.
+> **Taskmaster** is a local, multi-model coding harness, Run Studio, and desktop Computer Agent. Describe what you want once — from the terminal (`taskmaster` / `tm`), the desktop app, the Web UI, or a GitHub/GitLab issue — and it either plans, locks shared contracts, splits coding work across isolated git worktrees, and verifies the whole build, **or** operates your local computer inside a live black-bordered desktop sandbox.
 
-It drives the coding CLIs already on your machine: **Claude Code**, **Codex**, **Grok Build**, **Antigravity**, and **OpenCode**. Assign any provider and model per role — **Master**, **Mid**, **Worker**, **Reviewer**, **Verifier** — or set `--worker auto` to route from your local scorecard.
+It drives the coding CLIs already on your machine — **Claude Code**, **Codex**, **Grok Build**, **Antigravity**, and **OpenCode** — plus **OpenRouter** directly over HTTPS with its live `/api/v1/models` catalog. Assign any provider and model per role — **Master**, **Mid**, **Worker**, **Reviewer**, **Verifier** — pick suggested role lineups, or set `--worker auto` to route from your local scorecard.
 
 ---
 
@@ -81,14 +81,35 @@ flowchart LR
   <tr>
     <td width="50%" valign="top">
       <strong>Daemon-mediated web &amp; local docs</strong><br/>
-      <code>docs()</code> reads installed <code>node_modules</code>, Python <code>site-packages</code>, and Cargo sources offline first. External fetches pass through an SSRF-hardened proxy with prompt-injection framing.
+      <code>docs()</code> reads installed <code>node_modules</code>, Python <code>site-packages</code>, and Cargo sources offline first. Zero-config web search (DuckDuckGo + optional Brave/Tavily/SearXNG) and external fetches pass through an SSRF-hardened proxy with prompt-injection framing.
     </td>
     <td width="50%" valign="top">
       <strong>True RSI &amp; Errorography</strong><br/>
       Failures feed back locally into <code>errorography.json</code> and a stratified <code>(model, difficulty, language)</code> scorecard. On Taskmaster/harness errors, True RSI asks before drafting a secret-scrubbed GitHub issue.
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <strong>Computer Sandbox &amp; Agent Team (<code>/computer</code>)</strong><br/>
+      Opt-in local desktop automation with a native black-border sandbox frame, top HUD pill (<code>● Taskmaster Running | Stop</code> / <code>● Human Needed | Done</code>), a dedicated floating <strong>Taskmaster</strong> Agent Cursor, Wayland <code>RemoteDesktop</code> + X11 control, OCR-grounded <code>click_text</code> &amp; bounding-box centering, and automatic Human Intervention pause/resume for logins, 2FA, CAPTCHAs, and payments.
+    </td>
+    <td width="50%" valign="top">
+      <strong>Rich MCP tools &amp; live previews</strong><br/>
+      Built-in MCP extensions for accessibility browser automation (<code>browser_snapshot</code>, <code>browser_act</code>), PR/CI/Issues, warm LSP, managed dev processes, persistent memory, inline HTML UI previews (<code>render_ui_preview</code>), and user-configured MCP servers.
+    </td>
+  </tr>
 </table>
+
+---
+
+## Computer mode (opt-in)
+
+Open **Computer** in the left sidebar (`/computer`) to run autonomous desktop &amp; browser tasks outside of a coding repository:
+
+- **Native sandbox frame &amp; dedicated cursor:** While a Computer Team session runs, Taskmaster frames your display with matte-black edge borders, a floating **`● Taskmaster Running`** capsule with a single **`Stop`** button, and a separate labeled **`Taskmaster`** pointer that glides and clicks independently of your own mouse.
+- **Wayland &amp; X11 support:** Uses `xdg-desktop-portal` (`Screenshot` + `RemoteDesktop` with persisted restore token) on GNOME Wayland and `xdotool`/`scrot`/`wmctrl`/`xclip` on X11, plus local Tesseract OCR (`click_text`) and bounding-box geometric centering for accurate button clicks.
+- **Human intervention:** Whenever an agent hits a login wall, GitHub sudo/2FA prompt, CAPTCHA, or credit card form, it pauses cleanly via `request_human_intervention` and switches the top pill to **`● Human Needed`** with a single **`Done`** button to hand control back.
+- **Single-turn batching:** `computer_act` supports `wait_after`, `capture_after`, and `batch` steps alongside compact `1280×720` JPEG vision frames (keeping full-res cached locally for OCR) to cut LLM round-trips.
 
 ---
 
@@ -107,6 +128,7 @@ No browser required. Install once and run `taskmaster` (or `tm`) from any projec
 | `tm diff [<id>] [--stat]` | Inspect the run branch diff (or a single unit via `--page <id>`) |
 | `tm pr [<id>]` / `tm undo [<id>]` | Push and open a draft/ready GitHub PR, or cleanly revert a merged run |
 | `tm config` / `tm issue` / `tm logo` | Manage roles, models, approvals, True RSI consent, or print the emblem |
+| `tm update [--check]` | Check GitHub Releases and self-update the Taskmaster binaries &amp; web assets |
 | `tm serve . [--lan \| --tailscale]` | Start the local Run Studio web server (`http://127.0.0.1:8737`) |
 
 ---

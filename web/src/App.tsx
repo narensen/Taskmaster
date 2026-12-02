@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -27,6 +27,7 @@ import {
   Search,
   Settings,
   SquarePen,
+  Trash2,
   type LucideIcon,
 } from "lucide-react";
 import { api, setToken, token, tokenFromRedirect, type RunSummary } from "./api";
@@ -321,8 +322,20 @@ const RunRow = memo(function RunRow({
   onPick: () => void;
 }) {
   const p = usePrefs();
+  const { reload } = useContext(RunsContext);
   const flags = flagsOf(run);
   const unread = !on && isRunUnread(run, p.seenRuns);
+  const removeRun = async () => {
+    if (!window.confirm(`Delete run "${run.id}" permanently?`)) return;
+    try {
+      await api.deleteRun(run.id);
+      if (on) navigate("/");
+      reload();
+      toast(`Deleted ${run.id}`);
+    } catch (err) {
+      toast("Could not delete run", err instanceof Error ? err.message : String(err));
+    }
+  };
   const menu = (x: number, y: number) =>
     openMenu(x, y, [
       { label: "Open in VS Code", run: () => void openRunInEditor(run.id, "vscode") },
@@ -333,6 +346,7 @@ const RunRow = memo(function RunRow({
         label: flags.never_settle ? "Let Taskmaster settle it" : "Never settle on its own",
         run: () => toggleFlag(run, "never_settle"),
       },
+      { label: "Delete run", run: () => void removeRun() },
     ]);
   const icoClass =
     group === "Working"
@@ -396,6 +410,9 @@ const RunRow = memo(function RunRow({
         </button>
         <button className="icon" title={flags.archived ? "Unarchive" : "Archive"} aria-label={flags.archived ? "Unarchive" : "Archive"} onClick={() => toggleFlag(run, "archived")}>
           {flags.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+        </button>
+        <button className="icon" title="Delete run" aria-label="Delete run" onClick={() => void removeRun()}>
+          <Trash2 size={13} />
         </button>
       </span>
     </div>

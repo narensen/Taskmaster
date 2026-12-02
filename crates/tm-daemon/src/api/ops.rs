@@ -415,6 +415,17 @@ pub(super) async fn get_computer_session(
     ok(json!(session))
 }
 
+pub(super) async fn delete_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let deleted = app.computer_team.delete_thread(&id);
+    if deleted == 0 {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")));
+    }
+    ok(json!({ "ok": true, "deleted": deleted }))
+}
+
 pub(super) async fn computer_wayland_connect(State(app): State<Arc<App>>) -> Reply {
     require_computer_use_enabled(&app)?;
     let status = tokio::task::spawn_blocking(crate::wayland_input::connect)

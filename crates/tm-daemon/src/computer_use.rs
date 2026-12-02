@@ -210,8 +210,8 @@ pub fn computer_use_env_enabled() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-const MAX_ACTS_PER_SESSION: usize = 24;
-const MAX_SCREENS_PER_SESSION: usize = 12;
+const MAX_ACTS_PER_SESSION: usize = 40;
+const MAX_SCREENS_PER_SESSION: usize = 20;
 
 type AgentShot = (String, &'static str, String);
 

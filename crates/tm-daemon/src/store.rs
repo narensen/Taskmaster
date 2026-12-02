@@ -81,6 +81,15 @@ pub trait Store: Send + Sync {
     }
     /// Removing a record that does not exist is not an error.
     fn remove(&self, key: &str) -> anyhow::Result<()>;
+    /// Remove a prefix (all records under `prefix/...` and `prefix` itself).
+    fn remove_prefix(&self, prefix: &str) -> anyhow::Result<()> {
+        for name in self.list(prefix)? {
+            let child = format!("{prefix}/{name}");
+            let _ = self.remove(&child);
+        }
+        let _ = self.remove(prefix);
+        Ok(())
+    }
     /// The names directly under `prefix`, sorted.
     fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>>;
     /// Lightweight `(byte_len, mtime_nanos)` fingerprint for cache validation without reading bytes.
@@ -232,6 +241,15 @@ impl Store for FileStore {
         }
     }
 
+    fn remove_prefix(&self, prefix: &str) -> anyhow::Result<()> {
+        let dir = self.path(prefix)?;
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("cannot remove {}", dir.display())),
+        }
+    }
+
     fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         let dir = self.path(prefix)?;
         let Ok(read) = fs::read_dir(&dir) else { return Ok(Vec::new()) };
@@ -337,6 +355,10 @@ impl Records {
 
     pub fn run_ids(&self) -> anyhow::Result<Vec<String>> {
         self.store.list("runs")
+    }
+
+    pub fn delete_run(&self, run: &str) -> anyhow::Result<()> {
+        self.store.remove_prefix(&format!("runs/{run}"))
     }
 
     pub fn stat(&self, key: &str) -> Option<(u64, u128)> {

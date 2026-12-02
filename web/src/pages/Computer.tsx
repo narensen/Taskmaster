@@ -12,6 +12,7 @@ import {
   AppWindow,
   ArrowUp,
   Camera,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -28,6 +29,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  ShieldAlert,
   Square,
   Trash2,
   X,
@@ -547,6 +549,20 @@ export function Computer() {
     void sendPrompt(turn.task, turn.parent_session_id);
   };
 
+  const deleteThread = async (thread: ConversationThread) => {
+    try {
+      await api.deleteComputerSession(thread.latestId);
+      if (activeRootId === thread.rootId) {
+        setActiveRootId(null);
+        setTurns([]);
+      }
+      loadSessions();
+      toast("Conversation deleted");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const clearHistory = async () => {
     await api.clearComputerSessions();
     if (!inSandbox) {
@@ -707,23 +723,39 @@ export function Computer() {
               threads.map((t) => {
                 const isSelected = activeRootId === t.rootId;
                 return (
-                  <button
+                  <div
                     key={t.rootId}
-                    type="button"
-                    className={`comp-thread-item ${isSelected ? "is-active" : ""}`}
-                    onClick={() => void openThread(t)}
+                    className={`comp-thread-row ${isSelected ? "is-active" : ""}`}
                   >
-                    <div className="comp-thread-head">
-                      <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
-                      <span className="comp-thread-title clip">{t.title}</span>
-                    </div>
-                    <div className="comp-thread-meta">
-                      <span className="mono">{t.harness}</span>
-                      {t.turnIds.length > 1 && <span>· {t.turnIds.length} turns</span>}
-                      {t.totalSteps > 0 && <span>· {t.totalSteps} steps</span>}
-                      <span className="comp-thread-time">{formatRelativeTime(t.updatedAt)}</span>
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      className={`comp-thread-item ${isSelected ? "is-active" : ""}`}
+                      onClick={() => void openThread(t)}
+                    >
+                      <div className="comp-thread-head">
+                        <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
+                        <span className="comp-thread-title clip">{t.title}</span>
+                      </div>
+                      <div className="comp-thread-meta">
+                        <span className="mono">{t.harness}</span>
+                        {t.turnIds.length > 1 && <span>· {t.turnIds.length} turns</span>}
+                        {t.totalSteps > 0 && <span>· {t.totalSteps} steps</span>}
+                        <span className="comp-thread-time">{formatRelativeTime(t.updatedAt)}</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="comp-thread-del"
+                      title="Delete conversation"
+                      aria-label="Delete conversation"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteThread(t);
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 );
               })
             )}
@@ -1072,6 +1104,22 @@ export function Computer() {
                           {/* Final bot message */}
                           {turn.final_reply && (
                             <div className="comp-bot-reply">{turn.final_reply}</div>
+                          )}
+
+                          {/* Anti-lying visual verification status */}
+                          {turn.verification && (
+                            <div
+                              className={`comp-verify-badge small ${
+                                turn.verification.verified ? "is-ok" : "is-warn"
+                              }`}
+                            >
+                              {turn.verification.verified ? (
+                                <CheckCircle2 size={13} aria-hidden />
+                              ) : (
+                                <ShieldAlert size={13} aria-hidden />
+                              )}
+                              <span>{turn.verification.note}</span>
+                            </div>
                           )}
 
                           {/* Typed Limit or Error card with Switch + Retry */}

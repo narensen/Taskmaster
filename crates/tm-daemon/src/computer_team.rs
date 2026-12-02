@@ -121,6 +121,16 @@ impl ComputerLimit {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerVerification {
+    pub verified: bool,
+    pub action_count: usize,
+    pub mutating_actions: usize,
+    pub typed_or_sent: bool,
+    pub post_action_screen: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerSession {
     pub id: String,
     pub task: String,
@@ -141,6 +151,8 @@ pub struct ComputerSession {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<ComputerLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<ComputerVerification>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -231,6 +243,61 @@ impl ComputerTeamManager {
             order.retain(|id| active.contains(id));
         }
         self.persist_history();
+    }
+
+    /// Delete one conversation thread (the session `id` plus its root and any follow-up turns
+    /// in the same chain). Cancels any running session in that thread first.
+    pub fn delete_thread(&self, id: &str) -> usize {
+        let to_delete: Vec<String> = {
+            let sessions = self.sessions.lock().unwrap();
+            if !sessions.contains_key(id) {
+                return 0;
+            }
+            // Walk up to the thread root.
+            let mut root = id.to_string();
+            let mut seen = std::collections::HashSet::new();
+            while seen.insert(root.clone()) {
+                if let Some(pid) = sessions.get(&root).and_then(|s| s.parent_session_id.as_ref())
+                    && sessions.contains_key(pid)
+                {
+                    root = pid.clone();
+                } else {
+                    break;
+                }
+            }
+            // Collect every session whose ancestor chain reaches `root`.
+            let mut group = Vec::new();
+            for sid in sessions.keys() {
+                let mut cur = sid.as_str();
+                let mut visited = std::collections::HashSet::new();
+                while visited.insert(cur) {
+                    if cur == root {
+                        group.push(sid.clone());
+                        break;
+                    }
+                    if let Some(pid) = sessions.get(cur).and_then(|s| s.parent_session_id.as_deref()) {
+                        cur = pid;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            group
+        };
+        for sid in &to_delete {
+            self.cancel(sid);
+        }
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            let mut order = self.order.lock().unwrap();
+            for sid in &to_delete {
+                sessions.remove(sid);
+            }
+            order.retain(|oid| !to_delete.contains(oid));
+        }
+        self.persist_history();
+        crate::log::note(&format!("computer: deleted thread `{id}` ({} turn(s))", to_delete.len()));
+        to_delete.len()
     }
 
     pub fn list(&self) -> Vec<ComputerSessionSummary> {
@@ -491,6 +558,7 @@ impl ComputerTeamManager {
             final_reply: String::new(),
             error: None,
             limit: None,
+            verification: None,
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -655,11 +723,12 @@ impl ComputerTeamManager {
              - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, GitHub sudo/passkey/2FA confirmation, credit card / payment, CAPTCHA). The user completes it and clicks `Done`.\n\
              - `spawn_agent` / `spawn_agents`: delegate genuinely parallel independent subtasks (up to {MAX_SPECIALISTS_PER_SESSION}).\n\
              - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\
-             Strict operating, safety & stopping rules:\n\
-             1. FOCUS / UNMINIMIZE FIRST: NEVER click blindly if the target app might be minimized, behind Taskmaster, or half-screen! Start by bringing the app cleanly to the foreground with `computer_act(action='switch_app', app='chrome', maximize=true, wait_after=0.8, capture_after=true)` (using the Windows/Super launcher) or `open_url` + `press(key='Super+Up')`.\n\
-             2. HUMAN INTERVENTION: Whenever you see a login page, GitHub sudo/password confirmation, 2FA/passkey prompt, CAPTCHA, credit card / billing / checkout form, or irreversible confirmation requiring user approval, NEVER guess passwords or try to bypass it — immediately call `request_human_intervention` and wait for the user to click `Done`.\n\
-             3. DEAD-CENTER CLICKING & FAST SINGLE-TURN ACTIONS: NEVER rush a single top-edge point! For any labeled button/tab/link, ALWAYS use `computer_act(action='click_text', text='<exact button label>', prefer='right', wait_after=1.0, capture_after=true)`. For unlabeled icons, measure the full button box and pass `box: [left, top, right, bottom]` so Taskmaster clicks the exact center pixel. Combine `wait_after` + `capture_after: true` (or `action='batch'`) to minimize turns.\n\
-             4. ACT DIRECTLY & VERIFY VISIBLY ON SCREEN: For sequential desktop workflows, execute directly instead of spawning a subagent. When asked to examine a multi-page PDF (e.g. Overleaf), document, feed, or long page, ACTUALLY focus the viewer and scroll through it (`click`/`scroll`/`press Page_Down` with `capture_after: true`) so you visibly inspect every relevant page on screen — never stop after 1 static screenshot claiming completion if more pages exist, and cite concrete headings/page details from what you actually saw. Once done and verified, STOP calling tools immediately and return a concise final reply.{history_block}\n\n\
+             Strict operating, execution & anti-lying verification rules:\n\
+             1. FOCUS / UNMINIMIZE FIRST: NEVER click blindly if the target app might be minimized, behind Taskmaster, or half-screen! Start by bringing the app cleanly to the foreground with `computer_act(action='switch_app', app='chrome', maximize=true, wait_after=0.8, capture_after=true)` or `open_url` + `press(key='Super+Up')`.\n\
+             2. USER APPROVAL ALREADY GRANTED — FINISH THE ENTIRE TASK: The user's request IS explicit approval to complete the full workflow end-to-end — including searching for a person, opening their chat, typing the message, and pressing `Return` or clicking `Send`/`Submit`/`Post`. NEVER stop halfway on the inbox/messaging page or leave a typed message unsent asking the user to click Send.\n\
+             3. AUTO-LOGIN FIRST; HUMAN INTERVENTION ONLY FOR TRUE BLOCKERS: If a login screen appears, first use saved browser autofill, existing browser cookies/sessions, or one-click SSO (e.g. 'Continue with Google' / 'Sign in' when fields are prefilled). Call `request_human_intervention` ONLY when physically blocked by **2FA / OTP / passkey verification, a CAPTCHA, credit card / payment details, or a blank password field with no saved autofill** — NEVER pause just to ask permission for the action the user requested.\n\
+             4. DEAD-CENTER CLICKING & FAST SINGLE-TURN ACTIONS: For any labeled button/tab/link/contact, ALWAYS use `computer_act(action='click_text', text='<exact label>', prefer='right', wait_after=1.0, capture_after=true)`. For unlabeled icons, measure the full button box and pass `box: [left, top, right, bottom]` so Taskmaster clicks the exact center pixel. Combine `wait_after` + `capture_after: true` (or `action='batch'`) to move fast.\n\
+             5. STRICT ANTI-LYING & MANDATORY VISUAL PROOF: You are STRICTLY FORBIDDEN from claiming you sent a message, submitted a form, or completed a task unless you BOTH (a) executed the final action (`type` + `press('Return')` / `click_text('Send')`), AND (b) captured a post-action screenshot (`capture_after: true` or `computer_screen`) and VISUALLY CONFIRMED the completed result on screen (e.g. seeing your sent message inside the conversation history, NOT just in the draft input or inbox list). When examining multi-page docs/PDFs, scroll through every relevant page and cite concrete details you saw. If anything stopped you before completion, report honestly what is currently on screen and why — NEVER pretend it succeeded.{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -741,8 +810,15 @@ impl ComputerTeamManager {
                     });
                 } else if summary.ok {
                     let trimmed = reply_text.trim().to_string();
-                    crate::log::note(&format!("computer {session_id}: done ({} chars)", trimmed.len()));
                     self.update_session(session_id, |s| {
+                        let ver = compute_verification(&s.task, &s.steps);
+                        crate::log::note(&format!(
+                            "computer {session_id}: done ({} chars) verified={} note={}",
+                            trimmed.len(),
+                            ver.verified,
+                            ver.note
+                        ));
+                        s.verification = Some(ver);
                         s.status = "done".into();
                         s.final_reply = trimmed.clone();
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
@@ -1168,7 +1244,12 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
                 Some(format!(" ({x}, {y})"))
             })
             .unwrap_or_default();
-        return format!("{act}{detail}");
+        let cap = if input.get("capture_after").and_then(Value::as_bool) == Some(true) {
+            " [+screen]"
+        } else {
+            ""
+        };
+        return format!("{act}{detail}{cap}");
     }
     if stripped == "request_human_intervention" {
         let cat = input.get("category").and_then(Value::as_str).unwrap_or("human");
@@ -1176,6 +1257,89 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
         return format!("human({cat}): {reason}");
     }
     stripped.to_string()
+}
+
+/// Deterministic post-run audit so an agent cannot silently claim it sent a message or
+/// finished an action when it only opened a page or never verified the screen afterwards.
+fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerification {
+    let low = task.to_ascii_lowercase();
+    let expects_delivery = [
+        "send ", "message ", "say ", "reply", "dm ", "text ", "post ", "submit", "comment", "email ",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+
+    let mut action_count = 0usize;
+    let mut mutating_actions = 0usize;
+    let mut typed_or_sent = false;
+    let mut last_mut_idx: Option<usize> = None;
+    let mut last_screen_idx: Option<usize> = None;
+
+    for (idx, st) in steps.iter().enumerate() {
+        let tool = tm_dictionary::strip_dict_prefix(&st.tool);
+        if tool == "computer_screen" {
+            last_screen_idx = Some(idx);
+            continue;
+        }
+        if tool == "computer_act" {
+            action_count += 1;
+            let verb = st.summary.split_whitespace().next().unwrap_or("");
+            if matches!(verb, "click" | "click_text" | "type" | "press" | "drag" | "scroll" | "batch") {
+                mutating_actions += 1;
+                last_mut_idx = Some(idx);
+            }
+            if matches!(verb, "type" | "press" | "batch")
+                || (verb == "click_text" && st.summary.to_ascii_lowercase().contains("send"))
+            {
+                typed_or_sent = true;
+            }
+            if st.summary.contains("[+screen]") {
+                last_screen_idx = Some(idx);
+            }
+        }
+    }
+
+    let post_action_screen = match (last_mut_idx, last_screen_idx) {
+        (Some(m), Some(s)) => s >= m,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    if expects_delivery && (!typed_or_sent || mutating_actions == 0) {
+        return ComputerVerification {
+            verified: false,
+            action_count,
+            mutating_actions,
+            typed_or_sent,
+            post_action_screen,
+            note: "Unverified: task asked to send/submit, but no typing or send action was executed.".into(),
+        };
+    }
+    if mutating_actions > 0 && !post_action_screen {
+        return ComputerVerification {
+            verified: false,
+            action_count,
+            mutating_actions,
+            typed_or_sent,
+            post_action_screen,
+            note: "Unverified: no screenshot was captured after the last action to confirm the result on screen.".into(),
+        };
+    }
+    let note = if mutating_actions > 0 {
+        format!("Verified on screen after {mutating_actions} action(s).")
+    } else if last_screen_idx.is_some() {
+        "Verified via desktop screenshot.".into()
+    } else {
+        "Completed without desktop mutations.".into()
+    };
+    ComputerVerification {
+        verified: true,
+        action_count,
+        mutating_actions,
+        typed_or_sent,
+        post_action_screen,
+        note,
+    }
 }
 
 fn mcp_ok(text: &str) -> Value {

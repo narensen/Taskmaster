@@ -1480,6 +1480,8 @@ export const api = {
   undo: (id: string) => call<{ id: string; commit: string; files: number }>("POST", `/api/runs/${enc(id)}/undo`, {}),
   cancel: (id: string, mode?: CancelMode) =>
     call<{ id: string; mode: CancelMode }>("POST", `/api/runs/${enc(id)}/cancel`, mode ? { mode } : {}),
+  deleteRun: (id: string) =>
+    call<{ ok: boolean; deleted: string }>("DELETE", `/api/runs/${enc(id)}`),
   restartWorker: (id: string, page: string) =>
     call<{ ok: boolean; mode: "restarted" | "queued"; page: string }>("POST", `/api/runs/${enc(id)}/workers/${enc(page)}/restart`, {}),
   updatePlan: (id: string, plan: Plan) => call<RunDetail>("POST", `/api/runs/${enc(id)}/plan`, { plan }),
@@ -1572,6 +1574,8 @@ export const api = {
     call<{ sessions: ComputerSessionSummary[] }>("GET", "/api/computer/sessions"),
   clearComputerSessions: () =>
     call<{ ok: boolean }>("DELETE", "/api/computer/sessions"),
+  deleteComputerSession: (id: string) =>
+    call<{ ok: boolean; deleted: number }>("DELETE", `/api/computer/sessions/${enc(id)}`),
   startComputerSession: (body: { task: string; harness?: string; model?: string; parent_session_id?: string }) =>
     call<ComputerSession>("POST", "/api/computer/sessions", body),
   getComputerSession: (id: string) =>
@@ -2012,6 +2016,15 @@ export interface ComputerSessionSummary {
   error?: string | null;
 }
 
+export interface ComputerVerification {
+  verified: boolean;
+  action_count: number;
+  mutating_actions: number;
+  typed_or_sent: boolean;
+  post_action_screen: boolean;
+  note: string;
+}
+
 export interface ComputerSession {
   id: string;
   task: string;
@@ -2054,4 +2067,5 @@ export interface ComputerSession {
   final_reply: string;
   error: string | null;
   limit?: ComputerLimit | null;
+  verification?: ComputerVerification | null;
 }

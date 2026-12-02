@@ -61,6 +61,15 @@ impl Store for SqliteStore {
         Ok(())
     }
 
+    fn remove_prefix(&self, prefix: &str) -> anyhow::Result<()> {
+        let start = format!("{prefix}/");
+        self.db.lock().unwrap().execute(
+            "DELETE FROM records WHERE key = ?1 OR substr(key, 1, ?2) = ?3",
+            params![prefix, start.len() as i64, start],
+        )?;
+        Ok(())
+    }
+
     fn list(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         let start = format!("{prefix}/");
         let db = self.db.lock().unwrap();

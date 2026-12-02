@@ -492,7 +492,7 @@ impl Server {
 fn router(app: Arc<App>) -> Router {
     let private = Router::new()
         .route("/api/runs", get(list_runs).post(create_run))
-        .route("/api/runs/{id}", get(show_run))
+        .route("/api/runs/{id}", get(show_run).delete(delete_run))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/ledger", get(run_ledger))
         .route("/api/runs/{id}/changes", get(run_changes))
@@ -609,7 +609,10 @@ fn router(app: Arc<App>) -> Router {
                 .post(ops::start_computer_session)
                 .delete(ops::clear_computer_sessions),
         )
-        .route("/api/computer/sessions/{id}", get(ops::get_computer_session))
+        .route(
+            "/api/computer/sessions/{id}",
+            get(ops::get_computer_session).delete(ops::delete_computer_session),
+        )
         .route("/api/computer/sessions/{id}/resume", post(ops::resume_computer_session))
         .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))
         .route("/api/egress", get(ops::egress_log))
@@ -2143,6 +2146,25 @@ async fn undo_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> 
         }
         crate::undo::Undo::Refused(why) => Err(fail(StatusCode::CONFLICT, why)),
     }
+}
+
+async fn delete_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let _ = app.known(&id)?;
+    app.stop_run_reviews(&id);
+    {
+        let active = app.active.lock().unwrap();
+        if let Some(active) = active.get(&id) {
+            let _ = active.cancel_mode.send(crate::CancelMode::Force);
+            let _ = active.cancel.send(true);
+        }
+    }
+    app.live.approvals.refuse_run(&id);
+    app.previews.stop(&id);
+    app.records()
+        .delete_run(&id)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    crate::log::note(&format!("run {id}: deleted"));
+    ok(json!({ "ok": true, "deleted": id }))
 }
 
 async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, body: axum::body::Bytes) -> Reply {

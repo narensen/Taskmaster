@@ -11029,3 +11029,62 @@ button.panel-tab-name:hover:not(:disabled) {
   gap: 4px;
   cursor: pointer;
 }
+
+/* Per-thread delete action & anti-lying verification badge */
+.comp-thread-row {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+}
+.comp-thread-row .comp-thread-item {
+  flex: 1;
+  min-width: 0;
+  padding-right: 30px;
+}
+.comp-bot-page button.comp-thread-del {
+  position: absolute;
+  top: 7px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  min-height: 0;
+  padding: 0;
+  border-radius: var(--r-sm);
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  box-shadow: none;
+  opacity: 0;
+  transition: opacity var(--t-fast) var(--ease), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.comp-thread-row:hover button.comp-thread-del,
+.comp-thread-row:focus-within button.comp-thread-del {
+  opacity: 1;
+}
+.comp-bot-page button.comp-thread-del:hover {
+  background: var(--bg-active);
+  color: var(--bad);
+}
+.comp-verify-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--muted);
+  width: fit-content;
+}
+.comp-verify-badge.is-ok svg {
+  color: var(--good);
+  flex-shrink: 0;
+}
+.comp-verify-badge.is-warn {
+  border-color: color-mix(in srgb, var(--ask) 50%, var(--line));
+  color: var(--ink-2);
+}
+.comp-verify-badge.is-warn svg {
+  color: var(--ask);
+  flex-shrink: 0;
+}

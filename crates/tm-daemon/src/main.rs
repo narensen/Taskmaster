@@ -133,6 +133,17 @@ fn invoker_name() -> &'static str {
     if is_tm { "taskmaster" } else { "tm-daemon" }
 }
 
+/// Lines printed by `--version`. Always include `tm-daemon <version>` so release
+/// smoke tests that invoke the `taskmaster` symlink still match, and also show
+/// the name the user typed when that is `taskmaster` or `tm`.
+fn version_lines(invoker: &str, version: &str) -> String {
+    if invoker == "tm-daemon" {
+        format!("tm-daemon {version}")
+    } else {
+        format!("{invoker} {version}\ntm-daemon {version}")
+    }
+}
+
 fn run_update_cli(args: &[String]) -> ExitCode {
     let mut check_only = false;
     let mut prerelease = false;
@@ -313,7 +324,7 @@ async fn run() -> anyhow::Result<MainResult> {
             return Ok(MainResult::Done(if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }));
         }
         Invocation::Version => {
-            println!("{} {}", invoker_name(), env!("CARGO_PKG_VERSION"));
+            println!("{}", version_lines(invoker_name(), env!("CARGO_PKG_VERSION")));
             return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Help => {
@@ -1152,6 +1163,16 @@ mod args_tests {
         assert!(matches!(invocation_from(["--version".to_string()]).unwrap(), Invocation::Version));
         assert!(matches!(invocation_from(["-h".to_string()]).unwrap(), Invocation::Help));
         assert!(USAGE.contains("tm-daemon report") && USAGE.contains("0 for none"));
+    }
+
+    #[test]
+    fn version_lines_always_include_the_tm_daemon_line() {
+        assert_eq!(version_lines("tm-daemon", "2.1.0"), "tm-daemon 2.1.0");
+        let taskmaster = version_lines("taskmaster", "2.1.0");
+        assert!(taskmaster.lines().any(|line| line == "taskmaster 2.1.0"), "{taskmaster}");
+        assert!(taskmaster.lines().any(|line| line == "tm-daemon 2.1.0"), "{taskmaster}");
+        let tm = version_lines("tm", "2.1.0");
+        assert!(tm.lines().any(|line| line == "tm-daemon 2.1.0"), "{tm}");
     }
 
     #[test]

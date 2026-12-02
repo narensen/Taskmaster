@@ -326,11 +326,20 @@ pub(super) async fn computer_act(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`action` is required"))?
         .to_string();
-    let result = tokio::task::spawn_blocking(move || crate::computer_use::execute_action(&action, &body))
-        .await
-        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
-        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    ok(json!({ "ok": true, "result": result }))
+    let (result, screen) =
+        tokio::task::spawn_blocking(move || crate::computer_use::execute_action_with_capture(&action, &body))
+            .await
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let mut payload = json!({ "ok": true, "result": result });
+    if let Some((data, info)) = screen {
+        payload["screen"] = json!({
+            "mime": "image/png",
+            "data": data,
+            "info": info,
+        });
+    }
+    ok(payload)
 }
 
 #[derive(Deserialize)]

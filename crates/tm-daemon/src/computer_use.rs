@@ -364,6 +364,30 @@ pub fn execute_action(action: &str, args: &Value) -> anyhow::Result<String> {
     run_computer_action(action, args)
 }
 
+/// Execute one [`computer_act`] action plus optional `wait_after` and `capture_after`,
+/// matching the MCP `computer_act` behavior for the HTTP `/api/computer/act` endpoint.
+pub fn execute_action_with_capture(
+    action: &str,
+    args: &Value,
+) -> anyhow::Result<(String, Option<(String, String)>)> {
+    let wait_after = args
+        .get("wait_after")
+        .and_then(Value::as_f64)
+        .map(|s| s.clamp(0.0, 8.0))
+        .unwrap_or(0.0);
+    let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(false);
+    let msg = run_computer_action(action, args)?;
+    if wait_after > 0.05 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(wait_after));
+    }
+    let shot = if capture_after {
+        capture_screen_now().ok()
+    } else {
+        None
+    };
+    Ok((msg, shot))
+}
+
 fn capture_screen_portal() -> anyhow::Result<Vec<u8>> {
     const SCRIPT: &str = r#"
 import dbus, os, sys, urllib.parse
@@ -849,15 +873,10 @@ print(json.dumps(dedup))
     Ok(matches)
 }
 
-fn ensure_raw_screenshot() -> anyhow::Result<Vec<u8>> {
-    if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
-        && let Some(raw) = last_capture_raw()
-    {
-        return Ok(raw);
+fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
+    if settle_ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(settle_ms));
     }
-    // Screen changed since the last screenshot — capture a fresh frame so OCR never uses
-    // stale coordinates from a minimized or previous window.
-    std::thread::sleep(std::time::Duration::from_millis(220));
     let caps = detect_capabilities(true);
     let backend = caps
         .screenshot_backend
@@ -875,6 +894,33 @@ fn ensure_raw_screenshot() -> anyhow::Result<Vec<u8>> {
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, info));
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
     Ok(raw)
+}
+
+/// Returns `(png_bytes, was_cached)`.
+fn ensure_raw_screenshot() -> anyhow::Result<(Vec<u8>, bool)> {
+    if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+        && let Some(raw) = last_capture_raw()
+    {
+        return Ok((raw, true));
+    }
+    // Screen changed since the last screenshot — capture a fresh frame so OCR never uses
+    // stale coordinates from a minimized or previous window.
+    Ok((capture_fresh_raw_screenshot(220)?, false))
+}
+
+/// Run OCR lookup, and if a cached (non-stale) screenshot returned zero matches (e.g. an
+/// async browser navigation finished rendering after the last capture), auto-refresh once.
+fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>> {
+    let (raw, was_cached) = ensure_raw_screenshot()?;
+    let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
+    if !matches.is_empty() || !was_cached {
+        return Ok(matches);
+    }
+    crate::log::note(&format!(
+        "computer: ocr 0 matches for `{query}` on cached frame; capturing fresh screenshot"
+    ));
+    let fresh = capture_fresh_raw_screenshot(150)?;
+    Ok(filter_non_overlay_matches(ocr_find_text(&fresh, query)?))
 }
 
 /// Filter out OCR matches that fall inside Taskmaster's own top HUD pill or 8px black frame.
@@ -1090,8 +1136,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     }
     if action == "find_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for find_text")?;
-        let raw = ensure_raw_screenshot()?;
-        let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
+        let matches = ocr_find_non_overlay_with_retry(query)?;
         if matches.is_empty() {
             return Ok(format!("No visible match found for `{query}` on the current screenshot."));
         }
@@ -1104,9 +1149,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     }
     if action == "click_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for click_text")?;
-        let raw = ensure_raw_screenshot()?;
-        let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
+        let matches = ocr_find_non_overlay_with_retry(query)?;
         if matches.is_empty() {
+            crate::log::note(&format!("computer: click_text missed `{query}` after fresh OCR"));
             bail!("Could not find `{query}` on the current screenshot via OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
         }
         let best = pick_ocr_match(&matches, args);
@@ -1547,5 +1592,17 @@ mod tests {
         assert!(validate_open_url("file:///etc/passwd").is_err());
         assert!(validate_open_url("javascript:alert(1)").is_err());
         assert!(validate_open_url("https://example.com bad").is_err());
+    }
+
+    #[test]
+    fn resolves_exact_box_center_and_blocks_top_hud_pill_clicks() {
+        assert_eq!(resolve_box_center(&json!({ "box": [600, 400, 720, 460] })), Some((660, 430)));
+        assert_eq!(resolve_box_center(&json!({ "box": [100, 100, 50, 150] })), None);
+        assert_eq!(resolve_box_center(&json!({ "box": [1, 2, 3] })), None);
+
+        let err_xy = run_computer_action("click", &json!({ "x": 960, "y": 20 })).unwrap_err();
+        assert!(err_xy.to_string().contains("top HUD pill"), "{err_xy:#}");
+        let err_box = run_computer_action("click", &json!({ "box": [900, 10, 1020, 44] })).unwrap_err();
+        assert!(err_box.to_string().contains("top HUD pill"), "{err_box:#}");
     }
 }

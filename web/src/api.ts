@@ -1582,151 +1582,21 @@ export const api = {
   computerScreen: () =>
     call<{ mime: string; data: string; info: string }>("POST", "/api/computer/screen", {}),
   computerAct: (body: Record<string, unknown>) =>
-    call<{ ok: boolean; result: string }>("POST", "/api/computer/act", body),
-  computerSessions: () =>
     call<{
-      sessions: {
-        id: string;
-        task: string;
-        harness: string;
-        model: string | null;
-        status: string;
-        created_at: number;
-        agent_count: number;
-        step_count: number;
-      }[];
-    }>("GET", "/api/computer/sessions"),
+      ok: boolean;
+      result: string;
+      screen?: { mime: string; data: string; info: string };
+    }>("POST", "/api/computer/act", body),
+  computerSessions: () =>
+    call<{ sessions: ComputerSessionSummary[] }>("GET", "/api/computer/sessions"),
   clearComputerSessions: () =>
     call<{ ok: boolean }>("DELETE", "/api/computer/sessions"),
   startComputerSession: (body: { task: string; harness?: string; model?: string; parent_session_id?: string }) =>
-    call<{
-      id: string;
-      task: string;
-      harness: string;
-      model: string | null;
-      status: string;
-      created_at: number;
-      parent_session_id: string | null;
-      agents: {
-        id: string;
-        name: string;
-        role: string;
-        task: string;
-        harness: string;
-        model: string | null;
-        status: string;
-        activity: string[];
-        report: string;
-      }[];
-      steps: {
-        seq: number;
-        ts: number;
-        agent: string;
-        tool: string;
-        summary: string;
-        ok: boolean;
-      }[];
-      handoff: {
-        id: string;
-        agent_name: string;
-        category: string;
-        reason: string;
-        instructions: string;
-      } | null;
-      latest_screen: {
-        mime: string;
-        data: string;
-        info: string;
-      } | null;
-      final_reply: string;
-      error: string | null;
-    }>("POST", "/api/computer/sessions", body),
+    call<ComputerSession>("POST", "/api/computer/sessions", body),
   getComputerSession: (id: string) =>
-    call<{
-      id: string;
-      task: string;
-      harness: string;
-      model: string | null;
-      status: string;
-      created_at: number;
-      parent_session_id: string | null;
-      agents: {
-        id: string;
-        name: string;
-        role: string;
-        task: string;
-        harness: string;
-        model: string | null;
-        status: string;
-        activity: string[];
-        report: string;
-      }[];
-      steps: {
-        seq: number;
-        ts: number;
-        agent: string;
-        tool: string;
-        summary: string;
-        ok: boolean;
-      }[];
-      handoff: {
-        id: string;
-        agent_name: string;
-        category: string;
-        reason: string;
-        instructions: string;
-      } | null;
-      latest_screen: {
-        mime: string;
-        data: string;
-        info: string;
-      } | null;
-      final_reply: string;
-      error: string | null;
-    }>("GET", `/api/computer/sessions/${enc(id)}`),
+    call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`),
   resumeComputerSession: (id: string, note?: string) =>
-    call<{
-      id: string;
-      task: string;
-      harness: string;
-      model: string | null;
-      status: string;
-      created_at: number;
-      parent_session_id: string | null;
-      agents: {
-        id: string;
-        name: string;
-        role: string;
-        task: string;
-        harness: string;
-        model: string | null;
-        status: string;
-        activity: string[];
-        report: string;
-      }[];
-      steps: {
-        seq: number;
-        ts: number;
-        agent: string;
-        tool: string;
-        summary: string;
-        ok: boolean;
-      }[];
-      handoff: {
-        id: string;
-        agent_name: string;
-        category: string;
-        reason: string;
-        instructions: string;
-      } | null;
-      latest_screen: {
-        mime: string;
-        data: string;
-        info: string;
-      } | null;
-      final_reply: string;
-      error: string | null;
-    }>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
+    call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
   cancelComputerSession: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
@@ -2113,4 +1983,68 @@ export function signInUrl(signIn: string): string {
 export function tokenFromRedirect(): string | null {
   const hash = new URLSearchParams(window.location.hash.slice(1));
   return hash.get("token");
+}
+
+export interface ComputerLimit {
+  kind: "auth" | "rate_limit" | "quota" | "balance" | string;
+  provider: string;
+  sentence: string;
+  reset?: string | null;
+}
+
+export interface ComputerSessionSummary {
+  id: string;
+  task: string;
+  harness: string;
+  model: string | null;
+  status: string;
+  created_at: number;
+  parent_session_id?: string | null;
+  agent_count: number;
+  step_count: number;
+  error?: string | null;
+}
+
+export interface ComputerSession {
+  id: string;
+  task: string;
+  harness: string;
+  model: string | null;
+  status: string;
+  created_at: number;
+  parent_session_id: string | null;
+  agents: {
+    id: string;
+    name: string;
+    role: string;
+    task: string;
+    harness: string;
+    model: string | null;
+    status: string;
+    activity: string[];
+    report: string;
+  }[];
+  steps: {
+    seq: number;
+    ts: number;
+    agent: string;
+    tool: string;
+    summary: string;
+    ok: boolean;
+  }[];
+  handoff: {
+    id: string;
+    agent_name: string;
+    category: string;
+    reason: string;
+    instructions: string;
+  } | null;
+  latest_screen: {
+    mime: string;
+    data: string;
+    info: string;
+  } | null;
+  final_reply: string;
+  error: string | null;
+  limit?: ComputerLimit | null;
 }

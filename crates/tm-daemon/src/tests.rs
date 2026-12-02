@@ -2616,7 +2616,7 @@ mod http {
         let id = job["id"].as_str().unwrap();
         assert_eq!(client.post(&format!("/api/setup/jobs/{id}/input"), json!({ "text": "x" })).await.0, 409);
         let (_, overview) = client.get("/api/setup").await;
-        assert_eq!(overview["providers"].as_array().unwrap().len(), 5);
+        assert_eq!(overview["providers"].as_array().unwrap().len(), 6);
         assert_eq!(overview["runtimes"].as_array().unwrap().len(), 3);
         assert!(overview["jobs"].as_array().unwrap().iter().any(|j| j["target"] == "codex"));
     }

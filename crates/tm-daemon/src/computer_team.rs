@@ -94,6 +94,33 @@ pub struct ScreenSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerLimit {
+    /// "auth" | "rate_limit" | "quota" | "balance"
+    pub kind: String,
+    pub provider: String,
+    pub sentence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<String>,
+}
+
+impl ComputerLimit {
+    fn from_reported(r: &reply::ReportedLimit) -> Self {
+        let kind = match r.kind {
+            reply::LimitKind::Auth => "auth",
+            reply::LimitKind::RateLimit => "rate_limit",
+            reply::LimitKind::Quota => "quota",
+            reply::LimitKind::Balance => "balance",
+        };
+        Self {
+            kind: kind.into(),
+            provider: r.provider.clone(),
+            sentence: r.sentence(),
+            reset: r.reset.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerSession {
     pub id: String,
     pub task: String,
@@ -112,6 +139,8 @@ pub struct ComputerSession {
     pub latest_screen: Option<ScreenSnapshot>,
     pub final_reply: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<ComputerLimit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,8 +151,12 @@ pub struct ComputerSessionSummary {
     pub model: Option<String>,
     pub status: String,
     pub created_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
     pub agent_count: usize,
     pub step_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub struct ComputerTeamManager {
@@ -213,8 +246,10 @@ impl ComputerTeamManager {
                     model: s.model.clone(),
                     status: s.status.clone(),
                     created_at: s.created_at,
+                    parent_session_id: s.parent_session_id.clone(),
                     agent_count: s.agents.len(),
                     step_count: s.steps.len(),
+                    error: s.error.clone(),
                 })
             })
             .collect()
@@ -455,7 +490,14 @@ impl ComputerTeamManager {
             latest_screen: None,
             final_reply: String::new(),
             error: None,
+            limit: None,
         };
+        crate::log::note(&format!(
+            "computer {id}: start harness={} model={} parent={}",
+            session.harness,
+            session.model.as_deref().unwrap_or("default"),
+            session.parent_session_id.as_deref().unwrap_or("none"),
+        ));
         {
             let mut sessions = self.sessions.lock().unwrap();
             let mut order = self.order.lock().unwrap();
@@ -669,9 +711,16 @@ impl ComputerTeamManager {
                 if let Some(limit) = reply::limit_of(&reply_text) {
                     let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
                     let sentence = reported.sentence();
+                    let typed_limit = ComputerLimit::from_reported(&reported);
+                    crate::log::note(&format!(
+                        "computer {session_id}: limit ({}) — {sentence} | raw={}",
+                        typed_limit.kind,
+                        reported.raw.chars().take(240).collect::<String>()
+                    ));
                     self.update_session(session_id, |s| {
                         s.status = "failed".into();
                         s.error = Some(sentence.clone());
+                        s.limit = Some(typed_limit);
                         s.final_reply = reply_text.trim().to_string();
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                             main.status = "failed".into();
@@ -680,6 +729,7 @@ impl ComputerTeamManager {
                     });
                 } else if summary.ok {
                     let trimmed = reply_text.trim().to_string();
+                    crate::log::note(&format!("computer {session_id}: done ({} chars)", trimmed.len()));
                     self.update_session(session_id, |s| {
                         s.status = "done".into();
                         s.final_reply = trimmed.clone();
@@ -694,6 +744,7 @@ impl ComputerTeamManager {
                     } else {
                         reply_text.trim().chars().take(600).collect()
                     };
+                    crate::log::note(&format!("computer {session_id}: failed — {err_msg}"));
                     self.update_session(session_id, |s| {
                         s.status = "failed".into();
                         s.error = Some(err_msg.clone());
@@ -706,14 +757,21 @@ impl ComputerTeamManager {
                 }
             }
             Err(err) => {
-                let err_msg = if let Some(limit) = reply::limit_from_error(&err) {
-                    reply::ReportedLimit::new(harness.id(), "Main Agent", limit).sentence()
+                let raw_err = format!("{err:#}");
+                let (err_msg, typed_limit) = if let Some(limit) = reply::limit_from_error(&err) {
+                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
+                    (reported.sentence(), Some(ComputerLimit::from_reported(&reported)))
                 } else {
-                    format!("{err:#}")
+                    (raw_err.clone(), None)
                 };
+                crate::log::note(&format!(
+                    "computer {session_id}: error — {err_msg} | detail={}",
+                    raw_err.chars().take(320).collect::<String>()
+                ));
                 self.update_session(session_id, |s| {
                     s.status = "failed".into();
                     s.error = Some(err_msg.clone());
+                    s.limit = typed_limit;
                     if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                         main.status = "failed".into();
                         main.report = err_msg;

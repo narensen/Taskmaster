@@ -1391,6 +1391,7 @@ fn auth_failure(text: &str) -> bool {
         "sign in again",
         "auth login",
         "failed to authenticate",
+        "authentication required",
         "login reached its time limit",
         "session expired",
         "auth expired",

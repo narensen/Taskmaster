@@ -1,10 +1,11 @@
 // The four seats of a run, each with its provider and model, changed in place before the
 // run starts. A quiet switch keeps the choice for the project.
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { Sparkles } from "lucide-react";
 import { api, type Provider, type ProviderStatus } from "../api";
 import { RoleMark } from "../marks";
-import { SEATS, problemWith, seatChoice, type Choice, type Seat } from "../rolechoice";
+import { SEATS, problemWith, seatChoice, suggestLineup, type Choice, type Seat } from "../rolechoice";
 import type { RoleDefault } from "../prefs";
 import { ProviderPicker } from "./ProviderPicker";
 
@@ -37,6 +38,19 @@ export function RoleDeck({
   missing: Seat[];
 }) {
   const [harness, setHarness] = useState<ProviderStatus[] | null>(null);
+  const suggested = useMemo(() => suggestLineup(providers), [providers]);
+  const allMatchSuggested = useMemo(() => {
+    if (!suggested) return false;
+    return SEATS.every((s) => {
+      const cur = seatChoice(choice, s.id);
+      const rec = suggested[s.id].pick;
+      return cur?.harness === rec.harness && (cur?.model ?? null) === (rec.model ?? null);
+    });
+  }, [choice, suggested]);
+  const applyAllSuggested = () => {
+    if (!suggested) return;
+    for (const s of SEATS) onSeat(s.id, suggested[s.id].pick);
+  };
   useEffect(() => {
     if (!fresh) return;
     let gone = false;
@@ -66,9 +80,27 @@ export function RoleDeck({
           ))}
         </ul>
       )}
+      {suggested && (
+        <div className="deck-suggest-bar">
+          <span className="deck-suggest-copy small muted">
+            <Sparkles size={12} aria-hidden /> Suggested lineup for Orchestrator, Mid, Worker &amp; Reviewer
+          </span>
+          <button
+            type="button"
+            className="ghost small"
+            data-testid="apply-suggested-roles"
+            disabled={allMatchSuggested}
+            onClick={applyAllSuggested}
+          >
+            {allMatchSuggested ? "Suggested active" : "Apply all suggested"}
+          </button>
+        </div>
+      )}
       <div className="deck-grid">
         {SEATS.map((seat) => {
           const pick = seatChoice(choice, seat.id);
+          const rec = suggested?.[seat.id];
+          const matchesRec = Boolean(rec && pick?.harness === rec.pick.harness && (pick?.model ?? null) === (rec.pick.model ?? null));
           const split = seat.id === "checker" && choice.reviewer && choice.verifier && (choice.reviewer.harness !== choice.verifier.harness || choice.reviewer.model !== choice.verifier.model);
           const problem = providers.length ? problemWith(providers, pick) : null;
           const role = seat.id === "checker" ? "verifier" : seat.id;
@@ -79,6 +111,16 @@ export function RoleDeck({
                 <span className="seat-name">{seat.label}</span>
               </div>
               <ProviderPicker label={`${seat.label} provider`} providers={providers} loading={loading} value={pick} onChange={(p) => onSeat(seat.id, p)} />
+              {rec && !matchesRec && (
+                <button
+                  type="button"
+                  className="seat-suggest"
+                  title={rec.reason}
+                  onClick={() => onSeat(seat.id, rec.pick)}
+                >
+                  Suggested: {rec.label}
+                </button>
+              )}
               <div className="seat-hint">{split ? "Reviewer and verifier differ. Picking sets both." : problem && pick ? problem : seat.hint}</div>
             </div>
           );

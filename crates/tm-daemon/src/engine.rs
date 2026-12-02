@@ -1670,18 +1670,23 @@ impl Driver {
         let fresh = self.fresh_project(prompt)?;
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
         let no_tools_plan = self.small || (fresh && !self.web_access.planner_can_research());
+        brief.push_str(
+            "\n\nResponse format: write a clear, readable explanation in normal markdown prose so the user can follow your architecture and decisions, \
+             then include the structured plan inside `<tm_plan>...</tm_plan>` tags using `<kind>`, `<summary>`, `<design>` (UI only), \
+             `<contract path=\"...\">...</contract>`, `<unit id=\"...\" owned_glob=\"...\" route=\"...\" ui=\"true|false\" cites=\"...\">brief</unit>`, \
+             and `<dictionary key=\"...\" kind=\"hint\" summary=\"...\">...</dictionary>` (or put JSON inside `<tm_plan>`).",
+        );
         if !no_tools_plan {
-            brief.push_str(
-                "\n\nStructured JSON submission: when ready, call the `submit_plan` MCP tool with your plan JSON object \
-                 for immediate inline validation (fixing any reported issues before finishing your turn).\n",
-            );
+            brief.push_str(" You may also call the `submit_plan` MCP tool for immediate inline validation before finishing your turn.\n");
+        } else {
+            brief.push('\n');
         }
         let mut request = self.read_request(&cwd, brief.clone(), self.harnesses.master.clone(), self.config.models.master.clone(), &token)?;
         request.keep = true;
         if no_tools_plan {
-            // Every stored entry is in the brief and web research is off, so enforce strict JSON schema directly.
+            // Every stored entry is in the brief and web research is off, so no tools are needed;
+            // keep prose free-form so the planner can explain naturally and emit `<tm_plan>`.
             request.dictionary = None;
-            request.output_schema = Some(crate::plan_tools::plan_json_schema());
         } else if has_flow_summary {
             // Brownfield repo with a `.flow` summary + touched-symbol map: block direct file
             // reading (`read_file`/`ls`/`grep`/`readMany`) so the planner plans directly from

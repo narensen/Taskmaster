@@ -966,11 +966,183 @@ fn research_of(value: &Value) -> Option<ResearchNote> {
     Some(ResearchNote { decision, source, version })
 }
 
+/// Extract the inner body of the last `<tag>...</tag>` block in `text` (case-insensitive tag name).
+fn last_tag_block<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    let close = format!("</{tag}>");
+    let end = lower.rfind(&close)?;
+    let open = format!("<{tag}");
+    let start_open = lower[..end].rfind(&open)?;
+    let after_open = &text[start_open + open.len()..end];
+    let gt = after_open.find('>')?;
+    Some(&after_open[gt + 1..])
+}
+
+/// Extract the first `<tag>...</tag>` text inside `body`.
+fn single_tag_text(body: &str, tag: &str) -> String {
+    let lower = body.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let Some(start) = lower.find(&open) else { return String::new() };
+    let after = &body[start + open.len()..];
+    let Some(gt) = after.find('>') else { return String::new() };
+    let inner = &after[gt + 1..];
+    let inner_lower = inner.to_ascii_lowercase();
+    let Some(end) = inner_lower.find(&close) else { return String::new() };
+    inner[..end].trim().to_string()
+}
+
+/// Extract all `(attrs_str, inner_body)` occurrences of `<tag ...>...</tag>` inside `body`.
+fn all_tag_elements<'a>(body: &'a str, tag: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out = Vec::new();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut offset = 0usize;
+    while offset < body.len() {
+        let slice = &body[offset..];
+        let lower = slice.to_ascii_lowercase();
+        let Some(rel_start) = lower.find(&open) else { break };
+        let after_name = &slice[rel_start + open.len()..];
+        // Ensure `<unit` does not match `<units`.
+        if after_name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            offset += rel_start + open.len();
+            continue;
+        }
+        let Some(gt) = after_name.find('>') else { break };
+        let attrs = after_name[..gt].trim();
+        let rest = &after_name[gt + 1..];
+        let rest_lower = rest.to_ascii_lowercase();
+        let Some(end) = rest_lower.find(&close) else { break };
+        let inner = &rest[..end];
+        out.push((attrs, inner));
+        offset += rel_start + open.len() + gt + 1 + end + close.len();
+    }
+    out
+}
+
+/// Parse an attribute value from a tag header (`key="value"` or `key='value'`).
+fn tag_attr(attrs: &str, key: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{key}={quote}");
+        if let Some(pos) = attrs.find(&pat) {
+            let tail = &attrs[pos + pat.len()..];
+            if let Some(end) = tail.find(quote) {
+                return Some(tail[..end].trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parse a `<tm_plan>...</tm_plan>` (or `<plan>...</plan>`) block containing human-readable
+/// XML-like tags (`<kind>`, `<summary>`, `<design>`, `<contract>`, `<unit>`, `<dictionary>`).
+fn parse_tagged_plan(body: &str) -> anyhow::Result<(Plan, Vec<DraftEntry>)> {
+    let kind_str = single_tag_text(body, "kind");
+    let summary = single_tag_text(body, "summary");
+    let design = single_tag_text(body, "design");
+
+    let mut contracts = Vec::new();
+    for (attrs, inner) in all_tag_elements(body, "contract") {
+        let path = tag_attr(attrs, "path").unwrap_or_default();
+        let phase = tag_attr(attrs, "phase").and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
+        let content = inner.trim_matches('\n').to_string();
+        if !path.is_empty() || !content.is_empty() {
+            contracts.push(ContractFile { path, content, phase });
+        }
+    }
+
+    let mut pages = Vec::new();
+    for tag in ["unit", "page"] {
+        for (attrs, inner) in all_tag_elements(body, tag) {
+            let id = tag_attr(attrs, "id").unwrap_or_default();
+            let route = tag_attr(attrs, "route").unwrap_or_default();
+            let owned_glob = tag_attr(attrs, "owned_glob")
+                .or_else(|| tag_attr(attrs, "glob"))
+                .unwrap_or_default();
+            let ui = tag_attr(attrs, "ui").and_then(|v| match v.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            });
+            let cites: Vec<String> = tag_attr(attrs, "cites")
+                .map(|c| {
+                    c.split([',', ' '])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let brief = inner.trim().to_string();
+            pages.push(PagePlan {
+                id,
+                route,
+                ui,
+                owned_glob,
+                cites,
+                brief,
+                ..Default::default()
+            });
+        }
+    }
+
+    let mut dictionary = Vec::new();
+    for (attrs, inner) in all_tag_elements(body, "dictionary") {
+        let key = tag_attr(attrs, "key").unwrap_or_default();
+        let kind_raw = tag_attr(attrs, "kind").unwrap_or_else(|| "hint".into());
+        let kind = serde_json::from_value::<EntryKind>(Value::String(kind_raw)).unwrap_or(EntryKind::Hint);
+        let entry_summary = tag_attr(attrs, "summary").unwrap_or_else(|| key.clone());
+        let stack = tag_attr(attrs, "stack").unwrap_or_default();
+        let content = inner.trim().to_string();
+        dictionary.push(DraftEntry { key, kind, summary: entry_summary, content, stack });
+    }
+
+    if pages.is_empty() && contracts.is_empty() && summary.is_empty() {
+        bail!("the <tm_plan> block had no units");
+    }
+
+    let kind = plan_kind((!kind_str.is_empty()).then_some(kind_str.as_str()), &pages, &contracts, &design);
+    Ok((
+        Plan {
+            kind,
+            summary,
+            contracts,
+            pages,
+            estimate: Estimate { tokens: 0, usd: 0.0, ..Default::default() },
+            design,
+            phases: Vec::new(),
+            research: Vec::new(),
+        },
+        dictionary,
+    ))
+}
+
 /// Missing `dictionary` and `estimate` mean none and zero.
+/// Accepts natural prose containing `<tm_plan>...</tm_plan>` (tagged XML or JSON) as well
+/// as a plain JSON plan object.
 pub fn parse_plan(text: &str) -> anyhow::Result<(Plan, Vec<DraftEntry>)> {
     if let Some(hit) = limit_of(text) {
         return Err(hit.into());
     }
+    if let Some(block) = last_tag_block(text, "tm_plan").or_else(|| last_tag_block(text, "plan")) {
+        let trimmed = block.trim();
+        let has_nested_tags = trimmed.contains("<unit") || trimmed.contains("<page") || trimmed.contains("<summary>");
+        if has_nested_tags {
+            return parse_tagged_plan(trimmed);
+        }
+        if let Ok(parsed) = parse_plan_json(trimmed) {
+            return Ok(parsed);
+        }
+        return parse_tagged_plan(trimmed);
+    }
+    parse_plan_json(text)
+}
+
+fn parse_plan_json(text: &str) -> anyhow::Result<(Plan, Vec<DraftEntry>)> {
     let value = parse_json_object_lenient(text, "the plan reply had no JSON object")?;
     let raw: RawPlan = serde_json::from_value(value).context("the plan reply was not a plan")?;
     let estimate = raw.estimate.unwrap_or(Estimate { tokens: 0, usd: 0.0, ..Default::default() });
@@ -1499,5 +1671,49 @@ mod tests {
             assert!(err_none.contains("no JSON object"), "for {prose:?} got: {err_none}");
             assert!(extract_json_object_candidate(prose).is_none(), "prose must not yield candidate: {prose:?}");
         }
+    }
+
+    #[test]
+    fn parses_natural_prose_with_tagged_tm_plan_block() {
+        let reply = r#"
+Here's how I'll structure the pantry tracker:
+
+1. Shared types in `src/types.ts` so both views stay in sync.
+2. One home page worker owning `src/home/**`.
+
+<tm_plan>
+<kind>web</kind>
+<summary>Build a minimal pantry tracker.</summary>
+<design>Monochrome dark theme with --ink, --muted, --line.</design>
+<contract path="src/types.ts">
+export interface Jar {
+  id: string;
+  label: "glass" | "tin";
+}
+</contract>
+<unit id="home" route="/" owned_glob="src/home/**" ui="true" cites="palette">
+Build the pantry list and add-jar form using `Jar` from `src/types.ts`.
+</unit>
+<dictionary key="palette" kind="hint" summary="Theme tokens" stack="react">
+Use --ink, --muted, --line.
+</dictionary>
+</tm_plan>
+
+Ready to start once you approve!
+"#;
+        let (plan, dict) = parse_plan(reply).expect("tagged tm_plan should parse");
+        assert_eq!(plan.kind, ProjectKind::Web);
+        assert_eq!(plan.summary, "Build a minimal pantry tracker.");
+        assert!(plan.design.contains("--ink"));
+        assert_eq!(plan.contracts.len(), 1);
+        assert_eq!(plan.contracts[0].path, "src/types.ts");
+        assert!(plan.contracts[0].content.contains("\"glass\" | \"tin\""));
+        assert_eq!(plan.pages.len(), 1);
+        assert_eq!(plan.pages[0].id, "home");
+        assert_eq!(plan.pages[0].route, "/");
+        assert_eq!(plan.pages[0].owned_glob, "src/home/**");
+        assert_eq!(plan.pages[0].cites, vec!["palette"]);
+        assert_eq!(dict.len(), 1);
+        assert_eq!(dict[0].key, "palette");
     }
 }

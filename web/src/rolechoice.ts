@@ -23,6 +23,95 @@ export const ALL_ROLES: RoleName[] = ["master", "mid", "worker", "reviewer", "ve
 
 export type Choice = Partial<Record<RoleName, RoleDefault>>;
 
+export interface RoleSuggestion {
+  pick: RoleDefault;
+  label: string;
+  reason: string;
+}
+
+function pickModelFor(provider: Provider, patterns: RegExp[]): { id: string | null; name: string } {
+  for (const pat of patterns) {
+    const hit = provider.models.find((m) => pat.test(m.id) || pat.test(m.name));
+    if (hit) return { id: hit.id, name: hit.name };
+  }
+  const def = provider.models.find((m) => m.default) ?? provider.models[0];
+  return def ? { id: def.id, name: def.name } : { id: null, name: provider.name };
+}
+
+function bestCandidate(
+  ready: Provider[],
+  providerOrder: string[],
+  modelPatterns: RegExp[],
+  excludeProvider?: string,
+): { provider: Provider; model: { id: string | null; name: string } } | null {
+  const pool = excludeProvider ? ready.filter((p) => p.id !== excludeProvider) : ready;
+  const active = pool.length ? pool : ready;
+  if (!active.length) return null;
+  // First try matching any preferred model pattern in provider priority order.
+  const ordered = [...active].sort((a, b) => {
+    const ai = providerOrder.indexOf(a.id);
+    const bi = providerOrder.indexOf(b.id);
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+  });
+  for (const pat of modelPatterns) {
+    for (const p of ordered) {
+      const hit = p.models.find((m) => pat.test(m.id) || pat.test(m.name));
+      if (hit) return { provider: p, model: { id: hit.id, name: hit.name } };
+    }
+  }
+  const fallback = ordered[0]!;
+  return { provider: fallback, model: pickModelFor(fallback, modelPatterns) };
+}
+
+/**
+ * Recommend a balanced provider/model lineup for every seat (Master/Orchestrator, Mid,
+ * Worker, and Reviewer/Verifier) using only the live installed providers and models.
+ */
+export function suggestLineup(providers: Provider[]): Record<Seat, RoleSuggestion> | null {
+  const ready = providers.filter((p) => p.installed && (p.models.length > 0 || !p.error));
+  if (!ready.length) return null;
+
+  const master = bestCandidate(
+    ready,
+    ["claude", "codex", "agy", "openrouter", "grok", "opencode"],
+    [/opus/i, /gpt-5|gpt-6|o3/i, /gemini.*(pro|high)/i, /sonnet/i, /grok-4/i, /deepseek-r1/i],
+  )!;
+  const mid = bestCandidate(
+    ready,
+    ["claude", "codex", "openrouter", "agy", "grok", "opencode"],
+    [/sonnet/i, /gpt-5|gpt-4\.1/i, /gemini.*pro/i, /grok-4/i, /opus/i],
+  )!;
+  const worker = bestCandidate(
+    ready,
+    ["codex", "claude", "agy", "grok", "openrouter", "opencode"],
+    [/sonnet/i, /codex|gpt-5|gpt-4\.1/i, /flash/i, /fast|mini|haiku/i, /grok-4/i, /qwen|deepseek/i],
+  )!;
+  const checker = bestCandidate(
+    ready,
+    ["codex", "claude", "agy", "openrouter", "grok", "opencode"],
+    [/opus|o3|gpt-5|gpt-6/i, /sonnet/i, /gemini.*(pro|high)/i, /grok-4/i],
+    ready.length > 1 ? master.provider.id : undefined,
+  )!;
+
+  const fmt = (c: { provider: Provider; model: { id: string | null; name: string } }, reason: string): RoleSuggestion => ({
+    pick: { harness: c.provider.id, model: c.model.id },
+    label: c.model.id ? `${c.provider.name} · ${c.model.name}` : c.provider.name,
+    reason,
+  });
+
+  return {
+    master: fmt(master, "Strongest reasoning for planning & contracts"),
+    mid: fmt(mid, "Balanced escalation for harder units"),
+    worker: fmt(worker, "Fast coding throughput for parallel builds"),
+    checker: fmt(
+      checker,
+      ready.length > 1 && checker.provider.id !== master.provider.id
+        ? "Cross-provider second opinion for review & verify"
+        : "Thorough analytical model for review & verify",
+    ),
+  };
+}
+
 export function savedChoice(settings: DaemonSettings | null | undefined): Choice {
   const out: Choice = {};
   for (const role of ALL_ROLES) {

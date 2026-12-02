@@ -9379,3 +9379,43 @@ button.panel-tab-name:hover:not(:disabled) {
   align-items: center;
   gap: 6px;
 }
+
+/* RoleDeck suggested lineup bar and per-seat suggestion pill */
+.deck-suggest-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.deck-suggest-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.seat-suggest {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px dashed var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.seat-suggest:hover {
+  color: var(--ink);
+  border-color: var(--ink);
+}

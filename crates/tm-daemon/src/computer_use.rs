@@ -49,6 +49,8 @@ fn last_capture_raw() -> Option<Vec<u8>> {
 #[derive(Debug, Clone, Serialize)]
 pub struct ComputerCapabilities {
     pub enabled: bool,
+    pub mode: String,
+    pub virtual_desktop: crate::virtual_desktop::VirtualDesktopStatus,
     pub display: Option<String>,
     pub wayland: Option<String>,
     pub wayland_remote_connected: bool,
@@ -64,13 +66,47 @@ fn has_bin(name: &str) -> bool {
     tm_harness::sandbox::resolve_binary(name).is_ok()
 }
 
+/// Build a `Command` targeting the active display: if Virtual Computer mode is active,
+/// pins `DISPLAY` to the virtual `Xvfb` display and strips `WAYLAND_DISPLAY` so nothing
+/// ever leaks onto the user's host desktop.
+fn make_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
+        crate::virtual_desktop::apply_virtual_env(&mut cmd, &vdisp);
+    }
+    cmd
+}
+
 /// Probe which desktop screenshot, pointer, keyboard, window, and clipboard backends are
 /// installed on this machine.
 pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
-    let display = std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty());
-    let wayland = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.trim().is_empty());
+    let vstatus = crate::virtual_desktop::status();
+    let vdisp = crate::virtual_desktop::active_virtual_display();
+    let mode = if vdisp.is_some() {
+        crate::virtual_desktop::DesktopMode::Virtual
+    } else {
+        crate::virtual_desktop::current_mode()
+    };
+    let in_virtual = vdisp.is_some();
 
-    let screenshot_backend = if cfg!(target_os = "macos") && has_bin("screencapture") {
+    let display = vdisp
+        .clone()
+        .or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+    let wayland = if in_virtual {
+        None
+    } else {
+        std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.trim().is_empty())
+    };
+
+    let screenshot_backend = if in_virtual {
+        if has_bin("scrot") {
+            Some("scrot".into())
+        } else if has_bin("import") {
+            Some("import".into())
+        } else {
+            None
+        }
+    } else if cfg!(target_os = "macos") && has_bin("screencapture") {
         Some("screencapture".into())
     } else if wayland.is_some() && has_bin("grim") {
         Some("grim".into())
@@ -86,10 +122,12 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
-    let wayland_portal_ready = wayland.is_some() && has_bin("python3") && has_bin("gdbus");
+    let wayland_portal_ready = !in_virtual && wayland.is_some() && has_bin("python3") && has_bin("gdbus");
     let wayland_remote_connected = wayland_portal_ready && crate::wayland_input::is_connected();
 
-    let pointer_backend = if wayland_portal_ready {
+    let pointer_backend = if in_virtual {
+        if has_bin("xdotool") { Some("xdotool".into()) } else { None }
+    } else if wayland_portal_ready {
         Some("wayland-portal".into())
     } else if has_bin("xdotool") {
         Some("xdotool".into())
@@ -101,7 +139,9 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
-    let keyboard_backend = if wayland_portal_ready {
+    let keyboard_backend = if in_virtual {
+        if has_bin("xdotool") { Some("xdotool".into()) } else { None }
+    } else if wayland_portal_ready {
         Some("wayland-portal".into())
     } else if wayland.is_some() && has_bin("wtype") {
         Some("wtype".into())
@@ -125,7 +165,7 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
-    let clipboard_backend = if wayland.is_some() && has_bin("wl-copy") && has_bin("wl-paste") {
+    let clipboard_backend = if !in_virtual && wayland.is_some() && has_bin("wl-copy") && has_bin("wl-paste") {
         Some("wl-clipboard".into())
     } else if has_bin("xclip") {
         Some("xclip".into())
@@ -140,7 +180,7 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
     let install_hint = if screenshot_backend.is_none() || pointer_backend.is_none() {
         if cfg!(target_os = "macos") {
             Some("brew install cliclick".into())
-        } else if wayland.is_some() && display.is_none() {
+        } else if !in_virtual && wayland.is_some() && display.is_none() {
             Some("sudo apt install grim ydotool wtype wl-clipboard".into())
         } else {
             Some("sudo apt install xdotool scrot wmctrl xclip".into())
@@ -151,6 +191,8 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
 
     ComputerCapabilities {
         enabled,
+        mode: mode.as_str().into(),
+        virtual_desktop: vstatus,
         display,
         wayland,
         wayland_remote_connected,
@@ -570,11 +612,11 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
         ));
         let path_str = path.display().to_string();
         let status = match backend {
-            "screencapture" => Command::new("screencapture").args(["-x", &path_str]).status(),
-            "grim" => Command::new("grim").arg(&path_str).status(),
-            "scrot" => Command::new("scrot").args(["-o", &path_str]).status(),
-            "gnome-screenshot" => Command::new("gnome-screenshot").args(["-f", &path_str]).status(),
-            "import" => Command::new("import").args(["-window", "root", &path_str]).status(),
+            "screencapture" => make_cmd("screencapture").args(["-x", &path_str]).status(),
+            "grim" => make_cmd("grim").arg(&path_str).status(),
+            "scrot" => make_cmd("scrot").args(["-o", &path_str]).status(),
+            "gnome-screenshot" => make_cmd("gnome-screenshot").args(["-f", &path_str]).status(),
+            "import" => make_cmd("import").args(["-window", "root", &path_str]).status(),
             other => bail!("unsupported screenshot backend `{other}`"),
         }
         .with_context(|| format!("could not run `{backend}`"))?;
@@ -983,7 +1025,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn current_mouse_xy() -> Option<(i64, i64)> {
-    let out = Command::new("xdotool").args(["getmouselocation", "--shell"]).output().ok()?;
+    let out = make_cmd("xdotool").args(["getmouselocation", "--shell"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1002,7 +1044,9 @@ fn current_mouse_xy() -> Option<(i64, i64)> {
 
 /// Glide the X11 cursor smoothly in small steps so the user can visibly follow cursor movement.
 fn smooth_move_xdotool(target_x: i64, target_y: i64) -> anyhow::Result<()> {
-    if let Some((start_x, start_y)) = current_mouse_xy() {
+    if crate::virtual_desktop::active_virtual_display().is_none()
+        && let Some((start_x, start_y)) = current_mouse_xy()
+    {
         let dx = target_x - start_x;
         let dy = target_y - start_y;
         if dx.abs() + dy.abs() > 24 {
@@ -1021,7 +1065,7 @@ fn smooth_move_xdotool(target_x: i64, target_y: i64) -> anyhow::Result<()> {
 
 fn get_cursor_pos() -> anyhow::Result<String> {
     if has_bin("xdotool") {
-        let out = Command::new("xdotool").args(["getmouselocation"]).output()?;
+        let out = make_cmd("xdotool").args(["getmouselocation"]).output()?;
         if out.status.success() {
             return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
         }
@@ -1030,7 +1074,7 @@ fn get_cursor_pos() -> anyhow::Result<String> {
 }
 
 fn run_cmd_checked(program: &str, args: &[String]) -> anyhow::Result<String> {
-    let out = Command::new(program)
+    let out = make_cmd(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -1168,6 +1212,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             best.matched, best.cx, best.cy, best.x, best.y, best.w, best.h, matches.len(), click_res
         ));
     }
+    let virtual_display = crate::virtual_desktop::active_virtual_display();
+    let in_virtual = virtual_display.is_some();
+
     if action == "switch_app" {
         let app = args
             .get("app")
@@ -1176,6 +1223,17 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             .filter(|s| !s.is_empty())
             .context("`app` is required for switch_app (e.g. 'chrome', 'cursor', 'firefox', 'files')")?;
         mark_capture_stale();
+        if let Some(ref vdisp) = virtual_display {
+            if has_bin("wmctrl") && run_cmd_checked("wmctrl", &["-a".into(), app.into()]).is_ok() {
+                return Ok(format!("switched to `{app}` in virtual desktop {vdisp}"));
+            }
+            if has_bin("xdotool")
+                && run_cmd_checked("xdotool", &["search".into(), "--name".into(), app.into(), "windowactivate".into()]).is_ok()
+            {
+                return Ok(format!("switched to `{app}` in virtual desktop {vdisp}"));
+            }
+            return crate::virtual_desktop::launch_app_in_virtual(vdisp, app);
+        }
         if crate::wayland_input::is_wayland() {
             return crate::wayland_input::execute("switch_app", args);
         }
@@ -1190,8 +1248,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         return run_computer_action("open_app", &json!({ "app": app }));
     }
-    // Guard: never let the agent click inside our own Top HUD pill (which holds Stop / Done).
-    if action == "click"
+    // Guard: never let the agent click inside our own Top HUD pill (host overlay only).
+    if !in_virtual
+        && action == "click"
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
     {
         let (sw, _) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
@@ -1206,14 +1265,16 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     ) {
         mark_capture_stale();
     }
-    if matches!(action, "move" | "click" | "drag" | "scroll")
+    if !in_virtual
+        && matches!(action, "move" | "click" | "drag" | "scroll")
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
     {
         crate::desktop_overlay::show_cursor(x, y, action == "click");
     }
-    // On Wayland, route pointer & keyboard actions through the native RemoteDesktop portal
-    // instead of XWayland-only xdotool (which misaligns coordinates and clicks wrong tabs).
-    if crate::wayland_input::is_wayland()
+    // On Wayland (host screen only), route pointer & keyboard actions through the native
+    // RemoteDesktop portal instead of XWayland-only xdotool.
+    if !in_virtual
+        && crate::wayland_input::is_wayland()
         && matches!(action, "move" | "click" | "drag" | "scroll" | "type" | "press")
     {
         if let Some(x) = args.get("x").and_then(Value::as_i64)
@@ -1334,7 +1395,8 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let raw_key = args.get("key").and_then(Value::as_str).context("`key` is required (e.g. Return, Escape, ctrl+s)")?;
             let key = validate_key_chord(raw_key)?;
             if has_bin("xdotool") {
-                run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), key.into()])?;
+                let xkey = crate::virtual_desktop::normalize_xdotool_key(key);
+                run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), xkey])?;
                 return Ok(format!("pressed {key}"));
             }
             bail!("press requires xdotool")
@@ -1380,6 +1442,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             if !app.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || app.is_empty() {
                 bail!("invalid app name `{app}`");
             }
+            if let Some(ref vdisp) = virtual_display {
+                return crate::virtual_desktop::launch_app_in_virtual(vdisp, app);
+            }
             let bin = tm_harness::sandbox::resolve_binary(app)
                 .with_context(|| format!("application `{app}` is not installed on PATH"))?;
             Command::new(bin)
@@ -1393,6 +1458,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         "open_url" => {
             let raw_url = args.get("url").and_then(Value::as_str).context("`url` is required")?;
             let url = validate_open_url(raw_url)?;
+            if let Some(ref vdisp) = virtual_display {
+                return crate::virtual_desktop::launch_browser_in_virtual(vdisp, Some(url));
+            }
             let opener = if cfg!(target_os = "macos") {
                 "open"
             } else if has_bin("xdg-open") {
@@ -1414,7 +1482,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             Ok(format!("opened {url} via {opener}"))
         }
         "clipboard_read" => {
-            if has_bin("wl-paste") {
+            if !in_virtual && has_bin("wl-paste") {
                 return run_cmd_checked("wl-paste", &["--no-newline".into()]);
             }
             if has_bin("xclip") {
@@ -1427,7 +1495,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         "clipboard_write" => {
             let text = args.get("text").and_then(Value::as_str).context("`text` is required")?;
-            let (prog, prog_args): (&str, &[&str]) = if has_bin("wl-copy") {
+            let (prog, prog_args): (&str, &[&str]) = if !in_virtual && has_bin("wl-copy") {
                 ("wl-copy", &[])
             } else if has_bin("xclip") {
                 ("xclip", &["-i", "-selection", "clipboard"])
@@ -1436,7 +1504,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             } else {
                 bail!("clipboard_write requires wl-copy, xclip, or xsel");
             };
-            let mut child = Command::new(prog)
+            let mut child = make_cmd(prog)
                 .args(prog_args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())

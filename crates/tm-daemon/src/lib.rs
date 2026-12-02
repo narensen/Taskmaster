@@ -89,6 +89,7 @@ pub mod template;
 mod telemetry;
 mod time;
 pub mod turns;
+pub mod virtual_desktop;
 pub mod wayland_input;
 pub mod provider_cache;
 pub mod undo;

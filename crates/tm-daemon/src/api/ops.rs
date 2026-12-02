@@ -425,6 +425,33 @@ pub(super) async fn computer_wayland_connect(State(app): State<Arc<App>>) -> Rep
 }
 
 #[derive(Deserialize)]
+pub(super) struct ComputerModeBody {
+    mode: crate::virtual_desktop::DesktopMode,
+}
+
+pub(super) async fn computer_mode(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ComputerModeBody>,
+) -> Reply {
+    let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let enabled = settings.computer_use || crate::computer_use::computer_use_env_enabled();
+    tokio::task::spawn_blocking(move || crate::virtual_desktop::set_mode(body.mode))
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(crate::computer_use::detect_capabilities(enabled)))
+}
+
+pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply {
+    let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let enabled = settings.computer_use || crate::computer_use::computer_use_env_enabled();
+    tokio::task::spawn_blocking(crate::virtual_desktop::stop)
+        .await
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    ok(json!(crate::computer_use::detect_capabilities(enabled)))
+}
+
+#[derive(Deserialize)]
 pub(super) struct ResumeComputerSessionBody {
     note: Option<String>,
 }

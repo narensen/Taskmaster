@@ -10986,3 +10986,46 @@ button.panel-tab-name:hover:not(:disabled) {
   border: 0;
   box-shadow: none;
 }
+
+/* Virtual Computer vs My Screen segmented toggle & expanded virtual monitor */
+.comp-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  gap: 2px;
+}
+.comp-bot-page button.comp-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  min-height: 0;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  box-shadow: none;
+}
+.comp-bot-page button.comp-mode-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+.comp-bot-page button.comp-mode-btn.is-on {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+.comp-drawer.is-virtual {
+  width: min(520px, 46vw);
+}
+.comp-live-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}

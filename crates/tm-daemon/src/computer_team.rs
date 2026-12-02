@@ -513,8 +513,10 @@ impl ComputerTeamManager {
         let history_ctx = self.build_history_context(parent_session_id.as_deref(), &id);
         let mgr = Arc::clone(self);
         let run_id = id.clone();
-        // Launch the native laptop black-border overlay (`● Taskmaster Running [Stop]` / `● Human Needed [Done]`).
-        {
+        let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+        // Launch the native laptop black-border overlay ONLY in Host mode; in Virtual
+        // Computer mode the user's real laptop screen stays completely untouched.
+        if !is_virtual {
             let ov_mgr = Arc::clone(self);
             let ov_id = id.clone();
             crate::desktop_overlay::start(move |ev| match ev {
@@ -545,7 +547,9 @@ impl ComputerTeamManager {
                 });
             }
             mgr.persist_history();
-            crate::desktop_overlay::stop();
+            if !is_virtual {
+                crate::desktop_overlay::stop();
+            }
             mgr.handles.lock().unwrap().remove(&run_id);
         });
         self.handles.lock().unwrap().insert(id, join.abort_handle());
@@ -630,9 +634,17 @@ impl ComputerTeamManager {
         } else {
             format!("\n\n{history_ctx}")
         };
+        let mode_block = if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
+            format!(
+                "\n\nENVIRONMENT: You are running inside an isolated 1920x1080 Virtual Computer ({vdisp}), completely separate from the user's real laptop screen. \
+                 `open_url` and `switch_app` launch and control apps strictly inside this virtual desktop."
+            )
+        } else {
+            String::new()
+        };
         let brief = format!(
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
-             This is NOT a software repository or code-generation task. Never create or edit project files.\n\n\
+             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}\n\n\
              Available tools:\n\
              - `computer_screen`: capture the desktop screen (returns 1280x720 JPEG + exact 1920x1080 pixel grid). Use SPARINGLY.\n\
              - `computer_act`: physically drive the user's desktop with your dedicated Taskmaster cursor & OS keys:\n\

@@ -1547,32 +1547,13 @@ export const api = {
       restart_required: boolean;
       verified_sha256: boolean;
     }>("POST", "/api/update/apply", body ?? {}),
-  computerStatus: () =>
-    call<{
-      enabled: boolean;
-      display: string | null;
-      wayland: string | null;
-      wayland_remote_connected: boolean;
-      screenshot_backend: string | null;
-      pointer_backend: string | null;
-      keyboard_backend: string | null;
-      window_backend: string | null;
-      clipboard_backend: string | null;
-      install_hint: string | null;
-    }>("GET", "/api/computer/status"),
+  computerStatus: () => call<ComputerCapabilities>("GET", "/api/computer/status"),
   setComputerUse: (enabled: boolean) =>
-    call<{
-      enabled: boolean;
-      display: string | null;
-      wayland: string | null;
-      wayland_remote_connected: boolean;
-      screenshot_backend: string | null;
-      pointer_backend: string | null;
-      keyboard_backend: string | null;
-      window_backend: string | null;
-      clipboard_backend: string | null;
-      install_hint: string | null;
-    }>("POST", "/api/computer/toggle", { enabled }),
+    call<ComputerCapabilities>("POST", "/api/computer/toggle", { enabled }),
+  setComputerMode: (mode: "host" | "virtual") =>
+    call<ComputerCapabilities>("POST", "/api/computer/mode", { mode }),
+  stopVirtualDesktop: () =>
+    call<ComputerCapabilities>("POST", "/api/computer/virtual/stop", {}),
   computerWaylandConnect: () =>
     call<{ available: boolean; connected: boolean; width: number; height: number; has_saved_token: boolean }>(
       "POST",
@@ -1983,6 +1964,32 @@ export function signInUrl(signIn: string): string {
 export function tokenFromRedirect(): string | null {
   const hash = new URLSearchParams(window.location.hash.slice(1));
   return hash.get("token");
+}
+
+export interface VirtualDesktopStatus {
+  available: boolean;
+  xvfb_installed: boolean;
+  wm: string | null;
+  running: boolean;
+  display: string | null;
+  width: number;
+  height: number;
+  install_hint: string | null;
+}
+
+export interface ComputerCapabilities {
+  enabled: boolean;
+  mode: "host" | "virtual" | string;
+  virtual_desktop: VirtualDesktopStatus;
+  display: string | null;
+  wayland: string | null;
+  wayland_remote_connected: boolean;
+  screenshot_backend: string | null;
+  pointer_backend: string | null;
+  keyboard_backend: string | null;
+  window_backend: string | null;
+  clipboard_backend: string | null;
+  install_hint: string | null;
 }
 
 export interface ComputerLimit {

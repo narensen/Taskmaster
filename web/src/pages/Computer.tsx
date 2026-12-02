@@ -14,15 +14,18 @@ import {
   Camera,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   Hand,
   Keyboard,
+  Laptop,
   MessageSquarePlus,
   Monitor,
   MousePointer2,
   PanelLeft,
   PanelRight,
   Play,
+  Power,
   RefreshCw,
   RotateCcw,
   Square,
@@ -128,9 +131,12 @@ export function Computer() {
   const providers = useProviders();
   const [caps, setCaps] = useState<Awaited<ReturnType<typeof api.computerStatus>> | null>(null);
   const [toggling, setToggling] = useState(false);
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [connectingWayland, setConnectingWayland] = useState(false);
   const [screen, setScreen] = useState<{ mime: string; data: string; info: string } | null>(null);
   const [capturing, setCapturing] = useState(false);
+  const [liveFeed, setLiveFeed] = useState(true);
+  const [virtualTypeText, setVirtualTypeText] = useState("");
   const [urlInput, setUrlInput] = useState("");
   const [ytQuery, setYtQuery] = useState("");
   const [windows, setWindows] = useState<string[]>([]);
@@ -169,6 +175,7 @@ export function Computer() {
   const threads = useMemo(() => groupThreads(sessions), [sessions]);
   const activeSession = turns.length > 0 ? turns[turns.length - 1] : null;
   const inSandbox = activeSession?.status === "running" || activeSession?.status === "needs_human";
+  const isVirtual = caps?.mode === "virtual" && Boolean(caps.virtual_desktop?.running);
 
   useEffect(() => {
     if (userPicked.current || installedProviders.length === 0) return;
@@ -272,6 +279,27 @@ export function Computer() {
     return () => window.clearInterval(timer);
   }, [activeSession?.id, activeSession?.status]);
 
+  // Live silent virtual monitor stream (only in Virtual Computer mode while drawer is open;
+  // scrot on DISPLAY=:99 has zero GNOME flash and never touches the user's host display).
+  useEffect(() => {
+    if (!isVirtual || !drawerOpen || !liveFeed || !caps?.enabled) return;
+    let busy = false;
+    const intervalMs = inSandbox ? 950 : 2200;
+    const tick = () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      void api
+        .computerScreen()
+        .then(setScreen, () => {})
+        .finally(() => {
+          busy = false;
+        });
+    };
+    tick();
+    const timer = window.setInterval(tick, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [isVirtual, drawerOpen, liveFeed, caps?.enabled, inSandbox]);
+
   // Smooth auto-scroll when turns or latest steps grow.
   const latestStepCount = activeSession?.steps?.length ?? 0;
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
@@ -309,6 +337,60 @@ export function Computer() {
     } finally {
       setToggling(false);
     }
+  };
+
+  const switchMode = async (next: "host" | "virtual") => {
+    setSwitchingMode(true);
+    setError(null);
+    try {
+      if (next === "virtual" && !caps?.enabled) {
+        await api.setComputerUse(true);
+      }
+      const updated = await api.setComputerMode(next);
+      setCaps(updated);
+      if (next === "virtual") {
+        toggleDrawer(true);
+        toast(
+          "Virtual Computer booted",
+          `${updated.virtual_desktop.display ?? "Xvfb"} · separate from your laptop screen`,
+        );
+        void api.computerScreen().then(setScreen, () => {});
+      } else {
+        toast("Switched to My Screen", "Controlling your host desktop");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
+  const stopVirtual = async () => {
+    setSwitchingMode(true);
+    setError(null);
+    try {
+      const updated = await api.stopVirtualDesktop();
+      setCaps(updated);
+      setScreen(null);
+      toast("Virtual Computer powered off");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
+  const sendVirtualText = async (e: FormEvent) => {
+    e.preventDefault();
+    const txt = virtualTypeText;
+    if (!txt) return;
+    await act({ action: "type", text: txt, wait_after: 0.25, capture_after: true });
+    setVirtualTypeText("");
+  };
+
+  const copyInstallCmd = (cmd: string) => {
+    void navigator.clipboard?.writeText(cmd);
+    toast("Copied install command", cmd);
   };
 
   const connectWayland = async () => {
@@ -679,6 +761,34 @@ export function Computer() {
               <Monitor size={15} strokeWidth={1.8} aria-hidden />
               <span className="strong">Computer</span>
             </div>
+            <div className="comp-mode-seg" role="group" aria-label="Computer desktop mode">
+              <button
+                type="button"
+                className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
+                disabled={switchingMode}
+                onClick={() => void switchMode("virtual")}
+                title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
+              >
+                <Monitor size={12} aria-hidden />
+                <span>
+                  {switchingMode && !isVirtual
+                    ? "Booting…"
+                    : isVirtual
+                      ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
+                      : "Virtual"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
+                disabled={switchingMode}
+                onClick={() => void switchMode("host")}
+                title="Control your real laptop desktop directly"
+              >
+                <Laptop size={12} aria-hidden />
+                <span>My Screen</span>
+              </button>
+            </div>
             {inSandbox && activeSession && (
               <div className="comp-live-pill" role="status" aria-live="polite">
                 <span
@@ -754,7 +864,22 @@ export function Computer() {
         {error && (
           <div className="comp-inline-error small">
             <AlertCircle size={13} aria-hidden />
-            <span>{error}</span>
+            <span className="grow">{error}</span>
+            {caps?.virtual_desktop && !caps.virtual_desktop.xvfb_installed && (
+              <div className="row gap">
+                <code className="mono">sudo apt install -y xvfb openbox</code>
+                <button
+                  type="button"
+                  className="ghost small"
+                  onClick={() => copyInstallCmd("sudo apt install -y xvfb openbox")}
+                >
+                  <Copy size={11} /> Copy
+                </button>
+                <button type="button" className="small" onClick={loadStatus}>
+                  <RefreshCw size={11} /> Check
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -999,12 +1124,42 @@ export function Computer() {
         )}
       </div>
 
-      {/* Collapsible Right Drawer: Live Screen & Direct Desktop Controls */}
+      {/* Collapsible Right Drawer: Live Screen / Virtual Monitor & Direct Desktop Controls */}
       {drawerOpen && (
-        <aside className="comp-drawer" aria-label="Live screen and desktop controls">
+        <aside
+          className={`comp-drawer ${isVirtual ? "is-virtual" : ""}`}
+          aria-label="Live screen and desktop controls"
+        >
           <div className="comp-drawer-head">
-            <span className="strong small">Screen &amp; desktop tools</span>
+            <div className="row gap small">
+              <span className="strong">
+                {isVirtual
+                  ? `Virtual Computer (${caps?.virtual_desktop?.display ?? "Xvfb"})`
+                  : "Screen & desktop tools"}
+              </span>
+              {isVirtual && (
+                <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
+                  <input
+                    type="checkbox"
+                    checked={liveFeed}
+                    onChange={(e) => setLiveFeed(e.target.checked)}
+                  />
+                  <span>Live</span>
+                </label>
+              )}
+            </div>
             <div className="row gap">
+              {isVirtual && (
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={switchingMode}
+                  onClick={() => void stopVirtual()}
+                  title="Power off virtual desktop and return to My Screen"
+                >
+                  <Power size={12} /> Off
+                </button>
+              )}
               <button
                 type="button"
                 className="ghost small"
@@ -1029,17 +1184,56 @@ export function Computer() {
               <div className="comp-drawer-screen">
                 <img
                   src={`data:${screen.mime};base64,${screen.data}`}
-                  alt="Local desktop screen"
-                  title="Click anywhere on the image to click there on your screen"
+                  alt={isVirtual ? "Virtual computer desktop" : "Local desktop screen"}
+                  title="Click anywhere on the image to click there directly"
                   onClick={(e) => void onScreenClick(e)}
                 />
-                <div className="small muted mono">{screen.info} · click image to click screen</div>
+                <div className="small muted mono">
+                  {isVirtual
+                    ? `Isolated ${caps?.virtual_desktop?.display ?? ":99"} · click screen to interact`
+                    : `${screen.info} · click image to click screen`}
+                </div>
               </div>
             ) : (
               <div className="comp-drawer-placeholder small muted">
-                {caps?.enabled
-                  ? "Click Capture to preview your live desktop and click directly on it."
-                  : "Turn Computer On above to capture the screen or send controls."}
+                {isVirtual
+                  ? "Virtual computer is booted. Open Chrome below or send a message to start."
+                  : caps?.enabled
+                    ? "Click Capture to preview your live desktop and click directly on it."
+                    : "Turn Computer On above to capture the screen or send controls."}
+              </div>
+            )}
+
+            {isVirtual && (
+              <div className="comp-drawer-section">
+                <div className="small muted">Direct keyboard (for logins / CAPTCHAs)</div>
+                <form className="computer-inline-form" onSubmit={(e) => void sendVirtualText(e)}>
+                  <input
+                    className="grow"
+                    value={virtualTypeText}
+                    onChange={(e) => setVirtualTypeText(e.target.value)}
+                    placeholder="Click a field above, then type here…"
+                    disabled={!caps?.enabled}
+                  />
+                  <button
+                    type="submit"
+                    className="small"
+                    disabled={!caps?.enabled || !virtualTypeText}
+                  >
+                    Type
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={!caps?.enabled}
+                    onClick={() =>
+                      void act({ action: "press", key: "Return", wait_after: 0.4, capture_after: true })
+                    }
+                    title="Press Enter inside virtual screen"
+                  >
+                    ↵
+                  </button>
+                </form>
               </div>
             )}
 

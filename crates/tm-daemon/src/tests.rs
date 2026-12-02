@@ -3920,7 +3920,7 @@ mod http {
         // A body that is not JSON, the wrong type, a missing field, a bad number, a wrong method: all JSON.
         for (method, path, ct, body, status) in [
             ("POST", "/api/open", Some("application/json"), "{not json", 400),
-            ("POST", "/api/open", Some("application/json"), "{}", 422),
+            ("POST", "/api/open", Some("application/json"), "{}", 404),
             ("POST", "/api/open", Some("text/plain"), "{}", 415),
             ("POST", "/api/open", None, "{}", 415),
             ("POST", "/api/paths", Some("application/json"), r#"{"paths":"x"}"#, 422),
@@ -3965,8 +3965,11 @@ mod http {
             let query = path.replace('\0', "%00").replace('/', "%2F");
             let (status, reply) = client.get(&format!("/api/file?path={query}")).await;
             assert_eq!(status, 404, "{path}: {reply}");
-            let (status, reply) = client.post("/api/open", json!({ "path": path })).await;
-            assert_eq!(status, 404, "{path}: {reply}");
+            // Directories can be opened in an editor (8f4bf1c); they are still not files.
+            if path != "src" {
+                let (status, reply) = client.post("/api/open", json!({ "path": path })).await;
+                assert_eq!(status, 404, "{path}: {reply}");
+            }
             let (_, found) = client.post("/api/paths", json!({ "paths": [path.clone()] })).await;
             assert!(found["paths"][&path].is_null(), "{path}: {found}");
         }

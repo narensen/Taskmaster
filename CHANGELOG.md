@@ -3,6 +3,50 @@
 What changed in each release, for the people who use Taskmaster. The section for a version is
 also its GitHub release notes (`scripts/release-notes.sh` takes it from here).
 
+## 2.0.2
+
+### Standalone CLI
+
+- A full `taskmaster` / `tm` CLI: `setup`, `doctor`, `run`, `ls`, `status`, `watch`, `resume`,
+  `approve`, `reject`, `note`, `cancel`, `diff`, `undo`, `pr`, `config`, `logs`, `issue`, and
+  `logo`, plus the existing `serve`, `preview`, `providers`, and `report` commands. Installers
+  put both `taskmaster` and the `tm` alias on your PATH.
+- True RSI: when Taskmaster or a harness hits a runtime error, it asks before drafting a
+  secret-scrubbed GitHub issue (`tm issue`). It never files without explicit confirmation.
+
+### Contextica
+
+- `tm-flow` now has hybrid retrieval: BM25 over names, signatures, docs and paths, identifier
+  subtokens, hashed character-trigram vectors, and graph centrality.
+- New commands and MCP tools: `smart_context` (token-budgeted AST slices, callers, callees,
+  types, and related tests), `impact` (blast radius and affected tests), and `taint`
+  (static source-to-sink traces). `tm-flow mcp` serves them over stdio.
+- Heuristic parsing covers 25+ languages beyond the Tree-sitter backends for Python,
+  TypeScript/JavaScript, and Rust. A `context_bench` example is included.
+
+### Studio
+
+- Settings, New Run, the provider picker, Gallery, Skills, Connect, and the run views have
+  been restyled (layout and color). Settings is grouped into Agents, Connection, Tools,
+  Operations, Appearance, Alerts, and Keybindings.
+- Live preview can restart against the current run branch, serve built SPAs with
+  `index.html` fallback, and launch Next.js, dev/start/preview, or static sites. A release
+  gate asks UI workers to verify the live preview and tests after their last edit.
+- You can open a run's worktree, or a project file or folder, in the editor on this machine.
+
+### Runtime
+
+- When every repair tier is the same model, focused repairs keep going across distinct
+  failures (for example build error, then runtime error) up to a cap, instead of stopping
+  after repeating the same attempt.
+- Node projects run standalone `*.test.js` / `*.test.mjs` files and scripts that do not need
+  `node_modules`; dependencies are installed when they are required. Browser checks report
+  broken images, blank pages, and failed subresources.
+
+A `v2.0.1` tag was created on 29 Nov 2026 but never published, because CHANGELOG.md had no
+section for 2.0.1. This 2.0.2 release includes those changes and everything added after that
+tag.
+
 ## 2.0.0
 
 ### Code Mode

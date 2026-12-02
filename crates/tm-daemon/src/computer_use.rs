@@ -1,0 +1,536 @@
+//! Opt-in Local Computer Use MCP extension (`computer_screen` and `computer_act`).
+//!
+//! Lets authorized agents (`master` / `worker`, never `reviewer` / `verifier`) see the
+//! desktop screen and control the real cursor, keyboard, clipboard, and windows when
+//! explicitly enabled via Settings (`computer_use: true`) or `TASKMASTER_COMPUTER_USE=1`.
+//!
+//! Automatically detects available Linux X11 (`xdotool`, `scrot`, `import`, `wmctrl`, `xclip`),
+//! Linux Wayland (`ydotool`, `wtype`, `grim`, `wl-copy`/`wl-paste`), or macOS
+//! (`screencapture`, `osascript`) backends without hardcoding one desktop stack.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use anyhow::{Context, bail};
+use base64::Engine as _;
+use serde::Serialize;
+use serde_json::{Value, json};
+use tm_dictionary::{Extension, Grant};
+
+use crate::live::Live;
+use crate::web_access::{WebRole, mcp_err, mcp_ok};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerCapabilities {
+    pub enabled: bool,
+    pub display: Option<String>,
+    pub wayland: Option<String>,
+    pub screenshot_backend: Option<String>,
+    pub pointer_backend: Option<String>,
+    pub keyboard_backend: Option<String>,
+    pub window_backend: Option<String>,
+    pub clipboard_backend: Option<String>,
+    pub install_hint: Option<String>,
+}
+
+fn has_bin(name: &str) -> bool {
+    tm_harness::sandbox::resolve_binary(name).is_ok()
+}
+
+/// Probe which desktop screenshot, pointer, keyboard, window, and clipboard backends are
+/// installed on this machine.
+pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
+    let display = std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty());
+    let wayland = std::env::var("WAYLAND_DISPLAY").ok().filter(|s| !s.trim().is_empty());
+
+    let screenshot_backend = if cfg!(target_os = "macos") && has_bin("screencapture") {
+        Some("screencapture".into())
+    } else if wayland.is_some() && has_bin("grim") {
+        Some("grim".into())
+    } else if has_bin("scrot") {
+        Some("scrot".into())
+    } else if has_bin("gnome-screenshot") {
+        Some("gnome-screenshot".into())
+    } else if has_bin("import") {
+        Some("import".into())
+    } else {
+        None
+    };
+
+    let pointer_backend = if has_bin("xdotool") {
+        Some("xdotool".into())
+    } else if has_bin("ydotool") {
+        Some("ydotool".into())
+    } else if cfg!(target_os = "macos") && has_bin("cliclick") {
+        Some("cliclick".into())
+    } else {
+        None
+    };
+
+    let keyboard_backend = if wayland.is_some() && has_bin("wtype") {
+        Some("wtype".into())
+    } else if has_bin("xdotool") {
+        Some("xdotool".into())
+    } else if has_bin("ydotool") {
+        Some("ydotool".into())
+    } else if cfg!(target_os = "macos") && has_bin("osascript") {
+        Some("osascript".into())
+    } else {
+        None
+    };
+
+    let window_backend = if has_bin("wmctrl") {
+        Some("wmctrl".into())
+    } else if has_bin("xdotool") {
+        Some("xdotool".into())
+    } else if cfg!(target_os = "macos") && has_bin("osascript") {
+        Some("osascript".into())
+    } else {
+        None
+    };
+
+    let clipboard_backend = if wayland.is_some() && has_bin("wl-copy") && has_bin("wl-paste") {
+        Some("wl-clipboard".into())
+    } else if has_bin("xclip") {
+        Some("xclip".into())
+    } else if has_bin("xsel") {
+        Some("xsel".into())
+    } else if cfg!(target_os = "macos") && has_bin("pbcopy") {
+        Some("pbcopy".into())
+    } else {
+        None
+    };
+
+    let install_hint = if screenshot_backend.is_none() || pointer_backend.is_none() {
+        if cfg!(target_os = "macos") {
+            Some("brew install cliclick".into())
+        } else if wayland.is_some() && display.is_none() {
+            Some("sudo apt install grim ydotool wtype wl-clipboard".into())
+        } else {
+            Some("sudo apt install xdotool scrot wmctrl xclip".into())
+        }
+    } else {
+        None
+    };
+
+    ComputerCapabilities {
+        enabled,
+        display,
+        wayland,
+        screenshot_backend,
+        pointer_backend,
+        keyboard_backend,
+        window_backend,
+        clipboard_backend,
+        install_hint,
+    }
+}
+
+pub fn computer_use_env_enabled() -> bool {
+    std::env::var("TASKMASTER_COMPUTER_USE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Daemon MCP extension exposing `computer_screen` and `computer_act`.
+pub struct ComputerTools {
+    enabled: bool,
+    live: Arc<Live>,
+}
+
+impl ComputerTools {
+    pub fn new(enabled: bool, live: Arc<Live>) -> Arc<Self> {
+        Arc::new(Self {
+            enabled: enabled || computer_use_env_enabled(),
+            live,
+        })
+    }
+
+    fn audit(&self, grant: &Grant, action: &str, detail: Value) {
+        self.live.push(
+            &grant.run,
+            &WebRole::agent_tag(grant),
+            "computer_use",
+            json!({ "action": action, "detail": detail }),
+        );
+    }
+
+    async fn handle_screen(&self, grant: &Grant) -> Value {
+        let caps = detect_capabilities(self.enabled);
+        let Some(backend) = caps.screenshot_backend.clone() else {
+            let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
+            return mcp_err(&format!("No screenshot tool installed. Install with: {hint}"));
+        };
+        self.audit(grant, "screenshot", json!({ "backend": backend }));
+        let res = tokio::task::spawn_blocking(move || capture_screen(&backend)).await;
+        match res {
+            Ok(Ok((b64, cursor))) => json!({
+                "content": [
+                    { "type": "image", "data": b64, "mimeType": "image/png" },
+                    { "type": "text", "text": cursor }
+                ],
+                "isError": false
+            }),
+            Ok(Err(err)) => mcp_err(&format!("computer_screen failed: {err:#}")),
+            Err(err) => mcp_err(&format!("computer_screen panicked: {err}")),
+        }
+    }
+
+    async fn handle_act(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`action` is required");
+        };
+        self.audit(grant, action, args.clone());
+        let args_owned = args.clone();
+        let action_owned = action.to_string();
+        let res = tokio::task::spawn_blocking(move || run_computer_action(&action_owned, &args_owned)).await;
+        match res {
+            Ok(Ok(msg)) => mcp_ok(&msg),
+            Ok(Err(err)) => mcp_err(&format!("computer_act({action}) failed: {err:#}")),
+            Err(err) => mcp_err(&format!("computer_act({action}) panicked: {err}")),
+        }
+    }
+}
+
+fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "tm-screen-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    ));
+    let path_str = path.display().to_string();
+    let status = match backend {
+        "screencapture" => Command::new("screencapture").args(["-x", &path_str]).status(),
+        "grim" => Command::new("grim").arg(&path_str).status(),
+        "scrot" => Command::new("scrot").args(["-o", &path_str]).status(),
+        "gnome-screenshot" => Command::new("gnome-screenshot").args(["-f", &path_str]).status(),
+        "import" => Command::new("import").args(["-window", "root", &path_str]).status(),
+        other => bail!("unsupported screenshot backend `{other}`"),
+    }
+    .with_context(|| format!("could not run `{backend}`"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&path);
+        bail!("`{backend}` exited with {status}");
+    }
+    let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
+    let _ = std::fs::remove_file(&path);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
+    Ok((b64, format!("Captured screen ({} bytes). {cursor}", bytes.len())))
+}
+
+fn get_cursor_pos() -> anyhow::Result<String> {
+    if has_bin("xdotool") {
+        let out = Command::new("xdotool").args(["getmouselocation"]).output()?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+    }
+    bail!("cursor position unavailable (install xdotool)")
+}
+
+fn run_cmd_checked(program: &str, args: &[String]) -> anyhow::Result<String> {
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("could not run `{program}`"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        bail!("{}", if stderr.is_empty() { stdout } else { stderr });
+    }
+    Ok(stdout)
+}
+
+fn mouse_button_code(button: &str) -> &'static str {
+    match button.to_ascii_lowercase().as_str() {
+        "right" => "3",
+        "middle" => "2",
+        _ => "1",
+    }
+}
+
+fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
+    match action {
+        "cursor_pos" => get_cursor_pos(),
+        "move" => {
+            let x = args.get("x").and_then(Value::as_i64).context("`x` is required")?;
+            let y = args.get("y").and_then(Value::as_i64).context("`y` is required")?;
+            if has_bin("xdotool") {
+                run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()])?;
+                return Ok(format!("moved cursor to ({x}, {y})"));
+            }
+            if has_bin("ydotool") {
+                run_cmd_checked("ydotool", &["mousemove".into(), "-a".into(), x.to_string(), y.to_string()])?;
+                return Ok(format!("moved cursor to ({x}, {y})"));
+            }
+            bail!("no pointer tool installed (install xdotool or ydotool)")
+        }
+        "click" => {
+            let x = args.get("x").and_then(Value::as_i64);
+            let y = args.get("y").and_then(Value::as_i64);
+            let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+            let clicks = args.get("clicks").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
+            if has_bin("xdotool") {
+                let mut cmd = Vec::new();
+                if let (Some(x), Some(y)) = (x, y) {
+                    cmd.extend(["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()]);
+                }
+                cmd.extend([
+                    "click".into(),
+                    "--repeat".into(),
+                    clicks.to_string(),
+                    mouse_button_code(button).into(),
+                ]);
+                run_cmd_checked("xdotool", &cmd)?;
+                return Ok(format!("clicked {button} x{clicks}"));
+            }
+            if has_bin("ydotool") {
+                if let (Some(x), Some(y)) = (x, y) {
+                    run_cmd_checked("ydotool", &["mousemove".into(), "-a".into(), x.to_string(), y.to_string()])?;
+                }
+                let code = match button {
+                    "right" => "0xC1",
+                    "middle" => "0xC2",
+                    _ => "0xC0",
+                };
+                for _ in 0..clicks {
+                    run_cmd_checked("ydotool", &["click".into(), code.into()])?;
+                }
+                return Ok(format!("clicked {button} x{clicks}"));
+            }
+            bail!("no pointer tool installed (install xdotool or ydotool)")
+        }
+        "drag" => {
+            let x = args.get("x").and_then(Value::as_i64).context("`x` is required")?;
+            let y = args.get("y").and_then(Value::as_i64).context("`y` is required")?;
+            let to_x = args.get("to_x").and_then(Value::as_i64).context("`to_x` is required")?;
+            let to_y = args.get("to_y").and_then(Value::as_i64).context("`to_y` is required")?;
+            if has_bin("xdotool") {
+                run_cmd_checked(
+                    "xdotool",
+                    &[
+                        "mousemove".into(),
+                        "--sync".into(),
+                        x.to_string(),
+                        y.to_string(),
+                        "mousedown".into(),
+                        "1".into(),
+                        "mousemove".into(),
+                        "--sync".into(),
+                        to_x.to_string(),
+                        to_y.to_string(),
+                        "mouseup".into(),
+                        "1".into(),
+                    ],
+                )?;
+                return Ok(format!("dragged ({x},{y}) -> ({to_x},{to_y})"));
+            }
+            bail!("drag requires xdotool")
+        }
+        "type" => {
+            let text = args.get("text").and_then(Value::as_str).context("`text` is required")?;
+            if has_bin("xdotool") {
+                run_cmd_checked("xdotool", &["type".into(), "--clearmodifiers".into(), "--delay".into(), "12".into(), "--".into(), text.into()])?;
+                return Ok(format!("typed {} chars", text.chars().count()));
+            }
+            if has_bin("wtype") {
+                run_cmd_checked("wtype", &["--".into(), text.into()])?;
+                return Ok(format!("typed {} chars", text.chars().count()));
+            }
+            if has_bin("ydotool") {
+                run_cmd_checked("ydotool", &["type".into(), "--".into(), text.into()])?;
+                return Ok(format!("typed {} chars", text.chars().count()));
+            }
+            bail!("no keyboard tool installed (install xdotool, wtype, or ydotool)")
+        }
+        "press" => {
+            let key = args.get("key").and_then(Value::as_str).context("`key` is required (e.g. Return, Escape, ctrl+s)")?;
+            if has_bin("xdotool") {
+                run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), key.into()])?;
+                return Ok(format!("pressed {key}"));
+            }
+            bail!("press requires xdotool")
+        }
+        "scroll" => {
+            let dy = args.get("delta_y").and_then(Value::as_i64).unwrap_or(3);
+            let steps = dy.unsigned_abs().clamp(1, 20);
+            let btn = if dy >= 0 { "5" } else { "4" };
+            if has_bin("xdotool") {
+                let mut cmd = Vec::new();
+                if let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64)) {
+                    cmd.extend(["mousemove".into(), "--sync".into(), x.to_string(), y.to_string()]);
+                }
+                cmd.extend(["click".into(), "--repeat".into(), steps.to_string(), btn.into()]);
+                run_cmd_checked("xdotool", &cmd)?;
+                return Ok(format!("scrolled {}", if dy >= 0 { "down" } else { "up" }));
+            }
+            bail!("scroll requires xdotool")
+        }
+        "windows" => {
+            if has_bin("wmctrl") {
+                return run_cmd_checked("wmctrl", &["-l".into()]);
+            }
+            if has_bin("xdotool") {
+                return run_cmd_checked("xdotool", &["search".into(), "--onlyvisible".into(), "--name".into(), ".".into()]);
+            }
+            bail!("window listing requires wmctrl or xdotool")
+        }
+        "focus_window" => {
+            let title = args.get("title").and_then(Value::as_str).context("`title` is required")?;
+            if has_bin("wmctrl") {
+                run_cmd_checked("wmctrl", &["-a".into(), title.into()])?;
+                return Ok(format!("focused window matching `{title}`"));
+            }
+            if has_bin("xdotool") {
+                run_cmd_checked("xdotool", &["search".into(), "--name".into(), title.into(), "windowactivate".into()])?;
+                return Ok(format!("focused window matching `{title}`"));
+            }
+            bail!("focus_window requires wmctrl or xdotool")
+        }
+        "open_app" => {
+            let app = args.get("app").and_then(Value::as_str).map(str::trim).context("`app` is required")?;
+            if !app.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || app.is_empty() {
+                bail!("invalid app name `{app}`");
+            }
+            let bin = tm_harness::sandbox::resolve_binary(app)
+                .with_context(|| format!("application `{app}` is not installed on PATH"))?;
+            Command::new(bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to launch `{app}`"))?;
+            Ok(format!("launched `{app}`"))
+        }
+        "clipboard_read" => {
+            if has_bin("wl-paste") {
+                return run_cmd_checked("wl-paste", &["--no-newline".into()]);
+            }
+            if has_bin("xclip") {
+                return run_cmd_checked("xclip", &["-o".into(), "-selection".into(), "clipboard".into()]);
+            }
+            if has_bin("xsel") {
+                return run_cmd_checked("xsel", &["--clipboard".into(), "--output".into()]);
+            }
+            bail!("clipboard_read requires wl-paste, xclip, or xsel")
+        }
+        "clipboard_write" => {
+            let text = args.get("text").and_then(Value::as_str).context("`text` is required")?;
+            let (prog, prog_args): (&str, &[&str]) = if has_bin("wl-copy") {
+                ("wl-copy", &[])
+            } else if has_bin("xclip") {
+                ("xclip", &["-i", "-selection", "clipboard"])
+            } else if has_bin("xsel") {
+                ("xsel", &["--clipboard", "--input"])
+            } else {
+                bail!("clipboard_write requires wl-copy, xclip, or xsel");
+            };
+            let mut child = Command::new(prog)
+                .args(prog_args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write as _;
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let status = child.wait()?;
+            if !status.success() {
+                bail!("`{prog}` exited with {status}");
+            }
+            Ok(format!("copied {} chars to clipboard", text.chars().count()))
+        }
+        other => bail!("unknown computer_act action `{other}`"),
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for ComputerTools {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let role = WebRole::from_grant(grant);
+        if !matches!(role, WebRole::Planner | WebRole::Worker) {
+            return Vec::new();
+        }
+        vec![
+            json!({
+                "name": "computer_screen",
+                "description": "Capture a screenshot of the local desktop screen along with current cursor coordinates so you can see open apps (Cursor, VS Code, browser, native windows).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "computer_act",
+                "description": "Control the local computer: move/click/drag the cursor, type text, press keys/hotkeys, scroll, list or focus windows (e.g. Cursor, VS Code), launch apps, or read/write the clipboard.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["move", "click", "drag", "type", "press", "scroll", "windows", "focus_window", "open_app", "cursor_pos", "clipboard_read", "clipboard_write"]
+                        },
+                        "x": { "type": "integer", "description": "Screen X coordinate" },
+                        "y": { "type": "integer", "description": "Screen Y coordinate" },
+                        "to_x": { "type": "integer", "description": "Drag destination X" },
+                        "to_y": { "type": "integer", "description": "Drag destination Y" },
+                        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                        "clicks": { "type": "integer", "minimum": 1, "maximum": 3 },
+                        "text": { "type": "string", "description": "Text to type or copy to clipboard" },
+                        "key": { "type": "string", "description": "Key or hotkey chord, e.g. Return, Escape, ctrl+s, alt+Tab" },
+                        "delta_y": { "type": "integer", "description": "Scroll amount (positive down, negative up)" },
+                        "title": { "type": "string", "description": "Window title substring for focus_window" },
+                        "app": { "type": "string", "description": "Executable name for open_app, e.g. cursor, code, firefox" }
+                    }
+                }
+            }),
+        ]
+    }
+
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        if !self.enabled {
+            return None;
+        }
+        let role = WebRole::from_grant(grant);
+        if !matches!(role, WebRole::Planner | WebRole::Worker) {
+            return None;
+        }
+        match tm_dictionary::strip_dict_prefix(name) {
+            "computer_screen" => Some(self.handle_screen(grant).await),
+            "computer_act" => Some(self.handle_act(grant, args).await),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::FileStore;
+
+    #[test]
+    fn computer_tools_stay_off_until_enabled_and_hide_from_verifiers() {
+        let dir = std::env::temp_dir().join(format!("tm-comp-{}", std::process::id()));
+        let store = Arc::new(FileStore::in_project(&dir));
+        let live = Arc::new(Live::new(store));
+
+        let off = ComputerTools::new(false, live.clone());
+        let master = Grant { run: "r1".into(), page: "master".into(), unit: String::new() };
+        let verifier = Grant { run: "r1".into(), page: "verifier".into(), unit: String::new() };
+        if !computer_use_env_enabled() {
+            assert!(off.tools(&master).is_empty());
+        }
+
+        let on = ComputerTools::new(true, live);
+        let names: Vec<String> = on.tools(&master).into_iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
+        assert_eq!(names, vec!["computer_screen", "computer_act"]);
+        assert!(on.tools(&verifier).is_empty());
+    }
+}

@@ -593,6 +593,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/interactions/{id}", post(ops::respond_interaction))
         .route("/api/update/check", get(ops::check_update))
         .route("/api/update/apply", post(ops::apply_update))
+        .route("/api/computer/status", get(ops::computer_status))
+        .route("/api/computer/toggle", post(ops::computer_toggle))
         .route("/api/egress", get(ops::egress_log))
         .route("/api/gc", post(ops::run_gc))
         .route("/api/runners", get(ops::list_runners).post(ops::upsert_runner))

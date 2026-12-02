@@ -344,6 +344,67 @@ function DaemonUpdates() {
   );
 }
 
+function ComputerUseSection() {
+  const [caps, setCaps] = useState<Awaited<ReturnType<typeof api.computerStatus>> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void api.computerStatus().then(setCaps, (err) => setError(err instanceof Error ? err.message : String(err)));
+  }, []);
+
+  const toggle = async (next: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.setComputerUse(next);
+      setCaps(updated);
+      toast(updated.enabled ? "Local computer use enabled" : "Local computer use disabled");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Section
+      id="computer-use"
+      title="Local computer use"
+      note="Opt-in desktop control (computer_screen and computer_act): lets Master and Workers see the screen, move/click the cursor, type, press hotkeys, focus windows like Cursor or VS Code, and use the clipboard. Off by default."
+    >
+      <div className="update-box" data-testid="computer-use-section">
+        <div className="row gap wrap">
+          <label className="row gap" style={{ cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={Boolean(caps?.enabled)}
+              disabled={busy || !caps}
+              onChange={(e) => void toggle(e.target.checked)}
+            />
+            <span className="strong">Allow agents to see the screen and control cursor &amp; keyboard</span>
+          </label>
+        </div>
+        {caps && (
+          <div className="small muted" style={{ marginTop: 8 }}>
+            Backends: screen <code className="mono">{caps.screenshot_backend ?? "missing"}</code> · cursor{" "}
+            <code className="mono">{caps.pointer_backend ?? "missing"}</code> · keyboard{" "}
+            <code className="mono">{caps.keyboard_backend ?? "missing"}</code> · windows{" "}
+            <code className="mono">{caps.window_backend ?? "missing"}</code> · clipboard{" "}
+            <code className="mono">{caps.clipboard_backend ?? "missing"}</code>
+          </div>
+        )}
+        {caps?.install_hint && (
+          <div className="small muted" style={{ marginTop: 6 }}>
+            Missing desktop tools — install with: <code className="mono">{caps.install_hint}</code>
+          </div>
+        )}
+        {error && <div className="error-line small">{error}</div>}
+      </div>
+    </Section>
+  );
+}
+
 function Logs() {
   const logs = useLoad(api.logs, []);
   return (
@@ -1100,6 +1161,7 @@ export function Settings() {
           {tab === "agents" && (
             <>
               {isDesktop() ? <Updates /> : <DaemonUpdates />}
+              <ComputerUseSection />
 
               <Section title="Providers for each role" note="Kept for this project by the daemon. New Run starts from these, and you can change any of them there for one run. Nothing is chosen for you.">
                 <Problem error={roleProviders.error} onRetry={() => void roleProviders.refetch()} />

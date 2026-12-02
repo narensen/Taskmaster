@@ -45,6 +45,9 @@ pub struct Settings {
     pub sandbox: SandboxSettings,
     /// Agent internet access, per-role switches, allowlist, budgets, and cache (Phase 1).
     pub web_access: crate::web_access::WebAccessSettings,
+    /// Opt-in local computer use (screen capture, cursor, keyboard, windows). Off by default.
+    #[serde(default)]
+    pub computer_use: bool,
     /// Threshold-gated read-only brownfield LLM scope-scout extractor (tb18 #7).
     pub scout: ScoutSettings,
     /// Provider usage meter settings (O4). OAuth polling is opt-in and off by default.

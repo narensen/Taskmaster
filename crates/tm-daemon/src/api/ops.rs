@@ -266,6 +266,33 @@ pub(super) async fn apply_update(Json(body): Json<UpdateParams>) -> Reply {
     ok(json!(result))
 }
 
+// --- Local Computer Use (opt-in screen, cursor, keyboard, windows) ---
+
+#[derive(Deserialize)]
+pub(super) struct ComputerToggleBody {
+    enabled: bool,
+}
+
+pub(super) async fn computer_status(State(app): State<Arc<App>>) -> Reply {
+    let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let enabled = settings.computer_use || crate::computer_use::computer_use_env_enabled();
+    let caps = crate::computer_use::detect_capabilities(enabled);
+    ok(json!(caps))
+}
+
+pub(super) async fn computer_toggle(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ComputerToggleBody>,
+) -> Reply {
+    let file = crate::settings::settings_file(&app.project());
+    crate::settings::write_setting_at(&file, "computer_use", json!(body.enabled), false)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    let caps = crate::computer_use::detect_capabilities(
+        body.enabled || crate::computer_use::computer_use_env_enabled(),
+    );
+    ok(json!(caps))
+}
+
 // --- Notifications (Item 4.5) ---
 
 pub(super) async fn get_notifications(State(app): State<Arc<App>>) -> Reply {

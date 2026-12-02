@@ -1547,6 +1547,30 @@ export const api = {
       restart_required: boolean;
       verified_sha256: boolean;
     }>("POST", "/api/update/apply", body ?? {}),
+  computerStatus: () =>
+    call<{
+      enabled: boolean;
+      display: string | null;
+      wayland: string | null;
+      screenshot_backend: string | null;
+      pointer_backend: string | null;
+      keyboard_backend: string | null;
+      window_backend: string | null;
+      clipboard_backend: string | null;
+      install_hint: string | null;
+    }>("GET", "/api/computer/status"),
+  setComputerUse: (enabled: boolean) =>
+    call<{
+      enabled: boolean;
+      display: string | null;
+      wayland: string | null;
+      screenshot_backend: string | null;
+      pointer_backend: string | null;
+      keyboard_backend: string | null;
+      window_backend: string | null;
+      clipboard_backend: string | null;
+      install_hint: string | null;
+    }>("POST", "/api/computer/toggle", { enabled }),
   startProviderJob: (id: string, action: SetupAction) => call<SetupJob>("POST", `/api/setup/providers/${enc(id)}/${action}`, {}),
   installRuntime: (id: string) => call<SetupJob>("POST", `/api/setup/runtimes/${enc(id)}/install`, {}),
   job: (id: string) => call<SetupJob>("GET", `/api/setup/jobs/${enc(id)}`),

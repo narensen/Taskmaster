@@ -803,13 +803,15 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     let flow_tools = crate::flow_tools::FlowTools::new(project.clone(), live.clone());
     // LSP, PR/CI/Issue, and managed background process MCP tools.
     let dev_tools = crate::dev_tools::DevTools::new(project.clone());
-    // Interactive `ask_user`, `request_secret`, and `delegate_task` MCP tools.
+    // Interactive `ask_user`, `request_secret`, `render_ui_preview`, and `delegate_task` MCP tools.
     let agent_tools = crate::agent_tools::AgentTools::new(
         project.clone(),
         live.clone(),
         harnesses.master.clone(),
         config.models.master.clone(),
     );
+    // Opt-in local computer use (`computer_screen`, `computer_act`).
+    let computer_tools = crate::computer_use::ComputerTools::new(loaded_settings.computer_use, live.clone());
     // Schema-enforced `submit_plan` MCP tool for the planner.
     let plan_tools = crate::plan_tools::PlanTools::new();
     let mut extensions: Vec<Arc<dyn tm_dictionary::Extension>> = Vec::new();
@@ -824,6 +826,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     extensions.push(flow_tools.clone());
     extensions.push(dev_tools.clone());
     extensions.push(agent_tools.clone());
+    extensions.push(computer_tools);
     extensions.push(plan_tools.clone());
     mcp.extend(Arc::new(crate::code::Extensions(extensions)));
     mcp.on_reply({

@@ -24,6 +24,7 @@ mod browser;
 pub mod audit;
 pub mod checkpoints;
 pub mod commons;
+pub mod computer_use;
 pub mod dev_tools;
 mod checker;
 mod code;

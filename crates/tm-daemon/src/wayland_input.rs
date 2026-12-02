@@ -185,19 +185,29 @@ def scale_xy(x, y, sw, sh):
         fy = max(0.0, min(float(stream_h - 1), fy))
     return fx, fy
 
-def smooth_move(tx, ty):
+def snap_to(tx, ty):
+    """Move directly to the exact target pixel (tx, ty) without sweeping intermediate
+    hover points from any previous cursor state, then settle before clicking."""
     global cur_x, cur_y
-    sx, sy = cur_x, cur_y
-    dx, dy = tx - sx, ty - sy
-    if abs(dx) + abs(dy) > 16:
-        steps = 7
-        for i in range(1, steps):
-            ix = sx + dx * (i / float(steps))
-            iy = sy + dy * (i / float(steps))
-            rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(ix), dbus.Double(iy))
-            time.sleep(0.012)
     rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
-    time.sleep(0.025)
+    time.sleep(0.055)
+    # Re-assert exact target pixel so GNOME Mutter / Chrome hit-test is locked onto (tx, ty)
+    # even if a frame coalesced or the previous cursor state differed.
+    rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
+    time.sleep(0.020)
+    cur_x, cur_y = tx, ty
+
+def drag_glide(sx, sy, tx, ty):
+    global cur_x, cur_y
+    dx, dy = tx - sx, ty - sy
+    steps = 10
+    for i in range(1, steps):
+        ix = sx + dx * (i / float(steps))
+        iy = sy + dy * (i / float(steps))
+        rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(ix), dbus.Double(iy))
+        time.sleep(0.015)
+    rd.NotifyPointerMotionAbsolute(session_handle, {}, stream_id, dbus.Double(tx), dbus.Double(ty))
+    time.sleep(0.030)
     cur_x, cur_y = tx, ty
 
 EVDEV_KEYCODES = {
@@ -298,34 +308,34 @@ def handle(req):
     sh = req.get('screen_h') or 0
     if cmd == 'move':
         tx, ty = scale_xy(req['x'], req['y'], sw, sh)
-        smooth_move(tx, ty)
+        snap_to(tx, ty)
         return {'ok': True, 'result': f'moved Wayland cursor to ({int(tx)}, {int(ty)})'}
     if cmd == 'click':
         if req.get('x') is not None and req.get('y') is not None:
             tx, ty = scale_xy(req['x'], req['y'], sw, sh)
-            smooth_move(tx, ty)
+            snap_to(tx, ty)
         btn_name = req.get('button', 'left')
         btn = 0x111 if btn_name == 'right' else (0x112 if btn_name == 'middle' else 0x110)
         clicks = max(1, min(3, int(req.get('clicks', 1))))
         for _ in range(clicks):
             rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(1))
-            time.sleep(0.045)
-            rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(0))
             time.sleep(0.05)
+            rd.NotifyPointerButton(session_handle, {}, dbus.Int32(btn), dbus.UInt32(0))
+            time.sleep(0.055)
         return {'ok': True, 'result': f'clicked {btn_name} x{clicks} at ({int(cur_x)}, {int(cur_y)}) via Wayland RemoteDesktop'}
     if cmd == 'drag':
         sx, sy = scale_xy(req['x'], req['y'], sw, sh)
         tx, ty = scale_xy(req['to_x'], req['to_y'], sw, sh)
-        smooth_move(sx, sy)
+        snap_to(sx, sy)
         rd.NotifyPointerButton(session_handle, {}, dbus.Int32(0x110), dbus.UInt32(1))
         time.sleep(0.03)
-        smooth_move(tx, ty)
+        drag_glide(sx, sy, tx, ty)
         rd.NotifyPointerButton(session_handle, {}, dbus.Int32(0x110), dbus.UInt32(0))
         return {'ok': True, 'result': f'dragged ({int(sx)}, {int(sy)}) -> ({int(tx)}, {int(ty)}) via Wayland RemoteDesktop'}
     if cmd == 'scroll':
         if req.get('x') is not None and req.get('y') is not None:
             tx, ty = scale_xy(req['x'], req['y'], sw, sh)
-            smooth_move(tx, ty)
+            snap_to(tx, ty)
         dy = int(req.get('delta_y', 3))
         steps = max(-20, min(20, dy))
         rd.NotifyPointerAxisDiscrete(session_handle, {}, dbus.UInt32(0), dbus.Int32(steps))
@@ -334,7 +344,7 @@ def handle(req):
         text = str(req.get('text', ''))
         for ch in text:
             press_keysym(char_to_keysym(ch))
-            time.sleep(0.008)
+            time.sleep(0.012)
         return {'ok': True, 'result': f'typed {len(text)} chars via Wayland RemoteDesktop'}
     if cmd == 'press':
         chord = str(req.get('key', ''))

@@ -305,9 +305,9 @@ class AgentCursor(Gtk.Window):
     def move_to(self, x, y, clicked=False):
         self.target_x = float(x)
         self.target_y = float(y)
+        self.cur_x = self.target_x
+        self.cur_y = self.target_y
         if not self.active:
-            self.cur_x = self.target_x
-            self.cur_y = self.target_y
             self.active = True
             self.show_all()
         if clicked:
@@ -317,18 +317,12 @@ class AgentCursor(Gtk.Window):
     def step_glide(self):
         if not self.active:
             return
-        dx = self.target_x - self.cur_x
-        dy = self.target_y - self.cur_y
-        if abs(dx) > 0.8 or abs(dy) > 0.8:
-            self.cur_x += dx * 0.42
-            self.cur_y += dy * 0.42
-            self.place()
         if (time.time() - self.click_ts) < 0.65:
             self.queue_draw()
 
     def place(self):
-        wx = max(0, min(self.sw - 114, int(self.cur_x) + 4))
-        wy = max(0, min(self.sh - 42, int(self.cur_y) + 4))
+        wx = max(0, min(self.sw - 114, int(self.cur_x) + 12))
+        wy = max(0, min(self.sh - 42, int(self.cur_y) + 12))
         self.move(wx, wy)
         self.queue_draw()
 

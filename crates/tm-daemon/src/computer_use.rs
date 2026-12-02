@@ -1024,42 +1024,11 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-fn current_mouse_xy() -> Option<(i64, i64)> {
-    let out = make_cmd("xdotool").args(["getmouselocation", "--shell"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut x = None;
-    let mut y = None;
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("X=") {
-            x = v.trim().parse::<i64>().ok();
-        } else if let Some(v) = line.strip_prefix("Y=") {
-            y = v.trim().parse::<i64>().ok();
-        }
-    }
-    Some((x?, y?))
-}
-
-/// Glide the X11 cursor smoothly in small steps so the user can visibly follow cursor movement.
+/// Move the X11 cursor directly to the exact target pixel `(target_x, target_y)` without
+/// sweeping across intermediate hover states from any prior cursor position.
 fn smooth_move_xdotool(target_x: i64, target_y: i64) -> anyhow::Result<()> {
-    if crate::virtual_desktop::active_virtual_display().is_none()
-        && let Some((start_x, start_y)) = current_mouse_xy()
-    {
-        let dx = target_x - start_x;
-        let dy = target_y - start_y;
-        if dx.abs() + dy.abs() > 24 {
-            const STEPS: i64 = 6;
-            for step in 1..STEPS {
-                let ix = start_x + (dx * step) / STEPS;
-                let iy = start_y + (dy * step) / STEPS;
-                let _ = run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), ix.to_string(), iy.to_string()]);
-                std::thread::sleep(std::time::Duration::from_millis(22));
-            }
-        }
-    }
     run_cmd_checked("xdotool", &["mousemove".into(), "--sync".into(), target_x.to_string(), target_y.to_string()])?;
+    std::thread::sleep(std::time::Duration::from_millis(35));
     Ok(())
 }
 

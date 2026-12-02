@@ -1226,8 +1226,16 @@ impl Extension for TeamTools {
     }
 }
 
-fn summarize_tool_call(name: &str, input: &Value) -> String {
+fn normalize_tool_name(name: &str) -> &str {
     let stripped = tm_dictionary::strip_dict_prefix(name);
+    stripped
+        .strip_prefix("mcp_taskmaster_")
+        .or_else(|| stripped.strip_prefix("taskmaster_"))
+        .unwrap_or(stripped)
+}
+
+fn summarize_tool_call(name: &str, input: &Value) -> String {
+    let stripped = normalize_tool_name(name);
     if stripped == "computer_act" {
         let act = input.get("action").and_then(Value::as_str).unwrap_or("act");
         let detail = input
@@ -1276,7 +1284,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
     let mut last_screen_idx: Option<usize> = None;
 
     for (idx, st) in steps.iter().enumerate() {
-        let tool = tm_dictionary::strip_dict_prefix(&st.tool);
+        let tool = normalize_tool_name(&st.tool);
         if tool == "computer_screen" {
             last_screen_idx = Some(idx);
             continue;

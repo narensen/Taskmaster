@@ -199,6 +199,13 @@ pub trait SearchProvider: Send + Sync {
     fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>>;
 }
 
+fn search_http_agent(total_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(total_secs))
+        .build()
+}
+
 pub struct SearxngProvider {
     pub endpoint: String,
 }
@@ -214,24 +221,40 @@ impl SearchProvider for SearxngProvider {
 
     fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         let url = crate::search::build_url(&self.endpoint, query);
-        let resp = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
+        let attempt = search_http_agent(4)
             .get(&url)
             .set("Accept", "application/json")
-            .call()
-            .with_context(|| format!("SearXNG request failed for {}", self.host()))?;
-        let val: Value = resp.into_json().context("SearXNG returned invalid JSON")?;
-        Ok(crate::search::parse(&val)
-            .into_iter()
-            .take(limit)
-            .map(|h| SearchHit {
-                title: h.title,
-                url: h.url,
-                snippet: h.content,
-                engine: h.engine,
-            })
-            .collect())
+            .call();
+        match attempt {
+            Ok(resp) => {
+                let val: Value = resp.into_json().context("SearXNG returned invalid JSON")?;
+                let hits: Vec<SearchHit> = crate::search::parse(&val)
+                    .into_iter()
+                    .take(limit)
+                    .map(|h| SearchHit {
+                        title: h.title,
+                        url: h.url,
+                        snippet: h.content,
+                        engine: h.engine,
+                    })
+                    .collect();
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+                // Fast failover if local SearXNG returned 0 hits.
+                DuckDuckGoProvider.search(query, limit).or(Ok(hits))
+            }
+            Err(err) => {
+                // Fast failover to zero-config DuckDuckGo when local SearXNG isn't running or times out.
+                crate::log::note(&format!(
+                    "web_search: SearXNG ({}) unavailable ({err}); failing over to DuckDuckGo",
+                    self.host()
+                ));
+                DuckDuckGoProvider.search(query, limit).with_context(|| {
+                    format!("SearXNG ({}) failed ({err}) and DuckDuckGo failover also failed", self.host())
+                })
+            }
+        }
     }
 }
 
@@ -256,9 +279,7 @@ impl SearchProvider for BraveProvider {
             &format!("https://api.search.brave.com/res/v1/web/search?count={limit}&q={{q}}"),
             query,
         );
-        let resp = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
+        let resp = search_http_agent(6)
             .get(&url)
             .set("Accept", "application/json")
             .set("X-Subscription-Token", self.api_key.trim())
@@ -290,9 +311,7 @@ impl SearchProvider for TavilyProvider {
         if self.api_key.trim().is_empty() {
             bail!("Tavily API key is not set in Settings -> Web access");
         }
-        let resp = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
+        let resp = search_http_agent(6)
             .post("https://api.tavily.com/search")
             .send_json(json!({
                 "api_key": self.api_key.trim(),
@@ -326,9 +345,7 @@ impl SearchProvider for ExaProvider {
         if self.api_key.trim().is_empty() {
             bail!("Exa API key is not set in Settings -> Web access");
         }
-        let resp = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
+        let resp = search_http_agent(6)
             .post("https://api.exa.ai/search")
             .set("x-api-key", self.api_key.trim())
             .send_json(json!({
@@ -459,6 +476,55 @@ fn html_unescape(s: &str) -> String {
         .replace("&#x27;", "'")
 }
 
+/// Parse search result links and snippets from DuckDuckGo Lite (`lite.duckduckgo.com/lite/`).
+fn parse_duckduckgo_lite_html(html: &str, limit: usize) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    let mut rest = html;
+    let marker = "class='result-link'";
+    let marker_dq = "class=\"result-link\"";
+    while hits.len() < limit {
+        let next_pos = match (rest.find(marker), rest.find(marker_dq)) {
+            (Some(a), Some(b)) => Some((a.min(b), if a <= b { marker.len() } else { marker_dq.len() })),
+            (Some(a), None) => Some((a, marker.len())),
+            (None, Some(b)) => Some((b, marker_dq.len())),
+            (None, None) => None,
+        };
+        let Some((pos, mlen)) = next_pos else { break };
+        let after = &rest[pos + mlen..];
+        let before = &rest[..pos];
+        let href = extract_ddg_attr(after, "href")
+            .or_else(|| {
+                let tag_start = before.rfind('<')?;
+                extract_ddg_attr(&before[tag_start..], "href")
+            })
+            .unwrap_or_default();
+        let url = unwrap_ddg_redirect(&href);
+        let title = after
+            .find('>')
+            .and_then(|gt| {
+                let inner = &after[gt + 1..];
+                let end = inner.find("</a>")?;
+                Some(strip_html_tags(&inner[..end]))
+            })
+            .unwrap_or_default();
+        let snippet = after
+            .find("result-snippet")
+            .and_then(|sp| {
+                let s = &after[sp..];
+                let gt = s.find('>')?;
+                let inner = &s[gt + 1..];
+                let end = inner.find("</td>").or_else(|| inner.find("</div>"))?;
+                Some(strip_html_tags(&inner[..end]))
+            })
+            .unwrap_or_default();
+        if !url.is_empty() && !title.is_empty() && url.starts_with("https://") {
+            hits.push(SearchHit { title, url, snippet, engine: "duckduckgo-lite".into() });
+        }
+        rest = after;
+    }
+    hits
+}
+
 impl SearchProvider for DuckDuckGoProvider {
     fn name(&self) -> &'static str {
         "duckduckgo"
@@ -470,16 +536,28 @@ impl SearchProvider for DuckDuckGoProvider {
 
     fn search(&self, query: &str, limit: usize) -> anyhow::Result<Vec<SearchHit>> {
         let url = crate::search::build_url("https://html.duckduckgo.com/html/?q={q}", query);
-        let resp = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
+        let primary = search_http_agent(5)
             .get(&url)
-            .set("User-Agent", concat!("Taskmaster/", env!("CARGO_PKG_VERSION")))
+            .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .set("Accept", "text/html")
+            .call()
+            .and_then(|resp| resp.into_string().map_err(ureq::Error::from));
+        if let Ok(html) = primary {
+            let hits = parse_duckduckgo_html(&html, limit);
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+        }
+        // Fast failover to DuckDuckGo Lite if primary HTML endpoint stalled or returned 0 hits.
+        let lite_url = crate::search::build_url("https://lite.duckduckgo.com/lite/?q={q}", query);
+        let resp = search_http_agent(5)
+            .get(&lite_url)
+            .set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .set("Accept", "text/html")
             .call()
             .context("DuckDuckGo search request failed")?;
-        let html = resp.into_string().context("DuckDuckGo returned non-UTF-8 response")?;
-        Ok(parse_duckduckgo_html(&html, limit))
+        let html = resp.into_string().context("DuckDuckGo Lite returned non-UTF-8 response")?;
+        Ok(parse_duckduckgo_lite_html(&html, limit))
     }
 }
 
@@ -1985,9 +2063,19 @@ impl WebTools {
 
         let provider = self.provider.clone();
         let query_owned = query.to_string();
-        let search_res = tokio::task::spawn_blocking(move || provider.search(&query_owned, limit))
-            .await
-            .unwrap_or_else(|err| Err(anyhow::anyhow!("search task panicked: {err}")));
+        let search_res = match tokio::time::timeout(
+            std::time::Duration::from_secs(9),
+            tokio::task::spawn_blocking(move || provider.search(&query_owned, limit)),
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => Err(anyhow::anyhow!("search task panicked: {err}")),
+            Err(_) => Err(anyhow::anyhow!(
+                "web_search timed out after 9s (provider `{}`)",
+                self.provider.name()
+            )),
+        };
         match search_res {
             Ok(hits) => {
                 let mut body = String::new();

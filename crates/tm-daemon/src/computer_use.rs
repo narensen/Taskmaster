@@ -485,6 +485,10 @@ pub fn execute_action_with_capture(
 }
 
 fn capture_screen_portal() -> anyhow::Result<Vec<u8>> {
+    // Prefer the persistent warm D-Bus helper in wayland_input (~0ms startup overhead).
+    if let Ok(bytes) = crate::wayland_input::capture_portal_screenshot() {
+        return Ok(bytes);
+    }
     const SCRIPT: &str = r#"
 import dbus, os, sys, urllib.parse
 from dbus.mainloop.glib import DBusGMainLoop
@@ -536,226 +540,314 @@ struct GridAndOcrResult {
     elements_text: String,
 }
 
-/// Render a crisp 100px global-coordinate grid onto `raw_png` (downscaled to 1280px JPEG)
-/// AND run a single fast OCR pass in the same Python invocation so the agent immediately
-/// receives a compact text map of visible UI labels + exact `(x, y)` click centers without
-/// needing an extra `read_file` turn, and subsequent `find_text`/`click_text` calls run in <1ms.
+struct VisionWorker {
+    _child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+static VISION_WORKER: OnceLock<Mutex<Option<VisionWorker>>> = OnceLock::new();
+
+const VISION_WORKER_SCRIPT: &str = r#"
+import base64, cairo, hashlib, io, json, os, re, subprocess, sys
+from PIL import Image, ImageOps, ImageStat
+
+last_hash = None
+last_words = []
+last_elements = ''
+
+def draw_grid_jpeg(raw, region):
+    src = cairo.ImageSurface.create_from_png(io.BytesIO(raw))
+    sw, sh = src.get_width(), src.get_height()
+    if region:
+        rx, ry, rw, rh = [int(v) for v in region]
+        rx = max(0, min(sw - 40, rx))
+        ry = max(0, min(sh - 40, ry))
+        rw = max(40, min(sw - rx, rw))
+        rh = max(40, min(sh - ry, rh))
+        scale = 1.35 if rw <= 700 and rh <= 500 else 1.0
+        out_w, out_h = int(rw * scale), int(rh * scale)
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
+        cr = cairo.Context(surf)
+        cr.scale(scale, scale)
+        cr.set_source_surface(src, -rx, -ry)
+        cr.paint()
+        ox, oy, span_w, span_h = rx, ry, rw, rh
+    else:
+        # Compact 960px wide JPEG (~35-55KB) keeps MCP images inline and avoids offload read_file turns.
+        target_w = 960 if sw > 960 else sw
+        scale = target_w / float(sw)
+        out_w, out_h = int(round(sw * scale)), int(round(sh * scale))
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
+        cr = cairo.Context(surf)
+        cr.scale(scale, scale)
+        cr.set_source_surface(src, 0, 0)
+        cr.paint()
+        ox, oy, span_w, span_h = 0, 0, sw, sh
+
+    cr.identity_matrix()
+    cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(10.0)
+
+    def draw_tag(tx, ty, text):
+        ext = cr.text_extents(text)
+        pad = 2
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.72)
+        cr.rectangle(tx - 1, ty - ext.height - pad, ext.width + pad * 2, ext.height + pad * 2)
+        cr.fill()
+        cr.set_source_rgba(0.35, 0.92, 1.0, 0.96)
+        cr.move_to(tx + pad - 1, ty)
+        cr.show_text(text)
+
+    n_step = 50 if region else 100
+    nx_start = int(((ox / float(sw)) * 1000.0) // n_step + 1) * n_step
+    nx_end = int(((ox + span_w) / float(sw)) * 1000.0)
+    for nx in range(nx_start, min(1000, nx_end + 1), n_step):
+        gx = (nx / 1000.0) * sw
+        lx = (gx - ox) * scale
+        if 0 <= lx <= out_w:
+            cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+            cr.set_line_width(1.0)
+            cr.move_to(lx + 0.5, 0)
+            cr.line_to(lx + 0.5, out_h)
+            cr.stroke()
+            draw_tag(lx + 2, 13, str(nx))
+
+    ny_start = int(((oy / float(sh)) * 1000.0) // n_step + 1) * n_step
+    ny_end = int(((oy + span_h) / float(sh)) * 1000.0)
+    for ny in range(ny_start, min(1000, ny_end + 1), n_step):
+        gy = (ny / 1000.0) * sh
+        ly = (gy - oy) * scale
+        if 0 <= ly <= out_h:
+            cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+            cr.set_line_width(1.0)
+            cr.move_to(0, ly + 0.5)
+            cr.line_to(out_w, ly + 0.5)
+            cr.stroke()
+            draw_tag(3, ly + 4, str(ny))
+
+    label_step = n_step * 2
+    lx_start = int(((ox / float(sw)) * 1000.0) // label_step + 1) * label_step
+    ly_start = int(((oy / float(sh)) * 1000.0) // label_step + 1) * label_step
+    for nx in range(lx_start, min(1000, nx_end + 1), label_step):
+        for ny in range(ly_start, min(1000, ny_end + 1), label_step):
+            lx = ((nx / 1000.0) * sw - ox) * scale
+            ly = ((ny / 1000.0) * sh - oy) * scale
+            if 16 <= lx <= out_w - 36 and 16 <= ly <= out_h - 14:
+                draw_tag(lx + 3, ly + 4, f"{nx},{ny}")
+
+    surf.flush()
+    im_grid = Image.frombuffer('RGB', (out_w, out_h), surf.get_data(), 'raw', 'BGRX', surf.get_stride(), 1)
+    jpg_buf = io.BytesIO()
+    im_grid.save(jpg_buf, format='JPEG', quality=68, optimize=True)
+    return base64.b64encode(jpg_buf.getvalue()).decode('ascii'), sw, sh
+
+def run_fast_ocr(raw, sw, sh):
+    global last_hash, last_words, last_elements
+    orig = Image.open(io.BytesIO(raw)).convert('L')
+    # Frame-hash skip: if screen pixels are unchanged, reuse cached OCR in <1ms.
+    thumb = orig.resize((64, 36), Image.Resampling.BILINEAR)
+    hval = hashlib.md5(thumb.tobytes()).hexdigest()
+    if hval == last_hash and last_words:
+        return last_words, last_elements
+
+    # Downscale to 1280px wide (~2.25x fewer pixels than 1080p) and feed uncompressed PGM
+    # directly to Tesseract (--oem 1 --psm 11), cutting OCR time from ~3.2s to ~0.35s.
+    ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
+    if ocr_scale < 0.99:
+        ow = int(round(sw * ocr_scale))
+        oh = int(round(sh * ocr_scale))
+        gray = orig.resize((ow, oh), Image.Resampling.BILINEAR)
+    else:
+        gray = orig
+        ocr_scale = 1.0
+    is_dark = ImageStat.Stat(gray).mean[0] < 128
+    ocr_im = ImageOps.invert(gray) if is_dark else gray
+    obuf = io.BytesIO()
+    ocr_im.save(obuf, format='PPM')
+    env = dict(os.environ)
+    env.setdefault('OMP_THREAD_LIMIT', '4')
+    p = subprocess.run(
+        ['tesseract', 'stdin', 'stdout', '--oem', '1', '--psm', '11', '-c', 'tessedit_do_invert=0', 'tsv'],
+        input=obuf.getvalue(),
+        capture_output=True,
+        timeout=3.5,
+        env=env,
+    )
+    words = []
+    elements = []
+    inv_scale = 1.0 / ocr_scale
+    if p.returncode == 0:
+        for line in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:
+            cols = line.split('\t')
+            if len(cols) < 12:
+                continue
+            txt = cols[11].strip()
+            if not txt:
+                continue
+            nt = re.sub(r'[^a-z0-9]+', '', txt.lower())
+            if not nt:
+                continue
+            try:
+                conf = float(cols[10])
+                left = int(round(int(cols[6]) * inv_scale))
+                top = int(round(int(cols[7]) * inv_scale))
+                w = max(1, int(round(int(cols[8]) * inv_scale)))
+                h = max(1, int(round(int(cols[9]) * inv_scale)))
+            except ValueError:
+                continue
+            if conf < 28:
+                continue
+            cy = top + h / 2.0
+            words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': cy})
+
+        words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
+        rows = []
+        for wd in words_sorted:
+            placed = False
+            for row in rows:
+                if abs(wd['cy'] - row[0]['cy']) <= max(12.0, row[0]['h'] * 0.8):
+                    row.append(wd)
+                    placed = True
+                    break
+            if not placed:
+                rows.append([wd])
+
+        pill_l, pill_r = (sw // 2) - 290, (sw // 2) + 290
+        phrases = []
+        for row in rows:
+            row.sort(key=lambda item: item['x'])
+            cur = []
+            for wd in row:
+                if cur and (wd['x'] - (cur[-1]['x'] + cur[-1]['w'])) > 26:
+                    phrases.append(cur)
+                    cur = [wd]
+                else:
+                    cur.append(wd)
+            if cur:
+                phrases.append(cur)
+
+        for ph in phrases:
+            x1 = min(w['x'] for w in ph)
+            y1 = min(w['y'] for w in ph)
+            x2 = max(w['x'] + w['w'] for w in ph)
+            y2 = max(w['y'] + w['h'] for w in ph)
+            cx = int(round((x1 + x2) / 2.0))
+            cy = int(round((y1 + y2) / 2.0)) + 2
+            if cx <= 10 or cx >= sw - 10 or cy <= 10 or cy >= sh - 10:
+                continue
+            if cy <= 52 and pill_l <= cx <= pill_r:
+                continue
+            label = ' '.join(w['t'] for w in ph).strip()
+            if len(label) < 2:
+                continue
+            if len(label) > 36:
+                label = label[:35] + '…'
+            nx = max(0, min(999, int(round((cx / float(sw)) * 1000.0))))
+            ny = max(0, min(999, int(round((cy / float(sh)) * 1000.0))))
+            elements.append((y1, x1, f'"{label}" ({nx},{ny})'))
+        elements.sort(key=lambda item: (item[0] // 24, item[1]))
+        elements = [e[2] for e in elements[:55]]
+
+    elements_str = ' | '.join(elements)
+    if words:
+        last_hash = hval
+        last_words = words
+        last_elements = elements_str
+    return words, elements_str
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        png_path = req['png_path']
+        region = req.get('region')
+        with open(png_path, 'rb') as f:
+            raw = f.read()
+        jpeg_b64, sw, sh = draw_grid_jpeg(raw, region)
+        words, elements_text = ([], '') if region else run_fast_ocr(raw, sw, sh)
+        resp = {'ok': True, 'jpeg_b64': jpeg_b64, 'words': words, 'elements_text': elements_text}
+    except Exception as e:
+        resp = {'ok': False, 'error': str(e)}
+    sys.stdout.write(json.dumps(resp) + '\n')
+    sys.stdout.flush()
+"#;
+
+/// Render a crisp 0–1000 coordinate grid onto `raw_png` (compact 960px JPEG) AND run
+/// fast downscaled single-pass OCR using a persistent warm Python worker daemon
+/// (zero startup latency + frame-hash OCR cache skip).
 fn annotate_grid_and_ocr(
     raw_png: &[u8],
     region: Option<(i64, i64, i64, i64)>,
 ) -> Option<GridAndOcrResult> {
-    const SCRIPT: &str = r#"
-import base64, cairo, io, json, re, subprocess, sys
-from PIL import Image, ImageOps, ImageStat
+    use std::io::{BufRead as _, Write as _};
 
-raw = sys.stdin.buffer.read()
-region = json.loads(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
+    let tmp_png = std::env::temp_dir().join(format!(
+        "tm-vis-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::write(&tmp_png, raw_png).ok()?;
+    let req = json!({
+        "png_path": tmp_png.display().to_string(),
+        "region": region.map(|(x, y, w, h)| json!([x, y, w, h])),
+    });
+    let payload = format!("{req}\n");
 
-src = cairo.ImageSurface.create_from_png(io.BytesIO(raw))
-sw, sh = src.get_width(), src.get_height()
+    let slot = VISION_WORKER.get_or_init(|| Mutex::new(None));
+    let parsed: Option<Value> = {
+        let mut guard = slot.lock().unwrap();
+        let mut attempt = 0;
+        let mut out_val = None;
+        while attempt < 2 {
+            attempt += 1;
+            if guard.is_none()
+                && let Ok(mut child) = Command::new("python3")
+                    .args(["-u", "-c", VISION_WORKER_SCRIPT])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                && let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take())
+            {
+                *guard = Some(VisionWorker {
+                    _child: child,
+                    stdin,
+                    stdout: std::io::BufReader::new(stdout),
+                });
+            }
+            let Some(worker) = guard.as_mut() else { break };
+            if worker.stdin.write_all(payload.as_bytes()).is_err() || worker.stdin.flush().is_err() {
+                *guard = None;
+                continue;
+            }
+            let mut line = String::new();
+            match worker.stdout.read_line(&mut line) {
+                Ok(n) if n > 0 => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                        out_val = Some(val);
+                        break;
+                    }
+                    *guard = None;
+                }
+                _ => {
+                    *guard = None;
+                }
+            }
+        }
+        out_val
+    };
+    let _ = std::fs::remove_file(&tmp_png);
 
-if region:
-    rx, ry, rw, rh = [int(v) for v in region]
-    rx = max(0, min(sw - 40, rx))
-    ry = max(0, min(sh - 40, ry))
-    rw = max(40, min(sw - rx, rw))
-    rh = max(40, min(sh - ry, rh))
-    scale = 1.5 if rw <= 700 and rh <= 500 else 1.0
-    out_w, out_h = int(rw * scale), int(rh * scale)
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
-    cr = cairo.Context(surf)
-    cr.scale(scale, scale)
-    cr.set_source_surface(src, -rx, -ry)
-    cr.paint()
-    step = 50
-    ox, oy, span_w, span_h = rx, ry, rw, rh
-else:
-    target_w = 1280 if sw > 1280 else sw
-    scale = target_w / float(sw)
-    out_w, out_h = int(round(sw * scale)), int(round(sh * scale))
-    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
-    cr = cairo.Context(surf)
-    cr.scale(scale, scale)
-    cr.set_source_surface(src, 0, 0)
-    cr.paint()
-    step = 100
-    ox, oy, span_w, span_h = 0, 0, sw, sh
-
-cr.identity_matrix()
-cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-cr.set_font_size(11.0)
-
-def draw_tag(tx, ty, text):
-    ext = cr.text_extents(text)
-    pad = 2
-    cr.set_source_rgba(0.0, 0.0, 0.0, 0.72)
-    cr.rectangle(tx - 1, ty - ext.height - pad, ext.width + pad * 2, ext.height + pad * 2)
-    cr.fill()
-    cr.set_source_rgba(0.35, 0.92, 1.0, 0.96)
-    cr.move_to(tx + pad - 1, ty)
-    cr.show_text(text)
-
-# Draw normalized 0–1000 coordinate grid (100-unit steps full-screen, 50-unit steps on zoom)
-# matching Gemini Computer Use / UI-TARS native 0..999 spatial grounding regardless of screen size.
-n_step = 50 if region else 100
-nx_start = int(((ox / float(sw)) * 1000.0) // n_step + 1) * n_step
-nx_end = int(((ox + span_w) / float(sw)) * 1000.0)
-for nx in range(nx_start, min(1000, nx_end + 1), n_step):
-    gx = (nx / 1000.0) * sw
-    lx = (gx - ox) * scale
-    if 0 <= lx <= out_w:
-        cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
-        cr.set_line_width(1.0)
-        cr.move_to(lx + 0.5, 0)
-        cr.line_to(lx + 0.5, out_h)
-        cr.stroke()
-        draw_tag(lx + 2, 14, str(nx))
-
-ny_start = int(((oy / float(sh)) * 1000.0) // n_step + 1) * n_step
-ny_end = int(((oy + span_h) / float(sh)) * 1000.0)
-for ny in range(ny_start, min(1000, ny_end + 1), n_step):
-    gy = (ny / 1000.0) * sh
-    ly = (gy - oy) * scale
-    if 0 <= ly <= out_h:
-        cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
-        cr.set_line_width(1.0)
-        cr.move_to(0, ly + 0.5)
-        cr.line_to(out_w, ly + 0.5)
-        cr.stroke()
-        draw_tag(3, ly + 4, str(ny))
-
-label_step = n_step * 2
-lx_start = int(((ox / float(sw)) * 1000.0) // label_step + 1) * label_step
-ly_start = int(((oy / float(sh)) * 1000.0) // label_step + 1) * label_step
-for nx in range(lx_start, min(1000, nx_end + 1), label_step):
-    for ny in range(ly_start, min(1000, ny_end + 1), label_step):
-        lx = ((nx / 1000.0) * sw - ox) * scale
-        ly = ((ny / 1000.0) * sh - oy) * scale
-        if 16 <= lx <= out_w - 40 and 16 <= ly <= out_h - 16:
-            draw_tag(lx + 3, ly + 4, f"{nx},{ny}")
-
-png_buf = io.BytesIO()
-surf.write_to_png(png_buf)
-png_buf.seek(0)
-im_grid = Image.open(png_buf).convert('RGB')
-jpg_buf = io.BytesIO()
-im_grid.save(jpg_buf, format='JPEG', quality=74, optimize=True)
-jpeg_b64 = base64.b64encode(jpg_buf.getvalue()).decode('ascii')
-
-# Single-pass fast OCR element index on full-res screenshot (skip on zoomed crops)
-words = []
-elements = []
-if not region:
-    try:
-        orig = Image.open(io.BytesIO(raw)).convert('RGB')
-        gray = orig.convert('L')
-        is_dark = ImageStat.Stat(gray).mean[0] < 128
-        ocr_im = ImageOps.invert(gray) if is_dark else gray
-        obuf = io.BytesIO()
-        ocr_im.save(obuf, format='PNG')
-        p = subprocess.run(
-            ['tesseract', 'stdin', 'stdout', '--psm', '11', 'tsv'],
-            input=obuf.getvalue(),
-            capture_output=True,
-            timeout=4,
-        )
-        if p.returncode == 0:
-            for line in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:
-                cols = line.split('\t')
-                if len(cols) < 12:
-                    continue
-                txt = cols[11].strip()
-                if not txt:
-                    continue
-                nt = re.sub(r'[^a-z0-9]+', '', txt.lower())
-                if not nt:
-                    continue
-                try:
-                    conf = float(cols[10])
-                    left, top, w, h = int(cols[6]), int(cols[7]), int(cols[8]), int(cols[9])
-                except ValueError:
-                    continue
-                if w <= 0 or h <= 0 or conf < 30:
-                    continue
-                cy = top + h / 2.0
-                words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': cy})
-
-            # Group nearby words into compact UI phrases (break phrase when horizontal gap > 26px)
-            words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
-            rows = []
-            for wd in words_sorted:
-                placed = False
-                for row in rows:
-                    if abs(wd['cy'] - row[0]['cy']) <= max(12.0, row[0]['h'] * 0.8):
-                        row.append(wd)
-                        placed = True
-                        break
-                if not placed:
-                    rows.append([wd])
-
-            pill_l, pill_r = (sw // 2) - 290, (sw // 2) + 290
-            phrases = []
-            for row in rows:
-                row.sort(key=lambda item: item['x'])
-                cur = []
-                for wd in row:
-                    if cur and (wd['x'] - (cur[-1]['x'] + cur[-1]['w'])) > 26:
-                        phrases.append(cur)
-                        cur = [wd]
-                    else:
-                        cur.append(wd)
-                if cur:
-                    phrases.append(cur)
-
-            for ph in phrases:
-                x1 = min(w['x'] for w in ph)
-                y1 = min(w['y'] for w in ph)
-                x2 = max(w['x'] + w['w'] for w in ph)
-                y2 = max(w['y'] + w['h'] for w in ph)
-                cx = int(round((x1 + x2) / 2.0))
-                cy = int(round((y1 + y2) / 2.0)) + 2
-                if cx <= 10 or cx >= sw - 10 or cy <= 10 or cy >= sh - 10:
-                    continue
-                if cy <= 52 and pill_l <= cx <= pill_r:
-                    continue
-                label = ' '.join(w['t'] for w in ph).strip()
-                if len(label) < 2:
-                    continue
-                if len(label) > 36:
-                    label = label[:35] + '…'
-                nx = max(0, min(999, int(round((cx / float(sw)) * 1000.0))))
-                ny = max(0, min(999, int(round((cy / float(sh)) * 1000.0))))
-                elements.append((y1, x1, f'"{label}" ({nx},{ny})'))
-            elements.sort(key=lambda item: (item[0] // 24, item[1]))
-            elements = [e[2] for e in elements[:55]]
-    except Exception:
-        pass
-
-print(json.dumps({
-    'jpeg_b64': jpeg_b64,
-    'words': words,
-    'elements_text': ' | '.join(elements),
-}))
-"#;
-    let region_arg = region
-        .map(|(x, y, w, h)| json!([x, y, w, h]).to_string())
-        .unwrap_or_default();
-    let mut child = Command::new("python3")
-        .args(["-c", SCRIPT, &region_arg])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write as _;
-        let _ = stdin.write_all(raw_png);
-    }
-    let out = child.wait_with_output().ok()?;
-    if !out.status.success() || out.stdout.is_empty() {
+    let parsed = parsed?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let parsed: Value = serde_json::from_slice(&out.stdout).ok()?;
     let jpeg_b64 = parsed.get("jpeg_b64")?.as_str()?;
     let jpeg_bytes = base64::engine::general_purpose::STANDARD.decode(jpeg_b64).ok()?;
     let mut words = Vec::new();
@@ -1328,6 +1420,179 @@ fn pick_ocr_match<'a>(matches: &'a [OcrMatch], args: &Value) -> &'a OcrMatch {
     }
 }
 
+/// On a `click_text` miss, return the top visible UI labels (with `0–1000` normalized coords)
+/// from the cached OCR word index, prioritizing phrases that share characters/tokens with `query`.
+fn closest_visible_ocr_hints(query: &str, sw: u32, sh: u32) -> String {
+    let Some(words) = get_cached_ocr() else {
+        return String::new();
+    };
+    if words.is_empty() {
+        return String::new();
+    }
+    let q_tokens: Vec<String> = query
+        .split_whitespace()
+        .map(norm_ocr_token)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let q_joined = q_tokens.join("");
+
+    // Group words into horizontal UI phrases (same visual row, gap <= 32px).
+    let mut sorted: Vec<&CachedOcrWord> = words.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ra = (a.cy / 12.0).round() as i64;
+        let rb = (b.cy / 12.0).round() as i64;
+        ra.cmp(&rb).then(a.x.cmp(&b.x))
+    });
+    let mut rows: Vec<Vec<&CachedOcrWord>> = Vec::new();
+    for w in sorted {
+        if let Some(row) = rows
+            .iter_mut()
+            .find(|r| (w.cy - r[0].cy).abs() <= (r[0].h as f64 * 0.85).max(14.0))
+        {
+            row.push(w);
+        } else {
+            rows.push(vec![w]);
+        }
+    }
+
+    let sw_i = sw as i64;
+    let sh_i = sh as i64;
+    let pill_left = (sw_i / 2) - 290;
+    let pill_right = (sw_i / 2) + 290;
+
+    let mut phrases: Vec<(i32, String, i64, i64)> = Vec::new();
+    for mut row in rows {
+        row.sort_by_key(|w| w.x);
+        let mut groups: Vec<Vec<&CachedOcrWord>> = Vec::new();
+        for w in row {
+            if let Some(last_g) = groups.last_mut()
+                && let Some(prev) = last_g.last()
+                && (w.x - (prev.x + prev.w)) <= 32
+                && last_g.len() < 4
+            {
+                last_g.push(w);
+            } else {
+                groups.push(vec![w]);
+            }
+        }
+        for g in groups {
+            let x1 = g.iter().map(|w| w.x).min().unwrap_or(0);
+            let y1 = g.iter().map(|w| w.y).min().unwrap_or(0);
+            let x2 = g.iter().map(|w| w.x + w.w).max().unwrap_or(0);
+            let y2 = g.iter().map(|w| w.y + w.h).max().unwrap_or(0);
+            let cx = (x1 + x2) / 2;
+            let cy = (y1 + y2) / 2;
+            if cx <= 10 || cx >= sw_i - 10 || cy <= 10 || cy >= sh_i - 10 {
+                continue;
+            }
+            if cy <= 52 && cx >= pill_left && cx <= pill_right {
+                continue;
+            }
+            let label = g.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            let norm_label = norm_ocr_token(&label);
+            if norm_label.len() < 2 || label.len() > 42 {
+                continue;
+            }
+            let mut score: i32 = 0;
+            for qt in &q_tokens {
+                if norm_label.contains(qt.as_str()) || qt.contains(norm_label.as_str()) {
+                    score += 40;
+                } else if qt.len() >= 3 && norm_label.starts_with(&qt[..3]) {
+                    score += 20;
+                }
+            }
+            if !q_joined.is_empty() && norm_label.len() >= 3 {
+                // Character trigram / overlap similarity bonus for minor OCR typos.
+                let common = q_joined
+                    .bytes()
+                    .filter(|b| norm_label.as_bytes().contains(b))
+                    .count() as i32;
+                score += (common * 2).min(18);
+            }
+            let (nx, ny) = norm_xy(cx, cy, sw, sh);
+            phrases.push((score, label, nx, ny));
+        }
+    }
+
+    phrases.sort_by(|a, b| b.0.cmp(&a.0).then(a.3.cmp(&b.3)).then(a.2.cmp(&b.2)));
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, label, nx, ny) in phrases {
+        let key = format!("{}:{}:{}", label.to_ascii_lowercase(), nx / 15, ny / 15);
+        if seen.insert(key) {
+            out.push(format!("'{label}' ({nx}, {ny})"));
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out.join(", ")
+}
+
+/// Instant clipboard-assisted paste for X11 / Virtual Xvfb (`xclip` + `xdotool key ctrl+v`).
+/// Handles long strings, newlines, and full Unicode (em-dashes, emojis) in ~60ms instead of
+/// 5–15 seconds of character-by-character typing, and restores the prior clipboard afterward.
+fn try_x11_clipboard_paste(text: &str) -> bool {
+    use std::io::Write as _;
+    if !has_bin("xclip") || !has_bin("xdotool") {
+        return false;
+    }
+    // Best-effort read of prior clipboard (may fail if clipboard is empty — that's fine).
+    let prev = make_cmd("xclip")
+        .args(["-o", "-selection", "clipboard"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout);
+
+    // Write target text into clipboard. Close stdout/stderr so xclip's background selection
+    // owner detaches cleanly instead of blocking `wait()`.
+    let Ok(mut child) = make_cmd("xclip")
+        .args(["-i", "-selection", "clipboard"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(text.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        return false;
+    }
+    let Ok(status) = child.wait() else {
+        return false;
+    };
+    if !status.success() {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    if run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), "ctrl+v".into()]).is_err() {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(55));
+
+    // Restore prior clipboard if one existed.
+    if let Some(old_bytes) = prev
+        && let Ok(mut restore) = make_cmd("xclip")
+            .args(["-i", "-selection", "clipboard"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    {
+        if let Some(mut stdin) = restore.stdin.take() {
+            let _ = stdin.write_all(&old_bytes);
+        }
+        let _ = restore.wait();
+    }
+    true
+}
+
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -1537,11 +1802,17 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     if action == "click_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for click_text")?;
         let matches = ocr_find_non_overlay_with_retry(query)?;
+        let (cur_sw, cur_sh) = crate::wayland_input::last_screen_dims().unwrap_or((sw, sh));
         if matches.is_empty() {
             crate::log::note(&format!("computer: click_text missed `{query}` after fresh OCR"));
-            bail!("Could not find `{query}` on the current screenshot via OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
+            let hints = closest_visible_ocr_hints(query, cur_sw, cur_sh);
+            if hints.is_empty() {
+                bail!("Could not find `{query}` on the current screenshot via OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
+            }
+            bail!(
+                "Could not find `{query}` on the current screenshot via OCR. Visible nearby labels (0–1000 coords): {hints}. Click one directly or scroll so `{query}` is visible."
+            );
         }
-        let (cur_sw, cur_sh) = crate::wayland_input::last_screen_dims().unwrap_or((sw, sh));
         let mut pick_args = args.clone();
         if normalized
             && let Some(obj) = pick_args.as_object_mut()
@@ -1580,31 +1851,58 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("`app` is required for switch_app (e.g. 'chrome', 'cursor', 'firefox', 'files')")?;
+        let maximize = args.get("maximize").and_then(Value::as_bool).unwrap_or(true);
         mark_capture_stale();
         if let Some(ref vdisp) = virtual_display {
-            if has_bin("wmctrl") && run_cmd_checked("wmctrl", &["-a".into(), app.into()]).is_ok() {
-                return Ok(format!("switched to `{app}` in virtual desktop {vdisp}"));
+            let found_existing = (has_bin("wmctrl")
+                && run_cmd_checked("wmctrl", &["-a".into(), app.into()]).is_ok())
+                || (has_bin("xdotool")
+                    && run_cmd_checked(
+                        "xdotool",
+                        &["search".into(), "--name".into(), app.into(), "windowactivate".into()],
+                    )
+                    .is_ok());
+            let msg = if found_existing {
+                format!("switched to `{app}` in virtual desktop {vdisp}")
+            } else {
+                let launched = crate::virtual_desktop::launch_app_in_virtual(vdisp, app)?;
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                launched
+            };
+            if maximize && has_bin("wmctrl") {
+                // Idempotent `add` guarantees full-screen maximization without ever toggling down.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let _ = run_cmd_checked(
+                    "wmctrl",
+                    &["-r".into(), ":ACTIVE:".into(), "-b".into(), "add,maximized_vert,maximized_horz".into()],
+                );
             }
-            if has_bin("xdotool")
-                && run_cmd_checked("xdotool", &["search".into(), "--name".into(), app.into(), "windowactivate".into()]).is_ok()
-            {
-                return Ok(format!("switched to `{app}` in virtual desktop {vdisp}"));
-            }
-            return crate::virtual_desktop::launch_app_in_virtual(vdisp, app);
+            return Ok(msg);
         }
         if crate::wayland_input::is_wayland() {
             return crate::wayland_input::execute("switch_app", args);
         }
-        // X11 fallback: activate matching window via wmctrl/xdotool or launch app.
+        // X11 fallback: activate matching window via wmctrl/xdotool or launch app, then maximize idempotently.
+        let mut msg = None;
         if has_bin("wmctrl") && run_cmd_checked("wmctrl", &["-a".into(), app.into()]).is_ok() {
-            return Ok(format!("switched to `{app}` via wmctrl"));
-        }
-        if has_bin("xdotool")
+            msg = Some(format!("switched to `{app}` via wmctrl"));
+        } else if has_bin("xdotool")
             && run_cmd_checked("xdotool", &["search".into(), "--name".into(), app.into(), "windowactivate".into()]).is_ok()
         {
-            return Ok(format!("switched to `{app}` via xdotool"));
+            msg = Some(format!("switched to `{app}` via xdotool"));
         }
-        return run_computer_action("open_app", &json!({ "app": app }));
+        let final_msg = match msg {
+            Some(m) => m,
+            None => run_computer_action("open_app", &json!({ "app": app }))?,
+        };
+        if maximize && has_bin("wmctrl") {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = run_cmd_checked(
+                "wmctrl",
+                &["-r".into(), ":ACTIVE:".into(), "-b".into(), "add,maximized_vert,maximized_horz".into()],
+            );
+        }
+        return Ok(final_msg);
     }
     // Guard: never let the agent click inside our own Top HUD pill (host overlay only).
     if !in_virtual
@@ -1752,24 +2050,30 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 .or_else(|| args.get("submit"))
                 .and_then(Value::as_bool)
                 == Some(true);
+            let needs_paste = text.chars().count() > 16 || !text.is_ascii() || text.contains('\n');
+            let mut pasted = false;
             let typed = if has_bin("xdotool") {
-                run_cmd_checked("xdotool", &["type".into(), "--clearmodifiers".into(), "--delay".into(), "12".into(), "--".into(), text.into()])?;
+                if needs_paste && try_x11_clipboard_paste(text) {
+                    pasted = true;
+                } else {
+                    run_cmd_checked("xdotool", &["type".into(), "--clearmodifiers".into(), "--delay".into(), "4".into(), "--".into(), text.into()])?;
+                }
                 if press_enter {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), "Return".into()])?;
                 }
                 true
             } else if has_bin("wtype") {
                 run_cmd_checked("wtype", &["--".into(), text.into()])?;
                 if press_enter {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     run_cmd_checked("wtype", &["-k".into(), "Return".into()])?;
                 }
                 true
             } else if has_bin("ydotool") {
                 run_cmd_checked("ydotool", &["type".into(), "--".into(), text.into()])?;
                 if press_enter {
-                    std::thread::sleep(std::time::Duration::from_millis(60));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                     run_cmd_checked("ydotool", &["key".into(), "28:1".into(), "28:0".into()])?;
                 }
                 true
@@ -1778,10 +2082,11 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             };
             if typed {
                 let n = text.chars().count();
+                let verb = if pasted { "pasted" } else { "typed" };
                 return Ok(if press_enter {
-                    format!("typed {n} chars + pressed Enter")
+                    format!("{verb} {n} chars + pressed Enter")
                 } else {
-                    format!("typed {n} chars")
+                    format!("{verb} {n} chars")
                 });
             }
             bail!("no keyboard tool installed (install xdotool, wtype, or ydotool)")

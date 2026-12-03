@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_WIDTH: u32 = 1920;
 const DEFAULT_HEIGHT: u32 = 1080;
 
+/// Loopback Chrome DevTools Protocol port exposed by Virtual Computer Chrome instances.
+pub const VIRTUAL_CDP_PORT: u16 = 9222;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DesktopMode {
@@ -352,6 +355,9 @@ pub fn launch_browser_in_virtual(display: &str, url: Option<&str>) -> anyhow::Re
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-dev-shm-usage",
+                &format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-allow-origins=*",
             ]);
             if let Some(u) = url {
                 cmd.arg(u);

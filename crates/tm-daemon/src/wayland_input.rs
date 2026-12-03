@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HELPER_SCRIPT: &str = r#"
-import dbus, json, os, sys, time
+import dbus, json, os, shutil, subprocess, sys, time, urllib.parse
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -26,11 +26,12 @@ bus = dbus.SessionBus()
 sender_token = bus.get_unique_name()[1:].replace('.', '_')
 rd = None
 sc = None
+ss = None
 
 TOKEN_PATH = os.environ.get('TM_WAYLAND_TOKEN_PATH', '')
 
 def ensure_portal():
-    global rd, sc
+    global rd, sc, ss
     try:
         bus.start_service_by_name('org.freedesktop.portal.Desktop')
     except Exception:
@@ -42,6 +43,147 @@ def ensure_portal():
     )
     rd = dbus.Interface(portal, 'org.freedesktop.portal.RemoteDesktop')
     sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
+    ss = dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')
+
+def take_portal_screenshot():
+    if ss is None:
+        ensure_portal()
+    loop = GLib.MainLoop()
+    holder = {}
+    def on_resp(response, results):
+        holder['code'] = int(response)
+        holder['uri'] = str(results.get('uri', ''))
+        loop.quit()
+    req_path = ss.Screenshot('', {'interactive': dbus.Boolean(False), 'modal': dbus.Boolean(False)})
+    sig = bus.add_signal_receiver(
+        on_resp,
+        signal_name='Response',
+        dbus_interface='org.freedesktop.portal.Request',
+        path=req_path,
+    )
+    tid = GLib.timeout_add_seconds(6, loop.quit)
+    try:
+        loop.run()
+    finally:
+        GLib.source_remove(tid)
+        sig.remove()
+    if holder.get('code') != 0 or not holder.get('uri'):
+        return {'ok': False, 'error': f"portal screenshot failed: {holder}"}
+    path = urllib.parse.unquote(urllib.parse.urlparse(holder['uri']).path)
+    return {'ok': True, 'path': path}
+
+def get_active_window_rect(app_hint=''):
+    """Query GNOME AT-SPI2 for the active (or matching app) top-level window geometry (~20ms)."""
+    try:
+        import gi
+        gi.require_version('Atspi', '2.0')
+        from gi.repository import Atspi
+        desk = Atspi.get_desktop(0)
+        hint = (app_hint or '').strip().lower()
+        fallback = None
+        for i in range(desk.get_child_count()):
+            app = desk.get_child_at_index(i)
+            aname = (app.get_name() or '').lower()
+            if aname in ('gnome-shell', 'taskmaster-desktop', 'update-notifier', 'ibus-extension-gtk3', 'gjs'):
+                continue
+            for j in range(min(4, app.get_child_count())):
+                win = app.get_child_at_index(j)
+                comp = win.get_component_iface()
+                if not comp:
+                    continue
+                ext = comp.get_extents(Atspi.CoordType.SCREEN)
+                if ext.width < 120 or ext.height < 120:
+                    continue
+                states = [s.value_nick for s in win.get_state_set().get_states()]
+                info = (aname, win.get_name() or '', ext.x, ext.y, ext.width, ext.height)
+                if 'active' in states:
+                    return info
+                if hint and (hint in aname or hint in (win.get_name() or '').lower()):
+                    if fallback is None or (ext.width * ext.height > fallback[4] * fallback[5]):
+                        fallback = info
+        return fallback
+    except Exception:
+        return None
+
+def is_rect_maximized(rect, full_w, full_h):
+    if not rect or not full_w or not full_h:
+        return False
+    _, _, x, y, w, h = rect
+    if x > 14:
+        return False
+    # Account for GNOME fractional scaling (100%, 125%, 150%, 175%, 200%).
+    for scale in (1.0, 1.25, 1.5, 1.75, 2.0):
+        lw = full_w / scale
+        lh = full_h / scale
+        if w >= lw * 0.95 and w <= lw * 1.03 and h >= lh * 0.87:
+            return True
+    return False
+
+def ensure_maximized(app_hint, full_w, full_h):
+    """Idempotently maximize the active window without ever toggling an already-maximized
+    window back into an edged-out floating state (Ubuntu tiling-assistant Super+Up trap)."""
+    rect = get_active_window_rect(app_hint)
+    if rect is not None and is_rect_maximized(rect, full_w, full_h):
+        return f'already maximized ({rect[4]}x{rect[5]})'
+    # Not maximized (or geometry unknown): try Super+Up once, then verify via AT-SPI2.
+    press_evdev_chord(['super', 'up'])
+    time.sleep(0.24)
+    rect2 = get_active_window_rect(app_hint)
+    if rect2 is not None and is_rect_maximized(rect2, full_w, full_h):
+        return f'maximized via Super+Up ({rect2[4]}x{rect2[5]})'
+    # If tiling-assistant snapped to half-screen or missed, use GNOME's Alt+F10 maximize.
+    if rect2 is not None:
+        press_evdev_chord(['alt', 'f10'])
+        time.sleep(0.22)
+        rect3 = get_active_window_rect(app_hint)
+        if rect3 is not None and is_rect_maximized(rect3, full_w, full_h):
+            return f'maximized via Alt+F10 ({rect3[4]}x{rect3[5]})'
+    return 'maximize attempted'
+
+def paste_via_clipboard(text):
+    """Instant clipboard paste for long/Unicode/multiline text (0.06s vs 9.4s key-by-key)."""
+    wl_copy = shutil.which('wl-copy')
+    wl_paste = shutil.which('wl-paste')
+    xclip = shutil.which('xclip')
+    prev = None
+    try:
+        if wl_paste:
+            p = subprocess.run([wl_paste, '--no-newline'], capture_output=True, timeout=0.35)
+            if p.returncode == 0:
+                prev = p.stdout
+        elif xclip:
+            p = subprocess.run([xclip, '-o', '-selection', 'clipboard'], capture_output=True, timeout=0.35)
+            if p.returncode == 0:
+                prev = p.stdout
+    except Exception:
+        prev = None
+
+    copied = False
+    try:
+        if wl_copy:
+            p = subprocess.run([wl_copy], input=text.encode('utf-8'), timeout=0.6)
+            copied = (p.returncode == 0)
+        elif xclip:
+            p = subprocess.run([xclip, '-i', '-selection', 'clipboard'], input=text.encode('utf-8'), timeout=0.6)
+            copied = (p.returncode == 0)
+    except Exception:
+        copied = False
+    if not copied:
+        return False
+
+    time.sleep(0.025)
+    ok = press_evdev_chord(['ctrl', 'v'])
+    time.sleep(0.045)
+    # Restore user's previous clipboard in background best-effort.
+    if prev is not None:
+        try:
+            if wl_copy:
+                subprocess.Popen([wl_copy], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).communicate(prev, timeout=0.3)
+            elif xclip:
+                subprocess.Popen([xclip, '-i', '-selection', 'clipboard'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).communicate(prev, timeout=0.3)
+        except Exception:
+            pass
+    return ok
 
 def call_portal(fn, handle_token, *args, timeout_sec=60):
     loop = GLib.MainLoop()
@@ -281,11 +423,13 @@ def char_to_keysym(ch):
 
 def press_keysym(ks):
     rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(ks), dbus.UInt32(1))
-    time.sleep(0.012)
+    time.sleep(0.005)
     rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(ks), dbus.UInt32(0))
 
 def handle(req):
     cmd = req.get('cmd')
+    if cmd == 'screenshot':
+        return take_portal_screenshot()
     if cmd == 'status':
         return {
             'ok': True,
@@ -342,9 +486,12 @@ def handle(req):
         return {'ok': True, 'result': f'scrolled {steps} via Wayland RemoteDesktop'}
     if cmd == 'type':
         text = str(req.get('text', ''))
+        needs_paste = len(text) > 16 or ('\n' in text) or any(ord(c) > 126 for c in text)
+        if needs_paste and paste_via_clipboard(text):
+            return {'ok': True, 'result': f'pasted {len(text)} chars via clipboard (Wayland)'}
         for ch in text:
             press_keysym(char_to_keysym(ch))
-            time.sleep(0.007)
+            time.sleep(0.004)
         return {'ok': True, 'result': f'typed {len(text)} chars via Wayland RemoteDesktop'}
     if cmd == 'press':
         chord = str(req.get('key', ''))
@@ -382,17 +529,19 @@ def handle(req):
         maximize = bool(req.get('maximize', True))
         # Press Windows/Super key to open GNOME Activities Overview, type app name, press Enter.
         press_evdev_chord(['super'])
-        time.sleep(0.30)
+        time.sleep(0.28)
         for ch in app:
             press_keysym(char_to_keysym(ch))
-            time.sleep(0.008)
-        time.sleep(0.25)
+            time.sleep(0.005)
+        time.sleep(0.22)
         press_evdev_chord(['return'])
-        time.sleep(0.45)
+        time.sleep(0.58)
+        max_note = 'skipped'
         if maximize:
-            press_evdev_chord(['super', 'up'])
-            time.sleep(0.15)
-        return {'ok': True, 'result': f'switched to `{app}` via Super launcher (maximize={maximize})'}
+            full_w = sw or stream_w or 1920
+            full_h = sh or stream_h or 1080
+            max_note = ensure_maximized(app, full_w, full_h)
+        return {'ok': True, 'result': f'switched to `{app}` via Super launcher ({max_note})'}
     return {'ok': False, 'error': f'unknown command `{cmd}`'}
 
 for line in sys.stdin:
@@ -537,6 +686,28 @@ pub fn connect() -> Result<WaylandInputStatus> {
 
 pub fn is_connected() -> bool {
     status().connected
+}
+
+/// Capture a Wayland screenshot via the already-warm D-Bus `org.freedesktop.portal.Screenshot`
+/// connection (eliminates ~350ms Python + D-Bus cold start on every capture).
+pub fn capture_portal_screenshot() -> Result<Vec<u8>> {
+    let resp = send_req(json!({ "cmd": "screenshot" }))?;
+    if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        let msg = resp
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("portal screenshot failed");
+        bail!("{msg}");
+    }
+    let path = resp
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("portal screenshot returned empty path")?;
+    let bytes = std::fs::read(path).with_context(|| format!("could not read portal screenshot `{path}`"))?;
+    let _ = std::fs::remove_file(path);
+    Ok(bytes)
 }
 
 pub fn execute(action: &str, args: &Value) -> Result<String> {

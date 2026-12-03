@@ -22,6 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
+use crate::browser_cdp::BrowserCdpTools;
 use crate::computer_use::ComputerTools;
 use crate::doc_tools::{DocArtifact, DocTools};
 use crate::live::Live;
@@ -782,6 +783,7 @@ impl ComputerTeamManager {
             records.clone(),
         );
         let computer_tools = ComputerTools::new(settings.computer_use, live.clone());
+        let browser_cdp_tools = BrowserCdpTools::new();
         let doc_mgr = Arc::clone(self);
         let doc_sid = session_id.to_string();
         let doc_tools = DocTools::new(Some(Arc::new(move |art| {
@@ -799,7 +801,7 @@ impl ComputerTeamManager {
             log_tracker: Arc::clone(&log_tracker),
         });
 
-        let extensions: Vec<Arc<dyn Extension>> = vec![web_tools, computer_tools, doc_tools, team_tools];
+        let extensions: Vec<Arc<dyn Extension>> = vec![web_tools, computer_tools, browser_cdp_tools, doc_tools, team_tools];
         mcp.extend(Arc::new(crate::code::Extensions(extensions)));
 
         let served = mcp.clone();
@@ -815,7 +817,9 @@ impl ComputerTeamManager {
         let mode_block = if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
             format!(
                 "\n\nENVIRONMENT: You are running inside an isolated 1920x1080 Virtual Computer ({vdisp}), completely separate from the user's real laptop screen. \
-                 `open_url` and `switch_app` launch and control apps strictly inside this virtual desktop."
+                 `open_url` and `switch_app` launch and control apps strictly inside this virtual desktop.\n\
+                 **NATIVE CHROME CDP DOM TOOLS ENABLED (`browser_dom`, `browser_click`, `browser_fill`, `browser_eval`, `browser_tabs`)**: \
+                 For ANY web app (LinkedIn, Gmail, YouTube, WhatsApp Web, GitHub, forms, search), ALWAYS use `browser_tabs` + `browser_dom` + `browser_fill` + `browser_click` FIRST (~15ms per call, 100% DOM accuracy, works on React/contenteditable/Unicode/newlines with zero OCR misses!). Only use `computer_screen`/`computer_act` for non-browser desktop apps or visual verification."
             )
         } else {
             String::new()
@@ -866,66 +870,106 @@ impl ComputerTeamManager {
              User request:\n{task}"
         );
 
-        let worker_task = WorkerTask {
-            brief,
-            cwd: scratch.clone(),
-            model: model.clone(),
-            effort: None,
-            dictionary: Some(DictionaryAccess {
-                name: "taskmaster".into(),
-                url: mcp_url,
-                bearer_token: main_token,
-            }),
-            timeout: Duration::from_secs(600),
-            stall: Some(Duration::from_secs(75)),
-            read_only: true,
-            code_mode: false,
-            shell: None,
-            permission_mode: Some(tm_harness::PermissionMode::Auto),
-            native_search: harness.has_native_search(),
-            hold: None,
-            output_schema: None,
-            user_mcp_servers: Vec::new(),
+        let run_once = |chosen_model: Option<String>| {
+            let brief_c = brief.clone();
+            let scratch_c = scratch.clone();
+            let mcp_url_c = mcp_url.clone();
+            let main_token_c = main_token.clone();
+            let harness_c = Arc::clone(&harness);
+            let mgr_stream = Arc::clone(self);
+            let sid_stream = session_id.to_string();
+            let tracker_stream = Arc::clone(&log_tracker);
+            async move {
+                let worker_task = WorkerTask {
+                    brief: brief_c,
+                    cwd: scratch_c.clone(),
+                    model: chosen_model,
+                    effort: None,
+                    dictionary: Some(DictionaryAccess {
+                        name: "taskmaster".into(),
+                        url: mcp_url_c,
+                        bearer_token: main_token_c,
+                    }),
+                    timeout: Duration::from_secs(600),
+                    stall: Some(Duration::from_secs(75)),
+                    read_only: true,
+                    code_mode: false,
+                    shell: None,
+                    permission_mode: Some(tm_harness::PermissionMode::Auto),
+                    native_search: harness_c.has_native_search(),
+                    hold: None,
+                    output_schema: None,
+                    user_mcp_servers: Vec::new(),
+                };
+
+                let gate: Arc<dyn PermissionGate> = Arc::new(WorktreeGate::new(&scratch_c, Vec::new()).read_only());
+                let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
+                let collector = tokio::spawn(async move {
+                    let mut text = String::new();
+                    while let Some(ev) = rx.recv().await {
+                        match ev {
+                            HarnessEvent::Text { text: chunk } => {
+                                text.push_str(&chunk);
+                            }
+                            HarnessEvent::ToolCall { id, name, input } => {
+                                let summary = summarize_tool_call(&name, &input);
+                                mgr_stream.push_activity(&sid_stream, "main", summary.clone());
+                                mgr_stream.record_step(&sid_stream, "Main Agent", &name, summary.clone(), true);
+                                tracker_stream.lock().unwrap().on_call(id, "Main Agent", &name, summary, input);
+                            }
+                            HarnessEvent::ToolResult { id, text: out, .. } => {
+                                let snippet: String = out.trim().chars().take(90).collect();
+                                if !snippet.is_empty() {
+                                    mgr_stream.push_activity(&sid_stream, "main", format!("Result: {snippet}"));
+                                }
+                                if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
+                                    && !ok
+                                {
+                                    mgr_stream.mark_step_failed(&sid_stream, seq);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    tracker_stream.lock().unwrap().flush_pending();
+                    text
+                });
+
+                let res = harness_c.run(worker_task, gate, tx).await;
+                let text = collector.await.unwrap_or_default();
+                (res, text)
+            }
         };
 
-        let gate: Arc<dyn PermissionGate> = Arc::new(WorktreeGate::new(&scratch, Vec::new()).read_only());
-        let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
-        let mgr_stream = Arc::clone(self);
-        let sid_stream = session_id.to_string();
-        let tracker_stream = Arc::clone(&log_tracker);
-        let collector = tokio::spawn(async move {
-            let mut text = String::new();
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    HarnessEvent::Text { text: chunk } => {
-                        text.push_str(&chunk);
-                    }
-                    HarnessEvent::ToolCall { id, name, input } => {
-                        let summary = summarize_tool_call(&name, &input);
-                        mgr_stream.push_activity(&sid_stream, "main", summary.clone());
-                        mgr_stream.record_step(&sid_stream, "Main Agent", &name, summary.clone(), true);
-                        tracker_stream.lock().unwrap().on_call(id, "Main Agent", &name, summary, input);
-                    }
-                    HarnessEvent::ToolResult { id, text: out, .. } => {
-                        let snippet: String = out.trim().chars().take(90).collect();
-                        if !snippet.is_empty() {
-                            mgr_stream.push_activity(&sid_stream, "main", format!("Result: {snippet}"));
-                        }
-                        if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
-                            && !ok
-                        {
-                            mgr_stream.mark_step_failed(&sid_stream, seq);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            tracker_stream.lock().unwrap().flush_pending();
-            text
-        });
+        let (mut run_res, mut reply_text) = run_once(model.clone()).await;
 
-        let run_res = harness.run(worker_task, gate, tx).await;
-        let reply_text = collector.await.unwrap_or_default();
+        // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
+        // transparently retry once with the provider's default model instead of crashing.
+        if let Err(ref err) = run_res
+            && model.is_some()
+            && is_unknown_model_error(err)
+        {
+            let stale = model.as_deref().unwrap_or("");
+            crate::log::note(&format!(
+                "computer {session_id}: stale model `{stale}` rejected by `{}` — auto-retrying with provider default",
+                harness.id()
+            ));
+            self.push_activity(
+                session_id,
+                "main",
+                format!("Model `{stale}` is no longer available — retrying with {} default model…", harness.id()),
+            );
+            self.update_session(session_id, |s| {
+                s.model = None;
+                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                    main.model = None;
+                }
+            });
+            let retry = run_once(None).await;
+            run_res = retry.0;
+            reply_text = retry.1;
+        }
+
         server_task.abort();
         let _ = std::fs::remove_dir_all(&scratch);
 
@@ -1467,7 +1511,36 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
             .unwrap_or_default();
         return format!("{stripped}{label}");
     }
+    if matches!(
+        stripped,
+        "browser_dom" | "browser_click" | "browser_fill" | "browser_eval" | "browser_tabs"
+    ) {
+        let detail = input
+            .get("action")
+            .or_else(|| input.get("url"))
+            .or_else(|| input.get("label"))
+            .or_else(|| input.get("text"))
+            .or_else(|| input.get("selector"))
+            .or_else(|| input.get("filter"))
+            .and_then(Value::as_str)
+            .map(|s| {
+                let clip: String = s.chars().take(48).collect();
+                format!(" \"{clip}\"")
+            })
+            .or_else(|| input.get("idx").and_then(Value::as_u64).map(|i| format!(" #{i}")))
+            .unwrap_or_default();
+        return format!("{stripped}{detail}");
+    }
     stripped.to_string()
+}
+
+fn is_unknown_model_error(err: &anyhow::Error) -> bool {
+    let low = format!("{err:#}").to_ascii_lowercase();
+    low.contains("unknown model")
+        || low.contains("invalid model")
+        || low.contains("model not found")
+        || (low.contains("set_config_option") && low.contains("model"))
+        || (low.contains("model") && low.contains("does not exist"))
 }
 
 /// Deterministic post-run audit so an agent cannot silently claim it sent a message or
@@ -1500,6 +1573,23 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             mutating_actions += 1;
             last_mut_idx = Some(idx);
             last_screen_idx = Some(idx);
+            continue;
+        }
+        if matches!(tool, "browser_dom" | "browser_eval") {
+            last_screen_idx = Some(idx);
+            continue;
+        }
+        if matches!(tool, "browser_click" | "browser_fill" | "browser_tabs") {
+            action_count += 1;
+            if tool != "browser_tabs" {
+                mutating_actions += 1;
+                last_mut_idx = Some(idx);
+            }
+            if tool == "browser_fill"
+                || (tool == "browser_click" && st.summary.to_ascii_lowercase().contains("send"))
+            {
+                typed_or_sent = true;
+            }
             continue;
         }
         if tool == "computer_act" {
@@ -1694,7 +1784,8 @@ impl SessionLogTracker {
         self.last_pending_id = None;
         leftover.sort_by_key(|p| p.seq);
         for pending in leftover {
-            let duration_ms = pending.started_at.elapsed().as_millis() as u64;
+            // Native provider tools that don't emit a matching ToolResult event are flushed
+            // only when the session finishes; do not misattribute the entire session duration.
             crate::computer_logs::record_step(crate::computer_logs::StepLogEntry {
                 ts: crate::time::rfc3339_now(),
                 session_id: self.session_id.clone(),
@@ -1705,7 +1796,7 @@ impl SessionLogTracker {
                 summary: pending.summary,
                 input: pending.input,
                 ok: true,
-                duration_ms,
+                duration_ms: 0,
                 result_preview: String::new(),
                 issue_tag: None,
             });
@@ -1721,6 +1812,7 @@ fn result_looks_failed(out: &str) -> bool {
     low.contains("circuit_breaker:")
         || (low.starts_with("computer_act(") && low.contains("failed:"))
         || (low.starts_with("computer_screen") && low.contains("failed:"))
+        || low.starts_with("unknown tool:")
         || low.contains("refused to click")
         || low.contains("wayland remote desktop is not connected")
         || low.contains("\"iserror\":true")

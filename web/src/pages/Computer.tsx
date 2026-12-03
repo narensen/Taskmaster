@@ -291,18 +291,27 @@ export function Computer() {
     return () => window.clearInterval(timer);
   }, [activeSession?.id, activeSession?.status]);
 
+  const lastMonitorHash = useRef<string | undefined>(undefined);
+
   // Live silent virtual monitor stream (only in Virtual Computer mode while drawer is open;
-  // scrot on DISPLAY=:99 has zero GNOME flash and never touches the user's host display).
+  // compact downscaled JPEG with md5 frame-hash skip avoids multi-MB PNG redraws).
   useEffect(() => {
     if (!isVirtual || !drawerOpen || !liveFeed || !caps?.enabled) return;
     let busy = false;
-    const intervalMs = inSandbox ? 950 : 2200;
+    const intervalMs = inSandbox ? 900 : 2000;
     const tick = () => {
       if (busy || document.hidden) return;
       busy = true;
       void api
-        .computerScreen()
-        .then(setScreen, () => {})
+        .computerScreen({ compact: true, since_hash: lastMonitorHash.current })
+        .then((res) => {
+          if (res.hash) lastMonitorHash.current = res.hash;
+          if (!res.unchanged && res.data) {
+            setScreen({ mime: res.mime, data: res.data, info: res.info });
+          } else if (res.info) {
+            setScreen((prev) => (prev ? { ...prev, info: res.info } : prev));
+          }
+        }, () => {})
         .finally(() => {
           busy = false;
         });
@@ -366,7 +375,12 @@ export function Computer() {
           "Virtual Computer booted",
           `${updated.virtual_desktop.display ?? "Xvfb"} · separate from your laptop screen`,
         );
-        void api.computerScreen().then(setScreen, () => {});
+        void api
+          .computerScreen({ compact: true })
+          .then((res) => {
+            if (res.hash) lastMonitorHash.current = res.hash;
+            if (res.data) setScreen({ mime: res.mime, data: res.data, info: res.info });
+          }, () => {});
       } else {
         toast("Switched to My Screen", "Controlling your host desktop");
       }
@@ -450,8 +464,9 @@ export function Computer() {
     setCapturing(true);
     setError(null);
     try {
-      const shot = await api.computerScreen();
-      setScreen(shot);
+      const shot = await api.computerScreen({ compact: isVirtual });
+      if (shot.hash) lastMonitorHash.current = shot.hash;
+      if (shot.data) setScreen({ mime: shot.mime, data: shot.data, info: shot.info });
       if (openDrawer) toggleDrawer(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

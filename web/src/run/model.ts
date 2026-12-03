@@ -142,8 +142,56 @@ const CALL_KINDS = new Set<string>(["start", "text", "thought", "tool_call", "co
 const EDIT_TOOL_RE = /edit|write|patch|strreplace|apply_patch|create_file|replace/i;
 const RUN_TOOL_RE = /bash|shell|command|exec|terminal|run_code/i;
 const SEARCH_TOOL_RE = /search|grep|find|rg\b|glob/i;
-const LOOK_TOOL_RE = /browser|preview|screenshot|navigate/i;
+const COMPUTER_TOOL_RE = /(?:^|__|:)(?:computer_(?:screen|act)|browser_(?:tabs|dom|click|fill|eval))$/i;
+const LOOK_TOOL_RE = /browser|preview|screenshot|navigate|computer_screen|computer_act/i;
 const READ_TOOL_RE = /read|cat\b|open|view|list/i;
+
+export function isComputerOrBrowserTool(name: string): boolean {
+  return COMPUTER_TOOL_RE.test(name.trim());
+}
+
+export function computerToolTarget(name: string, input: unknown): string | null {
+  if (!input || typeof input !== "object") return null;
+  const obj = input as Record<string, unknown>;
+  const n = name.toLowerCase();
+  const str = (k: string) => (typeof obj[k] === "string" ? (obj[k] as string).trim() : "");
+  if (n.endsWith("computer_screen")) {
+    const mode = str("detail");
+    return mode ? `detail=${mode}` : "virtual/host display";
+  }
+  if (n.endsWith("computer_act")) {
+    const action = str("action");
+    if (!action) return null;
+    const text = str("text");
+    const url = str("url");
+    const app = str("app") || str("title");
+    const key = str("key");
+    if (text) return `${action} "${text.slice(0, 42)}"`;
+    if (url) return `${action} ${url.slice(0, 56)}`;
+    if (app) return `${action} ${app.slice(0, 42)}`;
+    if (key) return `${action} ${key}`;
+    if (typeof obj.x === "number" && typeof obj.y === "number") return `${action} (${obj.x}, ${obj.y})`;
+    return action;
+  }
+  if (n.endsWith("browser_tabs")) {
+    const action = str("action") || "list";
+    const url = str("url");
+    return url ? `${action} ${url.slice(0, 56)}` : action;
+  }
+  if (n.endsWith("browser_click")) {
+    const text = str("text");
+    const sel = str("selector");
+    return text ? `"${text.slice(0, 42)}"` : sel || (typeof obj.index === "number" ? `#${obj.index}` : null);
+  }
+  if (n.endsWith("browser_fill")) {
+    const val = str("value");
+    const sel = str("selector") || (typeof obj.index === "number" ? `#${obj.index}` : "");
+    return val ? `${sel} <- "${val.slice(0, 28)}"`.trim() : sel || null;
+  }
+  if (n.endsWith("browser_dom")) return str("selector") || "DOM interactive tree";
+  if (n.endsWith("browser_eval")) return "JS eval";
+  return null;
+}
 
 function shortName(path: string): string {
   const parts = path.split("/").filter(Boolean);
@@ -175,11 +223,19 @@ function extractGlimpse(text: string, max = 180): string | null {
   return collapsed.length > max ? `${collapsed.slice(0, max - 1).trimEnd()}…` : collapsed;
 }
 
-function toolHeadline(item: ToolItem): string {
+export function toolHeadline(item: ToolItem): string {
   const target = (item.target ?? "").trim();
   const firstToken = target.split(/\s+/)[0] ?? "";
   const isPath = firstToken && looksLikePath(firstToken);
   const name = item.name;
+  const lower = name.toLowerCase();
+  if (lower.endsWith("computer_screen")) return target ? `Screen (${target.slice(0, 40)})` : "Viewing desktop screen";
+  if (lower.endsWith("computer_act")) return target ? `Desktop ${target.slice(0, 58)}` : "Desktop action";
+  if (lower.endsWith("browser_tabs")) return target ? `Browser tab ${target.slice(0, 54)}` : "Listing browser tabs";
+  if (lower.endsWith("browser_dom")) return target ? `DOM ${target.slice(0, 54)}` : "Inspecting browser DOM";
+  if (lower.endsWith("browser_click")) return target ? `Browser click ${target.slice(0, 52)}` : "Clicking element";
+  if (lower.endsWith("browser_fill")) return target ? `Browser fill ${target.slice(0, 52)}` : "Filling input";
+  if (lower.endsWith("browser_eval")) return "Evaluating browser script";
   if (EDIT_TOOL_RE.test(name)) return isPath ? `Editing ${shortName(firstToken)}` : target ? `Editing ${target.slice(0, 64)}` : "Editing files";
   if (RUN_TOOL_RE.test(name)) return target ? `Running ${target.slice(0, 68)}` : "Running command";
   if (SEARCH_TOOL_RE.test(name)) return target ? `Searching ${target.slice(0, 64)}` : "Searching codebase";
@@ -454,9 +510,12 @@ export class SurfaceBuilder {
           if (last?.t === "thought") replace(call, last, { text: last.text + (e.text ?? "") });
           else call.items.push({ t: "thought", text: e.text ?? "", at: e.at });
           break;
-        case "tool_call":
-          call.items.push({ t: "tool", id: e.id, name: e.name ?? "tool", target: e.target ?? null, input: e.input, at: e.at });
+        case "tool_call": {
+          const toolName = e.name ?? "tool";
+          const target = e.target ?? (isComputerOrBrowserTool(toolName) ? computerToolTarget(toolName, e.input) : null);
+          call.items.push({ t: "tool", id: e.id, name: toolName, target, input: e.input, at: e.at });
           break;
+        }
         case "command":
           call.items.push({ t: "tool", name: "command", target: e.command ?? null, at: e.at });
           break;

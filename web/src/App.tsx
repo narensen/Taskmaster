@@ -611,15 +611,28 @@ function useRuns(signedIn: boolean) {
     [signedIn],
   );
 
+  const hasActive = useMemo(() => data.some((r) => r.active), [data]);
+
   useEffect(() => {
     seqRef.current = undefined;
     void fetchRuns(true);
+  }, [signedIn, fetchRuns]);
+
+  useEffect(() => {
     if (!signedIn) return;
+    const intervalMs = hasActive ? 2500 : 10000;
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void fetchRuns(false);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [signedIn, fetchRuns]);
+    }, intervalMs);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void fetchRuns(false);
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [signedIn, hasActive, fetchRuns]);
 
   const reload = useCallback(() => fetchRuns(true), [fetchRuns]);
   // A8: flags live on the daemon. A toggle reloads the list, and this browser's flags from

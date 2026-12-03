@@ -31,6 +31,7 @@ const VERB: [RegExp, string, "read" | "edit" | "run" | "search" | "look"][] = [
   [/edit|write|patch|strreplace|apply_patch|create_file|replace/, "Edit", "edit"],
   [/bash|shell|command|exec|terminal|run_code/, "Run", "run"],
   [/search|grep|find|rg\b|glob/, "Search", "search"],
+  [/computer_screen|computer_act|browser_(?:tabs|dom|click|fill|eval)/, "Desktop", "look"],
   [/browser|preview|screenshot|navigate/, "Look", "look"],
   [/read|cat\b|open|view|list/, "Read", "read"],
 ];

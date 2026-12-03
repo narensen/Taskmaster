@@ -1568,8 +1568,12 @@ export const api = {
       "/api/computer/wayland/connect",
       {},
     ),
-  computerScreen: () =>
-    call<{ mime: string; data: string; info: string }>("POST", "/api/computer/screen", {}),
+  computerScreen: (opts?: { compact?: boolean; since_hash?: string }) =>
+    call<{ mime: string; data?: string; info: string; hash?: string; unchanged?: boolean }>(
+      "POST",
+      "/api/computer/screen",
+      opts ?? {},
+    ),
   computerAct: (body: Record<string, unknown>) =>
     call<{
       ok: boolean;

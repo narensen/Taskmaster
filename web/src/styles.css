@@ -13116,3 +13116,111 @@ a.flow-top-perm:hover {
   padding: 2px 0;
   text-align: left;
 }
+
+/* 10. RunView embedded Computer panel */
+.rcp-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 12px;
+  padding: 12px;
+  overflow: auto;
+}
+.rcp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rcp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  min-width: 0;
+}
+.rcp-title span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rcp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.rcp-screen {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  overflow: hidden;
+}
+.rcp-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  object-fit: contain;
+}
+.rcp-empty {
+  padding: 28px 16px;
+  text-align: center;
+  line-height: 1.5;
+}
+.rcp-caption {
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rcp-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rcp-feed-head {
+  font-weight: 500;
+}
+.rcp-feed-empty {
+  margin: 0;
+}
+.rcp-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+.rcp-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.rcp-row:last-child {
+  border-bottom: 0;
+}
+.rcp-agent {
+  color: var(--muted);
+  flex: none;
+  font-weight: 500;
+}
+.rcp-label {
+  color: var(--ink-2);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rcp-denied {
+  color: var(--bad);
+  font-size: 11px;
+  flex: none;
+}

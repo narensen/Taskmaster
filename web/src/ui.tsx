@@ -149,7 +149,14 @@ export function useLoad<T>(load: () => Promise<T>, deps: unknown[], every?: numb
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void reload();
     }, every);
-    return () => window.clearInterval(timer);
+    const onVis = () => {
+      if (document.visibilityState === "visible") void reload();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 

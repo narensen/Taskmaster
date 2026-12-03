@@ -2,10 +2,13 @@
 
 import { GitBranch } from "lucide-react";
 import { api } from "../api";
+import { useSettings } from "../query";
 import { useLoad } from "../ui";
 
 export function GitChip() {
-  const git = useLoad(api.git, [], 8000);
+  const settings = useSettings();
+  const project = settings.data?.project ?? "";
+  const git = useLoad(api.git, [project], 8000);
   const data = git.data;
   if (!data?.repo) return null;
   const label = data.detached || !data.branch ? "detached" : data.branch;

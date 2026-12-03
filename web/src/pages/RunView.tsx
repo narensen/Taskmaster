@@ -36,16 +36,19 @@ import { RsiPrompt } from "../components/RsiPrompt";
 import { BrowserTab, TerminalTab } from "../run/Tabs";
 import { useToolApprovals } from "../run/ToolApprovals";
 import { WebSources } from "../run/WebSources";
+import { RunComputerPanel } from "../run/RunComputerPanel";
+import { isComputerOrBrowserTool } from "../run/model";
 import { morphName } from "./Gallery";
 
 type Lens = "mission" | "stream" | "review" | "telemetry";
 type StreamFilter = "all" | "active" | "edits" | "issues";
 
-const PANELS = ["files", "diff", "preview", "terminal"] as const;
+const PANELS = ["files", "diff", "preview", "computer", "terminal"] as const;
 const TAB_LABEL: Record<(typeof PANELS)[number], string> = {
   files: "Files",
   diff: "Diff",
   preview: "Preview",
+  computer: "Computer",
   terminal: "Terminal",
 };
 
@@ -353,6 +356,14 @@ export function RunView({ id }: { id: string }) {
     if (streamFilter === "issues") return list.filter((s) => s.state === "failed" || !!s.summary.error || s.id === "master");
     return list;
   }, [list, streamFilter]);
+  const hasComputerTools = useMemo(
+    () => list.some((s) => s.calls.some((c) => c.items.some((i) => i.t === "tool" && isComputerOrBrowserTool(i.name)))),
+    [list],
+  );
+  const visiblePanels = useMemo(
+    () => (Boolean(detail?.computer_use) || hasComputerTools ? PANELS : PANELS.filter((t) => t !== "computer")),
+    [detail?.computer_use, hasComputerTools],
+  );
   const activeWorkers = useMemo<ActiveWorkerItem[]>(
     () =>
       list
@@ -829,7 +840,7 @@ export function RunView({ id }: { id: string }) {
   const panel = (
     <div className="panel" data-testid="right-panel">
       <div className="panel-tabs" role="tablist">
-        {PANELS.map((t) => (
+        {visiblePanels.map((t) => (
           <div key={t} className={`panel-tab ${t === tab ? "on" : ""}`} role="tab" aria-selected={t === tab}>
             <button type="button" className="panel-tab-name" onClick={() => setTab(t)}>
               {TAB_LABEL[t]}
@@ -861,6 +872,7 @@ export function RunView({ id }: { id: string }) {
             />
           </div>
         )}
+        {panelReady && tab === "computer" && <RunComputerPanel active={detail.active} surfaces={list} />}
         {panelReady && tab === "terminal" && <TerminalTab run={id} entries={entries} project={settings.data?.project ?? ""} onRan={() => void data.catchUp()} />}
       </div>
     </div>
@@ -935,9 +947,15 @@ export function RunView({ id }: { id: string }) {
             </span>
           )}
           {detail.computer_use && (
-            <Link to="/computer" className="flow-top-perm" data-testid="run-computer" title="Coding agents in this run can use Computer & Virtual Chrome CDP tools">
+            <button
+              type="button"
+              className="flow-top-perm"
+              data-testid="run-computer"
+              title="Open Computer & Virtual Browser view for this run"
+              onClick={() => openTab("computer")}
+            >
               <Monitor size={12} strokeWidth={1.8} aria-hidden /> Computer
-            </Link>
+            </button>
           )}
         </div>
         <div className="flow-top-actions">

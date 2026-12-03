@@ -2109,6 +2109,7 @@ pub async fn settings(State(app): State<Arc<App>>) -> Reply {
         "roles": crate::settings::Settings::saved_roles(&app.project()),
         "models": role_defaults.models,
         "checker": { "enabled": role_defaults.checker.enabled },
+        "computer_use": role_defaults.computer_use || crate::computer_use::computer_use_env_enabled(),
         "code_mode": { "enabled": role_defaults.code_mode.enabled },
         "sandbox": {
             "shell": role_defaults.sandbox.shell,

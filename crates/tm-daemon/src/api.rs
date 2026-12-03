@@ -216,6 +216,8 @@ pub struct ServerOptions {
     pub push: Option<PathBuf>,
     /// Force offline mode for every run started by this server (`--offline` / `TASKMASTER_OFFLINE=1`).
     pub offline: bool,
+    /// Enable automatic headless browser verification & web-entry checks (`Config::browser`).
+    pub browser: bool,
 }
 
 impl ServerOptions {
@@ -239,6 +241,7 @@ impl ServerOptions {
             holder: None,
             push: None,
             offline: false,
+            browser: true,
         }
     }
 }
@@ -340,6 +343,8 @@ pub(crate) struct App {
     network: Mutex<Option<(SocketAddr, tokio::task::JoinHandle<()>)>>,
     /// Force offline mode on runs started by this server.
     offline: bool,
+    /// Automatic headless browser verification & web-entry checks.
+    browser: bool,
     /// Standalone Computer Team sessions (Main Agent + specialist subagents).
     pub(crate) computer_team: Arc<crate::computer_team::ComputerTeamManager>,
 }
@@ -449,6 +454,7 @@ impl Server {
             router: std::sync::OnceLock::new(),
             network: Mutex::new(None),
             offline: options.offline,
+            browser: options.browser,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
         });
         app.close_interrupted_reviews();
@@ -1149,6 +1155,7 @@ impl App {
         config.warm_idle = std::time::Duration::from_secs(saved.agents.warm_idle_secs);
         config.effort_routing = crate::settings::effective_effort_routing(saved.agents.effort_routing);
         config.offline = self.offline || crate::settings::offline_env_enabled();
+        config.browser = self.browser;
         config.brownfield_scout = saved.scout.enabled;
         config.brownfield_scout_min_files = saved.scout.min_files;
         let policy = crate::policy::Policy::load(&self.project());
@@ -1181,6 +1188,7 @@ impl App {
             config.merge = false;
         }
         config.permission_mode = request.permission_mode;
+        config.computer_use = request.computer_use;
         config.master_answers = crate::settings::Settings::load(&self.project()).map(|s| s.approvals.master_answers).unwrap_or(false);
         config.holder = self.holder.clone();
         config.dictionary = Some(self.dictionary().clone());
@@ -1619,6 +1627,8 @@ struct NewRun {
     goal: Option<String>,
     /// Maximum goal verification attempts / turns (default 5, capped at 20).
     goal_max_turns: Option<u32>,
+    /// Allow coding agents in this run to access Computer & Virtual Chrome CDP tools.
+    computer_use: Option<bool>,
 }
 
 /// The run mode a request names. A missing one is `auto`.
@@ -1720,6 +1730,7 @@ async fn create_run(State(app): State<Arc<App>>, Json(body): Json<NewRun>) -> Re
         goal: goal.clone(),
         hold: false,
         race: None,
+        computer_use: body.computer_use,
     };
     let decision = if body.yes { Decision::Approve } else { Decision::Continue };
     app.records().save_request(&id, &request)?;
@@ -1742,6 +1753,12 @@ async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> 
     view["race"] = json!(request.race);
     view["roles"] = json!(request.roles);
     view["models"] = json!(request.models);
+    let saved_computer = crate::settings::Settings::load(&app.project())
+        .map(|s| s.computer_use)
+        .unwrap_or(false);
+    view["computer_use"] = json!(
+        request.computer_use.unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
+    );
     ok(view)
 }
 
@@ -2306,6 +2323,8 @@ struct NewProject {
     goal_max_turns: Option<u32>,
     /// Open the new project in this daemon. Defaults to true when a prompt or plan is sent.
     switch: Option<bool>,
+    /// Allow coding agents in this run to access Computer & Virtual Chrome CDP tools.
+    computer_use: Option<bool>,
 }
 
 fn workspace_child(workspace: &std::path::Path, name: &str) -> Result<PathBuf, ApiError> {
@@ -2421,6 +2440,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
         goal: goal.clone(),
         hold: false,
         race: None,
+        computer_use: body.computer_use,
     };
     let decision = if body.yes { Decision::Approve } else { Decision::Continue };
     app.records().save_request(&id, &request)?;

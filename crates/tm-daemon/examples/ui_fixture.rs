@@ -181,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
     println!("code {}", auth.code());
     let mut options = ServerOptions::new(&project, ([127, 0, 0, 1], port).into(), auth);
     options.web = web;
+    options.browser = false;
     // A harmless dev server for the live preview: a static file server on the given port.
     options.preview_command = std::env::var("FIXTURE_PREVIEW").unwrap_or_else(|_| "python3 -m http.server {port} --bind 127.0.0.1".into());
     let (cart, reviews) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));

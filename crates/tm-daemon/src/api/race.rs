@@ -93,6 +93,7 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
                 goal: None,
                 hold: true,
                 race: Some(id.clone()),
+                computer_use: None,
             },
         ));
     }

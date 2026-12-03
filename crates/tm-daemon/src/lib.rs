@@ -353,6 +353,9 @@ pub struct RunRequest {
     /// O5: the race this run is one entrant of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub race: Option<String>,
+    /// Optional per-run override allowing coding agents to use Computer & Virtual Chrome CDP tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<bool>,
 }
 
 /// Optional model names passed through to the harness. The harness id is the default.
@@ -471,6 +474,9 @@ pub struct Config {
     pub brownfield_scout: bool,
     /// Minimum tracked source files required before the brownfield scout runs (default 25).
     pub brownfield_scout_min_files: usize,
+    /// Optional per-run override allowing coding agents to access Computer & Virtual Chrome CDP tools
+    /// (`None` inherits `settings.computer_use`).
+    pub computer_use: Option<bool>,
 }
 
 /// How an active run should stop when cancelled.
@@ -558,6 +564,7 @@ impl Config {
             offline: false,
             brownfield_scout: true,
             brownfield_scout_min_files: crate::scout::DEFAULT_MIN_FILES,
+            computer_use: None,
         }
     }
 }

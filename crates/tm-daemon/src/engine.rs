@@ -576,6 +576,9 @@ struct Driver {
     started_mono: Instant,
     /// Cached mutation-gate verdicts keyed by `(contract hash, target hash, command)`.
     mutation_cache: BTreeMap<String, crate::gates::MutationVerdict>,
+    /// Whether coding agents in this run may use Computer & Virtual Chrome CDP tools to set up
+    /// local services, dashboards, auth, or desktop dependencies while coding.
+    computer_use_enabled: bool,
     /// Ephemeral brownfield scope extracted by the threshold-gated `-low` scout (tb18 #7).
     brownfield_scope: Option<crate::scout::BrownfieldScope>,
     /// Deterministically hydrated planner prompt section built from `brownfield_scope` + `.flow`.
@@ -810,8 +813,13 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         harnesses.master.clone(),
         config.models.master.clone(),
     );
-    // Opt-in local computer use (`computer_screen`, `computer_act`).
-    let computer_tools = crate::computer_use::ComputerTools::new(loaded_settings.computer_use, live.clone());
+    // Local computer use (`computer_screen`, `computer_act`) + Virtual Chrome CDP DOM bridge
+    // (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_eval`) so coding
+    // runs can set up local services, dashboards, or desktop dependencies while coding.
+    let computer_enabled =
+        config.computer_use.unwrap_or(loaded_settings.computer_use) || crate::computer_use::computer_use_env_enabled();
+    let computer_tools = crate::computer_use::ComputerTools::new(computer_enabled, live.clone());
+    let browser_cdp_tools = crate::browser_cdp::BrowserCdpTools::for_coding_run(computer_enabled);
     // Schema-enforced `submit_plan` MCP tool for the planner.
     let plan_tools = crate::plan_tools::PlanTools::new();
     let mut extensions: Vec<Arc<dyn tm_dictionary::Extension>> = Vec::new();
@@ -827,6 +835,9 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     extensions.push(dev_tools.clone());
     extensions.push(agent_tools.clone());
     extensions.push(computer_tools);
+    if computer_enabled {
+        extensions.push(browser_cdp_tools);
+    }
     extensions.push(plan_tools.clone());
     mcp.extend(Arc::new(crate::code::Extensions(extensions)));
     mcp.on_reply({
@@ -950,6 +961,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         started_wall,
         started_mono,
         mutation_cache,
+        computer_use_enabled: computer_enabled,
         brownfield_scope: None,
         brownfield_scope_brief: String::new(),
     };
@@ -2308,6 +2320,12 @@ impl Driver {
             brief.push_str(&attached);
         }
         brief.push_str(&self.skills_offer(prompt));
+        if self.computer_use_enabled {
+            brief.push_str(
+                "\nComputer & Virtual Browser access is enabled for this run (`computer_screen`, `computer_act`, `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_eval`). \
+                 If the build needs external dashboard/service setup, local desktop apps, OAuth/API key provisioning, or live interactive browser verification while coding, agents can use these tools directly (prefer CLI/shell when faster, and call `ask_user` or `request_secret` whenever credentials, 2FA, or billing confirmation are required).\n",
+            );
+        }
         Ok(brief)
     }
 
@@ -7117,6 +7135,17 @@ impl Driver {
                     extra.join(", ")
                 ));
             }
+        }
+        if self.computer_use_enabled {
+            let screen_tool = tm_harness::mcp_tool_name(wid, "dictionary", "computer_screen");
+            let act_tool = tm_harness::mcp_tool_name(wid, "dictionary", "computer_act");
+            let tabs_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_tabs");
+            let dom_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_dom");
+            let fill_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_fill");
+            let click_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_click");
+            out.push_str(&format!(
+                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), and Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`) are available to configure local services, dashboards, or desktop apps while coding. Prefer shell/CLI first; use Virtual Chrome CDP for web dashboards/setup; call `ask_user` or `request_secret` for passwords, 2FA, or billing."
+            ));
         }
         out.push('\n');
         if !self.env_hint.is_empty() {

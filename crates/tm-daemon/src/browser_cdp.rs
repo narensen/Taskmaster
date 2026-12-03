@@ -407,10 +407,14 @@ const LOCATE_ELEMENT_JS: &str = r#"(function(idx, selector, textQuery, editableO
   };
 })"#;
 
-/// MCP Extension providing native Chrome CDP DOM tools for Virtual Computer.
+/// MCP Extension providing native Chrome CDP DOM tools for Virtual Computer and coding runs.
 pub struct BrowserCdpTools {
     port: u16,
     active_tab_id: Mutex<Option<String>>,
+    /// When `true` (coding runs with Computer access enabled), expose tools to Planner & Worker
+    /// roles whenever Virtual Desktop is installed (auto-booting it on first `browser_tabs(open)`),
+    /// while keeping Reviewer & Verifier read-only.
+    coding_run_enabled: bool,
 }
 
 impl BrowserCdpTools {
@@ -418,6 +422,15 @@ impl BrowserCdpTools {
         Arc::new(Self {
             port: VIRTUAL_CDP_PORT,
             active_tab_id: Mutex::new(None),
+            coding_run_enabled: false,
+        })
+    }
+
+    pub fn for_coding_run(enabled: bool) -> Arc<Self> {
+        Arc::new(Self {
+            port: VIRTUAL_CDP_PORT,
+            active_tab_id: Mutex::new(None),
+            coding_run_enabled: enabled,
         })
     }
 
@@ -425,6 +438,7 @@ impl BrowserCdpTools {
         Arc::new(Self {
             port,
             active_tab_id: Mutex::new(None),
+            coding_run_enabled: false,
         })
     }
 
@@ -449,12 +463,23 @@ impl BrowserCdpTools {
         Ok(chosen)
     }
 
-    /// Ensure Virtual Chrome is running with CDP open when the user is in Virtual mode.
+    /// Ensure Virtual Chrome is running with CDP open when the user is in Virtual mode
+    /// (or auto-boot the isolated Virtual Desktop during a coding run with Computer access).
     async fn ensure_virtual_chrome(&self, initial_url: Option<&str>) -> anyhow::Result<()> {
         if is_cdp_reachable(self.port) {
             return Ok(());
         }
-        if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
+        let vdisp = match crate::virtual_desktop::active_virtual_display() {
+            Some(d) => Some(d),
+            None if self.coding_run_enabled && crate::virtual_desktop::status().available => {
+                let started = tokio::task::spawn_blocking(crate::virtual_desktop::start)
+                    .await
+                    .context("virtual desktop start task failed")??;
+                started.display
+            }
+            None => None,
+        };
+        if let Some(vdisp) = vdisp {
             let url_owned = initial_url.map(str::to_string);
             let disp_owned = vdisp.clone();
             tokio::task::spawn_blocking(move || {
@@ -766,9 +791,16 @@ fn mcp_err(text: &str) -> Value {
 
 #[async_trait::async_trait]
 impl Extension for BrowserCdpTools {
-    fn tools(&self, _grant: &Grant) -> Vec<Value> {
-        // Expose DOM tools whenever Virtual Computer is active OR a local CDP browser is reachable.
-        if crate::virtual_desktop::active_virtual_display().is_none() && !is_cdp_reachable(self.port) {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        if self.coding_run_enabled {
+            let role = crate::web_access::WebRole::from_grant(grant);
+            if !matches!(role, crate::web_access::WebRole::Planner | crate::web_access::WebRole::Worker) {
+                return Vec::new();
+            }
+            if !crate::virtual_desktop::status().available && !is_cdp_reachable(self.port) {
+                return Vec::new();
+            }
+        } else if crate::virtual_desktop::active_virtual_display().is_none() && !is_cdp_reachable(self.port) {
             return Vec::new();
         }
         vec![
@@ -838,7 +870,13 @@ impl Extension for BrowserCdpTools {
         ]
     }
 
-    async fn call(&self, _grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        if self.coding_run_enabled {
+            let role = crate::web_access::WebRole::from_grant(grant);
+            if !matches!(role, crate::web_access::WebRole::Planner | crate::web_access::WebRole::Worker) {
+                return None;
+            }
+        }
         let stripped = tm_dictionary::strip_dict_prefix(name);
         let res = match stripped {
             "browser_dom" => self.handle_dom(args).await,
@@ -873,5 +911,32 @@ mod tests {
         // When neither virtual desktop nor port 19229 is active, tools() stays empty so Host mode stays clean.
         let grant = Grant { run: "r".into(), page: "main".into(), unit: String::new() };
         assert!(tools.tools(&grant).is_empty());
+    }
+
+    #[tokio::test]
+    async fn coding_run_cdp_restricts_to_planner_and_worker_roles() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        // Keep listener open so `is_cdp_reachable(port)` succeeds cleanly without launching Chrome.
+        let _keep = listener;
+
+        let tools = Arc::new(BrowserCdpTools {
+            port,
+            active_tab_id: Mutex::new(None),
+            coding_run_enabled: true,
+        });
+
+        let planner = Grant { run: "r".into(), page: "master".into(), unit: String::new() };
+        let worker = Grant { run: "r".into(), page: "home".into(), unit: String::new() };
+        let reviewer = Grant { run: "r".into(), page: "reviewer".into(), unit: String::new() };
+        let verifier = Grant { run: "r".into(), page: "verifier".into(), unit: String::new() };
+
+        assert_eq!(tools.tools(&planner).len(), 5);
+        assert_eq!(tools.tools(&worker).len(), 5);
+        assert!(tools.tools(&reviewer).is_empty());
+        assert!(tools.tools(&verifier).is_empty());
+
+        assert!(tools.call(&reviewer, "browser_tabs", &json!({})).await.is_none());
+        assert!(tools.call(&verifier, "browser_dom", &json!({})).await.is_none());
     }
 }

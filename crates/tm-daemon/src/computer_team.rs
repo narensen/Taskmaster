@@ -830,7 +830,7 @@ impl ComputerTeamManager {
                 "\n\nENVIRONMENT: You are running inside an isolated 1920x1080 Virtual Computer ({vdisp}), completely separate from the user's real laptop screen. \
                  `open_url` and `switch_app` launch and control apps strictly inside this virtual desktop.\n\
                  **NATIVE CHROME CDP DOM TOOLS ENABLED (`browser_dom`, `browser_click`, `browser_fill`, `browser_eval`, `browser_tabs`)**: \
-                 For ANY web app (LinkedIn, Gmail, YouTube, WhatsApp Web, GitHub, forms, search), ALWAYS use `browser_tabs` + `browser_dom` + `browser_fill` + `browser_click` FIRST (~15ms per call, 100% DOM accuracy, works on React/contenteditable/Unicode/newlines with zero OCR misses!). Only use `computer_screen`/`computer_act` for non-browser desktop apps or visual verification."
+                 For ANY web app (LinkedIn, Gmail, YouTube, WhatsApp Web, GitHub, forms, search), ALWAYS use `browser_tabs` + `browser_dom` + `browser_fill` + `browser_click` FIRST (~15ms per call, 100% DOM accuracy, works on React/contenteditable/Unicode/newlines with zero OCR misses!). Only use `computer_screen`/`computer_act` for non-browser desktop apps or visual verification. Because `browser_click` and `browser_fill` do not capture screenshots automatically, ALWAYS finish with a fresh `browser_dom` or `computer_screen` after your final click/fill to inspect and confirm the result on screen."
             )
         } else {
             String::new()
@@ -917,46 +917,25 @@ impl ComputerTeamManager {
                     user_mcp_servers: Vec::new(),
                 };
 
-                let gate: Arc<dyn PermissionGate> = Arc::new(WorktreeGate::new(&scratch_c, Vec::new()).read_only());
-                let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
-                let collector = tokio::spawn(async move {
-                    let mut text = String::new();
-                    while let Some(ev) = rx.recv().await {
-                        match ev {
-                            HarnessEvent::Text { text: chunk } => {
-                                text.push_str(&chunk);
-                            }
-                            HarnessEvent::ToolCall { id, name, input } => {
-                                let summary = summarize_tool_call(&name, &input);
-                                mgr_stream.push_activity(&sid_stream, "main", summary.clone());
-                                mgr_stream.record_step(&sid_stream, "Main Agent", &name, summary.clone(), true);
-                                tracker_stream.lock().unwrap().on_call(id, "Main Agent", &name, summary, input);
-                            }
-                            HarnessEvent::ToolResult { id, text: out, .. } => {
-                                let snippet: String = out.trim().chars().take(90).collect();
-                                if !snippet.is_empty() {
-                                    mgr_stream.push_activity(&sid_stream, "main", format!("Result: {snippet}"));
-                                }
-                                if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
-                                    && !ok
-                                {
-                                    mgr_stream.mark_step_failed(&sid_stream, seq);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    tracker_stream.lock().unwrap().flush_pending();
-                    text
-                });
+                let gate: Arc<dyn PermissionGate> =
+                    Arc::new(WorktreeGate::new(&scratch_c, Vec::new()).read_only().with_computer_browser());
+                let (tx, rx) = mpsc::channel::<HarnessEvent>(128);
+                let collector = spawn_agent_event_collector(
+                    Arc::clone(&mgr_stream),
+                    sid_stream,
+                    "main".to_string(),
+                    "Main Agent".to_string(),
+                    Arc::clone(&tracker_stream),
+                    rx,
+                );
 
                 let res = harness_c.run(worker_task, gate, tx).await;
-                let text = collector.await.unwrap_or_default();
-                (res, text)
+                let (text, denied_tools) = collector.await.unwrap_or_default();
+                (res, text, denied_tools)
             }
         };
 
-        let (mut run_res, mut reply_text) = run_once(model.clone()).await;
+        let (mut run_res, mut reply_text, mut denied_tools) = run_once(model.clone()).await;
 
         // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
         // transparently retry once with the provider's default model instead of crashing.
@@ -983,10 +962,28 @@ impl ComputerTeamManager {
             let retry = run_once(None).await;
             run_res = retry.0;
             reply_text = retry.1;
+            denied_tools = retry.2;
         }
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&scratch);
+
+        // Keep the session card thumbnail synced with the latest screen after fast CDP actions.
+        let needs_ui_screen_refresh = matches!(&run_res, Ok(s) if s.ok)
+            && self
+                .get(session_id)
+                .map(|s| {
+                    s.steps.iter().any(|st| {
+                        matches!(
+                            normalize_tool_name(&st.tool),
+                            "browser_click" | "browser_fill" | "browser_tabs" | "browser_dom"
+                        )
+                    })
+                })
+                .unwrap_or(false);
+        if needs_ui_screen_refresh {
+            let _ = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now).await;
+        }
 
         match run_res {
             Ok(summary) => {
@@ -1009,7 +1006,7 @@ impl ComputerTeamManager {
                             main.report = sentence;
                         }
                     });
-                } else if summary.ok {
+                } else if summary.ok && !reply_text.trim().is_empty() {
                     let trimmed = reply_text.trim().to_string();
                     self.update_session(session_id, |s| {
                         let ver = compute_verification(&s.task, &s.steps);
@@ -1028,16 +1025,28 @@ impl ComputerTeamManager {
                         }
                     });
                 } else {
-                    let err_msg = if reply_text.trim().is_empty() {
-                        "Main Agent stopped before finishing.".to_string()
+                    let trimmed = reply_text.trim().to_string();
+                    let err_msg = if !denied_tools.is_empty() || summary.denied > 0 {
+                        if denied_tools.is_empty() {
+                            "Stopped because a tool permission was denied.".to_string()
+                        } else {
+                            format!(
+                                "Stopped because permission was denied for {}.",
+                                denied_tools.join(", ")
+                            )
+                        }
+                    } else if trimmed.is_empty() {
+                        "Main Agent stopped before completing the task.".to_string()
                     } else {
-                        reply_text.trim().chars().take(600).collect()
+                        trimmed.chars().take(600).collect()
                     };
                     crate::log::note(&format!("computer {session_id}: failed — {err_msg}"));
                     self.update_session(session_id, |s| {
+                        let ver = compute_verification(&s.task, &s.steps);
+                        s.verification = Some(ver);
                         s.status = "failed".into();
                         s.error = Some(err_msg.clone());
-                        s.final_reply = reply_text.trim().to_string();
+                        s.final_reply = trimmed;
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                             main.status = "failed".into();
                             main.report = err_msg;
@@ -1163,9 +1172,14 @@ impl TeamTools {
             });
         });
 
+        let cdp_hint = if crate::virtual_desktop::active_virtual_display().is_some() {
+            " For web pages in Virtual Chrome, prefer `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, and `browser_eval`, then finish with a fresh `browser_dom` or `computer_screen` to verify."
+        } else {
+            ""
+        };
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `request_human_intervention`, `web_search`, or `web_fetch`.\n\
+             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `request_human_intervention`, `web_search`, or `web_fetch`.{cdp_hint}\n\
              ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
              When desktop interaction is part of your task, use the `0–1000` normalized coordinates from `Visible UI elements` or `computer_act(action='click_text', text='<exact button label>')` (with optional `prefer='right'` or `near_x`/`near_y`). Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and reuse already-seen button coordinates in a single `batch` instead of taking extra screenshots; capture one final `capture_after: true` screenshot to visually verify completion.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
@@ -1194,46 +1208,24 @@ impl TeamTools {
             user_mcp_servers: Vec::new(),
         };
 
-        let gate: Arc<dyn PermissionGate> = Arc::new(WorktreeGate::new(&self.cwd, Vec::new()).read_only());
-        let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
-        let mgr_stream = Arc::clone(&self.manager);
-        let sid_stream = self.session_id.clone();
-        let aid_stream = agent_id.clone();
-        let tracker_stream = Arc::clone(&self.log_tracker);
-        let collector = tokio::spawn(async move {
-            let mut text = String::new();
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    HarnessEvent::Text { text: chunk } => text.push_str(&chunk),
-                    HarnessEvent::ToolCall { id, name: tool, input } => {
-                        let summary = summarize_tool_call(&tool, &input);
-                        mgr_stream.push_activity(&sid_stream, &aid_stream, summary.clone());
-                        mgr_stream.record_step(&sid_stream, &aid_stream, &tool, summary.clone(), true);
-                        tracker_stream.lock().unwrap().on_call(id, &aid_stream, &tool, summary, input);
-                    }
-                    HarnessEvent::ToolResult { id, text: out, .. } => {
-                        let snippet: String = out.trim().chars().take(90).collect();
-                        if !snippet.is_empty() {
-                            mgr_stream.push_activity(&sid_stream, &aid_stream, format!("Result: {snippet}"));
-                        }
-                        if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
-                            && !ok
-                        {
-                            mgr_stream.mark_step_failed(&sid_stream, seq);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            tracker_stream.lock().unwrap().flush_pending();
-            text
-        });
+        let gate: Arc<dyn PermissionGate> =
+            Arc::new(WorktreeGate::new(&self.cwd, Vec::new()).read_only().with_computer_browser());
+        let (tx, rx) = mpsc::channel::<HarnessEvent>(128);
+        let collector = spawn_agent_event_collector(
+            Arc::clone(&self.manager),
+            self.session_id.clone(),
+            agent_id.clone(),
+            agent_id.clone(),
+            Arc::clone(&self.log_tracker),
+            rx,
+        );
 
         let res = harness.run(worker_task, gate, tx).await;
-        let report_text = collector.await.unwrap_or_default().trim().to_string();
+        let (raw_report, denied_tools) = collector.await.unwrap_or_default();
+        let report_text = raw_report.trim().to_string();
 
         match res {
-            Ok(summary) if summary.ok && reply::limit_of(&report_text).is_none() => {
+            Ok(summary) if summary.ok && !report_text.is_empty() && reply::limit_of(&report_text).is_none() => {
                 self.manager.update_session(&self.session_id, |s| {
                     if let Some(a) = s.agents.iter_mut().find(|a| a.id == agent_id) {
                         a.status = "reported".into();
@@ -1252,7 +1244,9 @@ impl TeamTools {
                 let err_msg = reply::limit_of(&report_text)
                     .map(|l| reply::ReportedLimit::new(harness.id(), &name, l).sentence())
                     .unwrap_or_else(|| {
-                        if report_text.is_empty() {
+                        if !denied_tools.is_empty() {
+                            format!("Permission denied for {}.", denied_tools.join(", "))
+                        } else if report_text.is_empty() {
                             "Specialist stopped before reporting.".into()
                         } else {
                             report_text.clone()
@@ -1609,7 +1603,9 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
     for (idx, st) in steps.iter().enumerate() {
         let tool = normalize_tool_name(&st.tool);
         if tool == "computer_screen" {
-            last_screen_idx = Some(idx);
+            if st.ok {
+                last_screen_idx = Some(idx);
+            }
             continue;
         }
         if matches!(
@@ -1617,13 +1613,17 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx"
         ) {
             action_count += 1;
-            mutating_actions += 1;
-            last_mut_idx = Some(idx);
-            last_screen_idx = Some(idx);
+            if st.ok {
+                mutating_actions += 1;
+                last_mut_idx = Some(idx);
+                last_screen_idx = Some(idx);
+            }
             continue;
         }
         if matches!(tool, "browser_dom" | "browser_eval") {
-            last_screen_idx = Some(idx);
+            if st.ok {
+                last_screen_idx = Some(idx);
+            }
             continue;
         }
         if matches!(tool, "browser_click" | "browser_fill" | "browser_tabs") {
@@ -1632,8 +1632,9 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
             }
-            if tool == "browser_fill"
-                || (tool == "browser_click" && st.summary.to_ascii_lowercase().contains("send"))
+            if st.ok
+                && (tool == "browser_fill"
+                    || (tool == "browser_click" && st.summary.to_ascii_lowercase().contains("send")))
             {
                 typed_or_sent = true;
             }
@@ -1646,12 +1647,13 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
             }
-            if matches!(verb, "type" | "press" | "batch")
-                || (verb == "click_text" && st.summary.to_ascii_lowercase().contains("send"))
+            if st.ok
+                && (matches!(verb, "type" | "press" | "batch")
+                    || (verb == "click_text" && st.summary.to_ascii_lowercase().contains("send")))
             {
                 typed_or_sent = true;
             }
-            if st.summary.contains("[+screen]") {
+            if st.ok && st.summary.contains("[+screen]") {
                 last_screen_idx = Some(idx);
             }
         }
@@ -1722,6 +1724,7 @@ struct PendingLogStep {
     action: String,
     summary: String,
     input: Value,
+    denied_reason: Option<String>,
 }
 
 struct SessionLogTracker {
@@ -1788,8 +1791,29 @@ impl SessionLogTracker {
                 action,
                 summary,
                 input,
+                denied_reason: None,
             },
         );
+    }
+
+    fn on_permission_denied(&mut self, agent: &str, raw_tool: &str) -> Option<usize> {
+        let tool = normalize_tool_name(raw_tool);
+        let key = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.agent == agent && p.tool == tool)
+            .max_by_key(|(_, p)| p.seq)
+            .map(|(k, _)| k.clone())
+            .or_else(|| {
+                self.pending
+                    .iter()
+                    .filter(|(_, p)| p.agent == agent)
+                    .max_by_key(|(_, p)| p.seq)
+                    .map(|(k, _)| k.clone())
+            })?;
+        let pending = self.pending.get_mut(&key)?;
+        pending.denied_reason = Some(format!("Permission denied for {tool}"));
+        Some(pending.seq)
     }
 
     fn on_result(&mut self, id: &str, out: &str) -> Option<(usize, bool)> {
@@ -1797,9 +1821,19 @@ impl SessionLogTracker {
             .pending
             .remove(id)
             .or_else(|| self.last_pending_id.take().and_then(|k| self.pending.remove(&k)))?;
+        if self.last_pending_id.as_deref() == Some(id) {
+            self.last_pending_id = None;
+        }
         let duration_ms = pending.started_at.elapsed().as_millis() as u64;
-        let ok = !result_looks_failed(out);
-        let issue_tag = crate::computer_logs::classify_step_issue(&pending.tool, ok, duration_ms, out);
+        let ok = pending.denied_reason.is_none() && !result_looks_failed(out);
+        let effective_out = if out.trim().is_empty()
+            && let Some(reason) = pending.denied_reason.as_deref()
+        {
+            reason
+        } else {
+            out
+        };
+        let issue_tag = crate::computer_logs::classify_step_issue(&pending.tool, ok, duration_ms, effective_out);
         if !ok {
             self.error_count += 1;
         }
@@ -1820,7 +1854,7 @@ impl SessionLogTracker {
             input: pending.input,
             ok,
             duration_ms,
-            result_preview: out.to_string(),
+            result_preview: effective_out.to_string(),
             issue_tag,
         });
         Some((seq, ok))
@@ -1831,6 +1865,13 @@ impl SessionLogTracker {
         self.last_pending_id = None;
         leftover.sort_by_key(|p| p.seq);
         for pending in leftover {
+            let denied = pending.denied_reason;
+            let ok = denied.is_none();
+            let preview = denied.unwrap_or_default();
+            let issue_tag = if ok { None } else { Some("tool_error".to_string()) };
+            if !ok {
+                self.error_count += 1;
+            }
             // Native provider tools that don't emit a matching ToolResult event are flushed
             // only when the session finishes; do not misattribute the entire session duration.
             crate::computer_logs::record_step(crate::computer_logs::StepLogEntry {
@@ -1842,13 +1883,68 @@ impl SessionLogTracker {
                 action: pending.action,
                 summary: pending.summary,
                 input: pending.input,
-                ok: true,
+                ok,
                 duration_ms: 0,
-                result_preview: String::new(),
-                issue_tag: None,
+                result_preview: preview,
+                issue_tag,
             });
         }
     }
+}
+
+fn spawn_agent_event_collector(
+    mgr_stream: Arc<ComputerTeamManager>,
+    sid_stream: String,
+    activity_agent: String,
+    step_agent: String,
+    tracker_stream: Arc<std::sync::Mutex<SessionLogTracker>>,
+    mut rx: mpsc::Receiver<HarnessEvent>,
+) -> tokio::task::JoinHandle<(String, Vec<String>)> {
+    tokio::spawn(async move {
+        let mut text = String::new();
+        let mut denied_tools = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                HarnessEvent::Text { text: chunk } => {
+                    text.push_str(&chunk);
+                }
+                HarnessEvent::ToolCall { id, name, input } => {
+                    let summary = summarize_tool_call(&name, &input);
+                    mgr_stream.push_activity(&sid_stream, &activity_agent, summary.clone());
+                    mgr_stream.record_step(&sid_stream, &step_agent, &name, summary.clone(), true);
+                    tracker_stream.lock().unwrap().on_call(id, &step_agent, &name, summary, input);
+                }
+                HarnessEvent::ToolResult { id, text: out, .. } => {
+                    let snippet: String = out.trim().chars().take(90).collect();
+                    if !snippet.is_empty() {
+                        mgr_stream.push_activity(&sid_stream, &activity_agent, format!("Result: {snippet}"));
+                    }
+                    if let Some((seq, ok)) = tracker_stream.lock().unwrap().on_result(&id, &out)
+                        && !ok
+                    {
+                        mgr_stream.mark_step_failed(&sid_stream, seq);
+                    }
+                }
+                HarnessEvent::PermissionDecided { tool, allowed: false } => {
+                    let short = normalize_tool_name(&tool).to_string();
+                    if !denied_tools.contains(&short) {
+                        denied_tools.push(short.clone());
+                    }
+                    mgr_stream.push_activity(
+                        &sid_stream,
+                        &activity_agent,
+                        format!("Permission denied for `{short}`"),
+                    );
+                    if let Some(seq) = tracker_stream.lock().unwrap().on_permission_denied(&step_agent, &tool) {
+                        mgr_stream.mark_step_failed(&sid_stream, seq);
+                    }
+                }
+                _ => {}
+            }
+        }
+        tracker_stream.lock().unwrap().flush_pending();
+        (text, denied_tools)
+    })
 }
 
 fn result_looks_failed(out: &str) -> bool {
@@ -1857,6 +1953,12 @@ fn result_looks_failed(out: &str) -> bool {
         return false;
     }
     low.contains("circuit_breaker:")
+        || low.contains("permission check failed")
+        || low.contains("user denied permission")
+        || low.contains("permission denied for ")
+        || low.contains("chrome cdp not reachable")
+        || low.contains("element not found in active tab")
+        || low.contains("input element not found in active tab")
         || (low.starts_with("computer_act(") && low.contains("failed:"))
         || (low.starts_with("computer_screen") && low.contains("failed:"))
         || low.starts_with("unknown tool:")
@@ -1887,5 +1989,39 @@ mod tests {
         assert!(cats.iter().any(|v| v == "clarification"));
         assert!(cats.iter().any(|v| v == "confirm_target"));
         assert_eq!(hi["inputSchema"]["properties"]["options"]["type"], "array");
+    }
+
+    #[test]
+    fn result_looks_failed_detects_permission_and_cdp_errors() {
+        assert!(result_looks_failed(
+            "permission check failed for mcp \"taskmaster/browser_click\": user denied permission for mcp(taskmaster/browser_click)"
+        ));
+        assert!(result_looks_failed("Chrome CDP not reachable on 127.0.0.1:9222"));
+        assert!(result_looks_failed("Element not found in active tab (`Supabase`)."));
+        assert!(!result_looks_failed("{\"ok\":true,\"clicked\":{\"found\":true}}"));
+    }
+
+    #[test]
+    fn failed_steps_do_not_count_as_verified_delivery() {
+        let steps = vec![
+            ComputerStep {
+                seq: 1,
+                ts: 0,
+                agent: "Main Agent".into(),
+                tool: "browser_dom".into(),
+                summary: "browser_dom".into(),
+                ok: true,
+            },
+            ComputerStep {
+                seq: 2,
+                ts: 0,
+                agent: "Main Agent".into(),
+                tool: "browser_click".into(),
+                summary: "browser_click #10".into(),
+                ok: false,
+            },
+        ];
+        let ver = compute_verification("Click BePro organization", &steps);
+        assert!(!ver.verified);
     }
 }

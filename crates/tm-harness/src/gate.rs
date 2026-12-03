@@ -60,8 +60,11 @@ pub struct WorktreeGate {
     /// repo summary), while still allowing explicit `readable` harness config directories and MCP.
     no_file_reads: bool,
     /// The one origin the browser tool may open (`http://127.0.0.1:<port>`). `None` refuses
-    /// every browser call.
+    /// every preview browser call unless `computer_browser` is enabled for CDP DOM tools.
     browser: Option<String>,
+    /// Allow Computer Use's Virtual Chrome CDP DOM tools (`browser_click`) even when no preview
+    /// origin is attached to the page. `browser_open` / `browser_audit` remain origin-confined.
+    computer_browser: bool,
     /// Shell commands are allowed: the agent runs inside the sandbox, so they are confined.
     shell: bool,
     /// Hosts a fetch may reach, such as the package indexes.
@@ -87,6 +90,7 @@ impl WorktreeGate {
             read_only: false,
             no_file_reads: false,
             browser: None,
+            computer_browser: false,
             shell: false,
             fetch_hosts: Vec::new(),
             native_search: false,
@@ -155,6 +159,14 @@ impl WorktreeGate {
     /// Allow the browser tool, on `origin` only.
     pub fn with_browser(mut self, origin: impl Into<String>) -> Self {
         self.browser = Some(origin.into().trim_end_matches('/').to_string());
+        self
+    }
+
+    /// Allow Virtual Chrome CDP browser interaction (`browser_click`) for Computer Use sessions
+    /// and coding runs with computer access enabled. Preview `browser_open` / `browser_audit`
+    /// still enforce `with_browser(origin)`.
+    pub fn with_computer_browser(mut self) -> Self {
+        self.computer_browser = true;
         self
     }
 
@@ -231,13 +243,18 @@ impl PermissionGate for WorktreeGate {
         if request.kind == ToolKind::Edit && request.paths.iter().any(|p| self.is_flow_path(p)) {
             return Decision::Deny;
         }
-        // Before the prefixes: the browser tool is served beside the Dictionary, but it
-        // may only open the run's own preview.
+        // Before the prefixes: the preview browser tool is served beside the Dictionary,
+        // confined to the run's own preview origin. Virtual Chrome CDP `browser_click`
+        // shares the `browser_click` name, so `computer_browser` permits non-origin-scoped
+        // clicks when no preview origin is bound.
         if request.kind == ToolKind::Browser {
-            let allowed = match (&self.browser, &request.url) {
-                (Some(_), None) => true,
-                (Some(origin), Some(url)) => same_origin(origin, url),
-                (None, _) => false,
+            let allowed = match (&self.browser, &request.url, self.computer_browser) {
+                (Some(_), None, _) => true,
+                (Some(origin), Some(url), _) => same_origin(origin, url),
+                (None, _, true) => {
+                    !request.tool.ends_with("browser_open") && !request.tool.ends_with("browser_audit")
+                }
+                (None, _, false) => false,
             };
             return if allowed { Decision::Allow } else { Decision::Deny };
         }
@@ -478,6 +495,18 @@ mod tests {
         assert_eq!(g.decide(&browse(Some("//example.com/"))), Decision::Deny);
         assert_eq!(g.decide(&browse(Some("http://127.0.0.1:4321@evil.test/"))), Decision::Deny);
         assert!(g.risk(&browse(Some("https://example.com/"))).is_none(), "never put to a person");
+
+        let click = PermissionRequest {
+            tool: "mcp_taskmaster_browser_click".into(),
+            kind: ToolKind::Browser,
+            paths: vec![],
+            command: None,
+            url: None,
+        };
+        assert_eq!(gate().read_only().decide(&click), Decision::Deny);
+        let comp = gate().read_only().with_computer_browser();
+        assert_eq!(comp.decide(&click), Decision::Allow);
+        assert_eq!(comp.decide(&browse(Some("https://example.com/"))), Decision::Deny);
     }
 
     #[cfg(unix)]

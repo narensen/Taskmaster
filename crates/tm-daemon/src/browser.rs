@@ -896,6 +896,13 @@ impl Extension for PageBrowsers {
         if !TOOL_NAMES.contains(&canonical) {
             return None;
         }
+        // When Virtual Chrome CDP (`BrowserCdpTools`) is also registered, let `idx`-addressed
+        // clicks or agents with no attached preview site fall through to it.
+        if canonical == "browser_click"
+            && (args.get("idx").is_some() || self.site(&grant.page).is_none())
+        {
+            return None;
+        }
         let Some(site) = self.site(&grant.page) else {
             return Some(error("there is no preview for this agent".into()));
         };

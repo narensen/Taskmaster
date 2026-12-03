@@ -178,6 +178,8 @@ struct AgentRequest {
     feed: Option<Feed>,
     /// The page's own preview origin, when the agent has the browser tool.
     browser: Option<String>,
+    /// True when Virtual Computer / Chrome CDP tools are enabled for this agent.
+    computer_use: bool,
     /// Ask the harness for its native code mode where it has one (Claude Code).
     code_mode: bool,
     /// For a planner: when to stop looking and write. See [`Commit`].
@@ -295,6 +297,7 @@ impl AgentRequest {
             no_file_reads: false,
             feed: None,
             browser: None,
+            computer_use: false,
             code_mode: false,
             commit: None,
             shell: None,
@@ -7834,6 +7837,8 @@ impl Driver {
         if request.dictionary.is_some() {
             let vault = crate::web_access::default_vault();
             request.user_mcp_servers = crate::mcp_user::resolved_servers_for_role(&self.project, &vault, role);
+            request.computer_use = self.computer_use_enabled
+                && !matches!(role, "reviewer" | "security" | "verifier" | "checker" | "scout");
         }
         let owned_glob = glob.map(str::to_string).or_else(|| page.and_then(|id| self.page(id).ok()).map(|page| page.owned_glob.clone()));
         let tag = serde_json::json!({
@@ -10696,6 +10701,9 @@ fn gate_for(request: &AgentRequest) -> Arc<dyn PermissionGate> {
     }
     if let Some(origin) = &request.browser {
         gate = gate.with_browser(origin.clone());
+    }
+    if request.computer_use {
+        gate = gate.with_computer_browser();
     }
     if request.shell.is_some() && !request.read_only {
         gate = gate.with_shell();

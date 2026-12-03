@@ -13593,3 +13593,51 @@ a.flow-top-perm:hover {
   display: flex;
   justify-content: flex-end;
 }
+
+/* ==========================================================================
+   GPU-Composited Zero-Jank Settings Bar & Memoized Tab Panes
+   ========================================================================== */
+.settings-bar-tabs {
+  position: relative;
+  scrollbar-width: none;
+}
+.settings-bar-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-bar-tab.on::after {
+  content: none;
+  display: none;
+}
+
+.settings-bar-indicator {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 2px;
+  background: var(--ink);
+  transform-origin: left center;
+  will-change: transform;
+  pointer-events: none;
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.settings-bar-jumps {
+  height: 32px;
+  min-height: 32px;
+  align-items: center;
+  scrollbar-width: none;
+}
+.settings-bar-jumps::-webkit-scrollbar {
+  display: none;
+}
+
+.settings-modern .settings-section {
+  box-shadow: none;
+  contain: layout style;
+}
+
+.settings-tab-pane {
+  contain: layout style;
+}

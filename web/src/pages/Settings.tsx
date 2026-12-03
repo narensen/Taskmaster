@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bell,
@@ -692,7 +692,7 @@ function ProjectYamlCard() {
   );
 }
 
-function ConnectionTab({ daemon }: { daemon: DaemonSettings | undefined }) {
+const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSettings | undefined }) {
   const p = usePrefs();
   const health = useHealth();
   const [address, setAddress] = useState(server());
@@ -776,7 +776,7 @@ function ConnectionTab({ daemon }: { daemon: DaemonSettings | undefined }) {
       </Section>
     </>
   );
-}
+});
 
 function EditorSection() {
   const p = usePrefs();
@@ -804,7 +804,7 @@ function EditorSection() {
   );
 }
 
-function ToolsTab({ onImported }: { onImported: (next: DaemonSettings) => void }) {
+const ToolsTab = memo(function ToolsTab({ onImported }: { onImported: (next: DaemonSettings) => void }) {
   const p = usePrefs();
   const [endpoint, setEndpoint] = useState(p.searchEndpoint);
   return (
@@ -838,9 +838,9 @@ function ToolsTab({ onImported }: { onImported: (next: DaemonSettings) => void }
       <SettingsFile onImported={onImported} />
     </>
   );
-}
+});
 
-function OperationsTab() {
+const OperationsTab = memo(function OperationsTab() {
   return (
     <>
       <ModelScorecardSection />
@@ -849,9 +849,9 @@ function OperationsTab() {
       <OperationsSection />
     </>
   );
-}
+});
 
-function AppearanceTab() {
+const AppearanceTab = memo(function AppearanceTab() {
   const p = usePrefs();
   return (
     <>
@@ -903,9 +903,9 @@ function AppearanceTab() {
       </Section>
     </>
   );
-}
+});
 
-function AlertsTab() {
+const AlertsTab = memo(function AlertsTab() {
   const p = usePrefs();
   return (
     <>
@@ -938,9 +938,9 @@ function AlertsTab() {
       </Section>
     </>
   );
-}
+});
 
-function HelpTab() {
+const HelpTab = memo(function HelpTab() {
   return (
     <Section title="Keybindings">
       <table className="table small">
@@ -957,18 +957,15 @@ function HelpTab() {
       </table>
     </Section>
   );
-}
+});
 
-export function Settings() {
-  const [tab, setTab] = useState<TabId>(initialTab);
-  const [filter, setFilter] = useState("");
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const roleSettings = useSettings();
-  const daemon = {
-    data: roleSettings.data,
-    setData: (next: DaemonSettings) => queryClient.setQueryData(qk.settings, next),
-  };
-
+const AgentsTab = memo(function AgentsTab({
+  daemon,
+  onRefetchSettings,
+}: {
+  daemon: { data: DaemonSettings | undefined; setData: (next: DaemonSettings) => void };
+  onRefetchSettings: () => void;
+}) {
   const savedPolicy = daemon.data?.approvals;
   const [policy, setPolicy] = useState<{ mode: ApprovalMode; timeout: string } | null>(null);
   const [policyError, setPolicyError] = useState<string | null>(null);
@@ -988,49 +985,19 @@ export function Settings() {
     if (savedPolicy && savedPolicy.mode === next.mode && savedPolicy.timeout_secs === secs) return;
     api.setApprovals({ approvals: next.mode, approval_timeout_secs: secs }).then(
       () => {
-        void roleSettings.refetch();
+        onRefetchSettings();
         toast("Tool approvals saved", `${approvalLabel(next.mode)}, denied after ${secs}s`);
       },
       (err) => toast("Tool approvals were not saved", err instanceof Error ? err.message : String(err)),
     );
   };
 
-  const selectTab = (next: TabId, scrollToId?: string) => {
-    setTab(next);
-    const url = next === "agents" && !scrollToId ? "/settings" : `/settings?tab=${next}${scrollToId ? `#${scrollToId}` : ""}`;
-    window.history.replaceState(null, "", url);
-    if (scrollToId) {
-      window.requestAnimationFrame(() => {
-        document.getElementById(scrollToId)?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    } else {
-      document.querySelector(".main")?.scrollTo({ top: 0 });
-    }
-  };
-
-  // A link to one section (#telemetry) switches to that tab and scrolls once loaded.
-  const scrolled = useRef(false);
-  useEffect(() => {
-    if (scrolled.current || !window.location.hash || !daemon.data) return;
-    const id = decodeURIComponent(window.location.hash.slice(1));
-    const owner = SECTION_TO_TAB[id];
-    if (owner && owner !== tab) {
-      setTab(owner);
-      return;
-    }
-    const target = document.getElementById(id);
-    if (target) {
-      scrolled.current = true;
-      target.scrollIntoView();
-    }
-  }, [daemon.data, tab]);
-
   const roleProviders = useProviders();
-  const saved = savedChoice(roleSettings.data);
+  const saved = savedChoice(daemon.data);
   const roleSaveSeq = useRef(0);
   const saveRole = (role: RoleName, pick: RoleDefault | null) => {
     const seq = ++roleSaveSeq.current;
-    const before = roleSettings.data;
+    const before = daemon.data;
     const next = { ...saved };
     if (pick) next[role] = pick;
     else delete next[role];
@@ -1058,118 +1025,8 @@ export function Settings() {
     );
   };
 
-  const activeTabDef = TABS.find((t) => t.id === tab) ?? TABS[0]!;
-  const matches = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    if (!q) return null;
-    return TABS.flatMap((t) =>
-      t.items
-        .filter(([id, title]) => title.toLowerCase().includes(q) || id.includes(q) || t.label.toLowerCase().includes(q))
-        .map(([id, title]) => ({ tabId: t.id, tabLabel: t.label, id, title })),
-    );
-  }, [filter]);
-
   return (
-    <div className="page settings settings-modern">
-      <header className="page-head settings-top-head">
-        <div className="grow">
-          <h1>Settings</h1>
-          <p className="page-lede">{activeTabDef.note}</p>
-        </div>
-        <div className="settings-search-wrap">
-          <div className="settings-filter settings-search-pill">
-            <Search size={13} aria-hidden />
-            <input
-              ref={searchInputRef}
-              type="search"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  setFilter("");
-                  searchInputRef.current?.blur();
-                } else if (e.key === "Enter" && matches && matches.length > 0) {
-                  e.preventDefault();
-                  const first = matches[0]!;
-                  setFilter("");
-                  selectTab(first.tabId, first.id);
-                }
-              }}
-              placeholder="Find a setting…"
-              aria-label="Find a setting"
-            />
-          </div>
-          {matches && (
-            <div className="settings-search-pop" role="listbox" aria-label="Matching settings">
-              {matches.length === 0 ? (
-                <div className="muted small" style={{ padding: "8px 10px" }}>
-                  No matching settings.
-                </div>
-              ) : (
-                matches.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    className="toc-jump"
-                    onClick={() => {
-                      setFilter("");
-                      selectTab(m.tabId, m.id);
-                    }}
-                  >
-                    <span>{m.title}</span>
-                    <span className="muted">{m.tabLabel}</span>
-                  </button>
-                ))
-              )}
-            </div>
-          )}
-        </div>
-      </header>
-
-      <nav className="settings-bar-sticky" aria-label="Settings sections">
-        <div className="settings-bar-tabs" role="tablist" aria-label="Settings categories">
-          {TABS.map((t) => {
-            const Icon = t.icon;
-            const active = tab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`settings-bar-tab ${active ? "on" : ""}`}
-                data-testid={`settings-tab-${t.id}`}
-                onClick={() => selectTab(t.id)}
-              >
-                <Icon size={13} aria-hidden />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
-        {activeTabDef.items.length > 1 && (
-          <div className="settings-bar-jumps" aria-label={`${activeTabDef.label} sections`}>
-            {activeTabDef.items.map(([id, title]) => (
-              <a
-                key={id}
-                href={`#${id}`}
-                className="settings-jump-pill"
-                onClick={(e) => {
-                  e.preventDefault();
-                  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-                }}
-              >
-                {title}
-              </a>
-            ))}
-          </div>
-        )}
-      </nav>
-
-      <div className="settings-content-wrap">
-        <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
-          {tab === "agents" && (
-            <div className="settings-tab-pane">
+    <>
               {isDesktop() ? <Updates /> : <DaemonUpdates />}
               <ComputerUseSection />
 
@@ -1236,7 +1093,7 @@ export function Settings() {
                       onChange={(on) =>
                         void api.setApprovals({ approvals_master_answers: on }).then(
                           () => {
-                            void roleSettings.refetch();
+                            onRefetchSettings();
                             toast(on ? "The master may answer low-risk questions" : "Only you answer questions");
                           },
                           (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
@@ -1495,36 +1352,257 @@ export function Settings() {
                   </label>
                 </Section>
               )}
+    </>
+  );
+});
+
+function prefetchTabData(id: TabId) {
+  if (id === "tools") {
+    void queryClient.prefetchQuery({ queryKey: qk.hosts, queryFn: api.hosts, staleTime: 30_000 });
+    void queryClient.prefetchQuery({ queryKey: qk.logs, queryFn: api.logs, staleTime: 15_000 });
+    void queryClient.prefetchQuery({ queryKey: qk.mcpServers, queryFn: api.mcpServers, staleTime: 30_000 });
+  } else if (id === "operations") {
+    void queryClient.prefetchQuery({ queryKey: qk.scorecard, queryFn: api.scorecard, staleTime: 30_000 });
+    void queryClient.prefetchQuery({ queryKey: qk.schedules, queryFn: api.schedules, staleTime: 30_000 });
+    void queryClient.prefetchQuery({ queryKey: qk.monthlySpend, queryFn: () => api.monthlySpend(), staleTime: 30_000 });
+  } else if (id === "connection") {
+    void queryClient.prefetchQuery({ queryKey: qk.projectConfig, queryFn: api.projectConfig, staleTime: 30_000 });
+  } else if (id === "alerts") {
+    void queryClient.prefetchQuery({ queryKey: qk.notifications, queryFn: api.notifications, staleTime: 30_000 });
+  }
+}
+
+export function Settings() {
+  const [tab, setTab] = useState<TabId>(initialTab);
+  const [paneTab, setPaneTab] = useState<TabId>(initialTab);
+  const [visited, setVisited] = useState<Set<TabId>>(() => new Set([initialTab()]));
+  const [filter, setFilter] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const pageRef = useRef<HTMLDivElement>(null);
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const indicatorRef = useRef<HTMLSpanElement>(null);
+
+  const roleSettings = useSettings();
+  const { refetch } = roleSettings;
+  const setDaemonData = useCallback((next: DaemonSettings) => {
+    queryClient.setQueryData(qk.settings, next);
+  }, []);
+  const refetchSettings = useCallback(() => {
+    void refetch();
+  }, [refetch]);
+  const daemon = useMemo(
+    () => ({ data: roleSettings.data, setData: setDaemonData }),
+    [roleSettings.data, setDaemonData],
+  );
+
+  // Move the underline strictly on the GPU compositor so tab selection feels instant.
+  const syncIndicator = useCallback(() => {
+    const row = tabsRef.current;
+    const ind = indicatorRef.current;
+    if (!row || !ind) return;
+    const btn = row.querySelector<HTMLElement>(`[data-testid="settings-tab-${tab}"]`);
+    if (!btn) return;
+    const x = btn.offsetLeft + 6;
+    const w = Math.max(12, btn.offsetWidth - 12);
+    ind.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w})`;
+  }, [tab]);
+
+  useLayoutEffect(() => {
+    syncIndicator();
+  }, [syncIndicator]);
+
+  useEffect(() => {
+    const row = tabsRef.current;
+    if (!row || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncIndicator);
+    ro.observe(row);
+    return () => ro.disconnect();
+  }, [syncIndicator]);
+
+  const selectTab = (next: TabId, scrollToId?: string) => {
+    setTab(next);
+    startTransition(() => {
+      setVisited((prev) => {
+        if (prev.has(next)) return prev;
+        const copy = new Set(prev);
+        copy.add(next);
+        return copy;
+      });
+      setPaneTab(next);
+    });
+    const url = next === "agents" && !scrollToId ? "/settings" : `/settings?tab=${next}${scrollToId ? `#${scrollToId}` : ""}`;
+    window.history.replaceState(null, "", url);
+    if (scrollToId) {
+      window.requestAnimationFrame(() => {
+        document.getElementById(scrollToId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } else if (pageRef.current && pageRef.current.scrollTop > 0) {
+      pageRef.current.scrollTop = 0;
+    }
+  };
+
+  // A link to one section (#telemetry) switches to that tab and scrolls once loaded.
+  const scrolled = useRef(false);
+  useEffect(() => {
+    if (scrolled.current || !window.location.hash || !daemon.data) return;
+    const id = decodeURIComponent(window.location.hash.slice(1));
+    const owner = SECTION_TO_TAB[id];
+    if (owner && owner !== tab) {
+      setTab(owner);
+      setVisited((prev) => (prev.has(owner) ? prev : new Set(prev).add(owner)));
+      setPaneTab(owner);
+      return;
+    }
+    const target = document.getElementById(id);
+    if (target) {
+      scrolled.current = true;
+      target.scrollIntoView();
+    }
+  }, [daemon.data, tab]);
+
+  const activeTabDef = TABS.find((t) => t.id === tab) ?? TABS[0]!;
+  const matches = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return null;
+    return TABS.flatMap((t) =>
+      t.items
+        .filter(([id, title]) => title.toLowerCase().includes(q) || id.includes(q) || t.label.toLowerCase().includes(q))
+        .map(([id, title]) => ({ tabId: t.id, tabLabel: t.label, id, title })),
+    );
+  }, [filter]);
+
+  return (
+    <div ref={pageRef} className="page settings settings-modern">
+      <header className="page-head settings-top-head">
+        <div className="grow">
+          <h1>Settings</h1>
+          <p className="page-lede">{activeTabDef.note}</p>
+        </div>
+        <div className="settings-search-wrap">
+          <div className="settings-filter settings-search-pill">
+            <Search size={13} aria-hidden />
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  setFilter("");
+                  searchInputRef.current?.blur();
+                } else if (e.key === "Enter" && matches && matches.length > 0) {
+                  e.preventDefault();
+                  const first = matches[0]!;
+                  setFilter("");
+                  selectTab(first.tabId, first.id);
+                }
+              }}
+              placeholder="Find a setting…"
+              aria-label="Find a setting"
+            />
+          </div>
+          {matches && (
+            <div className="settings-search-pop" role="listbox" aria-label="Matching settings">
+              {matches.length === 0 ? (
+                <div className="muted small" style={{ padding: "8px 10px" }}>
+                  No matching settings.
+                </div>
+              ) : (
+                matches.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className="toc-jump"
+                    onClick={() => {
+                      setFilter("");
+                      selectTab(m.tabId, m.id);
+                    }}
+                  >
+                    <span>{m.title}</span>
+                    <span className="muted">{m.tabLabel}</span>
+                  </button>
+                ))
+              )}
             </div>
           )}
+        </div>
+      </header>
 
-          {tab === "connection" && (
-            <div className="settings-tab-pane">
+      <nav className="settings-bar-sticky" aria-label="Settings sections">
+        <div ref={tabsRef} className="settings-bar-tabs" role="tablist" aria-label="Settings categories">
+          {TABS.map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`settings-bar-tab ${active ? "on" : ""}`}
+                data-testid={`settings-tab-${t.id}`}
+                onMouseEnter={() => prefetchTabData(t.id)}
+                onFocus={() => prefetchTabData(t.id)}
+                onClick={() => selectTab(t.id)}
+              >
+                <Icon size={13} aria-hidden />
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+          <span ref={indicatorRef} className="settings-bar-indicator" aria-hidden />
+        </div>
+        <div className="settings-bar-jumps" aria-label={`${activeTabDef.label} sections`}>
+          {activeTabDef.items.map(([id, title]) => (
+            <a
+              key={id}
+              href={`#${id}`}
+              className="settings-jump-pill"
+              onClick={(e) => {
+                e.preventDefault();
+                document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            >
+              {title}
+            </a>
+          ))}
+        </div>
+      </nav>
+
+      <div className="settings-content-wrap">
+        <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
+          {visited.has("agents") && (
+            <div hidden={paneTab !== "agents"} className="settings-tab-pane">
+              <AgentsTab daemon={daemon} onRefetchSettings={refetchSettings} />
+            </div>
+          )}
+          {visited.has("connection") && (
+            <div hidden={paneTab !== "connection"} className="settings-tab-pane">
               <ConnectionTab daemon={daemon.data} />
             </div>
           )}
-          {tab === "tools" && (
-            <div className="settings-tab-pane">
-              <ToolsTab onImported={(next) => daemon.setData(next)} />
+          {visited.has("tools") && (
+            <div hidden={paneTab !== "tools"} className="settings-tab-pane">
+              <ToolsTab onImported={setDaemonData} />
             </div>
           )}
-          {tab === "operations" && (
-            <div className="settings-tab-pane">
+          {visited.has("operations") && (
+            <div hidden={paneTab !== "operations"} className="settings-tab-pane">
               <OperationsTab />
             </div>
           )}
-          {tab === "appearance" && (
-            <div className="settings-tab-pane">
+          {visited.has("appearance") && (
+            <div hidden={paneTab !== "appearance"} className="settings-tab-pane">
               <AppearanceTab />
             </div>
           )}
-          {tab === "alerts" && (
-            <div className="settings-tab-pane">
+          {visited.has("alerts") && (
+            <div hidden={paneTab !== "alerts"} className="settings-tab-pane">
               <AlertsTab />
             </div>
           )}
-          {tab === "help" && (
-            <div className="settings-tab-pane">
+          {visited.has("help") && (
+            <div hidden={paneTab !== "help"} className="settings-tab-pane">
               <HelpTab />
             </div>
           )}

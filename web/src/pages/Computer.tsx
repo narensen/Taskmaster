@@ -55,6 +55,7 @@ import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
 import { startingChoice, suggestLineup } from "../rolechoice";
 import { navigate } from "../router";
+import { Switch } from "../ui";
 
 const QUICK_APPS = [
   { id: "cursor", label: "Cursor" },
@@ -1049,15 +1050,15 @@ export function Computer() {
               <PanelRight size={13} aria-hidden />
               <span>Screen &amp; tools</span>
             </button>
-            <label className="comp-enable-toggle small" title="Enable or pause Computer control">
-              <input
-                type="checkbox"
-                checked={Boolean(caps?.enabled)}
+            <div className="comp-enable-switch" title="Enable or pause Computer control">
+              <Switch
+                on={Boolean(caps?.enabled)}
                 disabled={toggling || !caps}
-                onChange={(e) => void toggle(e.target.checked)}
+                label={caps?.enabled ? "Disable computer control" : "Enable computer control"}
+                onChange={(next) => void toggle(next)}
               />
-              <span>{caps?.enabled ? "On" : "Off"}</span>
-            </label>
+              <span className="comp-enable-state small">{caps?.enabled ? "On" : "Off"}</span>
+            </div>
           </div>
         </header>
 
@@ -1143,9 +1144,6 @@ export function Computer() {
 
                       {/* Bot Response */}
                       <div className="comp-msg-bot-row">
-                        <div className="comp-bot-avatar" aria-hidden>
-                          <Monitor size={14} strokeWidth={1.8} />
-                        </div>
                         <div className="comp-msg-bot">
                           <div className="comp-bot-meta">
                             <span className="strong">Taskmaster</span>

@@ -373,15 +373,15 @@ function ComputerUseSection() {
     >
       <div className="update-box" data-testid="computer-use-section">
         <div className="row gap wrap">
-          <label className="row gap" style={{ cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={Boolean(caps?.enabled)}
+          <div className="row gap">
+            <Switch
+              on={Boolean(caps?.enabled)}
               disabled={busy || !caps}
-              onChange={(e) => void toggle(e.target.checked)}
+              label="Allow agents to see the screen and control cursor and keyboard"
+              onChange={(next) => void toggle(next)}
             />
             <span className="strong">Allow agents to see the screen and control cursor &amp; keyboard</span>
-          </label>
+          </div>
         </div>
         {caps && (
           <div className="small muted" style={{ marginTop: 8 }}>

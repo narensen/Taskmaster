@@ -13825,3 +13825,551 @@ a.flow-top-perm:hover {
   flex-direction: column;
   gap: 8px;
 }
+
+
+/* ==========================================================================
+   Cohesive Architectural Monochrome & Smooth Motion Layer
+   - Uniform radii (6px / 8px / 12px) — eliminates ad-hoc 999px pill soup
+   - Flat hairline two-column Settings & de-boxed Knowledge / Computer lists
+   - Compositor-only motion (transform/opacity, opacity-only on Radix popovers)
+   - Preserves monochrome contrast (>= 4.5:1) in dark and light themes
+   ========================================================================== */
+
+/* 1. Compositor-only entrance & interactive transitions */
+@keyframes tm-enter-y {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes tm-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tm-drawer-in {
+  from {
+    opacity: 0;
+    transform: translate3d(10px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.route > * {
+  animation: tm-enter-y 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.nav-sub {
+  animation: tm-enter-y 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.comp-turn {
+  animation: tm-enter-y 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.comp-steps-list {
+  animation: tm-fade-in 140ms ease-out;
+}
+
+.comp-drawer {
+  animation: tm-drawer-in 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.comp-global-popup {
+  animation: tm-enter-y 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Radix popovers MUST fade opacity only (never animate transform on Positioned) */
+.pop[data-state="open"],
+.prov-pop[data-state="open"],
+.run-opt-pop[data-state="open"],
+.switch-pop[data-state="open"],
+.cancel-pop[data-state="open"],
+.select-pop[data-state="open"],
+.comp-chats-pop[data-state="open"],
+.settings-search-pop {
+  animation: tm-fade-in 110ms ease-out;
+}
+
+/* Unify transition curves on interactive chrome */
+.nav a,
+.nav-section-toggle,
+.run-row,
+.side-foot-btn,
+.side-foot-ico-btn,
+.git-chip,
+.titlebar .icon,
+.gallery-card,
+.provider,
+.review-row,
+.skill-row,
+.comp-quick-btn,
+.comp-head-pill,
+.comp-mode-btn,
+.model-pill,
+.mode-picker,
+.run-opt,
+.select-trigger,
+.doctor-pill,
+.race-btn,
+.studio-card {
+  transition:
+    background-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 120ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 2. Shell & Sidebar refinement */
+.side-foot-icons {
+  justify-content: space-between;
+  padding-top: 2px;
+}
+
+.side-foot-ico-btn {
+  border-radius: 6px;
+}
+
+.git-chip {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  padding: 0 7px;
+  height: 24px;
+}
+.git-chip:hover {
+  border: 0;
+  background: var(--bg-hover);
+}
+
+/* 3. Uniform radii (6px / 8px) across selectors, triggers & chips — kill pill soup */
+.select-trigger.variant-pill,
+.composer .select-trigger.variant-pill,
+.prov-pill-trigger,
+.composer button.model-pill.prov-pill-trigger,
+.composer .mode-picker,
+.composer .run-opt,
+.doctor-pill,
+.race-btn,
+.comp-head-pill,
+.comp-bot-page button.comp-head-pill,
+.comp-live-pill,
+.comp-log-chip,
+.comp-log-tag,
+.comp-attach-chip,
+.lp-route-chip {
+  border-radius: 6px;
+}
+
+.doctor-pill,
+.race-btn {
+  height: 28px;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--line);
+}
+.doctor-pill:hover:not(:disabled),
+.race-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+
+/* Keep ProviderPicker prefix + name horizontally aligned on one line */
+.prov-pill-trigger .prov-pill-prefix,
+.prov-pill-trigger .prov-pill-name {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1.25;
+}
+.prov-pill-trigger .prov-trigger-text {
+  gap: 5px;
+}
+
+/* Unbox the New Run auto-approve toggle into clean bare track/checkbox + label */
+.auto-approve-switch {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  padding: 4px 6px;
+  color: var(--muted);
+}
+.auto-approve-switch:hover {
+  background: var(--bg-hover);
+  color: var(--ink-2);
+}
+.auto-approve-switch input[type="checkbox"] {
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+/* 4. Home / Gallery underline mode tabs & calmer strip cards */
+.home-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.home-tab {
+  position: relative;
+  border: 0;
+  border-radius: 6px 6px 0 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 7px 14px 9px;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.home-tab:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.home-tab.on {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 560;
+  box-shadow: none;
+}
+.home-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--ink);
+}
+
+.home-strip .gallery-card {
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  border-radius: 10px;
+}
+.home-strip .gallery-card:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-elev);
+}
+.home-strip .gallery-card:hover .card-actions {
+  opacity: 1;
+}
+
+/* 5. Settings — Two-Column Hairline Layout & Tab Underline Indicator */
+.page.settings.settings-modern {
+  max-width: 1020px;
+}
+
+.settings-top-head {
+  padding-bottom: 4px;
+}
+
+.settings-search-pill {
+  border-radius: 7px;
+  border-color: var(--line);
+  background: var(--bg-elev);
+  height: 33px;
+}
+
+.settings-bar-sticky {
+  padding: 8px 0 0;
+  margin-bottom: 8px;
+  gap: 0;
+}
+
+.settings-bar-tabs {
+  padding: 0;
+  gap: 4px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  width: 100%;
+}
+
+.settings-bar-tab {
+  border-radius: 6px 6px 0 0;
+  padding: 6px 11px 9px;
+  min-height: 32px;
+  background: transparent;
+  color: var(--muted);
+}
+.settings-bar-tab:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.settings-bar-tab.on {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.settings-bar-jumps {
+  padding: 8px 0;
+  gap: 14px;
+  height: auto;
+  min-height: 32px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+}
+
+.settings-modern .settings-tab-pane {
+  gap: 0;
+}
+
+.settings-modern .settings-section {
+  display: grid;
+  grid-template-columns: minmax(210px, 265px) minmax(0, 1fr);
+  gap: 10px 36px;
+  align-items: start;
+  padding: 22px 0;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.settings-modern .settings-section:last-child {
+  border-bottom: 0;
+}
+.settings-modern .settings-head {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  position: sticky;
+  top: 96px;
+}
+.settings-modern .settings-head .section-title {
+  font-size: 14px;
+  font-weight: 560;
+  letter-spacing: -0.01em;
+}
+.settings-modern .settings-head .muted.small {
+  margin-top: 4px;
+  line-height: 1.48;
+}
+.settings-modern .settings-body {
+  padding: 0;
+  min-width: 0;
+}
+
+/* De-box nested boxes inside Settings 2-column body */
+.settings-modern .settings-body > .update-box,
+.settings-modern .settings-body > [data-testid="computer-use-section"] {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+
+@media (max-width: 820px) {
+  .settings-modern .settings-section {
+    grid-template-columns: 1fr;
+    gap: 12px;
+    padding: 18px 0;
+  }
+  .settings-modern .settings-head {
+    position: static;
+  }
+}
+
+/* 6. Computer Page — Crisp Switch, Clean Mode Strip, Typographic Turn Meta */
+.comp-enable-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px;
+}
+
+.comp-enable-state {
+  color: var(--muted);
+  min-width: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.comp-mode-seg {
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  padding: 2px;
+  gap: 2px;
+}
+
+.comp-mode-btn {
+  border-radius: 5px;
+  min-height: 24px;
+  padding: 2px 9px;
+}
+
+.comp-head-pill,
+.comp-bot-page button.comp-head-pill {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-2);
+}
+.comp-head-pill:hover:not(:disabled),
+.comp-bot-page button.comp-head-pill:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.comp-head-pill.is-open,
+.comp-head-pill.is-ready {
+  background: var(--bg-elev);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.comp-drawer-tabs {
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  padding: 2px;
+}
+
+.comp-drawer-tab {
+  border-radius: 5px;
+}
+
+/* Flatten Computer turn header & verification readout */
+.comp-msg-bot-row {
+  gap: 0;
+}
+
+.comp-bot-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.comp-bot-page .comp-model-tag,
+.comp-model-tag,
+.comp-status-tag {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  border-radius: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.comp-verify-badge {
+  border: 0;
+  border-left: 2px solid var(--line-strong);
+  border-radius: 0;
+  background: transparent;
+  padding: 3px 10px;
+}
+.comp-verify-badge.is-ok {
+  border-left-color: var(--good);
+}
+.comp-verify-badge.is-warn {
+  border-left-color: var(--ask);
+}
+
+.comp-steps-card {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+}
+
+.comp-bot-page .comp-quick-btn {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+}
+.comp-bot-page .comp-quick-btn:hover {
+  background: var(--bg-elev);
+  border-color: var(--line-strong);
+}
+
+/* 7. Knowledge, Providers, Reviews, Skills — Monochrome Hairline Calm */
+.kpi-card,
+.kpi-card.tone-emerald,
+.kpi-card.tone-indigo,
+.kpi-card.tone-cyan,
+.kpi-card.tone-violet,
+.studio-pill,
+.studio-pill.tone-cyan,
+.studio-pill.tone-violet,
+.studio-pill.tone-blue,
+.studio-pill.tone-emerald {
+  border-color: var(--line);
+  background: var(--bg-elev);
+  color: var(--ink-2);
+  box-shadow: none;
+}
+
+.kpi-card .kpi-label svg {
+  color: var(--muted);
+}
+
+.studio-card {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  box-shadow: none;
+}
+
+.stacked-bar {
+  border-radius: 4px;
+  height: 8px;
+}
+
+/* 8. Respect reduced motion and explicit .no-motion everywhere */
+@media (prefers-reduced-motion: reduce) {
+  .route > *,
+  .nav-sub,
+  .comp-turn,
+  .comp-steps-list,
+  .comp-drawer,
+  .comp-global-popup,
+  .pop[data-state="open"],
+  .prov-pop[data-state="open"],
+  .run-opt-pop[data-state="open"],
+  .switch-pop[data-state="open"],
+  .cancel-pop[data-state="open"],
+  .select-pop[data-state="open"],
+  .comp-chats-pop[data-state="open"],
+  .settings-search-pop {
+    animation: none;
+  }
+}
+
+.no-motion .route > *,
+.no-motion .nav-sub,
+.no-motion .comp-turn,
+.no-motion .comp-steps-list,
+.no-motion .comp-drawer,
+.no-motion .comp-global-popup,
+.no-motion .pop[data-state="open"],
+.no-motion .prov-pop[data-state="open"],
+.no-motion .run-opt-pop[data-state="open"],
+.no-motion .switch-pop[data-state="open"],
+.no-motion .cancel-pop[data-state="open"],
+.no-motion .select-pop[data-state="open"],
+.no-motion .comp-chats-pop[data-state="open"],
+.no-motion .settings-search-pop {
+  animation: none;
+}

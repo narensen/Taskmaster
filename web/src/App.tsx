@@ -858,28 +858,6 @@ function SideFooter({
               <Settings size={15} strokeWidth={1.6} />
             </Link>
           </Tip>
-          <Tip label="Connect & source control">
-            <Link
-              to="/connect"
-              className={`side-foot-ico-btn ${path === "/connect" ? "on" : ""}`}
-              aria-label="Connect"
-              aria-current={path === "/connect" ? "page" : undefined}
-              onClick={onPick}
-            >
-              <GitBranch size={15} strokeWidth={1.6} />
-            </Link>
-          </Tip>
-          <Tip label="Files" keys={`${MOD} ⇧ E`}>
-            <Link
-              to="/files"
-              className={`side-foot-ico-btn ${path === "/files" ? "on" : ""}`}
-              aria-label="Files"
-              aria-current={path === "/files" ? "page" : undefined}
-              onClick={onPick}
-            >
-              <FolderTree size={15} strokeWidth={1.6} />
-            </Link>
-          </Tip>
           <Tip label="Scorecard & operations">
             <Link
               to="/settings?tab=operations"
@@ -892,16 +870,6 @@ function SideFooter({
             </Link>
           </Tip>
         </div>
-        <Tip label="New run" keys="N">
-          <Link
-            to="/runs/new"
-            className={`side-foot-circle ${path === "/runs/new" ? "on" : ""}`}
-            aria-label="Start new run"
-            onClick={onPick}
-          >
-            <Plus size={14} strokeWidth={1.8} />
-          </Link>
-        </Tip>
       </div>
     </div>
   );

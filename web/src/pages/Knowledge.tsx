@@ -9,13 +9,13 @@ import {
   Flame,
   FolderKanban,
   GitBranch,
+  Layers,
   Map as MapIcon,
   Network,
   Puzzle,
   RefreshCw,
   Save,
   Shield,
-  Sparkles,
 } from "lucide-react";
 import { api, type Atlas, type Policy } from "../api";
 import { toast } from "../overlay";
@@ -26,22 +26,22 @@ import { Skills } from "./Skills";
 type Tab = "atlas" | "policy" | "dictionary" | "errorography" | "skills";
 
 const LANG_COLORS: Record<string, string> = {
-  Rust: "#f97316",
-  TypeScript: "#3b82f6",
-  JavaScript: "#eab308",
-  Python: "#22c55e",
-  CSS: "#a855f7",
-  HTML: "#ec4899",
-  Go: "#06b6d4",
-  JSON: "#64748b",
-  TOML: "#94a3b8",
-  Markdown: "#14b8a6",
-  Shell: "#10b981",
+  Rust: "#d4d4d8",
+  TypeScript: "#a1a1aa",
+  JavaScript: "#71717a",
+  Python: "#e4e4e7",
+  CSS: "#52525b",
+  HTML: "#8b8b96",
+  Go: "#b4b4be",
+  JSON: "#3f3f46",
+  TOML: "#63636e",
+  Markdown: "#9ca3af",
+  Shell: "#c4c4cc",
 };
 
 function langColor(lang: string, i: number): string {
   if (LANG_COLORS[lang]) return LANG_COLORS[lang]!;
-  const palette = ["#6366f1", "#06b6d4", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6"];
+  const palette = ["#d4d4d8", "#a1a1aa", "#71717a", "#e4e4e7", "#52525b", "#8b8b96"];
   return palette[i % palette.length]!;
 }
 
@@ -91,22 +91,22 @@ function AtlasPanel() {
       {/* Top KPI + Rebuild Bar */}
       <div className="atlas-header">
         <div className="telemetry-kpi-grid">
-          <div className="kpi-card tone-indigo">
+          <div className="kpi-card">
             <div className="kpi-label"><FolderKanban size={13} aria-hidden /> Source Files</div>
             <div className="kpi-value mono">{atlas.total_files.toLocaleString()}</div>
             <div className="kpi-sub muted">{atlas.modules.length} module clusters</div>
           </div>
-          <div className="kpi-card tone-cyan">
-            <div className="kpi-label"><Sparkles size={13} aria-hidden /> Lines of Code</div>
+          <div className="kpi-card">
+            <div className="kpi-label"><Layers size={13} aria-hidden /> Lines of Code</div>
             <div className="kpi-value mono">{atlas.total_lines.toLocaleString()}</div>
             <div className="kpi-sub muted">{atlas.languages.length} languages</div>
           </div>
-          <div className="kpi-card tone-violet">
+          <div className="kpi-card">
             <div className="kpi-label"><Network size={13} aria-hidden /> Import Hubs</div>
             <div className="kpi-value mono">{atlas.hubs.length}</div>
             <div className="kpi-sub muted">High-fan-in core files</div>
           </div>
-          <div className="kpi-card tone-emerald">
+          <div className="kpi-card">
             <div className="kpi-label"><GitBranch size={13} aria-hidden /> Indexed Commit</div>
             <div className="kpi-value mono">{atlas.head ?? "uncommitted"}</div>
             <div className="kpi-sub muted">Cached at .taskmaster/atlas.json</div>
@@ -116,7 +116,7 @@ function AtlasPanel() {
         <div className="row between wrap gap">
           <div className="row gap wrap">
             {atlas.conventions.map((c) => (
-              <span key={c} className="studio-pill tone-cyan">{c}</span>
+              <span key={c} className="studio-pill">{c}</span>
             ))}
           </div>
           <button

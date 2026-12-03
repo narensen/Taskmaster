@@ -134,3 +134,113 @@ test("project switcher popup opens at bottom-left, New Run & Gallery are centere
   await page.getByTestId("computer-chats-btn").click();
   await expect(page.getByRole("dialog", { name: "Computer conversations" })).toBeVisible();
 });
+
+test("global popup notifies for Computer clarification questions and Computer preview supports full screen", async ({ open, page }) => {
+  let resolved = false;
+  let sentNote: string | null = null;
+  const session = {
+    id: "comp-clarify-1",
+    task: "Message Alex on Slack",
+    harness: "claude",
+    model: null,
+    status: "needs_human",
+    created_at: 1733200000,
+    parent_session_id: null,
+    agents: [{ id: "main", name: "Main Agent", role: "coordinator", task: "", harness: "claude", model: null, status: "waiting_for_human", activity: [], report: "" }],
+    steps: [],
+    handoff: {
+      id: "ho-alex-1",
+      agent_name: "Main Agent",
+      category: "clarification",
+      reason: "Which Alex should I message?",
+      instructions: "Two contacts named Alex appear on screen.",
+      options: ["Alex Rivera", "Alex Kim"],
+    },
+    latest_screen: null,
+    final_reply: "",
+    error: null,
+  };
+
+  await page.route("**/api/computer/sessions**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === "/api/computer/sessions") {
+      return route.fulfill({
+        json: {
+          sessions: resolved
+            ? []
+            : [{ id: session.id, task: session.task, harness: "claude", model: null, status: "needs_human", created_at: session.created_at, agent_count: 1, step_count: 0 }],
+        },
+      });
+    }
+    if (url.pathname === `/api/computer/sessions/${session.id}/resume` && req.method() === "POST") {
+      const body = req.postDataJSON() as { note?: string } | null;
+      sentNote = body?.note ?? null;
+      resolved = true;
+      return route.fulfill({ json: { ...session, status: "running", handoff: null } });
+    }
+    if (url.pathname === `/api/computer/sessions/${session.id}`) {
+      return route.fulfill({ json: resolved ? { ...session, status: "running", handoff: null } : session });
+    }
+    return route.continue();
+  });
+
+  await open("/");
+  const popup = page.getByTestId("computer-handoff-popup");
+  await expect(popup).toBeVisible({ timeout: 8000 });
+  await expect(popup).toContainText("Which Alex should I message?");
+  await popup.getByRole("button", { name: "Alex Rivera" }).click();
+  await expect.poll(() => sentNote).toBe("Alex Rivera");
+  await expect(popup).toHaveCount(0);
+
+  // Computer preview Full screen modal opens cleanly and closes on Escape
+  await page.route("**/api/computer/status", (route) =>
+    route.fulfill({
+      json: {
+        enabled: true,
+        mode: "virtual",
+        virtual_desktop: {
+          installed: true,
+          xvfb_installed: true,
+          openbox_installed: true,
+          running: true,
+          display: ":99",
+          pid: 12345,
+          width: 1920,
+          height: 1080,
+          chrome_running: true,
+          cdp_port: 9222,
+          cdp_url: "http://127.0.0.1:9222",
+        },
+        display: ":99",
+        wayland: null,
+        wayland_remote_connected: false,
+        screenshot_backend: "scrot",
+        pointer_backend: "xdotool",
+        keyboard_backend: "xdotool",
+        window_backend: "wmctrl",
+        clipboard_backend: "xclip",
+        install_hint: null,
+      },
+    }),
+  );
+  await page.route("**/api/computer/screen", (route) =>
+    route.fulfill({
+      json: {
+        mime: "image/png",
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        info: "Virtual 1280x720",
+        hash: "h1",
+        unchanged: false,
+      },
+    }),
+  );
+  await page.goto(new URL("/computer", page.url()).href);
+  await page.getByRole("button", { name: /Screen & tools/i }).click();
+  await page.getByTestId("computer-fullscreen-btn").click();
+  const fsDialog = page.getByTestId("computer-fullscreen-dialog");
+  await expect(fsDialog).toBeVisible();
+  await expect(fsDialog).toContainText("Virtual Desktop (:99)");
+  await page.keyboard.press("Escape");
+  await expect(fsDialog).toHaveCount(0);
+});

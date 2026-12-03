@@ -22,8 +22,10 @@ import {
   Hand,
   Keyboard,
   Laptop,
+  Maximize2,
   MessageSquare,
   MessageSquarePlus,
+  Minimize2,
   Monitor,
   MousePointer2,
   PanelRight,
@@ -165,6 +167,7 @@ export function Computer() {
   const [chatsOpen, setChatsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"screen" | "logs">("screen");
+  const [fullscreen, setFullscreen] = useState(false);
   const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -279,7 +282,7 @@ export function Computer() {
     const timer = window.setInterval(() => {
       void api.getComputerSession(id).then((next) => {
         setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
-        if (next.latest_screen) {
+        if (next.latest_screen && !(isVirtual && liveFeed)) {
           setScreen(next.latest_screen);
         }
         if (next.status !== "running" && next.status !== "needs_human") {
@@ -288,14 +291,24 @@ export function Computer() {
       }, () => {});
     }, 1200);
     return () => window.clearInterval(timer);
-  }, [activeSession?.id, activeSession?.status]);
+  }, [activeSession?.id, activeSession?.status, isVirtual, liveFeed]);
 
   const lastMonitorHash = useRef<string | undefined>(undefined);
 
-  // Live silent virtual monitor stream (only in Virtual Computer mode while drawer is open;
-  // compact downscaled JPEG with md5 frame-hash skip avoids multi-MB PNG redraws).
   useEffect(() => {
-    if (!isVirtual || !drawerOpen || !liveFeed || !caps?.enabled) return;
+    if (!fullscreen) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreen]);
+
+  // Live silent virtual monitor stream (when drawer screen tab OR fullscreen is open;
+  // compact downscaled JPEG with md5 frame-hash skip avoids redundant redraws & glitches).
+  useEffect(() => {
+    const viewingScreen = fullscreen || (drawerOpen && drawerTab === "screen");
+    if (!isVirtual || !viewingScreen || !liveFeed || !caps?.enabled) return;
     let busy = false;
     const intervalMs = inSandbox ? 900 : 2000;
     const tick = () => {
@@ -318,7 +331,7 @@ export function Computer() {
     tick();
     const timer = window.setInterval(tick, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isVirtual, drawerOpen, liveFeed, caps?.enabled, inSandbox]);
+  }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, caps?.enabled, inSandbox]);
 
   // Smooth auto-scroll when turns or latest steps grow.
   const latestStepCount = activeSession?.steps?.length ?? 0;
@@ -502,10 +515,13 @@ export function Computer() {
   const onScreenClick = async (e: MouseEvent<HTMLImageElement>) => {
     const img = e.currentTarget;
     const rect = img.getBoundingClientRect();
-    if (!rect.width || !rect.height || !img.naturalWidth || !img.naturalHeight) return;
-    const x = Math.round(((e.clientX - rect.left) / rect.width) * img.naturalWidth);
-    const y = Math.round(((e.clientY - rect.top) / rect.height) * img.naturalHeight);
-    await act({ action: "click", x, y, wait_after: 0.4, capture_after: true }, `Clicked (${x}, ${y})`);
+    if (!rect.width || !rect.height) return;
+    const nx = Math.max(0, Math.min(999, Math.round(((e.clientX - rect.left) / rect.width) * 1000)));
+    const ny = Math.max(0, Math.min(999, Math.round(((e.clientY - rect.top) / rect.height) * 1000)));
+    await act(
+      { action: "click", coord_space: "normalized", x: nx, y: ny, wait_after: 0.35, capture_after: !(isVirtual && liveFeed) },
+      `Clicked (${nx}, ${ny})`,
+    );
   };
 
   const uploadFiles = async (fileList: FileList | File[]) => {
@@ -627,19 +643,20 @@ export function Computer() {
     toast("Computer history cleared");
   };
 
-  const resumeHandoff = async (e?: FormEvent) => {
+  const resumeHandoff = async (e?: FormEvent, replyOverride?: string) => {
     e?.preventDefault();
     if (!activeSession) return;
+    const noteText = replyOverride !== undefined ? replyOverride : handoffNote.trim();
     setResuming(true);
     setError(null);
     try {
       const next = await api.resumeComputerSession(
         activeSession.id,
-        handoffNote.trim() || undefined,
+        noteText || undefined,
       );
       setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
-      setHandoffNote("");
-      toast("Control returned to Taskmaster");
+      if (replyOverride === undefined) setHandoffNote("");
+      toast("Reply sent to Computer");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1245,15 +1262,30 @@ export function Computer() {
                               </div>
                               <div className="strong small">{turn.handoff.reason}</div>
                               <p className="small muted">{turn.handoff.instructions}</p>
+                              {turn.handoff.options && turn.handoff.options.length > 0 && (
+                                <div className="comp-handoff-options">
+                                  {turn.handoff.options.map((opt) => (
+                                    <button
+                                      key={opt}
+                                      type="button"
+                                      className="small comp-handoff-opt"
+                                      disabled={resuming}
+                                      onClick={() => void resumeHandoff(undefined, opt)}
+                                    >
+                                      {opt}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
                               <div className="comp-handoff-row">
                                 <input
                                   className="grow"
                                   value={handoffNote}
                                   onChange={(e) => setHandoffNote(e.target.value)}
-                                  placeholder="Optional note (e.g. Signed in)…"
+                                  placeholder="Answer Computer's question or add a note…"
                                 />
                                 <button type="submit" className="primary small" disabled={resuming}>
-                                  <Play size={11} /> {resuming ? "Resuming…" : "Done"}
+                                  <Play size={11} /> {resuming ? "Sending…" : "Done"}
                                 </button>
                               </div>
                             </form>
@@ -1393,14 +1425,29 @@ export function Computer() {
                 </button>
               )}
               {drawerTab === "screen" && (
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={!caps?.enabled || capturing}
-                  onClick={() => void capture(true)}
-                >
-                  <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={!caps?.enabled || capturing}
+                    onClick={() => void capture(true)}
+                  >
+                    <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={!screen && !isVirtual && !caps?.enabled}
+                    onClick={() => {
+                      if (!screen && caps?.enabled) void capture(false);
+                      setFullscreen(true);
+                    }}
+                    title="View Virtual Desktop in full screen"
+                    data-testid="computer-fullscreen-btn"
+                  >
+                    <Maximize2 size={12} /> Full screen
+                  </button>
+                </>
               )}
               <button
                 type="button"
@@ -1425,15 +1472,29 @@ export function Computer() {
               <>
             {screen ? (
               <div className="comp-drawer-screen">
-                <img
-                  src={`data:${screen.mime};base64,${screen.data}`}
-                  alt={isVirtual ? "Virtual computer desktop" : "Local desktop screen"}
-                  title="Click anywhere on the image to click there directly"
-                  onClick={(e) => void onScreenClick(e)}
-                />
+                <div className="comp-screen-frame">
+                  <img
+                    src={`data:${screen.mime};base64,${screen.data}`}
+                    alt={isVirtual ? "Virtual computer desktop" : "Local desktop screen"}
+                    title="Click to interact · double-click for full screen"
+                    decoding="sync"
+                    draggable={false}
+                    onClick={(e) => void onScreenClick(e)}
+                    onDoubleClick={() => setFullscreen(true)}
+                  />
+                  <button
+                    type="button"
+                    className="comp-screen-expand"
+                    onClick={() => setFullscreen(true)}
+                    aria-label="Open full screen preview"
+                    title="Full screen"
+                  >
+                    <Maximize2 size={13} aria-hidden />
+                  </button>
+                </div>
                 <div className="small muted mono">
                   {isVirtual
-                    ? `Isolated ${caps?.virtual_desktop?.display ?? ":99"} · click screen to interact`
+                    ? `Isolated ${caps?.virtual_desktop?.display ?? ":99"} · click to interact · double-click for full screen`
                     : `${screen.info} · click image to click screen`}
                 </div>
               </div>
@@ -1624,6 +1685,125 @@ export function Computer() {
             )}
           </div>
         </aside>
+      )}
+
+      {fullscreen && (
+        <div
+          className="comp-fullscreen-backdrop"
+          role="dialog"
+          aria-label="Full screen virtual desktop"
+          data-testid="computer-fullscreen-dialog"
+        >
+          <div className="comp-fullscreen-bar">
+            <div className="row gap small">
+              <Monitor size={14} aria-hidden />
+              <span className="strong">
+                {isVirtual ? `Virtual Desktop (${caps?.virtual_desktop?.display ?? ":99"})` : "Desktop Screen"}
+              </span>
+              {screen?.info && <span className="mono muted clip">{screen.info}</span>}
+            </div>
+            <div className="row gap small">
+              {isVirtual && (
+                <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
+                  <input
+                    type="checkbox"
+                    checked={liveFeed}
+                    onChange={(e) => setLiveFeed(e.target.checked)}
+                  />
+                  <span>Live</span>
+                </label>
+              )}
+              <button
+                type="button"
+                className="ghost small"
+                disabled={!caps?.enabled || capturing}
+                onClick={() => void capture(false)}
+              >
+                <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
+              </button>
+              <button
+                type="button"
+                className="small"
+                onClick={() => setFullscreen(false)}
+              >
+                <Minimize2 size={12} /> Exit full screen
+              </button>
+            </div>
+          </div>
+
+          <div className="comp-fullscreen-stage">
+            {screen ? (
+              <img
+                src={`data:${screen.mime};base64,${screen.data}`}
+                alt={isVirtual ? "Full screen virtual desktop" : "Full screen local desktop"}
+                title="Click anywhere on the screen to click there directly"
+                decoding="sync"
+                draggable={false}
+                onClick={(e) => void onScreenClick(e)}
+              />
+            ) : (
+              <div className="small muted">Waiting for screen capture…</div>
+            )}
+          </div>
+
+          {(isVirtual || activeSession?.handoff) && (
+            <div className="comp-fullscreen-foot">
+              {activeSession?.handoff && (
+                <form className="comp-fullscreen-handoff" onSubmit={(e) => void resumeHandoff(e)}>
+                  <div className="row gap small">
+                    <Hand size={13} aria-hidden />
+                    <span className="strong">{activeSession.handoff.reason}</span>
+                    <span className="muted">— {activeSession.handoff.instructions}</span>
+                  </div>
+                  <div className="row gap wrap">
+                    {activeSession.handoff.options?.map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        className="small comp-handoff-opt"
+                        disabled={resuming}
+                        onClick={() => void resumeHandoff(undefined, opt)}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                    <input
+                      className="grow"
+                      value={handoffNote}
+                      onChange={(e) => setHandoffNote(e.target.value)}
+                      placeholder="Reply or add note…"
+                    />
+                    <button type="submit" className="primary small" disabled={resuming}>
+                      <Play size={11} /> {resuming ? "Sending…" : "Done"}
+                    </button>
+                  </div>
+                </form>
+              )}
+              {isVirtual && (
+                <form className="comp-fullscreen-kbd" onSubmit={(e) => void sendVirtualText(e)}>
+                  <input
+                    className="grow"
+                    value={virtualTypeText}
+                    onChange={(e) => setVirtualTypeText(e.target.value)}
+                    placeholder="Click a field above, then type here and press Enter…"
+                    disabled={!caps?.enabled}
+                  />
+                  <button type="submit" className="small" disabled={!caps?.enabled || !virtualTypeText}>
+                    Type
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    disabled={!caps?.enabled}
+                    onClick={() => void act({ action: "press", key: "Return", wait_after: 0.4, capture_after: !liveFeed })}
+                  >
+                    ↵ Return
+                  </button>
+                </form>
+              )}
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

@@ -2102,6 +2102,7 @@ export interface ComputerSession {
     category: string;
     reason: string;
     instructions: string;
+    options?: string[];
   } | null;
   latest_screen: {
     mime: string;

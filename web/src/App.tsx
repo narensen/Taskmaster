@@ -25,19 +25,23 @@ import {
   GitBranch,
   GitMerge,
   GitPullRequest,
+  Hand,
   LayoutGrid,
   Monitor,
   Pin,
   PinOff,
+  Play,
   Plug,
   Plus,
   Puzzle,
   Search,
   Settings,
+  Square,
   Trash2,
+  X,
   type LucideIcon,
 } from "lucide-react";
-import { api, setToken, token, tokenFromRedirect, type RunSummary } from "./api";
+import { api, setToken, token, tokenFromRedirect, type ComputerSession, type RunSummary } from "./api";
 import { requestClone } from "./commands";
 import { Link, match, navigate, usePath } from "./router";
 import { Gallery } from "./pages/Gallery";
@@ -58,7 +62,7 @@ import { ConnectionBanner } from "./shell/Connection";
 import { QuickTerminal } from "./lazy";
 import { Tip, TipProvider } from "./components/Tip";
 import { keys as qk, prefetchRun, prefetchSettings, useSettings } from "./query";
-import { watchRuns } from "./notify";
+import { watchComputerHandoff, watchRuns } from "./notify";
 import { MOD, isDesktop, isMac } from "./desktop";
 
 const PaletteLazy = lazy(() => import("./palette").then((m) => ({ default: m.Palette })));
@@ -903,6 +907,208 @@ function SideFooter({
   );
 }
 
+function useWaitingComputerSession(signedIn: boolean): {
+  waiting: ComputerSession | null;
+  clearWaiting: () => void;
+} {
+  const [waiting, setWaiting] = useState<ComputerSession | null>(null);
+  const loadedId = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!signedIn) {
+      setWaiting(null);
+      loadedId.current = null;
+      return;
+    }
+    let alive = true;
+    const poll = () => {
+      if (document.visibilityState !== "visible") return;
+      api
+        .computerSessions()
+        .then((res) => {
+          if (!alive) return;
+          const hit = res.sessions.find((s) => s.status === "needs_human");
+          if (!hit) {
+            loadedId.current = null;
+            setWaiting(null);
+            watchComputerHandoff(null);
+            return;
+          }
+          if (loadedId.current === hit.id) return;
+          loadedId.current = hit.id;
+          void api
+            .getComputerSession(hit.id)
+            .then((full) => {
+              if (!alive) return;
+              if (full.status !== "needs_human" || !full.handoff) {
+                loadedId.current = null;
+                setWaiting(null);
+                watchComputerHandoff(null);
+                return;
+              }
+              setWaiting(full);
+              watchComputerHandoff(full);
+            })
+            .catch(() => {
+              loadedId.current = null;
+            });
+        })
+        .catch(() => {});
+    };
+    const initial = window.setTimeout(poll, 1800);
+    const interval = window.setInterval(poll, 3500);
+    const onVis = () => {
+      if (document.visibilityState === "visible") poll();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      alive = false;
+      window.clearTimeout(initial);
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [signedIn]);
+
+  const clearWaiting = useCallback(() => {
+    loadedId.current = null;
+    setWaiting(null);
+    watchComputerHandoff(null);
+  }, []);
+
+  return { waiting, clearWaiting };
+}
+
+function ComputerInterventionPopup({
+  session,
+  onResolved,
+  onDismiss,
+}: {
+  session: ComputerSession;
+  onResolved: () => void;
+  onDismiss: (handoffId: string) => void;
+}) {
+  const ho = session.handoff;
+  const [reply, setReply] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!ho) return null;
+
+  const submitReply = async (text?: string) => {
+    const note = text !== undefined ? text : reply.trim();
+    setBusy(true);
+    try {
+      await api.resumeComputerSession(session.id, note || undefined);
+      setReply("");
+      onResolved();
+      toast("Reply sent to Computer");
+    } catch (err) {
+      toast("Could not resume Computer", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stop = async () => {
+    setBusy(true);
+    try {
+      await api.cancelComputerSession(session.id);
+      onResolved();
+      toast("Computer session stopped");
+    } catch (err) {
+      toast("Could not stop session", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <aside
+      className="comp-global-popup"
+      role="dialog"
+      aria-label="Computer needs your input"
+      data-testid="computer-handoff-popup"
+    >
+      <div className="comp-global-popup-head">
+        <div className="row gap small">
+          <Hand size={14} aria-hidden />
+          <span className="strong small">Computer asks</span>
+          <span className="comp-handoff-pill mono">{ho.category.replace(/_/g, " ")}</span>
+        </div>
+        <button
+          type="button"
+          className="icon"
+          aria-label="Dismiss popup"
+          onClick={() => onDismiss(ho.id)}
+        >
+          <X size={13} />
+        </button>
+      </div>
+
+      <div className="comp-global-popup-body">
+        <div className="strong small">{ho.reason}</div>
+        <div className="muted small">{ho.instructions}</div>
+        {session.latest_screen && (
+          <button
+            type="button"
+            className="comp-global-popup-shot"
+            onClick={() => navigate("/computer")}
+            title="Open Computer view"
+          >
+            <img
+              src={`data:${session.latest_screen.mime};base64,${session.latest_screen.data}`}
+              alt="Current desktop context"
+            />
+          </button>
+        )}
+      </div>
+
+      {ho.options && ho.options.length > 0 && (
+        <div className="comp-handoff-options">
+          {ho.options.map((opt) => (
+            <button
+              key={opt}
+              type="button"
+              className="small comp-handoff-opt"
+              disabled={busy}
+              onClick={() => void submitReply(opt)}
+            >
+              {opt}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <form
+        className="comp-global-popup-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submitReply();
+        }}
+      >
+        <input
+          value={reply}
+          onChange={(e) => setReply(e.target.value)}
+          placeholder="Reply or tell Computer what to do…"
+          disabled={busy}
+        />
+        <div className="row between gap wrap">
+          <div className="row gap">
+            <button type="button" className="ghost small" onClick={() => navigate("/computer")}>
+              Open Computer
+            </button>
+            <button type="button" className="ghost small" disabled={busy} onClick={() => void stop()}>
+              <Square size={10} /> Stop
+            </button>
+          </div>
+          <button type="submit" className="primary small" disabled={busy}>
+            <Play size={11} /> {busy ? "Sending…" : "Done"}
+          </button>
+        </div>
+      </form>
+    </aside>
+  );
+}
+
 export function App() {
   const path = usePath();
   const signedIn = useSignedIn();
@@ -921,6 +1127,8 @@ export function App() {
   const [keys, setKeys] = useState(false);
   const runs = useRuns(signedIn);
   const settings = useSettings();
+  const { waiting: waitingComputer, clearWaiting: clearWaitingComputer } = useWaitingComputerSession(signedIn);
+  const [dismissedHandoffId, setDismissedHandoffId] = useState<string | null>(null);
   usePrefetchScreens();
 
   useEffect(() => {
@@ -1081,6 +1289,7 @@ export function App() {
                   <Link key={item.to} to={item.to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={() => setDrawer(false)}>
                     <Icon size={14} strokeWidth={1.65} />
                     <span>{item.label}</span>
+                    {item.to === "/computer" && waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
                   </Link>
                 );
               })}
@@ -1132,6 +1341,13 @@ export function App() {
           )}
           <ContextMenu />
           <ConfirmDialog />
+          {waitingComputer?.handoff && path !== "/computer" && dismissedHandoffId !== waitingComputer.handoff.id && (
+            <ComputerInterventionPopup
+              session={waitingComputer}
+              onResolved={clearWaitingComputer}
+              onDismiss={setDismissedHandoffId}
+            />
+          )}
           <Toasts theme={p.theme} />
         </div>
       </RunsContext.Provider>

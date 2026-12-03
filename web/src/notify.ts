@@ -68,26 +68,26 @@ export async function allowNotifications(): Promise<boolean> {
 
 // The desktop plugin does not report clicks on desktop systems, so a notification marks
 // its run, and the window coming to the front soon after opens it.
-let clicked: { id: string; until: number } | null = null;
+let clicked: { route: string; until: number } | null = null;
 window.addEventListener("focus", () => {
-  if (clicked && clicked.until > Date.now()) open(clicked.id);
+  if (clicked && clicked.until > Date.now()) navigate(clicked.route);
   clicked = null;
 });
 
-async function desktop(title: string, body: string, run: string) {
+async function desktop(title: string, body: string, tag: string, route: string) {
   if (!prefs().notify || document.hasFocus()) return;
   const t = tauriNotification();
   if (t) {
     if (!(await t.isPermissionGranted())) return;
     t.sendNotification({ title, body });
-    clicked = { id: run, until: Date.now() + 60_000 };
+    clicked = { route, until: Date.now() + 60_000 };
     return;
   }
   if (!isDesktop() && "Notification" in window && Notification.permission === "granted") {
-    const n = new Notification(title, { body, tag: `taskmaster-${run}` });
+    const n = new Notification(title, { body, tag });
     n.onclick = () => {
       window.focus();
-      open(run);
+      navigate(route);
       n.close();
     };
   }
@@ -105,17 +105,40 @@ export function watchRuns(runs: RunSummary[]) {
     const was = before.get(run.id);
     if (!was) continue;
     const asks = run.pending_approvals ?? 0;
+    const route = `/runs/${encodeURIComponent(run.id)}`;
     if (was.phase !== run.phase) {
       if (run.phase === "done" && WORKING.has(was.phase)) {
         if (prefs().sound) tick();
-        void desktop("Run finished", `${run.id}: ${run.pages.filter((p) => p.state === "passed").length} of ${run.pages.length} pages passed`, run.id);
+        void desktop("Run finished", `${run.id}: ${run.pages.filter((p) => p.state === "passed").length} of ${run.pages.length} pages passed`, `taskmaster-${run.id}`, route);
       } else if (run.phase === "failed" && WORKING.has(was.phase) && !run.cancelled) {
-        void desktop("Run failed", `${run.id}${run.error ? `: ${run.error.slice(0, 120)}` : ""}`, run.id);
+        void desktop("Run failed", `${run.id}${run.error ? `: ${run.error.slice(0, 120)}` : ""}`, `taskmaster-${run.id}`, route);
       } else if (run.phase === "awaiting_approval") {
-        void desktop("A plan is waiting for you", `${run.id} needs your approval to build`, run.id);
+        void desktop("A plan is waiting for you", `${run.id} needs your approval to build`, `taskmaster-${run.id}`, route);
       }
     } else if (asks > was.asks) {
-      void desktop("A tool call is waiting for you", `${run.id} asks before running a risky tool`, run.id);
+      void desktop("A tool call is waiting for you", `${run.id} asks before running a risky tool`, `taskmaster-${run.id}`, route);
     }
   }
+}
+
+let lastComputerHandoffId: string | null = null;
+
+/** Notify the user once per Computer human-intervention prompt when a session waits on input. */
+export function watchComputerHandoff(
+  session: { id: string; handoff: { id: string; reason: string; instructions: string } | null } | null,
+) {
+  const ho = session?.handoff;
+  if (!ho) {
+    lastComputerHandoffId = null;
+    return;
+  }
+  if (lastComputerHandoffId === ho.id) return;
+  lastComputerHandoffId = ho.id;
+  if (prefs().sound) tick();
+  void desktop(
+    ho.reason || "Computer needs your input",
+    ho.instructions.slice(0, 180),
+    `taskmaster-computer-${ho.id}`,
+    "/computer",
+  );
 }

@@ -13641,3 +13641,187 @@ a.flow-top-perm:hover {
 .settings-tab-pane {
   contain: layout style;
 }
+
+/* ==========================================================================
+   Virtual Desktop Fullscreen Preview & Global Computer Handoff Popup
+   ========================================================================== */
+.comp-screen-frame {
+  position: relative;
+  width: 100%;
+}
+
+.comp-screen-expand {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity var(--t-fast) ease, background-color var(--t-fast) ease;
+}
+.comp-screen-frame:hover .comp-screen-expand,
+.comp-screen-expand:focus-visible {
+  opacity: 1;
+}
+.comp-screen-expand:hover {
+  background: var(--bg-elev);
+}
+
+.comp-fullscreen-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(8, 8, 9, 0.94);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  color: var(--ink);
+}
+
+.comp-fullscreen-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.comp-fullscreen-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  overflow: hidden;
+}
+
+.comp-fullscreen-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  cursor: crosshair;
+  user-select: none;
+}
+
+.comp-fullscreen-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.comp-fullscreen-handoff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+}
+
+.comp-fullscreen-kbd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.comp-handoff-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.comp-handoff-opt {
+  border: 1px solid var(--line-strong);
+  background: var(--bg-hover);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.comp-handoff-opt:hover:not(:disabled) {
+  border-color: var(--ink);
+  background: var(--bg-active);
+}
+
+.nav-alert-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ask);
+  margin-left: auto;
+  flex: none;
+}
+
+.comp-global-popup {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 88;
+  width: min(400px, calc(100vw - 24px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  box-shadow: var(--shadow-2);
+}
+
+.comp-global-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.comp-global-popup-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.comp-global-popup-shot {
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg-sunken);
+  display: block;
+}
+.comp-global-popup-shot img {
+  width: 100%;
+  max-height: 140px;
+  object-fit: cover;
+  display: block;
+}
+
+.comp-global-popup-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

@@ -1,6 +1,6 @@
 // Embedded live Virtual Desktop monitor and Computer/CDP tool feed inside RunView.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ExternalLink, Monitor, Pause, Play, RefreshCw } from "lucide-react";
+import { ExternalLink, Maximize2, Minimize2, Monitor, Pause, Play, RefreshCw } from "lucide-react";
 import { api, type ComputerCapabilities } from "../api";
 import { Link } from "../router";
 import { isComputerOrBrowserTool, toolHeadline, type Surface, type ToolItem } from "./model";
@@ -22,8 +22,18 @@ export function RunComputerPanel({
   const [screen, setScreen] = useState<{ mime: string; data: string; info: string } | null>(null);
   const [live, setLive] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const lastHash = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (!fullscreen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFullscreen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fullscreen]);
 
   const steps = useMemo<ComputerStepRow[]>(() => {
     const out: ComputerStepRow[] = [];
@@ -135,6 +145,17 @@ export function RunComputerPanel({
           >
             <RefreshCw size={12} aria-hidden />
           </button>
+          <button
+            type="button"
+            className="ghost small"
+            disabled={!screen}
+            onClick={() => setFullscreen(true)}
+            title="View Virtual Desktop in full screen"
+            data-testid="run-computer-fullscreen"
+          >
+            <Maximize2 size={12} aria-hidden />
+            <span>Full screen</span>
+          </button>
           <Link to="/computer" className="button ghost small">
             <span>Open</span>
             <ExternalLink size={11} aria-hidden />
@@ -148,6 +169,10 @@ export function RunComputerPanel({
             src={`data:${screen.mime};base64,${screen.data}`}
             alt="Live desktop view for this run"
             className="rcp-img"
+            decoding="sync"
+            draggable={false}
+            onDoubleClick={() => setFullscreen(true)}
+            title="Double-click for full screen"
           />
         ) : (
           <div className="rcp-empty muted small">
@@ -160,6 +185,55 @@ export function RunComputerPanel({
         )}
         {screen?.info && <div className="rcp-caption mono small muted">{screen.info}</div>}
       </div>
+
+      {fullscreen && screen && (
+        <div className="comp-fullscreen-backdrop" role="dialog" aria-label="Full screen virtual desktop preview">
+          <div className="comp-fullscreen-bar">
+            <div className="row gap small">
+              <Monitor size={14} aria-hidden />
+              <span className="strong">
+                {virtualRunning ? `Virtual Desktop (${caps?.virtual_desktop.display ?? "Xvfb"})` : "Computer & Browser"}
+              </span>
+              {screen.info && <span className="mono muted clip">{screen.info}</span>}
+            </div>
+            <div className="row gap small">
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => setLive((v) => !v)}
+              >
+                {live ? <Pause size={12} aria-hidden /> : <Play size={12} aria-hidden />}
+                <span>{live ? "Live" : "Paused"}</span>
+              </button>
+              <button
+                type="button"
+                className="ghost small"
+                disabled={busy || !canCapture}
+                onClick={() => void captureOnce()}
+              >
+                <RefreshCw size={12} aria-hidden />
+                <span>Refresh</span>
+              </button>
+              <button
+                type="button"
+                className="small"
+                onClick={() => setFullscreen(false)}
+              >
+                <Minimize2 size={12} aria-hidden />
+                <span>Exit full screen</span>
+              </button>
+            </div>
+          </div>
+          <div className="comp-fullscreen-stage">
+            <img
+              src={`data:${screen.mime};base64,${screen.data}`}
+              alt="Full screen virtual desktop preview"
+              decoding="sync"
+              draggable={false}
+            />
+          </div>
+        </div>
+      )}
 
       <div className="rcp-feed">
         <div className="rcp-feed-head small muted">

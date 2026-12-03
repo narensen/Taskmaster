@@ -3912,6 +3912,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 name = "taskmaster-desktop"
 version = "2.1.0"
 dependencies = [
+ "objc2",
  "serde",
  "serde_json",
  "tauri",
@@ -3920,6 +3921,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tm-launcher",
+ "webkit2gtk",
 ]
 
 [[package]]

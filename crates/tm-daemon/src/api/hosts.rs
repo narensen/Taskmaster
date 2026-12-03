@@ -15,8 +15,10 @@
 //! A token is checked against the host before it is written, stored only in the home
 //! directory, and sent to git as one request header. It is not written into the remote URL.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
@@ -64,24 +66,97 @@ fn status_for(message: &str) -> StatusCode {
     }
 }
 
-fn state_of(project: &std::path::Path) -> Result<Value, String> {
+type MetaStamp = Option<(u64, u128)>;
+
+#[derive(Clone)]
+struct CachedGitState {
+    at: Instant,
+    head_stamp: MetaStamp,
+    index_stamp: MetaStamp,
+    config_stamp: MetaStamp,
+    remotes: Vec<Value>,
+    payload: Value,
+}
+
+static GIT_STATE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedGitState>>> = OnceLock::new();
+const GIT_CACHE_TTL: Duration = Duration::from_secs(2);
+
+fn file_stamp(path: PathBuf) -> MetaStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some((meta.len(), mtime))
+}
+
+fn invalidate_git_cache(project: &Path) {
+    if let Some(cache) = GIT_STATE_CACHE.get() {
+        cache.lock().unwrap().remove(project);
+    }
+}
+
+fn state_of(project: &Path) -> Result<Value, String> {
     if !git::is_repo(project) {
         return Ok(json!({ "repo": false, "branch": null, "detached": false, "dirty": false, "remotes": [] }));
     }
-    let branch = git::current_branch(project);
-    let detached = branch.is_none() && git::has_head(project);
-    let remotes = git::remotes(project).map_err(|err| crate::api::redact(&format!("{err:#}")))?;
-    let remotes: Vec<Value> = remotes
-        .into_iter()
-        .map(|(name, url)| json!({ "name": name, "url": crate::api::redact(&url) }))
-        .collect();
-    Ok(json!({
+    let head_stamp = file_stamp(project.join(".git/HEAD"));
+    let index_stamp = file_stamp(project.join(".git/index"));
+    let config_stamp = file_stamp(project.join(".git/config"));
+    let cached = GIT_STATE_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .get(project)
+        .cloned();
+    if let Some(ref c) = cached
+        && c.at.elapsed() < GIT_CACHE_TTL
+        && c.head_stamp == head_stamp
+        && c.index_stamp == index_stamp
+        && c.config_stamp == config_stamp
+    {
+        return Ok(c.payload.clone());
+    }
+    let (branch, detached, dirty) = match git::head_and_dirty(project) {
+        Some(triple) => triple,
+        None => {
+            let branch = git::current_branch(project);
+            let detached = branch.is_none() && git::has_head(project);
+            (branch, detached, git::dirty(project))
+        }
+    };
+    let remotes: Vec<Value> = if let Some(ref c) = cached
+        && c.config_stamp.is_some()
+        && c.config_stamp == config_stamp
+    {
+        c.remotes.clone()
+    } else {
+        git::remotes(project)
+            .map_err(|err| crate::api::redact(&format!("{err:#}")))?
+            .into_iter()
+            .map(|(name, url)| json!({ "name": name, "url": crate::api::redact(&url) }))
+            .collect()
+    };
+    let payload = json!({
         "repo": true,
         "branch": branch,
         "detached": detached,
-        "dirty": git::dirty(project),
+        "dirty": dirty,
         "remotes": remotes,
-    }))
+    });
+    let mut guard = GIT_STATE_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    if guard.len() > 32 && !guard.contains_key(project) {
+        guard.clear();
+    }
+    guard.insert(
+        project.to_path_buf(),
+        CachedGitState {
+            at: Instant::now(),
+            head_stamp,
+            index_stamp,
+            config_stamp,
+            remotes,
+            payload: payload.clone(),
+        },
+    );
+    Ok(payload)
 }
 
 fn basic_for(url: &str) -> Option<String> {
@@ -202,6 +277,7 @@ pub async fn set_remote(State(app): State<Arc<App>>, Json(body): Json<RemoteBody
     git::check_remote_url(&url).map_err(|err| fail(StatusCode::BAD_REQUEST, err))?;
     let made = blocked(move || {
         git::ensure_remote(&project, &name, &url).map_err(|err| crate::api::redact(&format!("{err:#}")))?;
+        invalidate_git_cache(&project);
         state_of(&project)
     })
     .await?;

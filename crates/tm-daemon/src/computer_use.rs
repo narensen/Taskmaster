@@ -446,6 +446,76 @@ impl ComputerTools {
 
 /// Capture the current desktop screen as `(base64_png, cursor_info)` using the first
 /// detected screenshot backend.
+/// Return RAM-backed `/dev/shm` on Linux when available so high-frequency captures & vision
+/// temp files stay zero-disk-flush, falling back cleanly to the OS temp dir elsewhere.
+fn fast_tmp_dir() -> PathBuf {
+    let shm = std::path::Path::new("/dev/shm");
+    if shm.is_dir() { shm.to_path_buf() } else { std::env::temp_dir() }
+}
+
+fn capture_screen_with_backend_bytes() -> anyhow::Result<(&'static str, String, Vec<u8>)> {
+    let caps = detect_capabilities(true);
+    let Some(backend) = caps.screenshot_backend else {
+        let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
+        bail!("No screenshot tool installed. Install with: {hint}");
+    };
+    let bytes = capture_screen_bytes(&backend)?;
+    let static_name = match backend.as_str() {
+        "scrot" => "scrot",
+        "import" => "import",
+        "grim" => "grim",
+        "screencapture" => "screencapture",
+        "xdg-desktop-portal" => "xdg-desktop-portal",
+        _ => "screen",
+    };
+    Ok((static_name, backend, bytes))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScreenPreview {
+    pub mime: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    pub info: String,
+    pub hash: String,
+    pub unchanged: bool,
+}
+
+/// Capture a lightweight live monitor preview (downscaled <=1280px JPEG + frame md5 hash).
+/// When `since_hash` matches the live frame, returns `unchanged: true` with `data: None` (0 bytes).
+pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
+    let (_, backend, bytes) = capture_screen_with_backend_bytes()?;
+    let dims = png_dimensions(&bytes)
+        .map(|(w, h)| {
+            crate::wayland_input::record_screen_dims(w, h);
+            format!("screen: {w}x{h} ")
+        })
+        .unwrap_or_default();
+    let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
+    let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
+    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes.clone());
+    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+
+    if let Some(res) = preview_via_vision_worker(&bytes, since_hash) {
+        return Ok(ScreenPreview {
+            mime: res.mime,
+            data: res.data,
+            info,
+            hash: res.hash,
+            unchanged: res.unchanged,
+        });
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let fallback_hash = format!("{:x}", bytes.len());
+    Ok(ScreenPreview {
+        mime: "image/png".into(),
+        data: Some(b64),
+        info,
+        hash: fallback_hash,
+        unchanged: false,
+    })
+}
+
 pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
     let caps = detect_capabilities(true);
     let Some(backend) = caps.screenshot_backend else {
@@ -535,9 +605,17 @@ sys.stdout.write(path)
 }
 
 struct GridAndOcrResult {
-    jpeg_bytes: Vec<u8>,
+    jpeg_b64: String,
+    jpeg_len: usize,
     words: Vec<CachedOcrWord>,
     elements_text: String,
+}
+
+struct WorkerPreviewResult {
+    mime: String,
+    data: Option<String>,
+    hash: String,
+    unchanged: bool,
 }
 
 struct VisionWorker {
@@ -640,7 +718,46 @@ def draw_grid_jpeg(raw, region):
     im_grid = Image.frombuffer('RGB', (out_w, out_h), surf.get_data(), 'raw', 'BGRX', surf.get_stride(), 1)
     jpg_buf = io.BytesIO()
     im_grid.save(jpg_buf, format='JPEG', quality=68, optimize=True)
-    return base64.b64encode(jpg_buf.getvalue()).decode('ascii'), sw, sh
+    jpg_raw = jpg_buf.getvalue()
+    return base64.b64encode(jpg_raw).decode('ascii'), len(jpg_raw), sw, sh
+
+def tesseract_words(gray_img, inv_scale):
+    obuf = io.BytesIO()
+    gray_img.save(obuf, format='PPM')
+    env = dict(os.environ)
+    env.setdefault('OMP_THREAD_LIMIT', '4')
+    p = subprocess.run(
+        ['tesseract', 'stdin', 'stdout', '--oem', '1', '--psm', '11', '-c', 'tessedit_do_invert=0', 'tsv'],
+        input=obuf.getvalue(),
+        capture_output=True,
+        timeout=3.5,
+        env=env,
+    )
+    words = []
+    if p.returncode != 0:
+        return words
+    for line in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:
+        cols = line.split('\t')
+        if len(cols) < 12:
+            continue
+        txt = cols[11].strip()
+        if not txt:
+            continue
+        nt = re.sub(r'[^a-z0-9]+', '', txt.lower())
+        if not nt:
+            continue
+        try:
+            conf = float(cols[10])
+            left = int(round(int(cols[6]) * inv_scale))
+            top = int(round(int(cols[7]) * inv_scale))
+            w = max(1, int(round(int(cols[8]) * inv_scale)))
+            h = max(1, int(round(int(cols[9]) * inv_scale)))
+        except ValueError:
+            continue
+        if conf < 28:
+            continue
+        words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': top + h / 2.0})
+    return words
 
 def run_fast_ocr(raw, sw, sh):
     global last_hash, last_words, last_elements
@@ -654,53 +771,14 @@ def run_fast_ocr(raw, sw, sh):
     # Downscale to 1280px wide (~2.25x fewer pixels than 1080p) and feed uncompressed PGM
     # directly to Tesseract (--oem 1 --psm 11), cutting OCR time from ~3.2s to ~0.35s.
     ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
-    if ocr_scale < 0.99:
-        ow = int(round(sw * ocr_scale))
-        oh = int(round(sh * ocr_scale))
-        gray = orig.resize((ow, oh), Image.Resampling.BILINEAR)
-    else:
-        gray = orig
+    gray = orig.resize((int(round(sw * ocr_scale)), int(round(sh * ocr_scale))), Image.Resampling.BILINEAR) if ocr_scale < 0.99 else orig
+    if ocr_scale >= 0.99:
         ocr_scale = 1.0
     is_dark = ImageStat.Stat(gray).mean[0] < 128
     ocr_im = ImageOps.invert(gray) if is_dark else gray
-    obuf = io.BytesIO()
-    ocr_im.save(obuf, format='PPM')
-    env = dict(os.environ)
-    env.setdefault('OMP_THREAD_LIMIT', '4')
-    p = subprocess.run(
-        ['tesseract', 'stdin', 'stdout', '--oem', '1', '--psm', '11', '-c', 'tessedit_do_invert=0', 'tsv'],
-        input=obuf.getvalue(),
-        capture_output=True,
-        timeout=3.5,
-        env=env,
-    )
-    words = []
+    words = tesseract_words(ocr_im, 1.0 / ocr_scale)
     elements = []
-    inv_scale = 1.0 / ocr_scale
-    if p.returncode == 0:
-        for line in p.stdout.decode('utf-8', 'ignore').splitlines()[1:]:
-            cols = line.split('\t')
-            if len(cols) < 12:
-                continue
-            txt = cols[11].strip()
-            if not txt:
-                continue
-            nt = re.sub(r'[^a-z0-9]+', '', txt.lower())
-            if not nt:
-                continue
-            try:
-                conf = float(cols[10])
-                left = int(round(int(cols[6]) * inv_scale))
-                top = int(round(int(cols[7]) * inv_scale))
-                w = max(1, int(round(int(cols[8]) * inv_scale)))
-                h = max(1, int(round(int(cols[9]) * inv_scale)))
-            except ValueError:
-                continue
-            if conf < 28:
-                continue
-            cy = top + h / 2.0
-            words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': cy})
-
+    if words:
         words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
         rows = []
         for wd in words_sorted:
@@ -756,6 +834,116 @@ def run_fast_ocr(raw, sw, sh):
         last_elements = elements_str
     return words, elements_str
 
+def find_text_fast(raw, query):
+    def norm(s):
+        return re.sub(r'[^a-z0-9]+', '', s.lower())
+    q_tokens = [norm(t) for t in query.split() if norm(t)]
+    if not q_tokens:
+        return []
+    img = Image.open(io.BytesIO(raw)).convert('RGB')
+    sw, sh = img.size
+    ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
+    gray_full = img.convert('L')
+    gray = gray_full.resize((int(round(sw * ocr_scale)), int(round(sh * ocr_scale))), Image.Resampling.BILINEAR) if ocr_scale < 0.99 else gray_full
+    if ocr_scale >= 0.99:
+        ocr_scale = 1.0
+    inv_scale = 1.0 / ocr_scale
+    is_dark = ImageStat.Stat(gray).mean[0] < 128
+
+    def match_words(words):
+        words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
+        rows = []
+        for w in words_sorted:
+            placed = False
+            for row in rows:
+                if abs(w['cy'] - row[0]['cy']) <= max(14.0, row[0]['h'] * 0.85):
+                    row.append(w)
+                    placed = True
+                    break
+            if not placed:
+                rows.append([w])
+        hits = []
+        n = len(q_tokens)
+        for row in rows:
+            row.sort(key=lambda item: item['x'])
+            for i in range(len(row)):
+                if i + n <= len(row):
+                    span = row[i:i+n]
+                    if any(span[k+1]['x'] - (span[k]['x'] + span[k]['w']) > 90 for k in range(len(span) - 1)):
+                        continue
+                    norms = [s['n'] for s in span]
+                    exact = (norms == q_tokens)
+                    partial = (not exact) and all(qt in sn for qt, sn in zip(q_tokens, norms))
+                    if exact or partial:
+                        x1 = min(s['x'] for s in span)
+                        y1 = min(s['y'] for s in span)
+                        x2 = max(s['x'] + s['w'] for s in span)
+                        y2 = max(s['y'] + s['h'] for s in span)
+                        hits.append({
+                            'cx': int(round((x1 + x2) / 2.0)),
+                            'cy': int(round((y1 + y2) / 2.0)),
+                            'x': int(x1), 'y': int(y1), 'w': int(x2 - x1), 'h': int(y2 - y1),
+                            'matched': ' '.join(s['t'] for s in span),
+                            'exact': bool(exact),
+                        })
+        return hits
+
+    hits = match_words(tesseract_words(ImageOps.invert(gray) if is_dark else gray, inv_scale))
+    if not hits:
+        hits = match_words(tesseract_words(gray if is_dark else ImageOps.invert(gray), inv_scale))
+    if not hits:
+        r_full = img.split()[0]
+        r_scaled = r_full.resize((int(round(sw * ocr_scale)), int(round(sh * ocr_scale))), Image.Resampling.BILINEAR) if ocr_scale < 0.99 else r_full
+        hits = match_words(tesseract_words(ImageOps.autocontrast(ImageOps.invert(r_scaled) if is_dark else r_scaled), inv_scale))
+
+    def refine(x1, y1, x2, y2):
+        w, h = img.size
+        cx, cy = int(round((x1 + x2) / 2.0)), int(round((y1 + y2) / 2.0))
+        samps = [img.getpixel((sx, sy)) for sx, sy in [(max(0, x1 - 4), cy), (min(w - 1, x2 + 4), cy), (cx, min(h - 1, y2 + 3))]]
+        bg = tuple(int(sum(c[i] for c in samps) / len(samps)) for i in range(3))
+        px_x = max(0, min(w - 1, x1 - 3))
+        btn_top = max(0, y1 - 6)
+        for yy in range(max(0, y1 - 2), max(0, y1 - 26), -1):
+            p = img.getpixel((px_x, yy))
+            if abs(p[0]-bg[0]) + abs(p[1]-bg[1]) + abs(p[2]-bg[2]) > 42:
+                btn_top = yy + 1
+                break
+        btn_bot = min(h - 1, y2 + 6)
+        for yy in range(min(h - 1, y2 + 2), min(h - 1, y2 + 26)):
+            p = img.getpixel((px_x, yy))
+            if abs(p[0]-bg[0]) + abs(p[1]-bg[1]) + abs(p[2]-bg[2]) > 42:
+                btn_bot = yy - 1
+                break
+        bh = btn_bot - btn_top
+        cy = int(round((btn_top + btn_bot) / 2.0)) if 20 <= bh <= 72 else min(h - 1, cy + 2)
+        return cx, cy
+
+    dedup = []
+    for h in hits:
+        if not any(abs(h['cx'] - d['cx']) <= 12 and abs(h['cy'] - d['cy']) <= 12 for d in dedup):
+            h['cx'], h['cy'] = refine(h['x'], h['y'], h['x'] + h['w'], h['y'] + h['h'])
+            dedup.append(h)
+    return dedup
+
+def encode_preview_jpeg(raw, since_hash):
+    img = Image.open(io.BytesIO(raw)).convert('RGB')
+    thumb = img.convert('L').resize((64, 36), Image.Resampling.BILINEAR)
+    hval = hashlib.md5(thumb.tobytes()).hexdigest()
+    if since_hash and since_hash == hval:
+        return {'ok': True, 'unchanged': True, 'hash': hval}
+    sw, sh = img.size
+    if sw > 1280:
+        img = img.resize((1280, int(round(sh * (1280.0 / sw)))), Image.Resampling.BILINEAR)
+    jbuf = io.BytesIO()
+    img.save(jbuf, format='JPEG', quality=78, optimize=True)
+    return {
+        'ok': True,
+        'unchanged': False,
+        'hash': hval,
+        'mime': 'image/jpeg',
+        'data': base64.b64encode(jbuf.getvalue()).decode('ascii'),
+    }
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -763,28 +951,28 @@ for line in sys.stdin:
     try:
         req = json.loads(line)
         png_path = req['png_path']
-        region = req.get('region')
+        mode = req.get('mode', 'grid_ocr')
         with open(png_path, 'rb') as f:
             raw = f.read()
-        jpeg_b64, sw, sh = draw_grid_jpeg(raw, region)
-        words, elements_text = ([], '') if region else run_fast_ocr(raw, sw, sh)
-        resp = {'ok': True, 'jpeg_b64': jpeg_b64, 'words': words, 'elements_text': elements_text}
+        if mode == 'preview':
+            resp = encode_preview_jpeg(raw, req.get('since_hash'))
+        elif mode == 'find_text':
+            resp = {'ok': True, 'matches': find_text_fast(raw, req.get('query', ''))}
+        else:
+            region = req.get('region')
+            jpeg_b64, jpeg_len, sw, sh = draw_grid_jpeg(raw, region)
+            words, elements_text = ([], '') if region else run_fast_ocr(raw, sw, sh)
+            resp = {'ok': True, 'jpeg_b64': jpeg_b64, 'jpeg_len': jpeg_len, 'words': words, 'elements_text': elements_text}
     except Exception as e:
         resp = {'ok': False, 'error': str(e)}
     sys.stdout.write(json.dumps(resp) + '\n')
     sys.stdout.flush()
 "#;
 
-/// Render a crisp 0–1000 coordinate grid onto `raw_png` (compact 960px JPEG) AND run
-/// fast downscaled single-pass OCR using a persistent warm Python worker daemon
-/// (zero startup latency + frame-hash OCR cache skip).
-fn annotate_grid_and_ocr(
-    raw_png: &[u8],
-    region: Option<(i64, i64, i64, i64)>,
-) -> Option<GridAndOcrResult> {
+fn vision_worker_call(raw_png: &[u8], mut req: Value) -> Option<Value> {
     use std::io::{BufRead as _, Write as _};
 
-    let tmp_png = std::env::temp_dir().join(format!(
+    let tmp_png = fast_tmp_dir().join(format!(
         "tm-vis-{}-{}.png",
         std::process::id(),
         std::time::SystemTime::now()
@@ -793,10 +981,9 @@ fn annotate_grid_and_ocr(
             .unwrap_or(0)
     ));
     std::fs::write(&tmp_png, raw_png).ok()?;
-    let req = json!({
-        "png_path": tmp_png.display().to_string(),
-        "region": region.map(|(x, y, w, h)| json!([x, y, w, h])),
-    });
+    if let Some(obj) = req.as_object_mut() {
+        obj.insert("png_path".into(), json!(tmp_png.display().to_string()));
+    }
     let payload = format!("{req}\n");
 
     let slot = VISION_WORKER.get_or_init(|| Mutex::new(None));
@@ -843,13 +1030,55 @@ fn annotate_grid_and_ocr(
         out_val
     };
     let _ = std::fs::remove_file(&tmp_png);
-
     let parsed = parsed?;
     if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let jpeg_b64 = parsed.get("jpeg_b64")?.as_str()?;
-    let jpeg_bytes = base64::engine::general_purpose::STANDARD.decode(jpeg_b64).ok()?;
+    Some(parsed)
+}
+
+fn preview_via_vision_worker(raw_png: &[u8], since_hash: Option<&str>) -> Option<WorkerPreviewResult> {
+    let parsed = vision_worker_call(
+        raw_png,
+        json!({ "mode": "preview", "since_hash": since_hash }),
+    )?;
+    let hash = parsed.get("hash").and_then(Value::as_str)?.to_string();
+    let unchanged = parsed.get("unchanged").and_then(Value::as_bool).unwrap_or(false);
+    if unchanged {
+        return Some(WorkerPreviewResult {
+            mime: "image/jpeg".into(),
+            data: None,
+            hash,
+            unchanged: true,
+        });
+    }
+    let mime = parsed.get("mime").and_then(Value::as_str).unwrap_or("image/jpeg").to_string();
+    let data = parsed.get("data").and_then(Value::as_str)?.to_string();
+    Some(WorkerPreviewResult {
+        mime,
+        data: Some(data),
+        hash,
+        unchanged: false,
+    })
+}
+
+/// Render a crisp 0–1000 coordinate grid onto `raw_png` (compact 960px JPEG) AND run
+/// fast downscaled single-pass OCR using a persistent warm Python worker daemon
+/// (zero startup latency + frame-hash OCR cache skip).
+fn annotate_grid_and_ocr(
+    raw_png: &[u8],
+    region: Option<(i64, i64, i64, i64)>,
+) -> Option<GridAndOcrResult> {
+    let parsed = vision_worker_call(
+        raw_png,
+        json!({ "mode": "grid_ocr", "region": region.map(|(x, y, w, h)| json!([x, y, w, h])) }),
+    )?;
+    let jpeg_b64 = parsed.get("jpeg_b64")?.as_str()?.to_string();
+    let jpeg_len = parsed
+        .get("jpeg_len")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or_else(|| (jpeg_b64.len() * 3) / 4);
     let mut words = Vec::new();
     if let Some(arr) = parsed.get("words").and_then(Value::as_array) {
         for item in arr {
@@ -880,7 +1109,7 @@ fn annotate_grid_and_ocr(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    Some(GridAndOcrResult { jpeg_bytes, words, elements_text })
+    Some(GridAndOcrResult { jpeg_b64, jpeg_len, words, elements_text })
 }
 
 fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
@@ -895,7 +1124,7 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
             }
         }
     } else {
-        let path: PathBuf = std::env::temp_dir().join(format!(
+        let path: PathBuf = fast_tmp_dir().join(format!(
             "tm-screen-{}-{}.png",
             std::process::id(),
             std::time::SystemTime::now()
@@ -961,35 +1190,61 @@ fn capture_screen_for_agent(
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
 
-    let (encoded, mime, elements_text) = match annotate_grid_and_ocr(&raw_bytes, region) {
+    let (agent_b64, encoded_len, mime, elements_text) = match annotate_grid_and_ocr(&raw_bytes, region) {
         Some(res) => {
             if !res.words.is_empty() {
                 set_cached_ocr(res.words);
             } else {
                 clear_cached_ocr();
             }
-            (res.jpeg_bytes, "image/jpeg", res.elements_text)
+            (res.jpeg_b64, res.jpeg_len, "image/jpeg", res.elements_text)
         }
         None => {
             clear_cached_ocr();
-            (raw_bytes, "image/png", String::new())
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+            (b64, raw_bytes.len(), "image/png", String::new())
         }
     };
-    let agent_b64 = base64::engine::general_purpose::STANDARD.encode(&encoded);
     let grid_note = if let Some((x, y, w, h)) = region {
         format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.")
     } else if !elements_text.is_empty() {
         format!(
             "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
-            encoded.len() / 1024
+            encoded_len / 1024
         )
     } else {
         format!(
             "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right). Prefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) or pass 0–1000 coordinates to click(x,y).",
-            encoded.len() / 1024
+            encoded_len / 1024
         )
     };
     Ok((agent_b64, mime, format!("{clean_info} {grid_note}")))
+}
+
+fn parse_ocr_matches(arr: &[Value], query: &str) -> Vec<OcrMatch> {
+    let mut matches = Vec::new();
+    for item in arr {
+        if let (Some(cx), Some(cy), Some(x), Some(y), Some(w), Some(h)) = (
+            item.get("cx").and_then(Value::as_i64),
+            item.get("cy").and_then(Value::as_i64),
+            item.get("x").and_then(Value::as_i64),
+            item.get("y").and_then(Value::as_i64),
+            item.get("w").and_then(Value::as_i64),
+            item.get("h").and_then(Value::as_i64),
+        ) {
+            matches.push(OcrMatch {
+                cx,
+                cy,
+                x,
+                y,
+                w,
+                h,
+                matched: item.get("matched").and_then(Value::as_str).unwrap_or(query).to_string(),
+                exact: item.get("exact").and_then(Value::as_bool).unwrap_or(false),
+            });
+        }
+    }
+    matches
 }
 
 #[derive(Debug, Clone)]
@@ -1004,9 +1259,15 @@ struct OcrMatch {
     exact: bool,
 }
 
-/// Locate exact pixel bounding boxes of `query` on a PNG screenshot using local Tesseract OCR
-/// (automatically handling both dark-mode and light-mode UIs).
+/// Locate exact pixel bounding boxes of `query` on a PNG screenshot using the warm persistent
+/// vision worker (1280px downscaled PPM -> Tesseract, ~0.35s) with cold subprocess fallback.
 fn ocr_find_text(raw_png: &[u8], query: &str) -> anyhow::Result<Vec<OcrMatch>> {
+    if !query.trim().is_empty()
+        && let Some(parsed) = vision_worker_call(raw_png, json!({ "mode": "find_text", "query": query.trim() }))
+        && let Some(arr) = parsed.get("matches").and_then(Value::as_array)
+    {
+        return Ok(parse_ocr_matches(arr, query));
+    }
     const SCRIPT: &str = r#"
 import io, json, re, subprocess, sys
 from PIL import Image, ImageOps, ImageStat

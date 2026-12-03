@@ -64,6 +64,32 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     }
 }
 
+/// Inspect current branch, detached-HEAD state, and dirty status in a single `git status` call.
+pub fn head_and_dirty(repo: &Path) -> Option<(Option<String>, bool, bool)> {
+    let out = git(repo, &["status", "--porcelain=v2", "--branch"]).ok()?;
+    let mut head_name: Option<String> = None;
+    let mut oid: Option<String> = None;
+    let mut dirty = false;
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            oid = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+            head_name = Some(rest.trim().to_string());
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            dirty = true;
+            break;
+        }
+    }
+    let head = head_name.as_deref().unwrap_or("");
+    let detached = head == "(detached)" && oid.as_deref() != Some("(initial)");
+    let branch = if head.is_empty() || head == "(detached)" || head == "(unknown)" {
+        None
+    } else {
+        Some(head.to_string())
+    };
+    Some((branch, detached, dirty))
+}
+
 /// Keep the daemon's own run state and dictionary out of `git status`. Local exclude only;
 /// the project's committed gitignore is left alone. Architecture and change docs stay visible.
 pub fn ensure_exclude(repo: &Path) -> anyhow::Result<()> {
@@ -848,6 +874,32 @@ mod tests {
         assert!(report2.snapshots[0].sha256.is_some());
 
         let _ = remove_worktree(&repo, &wt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_and_dirty_reads_branch_detached_and_dirty_in_one_call() {
+        let root = std::env::temp_dir().join(format!("tm-git-hdd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&root).status().unwrap();
+        git(&root, &["config", "user.name", "Test"]).unwrap();
+        git(&root, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "."]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+
+        assert_eq!(head_and_dirty(&root), Some((Some("main".into()), false, false)));
+
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        assert_eq!(head_and_dirty(&root), Some((Some("main".into()), false, true)));
+
+        git(&root, &["add", "."]).unwrap();
+        git(&root, &["commit", "-q", "-m", "second"]).unwrap();
+        let sha = head(&root).unwrap();
+        git(&root, &["checkout", "-q", "--detach", &sha]).unwrap();
+        assert_eq!(head_and_dirty(&root), Some((None, true, false)));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

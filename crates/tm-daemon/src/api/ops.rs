@@ -305,8 +305,34 @@ fn require_computer_use_enabled(app: &App) -> Result<(), super::ApiError> {
     }
 }
 
-pub(super) async fn computer_screen(State(app): State<Arc<App>>) -> Reply {
-    require_computer_use_enabled(&app)?;
+fn require_computer_screen_allowed(app: &App) -> Result<(), super::ApiError> {
+    if crate::virtual_desktop::active_virtual_display().is_some() {
+        return Ok(());
+    }
+    require_computer_use_enabled(app)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct ScreenPreviewBody {
+    compact: bool,
+    since_hash: Option<String>,
+}
+
+pub(super) async fn computer_screen(
+    State(app): State<Arc<App>>,
+    body: Option<Json<ScreenPreviewBody>>,
+) -> Reply {
+    require_computer_screen_allowed(&app)?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if req.compact || req.since_hash.is_some() {
+        let since = req.since_hash;
+        let preview = tokio::task::spawn_blocking(move || crate::computer_use::capture_screen_preview(since.as_deref()))
+            .await
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        return ok(json!(preview));
+    }
     let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?

@@ -290,12 +290,22 @@ struct Active {
 }
 
 type RunFingerprint = [(u64, u128); 4];
+type SummaryCache = HashMap<(PathBuf, String), (RunFingerprint, Arc<str>, Value)>;
 
 #[derive(Default)]
 struct RunsTracker {
     seq: u64,
     /// Per `(project, run_id)` last JSON representation and the `seq` when it changed.
-    entries: HashMap<(PathBuf, String), (String, u64)>,
+    entries: HashMap<(PathBuf, String), (Arc<str>, u64)>,
+}
+
+#[derive(Clone)]
+struct CachedAsset {
+    len: u64,
+    mtime_ns: u128,
+    etag: String,
+    bytes: axum::body::Bytes,
+    kind: &'static str,
 }
 
 pub(crate) struct App {
@@ -310,9 +320,11 @@ pub(crate) struct App {
     commons_slot: Mutex<PathBuf>,
     harness: HarnessFactory,
     web: Option<PathBuf>,
+    /// In-memory cache of static web assets validated against file length & mtime.
+    asset_cache: Mutex<HashMap<PathBuf, CachedAsset>>,
     active: Mutex<HashMap<String, Active>>,
-    /// Cached `view()` JSON for settled (inactive) runs, validated via O(1) file metadata stats.
-    summary_cache: Mutex<HashMap<(PathBuf, String), (RunFingerprint, Value)>>,
+    /// Cached `view()` JSON + pre-serialized string for settled (inactive) runs, validated via O(1) file metadata stats.
+    summary_cache: Mutex<SummaryCache>,
     /// Tracks per-run revision numbers so `GET /api/runs?since=<seq>` returns only changed rows.
     runs_tracker: Mutex<RunsTracker>,
     /// The address the API listens on, for the links that pair a device.
@@ -428,6 +440,7 @@ impl Server {
             remote: options.remote,
             harness: options.harness,
             web: options.web.filter(|dir| dir.join("index.html").is_file()),
+            asset_cache: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             summary_cache: Mutex::new(HashMap::new()),
             run_index: Arc::default(),
@@ -830,7 +843,7 @@ async fn health(State(app): State<Arc<App>>) -> Json<Value> {
 }
 
 /// Everything that is not the API: the built frontend, or the small built-in page.
-async fn frontend(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Response {
+async fn frontend(State(app): State<Arc<App>>, method: Method, headers: HeaderMap, uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if method != Method::GET || path == "api" || path.starts_with("api/") {
         return fail(StatusCode::NOT_FOUND, "no such route").into_response();
@@ -851,22 +864,61 @@ async fn frontend(State(app): State<Arc<App>>, method: Method, uri: Uri) -> Resp
     } else {
         (web.join("index.html"), "no-cache")
     };
-    let Ok(bytes) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
-    let kind = match file.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" | "map" | "webmanifest" => "application/json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "txt" => "text/plain; charset=utf-8",
-        "ico" => "image/x-icon",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
+    let Ok(meta) = tokio::fs::metadata(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cached = app
+        .asset_cache
+        .lock()
+        .unwrap()
+        .get(&file)
+        .filter(|entry| entry.len == len && entry.mtime_ns == mtime_ns)
+        .cloned();
+    let asset = if let Some(hit) = cached {
+        hit
+    } else {
+        let Ok(raw) = tokio::fs::read(&file).await else { return StatusCode::NOT_FOUND.into_response() };
+        let kind = match file.extension().and_then(|ext| ext.to_str()).unwrap_or("") {
+            "html" => "text/html; charset=utf-8",
+            "js" | "mjs" => "text/javascript; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            "json" | "map" | "webmanifest" => "application/json",
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "txt" => "text/plain; charset=utf-8",
+            "ico" => "image/x-icon",
+            "woff2" => "font/woff2",
+            _ => "application/octet-stream",
+        };
+        let entry = CachedAsset {
+            len,
+            mtime_ns,
+            etag: format!("\"{len:x}-{mtime_ns:x}\""),
+            bytes: axum::body::Bytes::from(raw),
+            kind,
+        };
+        if len <= 4 * 1024 * 1024 {
+            let mut map = app.asset_cache.lock().unwrap();
+            if map.len() >= 256 && !map.contains_key(&file) {
+                map.clear();
+            }
+            map.insert(file, entry.clone());
+        }
+        entry
     };
-    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, cache)], bytes).into_response()
+    if let Some(tag) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && (tag == asset.etag || tag.split(',').any(|part| part.trim() == asset.etag))
+    {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, asset.etag.as_str()), (header::CACHE_CONTROL, cache)]).into_response();
+    }
+    ([(header::CONTENT_TYPE, asset.kind), (header::CACHE_CONTROL, cache), (header::ETAG, asset.etag.as_str())], asset.bytes).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1505,7 +1557,7 @@ struct RunsQuery {
 async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) -> Reply {
     let project = app.project();
     let records = app.records();
-    let mut pairs: Vec<(String, Value)> = Vec::new();
+    let mut pairs: Vec<(String, Arc<str>, Value)> = Vec::new();
     for id in records.run_ids()? {
         let is_active = app.is_active(&id);
         let pending_approvals = app.live.approvals.list(Some(&id)).len();
@@ -1516,38 +1568,38 @@ async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) 
                 .lock()
                 .unwrap()
                 .get(&(project.clone(), id.clone()))
-                .filter(|(cached_fp, _)| *cached_fp == fp)
-                .map(|(_, v)| v.clone());
-            if let Some(view) = hit {
-                pairs.push((id, view));
+                .filter(|(cached_fp, _, _)| *cached_fp == fp)
+                .map(|(_, raw, v)| (raw.clone(), v.clone()));
+            if let Some((raw, view)) = hit {
+                pairs.push((id, raw, view));
                 continue;
             }
         }
         if let Some(run) = app.replay(&id)? {
             let view = app.view(&id, &run)?;
+            let raw: Arc<str> = Arc::from(serde_json::to_string(&view).unwrap_or_default());
             if let Some(fp) = fp {
-                app.summary_cache.lock().unwrap().insert((project.clone(), id.clone()), (fp, view.clone()));
+                app.summary_cache.lock().unwrap().insert((project.clone(), id.clone()), (fp, raw.clone(), view.clone()));
             }
-            pairs.push((id, view));
+            pairs.push((id, raw, view));
         }
     }
 
     let mut tracker = app.runs_tracker.lock().unwrap();
-    let current_ids: std::collections::HashSet<&str> = pairs.iter().map(|(id, _)| id.as_str()).collect();
+    let current_ids: std::collections::HashSet<&str> = pairs.iter().map(|(id, _, _)| id.as_str()).collect();
     let had_removed = tracker
         .entries
         .keys()
         .any(|(p, id)| p == &project && !current_ids.contains(id.as_str()));
     let mut changed = Vec::new();
-    for (idx, (id, view)) in pairs.iter().enumerate() {
-        let raw = serde_json::to_string(view).unwrap_or_default();
+    for (idx, (id, raw, _)) in pairs.iter().enumerate() {
         let unchanged = tracker
             .entries
             .get(&(project.clone(), id.clone()))
-            .map(|(prev, _)| prev == &raw)
+            .map(|(prev, _)| Arc::ptr_eq(prev, raw) || prev.as_ref() == raw.as_ref())
             .unwrap_or(false);
         if !unchanged {
-            changed.push((idx, raw));
+            changed.push((idx, raw.clone()));
         }
     }
     if had_removed || !changed.is_empty() {
@@ -1563,17 +1615,17 @@ async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) 
     }
     let seq = tracker.seq;
     if let Some(since) = query.since {
-        let all_ids: Vec<String> = pairs.iter().map(|(id, _)| id.clone()).collect();
+        let all_ids: Vec<String> = pairs.iter().map(|(id, _, _)| id.clone()).collect();
         let delta_runs: Vec<Value> = pairs
             .into_iter()
-            .filter_map(|(id, view)| {
+            .filter_map(|(id, _, view)| {
                 let entry_seq = tracker.entries.get(&(project.clone(), id)).map(|(_, s)| *s).unwrap_or(seq);
                 (entry_seq > since).then_some(view)
             })
             .collect();
         ok(json!({ "runs": delta_runs, "seq": seq, "all_ids": all_ids, "delta": true }))
     } else {
-        let runs: Vec<Value> = pairs.into_iter().map(|(_, v)| v).collect();
+        let runs: Vec<Value> = pairs.into_iter().map(|(_, _, v)| v).collect();
         ok(json!({ "runs": runs, "seq": seq }))
     }
 }
@@ -2832,5 +2884,78 @@ mod tests {
         assert!(!is_tailscale("100.63.0.1".parse().unwrap()));
         assert!(!is_tailscale("127.0.0.1".parse().unwrap()));
         assert!(!is_tailscale("10.0.0.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn frontend_caches_static_assets_and_serves_304_on_matching_etag() {
+        let root = std::env::temp_dir().join(format!("tm-api-asset-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let web = root.join("web");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(web.join("assets")).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html><html></html>").unwrap();
+        std::fs::write(web.join("assets/app-123.js"), "console.log('cached');").unwrap();
+
+        let auth = Arc::new(crate::PairingAuth::new(Records::files(&proj)).unwrap());
+        let app = Arc::new(App {
+            workspace: root.clone(),
+            dictionary_slot: Mutex::new(root.join("dict")),
+            commons_slot: Mutex::new(root.join("commons")),
+            project_slot: Mutex::new(proj.clone()),
+            records_slot: Mutex::new(Records::files(&proj)),
+            auth,
+            store: None,
+            remote: None,
+            harness: Arc::new(tm_harness::harness),
+            web: Some(web),
+            asset_cache: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
+            summary_cache: Mutex::new(HashMap::new()),
+            run_index: Arc::default(),
+            runs_tracker: Mutex::new(RunsTracker::default()),
+            addr: ([127, 0, 0, 1], 0).into(),
+            providers: Default::default(),
+            live: Arc::new(Live::new(Arc::new(crate::store::FileStore::in_project(&proj)))),
+            editor: Mutex::new(String::new()),
+            previews: crate::preview::Previews::new(proj.clone(), String::new()),
+            reviews: Mutex::new(HashMap::new()),
+            jobs: Arc::new(crate::jobs::Jobs::new(crate::jobs::default_planner())),
+            terms: terms::Terminals::default(),
+            skills_root: root.join("skills"),
+            skills_fetch: Arc::new(crate::skills::Web),
+            idempotency: Mutex::new(HashMap::new()),
+            holder: None,
+            push: None,
+            router: std::sync::OnceLock::new(),
+            network: Mutex::new(None),
+            offline: false,
+            browser: false,
+            computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
+        });
+
+        let first = frontend(
+            State(app.clone()),
+            Method::GET,
+            HeaderMap::new(),
+            "/assets/app-123.js".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
+        assert_eq!(first.headers().get(header::CACHE_CONTROL).unwrap(), "public, max-age=31536000, immutable");
+        assert_eq!(app.asset_cache.lock().unwrap().len(), 1);
+
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let second = frontend(
+            State(app.clone()),
+            Method::GET,
+            req_headers,
+            "/assets/app-123.js".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

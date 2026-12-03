@@ -87,6 +87,7 @@ pub mod updater;
 pub mod usage;
 pub mod sqlite;
 pub mod store;
+pub mod supabase;
 pub mod supply_chain;
 pub mod template;
 mod telemetry;

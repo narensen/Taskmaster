@@ -214,7 +214,7 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
 // --- Agent Interactions (`ask_user` / `request_secret`) ---
 
 #[derive(Deserialize)]
-pub(super) struct InteractionReplyBody {
+pub(crate) struct InteractionReplyBody {
     value: String,
 }
 
@@ -222,7 +222,7 @@ pub(super) async fn list_interactions() -> Reply {
     ok(json!({ "interactions": crate::agent_tools::InteractionBroker::global().pending(None) }))
 }
 
-pub(super) async fn respond_interaction(
+pub(crate) async fn respond_interaction(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<InteractionReplyBody>,
 ) -> Reply {
@@ -269,18 +269,18 @@ pub(super) async fn apply_update(Json(body): Json<UpdateParams>) -> Reply {
 // --- Local Computer Use (opt-in screen, cursor, keyboard, windows) ---
 
 #[derive(Deserialize)]
-pub(super) struct ComputerToggleBody {
+pub(crate) struct ComputerToggleBody {
     enabled: bool,
 }
 
-pub(super) async fn computer_status(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn computer_status(State(app): State<Arc<App>>) -> Reply {
     let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
     let enabled = settings.computer_use || crate::computer_use::computer_use_env_enabled();
     let caps = crate::computer_use::detect_capabilities(enabled);
     ok(json!(caps))
 }
 
-pub(super) async fn computer_toggle(
+pub(crate) async fn computer_toggle(
     State(app): State<Arc<App>>,
     Json(body): Json<ComputerToggleBody>,
 ) -> Reply {
@@ -314,12 +314,12 @@ fn require_computer_screen_allowed(app: &App) -> Result<(), super::ApiError> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ScreenPreviewBody {
+pub(crate) struct ScreenPreviewBody {
     compact: bool,
     since_hash: Option<String>,
 }
 
-pub(super) async fn computer_screen(
+pub(crate) async fn computer_screen(
     State(app): State<Arc<App>>,
     body: Option<Json<ScreenPreviewBody>>,
 ) -> Reply {
@@ -369,7 +369,7 @@ pub(super) async fn computer_act(
 }
 
 #[derive(Deserialize)]
-pub(super) struct StartComputerSessionBody {
+pub(crate) struct StartComputerSessionBody {
     task: String,
     harness: Option<String>,
     model: Option<String>,
@@ -387,7 +387,7 @@ pub(super) async fn clear_computer_sessions(State(app): State<Arc<App>>) -> Repl
     ok(json!({ "ok": true }))
 }
 
-pub(super) async fn start_computer_session(
+pub(crate) async fn start_computer_session(
     State(app): State<Arc<App>>,
     Json(body): Json<StartComputerSessionBody>,
 ) -> Reply {
@@ -473,11 +473,11 @@ pub(super) async fn computer_wayland_connect(State(app): State<Arc<App>>) -> Rep
 }
 
 #[derive(Deserialize)]
-pub(super) struct ComputerModeBody {
+pub(crate) struct ComputerModeBody {
     mode: crate::virtual_desktop::DesktopMode,
 }
 
-pub(super) async fn computer_mode(
+pub(crate) async fn computer_mode(
     State(app): State<Arc<App>>,
     Json(body): Json<ComputerModeBody>,
 ) -> Reply {
@@ -500,11 +500,11 @@ pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply 
 }
 
 #[derive(Deserialize)]
-pub(super) struct ResumeComputerSessionBody {
+pub(crate) struct ResumeComputerSessionBody {
     note: Option<String>,
 }
 
-pub(super) async fn resume_computer_session(
+pub(crate) async fn resume_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<ResumeComputerSessionBody>,
@@ -523,7 +523,7 @@ pub(super) async fn resume_computer_session(
     ok(json!(session))
 }
 
-pub(super) async fn cancel_computer_session(
+pub(crate) async fn cancel_computer_session(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply {

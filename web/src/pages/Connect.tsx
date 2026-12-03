@@ -8,7 +8,7 @@
 //   watch and steer runs here.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, Check, Copy, ExternalLink, Laptop, Link2, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
+import { Bot, Check, Cloud, Copy, ExternalLink, Laptop, Link2, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
 import { SelectMenu } from "../components/SelectMenu";
 import {
   api,
@@ -22,6 +22,8 @@ import {
   type Health,
   type PairingOffer,
   type RunSummary,
+  type SupabasePairResult,
+  type SupabasePhone,
 } from "../api";
 import { QrCode } from "../components/QrCode";
 import { ago } from "../format";
@@ -638,6 +640,280 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
   );
 }
 
+function SupabasePhoneRow({ phone, onRevoke }: { phone: SupabasePhone; onRevoke: () => void }) {
+  const [arming, setArming] = useState(false);
+  useEffect(() => {
+    if (!arming) return;
+    const t = window.setTimeout(() => setArming(false), 5000);
+    return () => window.clearTimeout(t);
+  }, [arming]);
+  const handleRevoke = async () => {
+    if (!arming) {
+      setArming(true);
+      return;
+    }
+    try {
+      await api.revokeSupabasePhone(phone.id);
+      toast("Phone revoked", `${phone.label} can no longer reach this machine via Supabase.`, 3000);
+      onRevoke();
+    } catch (err) {
+      toast("Could not revoke", err instanceof Error ? err.message : String(err));
+    }
+  };
+  return (
+    <li className="connect-device">
+      <Smartphone size={15} strokeWidth={1.7} aria-hidden />
+      <div className="grow">
+        <div className="connect-device-name">{phone.label}</div>
+        <div className="muted small">
+          Cloud phone · paired {ago(phone.created_at)}
+          {phone.last_seen_at ? <> · seen {ago(phone.last_seen_at)}</> : null}
+        </div>
+      </div>
+      <button
+        type="button"
+        className={`ghost small ${arming ? "connect-danger" : ""}`}
+        onClick={() => void handleRevoke()}
+      >
+        <Trash2 size={13} aria-hidden />
+        {arming ? "Revoke now" : "Revoke"}
+      </button>
+    </li>
+  );
+}
+
+function SupabaseCard() {
+  const status = useLoad(api.supabase, [], 10_000);
+  const s = status.data;
+  const [url, setUrl] = useState("");
+  const [pubKey, setPubKey] = useState("");
+  const [secretKey, setSecretKey] = useState("");
+  const [machineName, setMachineName] = useState("");
+  const [phoneLabel, setPhoneLabel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [pairing, setPairing] = useState<SupabasePairResult | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (!s) return;
+    if (!url && s.url) setUrl(s.url);
+    if (!pubKey && s.publishable_key) setPubKey(s.publishable_key);
+    if (!machineName && s.machine_name) setMachineName(s.machine_name);
+  }, [s?.url, s?.publishable_key, s?.machine_name]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.configureSupabase({
+        url: url.trim(),
+        publishable_key: pubKey.trim(),
+        secret_key: secretKey.trim() || undefined,
+        machine_name: machineName.trim() || undefined,
+        enabled: true,
+      });
+      status.setData(updated);
+      setSecretKey("");
+      toast("Supabase relay saved", updated.schema_ready ? "Relay is synced and ready." : "Run the setup SQL once in Supabase.");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copySql = async () => {
+    try {
+      const { sql } = await api.supabaseMigration();
+      copy(sql, "Supabase SQL migration");
+    } catch (err) {
+      toast("Could not load SQL", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const syncNow = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.syncSupabase();
+      status.setData(updated);
+      toast("Supabase synced", updated.online ? "Machine snapshot updated." : updated.last_error ?? "Offline");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const updated = await api.disconnectSupabase(false);
+      status.setData(updated);
+      toast("Supabase relay paused");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const makePhone = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const made = await api.pairSupabase({ label: phoneLabel.trim() || "Phone" });
+      setPairing(made);
+      void status.reload();
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const phonePairUrl = pairing ? `${window.location.origin}/phone${pairing.pair_fragment}` : "";
+
+  return (
+    <Card
+      id="cloud-supabase"
+      icon={<Cloud size={15} aria-hidden />}
+      title="Cloud relay (Supabase)"
+      note="Reach this laptop from a phone anywhere over the internet while Taskmaster is running. Your secret key stays in this computer's vault."
+    >
+      <form className="connect-form" onSubmit={(e) => void save(e)}>
+        <label className="connect-field">
+          <span>Project URL</span>
+          <input
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            placeholder="https://xxxx.supabase.co"
+            className="mono"
+            data-testid="supabase-url"
+          />
+        </label>
+        <label className="connect-field">
+          <span>Publishable Key</span>
+          <input
+            value={pubKey}
+            onChange={(e) => setPubKey(e.target.value)}
+            placeholder="sb_publishable_…"
+            className="mono"
+            data-testid="supabase-pub-key"
+          />
+        </label>
+        <label className="connect-field">
+          <span>Secret Key {s?.has_secret_key ? "(saved in vault)" : ""}</span>
+          <input
+            type="password"
+            value={secretKey}
+            onChange={(e) => setSecretKey(e.target.value)}
+            placeholder={s?.has_secret_key ? "Stored securely — leave blank to keep" : "sb_secret_…"}
+            className="mono"
+            data-testid="supabase-secret-key"
+          />
+        </label>
+        <label className="connect-field">
+          <span>Laptop Name</span>
+          <input
+            value={machineName}
+            onChange={(e) => setMachineName(e.target.value)}
+            placeholder="Naren's Laptop"
+            maxLength={64}
+          />
+        </label>
+        <div className="row gap wrap">
+          <button type="submit" className="primary small" disabled={busy || !url.trim() || !pubKey.trim()} data-testid="supabase-save">
+            {busy ? "Saving…" : s?.enabled ? "Update & test" : "Connect Supabase"}
+          </button>
+          {s?.enabled && (
+            <>
+              <button type="button" className="ghost small" disabled={busy} onClick={() => void syncNow()}>
+                <RefreshCw size={13} aria-hidden /> Sync now
+              </button>
+              <button type="button" className="ghost small" disabled={busy} onClick={() => void disconnect()}>
+                Pause relay
+              </button>
+            </>
+          )}
+        </div>
+      </form>
+
+      <Problem error={error} />
+
+      {s && (s.configured || s.last_error) && (
+        <div className="connect-sub" style={{ marginTop: 12 }}>
+          <div className="row between wrap gap small">
+            <span>
+              <strong>{s.online ? "Relay online" : s.enabled ? "Relay waiting" : "Relay paused"}</strong>
+              {" · "}
+              <span className="mono muted">{s.machine_id}</span>
+              {" · "}
+              {s.schema_ready ? "Schema ready" : `Setup SQL needed (${s.missing_tables.length} tables)`}
+              {" · "}
+              {s.bucket_ready ? "Screens bucket ready" : "Screens bucket pending"}
+            </span>
+            <div className="row gap">
+              <button type="button" className="ghost small" onClick={() => void copySql()} data-testid="supabase-copy-sql">
+                <Copy size={13} aria-hidden /> Copy setup SQL
+              </button>
+              {s.sql_editor_url && (
+                <a className="ghost small row gap" href={s.sql_editor_url} target="_blank" rel="noreferrer">
+                  SQL Editor <ExternalLink size={12} aria-hidden />
+                </a>
+              )}
+            </div>
+          </div>
+          {s.last_error && <p className="small connect-warn" style={{ marginTop: 6 }}>{s.last_error}</p>}
+        </div>
+      )}
+
+      {s?.schema_ready && s.enabled && (
+        <div className="connect-sub" style={{ marginTop: 14 }}>
+          <div className="connect-subhead">Pair a cloud phone</div>
+          <div className="connect-form">
+            <label className="connect-field">
+              <span>Phone Name</span>
+              <input
+                value={phoneLabel}
+                onChange={(e) => setPhoneLabel(e.target.value)}
+                placeholder="iPhone / Pixel"
+                maxLength={60}
+              />
+            </label>
+            <button type="button" className="primary small" disabled={busy} onClick={() => void makePhone()} data-testid="supabase-pair-btn">
+              Make phone credential
+            </button>
+          </div>
+          {pairing && (
+            <div className="connect-offer" style={{ marginTop: 10 }}>
+              <QrCode value={phonePairUrl} label="QR code to pair phone via Supabase" />
+              <div className="connect-offer-side">
+                <div className="connect-cmd-row">
+                  <code className="mono clip">{phonePairUrl}</code>
+                  <CopyButton text={phonePairUrl} what="Phone pair link" />
+                </div>
+                <p className="muted small">
+                  One-time code <code className="mono">{pairing.code}</code> · Phone user <code className="mono">{pairing.email}</code>
+                </p>
+              </div>
+            </div>
+          )}
+          {s.paired_phones.length > 0 && (
+            <ul className="connect-devices" style={{ marginTop: 10 }}>
+              {s.paired_phones.map((p) => (
+                <SupabasePhoneRow key={p.id} phone={p} onRevoke={() => void status.reload()} />
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 export function Connect() {
   const view = useLoad(api.connect, []);
   const devices = useLoad(api.devices, [], 5000);
@@ -661,6 +937,7 @@ export function Connect() {
       <Reach view={view.data} onChange={() => view.reload()} />
       <div className="connect-grid">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
+        <SupabaseCard />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
         <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
         <MachinesCard />

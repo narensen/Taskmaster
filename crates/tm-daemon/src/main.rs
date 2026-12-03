@@ -513,6 +513,7 @@ async fn start_server(args: &ServeArgs, bind: SocketAddr) -> anyhow::Result<Serv
     options.web = args.web.clone().or_else(installed_web);
     options.holder = holder();
     options.push = tm_daemon::push::default_path();
+    options.supabase = tm_daemon::supabase::default_path();
     options.offline = args.offline || tm_daemon::settings::offline_env_enabled();
     let server = Server::serve(options).await?;
     server.warm_providers();

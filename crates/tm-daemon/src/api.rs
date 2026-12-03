@@ -154,10 +154,10 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
 mod alerts;
-mod connect;
+pub(crate) mod connect;
 pub(crate) mod desk;
 mod hosts;
-mod ops;
+pub(crate) mod ops;
 mod race;
 mod settle;
 mod setup;
@@ -214,6 +214,9 @@ pub struct ServerOptions {
     /// Where phone notifications (Web Push, ntfy) keep their key and subscriptions. `None` turns
     /// them off; `tm-daemon serve` uses `~/.taskmaster/push.json`.
     pub push: Option<PathBuf>,
+    /// Where Supabase Cloud Relay settings live (`None` keeps relay off in tests;
+    /// `tm-daemon serve` uses `~/.taskmaster/supabase.json`).
+    pub supabase: Option<PathBuf>,
     /// Force offline mode for every run started by this server (`--offline` / `TASKMASTER_OFFLINE=1`).
     pub offline: bool,
     /// Enable automatic headless browser verification & web-entry checks (`Config::browser`).
@@ -240,6 +243,7 @@ impl ServerOptions {
             skills_fetch: Arc::new(crate::skills::Web),
             holder: None,
             push: None,
+            supabase: None,
             offline: false,
             browser: true,
         }
@@ -269,6 +273,7 @@ impl Drop for Server {
         if let Some((_, task)) = self.app.network.lock().unwrap().take() {
             task.abort();
         }
+        self.app.supabase.mark_offline_best_effort();
         self.app.previews.stop_all();
         self.app.jobs.stop_all();
         if let Some(tx) = self.shutdown.take() {
@@ -331,7 +336,7 @@ pub(crate) struct App {
     addr: SocketAddr,
     /// Each harness's model list, kept so a page or a new run does not wait on five CLIs.
     providers: crate::provider_cache::ProviderCache,
-    live: Arc<Live>,
+    pub(crate) live: Arc<Live>,
     /// The editor override; the settings file's value until `POST /api/settings` changes it.
     editor: Mutex<String>,
     previews: crate::preview::Previews,
@@ -359,6 +364,8 @@ pub(crate) struct App {
     browser: bool,
     /// Standalone Computer Team sessions (Main Agent + specialist subagents).
     pub(crate) computer_team: Arc<crate::computer_team::ComputerTeamManager>,
+    /// Supabase Cloud Relay state & command bridge.
+    pub(crate) supabase: Arc<crate::supabase::SupabaseBridge>,
 }
 
 type IdempotencyEntry = (Instant, StatusCode, Vec<u8>);
@@ -469,6 +476,7 @@ impl Server {
             offline: options.offline,
             browser: options.browser,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
+            supabase: Arc::new(crate::supabase::SupabaseBridge::new(options.supabase)),
         });
         app.close_interrupted_reviews();
         // H3: runs whose agents the last daemon handed to this one go on at once.
@@ -481,6 +489,7 @@ impl Server {
         let router = router(app.clone());
         let _ = app.router.set(router.clone());
         app.spawn_alerts();
+        crate::supabase::SupabaseBridge::spawn(app.clone());
         // Opened to LAN or Tailscale from Connect before: open it again.
         if let Ok(settings) = crate::settings::Settings::load(&app.project()) {
             let mode = settings
@@ -674,6 +683,12 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/web-access/cache/clear", post(ops::clear_web_cache))
         .route("/api/connect", get(connect::overview))
         .route("/api/connect/network", post(connect::set_network))
+        .route("/api/connect/supabase", get(connect::supabase_status).post(connect::supabase_configure))
+        .route("/api/connect/supabase/migration", get(connect::supabase_migration))
+        .route("/api/connect/supabase/disconnect", post(connect::supabase_disconnect))
+        .route("/api/connect/supabase/sync", post(connect::supabase_sync))
+        .route("/api/connect/supabase/pair", post(connect::supabase_pair))
+        .route("/api/connect/supabase/phones/{id}/revoke", post(connect::supabase_revoke_phone))
         .route("/api/push", get(alerts::push_view))
         .route("/api/push/subscribe", post(alerts::subscribe))
         .route("/api/push/unsubscribe", post(alerts::unsubscribe))
@@ -1550,11 +1565,11 @@ impl App {
 }
 
 #[derive(Deserialize, Default)]
-struct RunsQuery {
+pub(crate) struct RunsQuery {
     since: Option<u64>,
 }
 
-async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) -> Reply {
+pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<RunsQuery>) -> Reply {
     let project = app.project();
     let records = app.records();
     let mut pairs: Vec<(String, Arc<str>, Value)> = Vec::new();
@@ -1658,7 +1673,7 @@ async fn restart_worker(
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct NewRun {
+pub(crate) struct NewRun {
     id: Option<String>,
     prompt: Option<String>,
     plan: Option<Plan>,
@@ -1735,7 +1750,7 @@ fn with_defaults<T: serde::Serialize + serde::de::DeserializeOwned>(saved: &T, c
     Ok(serde_json::from_value(merged)?)
 }
 
-async fn create_run(State(app): State<Arc<App>>, Json(body): Json<NewRun>) -> Reply {
+pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<NewRun>) -> Reply {
     let id = match body.id {
         Some(id) => id,
         None => format!("run-{}", random_hex(4)?),
@@ -1793,7 +1808,7 @@ async fn create_run(State(app): State<Arc<App>>, Json(body): Json<NewRun>) -> Re
     accepted(json!({ "id": id }))
 }
 
-async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let run = app.known(&id)?;
     let mut view = app.view(&id, &run)?;
     let request = app.request_for(&id)?;
@@ -2155,12 +2170,12 @@ async fn rewind_run(
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct ApproveBody {
+pub(crate) struct ApproveBody {
     /// A note the master reads before any worker starts.
     note: Option<String>,
 }
 
-async fn approve_run(
+pub(crate) async fn approve_run(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     body: Option<Json<ApproveBody>>,
@@ -2175,12 +2190,12 @@ async fn approve_run(
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct RejectBody {
+pub(crate) struct RejectBody {
     /// What to plan instead. Without it the run goes back to planning and waits.
     prompt: Option<String>,
 }
 
-async fn reject_run(
+pub(crate) async fn reject_run(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     body: Option<Json<RejectBody>>,
@@ -2201,7 +2216,7 @@ struct CancelBody {
     mode: Option<String>,
 }
 
-async fn resume_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+pub(crate) async fn resume_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let run = app.known(&id)?;
     let cancelled = run.phase == RunPhase::Failed && app.records().events(&id)?.last() == Some(&tm_core::Event::Cancelled);
     if matches!(run.phase, RunPhase::Done | RunPhase::Failed) && !cancelled {
@@ -2251,7 +2266,7 @@ async fn delete_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -
     ok(json!({ "ok": true, "deleted": id }))
 }
 
-async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, body: axum::body::Bytes) -> Reply {
+pub(crate) async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, body: axum::body::Bytes) -> Reply {
     let run = app.known(&id)?;
     let parsed: CancelBody = if body.is_empty() {
         CancelBody::default()
@@ -2932,6 +2947,7 @@ mod tests {
             offline: false,
             browser: false,
             computer_team: Arc::new(crate::computer_team::ComputerTeamManager::new()),
+            supabase: Arc::new(crate::supabase::SupabaseBridge::new(None)),
         });
 
         let first = frontend(

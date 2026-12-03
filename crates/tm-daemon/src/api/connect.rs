@@ -463,7 +463,7 @@ fn tools() -> Value {
 }
 
 /// The JSON body of a handler's reply, or its error sentence.
-async fn body_of(reply: Reply) -> Result<Value, String> {
+pub(crate) async fn body_of(reply: Reply) -> Result<Value, String> {
     match reply {
         Ok(response) => {
             let status = response.status();
@@ -743,6 +743,114 @@ pub fn tool_names() -> Vec<String> {
 /// This server never pushes, so it offers no stream.
 pub async fn mcp_no_stream() -> StatusCode {
     StatusCode::METHOD_NOT_ALLOWED
+}
+
+// --- Supabase Cloud Relay endpoints (all GET / POST to satisfy CORS & audit policy) ---
+
+/// `GET /api/connect/supabase`: current Supabase relay status (never includes secret key).
+pub async fn supabase_status(State(app): State<Arc<App>>) -> Reply {
+    ok(json!(app.supabase.status()))
+}
+
+/// `GET /api/connect/supabase/migration`: SQL schema to run once in Supabase SQL Editor.
+pub async fn supabase_migration() -> Reply {
+    ok(json!({ "sql": crate::supabase::MIGRATION_SQL }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SupabaseConfigBody {
+    url: Option<String>,
+    publishable_key: Option<String>,
+    secret_key: Option<String>,
+    clear_secret: Option<bool>,
+    machine_name: Option<String>,
+    enabled: Option<bool>,
+}
+
+/// `POST /api/connect/supabase`: configure URL/keys (secret goes to OS vault) and test connectivity.
+pub async fn supabase_configure(
+    State(app): State<Arc<App>>,
+    Json(body): Json<SupabaseConfigBody>,
+) -> Reply {
+    let status = app
+        .supabase
+        .configure(
+            &app,
+            crate::supabase::SupabaseConfigureParams {
+                url: body.url,
+                publishable_key: body.publishable_key,
+                secret_key: body.secret_key,
+                clear_secret: body.clear_secret.unwrap_or(false),
+                machine_name: body.machine_name,
+                enabled: body.enabled,
+            },
+        )
+        .await
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(status))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SupabaseDisconnectBody {
+    clear_secret: Option<bool>,
+}
+
+/// `POST /api/connect/supabase/disconnect`: disable cloud relay and optionally remove vaulted secret.
+pub async fn supabase_disconnect(
+    State(app): State<Arc<App>>,
+    body: Option<Json<SupabaseDisconnectBody>>,
+) -> Reply {
+    let clear = body.and_then(|Json(b)| b.clear_secret).unwrap_or(false);
+    let status = app
+        .supabase
+        .disconnect(clear)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!(status))
+}
+
+/// `POST /api/connect/supabase/sync`: trigger an immediate sync cycle and return updated status.
+pub async fn supabase_sync(State(app): State<Arc<App>>) -> Reply {
+    let _ = app.supabase.sync_once(&app).await;
+    ok(json!(app.supabase.status()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SupabasePairBody {
+    label: String,
+    ttl_secs: Option<u64>,
+}
+
+/// `POST /api/connect/supabase/pair`: create a paired phone credential & one-time claim offer.
+pub async fn supabase_pair(
+    State(app): State<Arc<App>>,
+    body: Option<Json<SupabasePairBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let res = app
+        .supabase
+        .pair_phone(&body.label, body.ttl_secs.unwrap_or(600))
+        .await
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!(res))
+}
+
+/// `POST /api/connect/supabase/phones/{id}/revoke`: revoke a phone in Postgres RLS & Supabase Auth.
+pub async fn supabase_revoke_phone(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let revoked = app
+        .supabase
+        .revoke_phone(&id)
+        .await
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    if !revoked {
+        return Err(fail(StatusCode::NOT_FOUND, "no such paired phone"));
+    }
+    ok(json!({ "ok": true }))
 }
 
 #[cfg(test)]

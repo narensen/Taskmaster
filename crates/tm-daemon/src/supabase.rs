@@ -1,0 +1,1570 @@
+//! Supabase Cloud Relay for connecting phones to a running Taskmaster daemon over the internet.
+//!
+//! Security model:
+//! - Non-secret connection settings (`url`, `publishable_key`, `machine_id`, `enabled`) are saved in
+//!   `~/.taskmaster/supabase.json` (mode `0600`) and NEVER contain `sb_secret_*`.
+//! - The Supabase secret key lives strictly inside the OS vault ([`OsKeychain`]) and is registered
+//!   with [`crate::secrets::register_secret`] so logs, transcripts, exports, and error messages scrub it.
+//! - Paired phones authenticate via Supabase Auth + Postgres RLS (`auth.uid()` + `is_paired_for_machine`)
+//!   and only ever hold `publishable_key` + their per-device user session.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::Json;
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+use crate::api::App;
+use crate::api::connect::body_of;
+use crate::secret::random_hex;
+use crate::secrets::{OsKeychain, SecretVault, redact_text, register_secret};
+use crate::settings::home_dir;
+use crate::time::{rfc3339_after, rfc3339_now};
+
+/// SQL migration embedded in the daemon so `/api/connect/supabase/migration` always serves it.
+pub const MIGRATION_SQL: &str =
+    include_str!("../../../supabase/migrations/001_taskmaster_phone_bridge.sql");
+
+/// Private Storage bucket for Computer screenshots and run previews.
+pub const SCREENS_BUCKET: &str = "taskmaster-screens";
+
+const VAULT_SERVICE: &str = "taskmaster-supabase";
+const VAULT_ACCOUNT: &str = "secret_key";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
+const ACTIVE_POLL_SECS: u64 = 2;
+const IDLE_POLL_SECS: u64 = 8;
+
+const REQUIRED_TABLES: &[&str] = &[
+    "tm_machines",
+    "tm_paired_phones",
+    "tm_pairing_offers",
+    "tm_runs",
+    "tm_computer_state",
+    "tm_interactions",
+    "tm_commands",
+];
+
+/// Non-secret Supabase configuration saved locally on disk.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SupabaseConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub publishable_key: String,
+    pub machine_id: String,
+    pub machine_name: String,
+}
+
+impl SupabaseConfig {
+    /// Ensure this machine has a persistent unique `machine_id` and human-readable `machine_name`.
+    pub fn ensure_identity(&mut self) -> anyhow::Result<bool> {
+        let mut changed = false;
+        if self.machine_id.trim().is_empty() {
+            self.machine_id = format!("tm-{}", random_hex(6)?);
+            changed = true;
+        }
+        if self.machine_name.trim().is_empty() {
+            self.machine_name = detect_machine_name();
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Derive the Supabase Dashboard SQL Editor URL when using `https://<ref>.supabase.co`.
+    pub fn sql_editor_url(&self) -> Option<String> {
+        let rest = self.url.strip_prefix("https://")?;
+        let host = rest.split('/').next()?;
+        let project_ref = host.strip_suffix(".supabase.co")?;
+        if !project_ref.is_empty()
+            && project_ref
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            Some(format!(
+                "https://supabase.com/dashboard/project/{project_ref}/sql/new"
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// Summary of one paired phone stored in `public.tm_paired_phones`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SupabasePhone {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_seen_at: Option<String>,
+}
+
+/// Current Supabase bridge health and pairing status returned to the Connect UI.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct SupabaseStatus {
+    pub available: bool,
+    pub enabled: bool,
+    pub configured: bool,
+    pub url: String,
+    pub publishable_key: String,
+    pub has_secret_key: bool,
+    pub machine_id: String,
+    pub machine_name: String,
+    pub online: bool,
+    pub schema_ready: bool,
+    pub missing_tables: Vec<String>,
+    pub bucket_ready: bool,
+    pub sql_editor_url: Option<String>,
+    pub last_sync_at: Option<String>,
+    pub last_error: Option<String>,
+    pub paired_phones: Vec<SupabasePhone>,
+}
+
+/// Result returned when generating a new remote phone pairing credential / offer.
+#[derive(Debug, Clone, Serialize)]
+pub struct PairPhoneResult {
+    pub phone_id: String,
+    pub label: String,
+    pub machine_id: String,
+    pub machine_name: String,
+    pub code: String,
+    pub expires_at: String,
+    pub supabase_url: String,
+    pub publishable_key: String,
+    pub email: String,
+    pub password: String,
+    pub pair_payload_b64: String,
+    pub pair_fragment: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProbeState {
+    online: bool,
+    schema_ready: bool,
+    missing_tables: Vec<String>,
+    bucket_ready: bool,
+    last_sync_at: Option<String>,
+    last_error: Option<String>,
+    paired_phones: Vec<SupabasePhone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SupabaseCommand {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    payload_json: Value,
+}
+
+struct SnapshotPayload {
+    machine_row: Value,
+    run_rows: Vec<Value>,
+    run_ids: Vec<String>,
+    computer_row: Value,
+    interactions: Vec<Value>,
+    screen_upload: Option<(String, String, Vec<u8>)>,
+    has_active_work: bool,
+}
+
+/// Parameters accepted when configuring Supabase connectivity.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SupabaseConfigureParams {
+    pub url: Option<String>,
+    pub publishable_key: Option<String>,
+    pub secret_key: Option<String>,
+    pub clear_secret: bool,
+    pub machine_name: Option<String>,
+    pub enabled: Option<bool>,
+}
+
+/// Manages local Supabase config, vaulted secret access, background sync, and phone pairing.
+pub struct SupabaseBridge {
+    config_path: Option<PathBuf>,
+    vault_file: PathBuf,
+    use_os_keyring: bool,
+    in_memory_config: Mutex<SupabaseConfig>,
+    in_memory_secret: Mutex<Option<String>>,
+    runtime: Mutex<ProbeState>,
+    last_screen_hash: Mutex<Option<String>>,
+    sync_lock: AsyncMutex<()>,
+    wake: Notify,
+}
+
+/// Default config path (`~/.taskmaster/supabase.json`) when running `tm-daemon serve`.
+pub fn default_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".taskmaster").join("supabase.json"))
+}
+
+fn detect_machine_name() -> String {
+    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            return clean.to_string();
+        }
+    }
+    "Taskmaster Laptop".to_string()
+}
+
+/// Validate and normalize a Supabase project URL (`https://...` or loopback in tests).
+pub fn normalize_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 300 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Supabase URL contains invalid characters or is too long");
+    }
+    let valid_scheme = trimmed.starts_with("https://")
+        || trimmed.starts_with("http://127.0.0.1")
+        || trimmed.starts_with("http://localhost");
+    if !valid_scheme {
+        bail!("Supabase URL must start with https://");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Hash a one-time pairing code cleanly with lowercase SHA-256 hex (matches SQL `claim_phone_pairing`).
+pub fn hash_pairing_code(code: &str) -> String {
+    Sha256::digest(code.trim().as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
+impl SupabaseBridge {
+    /// Open or initialize a bridge. `config_path: None` keeps state in memory (for isolated tests).
+    pub fn new(config_path: Option<PathBuf>) -> Self {
+        let vault_file = OsKeychain::default_path();
+        let mut cfg = config_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str::<SupabaseConfig>(&text).ok())
+            .unwrap_or_default();
+        if config_path.is_some()
+            && cfg.ensure_identity().unwrap_or(false)
+            && let Some(path) = config_path.as_deref()
+            && let Ok(bytes) = serde_json::to_vec_pretty(&cfg)
+        {
+            let _ = write_private(path, &bytes);
+        }
+        let bridge = Self {
+            config_path,
+            vault_file,
+            use_os_keyring: true,
+            in_memory_config: Mutex::new(cfg),
+            in_memory_secret: Mutex::new(None),
+            runtime: Mutex::new(ProbeState::default()),
+            last_screen_hash: Mutex::new(None),
+            sync_lock: AsyncMutex::new(()),
+            wake: Notify::new(),
+        };
+        if let Some(secret) = bridge.load_secret() {
+            register_secret(&secret);
+        }
+        bridge
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(config_path: PathBuf, vault_file: PathBuf) -> Self {
+        let mut cfg = SupabaseConfig::default();
+        let _ = cfg.ensure_identity();
+        Self {
+            config_path: Some(config_path),
+            vault_file,
+            use_os_keyring: false,
+            in_memory_config: Mutex::new(cfg),
+            in_memory_secret: Mutex::new(None),
+            runtime: Mutex::new(ProbeState::default()),
+            last_screen_hash: Mutex::new(None),
+            sync_lock: AsyncMutex::new(()),
+            wake: Notify::new(),
+        }
+    }
+
+    /// True when the daemon is allowed to touch ~/.taskmaster/supabase.json and sync.
+    pub fn is_available(&self) -> bool {
+        self.config_path.is_some()
+    }
+
+    /// Current non-secret configuration.
+    pub fn config(&self) -> SupabaseConfig {
+        if let Some(path) = &self.config_path
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(mut cfg) = serde_json::from_str::<SupabaseConfig>(&text)
+        {
+            let _ = cfg.ensure_identity();
+            *self.in_memory_config.lock().unwrap() = cfg.clone();
+            return cfg;
+        }
+        self.in_memory_config.lock().unwrap().clone()
+    }
+
+    fn save_config(&self, cfg: &SupabaseConfig) -> anyhow::Result<()> {
+        *self.in_memory_config.lock().unwrap() = cfg.clone();
+        if let Some(path) = &self.config_path {
+            let bytes = serde_json::to_vec_pretty(cfg)?;
+            write_private(path, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn vault(&self) -> OsKeychain {
+        OsKeychain::new(self.vault_file.clone())
+    }
+
+    /// Load the secret key from OS vault (and register it with the redactor).
+    pub fn load_secret(&self) -> Option<String> {
+        if self.config_path.is_none() {
+            return self.in_memory_secret.lock().unwrap().clone();
+        }
+        let secret = if self.use_os_keyring {
+            self.vault().get(VAULT_SERVICE, VAULT_ACCOUNT).ok().flatten()
+        } else {
+            let key = format!("{VAULT_SERVICE}:{VAULT_ACCOUNT}");
+            std::fs::read(&self.vault_file)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<std::collections::BTreeMap<String, String>>(&b).ok())
+                .and_then(|m| m.get(&key).cloned())
+        }
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+        if let Some(ref s) = secret {
+            register_secret(s);
+        }
+        secret
+    }
+
+    fn save_secret(&self, secret: Option<&str>) -> anyhow::Result<()> {
+        if self.config_path.is_none() {
+            let mut slot = self.in_memory_secret.lock().unwrap();
+            *slot = secret
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref s) = *slot {
+                register_secret(s);
+            }
+            return Ok(());
+        }
+        if !self.use_os_keyring {
+            let key = format!("{VAULT_SERVICE}:{VAULT_ACCOUNT}");
+            let mut map: std::collections::BTreeMap<String, String> = std::fs::read(&self.vault_file)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            match secret.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(clean) => {
+                    register_secret(clean);
+                    map.insert(key, clean.to_string());
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+            return write_private(&self.vault_file, &serde_json::to_vec_pretty(&map)?);
+        }
+        let vault = self.vault();
+        match secret.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                register_secret(clean);
+                vault.set(VAULT_SERVICE, VAULT_ACCOUNT, clean)
+            }
+            None => vault.delete(VAULT_SERVICE, VAULT_ACCOUNT),
+        }
+    }
+
+    /// Return status without leaking the vaulted secret key.
+    pub fn status(&self) -> SupabaseStatus {
+        let mut cfg = self.config();
+        let _ = cfg.ensure_identity();
+        let secret = self.load_secret();
+        let rt = self.runtime.lock().unwrap().clone();
+        let configured = !cfg.url.is_empty() && !cfg.publishable_key.is_empty() && secret.is_some();
+        SupabaseStatus {
+            available: self.is_available(),
+            enabled: cfg.enabled,
+            configured,
+            sql_editor_url: cfg.sql_editor_url(),
+            url: cfg.url,
+            publishable_key: cfg.publishable_key,
+            has_secret_key: secret.is_some(),
+            machine_id: cfg.machine_id,
+            machine_name: cfg.machine_name,
+            online: rt.online,
+            schema_ready: rt.schema_ready,
+            missing_tables: rt.missing_tables,
+            bucket_ready: rt.bucket_ready,
+            last_sync_at: rt.last_sync_at,
+            last_error: rt.last_error,
+            paired_phones: rt.paired_phones,
+        }
+    }
+
+    /// Save updated connection details and immediately test / probe the Supabase project.
+    pub(crate) async fn configure(
+        self: &Arc<Self>,
+        app: &Arc<App>,
+        params: SupabaseConfigureParams,
+    ) -> anyhow::Result<SupabaseStatus> {
+        let mut cfg = self.config();
+        cfg.ensure_identity()?;
+        if let Some(url) = params.url {
+            cfg.url = normalize_url(&url)?;
+        }
+        if let Some(pk) = params.publishable_key {
+            let clean = pk.trim();
+            if clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                bail!("Publishable key cannot contain whitespace");
+            }
+            cfg.publishable_key = clean.to_string();
+        }
+        if let Some(name) = params.machine_name {
+            let clean: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+            let clean = clean.trim();
+            if !clean.is_empty() {
+                cfg.machine_name = clean.to_string();
+            }
+        }
+        if params.clear_secret {
+            self.save_secret(None)?;
+        } else if let Some(sk) = params.secret_key
+            && !sk.trim().is_empty()
+        {
+            let clean = sk.trim();
+            if clean.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                bail!("Secret key cannot contain whitespace");
+            }
+            self.save_secret(Some(clean))?;
+        }
+        if let Some(en) = params.enabled {
+            cfg.enabled = en;
+        } else if !cfg.url.is_empty()
+            && !cfg.publishable_key.is_empty()
+            && self.load_secret().is_some()
+        {
+            cfg.enabled = true;
+        }
+        self.save_config(&cfg)?;
+
+        if cfg.enabled && !cfg.url.is_empty() && self.load_secret().is_some() {
+            let _ = self.sync_once(app).await;
+            self.wake.notify_one();
+        } else {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.online = false;
+            rt.last_error = None;
+        }
+        Ok(self.status())
+    }
+
+    /// Disable the relay (and optionally clear the stored secret key).
+    pub fn disconnect(&self, clear_secret: bool) -> anyhow::Result<SupabaseStatus> {
+        let mut cfg = self.config();
+        cfg.enabled = false;
+        self.save_config(&cfg)?;
+        if clear_secret {
+            self.save_secret(None)?;
+        }
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.online = false;
+            rt.last_error = None;
+        }
+        Ok(self.status())
+    }
+
+    /// Wake background sync loop right away.
+    pub fn trigger_wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Start background heartbeat, snapshot push, and phone command poll loop.
+    pub(crate) fn spawn(app: Arc<App>) {
+        if !app.supabase.is_available() {
+            return;
+        }
+        let weak = Arc::downgrade(&app);
+        tokio::spawn(async move {
+            loop {
+                let Some(app) = weak.upgrade() else { return };
+                let active = app.supabase.sync_cycle(&app).await;
+                let secs = if active { ACTIVE_POLL_SECS } else { IDLE_POLL_SECS };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                    _ = app.supabase.wake.notified() => {}
+                }
+            }
+        });
+    }
+
+    /// Best-effort synchronous offline marker on daemon shutdown.
+    pub fn mark_offline_best_effort(&self) {
+        if !self.is_available() {
+            return;
+        }
+        let cfg = self.config();
+        let Some(secret) = self.load_secret() else { return };
+        if !cfg.enabled || cfg.url.is_empty() || cfg.machine_id.is_empty() {
+            return;
+        }
+        let client = SupabaseClient::new(cfg.url, secret, Duration::from_millis(1500));
+        let _ = client.upsert_rows(
+            "tm_machines",
+            "id",
+            &[json!({
+                "id": cfg.machine_id,
+                "online": false,
+                "last_seen_at": rfc3339_now(),
+            })],
+        );
+    }
+
+    /// Execute one full cycle: probe/prepare -> poll+run commands -> sync machine/runs/computer state.
+    pub(crate) async fn sync_once(&self, app: &Arc<App>) -> bool {
+        self.sync_cycle(app).await
+    }
+
+    async fn sync_cycle(&self, app: &Arc<App>) -> bool {
+        let _guard = self.sync_lock.lock().await;
+        let mut cfg = self.config();
+        if cfg.ensure_identity().unwrap_or(false) {
+            let _ = self.save_config(&cfg);
+        }
+        let Some(secret) = self.load_secret() else {
+            return false;
+        };
+        if !cfg.enabled || cfg.url.is_empty() {
+            return false;
+        }
+
+        let client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
+
+        // 1. Probe schema & ensure private Storage bucket exists
+        let probe_client = client.clone();
+        let probe_res = tokio::task::spawn_blocking(move || probe_client.probe_and_prepare())
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+        let (schema_ready, missing_tables, bucket_ready) = match probe_res {
+            Ok(res) => res,
+            Err(err) => {
+                let msg = redact_text(&format!("{err:#}"));
+                let mut rt = self.runtime.lock().unwrap();
+                rt.online = false;
+                rt.last_error = Some(msg);
+                return false;
+            }
+        };
+
+        if !schema_ready {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.online = true;
+            rt.schema_ready = false;
+            rt.missing_tables = missing_tables;
+            rt.bucket_ready = bucket_ready;
+            rt.last_error = Some("Run the Supabase setup SQL migration once to finish setup.".into());
+            return false;
+        }
+
+        // 2. Pull pending phone commands, execute locally, and report outcomes
+        let cmd_client = client.clone();
+        let mid = cfg.machine_id.clone();
+        let commands = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid))
+            .await
+            .unwrap_or(Ok(Vec::new()))
+            .unwrap_or_default();
+
+        for cmd in commands {
+            let claim_client = client.clone();
+            let mid_claim = cfg.machine_id.clone();
+            let cid = cmd.id.clone();
+            let claimed = tokio::task::spawn_blocking(move || {
+                claim_client.claim_command(&cid, &mid_claim)
+            })
+            .await
+            .unwrap_or(Ok(false))
+            .unwrap_or(false);
+            if !claimed {
+                continue;
+            }
+            let outcome = execute_command(app, &cmd.kind, &cmd.payload_json).await;
+            let finish_client = client.clone();
+            let cid = cmd.id;
+            let _ = tokio::task::spawn_blocking(move || match outcome {
+                Ok(val) => finish_client.finish_command(&cid, true, Some(val), None),
+                Err(err) => finish_client.finish_command(&cid, false, None, Some(redact_text(&err))),
+            })
+            .await;
+        }
+
+        // 3. Collect local daemon state & push to Supabase
+        let prev_hash = self.last_screen_hash.lock().unwrap().clone();
+        let snap = collect_snapshot(app, &cfg, prev_hash.as_deref()).await;
+        let has_active = snap.has_active_work;
+        if let Some((ref hash, _, _)) = snap.screen_upload {
+            *self.last_screen_hash.lock().unwrap() = Some(hash.clone());
+        }
+
+        let push_client = client.clone();
+        let mid_push = cfg.machine_id.clone();
+        let push_res = tokio::task::spawn_blocking(move || push_client.push_snapshot(&mid_push, snap))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+
+        let list_client = client;
+        let mid_list = cfg.machine_id.clone();
+        let phones = tokio::task::spawn_blocking(move || list_client.list_phones(&mid_list))
+            .await
+            .unwrap_or(Ok(Vec::new()))
+            .unwrap_or_default();
+
+        let mut rt = self.runtime.lock().unwrap();
+        rt.schema_ready = true;
+        rt.missing_tables.clear();
+        rt.bucket_ready = bucket_ready;
+        rt.paired_phones = phones;
+        match push_res {
+            Ok(()) => {
+                rt.online = true;
+                rt.last_sync_at = Some(rfc3339_now());
+                rt.last_error = None;
+            }
+            Err(err) => {
+                rt.online = false;
+                rt.last_error = Some(redact_text(&format!("{err:#}")));
+            }
+        }
+        has_active
+    }
+
+    /// Provision a new paired phone user + one-time pairing offer in Supabase.
+    pub async fn pair_phone(
+        &self,
+        label: &str,
+        ttl_secs: u64,
+    ) -> anyhow::Result<PairPhoneResult> {
+        let mut cfg = self.config();
+        cfg.ensure_identity()?;
+        if cfg.url.is_empty() || cfg.publishable_key.is_empty() {
+            bail!("Configure Supabase URL and Publishable Key first");
+        }
+        let secret = self
+            .load_secret()
+            .context("Save your Supabase Secret Key before pairing a phone")?;
+
+        let phone_id = format!("ph-{}", random_hex(6)?);
+        let clean_label: String = label
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(60)
+            .collect();
+        let clean_label = if clean_label.trim().is_empty() {
+            "Phone".to_string()
+        } else {
+            clean_label.trim().to_string()
+        };
+        let code = random_hex(4)?.to_ascii_uppercase();
+        let email = format!("{phone_id}@device.taskmaster.local");
+        let password = random_hex(20)?;
+        let expires_at = rfc3339_after(Duration::from_secs(ttl_secs.clamp(60, 86_400)));
+
+        let client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
+        let cfg_clone = cfg.clone();
+        let phone_id_clone = phone_id.clone();
+        let label_clone = clean_label.clone();
+        let email_clone = email.clone();
+        let password_clone = password.clone();
+        let code_hash = hash_pairing_code(&code);
+        let expires_clone = expires_at.clone();
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let (schema_ready, missing, _) = client.probe_and_prepare()?;
+            if !schema_ready {
+                bail!(
+                    "Supabase tables are not created yet (missing: {}). Run the setup SQL first.",
+                    missing.join(", ")
+                );
+            }
+            client.upsert_rows(
+                "tm_machines",
+                "id",
+                &[json!({
+                    "id": cfg_clone.machine_id,
+                    "name": cfg_clone.machine_name,
+                    "hostname": detect_machine_name(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "online": true,
+                    "last_seen_at": rfc3339_now(),
+                })],
+            )?;
+            let user_id = client.create_phone_user(
+                &email_clone,
+                &password_clone,
+                json!({
+                    "machine_id": cfg_clone.machine_id,
+                    "phone_id": phone_id_clone,
+                    "label": label_clone,
+                }),
+            )?;
+            client.upsert_rows(
+                "tm_paired_phones",
+                "id",
+                &[json!({
+                    "id": phone_id_clone,
+                    "machine_id": cfg_clone.machine_id,
+                    "user_id": user_id,
+                    "label": label_clone,
+                    "created_at": rfc3339_now(),
+                    "revoked_at": Value::Null,
+                })],
+            )?;
+            client.upsert_rows(
+                "tm_pairing_offers",
+                "code_hash",
+                &[json!({
+                    "code_hash": code_hash,
+                    "machine_id": cfg_clone.machine_id,
+                    "label": label_clone,
+                    "expires_at": expires_clone,
+                })],
+            )?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))??;
+
+        let payload = json!({
+            "v": 1,
+            "url": cfg.url,
+            "anonKey": cfg.publishable_key,
+            "machineId": cfg.machine_id,
+            "machineName": cfg.machine_name,
+            "email": email,
+            "password": password,
+            "code": code,
+        });
+        let pair_payload_b64 = BASE64_URL.encode(serde_json::to_vec(&payload)?);
+        let pair_fragment = format!("#pair={pair_payload_b64}");
+
+        // Refresh paired phone cache immediately
+        if let Some(secret) = self.load_secret() {
+            let list_client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
+            let mid = cfg.machine_id.clone();
+            if let Ok(Ok(phones)) =
+                tokio::task::spawn_blocking(move || list_client.list_phones(&mid)).await
+            {
+                self.runtime.lock().unwrap().paired_phones = phones;
+            }
+        }
+
+        Ok(PairPhoneResult {
+            phone_id,
+            label: clean_label,
+            machine_id: cfg.machine_id,
+            machine_name: cfg.machine_name,
+            code,
+            expires_at,
+            supabase_url: cfg.url,
+            publishable_key: cfg.publishable_key,
+            email,
+            password,
+            pair_payload_b64,
+            pair_fragment,
+        })
+    }
+
+    /// Revoke a paired phone immediately in both RLS table and Supabase Auth.
+    pub async fn revoke_phone(&self, phone_id: &str) -> anyhow::Result<bool> {
+        let cfg = self.config();
+        let secret = self
+            .load_secret()
+            .context("Supabase secret key is not configured")?;
+        if cfg.url.is_empty() || cfg.machine_id.is_empty() {
+            bail!("Supabase is not configured");
+        }
+        let client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
+        let mid = cfg.machine_id.clone();
+        let pid = phone_id.trim().to_string();
+        let found = tokio::task::spawn_blocking(move || client.revoke_phone(&mid, &pid))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))??;
+        if found {
+            let mut rt = self.runtime.lock().unwrap();
+            rt.paired_phones.retain(|p| p.id != phone_id);
+        }
+        Ok(found)
+    }
+}
+
+#[derive(Clone)]
+struct SupabaseClient {
+    base: String,
+    secret: String,
+    agent: ureq::Agent,
+}
+
+impl SupabaseClient {
+    fn new(base: String, secret: String, timeout: Duration) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            secret,
+            agent: ureq::AgentBuilder::new().timeout(timeout).build(),
+        }
+    }
+
+    fn req(&self, method: &str, path: &str) -> ureq::Request {
+        let url = format!("{}{path}", self.base);
+        self.agent
+            .request(method, &url)
+            .set("apikey", &self.secret)
+            .set("authorization", &format!("Bearer {}", self.secret))
+            .set("user-agent", "taskmaster-daemon")
+    }
+
+    fn call_json(&self, req: ureq::Request, body: Option<&Value>) -> anyhow::Result<Value> {
+        let resp = match body {
+            Some(v) => req.set("content-type", "application/json").send_json(v.clone()),
+            None => req.call(),
+        };
+        match resp {
+            Ok(r) => {
+                let text = r.into_string().unwrap_or_default();
+                if text.trim().is_empty() {
+                    Ok(Value::Null)
+                } else {
+                    Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+                }
+            }
+            Err(ureq::Error::Status(code, r)) => {
+                let msg = r.into_string().unwrap_or_default();
+                bail!("{}", redact_text(&format!("HTTP {code}: {msg}")));
+            }
+            Err(e) => bail!("{}", redact_text(&format!("network error: {e}"))),
+        }
+    }
+
+    fn probe_and_prepare(&self) -> anyhow::Result<(bool, Vec<String>, bool)> {
+        let doc = self.call_json(self.req("GET", "/rest/v1/"), None)?;
+        let paths = doc
+            .get("paths")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut missing = Vec::new();
+        for table in REQUIRED_TABLES {
+            let key = format!("/{table}");
+            if !paths.contains_key(&key) {
+                missing.push((*table).to_string());
+            }
+        }
+        let schema_ready = missing.is_empty();
+        let bucket_ready = self.ensure_bucket().is_ok();
+        Ok((schema_ready, missing, bucket_ready))
+    }
+
+    fn ensure_bucket(&self) -> anyhow::Result<()> {
+        let path = format!("/storage/v1/bucket/{SCREENS_BUCKET}");
+        match self.req("GET", &path).call() {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(400 | 404, _)) => {
+                let body = json!({
+                    "id": SCREENS_BUCKET,
+                    "name": SCREENS_BUCKET,
+                    "public": false,
+                    "file_size_limit": 10_485_760,
+                    "allowed_mime_types": ["image/png", "image/jpeg", "image/webp"],
+                });
+                let _ = self.call_json(self.req("POST", "/storage/v1/bucket"), Some(&body))?;
+                Ok(())
+            }
+            Err(e) => bail!("{}", redact_text(&format!("bucket check failed: {e}"))),
+        }
+    }
+
+    fn upsert_rows(&self, table: &str, conflict: &str, rows: &[Value]) -> anyhow::Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let path = format!("/rest/v1/{table}?on_conflict={conflict}");
+        let req = self
+            .req("POST", &path)
+            .set("prefer", "resolution=merge-duplicates,return=minimal");
+        let _ = self.call_json(req, Some(&Value::Array(rows.to_vec())))?;
+        Ok(())
+    }
+
+    fn upload_screen(&self, object_path: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let path = format!("/storage/v1/object/{SCREENS_BUCKET}/{object_path}");
+        match self
+            .req("POST", &path)
+            .set("content-type", mime)
+            .set("x-upsert", "true")
+            .send_bytes(bytes)
+        {
+            Ok(_) => Ok(()),
+            Err(ureq::Error::Status(code, r)) => {
+                let msg = r.into_string().unwrap_or_default();
+                bail!("{}", redact_text(&format!("screen upload HTTP {code}: {msg}")));
+            }
+            Err(e) => bail!("{}", redact_text(&format!("screen upload error: {e}"))),
+        }
+    }
+
+    fn create_phone_user(
+        &self,
+        email: &str,
+        password: &str,
+        metadata: Value,
+    ) -> anyhow::Result<String> {
+        let body = json!({
+            "email": email,
+            "password": password,
+            "email_confirm": true,
+            "user_metadata": metadata,
+        });
+        let created = self.call_json(self.req("POST", "/auth/v1/admin/users"), Some(&body))?;
+        let id = created["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Supabase Auth did not return user id")?;
+        Ok(id.to_string())
+    }
+
+    fn list_phones(&self, machine_id: &str) -> anyhow::Result<Vec<SupabasePhone>> {
+        let path = format!(
+            "/rest/v1/tm_paired_phones?machine_id=eq.{machine_id}&revoked_at=is.null&select=id,label,user_id,created_at,last_seen_at&order=created_at.desc"
+        );
+        let value = self.call_json(self.req("GET", &path), None)?;
+        Ok(serde_json::from_value(value).unwrap_or_default())
+    }
+
+    fn revoke_phone(&self, machine_id: &str, phone_id: &str) -> anyhow::Result<bool> {
+        let query = format!(
+            "/rest/v1/tm_paired_phones?id=eq.{phone_id}&machine_id=eq.{machine_id}&revoked_at=is.null&select=id,user_id"
+        );
+        let found = self.call_json(self.req("GET", &query), None)?;
+        let Some(first) = found.as_array().and_then(|arr| arr.first()) else {
+            return Ok(false);
+        };
+        let user_id = first["user_id"].as_str().unwrap_or_default().to_string();
+        let patch_path = format!(
+            "/rest/v1/tm_paired_phones?id=eq.{phone_id}&machine_id=eq.{machine_id}"
+        );
+        let _ = self.call_json(
+            self.req("PATCH", &patch_path),
+            Some(&json!({ "revoked_at": rfc3339_now() })),
+        )?;
+        if !user_id.is_empty() {
+            let del_path = format!("/auth/v1/admin/users/{user_id}");
+            let _ = self.call_json(self.req("DELETE", &del_path), None);
+        }
+        Ok(true)
+    }
+
+    fn fetch_pending_commands(&self, machine_id: &str) -> anyhow::Result<Vec<SupabaseCommand>> {
+        let path = format!(
+            "/rest/v1/tm_commands?machine_id=eq.{machine_id}&status=eq.pending&select=id,kind,payload_json&order=created_at.asc&limit=10"
+        );
+        let value = self.call_json(self.req("GET", &path), None)?;
+        Ok(serde_json::from_value(value).unwrap_or_default())
+    }
+
+    fn claim_command(&self, cmd_id: &str, machine_id: &str) -> anyhow::Result<bool> {
+        let path = format!(
+            "/rest/v1/tm_commands?id=eq.{cmd_id}&machine_id=eq.{machine_id}&status=eq.pending"
+        );
+        let res = self.call_json(
+            self.req("PATCH", &path).set("prefer", "return=representation"),
+            Some(&json!({ "status": "running", "started_at": rfc3339_now() })),
+        )?;
+        Ok(res.as_array().is_some_and(|arr| !arr.is_empty()))
+    }
+
+    fn finish_command(
+        &self,
+        cmd_id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) -> anyhow::Result<()> {
+        let path = format!("/rest/v1/tm_commands?id=eq.{cmd_id}");
+        let body = json!({
+            "status": if ok { "done" } else { "failed" },
+            "result_json": result,
+            "error": error,
+            "completed_at": rfc3339_now(),
+        });
+        let _ = self.call_json(self.req("PATCH", &path), Some(&body))?;
+        Ok(())
+    }
+
+    fn push_snapshot(&self, machine_id: &str, snap: SnapshotPayload) -> anyhow::Result<()> {
+        if let Some((_, ref mime, ref bytes)) = snap.screen_upload {
+            let obj = format!("{machine_id}/computer/latest");
+            self.upload_screen(&obj, mime, bytes)?;
+        }
+        self.upsert_rows("tm_machines", "id", &[snap.machine_row])?;
+        if !snap.run_rows.is_empty() {
+            self.upsert_rows("tm_runs", "machine_id,run_id", &snap.run_rows)?;
+        }
+        self.sync_deleted_runs(machine_id, &snap.run_ids);
+        self.upsert_rows("tm_computer_state", "machine_id", &[snap.computer_row])?;
+
+        // Sync active interactions cleanly: remove resolved rows, upsert pending rows
+        let active_ids: Vec<String> = snap
+            .interactions
+            .iter()
+            .filter_map(|v| v["interaction_id"].as_str().map(str::to_string))
+            .collect();
+        self.sync_deleted_interactions(machine_id, &active_ids);
+        if !snap.interactions.is_empty() {
+            self.upsert_rows("tm_interactions", "machine_id,interaction_id", &snap.interactions)?;
+        }
+        Ok(())
+    }
+
+    fn sync_deleted_runs(&self, machine_id: &str, keep_ids: &[String]) {
+        let path = if keep_ids.is_empty() {
+            format!("/rest/v1/tm_runs?machine_id=eq.{machine_id}")
+        } else {
+            let list = keep_ids
+                .iter()
+                .map(|s| format!("\"{}\"", s.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("/rest/v1/tm_runs?machine_id=eq.{machine_id}&run_id=not.in.({list})")
+        };
+        let _ = self.call_json(self.req("DELETE", &path), None);
+    }
+
+    fn sync_deleted_interactions(&self, machine_id: &str, keep_ids: &[String]) {
+        let path = if keep_ids.is_empty() {
+            format!("/rest/v1/tm_interactions?machine_id=eq.{machine_id}")
+        } else {
+            let list = keep_ids
+                .iter()
+                .map(|s| format!("\"{}\"", s.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "/rest/v1/tm_interactions?machine_id=eq.{machine_id}&interaction_id=not.in.({list})"
+            )
+        };
+        let _ = self.call_json(self.req("DELETE", &path), None);
+    }
+}
+
+async fn collect_snapshot(
+    app: &Arc<App>,
+    cfg: &SupabaseConfig,
+    prev_screen_hash: Option<&str>,
+) -> SnapshotPayload {
+    let project_path = app.project();
+    let project_name = project_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    // Runs (active + top 12 most recent)
+    let listed = body_of(
+        crate::api::list_runs(State(app.clone()), Query(crate::api::RunsQuery::default())).await,
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "runs": [] }));
+    let mut runs = listed["runs"].as_array().cloned().unwrap_or_default();
+    runs.sort_by(|a, b| {
+        b["active"]
+            .as_bool()
+            .unwrap_or(false)
+            .cmp(&a["active"].as_bool().unwrap_or(false))
+            .then_with(|| b["last_at"].as_str().unwrap_or("").cmp(a["last_at"].as_str().unwrap_or("")))
+    });
+    let runs: Vec<Value> = runs.into_iter().take(12).collect();
+
+    let mut run_rows = Vec::with_capacity(runs.len());
+    let mut run_ids = Vec::with_capacity(runs.len());
+    let mut any_run_active = false;
+    for r in runs {
+        let run_id = r["id"].as_str().unwrap_or_default().to_string();
+        if run_id.is_empty() {
+            continue;
+        }
+        run_ids.push(run_id.clone());
+        let active = r["active"].as_bool().unwrap_or(false);
+        let pending_approvals = r["pending_approvals"].as_u64().unwrap_or(0);
+        let phase = r["phase"].as_str().unwrap_or_default().to_string();
+        if active || pending_approvals > 0 || phase == "awaiting_approval" {
+            any_run_active = true;
+        }
+        let detail = body_of(crate::api::show_run(State(app.clone()), UrlPath(run_id.clone())).await)
+            .await
+            .unwrap_or_else(|_| r.clone());
+        run_rows.push(json!({
+            "machine_id": cfg.machine_id,
+            "run_id": run_id,
+            "project": project_name,
+            "phase": phase,
+            "active": active,
+            "title": r["title"].as_str().unwrap_or_default(),
+            "prompt": detail["prompt"].as_str().or_else(|| r["prompt_head"].as_str()).unwrap_or_default(),
+            "error": r["error"],
+            "spent_usd": r["spent"]["cost_usd"].as_f64().unwrap_or(0.0),
+            "pending_approvals": pending_approvals,
+            "summary_json": r,
+            "detail_json": detail,
+            "updated_at": rfc3339_now(),
+        }));
+    }
+
+    // Computer capabilities, sessions & conditional screen preview upload
+    let comp_caps = body_of(crate::api::ops::computer_status(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let comp_enabled = comp_caps["enabled"].as_bool().unwrap_or(false);
+    let comp_mode = comp_caps["mode"].as_str().unwrap_or("host").to_string();
+    let summaries = app.computer_team.list();
+    let mut active_session_id: Option<String> = None;
+    let mut sessions_detail = Vec::new();
+    let mut comp_working = false;
+    let mut interactions: Vec<Value> = Vec::new();
+    let mut seen_interactions: HashSet<String> = HashSet::new();
+
+    for sum in summaries.iter().take(10) {
+        if let Some(full) = app.computer_team.get(&sum.id) {
+            if matches!(full.status.as_str(), "running" | "waiting_human") {
+                comp_working = true;
+                if active_session_id.is_none() {
+                    active_session_id = Some(full.id.clone());
+                }
+            }
+            if full.status == "waiting_human"
+                && let Some(ref handoff) = full.handoff
+            {
+                let iid = format!("handoff:{}", full.id);
+                if seen_interactions.insert(iid.clone()) {
+                    interactions.push(json!({
+                        "machine_id": cfg.machine_id,
+                        "interaction_id": iid,
+                        "kind": "computer_handoff",
+                        "title": format!("Computer needs input · {}", handoff.category),
+                        "message": handoff.reason,
+                        "source_id": full.id,
+                        "payload_json": json!(handoff),
+                    }));
+                }
+            }
+            sessions_detail.push(json!(full));
+        }
+    }
+
+    // Pending approvals
+    for apr in app.live.approvals.list(None) {
+        let aid = apr["id"].as_str().unwrap_or_default();
+        if aid.is_empty() {
+            continue;
+        }
+        let iid = format!("approval:{aid}");
+        if seen_interactions.insert(iid.clone()) {
+            interactions.push(json!({
+                "machine_id": cfg.machine_id,
+                "interaction_id": iid,
+                "kind": "approval",
+                "title": format!("Approve tool · {}", apr["tool"].as_str().unwrap_or("action")),
+                "message": apr["reason"].as_str().unwrap_or("Approval requested"),
+                "source_id": aid,
+                "payload_json": apr,
+            }));
+        }
+    }
+
+    // Pending broker interactions
+    for intr in crate::agent_tools::InteractionBroker::global().pending(None) {
+        let iid = format!("broker:{}", intr.id);
+        if seen_interactions.insert(iid.clone()) {
+            interactions.push(json!({
+                "machine_id": cfg.machine_id,
+                "interaction_id": iid,
+                "kind": "interaction",
+                "title": format!("Agent input · {}", intr.kind),
+                "message": intr.prompt,
+                "source_id": intr.id,
+                "payload_json": json!(intr),
+            }));
+        }
+    }
+
+    // Capture screen preview only when active/enabled + upload only if frame hash changed
+    let allow_screen = comp_enabled || crate::virtual_desktop::active_virtual_display().is_some();
+    let mut screen_upload: Option<(String, String, Vec<u8>)> = None;
+    let mut next_hash = prev_screen_hash.map(str::to_string);
+    if allow_screen {
+        let prev = prev_screen_hash.map(str::to_string);
+        if let Ok(Ok(preview)) = tokio::task::spawn_blocking(move || {
+            crate::computer_use::capture_screen_preview(prev.as_deref())
+        })
+        .await
+        {
+            next_hash = Some(preview.hash.clone());
+            if !preview.unchanged
+                && let Some(b64) = preview.data
+                && let Ok(bytes) = BASE64_STD.decode(b64.as_bytes())
+            {
+                screen_upload = Some((preview.hash, preview.mime, bytes));
+            }
+        }
+    }
+
+    let screen_path = next_hash
+        .as_ref()
+        .map(|_| format!("{}/computer/latest", cfg.machine_id));
+    let computer_row = json!({
+        "machine_id": cfg.machine_id,
+        "enabled": comp_enabled,
+        "mode": comp_mode,
+        "active_session_id": active_session_id,
+        "screen_path": screen_path,
+        "screen_hash": next_hash,
+        "screen_updated_at": screen_upload.as_ref().map(|_| rfc3339_now()),
+        "sessions_json": Value::Array(sessions_detail),
+        "updated_at": rfc3339_now(),
+    });
+
+    let machine_row = json!({
+        "id": cfg.machine_id,
+        "name": cfg.machine_name,
+        "hostname": detect_machine_name(),
+        "project": project_path.display().to_string(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "online": true,
+        "last_seen_at": rfc3339_now(),
+        "summary_json": {
+            "project_name": project_name,
+            "run_count": run_ids.len(),
+            "pending_interactions": interactions.len(),
+            "computer_enabled": comp_enabled,
+            "computer_mode": comp_mode,
+        },
+    });
+
+    SnapshotPayload {
+        machine_row,
+        run_rows,
+        run_ids,
+        computer_row,
+        interactions,
+        screen_upload,
+        has_active_work: any_run_active || comp_working,
+    }
+}
+
+async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<Value, String> {
+    match kind {
+        "refresh" => Ok(json!({ "ok": true })),
+        "run.create" => {
+            let body: crate::api::NewRun = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid run.create payload: {e}"))?;
+            body_of(crate::api::create_run(State(app.clone()), Json(body)).await).await
+        }
+        "run.approve" => {
+            let id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let note = payload.get("note").and_then(Value::as_str).map(str::to_string);
+            let body: crate::api::ApproveBody = serde_json::from_value(json!({ "note": note }))
+                .map_err(|e| format!("{e}"))?;
+            body_of(crate::api::approve_run(State(app.clone()), UrlPath(id), Some(Json(body))).await)
+                .await
+        }
+        "run.reject" => {
+            let id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let prompt = payload.get("prompt").and_then(Value::as_str).map(str::to_string);
+            let body: crate::api::RejectBody =
+                serde_json::from_value(json!({ "prompt": prompt })).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::reject_run(State(app.clone()), UrlPath(id), Some(Json(body))).await)
+                .await
+        }
+        "run.resume" => {
+            let id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::resume_run(State(app.clone()), UrlPath(id)).await).await
+        }
+        "run.cancel" => {
+            let id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let mode = payload["mode"].as_str().unwrap_or("graceful");
+            let bytes = axum::body::Bytes::from(json!({ "mode": mode }).to_string());
+            body_of(crate::api::cancel_run(State(app.clone()), UrlPath(id), bytes).await).await
+        }
+        "run.note" => {
+            let id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let req = json!({
+                "to": payload["to"].as_str().unwrap_or("master"),
+                "text": payload["text"].as_str().unwrap_or(""),
+                "mode": payload.get("mode"),
+                "queued": payload["queued"].as_bool().unwrap_or(false),
+            });
+            let body: crate::api::desk::NoteBody =
+                serde_json::from_value(req).map_err(|e| format!("invalid run.note payload: {e}"))?;
+            body_of(crate::api::desk::add_note(State(app.clone()), UrlPath(id), Json(body)).await)
+                .await
+        }
+        "approval.decide" => {
+            let id = payload["approval_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("approval_id is required")?
+                .to_string();
+            let decision = payload["decision"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("decision is required")?
+                .to_string();
+            body_of(crate::api::desk::decide(State(app.clone()), UrlPath((id, decision))).await)
+                .await
+        }
+        "interaction.respond" => {
+            let raw_id = payload["interaction_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("interaction_id is required")?;
+            let value = payload["value"]
+                .as_str()
+                .or_else(|| payload["note"].as_str())
+                .or_else(|| payload["action"].as_str())
+                .unwrap_or("continue")
+                .to_string();
+            if let Some(sess_id) = raw_id.strip_prefix("handoff:") {
+                let note = (!value.trim().is_empty()).then_some(value);
+                if app.computer_team.resume_handoff(sess_id, note) {
+                    Ok(json!({ "ok": true, "session_id": sess_id }))
+                } else {
+                    Err(format!("computer session `{sess_id}` is not waiting for handoff"))
+                }
+            } else {
+                let bid = raw_id.strip_prefix("broker:").unwrap_or(raw_id).to_string();
+                let body: crate::api::ops::InteractionReplyBody =
+                    serde_json::from_value(json!({ "value": value })).map_err(|e| format!("{e}"))?;
+                body_of(crate::api::ops::respond_interaction(UrlPath(bid), Json(body)).await).await
+            }
+        }
+        "computer.toggle" => {
+            let body: crate::api::ops::ComputerToggleBody =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::computer_toggle(State(app.clone()), Json(body)).await).await
+        }
+        "computer.mode" => {
+            let body: crate::api::ops::ComputerModeBody =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::computer_mode(State(app.clone()), Json(body)).await).await
+        }
+        "computer.start" => {
+            let body: crate::api::ops::StartComputerSessionBody =
+                serde_json::from_value(payload.clone())
+                    .map_err(|e| format!("invalid computer.start payload: {e}"))?;
+            body_of(crate::api::ops::start_computer_session(State(app.clone()), Json(body)).await)
+                .await
+        }
+        "computer.resume" => {
+            let id = payload["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("session_id is required")?
+                .to_string();
+            let note = payload.get("note").and_then(Value::as_str).map(str::to_string);
+            let body: crate::api::ops::ResumeComputerSessionBody =
+                serde_json::from_value(json!({ "note": note })).map_err(|e| format!("{e}"))?;
+            body_of(
+                crate::api::ops::resume_computer_session(
+                    State(app.clone()),
+                    UrlPath(id),
+                    Json(body),
+                )
+                .await,
+            )
+            .await
+        }
+        "computer.cancel" => {
+            let id = payload["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("session_id is required")?
+                .to_string();
+            body_of(crate::api::ops::cancel_computer_session(State(app.clone()), UrlPath(id)).await)
+                .await
+        }
+        "computer.screen" => {
+            let body: crate::api::ops::ScreenPreviewBody =
+                serde_json::from_value(json!({ "compact": true })).map_err(|e| format!("{e}"))?;
+            body_of(
+                crate::api::ops::computer_screen(State(app.clone()), Some(Json(body))).await,
+            )
+            .await
+        }
+        other => Err(format!("unknown remote command `{other}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TmpDir(PathBuf);
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp_dir(name: &str) -> TmpDir {
+        let path = std::env::temp_dir().join(format!(
+            "tm-supabase-test-{name}-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        TmpDir(path)
+    }
+
+    #[test]
+    fn validates_supabase_urls_and_derives_sql_editor() {
+        assert_eq!(
+            normalize_url("https://demo-project.supabase.co/").unwrap(),
+            "https://demo-project.supabase.co"
+        );
+        assert!(normalize_url("ftp://bad.example.com").is_err());
+        assert!(normalize_url("https://has spaces.supabase.co").is_err());
+
+        let cfg = SupabaseConfig {
+            url: "https://demo-project.supabase.co".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.sql_editor_url().as_deref(),
+            Some("https://supabase.com/dashboard/project/demo-project/sql/new")
+        );
+    }
+
+    #[test]
+    fn hashes_pairing_codes_matching_pgcrypto_sha256() {
+        assert_eq!(hash_pairing_code(" ABCD1234 "), hash_pairing_code("ABCD1234"));
+        assert_eq!(hash_pairing_code("hello").len(), 64);
+        assert_eq!(
+            hash_pairing_code("hello"),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+    }
+
+    #[test]
+    fn vault_keeps_secret_out_of_config_file_and_redacts_errors() {
+        let dir = tmp_dir("vault");
+        let cfg_path = dir.0.join("supabase.json");
+        let vault_path = dir.0.join("vault.json");
+        let bridge = SupabaseBridge::for_test(cfg_path.clone(), vault_path.clone());
+
+        let mut cfg = bridge.config();
+        cfg.url = "https://demo-project.supabase.co".into();
+        cfg.publishable_key = "sb_publishable_demo_key".into();
+        cfg.enabled = true;
+        bridge.save_config(&cfg).unwrap();
+        bridge
+            .save_secret(Some("sb_secret_super_sensitive_value_12345"))
+            .unwrap();
+
+        let raw_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(!raw_cfg.contains("sb_secret_super_sensitive_value_12345"));
+
+        let status = bridge.status();
+        assert!(status.has_secret_key);
+        assert!(status.configured);
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(!status_json.contains("sb_secret_super_sensitive_value_12345"));
+
+        let scrubbed = redact_text("request failed with sb_secret_super_sensitive_value_12345");
+        assert!(!scrubbed.contains("sb_secret_super_sensitive_value_12345"));
+    }
+
+    #[test]
+    fn migration_sql_defines_all_required_tables_and_rls() {
+        for table in REQUIRED_TABLES {
+            assert!(
+                MIGRATION_SQL.contains(table),
+                "migration SQL missing {table}"
+            );
+        }
+        assert!(MIGRATION_SQL.contains("enable row level security"));
+        assert!(MIGRATION_SQL.contains("claim_phone_pairing"));
+        assert!(MIGRATION_SQL.contains(SCREENS_BUCKET));
+    }
+}

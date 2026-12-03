@@ -991,6 +991,48 @@ export interface Device {
   current: boolean;
 }
 
+export interface SupabasePhone {
+  id: string;
+  label: string;
+  user_id: string;
+  created_at: string;
+  last_seen_at: string | null;
+}
+
+export interface SupabaseStatus {
+  available: boolean;
+  enabled: boolean;
+  configured: boolean;
+  url: string;
+  publishable_key: string;
+  has_secret_key: boolean;
+  machine_id: string;
+  machine_name: string;
+  online: boolean;
+  schema_ready: boolean;
+  missing_tables: string[];
+  bucket_ready: boolean;
+  sql_editor_url: string | null;
+  last_sync_at: string | null;
+  last_error: string | null;
+  paired_phones: SupabasePhone[];
+}
+
+export interface SupabasePairResult {
+  phone_id: string;
+  label: string;
+  machine_id: string;
+  machine_name: string;
+  code: string;
+  expires_at: string;
+  supabase_url: string;
+  publishable_key: string;
+  email: string;
+  password: string;
+  pair_payload_b64: string;
+  pair_fragment: string;
+}
+
 /** What this browser calls itself when it pairs: "Chrome on Android", "Firefox on Linux". */
 export function deviceLabel(ua = navigator.userAgent): { label: string; kind: DeviceKind } {
   const os = /Android/i.test(ua) ? "Android" : /iPhone|iPad/i.test(ua) ? "iOS" : /Mac OS X/i.test(ua) ? "macOS" : /Windows/i.test(ua) ? "Windows" : /Linux/i.test(ua) ? "Linux" : "";
@@ -1867,6 +1909,25 @@ export const api = {
     call<RsiReportResponse>("POST", "/api/rsi/report", body),
   setRsi: (body: { ask_on_error?: boolean; repo?: string }) =>
     call<DaemonSettings>("POST", "/api/settings", { rsi: body }),
+
+  // Cloud phone relay via Supabase
+  supabase: () => call<SupabaseStatus>("GET", "/api/connect/supabase"),
+  supabaseMigration: () => call<{ sql: string }>("GET", "/api/connect/supabase/migration"),
+  configureSupabase: (body: {
+    url?: string;
+    publishable_key?: string;
+    secret_key?: string;
+    clear_secret?: boolean;
+    machine_name?: string;
+    enabled?: boolean;
+  }) => call<SupabaseStatus>("POST", "/api/connect/supabase", body),
+  disconnectSupabase: (clear_secret = false) =>
+    call<SupabaseStatus>("POST", "/api/connect/supabase/disconnect", { clear_secret }),
+  syncSupabase: () => call<SupabaseStatus>("POST", "/api/connect/supabase/sync", {}),
+  pairSupabase: (body: { label?: string; ttl_secs?: number }) =>
+    call<SupabasePairResult>("POST", "/api/connect/supabase/pair", body),
+  revokeSupabasePhone: (id: string) =>
+    call<{ ok: boolean }>("POST", `/api/connect/supabase/phones/${enc(id)}/revoke`, {}),
 };
 
 export interface RsiDraft {

@@ -12136,3 +12136,33 @@ button.tm-confirm-danger:hover:not(:disabled) {
 .settings-tab-pane[hidden] {
   display: none;
 }
+
+/* App-wide zoom lock & grounded composer bottom bar */
+html,
+body {
+  touch-action: pan-x pan-y;
+  overscroll-behavior: none;
+}
+
+.composer-foot-unified {
+  align-items: flex-end;
+  padding: 8px 10px 10px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 45%, transparent);
+}
+
+.composer-foot-unified .composer-models {
+  flex: 1 1 320px;
+  align-items: center;
+}
+
+.composer-foot-unified .model-pill {
+  max-width: 210px;
+}
+
+.composer-foot-unified .mode-picker {
+  flex: none;
+}
+
+.composer-foot-unified .composer-end-actions {
+  align-self: flex-end;
+}

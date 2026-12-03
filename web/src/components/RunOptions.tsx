@@ -38,7 +38,15 @@ export function permissionLabel(mode: PermissionMode | null | undefined): string
   return PERMISSIONS.find((p) => p.id === mode)?.label ?? "As in Settings";
 }
 
-export function PermissionPicker({ value, onChange }: { value: PermissionMode | null; onChange: (mode: PermissionMode | null) => void }) {
+export function PermissionPicker({
+  value,
+  onChange,
+  side = "bottom",
+}: {
+  value: PermissionMode | null;
+  onChange: (mode: PermissionMode | null) => void;
+  side?: "top" | "bottom";
+}) {
   const [open, setOpen] = useState(false);
   const pick = (mode: PermissionMode | null) => {
     onChange(mode);
@@ -64,7 +72,7 @@ export function PermissionPicker({ value, onChange }: { value: PermissionMode | 
         </button>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content className="run-opt-layer" side="top" align="start" sideOffset={6} collisionPadding={12}>
+        <Popover.Content className="run-opt-layer" side={side} align="start" sideOffset={6} collisionPadding={12}>
           <div className="pop run-opt-pop" role="dialog" aria-label="Permissions for this run" data-testid="permission-popover">
             <div className="run-opt-list" role="radiogroup" aria-label="Permission mode">
               {options.map((o) => {
@@ -105,7 +113,15 @@ export interface GoalChoice {
 
 const GOAL_IDEAS = ["All tests pass", "The preview opens", "`npm test` is green", "`cargo test` is green"];
 
-export function GoalButton({ value, onChange }: { value: GoalChoice | null; onChange: (goal: GoalChoice | null) => void }) {
+export function GoalButton({
+  value,
+  onChange,
+  side = "bottom",
+}: {
+  value: GoalChoice | null;
+  onChange: (goal: GoalChoice | null) => void;
+  side?: "top" | "bottom";
+}) {
   const [open, setOpen] = useState(false);
   const [text, setText] = useState(value?.condition ?? "");
   const [turns, setTurns] = useState(value?.maxTurns ?? 5);
@@ -137,7 +153,7 @@ export function GoalButton({ value, onChange }: { value: GoalChoice | null; onCh
       <Popover.Portal>
         <Popover.Content
           className="run-opt-layer"
-          side="top"
+          side={side}
           align="start"
           sideOffset={6}
           collisionPadding={12}
@@ -239,7 +255,17 @@ export function GoalStatus({ goal }: { goal: GoalProgress }) {
 }
 
 /** O5: race the request across two or three providers. Empty is no race. */
-export function RaceButton({ providers, value, onChange }: { providers: Provider[]; value: string[]; onChange: (ids: string[]) => void }) {
+export function RaceButton({
+  providers,
+  value,
+  onChange,
+  side = "bottom",
+}: {
+  providers: Provider[];
+  value: string[];
+  onChange: (ids: string[]) => void;
+  side?: "top" | "bottom";
+}) {
   const [open, setOpen] = useState(false);
   const installed = providers.filter((p) => p.installed);
   const toggle = (id: string) => {
@@ -263,7 +289,7 @@ export function RaceButton({ providers, value, onChange }: { providers: Provider
         </button>
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content className="run-opt-layer" side="top" align="start" sideOffset={6} collisionPadding={12}>
+        <Popover.Content className="run-opt-layer" side={side} align="start" sideOffset={6} collisionPadding={12}>
           <div className="pop run-opt-pop" role="dialog" aria-label="Race providers" data-testid="race-popover">
             <p className="run-opt-desc">
               Each provider you pick builds the whole request on its own branch. None merges until you compare them and pick one; the others are

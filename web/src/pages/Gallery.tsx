@@ -557,11 +557,13 @@ export function Gallery() {
                     e.target.value = "";
                   }}
                 />
+                <ModePicker value={runMode} onChange={setRunMode} />
+                <span className="composer-pill-sep" aria-hidden />
                 <ProviderPicker
                   label="Quick master model"
                   variant="pill"
                   prefix="Master"
-                  side="top"
+                  side="bottom"
                   providers={providerList}
                   loading={providers.isLoading}
                   value={masterPick}
@@ -577,13 +579,11 @@ export function Gallery() {
                   pages={pages}
                   onPages={setPages}
                   max={max}
-                  side="top"
+                  side="bottom"
                   onMoreRoles={() => setRolesOpen((v) => !v)}
                 />
-                <span className="composer-pill-sep" aria-hidden />
-                <ModePicker value={runMode} onChange={setRunMode} />
-                <PermissionPicker value={permission} onChange={setPermission} />
-                <GoalButton value={goal} onChange={setGoal} />
+                <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
+                <GoalButton value={goal} onChange={setGoal} side="bottom" />
               </div>
               <div className="composer-group composer-end-actions">
                 <button

@@ -292,11 +292,13 @@ export function NewRun() {
           footer={
             <div className="composer-foot-unified">
               <div className="composer-group composer-models">
+                <ModePicker value={runMode} onChange={setRunMode} />
+                <span className="composer-pill-sep" aria-hidden />
                 <ProviderPicker
                   label="Quick master model"
                   variant="pill"
                   prefix="Master"
-                  side="top"
+                  side="bottom"
                   providers={list}
                   loading={providers.isLoading}
                   value={master}
@@ -312,19 +314,17 @@ export function NewRun() {
                   pages={pages}
                   onPages={setPages}
                   max={max}
-                  side="top"
+                  side="bottom"
                   onMoreRoles={() => setAdvanced(true)}
                 />
-                <span className="composer-pill-sep" aria-hidden />
-                <ModePicker value={runMode} onChange={setRunMode} />
-                <PermissionPicker value={permission} onChange={setPermission} />
-                <GoalButton value={goal} onChange={setGoal} />
-                <RaceButton providers={list} value={race} onChange={setRace} />
+                <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
+                <GoalButton value={goal} onChange={setGoal} side="bottom" />
+                <RaceButton providers={list} value={race} onChange={setRace} side="bottom" />
                 <SelectMenu
                   ariaLabel="Run budget cap"
                   title="Maximum USD spend cap for this run"
                   variant="pill"
-                  side="top"
+                  side="bottom"
                   icon={<Coins size={13} />}
                   prefix="Cap: "
                   value={budgetCap}

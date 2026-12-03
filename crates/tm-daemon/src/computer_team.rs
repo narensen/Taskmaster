@@ -76,10 +76,21 @@ pub struct TeamAgent {
 pub struct HumanHandoff {
     pub id: String,
     pub agent_name: String,
-    /// "login" | "payment" | "captcha" | "confirmation" | "blocked"
+    /// "clarification" | "confirm_target" | "login" | "payment" | "captcha" | "confirmation" | "blocked"
     pub category: String,
     pub reason: String,
     pub instructions: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HumanHandoffPrompt {
+    pub agent_name: String,
+    pub category: String,
+    pub reason: String,
+    pub instructions: String,
+    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -445,23 +456,23 @@ impl ComputerTeamManager {
         &self,
         session_id: &str,
         agent_id: &str,
-        agent_name: String,
-        category: String,
-        reason: String,
-        instructions: String,
+        prompt: HumanHandoffPrompt,
     ) -> HandoffDecision {
         let handoff_id = format!("ho-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
         let (tx, rx) = oneshot::channel::<HandoffDecision>();
         self.handoffs.lock().unwrap().insert(session_id.to_string(), tx);
-        crate::desktop_overlay::set_state("needs_human", &reason);
+        crate::desktop_overlay::set_state("needs_human", &prompt.reason);
+        let category = prompt.category;
+        let reason = prompt.reason;
         self.update_session(session_id, |s| {
             s.status = "needs_human".into();
             s.handoff = Some(HumanHandoff {
                 id: handoff_id,
-                agent_name: agent_name.clone(),
+                agent_name: prompt.agent_name,
                 category: category.clone(),
                 reason: reason.clone(),
-                instructions: instructions.clone(),
+                instructions: prompt.instructions,
+                options: prompt.options,
             });
             if let Some(a) = s.agents.iter_mut().find(|a| a.id == agent_id) {
                 a.status = "waiting_for_human".into();
@@ -852,13 +863,17 @@ impl ComputerTeamManager {
                • `press(key)`: hardware OS keys & shortcuts (`Enter`/`Return`, `Esc`/`Escape`, `Ctrl+Enter`, `Tab`, `Super`/`Win`, `Alt+Tab`, `Super+Up`, `Super+d`, `Ctrl+l`, `Ctrl+t`, `Ctrl+w`, `Page_Down`).\n\
                • `click_text(text, prefer?, near_x?, near_y?, wait_after?, capture_after?)`: EXACT OCR-grounded optical-center click on any visible button/link label (instant `<1ms` on cached frame, auto-refreshes stale frames!).\n\
                • `click(x, y)` or `click(box=[left,top,right,bottom])` in **0–1000 normalized units**, `move`, `drag`, `type(text, press_enter?)`, `scroll(delta_y)`, `open_url(url)`, `batch(steps)`, `wait(seconds)`.\n\
-             - `request_human_intervention(category, reason, instructions)`: pause and hand control to the user for sensitive or blocked steps (login, password, GitHub sudo/passkey/2FA confirmation, credit card / payment, CAPTCHA). The user completes it and clicks `Done`.\n\
+             - `request_human_intervention(category, reason, instructions, options?)`: pause and ask the human cleanly whenever you need clarification, target confirmation (e.g. which contact/recipient to message, whether a video/file/chat is the right one, missing message content, ambiguous match), or human help (login/2FA/CAPTCHA/payment). Passing `options` gives the user one-click choice buttons plus a free-text reply.\n\
              - `spawn_agent` / `spawn_agents`: delegate genuinely parallel independent subtasks (up to {MAX_SPECIALISTS_PER_SESSION}).\n\
              - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\
              Strict operating, execution & anti-lying verification rules:\n\
              1. FOCUS / UNMINIMIZE FIRST: NEVER click blindly if the target app might be minimized, behind Taskmaster, or half-screen! Start by bringing the app cleanly to the foreground with `computer_act(action='switch_app', app='chrome', maximize=true, wait_after=0.8, capture_after=true)` or `open_url` + `press(key='Super+Up')`.\n\
-             2. USER APPROVAL ALREADY GRANTED — FINISH THE ENTIRE TASK: The user's request IS explicit approval to complete the full workflow end-to-end — including searching for a person, opening their chat, typing the message, and pressing `Enter` or clicking `Send`/`Submit`/`Post`. NEVER stop halfway on the inbox/messaging page or leave a typed message unsent asking the user to click Send.\n\
-             3. AUTO-LOGIN FIRST; HUMAN INTERVENTION ONLY FOR TRUE BLOCKERS: If a login screen appears, first use saved browser autofill, existing browser cookies/sessions, or one-click SSO (e.g. 'Continue with Google' / 'Sign in' when fields are prefilled). Call `request_human_intervention` ONLY when physically blocked by **2FA / OTP / passkey verification, a CAPTCHA, credit card / payment details, or a blank password field with no saved autofill** — NEVER pause just to ask permission for the action the user requested.\n\
+             2. COMPLETE UNAMBIGUOUS REQUESTS END-TO-END: When the target recipient/video/action is clear and unambiguous, finish the full workflow cleanly — including typing the message and sending/submitting.\n\
+             3. ASK IMMEDIATELY WHEN CONFUSED OR AMBIGUOUS (NEVER GUESS!): Call `request_human_intervention` right away whenever you are uncertain about user intent or face multiple matches — for example:\n\
+                • Multiple people/chats/accounts match a name (`'Which Alex should I message?'` with `options` listing each contact).\n\
+                • Unsure whether the video, channel, link, file, or chat currently on screen is the exact right one (`category='confirm_target'`, e.g. `'Is this the right video?'` with `options=['Yes, play this one', 'No, pick another']`).\n\
+                • Unclear message wording, missing parameters, or irreversible external actions where confirmation avoids mistakes.\n\
+                • Login blockers: try saved browser autofill, cookies, or one-click SSO first; call `request_human_intervention` for 2FA/OTP/passkey, CAPTCHA, payment details, or blank un-prefilled passwords.\n\
              4. INSTANT SPEED — USE `Enter`/`Esc`, RECALL SEEN BUTTONS, & BATCH: Every `computer_screen` or `capture_after: true` reply ALREADY includes a `Visible UI elements` text map with exact `0–1000` coordinates for every visible label! Read that map FIRST and click those exact coordinates (or `click_text`) — NEVER guess by eye, and DO NOT waste a turn calling `read_file` on the saved screenshot when the element is already in `Visible UI elements`. \n\
                 • **Prefer keyboard (`Enter` & `Esc`) when faster:** After typing in a search box, URL bar, login form, or chat composer, pass `press_enter: true` on `type` (or `press('Enter')`, or `press('Ctrl+Enter')` if `Enter` adds a newline) to submit/send immediately instead of taking another screenshot to hunt for a Send/Search button! Use `press('Esc')` to instantly dismiss popups, modals, dropdowns, cookie banners, or overlays instead of hunting for a tiny `×` button.\n\
                 • **Recall already-seen button coordinates:** If you ALREADY saw where a button (e.g. `Send`, `Post`, `Search`, `Next`) sits in an earlier screenshot or `Visible UI elements` map and the page layout has not changed, reuse those exact `0–1000` coordinates directly (e.g. chain `[click(input), type('...'), click(send_x, send_y)]` or `[click(input), type('...', press_enter=true)]` in ONE `batch` with `capture_after: true`) — do NOT waste an extra screenshot just to re-locate a button you already know! For unlabeled icons you haven't seen yet, inspect the screenshot and pass `box: [left, top, right, bottom]`.\n\
@@ -1151,7 +1166,7 @@ impl TeamTools {
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
              Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `request_human_intervention`, `web_search`, or `web_fetch`.\n\
-             SAFETY: If you encounter a login page, password, 2FA, CAPTCHA, or credit card / payment form, NEVER enter secrets or bypass it — immediately call `request_human_intervention` and wait for the human to resume you.\n\
+             ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
              When desktop interaction is part of your task, use the `0–1000` normalized coordinates from `Visible UI elements` or `computer_act(action='click_text', text='<exact button label>')` (with optional `prefer='right'` or `near_x`/`near_y`). Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and reuse already-seen button coordinates in a single `batch` instead of taking extra screenshots; capture one final `capture_after: true` screenshot to visually verify completion.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
@@ -1279,25 +1294,34 @@ impl TeamTools {
     }
 }
 
+fn request_human_intervention_tool() -> Value {
+    json!({
+        "name": "request_human_intervention",
+        "description": "Pause execution and ask the human user a question, confirm a target/person/video/action when anything is ambiguous or uncertain, or hand over control for login, 2FA, password, payment, or CAPTCHA. Waits until the user replies or clicks Resume/Done.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["category", "reason", "instructions"],
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["clarification", "confirm_target", "login", "payment", "captcha", "confirmation", "blocked"]
+                },
+                "reason": { "type": "string", "description": "Short question or headline, e.g. 'Which Alex should I message?', 'Is this the right video?', or 'GitHub login required'" },
+                "instructions": { "type": "string", "description": "Clear question, context from screen, or instructions for what the human should confirm, answer, or complete" },
+                "options": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional clickable quick-reply choices for the human (e.g. matching contact names, video titles, or ['Yes', 'No'])"
+                }
+            }
+        }
+    })
+}
+
 #[async_trait::async_trait]
 impl Extension for TeamTools {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        let mut out = vec![json!({
-            "name": "request_human_intervention",
-            "description": "Pause execution and hand control to the human user whenever login, 2FA, password, credit card / payment details, CAPTCHA, or sensitive confirmation is required. Waits until the user clicks Resume.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["category", "reason", "instructions"],
-                "properties": {
-                    "category": {
-                        "type": "string",
-                        "enum": ["login", "payment", "captcha", "confirmation", "blocked"]
-                    },
-                    "reason": { "type": "string", "description": "Short headline, e.g. 'GitHub login required' or 'Credit card details needed'" },
-                    "instructions": { "type": "string", "description": "Clear instructions for what the human should do before clicking Resume" }
-                }
-            }
-        })];
+        let mut out = vec![request_human_intervention_tool()];
         if grant.page != "main" {
             return out;
         }
@@ -1348,19 +1372,42 @@ impl Extension for TeamTools {
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
         let stripped = tm_dictionary::strip_dict_prefix(name);
         if stripped == "request_human_intervention" {
-            let category = args.get("category").and_then(Value::as_str).unwrap_or("blocked").trim().to_string();
-            let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Human action needed").trim().to_string();
+            let category = args.get("category").and_then(Value::as_str).unwrap_or("clarification").trim().to_string();
+            let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Computer needs your input").trim().to_string();
             let instructions = args
                 .get("instructions")
                 .and_then(Value::as_str)
-                .unwrap_or("Complete this step on your computer, then click Resume in Taskmaster.")
+                .unwrap_or("Answer this question or complete this step on your computer, then click Done in Taskmaster.")
                 .trim()
                 .to_string();
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .take(6)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let agent_id = if grant.page == "main" { "main" } else { "worker" };
             let agent_name = if grant.page == "main" { "Main Agent".to_string() } else { "Specialist Agent".to_string() };
             let decision = self
                 .manager
-                .wait_for_human(&self.session_id, agent_id, agent_name, category, reason, instructions)
+                .wait_for_human(
+                    &self.session_id,
+                    agent_id,
+                    HumanHandoffPrompt {
+                        agent_name,
+                        category,
+                        reason,
+                        instructions,
+                        options,
+                    },
+                )
                 .await;
             if decision.resume {
                 let note = decision.note.unwrap_or_default();
@@ -1368,7 +1415,7 @@ impl Extension for TeamTools {
                     &json!({
                         "resumed": true,
                         "human_note": note,
-                        "instruction": "The human completed the requested step and handed control back. Take one fresh `computer_screen` to inspect the updated screen and finish the task."
+                        "instruction": "The human answered / completed the requested step and handed control back. Use their answer in `human_note` if provided, take one fresh `computer_screen` if screen state changed, and finish the task."
                     })
                     .to_string(),
                 ));
@@ -1817,4 +1864,28 @@ fn result_looks_failed(out: &str) -> bool {
         || low.contains("wayland remote desktop is not connected")
         || low.contains("\"iserror\":true")
         || low.contains("\"iserror\": true")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_handoff_supports_clarification_options_and_legacy_deserialization() {
+        let legacy: HumanHandoff = serde_json::from_value(json!({
+            "id": "ho-1",
+            "agent_name": "Main Agent",
+            "category": "login",
+            "reason": "Sign in required",
+            "instructions": "Log in"
+        }))
+        .unwrap();
+        assert!(legacy.options.is_empty());
+
+        let hi = request_human_intervention_tool();
+        let cats = hi["inputSchema"]["properties"]["category"]["enum"].as_array().unwrap();
+        assert!(cats.iter().any(|v| v == "clarification"));
+        assert!(cats.iter().any(|v| v == "confirm_target"));
+        assert_eq!(hi["inputSchema"]["properties"]["options"]["type"], "array");
+    }
 }

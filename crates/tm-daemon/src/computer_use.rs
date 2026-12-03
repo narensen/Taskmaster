@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, bail};
@@ -37,6 +37,7 @@ static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new()
 static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
 static LAST_CAPTURE_OCR: OnceLock<Mutex<Option<Vec<CachedOcrWord>>>> = OnceLock::new();
 static LAST_CAPTURE_STALE: AtomicBool = AtomicBool::new(true);
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn mark_capture_stale() {
     LAST_CAPTURE_STALE.store(true, Ordering::Relaxed);
@@ -451,6 +452,15 @@ impl ComputerTools {
 fn fast_tmp_dir() -> PathBuf {
     let shm = std::path::Path::new("/dev/shm");
     if shm.is_dir() { shm.to_path_buf() } else { std::env::temp_dir() }
+}
+
+fn unique_tmp_png(prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    fast_tmp_dir().join(format!("{prefix}-{}-{nanos}-{seq}.png", std::process::id()))
 }
 
 fn capture_screen_with_backend_bytes() -> anyhow::Result<(&'static str, String, Vec<u8>)> {
@@ -927,15 +937,15 @@ def find_text_fast(raw, query):
 
 def encode_preview_jpeg(raw, since_hash):
     img = Image.open(io.BytesIO(raw)).convert('RGB')
-    thumb = img.convert('L').resize((64, 36), Image.Resampling.BILINEAR)
+    thumb = img.resize((160, 90), Image.Resampling.BILINEAR)
     hval = hashlib.md5(thumb.tobytes()).hexdigest()
     if since_hash and since_hash == hval:
         return {'ok': True, 'unchanged': True, 'hash': hval}
     sw, sh = img.size
     if sw > 1280:
-        img = img.resize((1280, int(round(sh * (1280.0 / sw)))), Image.Resampling.BILINEAR)
+        img = img.resize((1280, int(round(sh * (1280.0 / sw)))), Image.Resampling.LANCZOS)
     jbuf = io.BytesIO()
-    img.save(jbuf, format='JPEG', quality=78, optimize=True)
+    img.save(jbuf, format='JPEG', quality=85, subsampling=0, optimize=True)
     return {
         'ok': True,
         'unchanged': False,
@@ -972,14 +982,7 @@ for line in sys.stdin:
 fn vision_worker_call(raw_png: &[u8], mut req: Value) -> Option<Value> {
     use std::io::{BufRead as _, Write as _};
 
-    let tmp_png = fast_tmp_dir().join(format!(
-        "tm-vis-{}-{}.png",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let tmp_png = unique_tmp_png("tm-vis");
     std::fs::write(&tmp_png, raw_png).ok()?;
     if let Some(obj) = req.as_object_mut() {
         obj.insert("png_path".into(), json!(tmp_png.display().to_string()));
@@ -1124,31 +1127,31 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
             }
         }
     } else {
-        let path: PathBuf = fast_tmp_dir().join(format!(
-            "tm-screen-{}-{}.png",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
-        let path_str = path.display().to_string();
-        let status = match backend {
-            "screencapture" => make_cmd("screencapture").args(["-x", &path_str]).status(),
-            "grim" => make_cmd("grim").arg(&path_str).status(),
-            "scrot" => make_cmd("scrot").args(["-o", &path_str]).status(),
-            "gnome-screenshot" => make_cmd("gnome-screenshot").args(["-f", &path_str]).status(),
-            "import" => make_cmd("import").args(["-window", "root", &path_str]).status(),
-            other => bail!("unsupported screenshot backend `{other}`"),
-        }
-        .with_context(|| format!("could not run `{backend}`"))?;
-        if !status.success() {
+        for attempt in 0..2 {
+            let path: PathBuf = unique_tmp_png("tm-screen");
+            let path_str = path.display().to_string();
+            let status = match backend {
+                "screencapture" => make_cmd("screencapture").args(["-x", &path_str]).status(),
+                "grim" => make_cmd("grim").arg(&path_str).status(),
+                "scrot" => make_cmd("scrot").args(["-o", &path_str]).status(),
+                "gnome-screenshot" => make_cmd("gnome-screenshot").args(["-f", &path_str]).status(),
+                "import" => make_cmd("import").args(["-window", "root", &path_str]).status(),
+                other => bail!("unsupported screenshot backend `{other}`"),
+            }
+            .with_context(|| format!("could not run `{backend}`"))?;
+            if !status.success() {
+                let _ = std::fs::remove_file(&path);
+                bail!("`{backend}` exited with {status}");
+            }
+            let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
             let _ = std::fs::remove_file(&path);
-            bail!("`{backend}` exited with {status}");
+            let valid_png = bytes.len() > 64 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]);
+            if valid_png || attempt == 1 {
+                return Ok(bytes);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
-        let _ = std::fs::remove_file(&path);
-        Ok(bytes)
+        bail!("screenshot capture returned an incomplete image")
     }
 }
 

@@ -20,7 +20,7 @@ import { RoleMark } from "../marks";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
 import { ALL_ROLES, rememberChoice, savedChoice } from "../rolechoice";
-import { useProviders, useSettings, queryClient, keys as qk } from "../query";
+import { useCachedLoad, useHealth, useProviders, useSettings, queryClient, keys as qk } from "../query";
 import { allowNotifications, tick } from "../notify";
 import { SHORTCUTS } from "../shell/Shortcuts";
 import type { RoleDefault } from "../prefs";
@@ -33,7 +33,7 @@ import {
   WebhookNotificationsSection,
 } from "../settings/OpsPanels";
 import { WebAccessSection } from "../settings/WebAccessSection";
-import { Problem, Switch, useLoad } from "../ui";
+import { Problem, Switch } from "../ui";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
@@ -345,23 +345,21 @@ function DaemonUpdates() {
 }
 
 function ComputerUseSection() {
-  const [caps, setCaps] = useState<Awaited<ReturnType<typeof api.computerStatus>> | null>(null);
+  const loaded = useCachedLoad(qk.computerStatus, api.computerStatus, 30_000);
+  const caps = loaded.data;
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    void api.computerStatus().then(setCaps, (err) => setError(err instanceof Error ? err.message : String(err)));
-  }, []);
+  const [mutError, setMutError] = useState<string | null>(null);
+  const error = mutError ?? loaded.error?.message ?? null;
 
   const toggle = async (next: boolean) => {
     setBusy(true);
-    setError(null);
+    setMutError(null);
     try {
       const updated = await api.setComputerUse(next);
-      setCaps(updated);
+      loaded.setData(updated);
       toast(updated.enabled ? "Local computer use enabled" : "Local computer use disabled");
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setMutError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -406,7 +404,7 @@ function ComputerUseSection() {
 }
 
 function Logs() {
-  const logs = useLoad(api.logs, []);
+  const logs = useCachedLoad(qk.logs, api.logs, 15_000);
   return (
     <Section id="logs" title="Logs" note="The daemon writes here. A terminal you started it from shows the same lines.">
       <div className="row gap wrap">
@@ -522,7 +520,7 @@ const pct = (n: number) => `${Math.round(n * 100)}%`;
 
 /** What each harness and model has cost and delivered across recent runs, from their ledgers. */
 function ModelScorecardSection() {
-  const card = useLoad(api.scorecard, []);
+  const card = useCachedLoad(qk.scorecard, api.scorecard, 30_000);
   const models = card.data?.models ?? [];
   const struggling = new Set(card.data?.struggling ?? []);
   return (
@@ -615,7 +613,7 @@ function Keys({ text }: { text: string }) {
 }
 
 function ProjectYamlCard() {
-  const cfg = useLoad(api.projectConfig, []);
+  const cfg = useCachedLoad(qk.projectConfig, api.projectConfig, 30_000);
   const [busy, setBusy] = useState(false);
 
   const generate = async () => {
@@ -696,7 +694,7 @@ function ProjectYamlCard() {
 
 function ConnectionTab({ daemon }: { daemon: DaemonSettings | undefined }) {
   const p = usePrefs();
-  const health = useLoad(api.health, []);
+  const health = useHealth();
   const [address, setAddress] = useState(server());
   const [other, setOther] = useState({ url: "", token: "" });
 
@@ -963,7 +961,6 @@ function HelpTab() {
 
 export function Settings() {
   const [tab, setTab] = useState<TabId>(initialTab);
-  const [visited, setVisited] = useState<Set<TabId>>(() => new Set([initialTab()]));
   const [filter, setFilter] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const roleSettings = useSettings();
@@ -999,12 +996,6 @@ export function Settings() {
   };
 
   const selectTab = (next: TabId, scrollToId?: string) => {
-    setVisited((prev) => {
-      if (prev.has(next)) return prev;
-      const copy = new Set(prev);
-      copy.add(next);
-      return copy;
-    });
     setTab(next);
     const url = next === "agents" && !scrollToId ? "/settings" : `/settings?tab=${next}${scrollToId ? `#${scrollToId}` : ""}`;
     window.history.replaceState(null, "", url);
@@ -1024,7 +1015,6 @@ export function Settings() {
     const id = decodeURIComponent(window.location.hash.slice(1));
     const owner = SECTION_TO_TAB[id];
     if (owner && owner !== tab) {
-      setVisited((prev) => (prev.has(owner) ? prev : new Set(prev).add(owner)));
       setTab(owner);
       return;
     }
@@ -1178,8 +1168,8 @@ export function Settings() {
 
       <div className="settings-content-wrap">
         <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
-          {visited.has("agents") && (
-            <div hidden={tab !== "agents"} className="settings-tab-pane">
+          {tab === "agents" && (
+            <div className="settings-tab-pane">
               {isDesktop() ? <Updates /> : <DaemonUpdates />}
               <ComputerUseSection />
 
@@ -1508,33 +1498,33 @@ export function Settings() {
             </div>
           )}
 
-          {visited.has("connection") && (
-            <div hidden={tab !== "connection"} className="settings-tab-pane">
+          {tab === "connection" && (
+            <div className="settings-tab-pane">
               <ConnectionTab daemon={daemon.data} />
             </div>
           )}
-          {visited.has("tools") && (
-            <div hidden={tab !== "tools"} className="settings-tab-pane">
+          {tab === "tools" && (
+            <div className="settings-tab-pane">
               <ToolsTab onImported={(next) => daemon.setData(next)} />
             </div>
           )}
-          {visited.has("operations") && (
-            <div hidden={tab !== "operations"} className="settings-tab-pane">
+          {tab === "operations" && (
+            <div className="settings-tab-pane">
               <OperationsTab />
             </div>
           )}
-          {visited.has("appearance") && (
-            <div hidden={tab !== "appearance"} className="settings-tab-pane">
+          {tab === "appearance" && (
+            <div className="settings-tab-pane">
               <AppearanceTab />
             </div>
           )}
-          {visited.has("alerts") && (
-            <div hidden={tab !== "alerts"} className="settings-tab-pane">
+          {tab === "alerts" && (
+            <div className="settings-tab-pane">
               <AlertsTab />
             </div>
           )}
-          {visited.has("help") && (
-            <div hidden={tab !== "help"} className="settings-tab-pane">
+          {tab === "help" && (
+            <div className="settings-tab-pane">
               <HelpTab />
             </div>
           )}

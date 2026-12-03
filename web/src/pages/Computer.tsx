@@ -7,6 +7,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from "react";
+import * as Popover from "@radix-ui/react-popover";
 import {
   AlertCircle,
   AppWindow,
@@ -21,10 +22,10 @@ import {
   Hand,
   Keyboard,
   Laptop,
+  MessageSquare,
   MessageSquarePlus,
   Monitor,
   MousePointer2,
-  PanelLeft,
   PanelRight,
   Paperclip,
   Play,
@@ -161,9 +162,7 @@ export function Computer() {
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [handoffNote, setHandoffNote] = useState("");
   const [resuming, setResuming] = useState(false);
-  const [railOpen, setRailOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1040 : true,
-  );
+  const [chatsOpen, setChatsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"screen" | "logs">("screen");
   const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
@@ -435,29 +434,13 @@ export function Computer() {
     }
   };
 
-  const toggleRail = () => {
-    setRailOpen((prev) => {
-      const next = !prev;
-      if (next && typeof window !== "undefined" && window.innerWidth < 1440) {
-        setDrawerOpen(false);
-      }
-      return next;
-    });
-  };
-
   const toggleDrawer = (force?: boolean, tab?: "screen" | "logs") => {
     if (tab && drawerOpen && drawerTab !== tab && force === undefined) {
       setDrawerTab(tab);
       return;
     }
     if (tab) setDrawerTab(tab);
-    setDrawerOpen((prev) => {
-      const next = force !== undefined ? force : !prev;
-      if (next && typeof window !== "undefined" && window.innerWidth < 1440) {
-        setRailOpen(false);
-      }
-      return next;
-    });
+    setDrawerOpen((prev) => (force !== undefined ? force : !prev));
   };
 
   const capture = async (openDrawer = true) => {
@@ -832,90 +815,121 @@ export function Computer() {
       className={`comp-bot-page ${inSandbox ? "comp-bot-live" : ""}`}
       data-testid="computer-page"
     >
-      {/* Left Conversation History Rail */}
-      {railOpen && (
-        <aside className="comp-rail" aria-label="Computer conversations">
-          <div className="comp-rail-top">
-            <button type="button" className="comp-new-chat-btn" onClick={startNewChat}>
-              <MessageSquarePlus size={14} aria-hidden />
-              <span>New chat</span>
-            </button>
-          </div>
-
-          <div className="comp-rail-list">
-            {threads.length === 0 ? (
-              <div className="comp-rail-empty small muted">
-                No conversations yet. Ask Taskmaster to control Chrome, Cursor, or any desktop app.
-              </div>
-            ) : (
-              threads.map((t) => {
-                const isSelected = activeRootId === t.rootId;
-                return (
-                  <div
-                    key={t.rootId}
-                    className={`comp-thread-row ${isSelected ? "is-active" : ""}`}
-                  >
-                    <button
-                      type="button"
-                      className={`comp-thread-item ${isSelected ? "is-active" : ""}`}
-                      onClick={() => void openThread(t)}
-                    >
-                      <div className="comp-thread-head">
-                        <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
-                        <span className="comp-thread-title clip">{t.title}</span>
-                      </div>
-                      <div className="comp-thread-meta">
-                        <span className="mono">{t.harness}</span>
-                        {t.turnIds.length > 1 && <span>· {t.turnIds.length} turns</span>}
-                        {t.totalSteps > 0 && <span>· {t.totalSteps} steps</span>}
-                        <span className="comp-thread-time">{formatRelativeTime(t.updatedAt)}</span>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      className="comp-thread-del"
-                      title="Delete conversation"
-                      aria-label="Delete conversation"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void deleteThread(t);
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {sessions.length > 0 && (
-            <div className="comp-rail-foot">
-              <button
-                type="button"
-                className="ghost small"
-                onClick={() => void clearHistory()}
-                title="Clear saved computer conversations"
-              >
-                <Trash2 size={12} /> Clear history
-              </button>
-            </div>
-          )}
-        </aside>
-      )}
-
-      {/* Center Messaging Canvas */}
+      {/* Center Messaging Canvas (chat history opens as a header popup instead of a permanent sidebar) */}
       <div className="comp-chat-main">
         <header className="comp-chat-head">
           <div className="row gap">
+            <Popover.Root open={chatsOpen} onOpenChange={setChatsOpen} modal={false}>
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  className={`comp-head-pill ${chatsOpen ? "is-open" : ""}`}
+                  aria-label="Chats"
+                  title="Conversations"
+                  data-testid="computer-chats-btn"
+                >
+                  <MessageSquare size={13} aria-hidden />
+                  <span>Chats{threads.length > 0 ? ` (${threads.length})` : ""}</span>
+                  <ChevronDown size={11} aria-hidden />
+                </button>
+              </Popover.Trigger>
+              {chatsOpen && (
+                <Popover.Portal>
+                  <Popover.Content asChild side="bottom" align="start" sideOffset={8} collisionPadding={12} sticky="always">
+                    <div className="pop comp-chats-pop" role="dialog" aria-label="Computer conversations">
+                      <div className="comp-chats-pop-head">
+                        <span className="small strong">Chats</span>
+                        <button
+                          type="button"
+                          className="comp-head-pill"
+                          onClick={() => {
+                            startNewChat();
+                            setChatsOpen(false);
+                          }}
+                        >
+                          <MessageSquarePlus size={12} aria-hidden />
+                          <span>New chat</span>
+                        </button>
+                      </div>
+
+                      <div className="comp-rail-list">
+                        {threads.length === 0 ? (
+                          <div className="comp-rail-empty small muted">
+                            No conversations yet. Ask Taskmaster to control Chrome, Cursor, or any desktop app.
+                          </div>
+                        ) : (
+                          threads.map((t) => {
+                            const isSelected = activeRootId === t.rootId;
+                            return (
+                              <div
+                                key={t.rootId}
+                                className={`comp-thread-row ${isSelected ? "is-active" : ""}`}
+                              >
+                                <button
+                                  type="button"
+                                  className={`comp-thread-item ${isSelected ? "is-active" : ""}`}
+                                  onClick={() => {
+                                    setChatsOpen(false);
+                                    void openThread(t);
+                                  }}
+                                >
+                                  <div className="comp-thread-head">
+                                    <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
+                                    <span className="comp-thread-title clip">{t.title}</span>
+                                  </div>
+                                  <div className="comp-thread-meta">
+                                    <span className="mono">{t.harness}</span>
+                                    {t.turnIds.length > 1 && <span>· {t.turnIds.length} turns</span>}
+                                    {t.totalSteps > 0 && <span>· {t.totalSteps} steps</span>}
+                                    <span className="comp-thread-time">{formatRelativeTime(t.updatedAt)}</span>
+                                  </div>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="comp-thread-del"
+                                  title="Delete conversation"
+                                  aria-label="Delete conversation"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void deleteThread(t);
+                                  }}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+
+                      {sessions.length > 0 && (
+                        <div className="comp-chats-pop-foot">
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => {
+                              void clearHistory();
+                              setChatsOpen(false);
+                            }}
+                            title="Clear saved computer conversations"
+                          >
+                            <Trash2 size={12} /> Clear history
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </Popover.Content>
+                </Popover.Portal>
+              )}
+            </Popover.Root>
             <button
               type="button"
               className="comp-icon-btn"
-              onClick={toggleRail}
-              title={railOpen ? "Hide history" : "Show history"}
-              aria-label={railOpen ? "Hide history" : "Show history"}
+              onClick={startNewChat}
+              title="New chat"
+              aria-label="New chat"
             >
-              <PanelLeft size={15} />
+              <MessageSquarePlus size={14} />
             </button>
             <div className="comp-head-brand">
               <Monitor size={15} strokeWidth={1.8} aria-hidden />

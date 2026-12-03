@@ -19,12 +19,47 @@ export const keys = {
   health: ["health"] as const,
   settings: ["settings"] as const,
   providers: ["providers"] as const,
+  computerStatus: ["computer-status"] as const,
+  webAccess: ["web-access"] as const,
+  hosts: ["hosts"] as const,
+  git: ["git"] as const,
+  logs: ["logs"] as const,
+  scorecard: ["scorecard"] as const,
+  projectConfig: ["project-config"] as const,
+  notifications: ["notifications"] as const,
+  schedules: ["schedules"] as const,
+  mcpServers: ["mcp-servers"] as const,
+  runners: ["runners"] as const,
+  environments: ["environments"] as const,
+  monthlySpend: ["monthly-spend"] as const,
+  egressLog: ["egress-log"] as const,
+  stratifiedScorecard: ["stratified-scorecard"] as const,
+  evalSuite: ["eval-suite"] as const,
   run: (id: string) => ["run", id] as const,
   file: (path: string) => ["file", path] as const,
   files: ["files"] as const,
   projects: ["projects"] as const,
   diff: (id: string) => ["diff", id, "run"] as const,
 };
+
+/** Cached `useLoad`-compatible hook backed by React Query so revisiting tabs or Settings paints immediately. */
+export function useCachedLoad<T>(key: readonly unknown[], fn: () => Promise<T>, staleTime = 30_000) {
+  const q = useQuery({ queryKey: key, queryFn: fn, staleTime });
+  return {
+    data: q.data ?? null,
+    error: q.error instanceof Error ? q.error : q.error ? new Error(String(q.error)) : null,
+    loading: q.isPending,
+    reload: () => q.refetch().then(() => undefined),
+    setData: (next: T) => queryClient.setQueryData(key, next),
+  };
+}
+
+/** Prefetch core Settings endpoints silently before the user clicks Settings. */
+export function prefetchSettings() {
+  void queryClient.prefetchQuery({ queryKey: keys.providers, queryFn: () => api.providers(), staleTime: 5 * 60_000 });
+  void queryClient.prefetchQuery({ queryKey: keys.computerStatus, queryFn: api.computerStatus, staleTime: 30_000 });
+  void queryClient.prefetchQuery({ queryKey: keys.webAccess, queryFn: api.webAccess, staleTime: 30_000 });
+}
 
 /** What the daemon is and can do. It does not change while it runs. */
 export function useHealth() {

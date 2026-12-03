@@ -4,7 +4,8 @@
 import { useState } from "react";
 import { api, type WebAccessPayload, type WebAccessSettings, type WebRoleMatrix } from "../api";
 import { toast } from "../overlay";
-import { Problem, Switch, useLoad } from "../ui";
+import { Problem, Switch } from "../ui";
+import { keys, useCachedLoad } from "../query";
 import { SelectMenu } from "../components/SelectMenu";
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -57,7 +58,7 @@ const DEFAULT_WEB: WebAccessSettings = {
 };
 
 export function WebAccessSection() {
-  const loaded = useLoad(api.webAccess, []);
+  const loaded = useCachedLoad(keys.webAccess, api.webAccess, 30_000);
   const [draft, setDraft] = useState<WebAccessSettings | null>(null);
   const [allowText, setAllowText] = useState<string | null>(null);
   const [apiKey, setApiKey] = useState("");

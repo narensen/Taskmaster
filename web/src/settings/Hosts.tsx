@@ -3,7 +3,8 @@
 
 import { useState } from "react";
 import { api, type GitState, type HostConnection } from "../api";
-import { Problem, useAction, useLoad } from "../ui";
+import { Problem, useAction } from "../ui";
+import { keys, useCachedLoad } from "../query";
 import { toast } from "../overlay";
 import { SelectMenu } from "../components/SelectMenu";
 
@@ -22,8 +23,8 @@ function viaLabel(host: HostConnection): string {
 }
 
 export function Hosts() {
-  const hosts = useLoad(api.hosts, []);
-  const git = useLoad(api.git, []);
+  const hosts = useCachedLoad(keys.hosts, api.hosts, 30_000);
+  const git = useCachedLoad(keys.git, api.git, 5_000);
   const action = useAction();
   const [draft, setDraft] = useState<Record<string, { token: string; base: string; user: string }>>({});
   const [repoName, setRepoName] = useState("");

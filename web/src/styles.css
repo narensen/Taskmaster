@@ -13224,3 +13224,372 @@ a.flow-top-perm:hover {
   font-size: 11px;
   flex: none;
 }
+
+/* ==========================================================================
+   Bottom-left Project Selector & T3-Code Style Footer Bar
+   ========================================================================== */
+.side-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+}
+
+.side-proj-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  box-shadow: none;
+  transition: background-color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+.side-proj-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--line);
+}
+.side-proj-btn.on {
+  background: var(--bg-elev);
+  border-color: var(--line-strong);
+}
+
+.side-proj-ico {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.side-proj-ico.small {
+  width: 22px;
+  height: 22px;
+}
+
+.side-proj-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.side-proj-chev {
+  color: var(--muted);
+  flex: none;
+}
+
+.side-foot-icons {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 2px 0;
+}
+
+.side-foot-icon-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.side-foot-ico-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  text-decoration: none;
+  transition: color var(--t-fast) ease, background-color var(--t-fast) ease;
+}
+.side-foot-ico-btn:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+  text-decoration: none;
+}
+.side-foot-ico-btn.on {
+  color: var(--ink);
+  background: var(--bg-elev);
+}
+
+.side-foot-circle {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  transition: background-color var(--t-fast) ease, border-color var(--t-fast) ease;
+}
+.side-foot-circle:hover,
+.side-foot-circle.on {
+  background: var(--bg-hover);
+  border-color: var(--muted);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.side-proj-pop {
+  width: 276px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-2);
+  z-index: 60;
+}
+
+.side-proj-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 2px 0;
+}
+
+.side-proj-empty {
+  padding: 10px 8px;
+}
+
+.side-proj-pop button.side-proj-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  min-height: 0;
+  height: auto;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  box-shadow: none;
+}
+.side-proj-pop button.side-proj-item:hover,
+.side-proj-pop button.side-proj-item.is-current {
+  background: var(--bg-hover);
+}
+
+.side-proj-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.side-proj-item-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.side-proj-item-path {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.side-proj-check {
+  color: var(--ink);
+  flex: none;
+}
+
+.side-proj-foot {
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+  padding-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.side-proj-foot button.pop-item {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  box-shadow: none;
+  justify-content: flex-start;
+  font-size: 12px;
+}
+.side-proj-foot button.pop-item:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+/* ==========================================================================
+   Centered New Run & Gallery + Title Options
+   ========================================================================== */
+.route > .page.ask-page {
+  justify-content: center;
+  align-items: center;
+  padding-top: var(--s6);
+  padding-bottom: var(--s6);
+}
+
+.ask-page .ask-hero {
+  width: min(720px, 100%);
+  margin: auto;
+}
+
+.ask-page .ask-head-row {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.ask-page .ask-head-row h1 {
+  text-align: center;
+}
+
+.ask-page .ask-project {
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 450;
+}
+
+.ask-page .ask-options {
+  justify-content: center;
+  gap: 20px;
+  padding-top: 12px;
+}
+
+.gallery-page .home-above {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.gallery-page .home-mode {
+  justify-content: center;
+}
+
+.gallery-page .home-clone {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  width: 100%;
+  max-width: 560px;
+  margin-top: 6px;
+}
+
+.gallery-page .home-empty,
+.gallery-page .home-choose,
+.gallery-page .gallery-foot {
+  text-align: center;
+  justify-content: center;
+  align-items: center;
+}
+
+/* ==========================================================================
+   Computer Conversations Header Popup (replaces left chat rail)
+   ========================================================================== */
+.comp-chats-pop {
+  width: min(340px, 92vw);
+  max-height: 440px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-2);
+  overflow: hidden;
+  z-index: 60;
+}
+
+.comp-chats-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.comp-chats-pop .comp-rail-list {
+  max-height: 330px;
+  overflow-y: auto;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.comp-chats-pop button.comp-thread-item {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 0;
+  white-space: normal;
+  overflow: hidden;
+  box-shadow: none;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  color: var(--ink);
+}
+
+.comp-chats-pop button.comp-thread-item:hover,
+.comp-chats-pop .comp-thread-row.is-active button.comp-thread-item {
+  background: var(--bg-hover);
+}
+
+.comp-chats-pop .comp-thread-head {
+  width: 100%;
+  overflow: hidden;
+}
+
+.comp-chats-pop .comp-thread-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comp-chats-pop .comp-thread-meta {
+  width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.comp-chats-pop-foot {
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: flex-end;
+}

@@ -14,6 +14,9 @@ use tm_harness::{HARNESSES, ProviderReport, provider_report};
 
 /// A report this young is used without asking again.
 pub const FRESH: Duration = Duration::from_secs(60);
+/// A failed listing (such as a slow or unauthenticated CLI) stays cached briefly so UI
+/// navigations never repeatedly block on a failing subprocess, while still recovering fast.
+pub const FAIL_FRESH: Duration = Duration::from_secs(20);
 /// A report this old is not used at all.
 pub const KEEP: Duration = Duration::from_secs(30 * 60);
 
@@ -21,6 +24,7 @@ struct Slot {
     at: Instant,
     report: ProviderReport,
     refreshing: bool,
+    failed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -34,7 +38,7 @@ impl ProviderCache {
         let cached = {
             let mut slots = self.slots.lock().unwrap();
             match slots.get_mut(id) {
-                Some(slot) if slot.at.elapsed() < FRESH => return slot.report.clone(),
+                Some(slot) if slot.at.elapsed() < if slot.failed { FAIL_FRESH } else { FRESH } => return slot.report.clone(),
                 Some(slot) if slot.at.elapsed() < KEEP => {
                     let start = !slot.refreshing;
                     slot.refreshing = true;
@@ -58,16 +62,12 @@ impl ProviderCache {
         }
     }
 
-    /// Ask the harness now, and keep the answer unless it was a failure to list.
+    /// Ask the harness now, and keep the answer (using a short freshness window if listing failed).
     pub async fn fetch(&self, id: &str) -> ProviderReport {
         let report = provider_report(id).await;
+        let failed = report.installed && report.models.is_empty() && report.error.is_some();
         let mut slots = self.slots.lock().unwrap();
-        if report.installed && report.models.is_empty() && report.error.is_some() {
-            // A listing that failed is asked again next time rather than kept.
-            slots.remove(id);
-        } else {
-            slots.insert(id.to_string(), Slot { at: Instant::now(), report: report.clone(), refreshing: false });
-        }
+        slots.insert(id.to_string(), Slot { at: Instant::now(), report: report.clone(), refreshing: false, failed });
         report
     }
 
@@ -85,7 +85,7 @@ impl ProviderCache {
     #[cfg(test)]
     fn put(&self, report: ProviderReport, age: Duration) {
         let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
-        self.slots.lock().unwrap().insert(report.id.clone(), Slot { at, report, refreshing: false });
+        self.slots.lock().unwrap().insert(report.id.clone(), Slot { at, report, refreshing: false, failed: false });
     }
 }
 

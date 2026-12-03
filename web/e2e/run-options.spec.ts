@@ -82,3 +82,55 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
   await compBtn.click();
   await expect(page.getByTestId("run-computer-panel")).toBeVisible();
 });
+
+test("project switcher popup opens at bottom-left, New Run & Gallery are centered, and Computer uses a Chats popup", async ({ open, page }) => {
+  await open("/");
+
+  // Bottom-left T3-Code style project switcher popup
+  const switcher = page.getByTestId("project-switcher");
+  await expect(switcher).toBeVisible();
+  await switcher.click();
+  const projDialog = page.getByRole("dialog", { name: "Switch project" });
+  await expect(projDialog).toBeVisible();
+  await expect(projDialog.getByRole("button", { name: "New project" })).toBeVisible();
+  await expect(projDialog.getByRole("button", { name: "Clone repository" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // Gallery title & title options centered inside .main
+  const galleryCenters = await page.evaluate(() => {
+    const main = document.querySelector(".main")!.getBoundingClientRect();
+    const h1 = document.querySelector("[data-testid='home-heading']")!.getBoundingClientRect();
+    const mode = document.querySelector(".home-mode")!.getBoundingClientRect();
+    return {
+      mainMid: main.left + main.width / 2,
+      h1Mid: h1.left + h1.width / 2,
+      modeMid: mode.left + mode.width / 2,
+    };
+  });
+  expect(Math.abs(galleryCenters.h1Mid - galleryCenters.mainMid)).toBeLessThan(8);
+  expect(Math.abs(galleryCenters.modeMid - galleryCenters.mainMid)).toBeLessThan(8);
+
+  // New Run heading, hero & options centered inside .main
+  await page.goto(new URL("/runs/new", page.url()).href);
+  await expect(page.locator(".ask-head-row h1")).toBeVisible();
+  const newRunCenters = await page.evaluate(() => {
+    const main = document.querySelector(".main")!.getBoundingClientRect();
+    const h1 = document.querySelector(".ask-head-row h1")!.getBoundingClientRect();
+    const hero = document.querySelector(".ask-hero")!.getBoundingClientRect();
+    return {
+      mainMidX: main.left + main.width / 2,
+      h1MidX: h1.left + h1.width / 2,
+      mainMidY: main.top + main.height / 2,
+      heroMidY: hero.top + hero.height / 2,
+    };
+  });
+  expect(Math.abs(newRunCenters.h1MidX - newRunCenters.mainMidX)).toBeLessThan(8);
+  expect(Math.abs(newRunCenters.heroMidY - newRunCenters.mainMidY)).toBeLessThan(60);
+
+  // Computer has no permanent chat rail sidebar and opens conversations in a header popup
+  await page.goto(new URL("/computer", page.url()).href);
+  await expect(page.getByTestId("computer-page")).toBeVisible();
+  await expect(page.locator(".comp-rail")).toHaveCount(0);
+  await page.getByTestId("computer-chats-btn").click();
+  await expect(page.getByRole("dialog", { name: "Computer conversations" })).toBeVisible();
+});

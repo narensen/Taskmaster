@@ -9,7 +9,8 @@ import {
   type NodeHealth,
   type NotificationConfig,
 } from "../api";
-import { Problem, Switch, useLoad } from "../ui";
+import { Problem, Switch } from "../ui";
+import { keys, useCachedLoad } from "../query";
 import { toast } from "../overlay";
 import { SelectMenu } from "../components/SelectMenu";
 
@@ -28,7 +29,7 @@ function OpsSection({ id, title, note, children }: { id: string; title: string; 
 }
 
 export function WebhookNotificationsSection() {
-  const loaded = useLoad(api.notifications, []);
+  const loaded = useCachedLoad(keys.notifications, api.notifications, 30_000);
   const [draft, setDraft] = useState<NotificationConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const cfg: NotificationConfig = draft ?? loaded.data ?? {
@@ -111,7 +112,7 @@ export function WebhookNotificationsSection() {
 }
 
 export function SchedulesSection() {
-  const loaded = useLoad(api.schedules, []);
+  const loaded = useCachedLoad(keys.schedules, api.schedules, 30_000);
   const [name, setName] = useState("");
   const [schedule, setSchedule] = useState("nightly");
   const [prompt, setPrompt] = useState("");
@@ -193,7 +194,7 @@ export function SchedulesSection() {
 }
 
 export function UserMcpSection() {
-  const loaded = useLoad(api.mcpServers, []);
+  const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
   const [name, setName] = useState("");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
@@ -281,8 +282,8 @@ export function UserMcpSection() {
 }
 
 export function RemoteMeshSection() {
-  const runners = useLoad(api.runners, []);
-  const envs = useLoad(api.environments, []);
+  const runners = useCachedLoad(keys.runners, api.runners, 30_000);
+  const envs = useCachedLoad(keys.environments, api.environments, 30_000);
   const [kind, setKind] = useState<"runner" | "environment">("runner");
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
@@ -396,10 +397,10 @@ export function RemoteMeshSection() {
 }
 
 export function OperationsSection() {
-  const spend = useLoad(() => api.monthlySpend(), []);
-  const egress = useLoad(() => api.egressLog(30), []);
-  const stratified = useLoad(() => api.stratifiedScorecard(), []);
-  const evalSuite = useLoad(api.evalSuite, []);
+  const spend = useCachedLoad(keys.monthlySpend, () => api.monthlySpend(), 30_000);
+  const egress = useCachedLoad(keys.egressLog, () => api.egressLog(30), 30_000);
+  const stratified = useCachedLoad(keys.stratifiedScorecard, () => api.stratifiedScorecard(), 30_000);
+  const evalSuite = useCachedLoad(keys.evalSuite, api.evalSuite, 60_000);
   const [gcResult, setGcResult] = useState<GcReport | null>(null);
   const [runningGc, setRunningGc] = useState(false);
 

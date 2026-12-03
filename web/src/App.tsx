@@ -1,12 +1,17 @@
 import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import * as Popover from "@radix-ui/react-popover";
+import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
   ArchiveRestore,
+  BarChart2,
   BookOpen,
   Bug,
+  Check,
   ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Circle,
   CircleAlert,
   CircleCheck,
@@ -14,6 +19,8 @@ import {
   CircleX,
   Compass,
   Cpu,
+  FolderGit2,
+  FolderPlus,
   FolderTree,
   GitBranch,
   GitMerge,
@@ -31,6 +38,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api, setToken, token, tokenFromRedirect, type RunSummary } from "./api";
+import { requestClone } from "./commands";
 import { Link, match, navigate, usePath } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
@@ -48,8 +56,8 @@ import { RunBar } from "./run/Meter";
 import { TitleBar, type Crumb } from "./shell/TitleBar";
 import { ConnectionBanner } from "./shell/Connection";
 import { QuickTerminal } from "./lazy";
-import { TipProvider } from "./components/Tip";
-import { prefetchRun, useSettings } from "./query";
+import { Tip, TipProvider } from "./components/Tip";
+import { keys as qk, prefetchRun, prefetchSettings, useSettings } from "./query";
 import { watchRuns } from "./notify";
 import { MOD, isDesktop, isMac } from "./desktop";
 
@@ -145,17 +153,25 @@ const ConnectPage = lazy(() => loaders.connect().then((m) => ({ default: m.Conne
 const Files = lazy(() => loaders.files().then((m) => ({ default: m.Files })));
 const RacePage = lazy(() => loaders.race().then((m) => ({ default: m.Race })));
 
+function preloadSettingsPage() {
+  void loaders.settings().catch(() => undefined);
+  prefetchSettings();
+}
+
 function usePrefetchScreens() {
   useEffect(() => {
     const go = () => {
       void loaders.run().catch(() => undefined);
       void loaders.newRun().catch(() => undefined);
+      void loaders.settings().catch(() => undefined);
+      void loaders.computer().catch(() => undefined);
+      prefetchSettings();
     };
     if ("requestIdleCallback" in window) {
-      const handle = window.requestIdleCallback(go, { timeout: 3000 });
+      const handle = window.requestIdleCallback(go, { timeout: 2000 });
       return () => window.cancelIdleCallback(handle);
     }
-    const handle = globalThis.setTimeout(go, 1500);
+    const handle = globalThis.setTimeout(go, 900);
     return () => globalThis.clearTimeout(handle);
   }, []);
 }
@@ -702,6 +718,191 @@ const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boolean })
   );
 });
 
+function projectGlyph(name: string): string {
+  const clean = name.trim();
+  const ch = clean.charAt(0).toUpperCase();
+  return /[A-Z0-9]/.test(ch) ? ch : "P";
+}
+
+function SideFooter({
+  project,
+  projectPath,
+  path,
+  onPick,
+}: {
+  project: string;
+  projectPath: string | undefined;
+  path: string;
+  onPick: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const projects = useQuery({
+    queryKey: qk.projects,
+    queryFn: api.projects,
+    staleTime: 30_000,
+    enabled: open,
+  });
+
+  const switchProject = (targetPath: string, targetName: string, current: boolean) => {
+    setOpen(false);
+    onPick();
+    if (current) {
+      navigate("/");
+    } else {
+      openProject(targetPath, targetName);
+    }
+  };
+
+  return (
+    <div className="side-foot">
+      <Popover.Root open={open} onOpenChange={setOpen} modal={false}>
+        <Popover.Trigger asChild>
+          <button
+            type="button"
+            className={`side-proj-btn ${open ? "on" : ""}`}
+            aria-label={`Project: ${project}. Switch project`}
+            title={projectPath ?? project}
+            data-testid="project-switcher"
+          >
+            <span className="side-proj-ico" aria-hidden>
+              {projectGlyph(project)}
+            </span>
+            <span className="side-proj-name clip">{project}</span>
+            <ChevronsUpDown size={12} className="side-proj-chev" aria-hidden />
+          </button>
+        </Popover.Trigger>
+        {open && (
+          <Popover.Portal>
+            <Popover.Content asChild side="top" align="start" sideOffset={8} collisionPadding={12} sticky="always">
+              <div className="pop side-proj-pop" role="dialog" aria-label="Switch project">
+                <div className="pop-label row between">
+                  <span>Projects</span>
+                  {projects.data && <span className="mono">{projects.data.projects.length}</span>}
+                </div>
+                <div className="side-proj-list" role="listbox" aria-label="Workspace projects">
+                  {projects.isPending && !projects.data ? (
+                    <div className="side-proj-empty small muted">Loading workspace…</div>
+                  ) : (projects.data?.projects ?? []).length === 0 ? (
+                    <div className="side-proj-empty small muted">No git repositories found in workspace.</div>
+                  ) : (
+                    (projects.data?.projects ?? []).map((proj) => (
+                      <button
+                        key={proj.path}
+                        type="button"
+                        role="option"
+                        aria-selected={proj.current}
+                        className={`pop-item side-proj-item ${proj.current ? "is-current" : ""}`}
+                        onClick={() => switchProject(proj.path, proj.name, proj.current)}
+                        title={proj.path}
+                      >
+                        <span className="side-proj-ico small" aria-hidden>
+                          {projectGlyph(proj.name)}
+                        </span>
+                        <span className="side-proj-meta">
+                          <span className="side-proj-item-name clip">{proj.name}</span>
+                          <span className="side-proj-item-path clip mono">{proj.path}</span>
+                        </span>
+                        {proj.current && <Check size={13} className="side-proj-check" aria-hidden />}
+                      </button>
+                    ))
+                  )}
+                </div>
+                <div className="side-proj-foot">
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setOpen(false);
+                      onPick();
+                      navigate("/");
+                    }}
+                  >
+                    <FolderPlus size={13} aria-hidden />
+                    <span>New project</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="pop-item"
+                    onClick={() => {
+                      setOpen(false);
+                      onPick();
+                      requestClone();
+                    }}
+                  >
+                    <FolderGit2 size={13} aria-hidden />
+                    <span>Clone repository</span>
+                  </button>
+                </div>
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        )}
+      </Popover.Root>
+
+      <div className="side-foot-icons">
+        <div className="side-foot-icon-group">
+          <Tip label="Settings" keys={`${MOD} ,`}>
+            <Link
+              to="/settings"
+              className={`side-foot-ico-btn ${path === "/settings" || path.startsWith("/settings/") ? "on" : ""}`}
+              aria-label="Settings"
+              aria-current={path === "/settings" || path.startsWith("/settings/") ? "page" : undefined}
+              onMouseEnter={preloadSettingsPage}
+              onFocus={preloadSettingsPage}
+              onClick={onPick}
+            >
+              <Settings size={15} strokeWidth={1.6} />
+            </Link>
+          </Tip>
+          <Tip label="Connect & source control">
+            <Link
+              to="/connect"
+              className={`side-foot-ico-btn ${path === "/connect" ? "on" : ""}`}
+              aria-label="Connect"
+              aria-current={path === "/connect" ? "page" : undefined}
+              onClick={onPick}
+            >
+              <GitBranch size={15} strokeWidth={1.6} />
+            </Link>
+          </Tip>
+          <Tip label="Files" keys={`${MOD} ⇧ E`}>
+            <Link
+              to="/files"
+              className={`side-foot-ico-btn ${path === "/files" ? "on" : ""}`}
+              aria-label="Files"
+              aria-current={path === "/files" ? "page" : undefined}
+              onClick={onPick}
+            >
+              <FolderTree size={15} strokeWidth={1.6} />
+            </Link>
+          </Tip>
+          <Tip label="Scorecard & operations">
+            <Link
+              to="/settings?tab=operations"
+              className="side-foot-ico-btn"
+              aria-label="Scorecard and operations"
+              onMouseEnter={preloadSettingsPage}
+              onClick={onPick}
+            >
+              <BarChart2 size={15} strokeWidth={1.6} />
+            </Link>
+          </Tip>
+        </div>
+        <Tip label="New run" keys="N">
+          <Link
+            to="/runs/new"
+            className={`side-foot-circle ${path === "/runs/new" ? "on" : ""}`}
+            aria-label="Start new run"
+            onClick={onPick}
+          >
+            <Plus size={14} strokeWidth={1.8} />
+          </Link>
+        </Tip>
+      </div>
+    </div>
+  );
+}
+
 export function App() {
   const path = usePath();
   const signedIn = useSignedIn();
@@ -909,17 +1110,7 @@ export function App() {
             </nav>
             <RunList runs={runs.data} path={path} onPick={closeDrawer} />
             <UsageMeter signedIn={signedIn} />
-            <div className="side-foot">
-              <Link
-                to="/settings"
-                className={`side-foot-link ${path === "/settings" || path.startsWith("/settings/") ? "on" : ""}`}
-                aria-current={path === "/settings" || path.startsWith("/settings/") ? "page" : undefined}
-                onClick={() => setDrawer(false)}
-              >
-                <Settings size={14} strokeWidth={1.65} />
-                <span>Settings</span>
-              </Link>
-            </div>
+            <SideFooter project={project} projectPath={settings.data?.project} path={path} onPick={closeDrawer} />
           </aside>
           {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
           <main className="main">

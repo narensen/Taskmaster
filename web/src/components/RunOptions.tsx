@@ -3,7 +3,7 @@
 // that skips every question, or keeps going on its own, is asked for each time.
 
 import * as Popover from "@radix-ui/react-popover";
-import { Check, ChevronDown, Flag, ShieldCheck, Target, X } from "lucide-react";
+import { Check, ChevronDown, Flag, Monitor, ShieldCheck, Target, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { GoalProgress, PermissionMode, Provider } from "../api";
 
@@ -329,5 +329,34 @@ export function RaceButton({
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+/** Per-run toggle allowing coding agents to access Computer & Virtual Chrome CDP while coding. */
+export function ComputerAccessButton({
+  value,
+  onChange,
+}: {
+  value: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`model-pill run-opt comp-access-btn ${value ? "on" : ""}`}
+      aria-pressed={value}
+      aria-label={`Computer access: ${value ? "on" : "off"}`}
+      title={
+        value
+          ? "Computer access enabled: agents can use Virtual Chrome CDP & desktop tools to set up services while coding"
+          : "Allow coding agents to use Computer & Virtual Chrome CDP to set up services while coding"
+      }
+      data-testid="computer-access-toggle"
+      onClick={() => onChange(!value)}
+    >
+      <Monitor size={12} strokeWidth={1.9} aria-hidden />
+      <span>Computer</span>
+      {value && <span className="comp-access-dot" aria-hidden />}
+    </button>
   );
 }

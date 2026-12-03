@@ -270,7 +270,7 @@ function DaemonUpdates() {
       title="Updates"
       note="Check GitHub Releases and update tm-daemon, taskmaster, and the bundled web app in place (verified against SHA256SUMS.txt) without reinstalling."
     >
-      <div className="update-box" data-testid="updates" aria-live="polite">
+      <div className="update-box" data-testid="daemon-updates" aria-live="polite">
         <div className="row gap wrap">
           <span>
             Taskmaster <span className="mono">{info?.current_version ?? "daemon"}</span>

@@ -3,7 +3,7 @@
 // window's drag area in the desktop app.
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Minus, Moon, Plus, Search, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
+import { Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
 import { Link } from "../router";
 import { MOD, isDesktop, isMac, ownTitleBar, windowControls } from "../desktop";
 import { Tip } from "../components/Tip";
@@ -40,14 +40,13 @@ function Controls() {
 
 export function TitleBar({
   crumbs,
-  onPalette,
   onTerminal,
   onMenu,
   terminalOpen,
   extra,
 }: {
   crumbs: Crumb[];
-  onPalette: () => void;
+  onPalette?: () => void;
   onTerminal: () => void;
   onMenu: () => void;
   terminalOpen: boolean;
@@ -88,11 +87,6 @@ export function TitleBar({
       <GitChip />
       <div className="tb-fill" {...drag} />
       <div className="tb-actions">
-        <Tip label="Search and commands" keys={`${MOD} K`}>
-          <button type="button" className="tb-btn" aria-label="Search and commands" onClick={onPalette}>
-            <Search size={14} strokeWidth={1.75} />
-          </button>
-        </Tip>
         {extra}
         <Tip label="Terminal" keys={`${MOD} J`}>
           <button type="button" className={`tb-btn ${terminalOpen ? "on" : ""}`} aria-label="Terminal" aria-pressed={terminalOpen} onClick={onTerminal}>
@@ -103,11 +97,6 @@ export function TitleBar({
           <button type="button" className="tb-btn" aria-label="Toggle theme" onClick={() => setPrefs({ theme: p.theme === "dark" ? "light" : "dark" })}>
             {p.theme === "dark" ? <Sun size={14} strokeWidth={1.75} /> : <Moon size={14} strokeWidth={1.75} />}
           </button>
-        </Tip>
-        <Tip label="New run" keys="N">
-          <Link to="/runs/new" className="tb-btn tb-new" aria-label="New run">
-            <Plus size={14} strokeWidth={1.75} />
-          </Link>
         </Tip>
       </div>
       {ownTitleBar() && <Controls />}

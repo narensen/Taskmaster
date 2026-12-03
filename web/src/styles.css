@@ -12166,3 +12166,953 @@ body {
 .composer-foot-unified .composer-end-actions {
   align-self: flex-end;
 }
+
+
+/* ==========================================================================
+   Architectural Monochrome Refinement (Linear / Vercel / Raycast discipline)
+   Removes pill-soup, double-borders, generic SaaS glow & unnecessary shapes.
+   Uses only --ink, --muted, --line, --bg, --bg-elev, --bg-hover.
+   ========================================================================== */
+
+:root {
+  --side: 236px;
+}
+
+/* 1. Shell, TitleBar & Sidebar — whisper-quiet chrome */
+.titlebar {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.tb-btn {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.tb-btn:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+.tb-btn.on {
+  color: var(--ink);
+  background: var(--bg-active);
+}
+
+.side {
+  background: var(--bg-side);
+  border-right: 1px solid var(--line);
+  padding: 10px 8px 8px;
+  gap: 6px;
+}
+
+.side-brand {
+  padding: 6px 8px 8px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.side-search {
+  padding: 0 2px 4px;
+}
+
+.side-search .palette-hint {
+  width: 100%;
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 7px;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  color: var(--muted);
+  box-shadow: none;
+}
+.side-search .palette-hint:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+}
+.side-search .palette-hint kbd {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 0;
+}
+
+.nav {
+  gap: 1px;
+  padding: 0;
+}
+
+.nav a {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--muted);
+  gap: 9px;
+  border: 0;
+}
+.nav a:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+.nav a.on {
+  color: var(--ink);
+  background: var(--bg-elev);
+  font-weight: 500;
+}
+
+.nav-section-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin-top: 8px;
+  padding: 5px 9px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  justify-content: flex-start;
+  cursor: pointer;
+  border-radius: 6px;
+}
+.nav-section-toggle:hover {
+  color: var(--ink);
+  background: transparent;
+}
+
+.nav-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 6px;
+  margin-top: 1px;
+  border-left: 1px solid var(--line);
+  margin-left: 13px;
+}
+
+.side-foot {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.side-foot-link {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  text-decoration: none;
+}
+.side-foot-link:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+  text-decoration: none;
+}
+.side-foot-link.on {
+  color: var(--ink);
+  background: var(--bg-elev);
+  font-weight: 500;
+}
+
+/* 2. Centered Editorial Home & New Run */
+.gallery-page .home-above,
+.ask-page .ask-hero {
+  max-width: 720px;
+}
+
+.gallery-page .home-composer {
+  max-width: 720px;
+}
+
+.gallery-page .home-above {
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.gallery-page .home-above h1,
+.ask-page .ask-head-row h1 {
+  font-size: 26px;
+  font-weight: 550;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+
+.home-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.home-mode button,
+.home-mode .home-mode-link {
+  border: 0;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: color var(--t-fast) ease, background-color var(--t-fast) ease;
+}
+.home-mode button:hover,
+.home-mode .home-mode-link:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+  text-decoration: none;
+}
+.home-mode button.on {
+  color: var(--ink);
+  background: var(--bg-elev);
+}
+
+.ask-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  margin-bottom: 16px;
+}
+
+.ask-project-sep {
+  color: var(--muted);
+  font-weight: 400;
+  margin: 0 2px;
+}
+
+.ask-project {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+/* Whisper-quiet Doctor status trigger (no loud rounded pill box) */
+.doctor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  box-shadow: none;
+}
+.doctor-pill:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.doctor-pill.tone-amber { color: var(--ask); }
+.doctor-pill.tone-rose { color: var(--bad); }
+
+/* 3. Unified Composer — one crisp elevated plane, zero pill-border soup */
+.composer {
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  box-shadow: none;
+  transition: border-color var(--t-fast) ease;
+}
+.composer:focus-within {
+  border-color: color-mix(in srgb, var(--ink) 34%, transparent);
+  box-shadow: none;
+}
+
+.composer-foot-unified {
+  padding: 6px 8px 8px 10px;
+  gap: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+}
+
+.composer-foot-unified .composer-models {
+  gap: 2px;
+}
+
+/* De-pill every inline composer trigger into a crisp borderless ghost control */
+.composer-foot-unified .model-pill,
+.composer-foot-unified .mode-picker,
+.composer-foot-unified .run-opt,
+.composer-foot-unified .select-pill {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  height: 27px;
+  min-height: 27px;
+  padding: 0 8px;
+  font-size: 12px;
+  color: var(--muted);
+  box-shadow: none;
+}
+.composer-foot-unified .model-pill:hover,
+.composer-foot-unified .mode-picker:hover,
+.composer-foot-unified .run-opt:hover,
+.composer-foot-unified .select-pill:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.composer-foot-unified .run-opt.on,
+.composer-foot-unified .comp-access-btn.on {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+
+.comp-access-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--good);
+  flex: none;
+}
+
+.composer-pill-sep {
+  width: 1px;
+  height: 13px;
+  background: var(--line-strong);
+  margin: 0 4px;
+}
+
+.composer-foot-unified .comp-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.composer-foot-unified .comp-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.composer-foot-unified .send-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--bg);
+  border: 0;
+  box-shadow: none;
+}
+.composer-foot-unified .send-btn:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+/* Inline borderless folder path under Home composer */
+.home-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 4px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.home-inline-folder {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1;
+  gap: 0;
+  cursor: text;
+}
+
+.home-folder-input {
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  padding: 2px 4px;
+  min-width: 140px;
+  flex: 1;
+  font-size: 12px;
+  outline: none;
+  border-radius: 4px;
+}
+.home-folder-input:focus {
+  background: var(--bg-elev);
+  color: var(--ink);
+}
+.home-folder-input::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.home-meta-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* New Run slim bottom row */
+.ask-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 2px 0;
+  margin-top: 0;
+  width: 100%;
+}
+
+.ask-options .auto-approve-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ask-options .ask-options-btn {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.ask-options .ask-options-btn:hover,
+.ask-options .ask-options-btn.on {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+/* 4. Gallery Cards — clean flat editorial surfaces, no heavy shadows */
+.gallery-card {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  box-shadow: none;
+  transition: border-color var(--t-fast) ease, background-color var(--t-fast) ease;
+}
+.gallery-card:hover {
+  border-color: var(--line-strong);
+  transform: none;
+  box-shadow: none;
+}
+.gallery-card .frame {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-sunken);
+}
+.gallery-card .card-actions {
+  opacity: 0;
+  transition: opacity var(--t-fast) ease;
+}
+.gallery-card:hover .card-actions,
+.gallery-card:focus-within .card-actions {
+  opacity: 1;
+}
+
+/* 5. Computer Screen — de-pilled header & clean centered landing */
+.comp-chat-head {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  min-height: 44px;
+}
+
+.comp-mode-seg {
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: transparent;
+  padding: 2px;
+}
+.comp-mode-btn {
+  border-radius: 5px;
+  font-size: 12px;
+  padding: 3px 9px;
+}
+.comp-mode-btn.is-on {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+
+.comp-head-pill {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  color: var(--muted);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.comp-head-pill:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.comp-head-pill.is-open,
+.comp-head-pill.is-ready {
+  background: var(--bg-elev);
+  color: var(--ink);
+}
+
+.comp-hero-title {
+  font-size: 24px;
+  font-weight: 550;
+  letter-spacing: -0.028em;
+  margin-bottom: 16px;
+}
+
+.comp-suggestions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  max-width: 640px;
+  margin-top: 14px;
+}
+
+.comp-suggestion-chip {
+  text-align: left;
+  justify-content: flex-start;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 9px 6px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.comp-suggestion-chip:last-child {
+  border-bottom: 0;
+}
+.comp-suggestion-chip:hover {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+/* 6. Settings Bar — Vercel/Linear crisp underline tabs (zero pill bloat) */
+.settings-bar,
+.settings-bar-sticky {
+  background: var(--bg);
+  backdrop-filter: none;
+  padding: 4px 0 0;
+  margin-bottom: 20px;
+  gap: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.home-composer[hidden] {
+  display: none;
+}
+
+.settings-bar-tabs {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  gap: 4px;
+  width: 100%;
+}
+
+.settings-bar-tab {
+  border-radius: 0;
+  padding: 8px 11px 10px;
+  min-height: 36px;
+  position: relative;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 450;
+}
+.settings-bar-tab:hover {
+  background: transparent;
+  color: var(--ink);
+}
+.settings-bar-tab.on {
+  background: transparent;
+  color: var(--ink);
+  font-weight: 550;
+}
+.settings-bar-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 2px;
+  background: var(--ink);
+}
+
+.settings-bar-jumps {
+  padding: 8px 0 10px;
+  gap: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+}
+
+.settings-jump-pill {
+  border: 0;
+  border-radius: 0;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.settings-jump-pill:hover {
+  color: var(--ink);
+  border-color: transparent;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+/* 7. Run Studio Lens Bar — crisp hairline tabs */
+.lens-bar {
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+}
+.lens-tab {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.lens-tab:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.lens-tab.on {
+  background: var(--bg-elev);
+  color: var(--ink);
+}
+
+
+/* ==========================================================================
+   100x Architectural Polish Pass — Specificity-safe overrides across ALL pages
+   ========================================================================== */
+
+/* 1. Unify EVERY composer (Gallery/Home, NewRun, RunView, Computer) with one crisp frame */
+.home-composer .composer,
+.ask-hero .composer,
+.run .composer,
+.comp-bot-page .comp-composer {
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  box-shadow: none;
+  transition: border-color var(--t-fast) ease;
+}
+.home-composer .composer:focus-within,
+.ask-hero .composer:focus-within,
+.run .composer:focus-within,
+.comp-bot-page .comp-composer:focus-within {
+  border-color: color-mix(in srgb, var(--ink) 32%, transparent);
+  box-shadow: none;
+}
+.home-composer .composer {
+  min-height: 108px;
+}
+
+/* Computer composer controls match Composer footer controls */
+.comp-composer-bar .model-pill,
+.comp-composer-bar .select-trigger,
+.comp-composer-bar .comp-icon-btn {
+  border: 0;
+  background: transparent;
+  border-radius: 6px;
+  height: 27px;
+  min-height: 27px;
+  color: var(--muted);
+  box-shadow: none;
+}
+.comp-composer-bar .model-pill:hover,
+.comp-composer-bar .select-trigger:hover:not(:disabled),
+.comp-composer-bar .comp-icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+.comp-bot-page button.comp-send-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--bg);
+  border: 0;
+  box-shadow: none;
+}
+
+/* Clean Computer message surfaces (no cartoonish tail corners) */
+.comp-bot-page .comp-msg-user {
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev-2);
+  padding: 10px 14px;
+}
+.comp-bot-page .comp-bot-avatar {
+  border-radius: 7px;
+  border-color: var(--line);
+}
+.comp-bot-page .comp-model-tag {
+  border-radius: 5px;
+  border-color: var(--line);
+  background: transparent;
+}
+.comp-bot-page .comp-new-chat-btn {
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: transparent;
+  height: 31px;
+}
+.comp-bot-page .comp-new-chat-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+
+/* 2. Empty states: kill dashed rectangles & glowing gradient boxes */
+.empty {
+  padding: var(--s7) var(--s5);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.empty-ico {
+  width: 32px;
+  height: 32px;
+  border-radius: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  color: var(--muted);
+}
+
+/* 3. Flatten Cards, List Items, Providers, Reviews, Knowledge */
+.card,
+.item,
+.studio-card,
+.update-box,
+.flight-recorder-card,
+.seat,
+.provider {
+  box-shadow: none;
+  border-radius: 10px;
+}
+
+.page-head {
+  padding-bottom: 16px;
+  margin-bottom: 4px;
+}
+.page-head h1 {
+  font-size: 22px;
+  font-weight: 560;
+  letter-spacing: -0.024em;
+}
+.page-lede {
+  font-size: 13px;
+  margin-top: 4px;
+  max-width: 60ch;
+}
+
+/* 4. Readable Recent Run Strip on Home */
+.home-strip {
+  gap: 10px;
+  padding-bottom: 4px;
+}
+.home-strip .gallery-card {
+  flex: 0 0 min(216px, calc(100% - 8px));
+  width: min(216px, calc(100% - 8px));
+  border-radius: 10px;
+}
+.home-strip .frame {
+  aspect-ratio: 16 / 7;
+}
+.home-strip .frame.typed {
+  padding: 9px 11px;
+  gap: 4px;
+}
+.home-strip .typed-line {
+  font-size: 12px;
+  -webkit-line-clamp: 2;
+}
+.home-strip .card-foot {
+  padding: 7px 8px 8px 11px;
+}
+.home-strip .card-title {
+  font-size: 12px;
+}
+.home-strip .card-meta {
+  font-size: 11px;
+}
+
+/* 5. Hairline-divided KPI strip (zero stacked colorful top borders/card soup) */
+.telemetry-kpi-grid {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  gap: 0;
+  overflow: hidden;
+}
+.telemetry-kpi-grid .kpi-card,
+.telemetry-kpi-grid .kpi-card.tone-emerald,
+.telemetry-kpi-grid .kpi-card.tone-indigo,
+.telemetry-kpi-grid .kpi-card.tone-cyan,
+.telemetry-kpi-grid .kpi-card.tone-violet {
+  border: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 12px 14px;
+}
+.telemetry-kpi-grid .kpi-card:last-child {
+  border-right: 0;
+}
+
+/* 6. RunView Header & Lens Bar — clean typographic strip */
+.run-main > .flow-top {
+  min-height: 46px;
+  padding: 8px 16px;
+}
+.flow-top-phase,
+.flow-top-branch,
+.flow-top-budget,
+.flow-top-perm {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.flow-top-phase {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.flow-top-perm:hover,
+a.flow-top-perm:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.lens-bar {
+  padding: 0 16px;
+  min-height: 38px;
+}
+.lens-tabs {
+  gap: 4px;
+}
+.lens-tab {
+  border: 0;
+  border-radius: 0;
+  padding: 9px 10px;
+  position: relative;
+  font-size: 12.5px;
+}
+.lens-tab:hover:not(:disabled) {
+  background: transparent;
+  color: var(--ink);
+}
+.lens-tab.on {
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font-weight: 550;
+}
+.lens-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 0;
+  height: 2px;
+  background: var(--ink);
+}
+
+/* Typographic Mission KPIs */
+.mission-kpis {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--ink-2);
+}
+.mission-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mission-stat.st-good { color: var(--good); }
+.mission-stat.st-bad { color: var(--bad); }
+.mission-sep { color: var(--muted); }
+
+/* 7. Monochrome Tonal Chart Palette in Dark Mode */
+.theme-dark .seg-cache-read { background: color-mix(in srgb, var(--ink) 80%, transparent); }
+.theme-dark .seg-cache-write { background: color-mix(in srgb, var(--ink) 52%, transparent); }
+.theme-dark .seg-fresh-in { background: color-mix(in srgb, var(--ink) 32%, transparent); }
+.theme-dark .seg-output { background: color-mix(in srgb, var(--ink) 18%, transparent); }
+.theme-dark .gantt-bar {
+  background: var(--bg-active);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+}
+.theme-dark .gantt-bar.bar-failed {
+  border-color: color-mix(in srgb, var(--bad) 55%, transparent);
+}
+
+/* 8. Ensure search field and providers/skills look flat and sharp */
+.search-field input {
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  box-shadow: none;
+}
+.search-field input:focus {
+  border-color: var(--line-strong);
+}
+
+.studio-pill {
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: 11.5px;
+}
+.count-pill {
+  border-radius: 5px;
+  font-size: 11.5px;
+  height: 19px;
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid var(--line);
+}
+
+/* 9. Single-line folder bar & clean role suggestions */
+.home-inline-folder {
+  max-width: calc(100% - 120px);
+}
+.home-inline-folder > [data-testid="new-project-folder"] {
+  flex: 0 1 auto;
+  max-width: 280px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-inline-folder .home-folder-input {
+  flex: 0 0 auto;
+  width: 195px;
+  min-width: 165px;
+}
+
+.seat-suggest {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  border: 0;
+  border-bottom: 1px dashed var(--line);
+  border-radius: 0;
+  padding: 2px 0;
+  text-align: left;
+}

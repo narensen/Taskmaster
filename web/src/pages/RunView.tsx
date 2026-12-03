@@ -3,7 +3,7 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowDown, ArrowUp, Check, Code2, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertCircle, ArrowDown, ArrowUp, Check, Code2, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
 import { takeAttachments } from "../App";
@@ -934,6 +934,11 @@ export function RunView({ id }: { id: string }) {
               <ShieldCheck size={12} strokeWidth={1.9} aria-hidden /> {permissionLabel(detail.permission_mode)}
             </span>
           )}
+          {detail.computer_use && (
+            <Link to="/computer" className="flow-top-perm" data-testid="run-computer" title="Coding agents in this run can use Computer & Virtual Chrome CDP tools">
+              <Monitor size={12} strokeWidth={1.8} aria-hidden /> Computer
+            </Link>
+          )}
         </div>
         <div className="flow-top-actions">
           {!detail.active && (detail.cancelled || !["done", "failed", "awaiting_approval"].includes(detail.phase)) && (
@@ -1035,12 +1040,12 @@ export function RunView({ id }: { id: string }) {
             aria-selected={lens === "mission"}
             className={`lens-tab ${lens === "mission" ? "on" : ""}`}
             onClick={() => setLens("mission")}
+            title="Mission graph (1)"
             data-testid="lens-mission"
           >
             <Network size={13} aria-hidden />
             <span>Mission</span>
             {detail.plan && <span className="lens-badge mono">{detail.plan.pages.length}</span>}
-            <kbd>1</kbd>
           </button>
           <button
             type="button"
@@ -1048,12 +1053,12 @@ export function RunView({ id }: { id: string }) {
             aria-selected={lens === "stream"}
             className={`lens-tab ${lens === "stream" ? "on" : ""}`}
             onClick={() => setLens("stream")}
+            title="Live activity stream (2)"
             data-testid="lens-stream"
           >
             <MessageSquareText size={13} aria-hidden />
             <span>Stream</span>
             {activeWorkers.length > 0 && <span className="lens-badge live mono">{activeWorkers.length}</span>}
-            <kbd>2</kbd>
           </button>
           <button
             type="button"
@@ -1061,12 +1066,12 @@ export function RunView({ id }: { id: string }) {
             aria-selected={lens === "review"}
             className={`lens-tab ${lens === "review" ? "on" : ""}`}
             onClick={() => setLens("review")}
+            title="Code diff & review (3)"
             data-testid="lens-review"
           >
             <FileDiff size={13} aria-hidden />
             <span>Review</span>
             {hasTotalDiff && <span className="lens-badge diff mono">+{totalDiff.added}</span>}
-            <kbd>3</kbd>
           </button>
           <button
             type="button"
@@ -1074,12 +1079,12 @@ export function RunView({ id }: { id: string }) {
             aria-selected={lens === "telemetry"}
             className={`lens-tab ${lens === "telemetry" ? "on" : ""}`}
             onClick={() => setLens("telemetry")}
+            title="Telemetry & checkpoints (4)"
             data-testid="lens-telemetry"
           >
             <Activity size={13} aria-hidden />
             <span>Telemetry</span>
             {detail.spent.cost_usd > 0 && <span className="lens-badge mono">{usd(detail.spent.cost_usd)}</span>}
-            <kbd>4</kbd>
           </button>
         </div>
 

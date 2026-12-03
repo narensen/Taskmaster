@@ -345,19 +345,38 @@ export function MissionLens({
       {/* Top KPI & Plan Summary Strip */}
       <div className="mission-header">
         <div className="mission-header-copy">
-          <div className="mission-kpis">
-            <span className="studio-pill tone-indigo">
+          <div className="mission-kpis mono small">
+            <span className="mission-stat">
               <Layers size={12} aria-hidden /> {activePlan.pages.length} unit{activePlan.pages.length === 1 ? "" : "s"}
             </span>
             {activePlan.contracts.length > 0 && (
-              <span className="studio-pill tone-cyan">
-                <FileCode2 size={12} aria-hidden /> {activePlan.contracts.length} contract{activePlan.contracts.length === 1 ? "" : "s"}
-              </span>
+              <>
+                <span className="mission-sep" aria-hidden>·</span>
+                <span className="mission-stat">
+                  <FileCode2 size={12} aria-hidden /> {activePlan.contracts.length} contract{activePlan.contracts.length === 1 ? "" : "s"}
+                </span>
+              </>
             )}
-            <span className="studio-pill tone-emerald">{passedCount} passed</span>
-            {buildingCount > 0 && <span className="studio-pill tone-blue">{buildingCount} active</span>}
-            {failedCount > 0 && <span className="studio-pill tone-rose">{failedCount} issue{failedCount === 1 ? "" : "s"}</span>}
-            {detail.parallel && <span className="studio-pill tone-muted">{detail.parallel}× parallel</span>}
+            <span className="mission-sep" aria-hidden>·</span>
+            <span className="mission-stat st-good">{passedCount} passed</span>
+            {buildingCount > 0 && (
+              <>
+                <span className="mission-sep" aria-hidden>·</span>
+                <span className="mission-stat">{buildingCount} active</span>
+              </>
+            )}
+            {failedCount > 0 && (
+              <>
+                <span className="mission-sep" aria-hidden>·</span>
+                <span className="mission-stat st-bad">{failedCount} issue{failedCount === 1 ? "" : "s"}</span>
+              </>
+            )}
+            {detail.parallel && (
+              <>
+                <span className="mission-sep" aria-hidden>·</span>
+                <span className="mission-stat muted">{detail.parallel}× parallel</span>
+              </>
+            )}
           </div>
           {activePlan.summary && <p className="mission-summary">{activePlan.summary}</p>}
         </div>

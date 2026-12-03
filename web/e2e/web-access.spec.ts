@@ -15,6 +15,8 @@ test("Settings Web access persists provider, vaulted key, roles, allowlist and R
   await expect(section).toBeVisible();
 
   const enableSwitch = section.getByRole("switch", { name: "Enable agent web access" });
+  await expect(enableSwitch).toHaveAttribute("aria-checked", "true");
+  await enableSwitch.click();
   await expect(enableSwitch).toHaveAttribute("aria-checked", "false");
   await enableSwitch.click();
   await expect(enableSwitch).toHaveAttribute("aria-checked", "true");
@@ -23,7 +25,10 @@ test("Settings Web access persists provider, vaulted key, roles, allowlist and R
   await page.locator(".select-pop").getByRole("option", { name: /Brave/ }).click();
   await section.getByTestId("web-access-key").fill("brv-secret-e2e-987654");
   await section.getByTestId("web-access-allowlist").fill("docs.rs, react.dev");
-  await section.getByRole("switch", { name: "Worker web search" }).click();
+  const workerSearch = section.getByRole("switch", { name: "Worker web search" });
+  await expect(workerSearch).toHaveAttribute("aria-checked", "true");
+  await workerSearch.click();
+  await expect(workerSearch).toHaveAttribute("aria-checked", "false");
   await section.getByTestId("web-access-save").click();
 
   await expect(section.getByTestId("web-access-key-saved")).toBeVisible();
@@ -44,7 +49,7 @@ test("Settings Web access persists provider, vaulted key, roles, allowlist and R
   await expect(reloaded.getByRole("switch", { name: "Enable agent web access" })).toHaveAttribute("aria-checked", "true");
   await expect(reloaded.getByTestId("web-access-provider")).toHaveAttribute("data-value", "brave");
   await expect(reloaded.getByTestId("web-access-allowlist")).toHaveValue("docs.rs, react.dev");
-  await expect(reloaded.getByRole("switch", { name: "Worker web search" })).toHaveAttribute("aria-checked", "true");
+  await expect(reloaded.getByRole("switch", { name: "Worker web search" })).toHaveAttribute("aria-checked", "false");
   await expect(reloaded.getByTestId("web-access-key-saved")).toBeVisible();
   await expect(reloaded).not.toContainText("brv-secret-e2e-987654");
 
@@ -55,10 +60,13 @@ test("Settings Web access persists provider, vaulted key, roles, allowlist and R
   // Contrast check on Settings with Web access panel visible
   expect(await lowContrast(page)).toEqual([]);
 
-  // Clean up test key & reset toggle so later tests see clean defaults
+  // Clean up test key & restore defaults so later tests see clean defaults
   await reloaded.getByRole("button", { name: "Clear key" }).click();
   await expect(reloaded.getByTestId("web-access-key-saved")).toHaveCount(0);
-  await reloaded.getByRole("switch", { name: "Enable agent web access" }).click();
+  await reloaded.getByTestId("web-access-provider").click();
+  await page.locator(".select-pop").getByRole("option", { name: /Provider native/ }).click();
+  await reloaded.getByTestId("web-access-allowlist").fill("");
+  await reloaded.getByRole("switch", { name: "Worker web search" }).click();
   await reloaded.getByTestId("web-access-save").click();
 
   // 2. RunView -> Web sources: real daemon serves /api/runs/<id>/web and plan.research

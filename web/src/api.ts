@@ -290,6 +290,8 @@ export interface RunDetail extends RunSummary {
   race?: string | null;
   /** A5 (Labs): the message the person may send next, suggested after the last turn. */
   suggestion?: { text: string; at: string } | null;
+  /** Whether coding agents in this run may use Computer & Virtual Chrome CDP tools. */
+  computer_use?: boolean;
 }
 
 export interface Flag {
@@ -564,6 +566,7 @@ export interface NewRun {
   timeout_secs?: number;
   template?: string;
   max_cost_usd?: number;
+  computer_use?: boolean;
 }
 
 export interface NewProject {
@@ -581,6 +584,7 @@ export interface NewProject {
   template?: string;
   max_cost_usd?: number;
   switch?: boolean;
+  computer_use?: boolean;
 }
 
 export interface NewReview {
@@ -749,6 +753,8 @@ export interface DaemonSettings {
   /** Only the roles the person chose. A role missing here has no provider yet. */
   roles: Partial<Roles>;
   models?: Models;
+  /** Whether local computer access is enabled globally in Settings. */
+  computer_use?: boolean;
   /** What this machine can run at once. Workers always run here. */
   machine?: { cpus: number; free_memory_gb: number | null; max_parallel: number };
   version: string;

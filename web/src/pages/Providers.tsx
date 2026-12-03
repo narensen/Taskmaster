@@ -567,7 +567,7 @@ export function Providers() {
         <div className="grow">
           <h1>Providers</h1>
           <p className="page-lede">
-            The harness CLIs on the project machine. Install, update and sign in from here: the daemon runs each provider's own installer and sign-in, and nothing typed on this page becomes a command.
+            Install, update, and authenticate the coding CLIs available to Taskmaster.
           </p>
         </div>
         <button onClick={reload} disabled={setup.loading}>

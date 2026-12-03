@@ -5,7 +5,6 @@ import {
   CheckCircle2,
   ChevronDown,
   Coins,
-  GitMerge,
   Link2,
   ListChecks,
   Paperclip,
@@ -13,7 +12,6 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import { RoleMark } from "../marks";
 import { api, type DoctorReport, type PermissionMode } from "../api";
 import { navigate } from "../router";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
@@ -21,7 +19,7 @@ import { Field, Problem, useAction, useLoad } from "../ui";
 import { toast } from "../overlay";
 import { RoleDeck } from "../components/RoleDeck";
 import { ModePicker, useRunMode } from "../components/ModePicker";
-import { GoalButton, PermissionPicker, RaceButton, type GoalChoice } from "../components/RunOptions";
+import { ComputerAccessButton, GoalButton, PermissionPicker, RaceButton, type GoalChoice } from "../components/RunOptions";
 import { promptLink, readPromptLink } from "../promptLink";
 import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
@@ -58,6 +56,13 @@ export function NewRun() {
   const [permission, setPermission] = useState<PermissionMode | null>(null);
   const [goal, setGoal] = useState<GoalChoice | null>(null);
   const [race, setRace] = useState<string[]>([]);
+  const [computerAccess, setComputerAccess] = useState<boolean>(() => Boolean(settings.data?.computer_use));
+  const computerTouched = useRef(false);
+  useEffect(() => {
+    if (!computerTouched.current && settings.data?.computer_use !== undefined) {
+      setComputerAccess(Boolean(settings.data.computer_use));
+    }
+  }, [settings.data?.computer_use]);
   const [remember, setRemember] = useState(false);
   const [budgetCap, setBudgetCap] = useState<string>("");
   const [issueOpen, setIssueOpen] = useState(false);
@@ -204,7 +209,7 @@ export function NewRun() {
       const parallel = resolvePages(pages, max ?? 32);
       const parsedCap = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
       const max_cost_usd = parsedCap && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : undefined;
-      const { id } = await api.createRun({ prompt, template: template || undefined, parallel, yes, roles, models, max_cost_usd, mode: runMode, permission_mode: permission ?? undefined, goal: goal?.condition, goal_max_turns: goal?.maxTurns });
+      const { id } = await api.createRun({ prompt, template: template || undefined, parallel, yes, roles, models, max_cost_usd, mode: runMode, permission_mode: permission ?? undefined, goal: goal?.condition, goal_max_turns: goal?.maxTurns, computer_use: computerAccess });
       for (const att of stagedFiles) {
         await api.addAttachment(id, { name: att.name, mime: att.mime, data_base64: att.data_base64 }).catch(() => {});
       }
@@ -219,22 +224,11 @@ export function NewRun() {
   return (
     <div className="page ask-page">
       <div className="ask-hero">
-        <div className="ask-mark" aria-hidden>
-          <img src="/icon.png" alt="" width={36} height={36} />
-        </div>
-        <h1>
-          Describe the next run{project ? <> for <span className="ask-project">{project}</span></> : null}
-        </h1>
-        <p className="ask-sub muted">
-          {runMode === "agent"
-            ? "One agent owns the whole project and does the work across every file it needs. No planning step."
-            : runMode === "code"
-              ? "A master plans it, workers build the pages in parallel, and a different model checks the result."
-              : "A fix or a small change goes to one agent; anything bigger, the master plans and workers build."}
-        </p>
-
-        {doctorReport && (
-          <div className="ask-preflight-row">
+        <div className="ask-head-row">
+          <h1>
+            New run{project ? <> <span className="ask-project-sep">/</span> <span className="ask-project">{project}</span></> : null}
+          </h1>
+          {doctorReport && (
             <button
               type="button"
               className={`doctor-pill tone-${doctorTone}`}
@@ -243,21 +237,21 @@ export function NewRun() {
               data-testid="doctor-pill"
             >
               {doctorTone === "emerald" ? (
-                <CheckCircle2 size={13} aria-hidden />
+                <CheckCircle2 size={12} aria-hidden />
               ) : doctorTone === "rose" ? (
-                <ShieldAlert size={13} aria-hidden />
+                <ShieldAlert size={12} aria-hidden />
               ) : (
-                <AlertTriangle size={13} aria-hidden />
+                <AlertTriangle size={12} aria-hidden />
               )}
               <span>{doctorReport.summary}</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
 
         {doctorOpen && doctorReport && (
           <section className="doctor-drawer" aria-label="Preflight readiness checks" data-testid="doctor-drawer">
             <div className="row between">
-              <strong>Preflight Doctor</strong>
+              <strong>Preflight</strong>
               <button type="button" className="icon" onClick={() => setDoctorOpen(false)} aria-label="Close doctor">
                 <X size={14} />
               </button>
@@ -285,8 +279,8 @@ export function NewRun() {
           bus
           placeholder={
             runMode === "agent"
-              ? "Tell the agent what to build or fix. @ files, # pull requests, $ skills, / commands"
-              : "Tell the master what to plan. @ files, # pull requests, $ skills, / commands"
+              ? "Describe what to build or fix… (@ files, # PRs, $ skills, / commands)"
+              : "Describe the task to plan and build… (@ files, # PRs, $ skills, / commands)"
           }
           onSend={(m) => submit(m)}
           footer={
@@ -317,6 +311,13 @@ export function NewRun() {
                   side="bottom"
                   onMoreRoles={() => setAdvanced(true)}
                 />
+                <ComputerAccessButton
+                  value={computerAccess}
+                  onChange={(next) => {
+                    computerTouched.current = true;
+                    setComputerAccess(next);
+                  }}
+                />
                 <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
                 <GoalButton value={goal} onChange={setGoal} side="bottom" />
                 <RaceButton providers={list} value={race} onChange={setRace} side="bottom" />
@@ -325,7 +326,7 @@ export function NewRun() {
                   title="Maximum USD spend cap for this run"
                   variant="pill"
                   side="bottom"
-                  icon={<Coins size={13} />}
+                  icon={<Coins size={12} />}
                   prefix="Cap: "
                   value={budgetCap}
                   options={budgetOptions}
@@ -357,7 +358,7 @@ export function NewRun() {
                   type="button"
                   className="comp-icon-btn"
                   aria-label="Copy a link to this prompt"
-                  title="Copy a link that opens New Run with this prompt (it never sends on its own)"
+                  title="Copy a link that opens New Run with this prompt"
                   data-testid="copy-prompt-link"
                   onClick={() => {
                     const text = composer.current ? messageText(composer.current.read()) : "";
@@ -377,7 +378,7 @@ export function NewRun() {
                   disabled={action.busy !== null}
                   onClick={() => submit()}
                 >
-                  {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={16} />}
+                  {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={15} />}
                 </button>
               </div>
             </div>
@@ -428,7 +429,7 @@ export function NewRun() {
               onChange={(e) => setIssueUrl(e.target.value)}
               autoFocus
             />
-            <button className="small" disabled={importingIssue || !issueUrl.trim()}>
+            <button className="small primary" disabled={importingIssue || !issueUrl.trim()}>
               {importingIssue ? "Importing…" : "Import"}
             </button>
             <button type="button" className="icon" onClick={() => setIssueOpen(false)} aria-label="Close issue import">
@@ -437,17 +438,21 @@ export function NewRun() {
           </form>
         )}
         <div className="ask-options">
-          <label className={`auto-approve-switch ${yes ? "on" : ""}`}>
+          <label
+            className={`auto-approve-switch ${yes ? "on" : ""}`}
+            title="Build without asking me to approve the plan"
+          >
             <input
               type="checkbox"
               className="auto-approve-input"
+              aria-label="Build without asking me to approve the plan"
               checked={yes}
               onChange={(e) => setYes(e.target.checked)}
             />
             <span className="auto-approve-track" aria-hidden>
               <span className="auto-approve-thumb" />
             </span>
-            <span className="auto-approve-label">Build without asking me to approve the plan</span>
+            <span className="auto-approve-label">Auto-approve plan</span>
           </label>
           <div className="ask-options-end">
             <button
@@ -456,13 +461,10 @@ export function NewRun() {
               onClick={() => setAdvanced((v) => !v)}
               aria-expanded={advanced}
             >
-              <Settings2 size={13} aria-hidden />
+              <Settings2 size={12} aria-hidden />
               <span>Options</span>
-              <ChevronDown size={12} className={`opt-chev ${advanced ? "open" : ""}`} aria-hidden />
+              <ChevronDown size={11} className={`opt-chev ${advanced ? "open" : ""}`} aria-hidden />
             </button>
-            <span className="hint ask-keys">
-              <kbd>Enter</kbd> sends · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>↑</kbd> last prompt
-            </span>
           </div>
         </div>
         <Problem error={action.error} />
@@ -490,15 +492,15 @@ export function NewRun() {
                 />
                 <PagesPicker value={pages} onChange={setPages} max={max} />
                 <div className="grid two">
-                  <Field label="Start from" hint="For a new project. A folder with a template works too.">
-                    <input list="templates" value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="the project as it is" spellCheck={false} />
+                  <Field label="Start from" hint="Template or folder for a new project.">
+                    <input list="templates" value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="current project" spellCheck={false} />
                     <datalist id="templates">
                       {(templates.data ?? []).map((name) => (
                         <option key={name} value={name} />
                       ))}
                     </datalist>
                   </Field>
-                  <Field label="Custom budget cap (USD)" hint="Stops the run gracefully once spend reaches this ceiling.">
+                  <Field label="Custom budget cap (USD)" hint="Stops the run gracefully at this ceiling.">
                     <input
                       type="number"
                       min="0.1"
@@ -519,43 +521,8 @@ export function NewRun() {
             )}
           </div>
         </div>
-        {!advanced && (
-          <>
-            <div className="ask-ideas" aria-label="Starting points">
-              {IDEAS.map((idea) => (
-                <button key={idea} type="button" className="idea" onClick={() => composer.current?.setText(idea)}>
-                  {idea}
-                </button>
-              ))}
-            </div>
-            <ol className="ask-steps" aria-label="How a run goes">
-              <li>
-                <ListChecks size={15} aria-hidden />
-                <span><strong>Plan</strong> pages, contracts and a design spec you approve</span>
-              </li>
-              <li>
-                <RoleMark role="worker" size={15} />
-                <span><strong>Build</strong> in parallel, one agent per page</span>
-              </li>
-              <li>
-                <RoleMark role="verifier" size={15} />
-                <span><strong>Check</strong> with free static and browser checks</span>
-              </li>
-              <li>
-                <GitMerge size={15} aria-hidden />
-                <span><strong>Merge</strong> into your branch, review on demand</span>
-              </li>
-            </ol>
-          </>
-        )}
       </div>
     </div>
   );
 }
-
-const IDEAS = [
-  "A landing page with a hero, three feature cards and a signup form",
-  "Add a settings page with a dark mode toggle",
-  "A small dashboard with a table and a chart",
-];
 

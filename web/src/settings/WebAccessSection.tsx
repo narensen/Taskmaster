@@ -39,12 +39,12 @@ function parseDomains(raw: string): string[] {
 }
 
 const DEFAULT_WEB: WebAccessSettings = {
-  enabled: false,
-  provider: "searxng",
+  enabled: true,
+  provider: "native",
   endpoint: "",
   roles: {
     planner: { search: true, fetch: true },
-    worker: { search: false, fetch: true },
+    worker: { search: true, fetch: true },
     reviewer: { search: false, fetch: true },
     verifier: { search: false, fetch: false },
   },
@@ -155,14 +155,14 @@ export function WebAccessSection() {
       <div className="settings-body">
 
       <div className="ops-stack web-access-panel" data-testid="web-access-section">
-        <label className="row between gap" data-testid="web-access-enabled">
+        <div className="row between gap" data-testid="web-access-enabled">
           <span>Enable agent web access</span>
           <Switch
             on={cfg.enabled}
             label="Enable agent web access"
             onChange={(enabled) => patch({ enabled })}
           />
-        </label>
+        </div>
 
         <div className="web-access-grid">
           <div className="web-access-field">

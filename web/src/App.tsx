@@ -6,6 +6,7 @@ import {
   BookOpen,
   Bug,
   ChevronDown,
+  ChevronRight,
   Circle,
   CircleAlert,
   CircleCheck,
@@ -26,7 +27,6 @@ import {
   Puzzle,
   Search,
   Settings,
-  SquarePen,
   Trash2,
   type LucideIcon,
 } from "lucide-react";
@@ -58,19 +58,23 @@ const ShortcutsLazy = lazy(() => import("./shell/Shortcuts").then((m) => ({ defa
 
 export { typing };
 
-const NAV: { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean }[] = [
+type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean };
+
+const PRIMARY_NAV: NavItem[] = [
   { to: "/", label: "Gallery", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
   { to: "/runs/new", label: "New run", icon: Plus },
   { to: "/computer", label: "Computer", icon: Monitor },
   { to: "/files", label: "Files", icon: FolderTree },
+];
+
+const WORKSPACE_NAV: NavItem[] = [
+  { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/knowledge", label: "Knowledge", icon: Compass },
   { to: "/dictionary", label: "Dictionary", icon: BookOpen },
   { to: "/errorography", label: "Errorography", icon: Bug },
-  { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/skills", label: "Skills", icon: Puzzle },
   { to: "/providers", label: "Providers", icon: Cpu },
   { to: "/connect", label: "Connect", icon: Plug },
-  { to: "/settings", label: "Settings", icon: Settings },
 ];
 
 /** Files dropped on a run card wait here for that run's composer. */
@@ -693,6 +697,11 @@ export function App() {
   const [palette, setPalette] = useState<PaletteState | null>(null);
   const [drawer, setDrawer] = useState(false);
   const closeDrawer = useCallback(() => setDrawer(false), []);
+  const onWorkspaceRoute = WORKSPACE_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
+  const [workspaceOpen, setWorkspaceOpen] = useState(onWorkspaceRoute);
+  useEffect(() => {
+    if (onWorkspaceRoute) setWorkspaceOpen(true);
+  }, [onWorkspaceRoute]);
   const [term, setTerm] = useState(false);
   const [termMounted, setTermMounted] = useState(false);
   const [keys, setKeys] = useState(false);
@@ -845,28 +854,59 @@ export function App() {
             </Link>
             <div className="side-search">
               <button className="palette-hint" onClick={() => setPalette({ open: true, mode: "all" })}>
-                <Search size={14} />
+                <Search size={13} strokeWidth={1.7} />
                 <span>Search</span>
                 <kbd>{MOD} K</kbd>
               </button>
-              <Link to="/runs/new" className="side-new" aria-label="New run" title="New run (N)" onClick={() => setDrawer(false)}>
-                <SquarePen size={14} />
-              </Link>
             </div>
             <nav className="nav">
-              {NAV.map((item) => {
+              {PRIMARY_NAV.map((item) => {
                 const on = item.active ? item.active(path) : path === item.to || path.startsWith(item.to + "/");
                 const Icon = item.icon;
                 return (
                   <Link key={item.to} to={item.to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={() => setDrawer(false)}>
-                    <Icon size={15} strokeWidth={1.75} />
+                    <Icon size={14} strokeWidth={1.65} />
                     <span>{item.label}</span>
                   </Link>
                 );
               })}
+              <button
+                type="button"
+                className="nav-section-toggle"
+                aria-expanded={workspaceOpen}
+                onClick={() => setWorkspaceOpen((v) => !v)}
+              >
+                {workspaceOpen ? <ChevronDown size={11} strokeWidth={1.8} /> : <ChevronRight size={11} strokeWidth={1.8} />}
+                <span>Workspace</span>
+              </button>
+              {workspaceOpen && (
+                <div className="nav-sub">
+                  {WORKSPACE_NAV.map((item) => {
+                    const on = path === item.to || path.startsWith(item.to + "/");
+                    const Icon = item.icon;
+                    return (
+                      <Link key={item.to} to={item.to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={() => setDrawer(false)}>
+                        <Icon size={13.5} strokeWidth={1.6} />
+                        <span>{item.label}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              )}
             </nav>
             <RunList runs={runs.data} path={path} onPick={closeDrawer} />
             <UsageMeter signedIn={signedIn} />
+            <div className="side-foot">
+              <Link
+                to="/settings"
+                className={`side-foot-link ${path === "/settings" || path.startsWith("/settings/") ? "on" : ""}`}
+                aria-current={path === "/settings" || path.startsWith("/settings/") ? "page" : undefined}
+                onClick={() => setDrawer(false)}
+              >
+                <Settings size={14} strokeWidth={1.65} />
+                <span>Settings</span>
+              </Link>
+            </div>
           </aside>
           {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
           <main className="main">

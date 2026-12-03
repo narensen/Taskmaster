@@ -23,7 +23,7 @@ import { dropOnRun } from "../App";
 import { consumeCloneRequest } from "../commands";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
 import { ModePicker, useRunMode } from "../components/ModePicker";
-import { GoalButton, PermissionPicker, type GoalChoice } from "../components/RunOptions";
+import { ComputerAccessButton, GoalButton, PermissionPicker, type GoalChoice } from "../components/RunOptions";
 import { openProject } from "../openProject";
 import { Problem, useAction, useLoad } from "../ui";
 
@@ -363,6 +363,13 @@ export function Gallery() {
   const [runMode, setRunMode] = useRunMode();
   const [permission, setPermission] = useState<PermissionMode | null>(null);
   const [goal, setGoal] = useState<GoalChoice | null>(null);
+  const [computerAccess, setComputerAccess] = useState<boolean>(() => Boolean(settings.data?.computer_use));
+  const computerTouched = useRef(false);
+  useEffect(() => {
+    if (!computerTouched.current && settings.data?.computer_use !== undefined) {
+      setComputerAccess(Boolean(settings.data.computer_use));
+    }
+  }, [settings.data?.computer_use]);
   const [newName, setNewName] = useState("");
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneName, setCloneName] = useState("");
@@ -419,7 +426,7 @@ export function Gallery() {
       for (let n = 1; n <= 6 && !created; n++) {
         const name = n === 1 ? base : `${base}-${n}`;
         try {
-          created = await api.createProject({ name, prompt, roles, models: chosen, parallel, mode: runMode, permission_mode: permission ?? undefined, goal: goal?.condition, goal_max_turns: goal?.maxTurns });
+          created = await api.createProject({ name, prompt, roles, models: chosen, parallel, mode: runMode, permission_mode: permission ?? undefined, goal: goal?.condition, goal_max_turns: goal?.maxTurns, computer_use: computerAccess });
         } catch (err) {
           const taken = err instanceof Error && /already exists/.test(err.message);
           if (!taken || typed) throw err;
@@ -449,7 +456,6 @@ export function Gallery() {
   return (
     <div className="page wide gallery-page">
       <div className="home-above">
-        <h1 data-testid="home-heading">{mode === "clone" ? "Clone a repository" : "Start a new project"}</h1>
         <div className="home-mode" role="tablist" aria-label="New project or clone">
           <button
             type="button"
@@ -461,9 +467,6 @@ export function Gallery() {
           >
             New project
           </button>
-          <span className="home-mode-sep" aria-hidden>
-            ·
-          </span>
           <button
             type="button"
             role="tab"
@@ -475,17 +478,13 @@ export function Gallery() {
             Clone
           </button>
           {project && (
-            <>
-              <span className="home-mode-sep" aria-hidden>
-                ·
-              </span>
-              <Link to="/runs/new" className="home-mode-link" data-testid="project-mode-this" title={`Start a run inside ${name}`}>
-                New run in {name}
-                <ChevronRight size={13} aria-hidden />
-              </Link>
-            </>
+            <Link to="/runs/new" className="home-mode-link" data-testid="project-mode-this" title={`Start a run inside ${name}`}>
+              New run in {name}
+              <ChevronRight size={12} aria-hidden />
+            </Link>
           )}
         </div>
+        <h1 data-testid="home-heading">{mode === "clone" ? "Clone a repository" : "Start a new project"}</h1>
         {mode === "clone" && (
           <form
             className="home-clone"
@@ -511,36 +510,18 @@ export function Gallery() {
               spellCheck={false}
               autoComplete="off"
             />
-            <button type="submit" className="small" disabled={cloneAction.busy !== null}>
+            <button type="submit" className="small primary" disabled={cloneAction.busy !== null}>
               {cloneAction.busy ? "Cloning…" : "Clone"}
             </button>
             <Problem error={cloneAction.error} />
           </form>
         )}
-        {mode === "new" && (
-          <label className="home-name">
-            <span>Folder</span>
-            <input
-              data-testid="new-project-name"
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              placeholder="named from your description"
-              spellCheck={false}
-              autoComplete="off"
-            />
-          </label>
-        )}
-        <p className="ask-sub">
-          {mode === "clone"
-            ? "The clone sits next to this project. Paste the address without a token."
-            : "Describe what to build. Taskmaster makes a folder and a git repository for it, then builds it."}
-        </p>
       </div>
       <div className="home-composer" hidden={mode === "clone"}>
         <Composer
           ref={composer}
           bus
-          placeholder="Describe a new project to build. @ files, $ skills, / commands"
+          placeholder="Describe a new project… (@ files, $ skills, / commands)"
           onSend={(m) => submit(m)}
           footer={
             <div className="composer-foot-unified">
@@ -582,6 +563,13 @@ export function Gallery() {
                   side="bottom"
                   onMoreRoles={() => setRolesOpen((v) => !v)}
                 />
+                <ComputerAccessButton
+                  value={computerAccess}
+                  onChange={(next) => {
+                    computerTouched.current = true;
+                    setComputerAccess(next);
+                  }}
+                />
                 <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
                 <GoalButton value={goal} onChange={setGoal} side="bottom" />
               </div>
@@ -602,25 +590,36 @@ export function Gallery() {
                   disabled={action.busy !== null}
                   onClick={() => submit()}
                 >
-                  {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={16} />}
+                  {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={15} />}
                 </button>
               </div>
             </div>
           }
         />
-        <div className="home-meta">
-          <span className="home-meta-left">
-            <span>New folder</span>
-            <span className="mono clip" title={workspace ?? undefined} data-testid="new-project-folder">
-              {workspace ? `${workspace}/` : ""}
-              {newName.trim() || <span className="muted">named from your description</span>}
+        {mode !== "clone" && (
+          <div className="home-meta">
+            <label className="home-meta-left home-inline-folder">
+              <span className="mono muted" title={workspace ?? undefined} data-testid="new-project-folder">
+                {workspace ? `${workspace}/` : "folder/"}
+                {newName.trim() ? <span className="sr-only">{newName.trim()}</span> : null}
+              </span>
+              <input
+                data-testid="new-project-name"
+                className="home-folder-input mono"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="auto-named-from-prompt"
+                aria-label="Folder name"
+                spellCheck={false}
+                autoComplete="off"
+              />
+            </label>
+            <span className="home-meta-access">
+              <Shield size={11} aria-hidden />
+              {access}
             </span>
-          </span>
-          <span className="home-meta-access">
-            <Shield size={12} aria-hidden />
-            {access}
-          </span>
-        </div>
+          </div>
+        )}
         <Problem error={action.error} />
         {!firstRun && !rolesOpen && (missing.length > 0 || pages == null) && (
           <p className="home-choose">

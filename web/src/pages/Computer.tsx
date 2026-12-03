@@ -1038,17 +1038,10 @@ export function Computer() {
         )}
 
         {turns.length === 0 ? (
-          /* Grok-style Centered Empty Landing State */
+          /* Minimal Centered Empty Landing State */
           <div className="comp-hero-wrap">
             <div className="comp-hero">
-              <div className="comp-hero-badge" aria-hidden>
-                <Monitor size={20} strokeWidth={1.6} />
-              </div>
               <h1 className="comp-hero-title">What should I do on your computer?</h1>
-              <p className="comp-hero-sub">
-                Direct desktop control with Super app switching, OCR-grounded button clicks, and
-                persistent conversation history.
-              </p>
 
               <div className="comp-hero-composer">{composerElement}</div>
 

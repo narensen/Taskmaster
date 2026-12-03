@@ -10,14 +10,14 @@ import { queryClient } from "./query";
 import "./styles.css";
 
 // Disable accidental pinch-to-zoom, Ctrl/Cmd+wheel zoom, and Ctrl/Cmd +/-/0 zoom across all pages.
-window.addEventListener(
+document.addEventListener(
   "wheel",
   (e) => {
     if (e.ctrlKey || e.metaKey) e.preventDefault();
   },
-  { passive: false },
+  { passive: false, capture: true },
 );
-window.addEventListener(
+document.addEventListener(
   "keydown",
   (e) => {
     if (
@@ -37,7 +37,7 @@ window.addEventListener(
   { capture: true },
 );
 for (const ev of ["gesturestart", "gesturechange", "gestureend"] as const) {
-  window.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+  document.addEventListener(ev, (e) => e.preventDefault(), { passive: false, capture: true });
 }
 
 createRoot(document.getElementById("root")!).render(

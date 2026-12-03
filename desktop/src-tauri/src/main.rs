@@ -77,6 +77,20 @@ fn sidecar() -> Result<PathBuf, String> {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    // SAFETY: called once at startup before any threads are spawned.
+    unsafe {
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("--disable-pinch") {
+            let next = if existing.is_empty() {
+                "--disable-pinch".to_string()
+            } else {
+                format!("{existing} --disable-pinch")
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", next);
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -93,9 +107,15 @@ fn main() {
                 web: web.join("index.html").is_file().then_some(web.as_path()),
                 port: Some(PREFERRED_PORT),
             })?;
-            // The window opens signed in: the token goes where the app keeps it.
+            // The window opens signed in: the token goes where the app keeps it, and zoom
+            // triggers are blocked before any page script runs.
             let script = format!(
-                "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}",
+                concat!(
+                    "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n",
+                    "document.addEventListener('wheel', function(e) {{ if (e.ctrlKey || e.metaKey) e.preventDefault(); }}, {{ passive: false, capture: true }});\n",
+                    "document.addEventListener('keydown', function(e) {{ if ((e.ctrlKey || e.metaKey) && ['+', '-', '=', '_', '0'].includes(e.key)) e.preventDefault(); }}, {{ capture: true }});\n",
+                    "['gesturestart','gesturechange','gestureend'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ e.preventDefault(); }}, {{ passive: false, capture: true }}); }});"
+                ),
                 serde_json::to_string(&daemon.token)?
             );
             let url = format!("{}/", daemon.url).parse()?;
@@ -111,7 +131,31 @@ fn main() {
             let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
             #[cfg(not(target_os = "macos"))]
             let window = window.decorations(false);
-            window.build()?;
+            let built = window.build()?;
+            // Native WebView-level zoom lock so trackpad pinch / GTK / WKWebView magnification
+            // cannot bypass frontend listeners.
+            #[cfg(target_os = "linux")]
+            {
+                let _ = built.with_webview(|wv| {
+                    use webkit2gtk::WebViewExt;
+                    let inner = wv.inner();
+                    inner.set_zoom_level(1.0);
+                    inner.connect_zoom_level_notify(|view| {
+                        if (view.zoom_level() - 1.0).abs() > 0.001 {
+                            view.set_zoom_level(1.0);
+                        }
+                    });
+                });
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let _ = built.with_webview(|wv| {
+                    unsafe {
+                        let wk_webview: *mut objc2::runtime::AnyObject = wv.inner().cast();
+                        let _: () = objc2::msg_send![wk_webview, setAllowsMagnification: false];
+                    }
+                });
+            }
             *app.state::<AppState>().daemon.lock().unwrap() = Some(daemon);
             Ok(())
         })

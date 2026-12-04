@@ -1,6 +1,4 @@
 import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import * as Popover from "@radix-ui/react-popover";
-import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -8,10 +6,8 @@ import {
   BarChart2,
   BookOpen,
   Bug,
-  Check,
   ChevronDown,
   ChevronRight,
-  ChevronsUpDown,
   Circle,
   CircleAlert,
   CircleCheck,
@@ -19,8 +15,6 @@ import {
   CircleX,
   Compass,
   Cpu,
-  FolderGit2,
-  FolderPlus,
   FolderTree,
   GitBranch,
   GitMerge,
@@ -42,7 +36,6 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { api, setToken, token, tokenFromRedirect, type ComputerSession, type RunSummary } from "./api";
-import { requestClone } from "./commands";
 import { Link, match, navigate, usePath } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
@@ -61,7 +54,7 @@ import { TitleBar, type Crumb } from "./shell/TitleBar";
 import { ConnectionBanner } from "./shell/Connection";
 import { QuickTerminal } from "./lazy";
 import { Tip, TipProvider } from "./components/Tip";
-import { keys as qk, prefetchRun, prefetchSettings, useSettings } from "./query";
+import { prefetchRun, prefetchSettings, useSettings } from "./query";
 import { watchComputerHandoff, watchRuns } from "./notify";
 import { MOD, isDesktop, isMac } from "./desktop";
 
@@ -238,7 +231,8 @@ const PAGE_NAMES: Record<string, string> = {
 /** Project, then the run or page: parents dimmed, the current one in full ink. */
 function crumbsFor(path: string, project: string): Crumb[] {
   const home: Crumb = { label: project, to: "/" };
-  if (path === "/" || path === "/runs") return [home, { label: "Gallery" }];
+  if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Gallery" }];
+  if (path === "/computer") return [{ label: "Computer" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
   if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
   if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: decodeURIComponent(path.slice("/reviews/".length)) }];
@@ -722,127 +716,9 @@ const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boolean })
   );
 });
 
-function projectGlyph(name: string): string {
-  const clean = name.trim();
-  const ch = clean.charAt(0).toUpperCase();
-  return /[A-Z0-9]/.test(ch) ? ch : "P";
-}
-
-function SideFooter({
-  project,
-  projectPath,
-  path,
-  onPick,
-}: {
-  project: string;
-  projectPath: string | undefined;
-  path: string;
-  onPick: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const projects = useQuery({
-    queryKey: qk.projects,
-    queryFn: api.projects,
-    staleTime: 30_000,
-    enabled: open,
-  });
-
-  const switchProject = (targetPath: string, targetName: string, current: boolean) => {
-    setOpen(false);
-    onPick();
-    if (current) {
-      navigate("/");
-    } else {
-      openProject(targetPath, targetName);
-    }
-  };
-
+function SideFooter({ path, onPick }: { path: string; onPick: () => void }) {
   return (
     <div className="side-foot">
-      <Popover.Root open={open} onOpenChange={setOpen} modal={false}>
-        <Popover.Trigger asChild>
-          <button
-            type="button"
-            className={`side-proj-btn ${open ? "on" : ""}`}
-            aria-label={`Project: ${project}. Switch project`}
-            title={projectPath ?? project}
-            data-testid="project-switcher"
-          >
-            <span className="side-proj-ico" aria-hidden>
-              {projectGlyph(project)}
-            </span>
-            <span className="side-proj-name clip">{project}</span>
-            <ChevronsUpDown size={12} className="side-proj-chev" aria-hidden />
-          </button>
-        </Popover.Trigger>
-        {open && (
-          <Popover.Portal>
-            <Popover.Content asChild side="top" align="start" sideOffset={8} collisionPadding={12} sticky="always">
-              <div className="pop side-proj-pop" role="dialog" aria-label="Switch project">
-                <div className="pop-label row between">
-                  <span>Projects</span>
-                  {projects.data && <span className="mono">{projects.data.projects.length}</span>}
-                </div>
-                <div className="side-proj-list" role="listbox" aria-label="Workspace projects">
-                  {projects.isPending && !projects.data ? (
-                    <div className="side-proj-empty small muted">Loading workspace…</div>
-                  ) : (projects.data?.projects ?? []).length === 0 ? (
-                    <div className="side-proj-empty small muted">No git repositories found in workspace.</div>
-                  ) : (
-                    (projects.data?.projects ?? []).map((proj) => (
-                      <button
-                        key={proj.path}
-                        type="button"
-                        role="option"
-                        aria-selected={proj.current}
-                        className={`pop-item side-proj-item ${proj.current ? "is-current" : ""}`}
-                        onClick={() => switchProject(proj.path, proj.name, proj.current)}
-                        title={proj.path}
-                      >
-                        <span className="side-proj-ico small" aria-hidden>
-                          {projectGlyph(proj.name)}
-                        </span>
-                        <span className="side-proj-meta">
-                          <span className="side-proj-item-name clip">{proj.name}</span>
-                          <span className="side-proj-item-path clip mono">{proj.path}</span>
-                        </span>
-                        {proj.current && <Check size={13} className="side-proj-check" aria-hidden />}
-                      </button>
-                    ))
-                  )}
-                </div>
-                <div className="side-proj-foot">
-                  <button
-                    type="button"
-                    className="pop-item"
-                    onClick={() => {
-                      setOpen(false);
-                      onPick();
-                      navigate("/");
-                    }}
-                  >
-                    <FolderPlus size={13} aria-hidden />
-                    <span>New project</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="pop-item"
-                    onClick={() => {
-                      setOpen(false);
-                      onPick();
-                      requestClone();
-                    }}
-                  >
-                    <FolderGit2 size={13} aria-hidden />
-                    <span>Clone repository</span>
-                  </button>
-                </div>
-              </div>
-            </Popover.Content>
-          </Popover.Portal>
-        )}
-      </Popover.Root>
-
       <div className="side-foot-icons">
         <div className="side-foot-icon-group">
           <Tip label="Settings" keys={`${MOD} ,`}>
@@ -1222,6 +1098,7 @@ export function App() {
   const runsState = useMemo(() => ({ runs: runs.data ?? [], reload: () => void runs.reload() }), [runs.data, runs.reload]);
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
+  const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer";
 
   if (!signedIn) return <SignIn />;
 
@@ -1235,6 +1112,7 @@ export function App() {
             onTerminal={toggleTerm}
             onMenu={() => setDrawer(!drawer)}
             terminalOpen={term}
+            showGit={showGit}
             extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
           />
           <aside className={`side ${drawer ? "open" : ""}`} aria-label="Main">
@@ -1287,7 +1165,7 @@ export function App() {
             </nav>
             <RunList runs={runs.data} path={path} onPick={closeDrawer} />
             <UsageMeter signedIn={signedIn} />
-            <SideFooter project={project} projectPath={settings.data?.project} path={path} onPick={closeDrawer} />
+            <SideFooter path={path} onPick={closeDrawer} />
           </aside>
           {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
           <main className="main">

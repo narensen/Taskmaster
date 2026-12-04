@@ -140,13 +140,15 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
     } else if wayland.is_some() && has_bin("grim") {
         Some("grim".into())
     } else if wayland.is_some() && has_bin("python3") && has_bin("gdbus") {
+        // Silent screencast grab. The Screenshot portal flashes and plays a shutter on GNOME.
         Some("xdg-desktop-portal".into())
-    } else if has_bin("gnome-screenshot") {
-        Some("gnome-screenshot".into())
     } else if has_bin("scrot") {
         Some("scrot".into())
     } else if has_bin("import") {
         Some("import".into())
+    } else if has_bin("gnome-screenshot") {
+        // Last: gnome-screenshot flashes the screen and plays a shutter.
+        Some("gnome-screenshot".into())
     } else {
         None
     };
@@ -1115,23 +1117,127 @@ fn annotate_grid_and_ocr(
     Some(GridAndOcrResult { jpeg_b64, jpeg_len, words, elements_text })
 }
 
+/// macOS `screencapture` still pops the floating thumbnail (and, on some releases, the
+/// shutter) when `-x` is the only flag. CoreGraphics grabs the display with none of that.
+#[cfg(target_os = "macos")]
+fn macos_cg_capture(path: &str) -> bool {
+    use std::ffi::c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayCreateImage(display_id: u32) -> *mut c_void;
+        fn CGImageRelease(image: *mut c_void);
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: u8,
+        ) -> *mut c_void;
+        fn CFStringCreateWithCString(allocator: *const c_void, c_str: *const u8, encoding: u32) -> *mut c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+    #[link(name = "ImageIO", kind = "framework")]
+    unsafe extern "C" {
+        fn CGImageDestinationCreateWithURL(
+            url: *mut c_void,
+            type_: *mut c_void,
+            count: usize,
+            options: *const c_void,
+        ) -> *mut c_void;
+        fn CGImageDestinationAddImage(dest: *mut c_void, image: *mut c_void, properties: *const c_void) -> bool;
+        fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
+    }
+    const UTF8: u32 = 0x0800_0100;
+    unsafe {
+        let image = CGDisplayCreateImage(CGMainDisplayID());
+        if image.is_null() {
+            return false;
+        }
+        let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), path.as_ptr(), path.len() as isize, 0);
+        let kind = CFStringCreateWithCString(std::ptr::null(), b"public.png\0".as_ptr(), UTF8);
+        let dest = if url.is_null() || kind.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CGImageDestinationCreateWithURL(url, kind, 1, std::ptr::null())
+        };
+        let ok = !dest.is_null()
+            && CGImageDestinationAddImage(dest, image, std::ptr::null())
+            && CGImageDestinationFinalize(dest);
+        if !dest.is_null() {
+            CFRelease(dest);
+        }
+        if !url.is_null() {
+            CFRelease(url);
+        }
+        if !kind.is_null() {
+            CFRelease(kind);
+        }
+        CGImageRelease(image);
+        ok && std::path::Path::new(path).is_file()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_cg_capture(_path: &str) -> bool {
+    false
+}
+
+/// `-x` skips the shutter sound. `show-thumbnail` is forced off for this one shot so
+/// macOS does not leave the floating preview in the corner, then the previous value
+/// is put back. Held across the call so two captures cannot restore the pref mid-shot.
+fn macos_screencapture(path: &str) -> std::io::Result<std::process::ExitStatus> {
+    if macos_cg_capture(path) {
+        return Command::new("sh").args(["-c", "exit 0"]).status();
+    }
+    static PREF_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PREF_LOCK.lock().unwrap();
+    let prior = Command::new("defaults")
+        .args(["read", "com.apple.screencapture", "show-thumbnail"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let already_off = matches!(prior.as_deref(), Some("0") | Some("false"));
+    if !already_off {
+        let _ = Command::new("defaults")
+            .args(["write", "com.apple.screencapture", "show-thumbnail", "-bool", "false"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let status = make_cmd("screencapture").args(["-x", path]).stdin(Stdio::null()).status();
+    if !already_off {
+        let restore: &[&str] = if prior.is_none() {
+            &["delete", "com.apple.screencapture", "show-thumbnail"]
+        } else {
+            &["write", "com.apple.screencapture", "show-thumbnail", "-bool", "true"]
+        };
+        let _ = Command::new("defaults")
+            .args(restore)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    status
+}
+
 fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
     if backend == "xdg-desktop-portal" {
-        match capture_screen_portal() {
-            Ok(b) => Ok(b),
-            Err(portal_err) => {
-                if has_bin("scrot") {
-                    return capture_screen_bytes("scrot");
-                }
-                Err(portal_err)
-            }
-        }
+        // Do not fall back to `scrot` here: on Wayland that captures a black X11 frame,
+        // and the Screenshot portal flashes. The helper either returns a silent frame
+        // or an error.
+        capture_screen_portal()
     } else {
         for attempt in 0..2 {
             let path: PathBuf = unique_tmp_png("tm-screen");
             let path_str = path.display().to_string();
             let status = match backend {
-                "screencapture" => make_cmd("screencapture").args(["-x", &path_str]).status(),
+                "screencapture" => macos_screencapture(&path_str),
                 "grim" => make_cmd("grim").arg(&path_str).status(),
                 "scrot" => make_cmd("scrot").args(["-o", &path_str]).status(),
                 "gnome-screenshot" => make_cmd("gnome-screenshot").args(["-f", &path_str]).status(),

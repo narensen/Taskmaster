@@ -83,18 +83,10 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
   await expect(page.getByTestId("run-computer-panel")).toBeVisible();
 });
 
-test("project switcher popup opens at bottom-left, New Run & Gallery are centered, and Computer uses a Chats popup", async ({ open, page }) => {
+test("New Run and Gallery are centered, and Computer uses a Chats popup", async ({ open, page }) => {
   await open("/");
 
-  // Bottom-left T3-Code style project switcher popup
-  const switcher = page.getByTestId("project-switcher");
-  await expect(switcher).toBeVisible();
-  await switcher.click();
-  const projDialog = page.getByRole("dialog", { name: "Switch project" });
-  await expect(projDialog).toBeVisible();
-  await expect(projDialog.getByRole("button", { name: "New project" })).toBeVisible();
-  await expect(projDialog.getByRole("button", { name: "Clone repository" })).toBeVisible();
-  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("project-switcher")).toHaveCount(0);
 
   // Gallery title & title options centered inside .main
   const galleryCenters = await page.evaluate(() => {

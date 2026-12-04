@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const HELPER_SCRIPT: &str = r#"
-import dbus, json, os, shutil, subprocess, sys, time, urllib.parse
+import dbus, json, os, shutil, subprocess, sys, time
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -45,32 +45,81 @@ def ensure_portal():
     sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
     ss = dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')
 
-def take_portal_screenshot():
-    if ss is None:
-        ensure_portal()
-    loop = GLib.MainLoop()
-    holder = {}
-    def on_resp(response, results):
-        holder['code'] = int(response)
-        holder['uri'] = str(results.get('uri', ''))
-        loop.quit()
-    req_path = ss.Screenshot('', {'interactive': dbus.Boolean(False), 'modal': dbus.Boolean(False)})
-    sig = bus.add_signal_receiver(
-        on_resp,
-        signal_name='Response',
-        dbus_interface='org.freedesktop.portal.Request',
-        path=req_path,
+def open_pipewire_fd(session_path):
+    """Borrow the already-approved screencast node. One frame, no shutter, no flash."""
+    from gi.repository import Gio, GLib
+    gbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    variant, fd_list = gbus.call_with_unix_fd_list_sync(
+        'org.freedesktop.portal.Desktop',
+        '/org/freedesktop/portal/desktop',
+        'org.freedesktop.portal.ScreenCast',
+        'OpenPipeWireRemote',
+        GLib.Variant('(oa{sv})', (session_path, {})),
+        GLib.VariantType.new('(h)'),
+        Gio.DBusCallFlags.NONE,
+        -1,
+        None,
+        None,
     )
-    tid = GLib.timeout_add_seconds(6, loop.quit)
+    idx = variant.get_child_value(0).get_handle()
+    return fd_list.get(idx)
+
+def grab_pipewire_frame(fd, node_id, out_path):
+    from gi.repository import Gst
+    Gst.init(None)
+    pipeline = Gst.Pipeline.new('tm-silent-shot')
+    src = Gst.ElementFactory.make('pipewiresrc', 'src')
+    conv = Gst.ElementFactory.make('videoconvert', 'conv')
+    enc = Gst.ElementFactory.make('pngenc', 'enc')
+    sink = Gst.ElementFactory.make('filesink', 'sink')
+    if not all((src, conv, enc, sink)):
+        return False
+    src.set_property('fd', int(fd))
+    src.set_property('path', str(int(node_id)))
+    src.set_property('num-buffers', 1)
+    sink.set_property('location', out_path)
+    for el in (src, conv, enc, sink):
+        pipeline.add(el)
+    if not (src.link(conv) and conv.link(enc) and enc.link(sink)):
+        pipeline.set_state(Gst.State.NULL)
+        return False
+    pipeline.set_state(Gst.State.PLAYING)
+    bus_g = pipeline.get_bus()
+    msg = bus_g.timed_pop_filtered(8 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    pipeline.set_state(Gst.State.NULL)
+    return bool(msg and msg.type == Gst.MessageType.EOS and os.path.isfile(out_path) and os.path.getsize(out_path) > 64)
+
+def take_portal_screenshot():
+    # org.freedesktop.portal.Screenshot on GNOME calls gnome-shell with flash=true,
+    # which paints a white blink and plays the camera shutter. Never use it.
+    # Frames come from the screencast the user already approved for cursor control.
+    global session_handle, stream_id
+    if session_handle is None or stream_id is None:
+        if load_token():
+            res = connect()
+            if not res.get('ok'):
+                return {'ok': False, 'error': res.get('error') or 'Wayland session is not connected'}
+        else:
+            return {
+                'ok': False,
+                'error': 'Refusing to screenshot: the GNOME portal flashes the screen and plays a shutter. Grant Wayland cursor access once; later frames are silent.',
+            }
+    out = f"/tmp/tm-silent-{os.getpid()}-{time.time_ns()}.png"
     try:
-        loop.run()
-    finally:
-        GLib.source_remove(tid)
-        sig.remove()
-    if holder.get('code') != 0 or not holder.get('uri'):
-        return {'ok': False, 'error': f"portal screenshot failed: {holder}"}
-    path = urllib.parse.unquote(urllib.parse.urlparse(holder['uri']).path)
-    return {'ok': True, 'path': path}
+        fd = open_pipewire_fd(str(session_handle))
+        if not grab_pipewire_frame(fd, stream_id, out):
+            try:
+                os.remove(out)
+            except Exception:
+                pass
+            return {'ok': False, 'error': 'silent screen grab failed'}
+        return {'ok': True, 'path': out}
+    except Exception as exc:
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+        return {'ok': False, 'error': f'silent screen grab failed: {exc}'}
 
 def get_active_window_rect(app_hint=''):
     """Query GNOME AT-SPI2 for the active (or matching app) top-level window geometry (~20ms)."""
@@ -688,8 +737,8 @@ pub fn is_connected() -> bool {
     status().connected
 }
 
-/// Capture a Wayland screenshot via the already-warm D-Bus `org.freedesktop.portal.Screenshot`
-/// connection (eliminates ~350ms Python + D-Bus cold start on every capture).
+/// Capture one Wayland frame from the approved screencast. Does not call the Screenshot
+/// portal, which on GNOME flashes the display and plays the shutter.
 pub fn capture_portal_screenshot() -> Result<Vec<u8>> {
     let resp = send_req(json!({ "cmd": "screenshot" }))?;
     if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {

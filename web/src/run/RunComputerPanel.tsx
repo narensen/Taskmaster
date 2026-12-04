@@ -90,7 +90,11 @@ export function RunComputerPanel({
   }, [active]);
 
   const virtualRunning = Boolean(caps?.virtual_desktop?.running);
-  const canCapture = virtualRunning || Boolean(caps?.enabled);
+  // Live polling captures on a timer. That is fine for the virtual display (nothing
+  // on the person's screen moves). Polling the host display is a screenshot every
+  // couple of seconds, with the desktop's flash and shutter. Host frames come from
+  // the agent's own captures, or from the refresh button.
+  const canCapture = virtualRunning;
 
   useEffect(() => {
     if (!live || !canCapture) return;

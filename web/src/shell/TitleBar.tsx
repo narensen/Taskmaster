@@ -43,6 +43,7 @@ export function TitleBar({
   onTerminal,
   onMenu,
   terminalOpen,
+  showGit = true,
   extra,
 }: {
   crumbs: Crumb[];
@@ -50,6 +51,7 @@ export function TitleBar({
   onTerminal: () => void;
   onMenu: () => void;
   terminalOpen: boolean;
+  showGit?: boolean;
   extra?: ReactNode;
 }) {
   const p = usePrefs();
@@ -84,7 +86,7 @@ export function TitleBar({
           })}
         </ol>
       </nav>
-      <GitChip />
+      {showGit && <GitChip />}
       <div className="tb-fill" {...drag} />
       <div className="tb-actions">
         {extra}

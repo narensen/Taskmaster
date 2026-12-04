@@ -1239,8 +1239,10 @@ async fn collect_snapshot(
         }
     }
 
-    // Capture screen preview only when active/enabled + upload only if frame hash changed
-    let allow_screen = comp_enabled || crate::virtual_desktop::active_virtual_display().is_some();
+    // A host frame only while a computer session is actually running, or the virtual
+    // desktop is up. Computer use merely being enabled must not snapshot the person's
+    // screen on the idle/active poll (that is the random shutter).
+    let allow_screen = comp_working || crate::virtual_desktop::active_virtual_display().is_some();
     let mut screen_upload: Option<(String, String, Vec<u8>)> = None;
     let mut next_hash = prev_screen_hash.map(str::to_string);
     if allow_screen {

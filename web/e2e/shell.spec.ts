@@ -15,6 +15,23 @@ test("the title bar shows the project, then where you are, on the app's own surf
   expect(bar).toBe(canvas);
 });
 
+test("gallery and computer omit project crumbs and git chip, while new run keeps them", async ({ open, page }) => {
+  await open("/");
+  const crumbs = page.getByRole("navigation", { name: "Where you are" });
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Gallery");
+  await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
+  await expect(page.getByTestId("git-chip")).toHaveCount(0);
+
+  await open("/computer");
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Computer");
+  await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
+  await expect(page.getByTestId("git-chip")).toHaveCount(0);
+
+  await open("/runs/new");
+  await expect(crumbs.getByRole("link", { name: "project" })).toBeVisible();
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("New run");
+});
+
 test("a fresh install chooses no provider and asks for each role", async ({ open, page, daemon }) => {
   const settings = await (await fetch(`${daemon.url}/api/settings`, { headers: { authorization: `Bearer ${daemon.token}` } })).json();
   expect(settings.roles).toEqual({});

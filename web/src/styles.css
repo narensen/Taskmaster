@@ -14373,3 +14373,45 @@ a.flow-top-perm:hover {
 .no-motion .settings-search-pop {
   animation: none;
 }
+
+/* Sidebar alignment, spacing & flex sizing fixes */
+.side-brand {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 8px 6px;
+}
+.side-search {
+  margin: 0;
+  padding: 0 0 2px;
+}
+.nav {
+  flex: none;
+  padding: 0 0 8px;
+}
+.nav a {
+  flex: none;
+}
+.nav-section-toggle {
+  min-height: 0;
+  height: auto;
+  box-shadow: none;
+}
+.runlist {
+  padding-top: 2px;
+}
+.runlist ul {
+  padding: 0 0 8px;
+}
+.runlist > .check {
+  margin: auto 0 0 8px;
+  padding: 8px 0 6px;
+}
+.runlist-empty {
+  padding: 10px 8px;
+}
+.usage-meter {
+  padding: 4px 0;
+}
+.side-foot {
+  flex: none;
+}

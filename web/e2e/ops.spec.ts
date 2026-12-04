@@ -1,4 +1,4 @@
-import { test, expect } from "./fixtures";
+import { test, expect, finishedRun } from "./fixtures";
 
 test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home imports issue URLs", async ({ open, page }) => {
   await open("/settings");
@@ -46,4 +46,117 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await bar.getByRole("button", { name: "Import", exact: true }).click();
   await expect(bar).toHaveCount(0);
   await expect(page.getByRole("textbox")).toContainText("Closes #42");
+
+  // 6. Computer Routines drawer schedules and persists a future task
+  await open("/computer");
+  await page.getByTestId("computer-routines-btn").click();
+  const routines = page.getByTestId("computer-routines-panel");
+  await expect(routines).toBeVisible();
+  await routines.getByPlaceholder("Title (optional)").fill("Afternoon follow-up");
+  await routines.getByPlaceholder(/What should Computer wake up/).fill("Check build logs and summarize");
+  await routines.getByTestId("computer-routine-submit").click();
+  await expect(routines).toContainText("Afternoon follow-up");
+
+  await page.reload();
+  await page.getByTestId("computer-routines-btn").click();
+  await expect(page.getByTestId("computer-routines-panel")).toContainText("Afternoon follow-up");
+
+  // 7. Dedicated /routines page edits routines & dedicated Computer Settings persist across /computer and /settings
+  await open("/routines");
+  await expect(page.getByTestId("routines-page")).toBeVisible();
+  await expect(page.getByTestId("computer-routines-panel")).toContainText("Afternoon follow-up");
+
+  await open("/computer");
+  await page.getByTestId("computer-settings-btn").click();
+  const compSettings = page.getByTestId("computer-settings-panel");
+  await expect(compSettings).toBeVisible();
+  await compSettings.locator("select").nth(4).selectOption("host");
+  await Promise.all([
+    page.waitForResponse((r) => r.url().includes("/api/computer/settings") && r.request().method() === "POST"),
+    compSettings.getByTestId("computer-settings-save").click(),
+  ]);
+
+  await open("/settings?tab=computer");
+  await expect(page.getByTestId("computer-settings-panel").locator("select").nth(4)).toHaveValue("host");
+
+  // 8. Top bar Usage and Notifications popovers open cleanly
+  await page.getByRole("banner").getByRole("button", { name: "Provider usage" }).click();
+  await expect(page.getByRole("dialog", { name: "Provider usage limits" })).toBeVisible();
+  await page.getByRole("banner").getByRole("button", { name: "Notifications" }).click();
+  await expect(page.getByRole("dialog", { name: "Notifications" })).toBeVisible();
+});
+
+test("Composer slash commands, Swarm board API, and queued note promotion work end-to-end", async ({ open, openFixture, daemon, page }) => {
+  // 1. Composer `/` triggers T3 Code parity slash commands and inserts prompt templates
+  await open("/runs/new");
+  const box = page.getByRole("textbox");
+  await box.click();
+  await page.keyboard.type("/swarm");
+  const swarmOpt = page.getByRole("option", { name: /\/swarm/ });
+  await expect(swarmOpt).toBeVisible();
+  await swarmOpt.click();
+  await expect(box).toContainText("Use `swarm`");
+
+  // 2. Swarm board + queued note promotion HTTP APIs and UI work against live daemon runs
+  if (daemon.fixture) {
+    const headers = { "content-type": "application/json", authorization: `Bearer ${daemon.fixture.token}` };
+    const runId = "ops-swarm-e2e";
+    await finishedRun(daemon.fixture, runId, "Check swarm board");
+
+    const titleRes = await page.request.post(`${daemon.fixture.url}/api/runs/${runId}/swarm`, {
+      headers,
+      data: { action: "title", title: "QA Swarm Board" },
+    });
+    expect(titleRes.ok()).toBeTruthy();
+
+    const postRes = await page.request.post(`${daemon.fixture.url}/api/runs/${runId}/swarm`, {
+      headers,
+      data: { action: "post", author: "master", message: "Worker slice ready" },
+    });
+    expect(postRes.ok()).toBeTruthy();
+
+    const boardRes = await page.request.get(`${daemon.fixture.url}/api/runs/${runId}/swarm`, { headers });
+    expect(boardRes.ok()).toBeTruthy();
+    const board = (await boardRes.json()) as { title?: string; posts: { message: string }[] };
+    expect(board.title).toBe("QA Swarm Board");
+    expect(board.posts.some((p) => p.message === "Worker slice ready")).toBeTruthy();
+
+    // Create an unapproved run paused at Plan phase so a queued note stays queued until promoted.
+    const promoId = "ops-promote-e2e";
+    await page.request.post(`${daemon.fixture.url}/api/runs`, {
+      headers,
+      data: {
+        id: promoId,
+        prompt: "Hold at plan for queue promotion check",
+        yes: false,
+        roles: { master: "grok", mid: "grok", worker: "grok", reviewer: "grok", verifier: "grok" },
+      },
+    });
+    for (let i = 0; i < 100; i++) {
+      const r = await page.request.get(`${daemon.fixture.url}/api/runs/${promoId}`, { headers });
+      const data = (await r.json()) as { phase: string };
+      if (data.phase === "plan" || data.phase === "done") break;
+      await page.waitForTimeout(50);
+    }
+
+    const addNoteRes = await page.request.post(`${daemon.fixture.url}/api/runs/${promoId}/notes`, {
+      headers,
+      data: { to: "master", text: "Promote me immediately", queued: true },
+    });
+    expect(addNoteRes.ok()).toBeTruthy();
+    const added = (await addNoteRes.json()) as { id: string; queued: boolean };
+    expect(added.queued).toBeTruthy();
+
+    await openFixture(`/runs/${promoId}`);
+    const queuedCard = page.getByTestId("queued-note");
+    await expect(queuedCard).toContainText("Promote me immediately");
+    await expect(queuedCard).toContainText("queued for next turn");
+
+    const [promoRes] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes(`/api/runs/${promoId}/notes/${added.id}/promote`) && r.request().method() === "POST"),
+      queuedCard.getByRole("button", { name: "Send now" }).click(),
+    ]);
+    expect(promoRes.ok()).toBeTruthy();
+    await expect(page.getByTestId("draft")).toContainText("Promote me immediately");
+  }
 });

@@ -379,14 +379,24 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
       } else {
         const cmds: Command[] = commands();
-        for (const c of cmds.filter((c) => c.label.toLowerCase().includes(q))) {
+        for (const c of cmds.filter(
+          (c) =>
+            c.id.toLowerCase().includes(q) ||
+            c.label.toLowerCase().includes(q) ||
+            (c.hint ?? "").toLowerCase().includes(q),
+        )) {
           list.push({
             id: `c:${c.id}`,
             label: c.label,
             group: c.group === "Go" ? "Command" : c.group,
             pick: () => {
-              clear();
-              c.run();
+              if (c.insertText) {
+                setPopup(null);
+                setText(c.insertText);
+              } else {
+                clear();
+                c.run();
+              }
             },
           });
         }

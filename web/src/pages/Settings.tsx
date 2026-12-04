@@ -4,6 +4,7 @@ import {
   Bell,
   Cpu,
   Keyboard,
+  Monitor,
   Palette,
   Plug,
   Search,
@@ -33,11 +34,12 @@ import {
   WebhookNotificationsSection,
 } from "../settings/OpsPanels";
 import { WebAccessSection } from "../settings/WebAccessSection";
+import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { Problem, Switch } from "../ui";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
-type TabId = "agents" | "connection" | "tools" | "operations" | "appearance" | "alerts" | "help";
+type TabId = "agents" | "computer" | "connection" | "tools" | "operations" | "appearance" | "alerts" | "help";
 
 interface TabDef {
   id: TabId;
@@ -66,6 +68,13 @@ const TABS: TabDef[] = [
       ["rsi", "True RSI"],
       ["telemetry", "Telemetry"],
     ],
+  },
+  {
+    id: "computer",
+    label: "Computer",
+    note: "Dedicated Computer models, desktop safety, presentations, and routines.",
+    icon: Monitor,
+    items: [["computer-settings", "Computer & Routines"]],
   },
   {
     id: "connection",
@@ -1574,6 +1583,19 @@ export function Settings() {
           {visited.has("agents") && (
             <div hidden={paneTab !== "agents"} className="settings-tab-pane">
               <AgentsTab daemon={daemon} onRefetchSettings={refetchSettings} />
+            </div>
+          )}
+          {visited.has("computer") && (
+            <div hidden={paneTab !== "computer"} className="settings-tab-pane">
+              <section id="computer-settings" className="settings-section" aria-labelledby="h-computer-settings">
+                <div className="settings-head">
+                  <h2 className="section-title" id="h-computer-settings">Computer &amp; Routines</h2>
+                  <p className="muted small">Configure dedicated models, safety confirmations, strict verification, and defaults separately from coding roles.</p>
+                </div>
+                <div className="settings-body">
+                  <ComputerSettingsPanel />
+                </div>
+              </section>
             </div>
           )}
           {visited.has("connection") && (

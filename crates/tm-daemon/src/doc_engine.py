@@ -179,7 +179,31 @@ def hex_to_rgb_tuple(h):
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
+def _blend_hex(hex_a, hex_b, weight_b):
+    r1, g1, b1 = hex_to_rgb_tuple(hex_a)
+    r2, g2, b2 = hex_to_rgb_tuple(hex_b)
+    w = max(0.0, min(1.0, float(weight_b)))
+    r = int(round(r1 * (1.0 - w) + r2 * w))
+    g = int(round(g1 * (1.0 - w) + g2 * w))
+    b = int(round(b1 * (1.0 - w) + b2 * w))
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _parse_json_spec(raw):
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.startswith("{") and s.endswith("}"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+    return raw
+
+
 def resolve_pptx_theme(theme_spec):
+    theme_spec = _parse_json_spec(theme_spec)
     if isinstance(theme_spec, str):
         base = dict(PPTX_THEMES.get(theme_spec.lower().strip(), PPTX_THEMES["midnight"]))
         return base
@@ -197,6 +221,7 @@ def resolve_pptx_theme(theme_spec):
 
 
 def resolve_docx_theme(theme_spec):
+    theme_spec = _parse_json_spec(theme_spec)
     if isinstance(theme_spec, str):
         return dict(DOCX_THEMES.get(theme_spec.lower().strip(), DOCX_THEMES["executive"]))
     if isinstance(theme_spec, dict):
@@ -236,10 +261,10 @@ def render_chart_png(chart_spec, theme, dark_mode=False, figsize=(6.8, 4.3)):
     palette = [
         theme["primary"],
         theme["accent"],
-        "#10B981",
-        "#F59E0B",
-        "#EC4899",
-        "#8B5CF6",
+        _blend_hex(theme["primary"], theme["accent"], 0.5),
+        _blend_hex(theme["primary"], theme["text"], 0.35),
+        _blend_hex(theme["accent"], theme["bg"], 0.30),
+        theme["muted"],
     ]
     text_col = theme["text"]
     muted_col = theme["muted"]
@@ -1007,14 +1032,8 @@ def cmd_create_pptx(args):
 
     total = len(slides_spec)
     for idx, s_spec in enumerate(slides_spec, start=1):
-        # Allow per-slide theme/palette overrides so every page can carry its own mood.
-        slide_theme = dict(theme)
-        if s_spec.get("theme"):
-            slide_theme = resolve_pptx_theme(s_spec["theme"])
-        for k in ("bg", "surface", "surface_alt", "border", "primary", "accent", "text", "muted", "on_primary"):
-            if s_spec.get(k):
-                slide_theme[k] = clean_hex(s_spec[k], slide_theme[k])
-        render_styled_slide(prs, s_spec, slide_theme, title, idx, total)
+        # Enforce strict deck-wide theme coherence: every slide carries the exact same theme colors.
+        render_styled_slide(prs, s_spec, theme, title, idx, total)
 
     prs.save(str(out_path))
     return {
@@ -1723,11 +1742,10 @@ def cmd_edit_pptx(args):
             log.append(f"add_slide_from_layout {lay.name}")
         elif kind == "add_styled_slide":
             slide_spec = op.get("slide") or op
-            theme = resolve_pptx_theme(op["theme"]) if op.get("theme") else matched_theme
             render_styled_slide(
                 prs,
                 slide_spec,
-                theme,
+                matched_theme,
                 str(args.get("title") or src_path.stem),
                 len(prs.slides) + 1,
                 len(prs.slides) + 1,
@@ -1895,6 +1913,224 @@ def cmd_edit_docx(args):
     }
 
 
+def _parse_page_range(spec, total_pages):
+    if not spec:
+        return list(range(total_pages))
+    pages = []
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a_s, b_s = part.split("-", 1)
+            a = max(1, int(a_s.strip()))
+            b = min(total_pages, int(b_s.strip()))
+            pages.extend(range(a - 1, b))
+        else:
+            p = int(part)
+            if 1 <= p <= total_pages:
+                pages.append(p - 1)
+    seen = set()
+    return [p for p in pages if not (p in seen or seen.add(p))]
+
+
+def _coerce_xlsx_cell(val):
+    if val is None or isinstance(val, (int, float, bool)):
+        return val
+    s = str(val)
+    if s.startswith("="):
+        return s
+    st = s.strip()
+    if st.startswith("'") and len(st) > 1:
+        return st[1:]
+    if re.fullmatch(r"-?\d+", st):
+        try:
+            return int(st)
+        except ValueError:
+            return s
+    if re.fullmatch(r"-?\d+\.\d+", st):
+        try:
+            return float(st)
+        except ValueError:
+            return s
+    return s
+
+
+def cmd_create_xlsx(args):
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+    from openpyxl.utils import get_column_letter
+
+    out_path = Path(args["output_path"])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    theme = resolve_docx_theme(args.get("theme") or "executive")
+    sheets = args.get("sheets") or []
+    if not sheets:
+        raise ValueError("`sheets` must be a non-empty array")
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+
+    hdr_fill = PatternFill("solid", fgColor=theme["primary"].lstrip("#"))
+    alt_fill = PatternFill("solid", fgColor=theme["surface"].lstrip("#"))
+    hdr_font = Font(name=theme["font"], size=11, bold=True, color="FFFFFF")
+    body_font = Font(name=theme["font"], size=10.5, color=theme["text"].lstrip("#"))
+    bold_font = Font(name=theme["font"], size=10.5, bold=True, color=theme["primary"].lstrip("#"))
+    thin = Side(style="thin", color=theme["border"].lstrip("#"))
+    cell_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    for s_idx, spec in enumerate(sheets):
+        raw_name = str(spec.get("name") or f"Sheet{s_idx + 1}")
+        safe_name = re.sub(r'[\\/*?:\[\]]', "_", raw_name)[:31] or f"Sheet{s_idx + 1}"
+        ws = wb.create_sheet(title=safe_name)
+        headers = [str(h) for h in (spec.get("headers") or [])]
+        rows = spec.get("rows") or []
+
+        start_row = 1
+        if headers:
+            for c_idx, h in enumerate(headers, start=1):
+                c = ws.cell(row=1, column=c_idx, value=h)
+                c.fill = hdr_fill
+                c.font = hdr_font
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                c.border = cell_border
+            ws.row_dimensions[1].height = 24
+            if spec.get("freeze_header", True):
+                ws.freeze_panes = "A2"
+            start_row = 2
+
+        for r_idx, row in enumerate(rows):
+            excel_row = start_row + r_idx
+            is_alt = (r_idx % 2 == 1)
+            for c_idx, raw_val in enumerate(row, start=1):
+                val = _coerce_xlsx_cell(raw_val)
+                c = ws.cell(row=excel_row, column=c_idx, value=val)
+                c.font = bold_font if (c_idx == 1 and isinstance(val, str) and val.lower().startswith("total")) else body_font
+                c.border = cell_border
+                if is_alt:
+                    c.fill = alt_fill
+                c.alignment = Alignment(
+                    horizontal=("right" if isinstance(val, (int, float)) else "left"),
+                    vertical="center",
+                )
+
+        max_cols = max([len(headers)] + [len(r) for r in rows] + [1])
+        for c_idx in range(1, max_cols + 1):
+            col_letter = get_column_letter(c_idx)
+            max_len = len(headers[c_idx - 1]) if c_idx - 1 < len(headers) else 6
+            for row in rows:
+                if c_idx - 1 < len(row) and row[c_idx - 1] is not None:
+                    s = str(row[c_idx - 1])
+                    if not s.startswith("="):
+                        max_len = max(max_len, len(s))
+            ws.column_dimensions[col_letter].width = min(44, max(11, max_len + 4))
+
+        chart_spec = spec.get("chart")
+        if chart_spec and rows and len(rows[0]) >= 2:
+            ctype = str(chart_spec.get("type") or "bar").lower().strip()
+            ch = PieChart() if ctype == "pie" else (LineChart() if ctype == "line" else BarChart())
+            ch.title = str(chart_spec.get("title") or spec.get("name") or "")
+            min_r = 1 if headers else start_row
+            max_r = start_row + len(rows) - 1
+            data_ref = Reference(ws, min_col=2, max_col=min(max_cols, 5), min_row=min_r, max_row=max_r)
+            cats_ref = Reference(ws, min_col=1, min_row=start_row, max_row=max_r)
+            ch.add_data(data_ref, titles_from_data=bool(headers))
+            ch.set_categories(cats_ref)
+            ch.width = 14
+            ch.height = 8
+            anchor = f"{get_column_letter(min(max_cols + 2, 12))}2"
+            ws.add_chart(ch, anchor)
+
+    wb.save(str(out_path))
+    return {
+        "ok": True,
+        "output_path": str(out_path),
+        "sheet_count": len(wb.sheetnames),
+        "sheets": wb.sheetnames,
+    }
+
+
+def cmd_pdf(args):
+    from pypdf import PdfReader, PdfWriter
+
+    action = str(args.get("action") or "summary").lower().strip()
+    if action == "merge":
+        paths = args.get("source_paths") or []
+        if not paths:
+            raise ValueError("`source_paths` required for pdf merge")
+        out_path = Path(args["output_path"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = PdfWriter()
+        for sp in paths:
+            reader = PdfReader(str(sp))
+            for pg in reader.pages:
+                writer.add_page(pg)
+        with open(out_path, "wb") as f:
+            writer.write(f)
+        return {"ok": True, "output_path": str(out_path), "page_count": len(writer.pages), "merged": len(paths)}
+
+    src = Path(args["source_path"])
+    reader = PdfReader(str(src))
+    total = len(reader.pages)
+    indices = _parse_page_range(args.get("page_range"), total)
+
+    if action == "split":
+        if not indices:
+            raise ValueError("`page_range` selected 0 pages")
+        out_path = Path(args["output_path"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = PdfWriter()
+        for idx in indices:
+            writer.add_page(reader.pages[idx])
+        with open(out_path, "wb") as f:
+            writer.write(f)
+        return {"ok": True, "output_path": str(out_path), "page_count": len(writer.pages), "source_pages": total}
+
+    max_chars = max(500, min(20000, int(args.get("max_chars") or 12000)))
+    pages_out = []
+    acc = 0
+    for idx in (indices[:15] if action == "summary" and not args.get("page_range") else indices):
+        txt = (reader.pages[idx].extract_text() or "").strip()
+        if acc + len(txt) > max_chars:
+            rem = max(0, max_chars - acc)
+            if rem > 0:
+                pages_out.append({"page": idx + 1, "text": txt[:rem] + "…", "truncated": True})
+            break
+        acc += len(txt)
+        pages_out.append({"page": idx + 1, "text": txt})
+
+    meta = {}
+    if reader.metadata:
+        for k, v in reader.metadata.items():
+            if v is not None:
+                meta[str(k).lstrip("/")] = str(v)[:160]
+    return {
+        "ok": True,
+        "path": str(src),
+        "page_count": total,
+        "metadata": meta,
+        "pages_read": len(pages_out),
+        "pages": pages_out,
+    }
+
+
+def cmd_audit_pptx_theme(args):
+    from pptx import Presentation
+
+    prs = Presentation(str(args["path"]))
+    bgs = []
+    for sl in prs.slides:
+        try:
+            rgb = str(sl.background.fill.fore_color.rgb)
+        except Exception:
+            rgb = "INHERIT"
+        bgs.append(rgb)
+    distinct = sorted(set(bgs))
+    coherent = len([c for c in distinct if c != "INHERIT"]) <= 1
+    return {"ok": True, "slide_count": len(prs.slides), "backgrounds": bgs, "distinct": distinct, "coherent": coherent}
+
+
 def main():
     if len(sys.argv) < 3:
         print(json.dumps({"ok": False, "error": "usage: doc_engine.py <command> <args_json_path>"}))
@@ -1907,9 +2143,12 @@ def main():
         handlers = {
             "create_pptx": cmd_create_pptx,
             "create_docx": cmd_create_docx,
+            "create_xlsx": cmd_create_xlsx,
+            "pdf": cmd_pdf,
             "inspect": cmd_inspect,
             "edit_pptx": cmd_edit_pptx,
             "edit_docx": cmd_edit_docx,
+            "audit_pptx_theme": cmd_audit_pptx_theme,
         }
         fn = handlers.get(cmd)
         if fn is None:

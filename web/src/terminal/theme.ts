@@ -1,6 +1,5 @@
-// xterm colours from the app's own tokens. Dark is graphite with a monochrome ANSI
-// palette: the eight colours are steps of grey, so a coloured prompt still reads as ink.
-// Light is paper and ink, with verdigris for the cursor and the selection.
+// xterm stays pitch black in both theme prefs. ANSI red, green, and yellow stay in the
+// status lanes. Blue, magenta, and cyan are ink steps so a prompt does not turn rainbow.
 
 import type { ITheme } from "@xterm/xterm";
 
@@ -10,56 +9,31 @@ function css(name: string, fallback: string): string {
 }
 
 export function terminalTheme(theme: "dark" | "light"): ITheme {
-  const bg = css("--term-bg", theme === "dark" ? "#09090a" : "#f6f3ec");
-  const ink = css("--ink", theme === "dark" ? "#ededf0" : "#1c1b18");
-  if (theme === "dark") {
-    return {
-      background: bg,
-      foreground: ink,
-      cursor: "#ededf0",
-      cursorAccent: bg,
-      selectionBackground: "#ffffff2e",
-      selectionInactiveBackground: "#ffffff18",
-      black: "#3a3a40",
-      red: "#d4d4da",
-      green: "#bdbdc4",
-      yellow: "#e4e4e8",
-      blue: "#a6a6ae",
-      magenta: "#cbcbd1",
-      cyan: "#b4b4bb",
-      white: "#dcdce2",
-      brightBlack: "#6a6a72",
-      brightRed: "#f2f2f5",
-      brightGreen: "#d8d8de",
-      brightYellow: "#ffffff",
-      brightBlue: "#c4c4cb",
-      brightMagenta: "#e6e6ea",
-      brightCyan: "#d0d0d6",
-      brightWhite: "#ffffff",
-    };
-  }
+  const bg = css("--term-bg", "#000000");
+  const ink = css("--ink", "#E6E6E6");
+  void theme;
   return {
     background: bg,
     foreground: ink,
-    cursor: css("--accent", "#0b6b62"),
+    cursor: ink,
     cursorAccent: bg,
-    selectionBackground: "#0b6b6233",
-    selectionInactiveBackground: "#0b6b621c",
-    black: "#1c1b18",
-    red: "#8a2a25",
-    green: "#2f5d3a",
-    yellow: "#6b5313",
-    blue: "#0b6b62",
-    magenta: "#5a4a5e",
-    cyan: "#24605a",
-    white: "#8a8478",
-    brightBlack: "#605b51",
-    brightRed: "#b3302b",
-    brightGreen: "#1e6c34",
-    brightYellow: "#7a590a",
-    brightBlue: "#0e7d72",
-    brightMagenta: "#6e5a72",
-    brightCyan: "#2f7a72",
-    brightWhite: "#3d3a34",
+    selectionBackground: "#2A2A2A",
+    selectionInactiveBackground: "#1A1A1A",
+    black: "#000000",
+    red: "#F87171",
+    green: "#16A34A",
+    yellow: "#D97706",
+    blue: "#E6E6E6",
+    magenta: "#B5B5B5",
+    cyan: "#A3A3A3",
+    white: "#E6E6E6",
+    brightBlack: "#5C5C5C",
+    brightRed: "#F87171",
+    brightGreen: "#16A34A",
+    brightYellow: "#D97706",
+    brightBlue: "#E6E6E6",
+    brightMagenta: "#E6E6E6",
+    brightCyan: "#B5B5B5",
+    brightWhite: "#E6E6E6",
   };
 }

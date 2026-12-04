@@ -26,12 +26,12 @@ bus = dbus.SessionBus()
 sender_token = bus.get_unique_name()[1:].replace('.', '_')
 rd = None
 sc = None
-ss = None
+_gst_inited = False
 
 TOKEN_PATH = os.environ.get('TM_WAYLAND_TOKEN_PATH', '')
 
 def ensure_portal():
-    global rd, sc, ss
+    global rd, sc
     try:
         bus.start_service_by_name('org.freedesktop.portal.Desktop')
     except Exception:
@@ -43,53 +43,191 @@ def ensure_portal():
     )
     rd = dbus.Interface(portal, 'org.freedesktop.portal.RemoteDesktop')
     sc = dbus.Interface(portal, 'org.freedesktop.portal.ScreenCast')
-    ss = dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')
 
 def open_pipewire_fd(session_path):
-    """Borrow the already-approved screencast node. One frame, no shutter, no flash."""
-    from gi.repository import Gio, GLib
-    gbus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-    variant, fd_list = gbus.call_with_unix_fd_list_sync(
-        'org.freedesktop.portal.Desktop',
-        '/org/freedesktop/portal/desktop',
-        'org.freedesktop.portal.ScreenCast',
-        'OpenPipeWireRemote',
-        GLib.Variant('(oa{sv})', (session_path, {})),
-        GLib.VariantType.new('(h)'),
-        Gio.DBusCallFlags.NONE,
-        -1,
-        None,
-        None,
+    """Borrow the already-approved screencast node on the same D-Bus connection.
+    Must use `bus` (the SessionBus that created `session_path`) — a separate Gio
+    bus connection has a different unique sender name and is rejected by the portal."""
+    ufd = sc.OpenPipeWireRemote(
+        dbus.ObjectPath(str(session_path)),
+        dbus.Dictionary({}, signature='sv'),
     )
-    idx = variant.get_child_value(0).get_handle()
-    return fd_list.get(idx)
+    return ufd.take()
+
+class PipeWireGrabber:
+    """Persistent GStreamer PipeWire appsink for ~2ms damage-driven silent screen grabs."""
+    def __init__(self):
+        self.pipeline = None
+        self.sink = None
+        self.session_path = None
+        self.node_id = None
+        self.last_sample = None
+
+    def stop(self):
+        self.last_sample = None
+        self.sink = None
+        if self.pipeline is not None:
+            try:
+                self.pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self.pipeline = None
+        self.session_path = None
+        self.node_id = None
+
+    def _ensure(self, sess_path, node_id):
+        from gi.repository import Gst
+        global _gst_inited
+        if not _gst_inited:
+            Gst.init(None)
+            _gst_inited = True
+        sess_s = str(sess_path)
+        nid = int(node_id)
+        if self.pipeline is not None and self.session_path == sess_s and self.node_id == nid:
+            bus_g = self.pipeline.get_bus()
+            if bus_g and bus_g.pop_filtered(Gst.MessageType.ERROR | Gst.MessageType.EOS):
+                self.stop()
+            else:
+                return False
+        self.stop()
+        fd = open_pipewire_fd(sess_path)
+        pipeline = Gst.Pipeline.new('tm-persistent-pw')
+        src = Gst.ElementFactory.make('pipewiresrc', 'src')
+        conv = Gst.ElementFactory.make('videoconvert', 'conv')
+        capsf = Gst.ElementFactory.make('capsfilter', 'capsf')
+        sink = Gst.ElementFactory.make('appsink', 'sink')
+        if not all((src, conv, capsf, sink)):
+            try:
+                os.close(int(fd))
+            except Exception:
+                pass
+            raise RuntimeError('missing GStreamer appsink elements')
+        capsf.set_property('caps', Gst.Caps.from_string('video/x-raw,format=BGRx'))
+        src.set_property('path', str(nid))
+        src.set_property('do-timestamp', True)
+        sink.set_property('emit-signals', False)
+        sink.set_property('sync', False)
+        sink.set_property('max-buffers', 1)
+        sink.set_property('drop', True)
+        sink.set_property('enable-last-sample', True)
+        for el in (src, conv, capsf, sink):
+            pipeline.add(el)
+        if not (src.link(conv) and conv.link(capsf) and capsf.link(sink)):
+            pipeline.set_state(Gst.State.NULL)
+            try:
+                os.close(int(fd))
+            except Exception:
+                pass
+            raise RuntimeError('failed to link persistent PipeWire pipeline')
+        src.set_property('fd', int(fd))
+        ret = pipeline.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            pipeline.set_state(Gst.State.NULL)
+            raise RuntimeError('pipewiresrc failed to enter PLAYING state')
+        self.pipeline = pipeline
+        self.sink = sink
+        self.session_path = sess_s
+        self.node_id = nid
+        first = sink.emit('try-pull-sample', 3 * Gst.SECOND)
+        if first is not None:
+            self.last_sample = first
+        return True
+
+    def grab(self, sess_path, node_id, out_path, fmt='ppm', wait_ms=0):
+        from gi.repository import Gst
+        from PIL import Image
+        was_new = self._ensure(sess_path, node_id)
+        pulled = None
+        for _ in range(4):
+            s = self.sink.emit('try-pull-sample', 0)
+            if s is None:
+                break
+            pulled = s
+        if pulled is None and not was_new and wait_ms > 0:
+            pulled = self.sink.emit('try-pull-sample', int(wait_ms) * Gst.MSECOND)
+        if pulled is not None:
+            self.last_sample = pulled
+        sample = pulled or self.last_sample or self.sink.get_property('last-sample')
+        if sample is None:
+            raise RuntimeError('no PipeWire sample available')
+        caps = sample.get_caps()
+        st = caps.get_structure(0) if caps else None
+        w = int(st.get_value('width')) if st else 0
+        h = int(st.get_value('height')) if st else 0
+        buf = sample.get_buffer()
+        if not buf or w <= 0 or h <= 0:
+            raise RuntimeError('invalid PipeWire sample buffer')
+        ok, mapinfo = buf.map(Gst.MapFlags.READ)
+        if not ok:
+            raise RuntimeError('failed to map PipeWire buffer')
+        try:
+            stride = max(w * 4, len(mapinfo.data) // h)
+            img = Image.frombuffer('RGB', (w, h), mapinfo.data, 'raw', 'BGRX', stride, 1)
+            if fmt == 'ppm':
+                img.save(out_path, format='PPM')
+            else:
+                img.save(out_path, format='PNG', compress_level=1)
+        finally:
+            buf.unmap(mapinfo)
+        return w, h
+
+_pw_grabber = PipeWireGrabber()
+_pw_action_ts = 0.0
 
 def grab_pipewire_frame(fd, node_id, out_path):
     from gi.repository import Gst
-    Gst.init(None)
+    global _gst_inited
+    if not _gst_inited:
+        Gst.init(None)
+        _gst_inited = True
     pipeline = Gst.Pipeline.new('tm-silent-shot')
     src = Gst.ElementFactory.make('pipewiresrc', 'src')
     conv = Gst.ElementFactory.make('videoconvert', 'conv')
     enc = Gst.ElementFactory.make('pngenc', 'enc')
     sink = Gst.ElementFactory.make('filesink', 'sink')
     if not all((src, conv, enc, sink)):
-        return False
-    src.set_property('fd', int(fd))
+        try:
+            os.close(int(fd))
+        except Exception:
+            pass
+        return False, 'missing GStreamer plugins (pipewiresrc/videoconvert/pngenc/filesink)'
     src.set_property('path', str(int(node_id)))
     src.set_property('num-buffers', 1)
+    try:
+        enc.set_property('compression-level', 1)
+    except Exception:
+        pass
     sink.set_property('location', out_path)
     for el in (src, conv, enc, sink):
         pipeline.add(el)
     if not (src.link(conv) and conv.link(enc) and enc.link(sink)):
         pipeline.set_state(Gst.State.NULL)
-        return False
-    pipeline.set_state(Gst.State.PLAYING)
+        try:
+            os.close(int(fd))
+        except Exception:
+            pass
+        return False, 'failed to link GStreamer pipeline'
+    # Hand ownership of fd to pipewiresrc (`pw_context_connect_fd` closes it on NULL).
+    src.set_property('fd', int(fd))
+    ret = pipeline.set_state(Gst.State.PLAYING)
+    if ret == Gst.StateChangeReturn.FAILURE:
+        pipeline.set_state(Gst.State.NULL)
+        return False, 'pipewiresrc failed to enter PLAYING state'
     bus_g = pipeline.get_bus()
-    msg = bus_g.timed_pop_filtered(8 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    msg = bus_g.timed_pop_filtered(5 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR)
+    err_detail = ''
+    if msg is None:
+        err_detail = 'timed out waiting for PipeWire frame'
+    elif msg.type == Gst.MessageType.ERROR:
+        err, _dbg = msg.parse_error()
+        err_detail = str(err)
     pipeline.set_state(Gst.State.NULL)
-    return bool(msg and msg.type == Gst.MessageType.EOS and os.path.isfile(out_path) and os.path.getsize(out_path) > 64)
+    ok = bool(msg and msg.type == Gst.MessageType.EOS and os.path.isfile(out_path) and os.path.getsize(out_path) > 64)
+    if not ok and not err_detail:
+        err_detail = 'empty PNG frame from PipeWire stream'
+    return ok, err_detail
 
-def take_portal_screenshot():
+def take_portal_screenshot(fmt='png', wait_ms=0):
     # org.freedesktop.portal.Screenshot on GNOME calls gnome-shell with flash=true,
     # which paints a white blink and plays the camera shutter. Never use it.
     # Frames come from the screencast the user already approved for cursor control.
@@ -104,39 +242,119 @@ def take_portal_screenshot():
                 'ok': False,
                 'error': 'Refusing to screenshot: the GNOME portal flashes the screen and plays a shutter. Grant Wayland cursor access once; later frames are silent.',
             }
-    out = f"/tmp/tm-silent-{os.getpid()}-{time.time_ns()}.png"
-    try:
-        fd = open_pipewire_fd(str(session_handle))
-        if not grab_pipewire_frame(fd, stream_id, out):
+    tmp_dir = '/dev/shm' if os.path.isdir('/dev/shm') else '/tmp'
+    use_ppm = fmt == 'ppm'
+    ext = 'ppm' if use_ppm else 'png'
+    out = f"{tmp_dir}/tm-silent-{os.getpid()}-{time.time_ns()}.{ext}"
+    recent_act = (time.time() - _pw_action_ts) < 0.35
+    eff_wait = int(wait_ms) if (recent_act and wait_ms > 0) else 0
+    last_err = 'silent screen grab failed'
+    for attempt in range(2):
+        try:
+            w, h = _pw_grabber.grab(session_handle, stream_id, out, fmt=('ppm' if use_ppm else 'png'), wait_ms=eff_wait)
+            return {'ok': True, 'path': out, 'format': ext, 'width': w, 'height': h}
+        except Exception:
+            _pw_grabber.stop()
+        # Fallback to single-shot PNG pipeline if persistent appsink / PIL failed.
+        png_out = out if ext == 'png' else f"{tmp_dir}/tm-silent-{os.getpid()}-{time.time_ns()}.png"
+        try:
+            fd = open_pipewire_fd(session_handle)
+            ok, detail = grab_pipewire_frame(fd, stream_id, png_out)
+            if ok:
+                return {'ok': True, 'path': png_out, 'format': 'png'}
+            last_err = f'silent screen grab failed: {detail}'
+        except Exception as exc:
+            last_err = f'silent screen grab failed: {exc}'
+        for p in (out, png_out):
             try:
-                os.remove(out)
+                if os.path.exists(p):
+                    os.remove(p)
             except Exception:
                 pass
-            return {'ok': False, 'error': 'silent screen grab failed'}
-        return {'ok': True, 'path': out}
-    except Exception as exc:
-        try:
-            os.remove(out)
-        except Exception:
-            pass
-        return {'ok': False, 'error': f'silent screen grab failed: {exc}'}
-
-def get_active_window_rect(app_hint=''):
-    """Query GNOME AT-SPI2 for the active (or matching app) top-level window geometry (~20ms)."""
-    try:
-        import gi
-        gi.require_version('Atspi', '2.0')
-        from gi.repository import Atspi
-        desk = Atspi.get_desktop(0)
-        hint = (app_hint or '').strip().lower()
-        fallback = None
-        for i in range(desk.get_child_count()):
-            app = desk.get_child_at_index(i)
-            aname = (app.get_name() or '').lower()
-            if aname in ('gnome-shell', 'taskmaster-desktop', 'update-notifier', 'ibus-extension-gtk3', 'gjs'):
+        if attempt == 0 and load_token():
+            session_handle = None
+            stream_id = None
+            res = connect()
+            if res.get('ok'):
                 continue
-            for j in range(min(4, app.get_child_count())):
+        break
+    return {'ok': False, 'error': last_err}
+
+_SKIP_ATSPI_APPS = frozenset((
+    'gnome-shell', 'taskmaster-desktop', 'update-notifier', 'ibus-extension-gtk3', 'gjs',
+))
+_TERMINAL_APPS = frozenset((
+    'gnome-terminal', 'gnome-terminal-server', 'kgx', 'kitty', 'alacritty', 'wezterm', 'tilix', 'konsole',
+))
+_scale_cache = {'ts': 0.0, 'scale': 1.0}
+
+def get_logical_scale():
+    """Return GNOME Mutter primary monitor logical scale (e.g. 1.0, 1.25, 1.5, 2.0), cached 5s."""
+    now = time.time()
+    if (now - _scale_cache['ts']) < 5.0:
+        return _scale_cache['scale']
+    scale = 1.0
+    try:
+        dc = bus.get_object('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig')
+        iface = dbus.Interface(dc, 'org.gnome.Mutter.DisplayConfig')
+        _serial, _monitors, logical_monitors, _props = iface.GetCurrentState()
+        for lm in logical_monitors:
+            if bool(lm[4]):
+                scale = max(0.5, float(lm[2]))
+                break
+        else:
+            if logical_monitors:
+                scale = max(0.5, float(logical_monitors[0][2]))
+    except Exception:
+        scale = 1.0
+    _scale_cache['ts'] = now
+    _scale_cache['scale'] = scale
+    return scale
+
+def _atspi_desktop():
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    return Atspi, Atspi.get_desktop(0)
+
+def _app_matches(hint, aname, wname):
+    if not hint:
+        return False
+    h = hint.strip().lower()
+    aliases = [h]
+    if h in ('chrome', 'google-chrome', 'chromium', 'browser'):
+        aliases.extend(['chrome', 'google chrome', 'chromium'])
+    elif h in ('vscode', 'vs code', 'code'):
+        aliases.extend(['code', 'visual studio code'])
+    elif h in ('files', 'nautilus'):
+        aliases.extend(['files', 'nautilus', 'org.gnome.nautilus'])
+    elif h in ('terminal', 'gnome-terminal'):
+        aliases.extend(['terminal', 'gnome-terminal', 'kgx'])
+    an = (aname or '').lower()
+    wn = (wname or '').lower()
+    return any(a in an or a in wn for a in aliases)
+
+def list_atspi_windows():
+    """Return visible top-level windows across Wayland & XWayland via AT-SPI2 (~20ms)."""
+    try:
+        Atspi, desk = _atspi_desktop()
+        full_w = stream_w or 1920
+        full_h = stream_h or 1080
+        out = []
+        n_apps = desk.get_child_count()
+        for i in range(n_apps):
+            app = desk.get_child_at_index(i)
+            if not app:
+                continue
+            aname = (app.get_name() or '').strip()
+            alow = aname.lower()
+            if alow in _SKIP_ATSPI_APPS:
+                continue
+            n_wins = min(6, app.get_child_count())
+            for j in range(n_wins):
                 win = app.get_child_at_index(j)
+                if not win:
+                    continue
                 comp = win.get_component_iface()
                 if not comp:
                     continue
@@ -144,15 +362,148 @@ def get_active_window_rect(app_hint=''):
                 if ext.width < 120 or ext.height < 120:
                     continue
                 states = [s.value_nick for s in win.get_state_set().get_states()]
-                info = (aname, win.get_name() or '', ext.x, ext.y, ext.width, ext.height)
-                if 'active' in states:
-                    return info
-                if hint and (hint in aname or hint in (win.get_name() or '').lower()):
-                    if fallback is None or (ext.width * ext.height > fallback[4] * fallback[5]):
-                        fallback = info
-        return fallback
+                title = (win.get_name() or '').strip()
+                rect_t = (alow, title, ext.x, ext.y, ext.width, ext.height)
+                out.append({
+                    'app': aname or alow,
+                    'title': title,
+                    'active': ('active' in states),
+                    'x': int(ext.x),
+                    'y': int(ext.y),
+                    'w': int(ext.width),
+                    'h': int(ext.height),
+                    'maximized': is_rect_maximized(rect_t, full_w, full_h),
+                    '_node': win,
+                })
+        return out
     except Exception:
-        return None
+        return []
+
+def get_active_window_rect(app_hint=''):
+    """Query GNOME AT-SPI2 for the active (or matching app) top-level window geometry (~20ms)."""
+    wins = list_atspi_windows()
+    fallback = None
+    for w in wins:
+        info = (w['app'].lower(), w['title'], w['x'], w['y'], w['w'], w['h'])
+        if w['active']:
+            return info
+        if app_hint and _app_matches(app_hint, w['app'], w['title']):
+            if fallback is None or (w['w'] * w['h'] > fallback[4] * fallback[5]):
+                fallback = info
+    return fallback
+
+def active_window_summary():
+    wins = list_atspi_windows()
+    if not wins:
+        return ''
+    active = next((w for w in wins if w['active']), None)
+    parts = []
+    if active:
+        mx = ' [maximized]' if active['maximized'] else ''
+        title = active['title'][:64]
+        parts.append(f"Active window: {active['app']} — \"{title}\"{mx}")
+    others = [
+        f"{w['app']}" + (f" ({w['title'][:28]})" if w['title'] else '')
+        for w in wins if not w['active']
+    ][:5]
+    if others:
+        parts.append('Open windows: ' + ', '.join(others))
+    return ' | '.join(parts)
+
+_INTERACTIVE_ROLES = frozenset((
+    'push button', 'toggle button', 'radio button', 'check box',
+    'menu item', 'check menu item', 'radio menu item', 'page tab',
+    'combo box', 'link', 'entry', 'text', 'password text',
+    'spin button', 'slider', 'switch', 'list item', 'tab',
+))
+
+def collect_atspi_ui_tree(app_hint='', limit=65):
+    """Walk the active (or matching) window's AT-SPI2 tree for interactive controls (~25-60ms)."""
+    wins = list_atspi_windows()
+    if not wins:
+        return None, []
+    target = None
+    if app_hint:
+        target = next((w for w in wins if w['active'] and _app_matches(app_hint, w['app'], w['title'])), None)
+        if target is None:
+            target = next((w for w in wins if _app_matches(app_hint, w['app'], w['title'])), None)
+    if target is None:
+        target = next((w for w in wins if w['active']), wins[0])
+    try:
+        Atspi, _ = _atspi_desktop()
+    except Exception:
+        return target, []
+    full_w = float(stream_w or 1920)
+    full_h = float(stream_h or 1080)
+    scale = get_logical_scale()
+    stack = [(target['_node'], 0)]
+    visited = 0
+    seen_coords = set()
+    items = []
+    while stack and visited < 450 and len(items) < limit:
+        node, depth = stack.pop()
+        if node is None:
+            continue
+        visited += 1
+        try:
+            role = (node.get_role_name() or '').lower()
+            name = (node.get_name() or '').strip()
+            if role in _INTERACTIVE_ROLES and (name or role in ('entry', 'text', 'password text', 'combo box')):
+                st_set = node.get_state_set()
+                states = [s.value_nick for s in st_set.get_states()] if st_set else []
+                if 'showing' in states or 'visible' in states:
+                    comp = node.get_component_iface()
+                    if comp:
+                        ext = comp.get_extents(Atspi.CoordType.SCREEN)
+                        if ext.width >= 6 and ext.height >= 6:
+                            px = int(round((ext.x + ext.width / 2.0) * scale))
+                            py = int(round((ext.y + ext.height / 2.0) * scale))
+                            if 0 <= px < int(full_w) and 0 <= py < int(full_h):
+                                key = (px // 10, py // 10, name[:20].lower())
+                                if key not in seen_coords:
+                                    seen_coords.add(key)
+                                    nx = max(0, min(999, int(round((px / full_w) * 1000.0))))
+                                    ny = max(0, min(999, int(round((py / full_h) * 1000.0))))
+                                    items.append({
+                                        'role': role,
+                                        'name': name[:60],
+                                        'px': px,
+                                        'py': py,
+                                        'nx': nx,
+                                        'ny': ny,
+                                        'focused': ('focused' in states),
+                                    })
+            if depth < 14:
+                n_ch = min(45, node.get_child_count())
+                for idx in range(n_ch - 1, -1, -1):
+                    ch = node.get_child_at_index(idx)
+                    if ch is not None:
+                        stack.append((ch, depth + 1))
+        except Exception:
+            continue
+    return target, items
+
+def find_atspi_element(query, app_hint=''):
+    q = (query or '').strip().lower()
+    if not q:
+        return []
+    _target, items = collect_atspi_ui_tree(app_hint=app_hint, limit=100)
+    hits = []
+    for it in items:
+        nm = it['name'].lower()
+        if not nm:
+            continue
+        if nm == q:
+            score = 0
+        elif nm.startswith(q):
+            score = 1
+        elif q in nm:
+            score = 2
+        else:
+            continue
+        hits.append((score, it))
+    hits.sort(key=lambda pair: (pair[0], pair[1]['ny'], pair[1]['nx']))
+    return [pair[1] for pair in hits]
 
 def is_rect_maximized(rect, full_w, full_h):
     if not rect or not full_w or not full_h:
@@ -176,18 +527,34 @@ def ensure_maximized(app_hint, full_w, full_h):
         return f'already maximized ({rect[4]}x{rect[5]})'
     # Not maximized (or geometry unknown): try Super+Up once, then verify via AT-SPI2.
     press_evdev_chord(['super', 'up'])
-    time.sleep(0.24)
+    time.sleep(0.20)
     rect2 = get_active_window_rect(app_hint)
     if rect2 is not None and is_rect_maximized(rect2, full_w, full_h):
         return f'maximized via Super+Up ({rect2[4]}x{rect2[5]})'
     # If tiling-assistant snapped to half-screen or missed, use GNOME's Alt+F10 maximize.
     if rect2 is not None:
         press_evdev_chord(['alt', 'f10'])
-        time.sleep(0.22)
+        time.sleep(0.18)
         rect3 = get_active_window_rect(app_hint)
         if rect3 is not None and is_rect_maximized(rect3, full_w, full_h):
             return f'maximized via Alt+F10 ({rect3[4]}x{rect3[5]})'
     return 'maximize attempted'
+
+def _set_clipboard_bg(cmd_args, data_bytes):
+    try:
+        p = subprocess.Popen(
+            cmd_args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        if p.stdin:
+            p.stdin.write(data_bytes)
+            p.stdin.close()
+        return True
+    except Exception:
+        return False
 
 def paste_via_clipboard(text):
     """Instant clipboard paste for long/Unicode/multiline text (0.06s vs 9.4s key-by-key)."""
@@ -207,31 +574,27 @@ def paste_via_clipboard(text):
     except Exception:
         prev = None
 
+    raw = text.encode('utf-8')
     copied = False
-    try:
-        if wl_copy:
-            p = subprocess.run([wl_copy], input=text.encode('utf-8'), timeout=0.6)
-            copied = (p.returncode == 0)
-        elif xclip:
-            p = subprocess.run([xclip, '-i', '-selection', 'clipboard'], input=text.encode('utf-8'), timeout=0.6)
-            copied = (p.returncode == 0)
-    except Exception:
-        copied = False
+    if wl_copy:
+        copied = _set_clipboard_bg([wl_copy], raw)
+    elif xclip:
+        copied = _set_clipboard_bg([xclip, '-i', '-selection', 'clipboard'], raw)
     if not copied:
         return False
 
-    time.sleep(0.025)
-    ok = press_evdev_chord(['ctrl', 'v'])
-    time.sleep(0.045)
-    # Restore user's previous clipboard in background best-effort.
+    time.sleep(0.035)
+    active = get_active_window_rect()
+    in_terminal = bool(active and active[0] in _TERMINAL_APPS)
+    chord = ['ctrl', 'shift', 'v'] if in_terminal else ['ctrl', 'v']
+    ok = press_evdev_chord(chord)
+    time.sleep(0.055)
+    # Restore user's previous clipboard in background best-effort without blocking.
     if prev is not None:
-        try:
-            if wl_copy:
-                subprocess.Popen([wl_copy], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).communicate(prev, timeout=0.3)
-            elif xclip:
-                subprocess.Popen([xclip, '-i', '-selection', 'clipboard'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).communicate(prev, timeout=0.3)
-        except Exception:
-            pass
+        if wl_copy:
+            _set_clipboard_bg([wl_copy], prev)
+        elif xclip:
+            _set_clipboard_bg([xclip, '-i', '-selection', 'clipboard'], prev)
     return ok
 
 def call_portal(fn, handle_token, *args, timeout_sec=60):
@@ -352,6 +715,7 @@ def connect():
     if new_tok:
         save_token(str(new_tok))
 
+    _pw_grabber.stop()
     streams = res.get('streams', [])
     if not streams:
         return {'ok': False, 'error': 'Remote Desktop started with no monitor stream.'}
@@ -476,9 +840,62 @@ def press_keysym(ks):
     rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(ks), dbus.UInt32(0))
 
 def handle(req):
+    global _pw_action_ts
     cmd = req.get('cmd')
     if cmd == 'screenshot':
-        return take_portal_screenshot()
+        fmt = str(req.get('format') or 'png').lower()
+        wait_ms = int(req.get('wait_ms') or 0)
+        return take_portal_screenshot(fmt=fmt, wait_ms=wait_ms)
+    if cmd == 'windows':
+        wins = list_atspi_windows()
+        if not wins:
+            return {'ok': True, 'result': 'No desktop windows detected via AT-SPI2.'}
+        lines = []
+        for w in wins:
+            tag = '[ACTIVE] ' if w['active'] else ''
+            mx = ' [maximized]' if w['maximized'] else ''
+            lines.append(f"{tag}{w['app']} — {w['title']} ({w['w']}x{w['h']}){mx}")
+        return {'ok': True, 'result': '\n'.join(lines)}
+    if cmd == 'active_window':
+        return {'ok': True, 'result': active_window_summary()}
+    if cmd == 'cursor_pos':
+        aw = active_window_summary()
+        suffix = f' | {aw}' if aw else ''
+        return {'ok': True, 'result': f'x:{int(cur_x)} y:{int(cur_y)} (Wayland){suffix}'}
+    if cmd == 'ui_tree':
+        app_hint = str(req.get('app', '') or req.get('title', '')).strip()
+        limit = max(10, min(100, int(req.get('limit', 65))))
+        target, items = collect_atspi_ui_tree(app_hint=app_hint, limit=limit)
+        if target is None:
+            return {'ok': False, 'error': 'No active desktop window accessible via AT-SPI2.'}
+        if not items:
+            return {
+                'ok': True,
+                'result': f"Window `{target['app']}` ({target['title'][:50]}) exposes no interactive AT-SPI2 subtree (e.g. Chromium without accessibility flag or canvas app); use `computer_screen` / `click_text`.",
+            }
+        lines = [f"UI controls for {target['app']} — \"{target['title'][:60]}\" (0–1000 normalized coords):"]
+        for it in items:
+            foc = ' [focused]' if it['focused'] else ''
+            lines.append(f"• [{it['role']}] \"{it['name']}\" ({it['nx']}, {it['ny']}){foc}")
+        return {'ok': True, 'result': '\n'.join(lines)}
+    if cmd == 'find_ui':
+        query = str(req.get('text', '')).strip()
+        app_hint = str(req.get('app', '')).strip()
+        hits = find_atspi_element(query, app_hint=app_hint)
+        return {'ok': True, 'matches': hits}
+    if cmd == 'inspect_point':
+        nx = float(req.get('nx', 500))
+        ny = float(req.get('ny', 500))
+        target, items = collect_atspi_ui_tree(limit=100)
+        best = None
+        best_dist = 1e9
+        for it in items:
+            d = ((it['nx'] - nx) ** 2 + (it['ny'] - ny) ** 2) ** 0.5
+            if d < best_dist and d <= 90.0:
+                best_dist = d
+                best = dict(it)
+                best['dist_norm'] = round(d, 1)
+        return {'ok': True, 'window': target, 'nearest': best}
     if cmd == 'status':
         return {
             'ok': True,
@@ -529,10 +946,15 @@ def handle(req):
         if req.get('x') is not None and req.get('y') is not None:
             tx, ty = scale_xy(req['x'], req['y'], sw, sh)
             snap_to(tx, ty)
-        dy = int(req.get('delta_y', 3))
-        steps = max(-20, min(20, dy))
-        rd.NotifyPointerAxisDiscrete(session_handle, {}, dbus.UInt32(0), dbus.Int32(steps))
-        return {'ok': True, 'result': f'scrolled {steps} via Wayland RemoteDesktop'}
+        dy = int(req.get('delta_y', 0 if req.get('delta_x') is not None else 3))
+        dx = int(req.get('delta_x', 0))
+        if dy != 0:
+            steps_y = max(-20, min(20, dy))
+            rd.NotifyPointerAxisDiscrete(session_handle, {}, dbus.UInt32(0), dbus.Int32(steps_y))
+        if dx != 0:
+            steps_x = max(-20, min(20, dx))
+            rd.NotifyPointerAxisDiscrete(session_handle, {}, dbus.UInt32(1), dbus.Int32(steps_x))
+        return {'ok': True, 'result': f'scrolled dy={dy} dx={dx} via Wayland RemoteDesktop'}
     if cmd == 'type':
         text = str(req.get('text', ''))
         needs_paste = len(text) > 16 or ('\n' in text) or any(ord(c) > 126 for c in text)
@@ -571,26 +993,48 @@ def handle(req):
             rd.NotifyKeyboardKeysym(session_handle, {}, dbus.Int32(m), dbus.UInt32(0))
             time.sleep(0.015)
         return {'ok': True, 'result': f'pressed {chord} via Wayland RemoteDesktop'}
-    if cmd == 'switch_app':
-        app = str(req.get('app', '')).strip()
-        if not app:
-            return {'ok': False, 'error': '`app` is required for switch_app'}
+    if cmd in ('switch_app', 'focus_window'):
+        target = str(req.get('app') or req.get('title') or '').strip()
+        if not target:
+            return {'ok': False, 'error': '`app` or `title` is required'}
         maximize = bool(req.get('maximize', True))
-        # Press Windows/Super key to open GNOME Activities Overview, type app name, press Enter.
+        full_w = sw or stream_w or 1920
+        full_h = sh or stream_h or 1080
+
+        # Fast-path: if the target app/window is already active, skip Super launcher (~30ms vs 2s!).
+        wins = list_atspi_windows()
+        already_active = next((w for w in wins if w['active'] and _app_matches(target, w['app'], w['title'])), None)
+        if already_active is not None:
+            max_note = ensure_maximized(target, full_w, full_h) if maximize else 'skipped'
+            return {
+                'ok': True,
+                'result': f"`{target}` is already active ({already_active['title'][:50]}; {max_note})",
+            }
+
+        query_map = {
+            'google-chrome': 'chrome',
+            'chromium-browser': 'chromium',
+            'vscode': 'code',
+            'vs code': 'code',
+            'nautilus': 'files',
+        }
+        search_q = query_map.get(target.lower(), target)
         press_evdev_chord(['super'])
-        time.sleep(0.28)
-        for ch in app:
+        time.sleep(0.24)
+        for ch in search_q:
             press_keysym(char_to_keysym(ch))
-            time.sleep(0.005)
-        time.sleep(0.22)
+            time.sleep(0.004)
+        time.sleep(0.18)
         press_evdev_chord(['return'])
-        time.sleep(0.58)
-        max_note = 'skipped'
-        if maximize:
-            full_w = sw or stream_w or 1920
-            full_h = sh or stream_h or 1080
-            max_note = ensure_maximized(app, full_w, full_h)
-        return {'ok': True, 'result': f'switched to `{app}` via Super launcher ({max_note})'}
+        deadline = time.time() + 1.8
+        time.sleep(0.22)
+        while time.time() < deadline:
+            cur_wins = list_atspi_windows()
+            if any(w['active'] and _app_matches(target, w['app'], w['title']) for w in cur_wins):
+                break
+            time.sleep(0.07)
+        max_note = ensure_maximized(target, full_w, full_h) if maximize else 'skipped'
+        return {'ok': True, 'result': f'switched to `{target}` via Super launcher ({max_note})'}
     return {'ok': False, 'error': f'unknown command `{cmd}`'}
 
 for line in sys.stdin:
@@ -600,6 +1044,8 @@ for line in sys.stdin:
     try:
         req = json.loads(line)
         resp = handle(req)
+        if req.get('cmd') in ('move', 'click', 'drag', 'scroll', 'type', 'press', 'switch_app', 'focus_window'):
+            _pw_action_ts = time.time()
     except Exception as e:
         resp = {'ok': False, 'error': str(e)}
     sys.stdout.write(json.dumps(resp) + '\n')
@@ -740,7 +1186,17 @@ pub fn is_connected() -> bool {
 /// Capture one Wayland frame from the approved screencast. Does not call the Screenshot
 /// portal, which on GNOME flashes the display and plays the shutter.
 pub fn capture_portal_screenshot() -> Result<Vec<u8>> {
-    let resp = send_req(json!({ "cmd": "screenshot" }))?;
+    capture_portal_frame_fmt("png", 65)
+}
+
+/// Capture raw P6 PPM bytes via persistent PipeWire `appsink` (~3–5ms in `/dev/shm` RAM,
+/// falling back to PNG bytes if `appsink` / PIL is unavailable).
+pub fn capture_portal_frame_raw() -> Result<Vec<u8>> {
+    capture_portal_frame_fmt("ppm", 65)
+}
+
+fn capture_portal_frame_fmt(fmt: &str, wait_ms: u64) -> Result<Vec<u8>> {
+    let resp = send_req(json!({ "cmd": "screenshot", "format": fmt, "wait_ms": wait_ms }))?;
     if !resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
         let msg = resp
             .get("error")
@@ -781,5 +1237,80 @@ pub fn execute(action: &str, args: &Value) -> Result<String> {
             .and_then(Value::as_str)
             .unwrap_or("Wayland RemoteDesktop action failed");
         bail!("{msg}")
+    }
+}
+
+/// Return one-line active + open windows summary via AT-SPI2 when Wayland helper is active.
+pub fn active_window_summary() -> Option<String> {
+    if !is_wayland() {
+        return None;
+    }
+    let has_running = HELPER.get_or_init(|| Mutex::new(None)).lock().unwrap().is_some();
+    if !has_running {
+        return None;
+    }
+    let resp = send_req(json!({ "cmd": "active_window" })).ok()?;
+    let txt = resp.get("result").and_then(Value::as_str)?.trim();
+    (!txt.is_empty()).then(|| txt.to_string())
+}
+
+/// Query tracked Wayland cursor position + active window summary from the live helper.
+pub fn cursor_pos() -> Result<String> {
+    let resp = send_req(json!({ "cmd": "cursor_pos" }))?;
+    if resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        Ok(resp
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("x:0 y:0 (Wayland)")
+            .to_string())
+    } else {
+        bail!("Wayland cursor position unavailable")
+    }
+}
+
+/// Search interactive AT-SPI2 UI elements in the active window matching `query`.
+pub fn find_ui_elements(query: &str, app_hint: Option<&str>) -> Result<Vec<Value>> {
+    let resp = send_req(json!({
+        "cmd": "find_ui",
+        "text": query,
+        "app": app_hint.unwrap_or(""),
+    }))?;
+    if resp.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        Ok(resp
+            .get("matches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Inspect the nearest AT-SPI2 UI node near normalized `(nx, ny)` coordinates (0..1000).
+pub fn inspect_at_point(nx: i64, ny: i64) -> Option<Value> {
+    if !is_wayland() {
+        return None;
+    }
+    let has_running = HELPER.get_or_init(|| Mutex::new(None)).lock().unwrap().is_some();
+    if !has_running {
+        return None;
+    }
+    send_req(json!({ "cmd": "inspect_point", "nx": nx, "ny": ny })).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HELPER_SCRIPT;
+
+    #[test]
+    fn wayland_helper_uses_same_dbus_connection_and_never_uses_screenshot_portal() {
+        assert!(HELPER_SCRIPT.contains("sc.OpenPipeWireRemote"));
+        assert!(!HELPER_SCRIPT.contains("Gio.bus_get_sync"));
+        assert!(!HELPER_SCRIPT.contains("iface.Screenshot"));
+        assert!(!HELPER_SCRIPT.contains("dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')"));
+        assert!(HELPER_SCRIPT.contains("collect_atspi_ui_tree"));
+        assert!(HELPER_SCRIPT.contains("compression-level"));
+        assert!(HELPER_SCRIPT.contains("PipeWireGrabber"));
+        assert!(HELPER_SCRIPT.contains("appsink"));
     }
 }

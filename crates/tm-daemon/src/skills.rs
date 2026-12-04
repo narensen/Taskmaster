@@ -527,6 +527,56 @@ pub fn asked_for(prompt: &str) -> Vec<String> {
     out
 }
 
+/// Match enabled/discovered skills whose name or description keywords clearly match `prompt`.
+pub fn auto_match_prompt(project: &Path, prompt: &str) -> Vec<String> {
+    let store = Store::new(default_root(), Arc::new(Web));
+    let skills = store.list(project);
+    let low = prompt.to_ascii_lowercase();
+    let mut matched = Vec::new();
+    for s in skills {
+        if !s.enabled {
+            continue;
+        }
+        let name_low = s.name.to_ascii_lowercase();
+        let name_words = name_low.replace('-', " ");
+        if low.contains(&name_low) || low.contains(&name_words) {
+            matched.push(s.name);
+        }
+    }
+    matched
+}
+
+/// Progressive-disclosure catalog of discovered workspace rules (`AGENTS.md`, `CLAUDE.md`)
+/// and local/global `SKILL.md` entries, staying compact while letting agents read skills on demand.
+pub fn prompt_catalog(project: &Path) -> String {
+    let mut out = String::new();
+    for rule_name in ["AGENTS.md", "CLAUDE.md"] {
+        let p = project.join(rule_name);
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let preview: String = trimmed.chars().take(1200).collect();
+                out.push_str(&format!("\n## Project rules (`{}`)\n{}\n", rule_name, preview));
+            }
+        }
+    }
+    let store = Store::new(default_root(), Arc::new(Web));
+    let skills: Vec<Skill> = store
+        .list(project)
+        .into_iter()
+        .filter(|s| s.enabled || s.place == "project")
+        .take(24)
+        .collect();
+    if !skills.is_empty() {
+        out.push_str("\n## Available Skills (read the matching SKILL.md if relevant to this task)\n");
+        for s in skills {
+            let desc: String = s.description.lines().next().unwrap_or("").chars().take(140).collect();
+            out.push_str(&format!("- **{}** (`{}`): {}\n", s.name, s.path, desc));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;

@@ -36,6 +36,156 @@ const MAX_ACTIVITY_PER_AGENT: usize = 40;
 const MAX_STEPS_PER_SESSION: usize = 80;
 const MAX_SPECIALISTS_PER_SESSION: usize = 4;
 
+fn computer_settings_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".taskmaster").join("computer-settings.json"))
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_virtual() -> String {
+    "virtual".into()
+}
+fn default_confirm_sensitive() -> String {
+    "confirm_sensitive".into()
+}
+fn default_chain_depth() -> u32 {
+    4
+}
+fn default_max_specs() -> usize {
+    MAX_SPECIALISTS_PER_SESSION
+}
+fn default_timeout_secs() -> u64 {
+    600
+}
+fn default_stall_secs() -> u64 {
+    75
+}
+fn default_settle_ms() -> u64 {
+    120
+}
+
+/// Dedicated settings for Computer Team & Routines, completely separate from coding worker roles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComputerSettings {
+    pub default_harness: String,
+    pub default_model: String,
+    pub specialist_harness: String,
+    pub specialist_model: String,
+    #[serde(default = "default_virtual")]
+    pub default_mode: String,
+    #[serde(default = "default_confirm_sensitive")]
+    pub approval_mode: String,
+    pub default_pptx_theme: String,
+    #[serde(default = "default_true")]
+    pub allow_self_scheduling: bool,
+    #[serde(default = "default_chain_depth")]
+    pub max_chain_depth: u32,
+    #[serde(default = "default_virtual")]
+    pub default_routine_mode: String,
+    #[serde(default = "default_true")]
+    pub routine_notifications: bool,
+    #[serde(default = "default_max_specs")]
+    pub max_specialists: usize,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_stall_secs")]
+    pub stall_secs: u64,
+    #[serde(default = "default_settle_ms")]
+    pub capture_settle_ms: u64,
+    #[serde(default = "default_true")]
+    pub strict_verification: bool,
+}
+
+impl Default for ComputerSettings {
+    fn default() -> Self {
+        Self {
+            default_harness: String::new(),
+            default_model: String::new(),
+            specialist_harness: String::new(),
+            specialist_model: String::new(),
+            default_mode: default_virtual(),
+            approval_mode: default_confirm_sensitive(),
+            default_pptx_theme: String::new(),
+            allow_self_scheduling: true,
+            max_chain_depth: default_chain_depth(),
+            default_routine_mode: default_virtual(),
+            routine_notifications: true,
+            max_specialists: default_max_specs(),
+            timeout_secs: default_timeout_secs(),
+            stall_secs: default_stall_secs(),
+            capture_settle_ms: default_settle_ms(),
+            strict_verification: true,
+        }
+    }
+}
+
+impl ComputerSettings {
+    pub fn sanitize(mut self) -> Self {
+        self.default_harness = self.default_harness.trim().to_string();
+        self.default_model = self.default_model.trim().to_string();
+        self.specialist_harness = self.specialist_harness.trim().to_string();
+        self.specialist_model = self.specialist_model.trim().to_string();
+        self.default_mode = match self.default_mode.trim().to_ascii_lowercase().as_str() {
+            "host" | "screen" => "host".into(),
+            _ => "virtual".into(),
+        };
+        self.approval_mode = match self.approval_mode.trim().to_ascii_lowercase().as_str() {
+            "confirm_all_external" | "strict" => "confirm_all_external".into(),
+            "autonomous" | "auto" => "autonomous".into(),
+            _ => "confirm_sensitive".into(),
+        };
+        self.default_pptx_theme = self.default_pptx_theme.trim().to_string();
+        self.default_routine_mode = match self.default_routine_mode.trim().to_ascii_lowercase().as_str() {
+            "host" | "screen" => "host".into(),
+            _ => "virtual".into(),
+        };
+        self.max_chain_depth = self.max_chain_depth.clamp(1, 8);
+        self.max_specialists = self.max_specialists.clamp(1, 6);
+        self.timeout_secs = self.timeout_secs.clamp(60, 1800);
+        self.stall_secs = self.stall_secs.clamp(20, 300);
+        self.capture_settle_ms = self.capture_settle_ms.clamp(0, 2000);
+        self
+    }
+}
+
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn load_computer_settings() -> ComputerSettings {
+    let Some(path) = computer_settings_path() else {
+        return ComputerSettings::default();
+    };
+    load_computer_settings_at(&path)
+}
+
+pub fn load_computer_settings_at(path: &std::path::Path) -> ComputerSettings {
+    let _g = SETTINGS_LOCK.lock().unwrap();
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<ComputerSettings>(&s).ok())
+        .map(ComputerSettings::sanitize)
+        .unwrap_or_default()
+}
+
+pub fn save_computer_settings(cfg: ComputerSettings) -> Result<ComputerSettings> {
+    let path = computer_settings_path().context("HOME is not set")?;
+    save_computer_settings_at(&path, cfg)
+}
+
+pub fn save_computer_settings_at(path: &std::path::Path, cfg: ComputerSettings) -> Result<ComputerSettings> {
+    let clean = cfg.sanitize();
+    let _g = SETTINGS_LOCK.lock().unwrap();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&clean)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(clean)
+}
+
 fn history_file_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join(".taskmaster").join("computer-history.json"))
@@ -170,6 +320,18 @@ pub struct ComputerSession {
     pub attachments: Vec<DocArtifact>,
     #[serde(default)]
     pub artifacts: Vec<DocArtifact>,
+    #[serde(default)]
+    pub chain_depth: u32,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,16 +501,41 @@ impl ComputerTeamManager {
             .collect()
     }
 
+    pub fn list_full(&self) -> Vec<ComputerSession> {
+        self.sessions.lock().unwrap().values().cloned().collect()
+    }
+
     pub fn get(&self, id: &str) -> Option<ComputerSession> {
         let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
         if let Some((b64, info)) = crate::computer_use::last_capture() {
+            let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
             s.latest_screen = Some(ScreenSnapshot {
-                mime: "image/png".into(),
+                mime: mime.into(),
                 data: b64,
                 info,
             });
         }
         Some(s)
+    }
+
+    pub fn session_statuses(&self) -> HashMap<String, String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.status.clone()))
+            .collect()
+    }
+
+    pub fn has_active_host_session(&self) -> bool {
+        if crate::virtual_desktop::active_virtual_display().is_some() {
+            return false;
+        }
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .any(|s| s.status == "running" || s.status == "needs_human")
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -433,6 +620,7 @@ impl ComputerTeamManager {
     pub fn resume_handoff(&self, id: &str, note: Option<String>) -> bool {
         let tx = self.handoffs.lock().unwrap().remove(id);
         crate::desktop_overlay::set_state("running", "");
+        crate::desktop_overlay::set_next_act("Resuming", "Continuing task…");
         self.update_session(id, |s| {
             if s.status == "needs_human" {
                 s.status = "running".into();
@@ -554,8 +742,13 @@ impl ComputerTeamManager {
             lines.push(format!("- Previous status: {}", prev.status));
             if !prev.steps.is_empty() {
                 lines.push("- Actions already performed on this computer:".into());
-                for st in prev.steps.iter().rev().take(12).rev() {
-                    lines.push(format!("  {}. [{}] {}: {}", st.seq, st.agent, st.tool, st.summary));
+                let mut prev_line = String::new();
+                for st in prev.steps.iter().rev().take(10).rev() {
+                    let cur = format!("  {}. [{}] {}: {}", st.seq, st.agent, st.tool, st.summary);
+                    if cur != prev_line {
+                        lines.push(cur.clone());
+                        prev_line = cur;
+                    }
                 }
             }
             if !prev.artifacts.is_empty() {
@@ -630,6 +823,32 @@ impl ComputerTeamManager {
         live: Arc<Live>,
         records: Records,
     ) -> Result<ComputerSession> {
+        self.start_with_options(
+            task,
+            harness_id,
+            model,
+            parent_session_id,
+            attachment_ids,
+            project,
+            live,
+            records,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_options(
+        self: &Arc<Self>,
+        task: String,
+        harness_id: String,
+        model: Option<String>,
+        parent_session_id: Option<String>,
+        attachment_ids: Vec<String>,
+        project: PathBuf,
+        live: Arc<Live>,
+        records: Records,
+        chain_depth: u32,
+    ) -> Result<ComputerSession> {
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
         let attachments: Vec<DocArtifact> = attachment_ids
@@ -666,6 +885,12 @@ impl ComputerTeamManager {
             verification: None,
             attachments: attachments.clone(),
             artifacts: Vec::new(),
+            chain_depth,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -703,10 +928,11 @@ impl ComputerTeamManager {
                 }
                 _ => {}
             });
+            crate::desktop_overlay::set_next_act("Starting", "Preparing next step…");
         }
         let join = tokio::spawn(async move {
             if let Err(err) = mgr
-                .drive_session(&run_id, task, history_ctx, attachments, harness, model, project, live, records)
+                .drive_session(&run_id, task, history_ctx, attachments, harness, model, project, live, records, chain_depth)
                 .await
             {
                 let msg = format!("{err:#}");
@@ -743,6 +969,7 @@ impl ComputerTeamManager {
         project: PathBuf,
         live: Arc<Live>,
         records: Records,
+        chain_depth: u32,
     ) -> Result<()> {
         let settings = Settings::load(&project).unwrap_or_default();
         let scratch = std::env::temp_dir().join(format!("tm-computer-{session_id}"));
@@ -795,24 +1022,66 @@ impl ComputerTeamManager {
         );
         let computer_tools = ComputerTools::new(settings.computer_use, live.clone());
         let browser_cdp_tools = BrowserCdpTools::new();
+        let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
+        let computer_access_tools = crate::computer_access::ComputerAccessTools::new(
+            settings.computer_use,
+            Arc::clone(&browser_cdp_tools),
+        );
         let doc_mgr = Arc::clone(self);
         let doc_sid = session_id.to_string();
         let doc_tools = DocTools::new(Some(Arc::new(move |art| {
             doc_mgr.attach_artifact(&doc_sid, art);
         })));
+        let comp_settings = load_computer_settings();
+        let spec_harness = if !comp_settings.specialist_harness.is_empty() {
+            tm_harness::harness(&comp_settings.specialist_harness).unwrap_or_else(|_| Arc::clone(&harness))
+        } else {
+            Arc::clone(&harness)
+        };
+        let spec_model = if !comp_settings.specialist_model.is_empty() {
+            Some(comp_settings.specialist_model.clone())
+        } else {
+            model.clone()
+        };
         let team_tools = Arc::new(TeamTools {
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
-            default_harness: harness.clone(),
-            default_model: model.clone(),
+            default_harness: spec_harness,
+            default_model: spec_model,
             cwd: scratch.clone(),
             mcp_url: mcp_url.clone(),
             worker_token: worker_token.clone(),
             next_idx: Arc::new(Mutex::new(1)),
             log_tracker: Arc::clone(&log_tracker),
+            live: Arc::clone(&live),
+            max_specialists: comp_settings.max_specialists,
+            timeout_secs: comp_settings.timeout_secs,
+            stall_secs: comp_settings.stall_secs,
         });
 
-        let extensions: Vec<Arc<dyn Extension>> = vec![web_tools, computer_tools, browser_cdp_tools, doc_tools, team_tools];
+        let schedule_tools = crate::scheduler::ScheduleTools::for_computer(
+            Arc::clone(self),
+            project.clone(),
+            live.clone(),
+            records.clone(),
+            harness.id().to_string(),
+            model.clone(),
+            session_id.to_string(),
+            chain_depth,
+        );
+        let mut extensions: Vec<Arc<dyn Extension>> = vec![
+            web_tools,
+            computer_tools,
+            browser_cdp_tools,
+            meet_tools,
+            computer_access_tools,
+            doc_tools,
+            schedule_tools,
+            team_tools,
+        ];
+        if project.join(".flow").is_dir() || project.join(".git").is_dir() {
+            extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
+        }
         mcp.extend(Arc::new(crate::code::Extensions(extensions)));
 
         let served = mcp.clone();
@@ -820,19 +1089,65 @@ impl ComputerTeamManager {
             let _ = axum::serve(listener, tm_dictionary::router(served)).await;
         });
 
+        let live_desktop_ctx = tokio::task::spawn_blocking(|| -> String {
+            let mut parts = Vec::new();
+            let clock = crate::scheduler::local_clock_now();
+            parts.push(format!("Current local time: {}", crate::scheduler::format_local_clock(&clock)));
+            if crate::virtual_desktop::active_virtual_display().is_none()
+                && let Some(win_summary) = crate::wayland_input::active_window_summary()
+                && !win_summary.trim().is_empty()
+            {
+                parts.push(win_summary);
+            }
+            if crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+                && let Ok(tabs) = crate::browser_cdp::list_page_targets(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+                && !tabs.is_empty()
+            {
+                let preview: Vec<String> = tabs
+                    .iter()
+                    .take(5)
+                    .map(|t| {
+                        let title: String = t.title.chars().take(48).collect();
+                        let url: String = t.url.chars().take(80).collect();
+                        format!("\"{title}\" ({url})")
+                    })
+                    .collect();
+                parts.push(format!("Open Chrome CDP tabs ({}): {}", tabs.len(), preview.join("; ")));
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nLIVE DESKTOP STATE RIGHT NOW (captured silently without screenshots):\n{}",
+                    parts.join("\n")
+                )
+            }
+        })
+        .await
+        .unwrap_or_default();
+
         let history_block = if history_ctx.trim().is_empty() {
             String::new()
         } else {
             format!("\n\n{history_ctx}")
         };
+        let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+        let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT);
+        let cdp_tools_note = "\
+                 **NATIVE CHROME CDP DOM TOOLS ENABLED (`browser_batch`, `browser_dom`, `browser_click`, `browser_fill`, `browser_eval`, `browser_tabs`, `browser_upload`, `browser_download`, `browser_extract`)**: \
+                 For ANY web app (LinkedIn, Gmail, YouTube, WhatsApp Web, GitHub, forms, search, shadow DOM, same-origin iframes), ALWAYS use CDP tools FIRST (~15ms per call, 100% DOM accuracy, works on React/contenteditable/Unicode/newlines with zero OCR misses!). Prefer `browser_batch` (chains up to 12 `open`/`navigate`/`switch`/`click`/`fill`/`press`/`scroll`/`wait` steps over ONE WebSocket connection and automatically returns the updated DOM at the end) or `dom_after: true` on `browser_click`/`browser_fill` instead of slow turn-by-turn single calls. Use `browser_extract(mode='markdown'|'tables'|'links'|'article')` to extract structured content without scrolling screenshots, `browser_upload(paths)` to attach local files straight into `<input type='file'>` (skipping OS file pickers!), and `browser_download` to capture downloads cleanly. Only use `computer_screen`/`computer_act` for non-browser OS apps or final visual proof.";
         let mode_block = if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
             format!(
                 "\n\nENVIRONMENT: You are running inside an isolated 1920x1080 Virtual Computer ({vdisp}), completely separate from the user's real laptop screen. \
-                 `open_url` and `switch_app` launch and control apps strictly inside this virtual desktop.\n\
-                 **NATIVE CHROME CDP DOM TOOLS ENABLED (`browser_dom`, `browser_click`, `browser_fill`, `browser_eval`, `browser_tabs`)**: \
-                 For ANY web app (LinkedIn, Gmail, YouTube, WhatsApp Web, GitHub, forms, search), ALWAYS use `browser_tabs` + `browser_dom` + `browser_fill` + `browser_click` FIRST (~15ms per call, 100% DOM accuracy, works on React/contenteditable/Unicode/newlines with zero OCR misses!). Only use `computer_screen`/`computer_act` for non-browser desktop apps or visual verification. Because `browser_click` and `browser_fill` do not capture screenshots automatically, ALWAYS finish with a fresh `browser_dom` or `computer_screen` after your final click/fill to inspect and confirm the result on screen."
+                 `open_url` and `switch_app` launch and control apps strictly inside this virtual desktop.\n{cdp_tools_note}"
+            )
+        } else if cdp_up {
+            format!(
+                "\n\nENVIRONMENT: Host Desktop mode with live Chrome CDP active on 127.0.0.1:{}.\n{cdp_tools_note}",
+                crate::virtual_desktop::VIRTUAL_CDP_PORT
             )
         } else {
+            let _ = has_virtual;
             String::new()
         };
         let attachments_block = if attachments.is_empty() {
@@ -847,44 +1162,89 @@ impl ComputerTeamManager {
             }
             lines.join("\n")
         };
+        let playbook_block = crate::computer_logs::format_relevant_playbooks(&task, &live_desktop_ctx);
+        let pptx_theme_rule = if comp_settings.default_pptx_theme.is_empty() {
+            "When building a `.pptx` without an uploaded template, check whether the user already requested a theme/palette/mood OR explicitly said `'your wish'` / `'you choose'` / `'surprise me'` / `'any theme'`. If NOT, **STOP first and call `request_human_intervention(category='clarification', reason='Which theme should I use for this presentation?', instructions='Pick one theme to apply consistently across every slide, choose Your wish, or describe custom colors.', options=['Midnight (Dark Slate & Indigo)', 'Editorial (Warm Cream & Terracotta)', 'Forest (Deep Emerald & Gold)', 'Minimal (Crisp White & Cobalt)', 'Corporate (Navy & Sky)', 'Your wish (Taskmaster chooses)'])`** before generating any slide!".to_string()
+        } else {
+            format!(
+                "Computer Settings configured default PPTX theme is `{}`. Unless the user explicitly requests a different theme, apply `{}` consistently across EVERY slide in the deck!",
+                comp_settings.default_pptx_theme, comp_settings.default_pptx_theme
+            )
+        };
+        let approval_policy_rule = match comp_settings.approval_mode.as_str() {
+            "confirm_all_external" => "\n             8. STRICT EXTERNAL CONFIRMATION POLICY: Computer Settings require `confirm_all_external`. ALWAYS call `request_human_intervention(category='confirmation', ...)` immediately before sending ANY message, email, post, form submission, file upload, or destructive file change.",
+            "autonomous" => "",
+            _ => "\n             8. SENSITIVE ACTION SAFETY: Always call `request_human_intervention(category='confirmation', ...)` before financial payments, account/security changes, bulk file moves/deletes, or irreversible public posts unless the user's request explicitly authorized sending that exact content.",
+        };
+        let sched_tool_doc = if comp_settings.allow_self_scheduling {
+            "               • `computer_schedule(action='schedule_once'|'create_routine'|'list'|'toggle'|'delete'|'run_now', name?, prompt?, when?, delay_secs?, schedule?, mode?, macro_name?, notify?, new_thread?, id?, enabled?)`: **SELF-SCHEDULING & RECURRING ROUTINES!** Schedule yourself for a future one-shot follow-up task (`when='20m'`, `'2h'`, `'tomorrow 09:00'`, `'17:30'`, or ISO datetime — wakes up automatically in the same thread!) OR create recurring routines (`schedule='morning'`, `'weekdays'`, `'hourly'`, `'every_15m'`, `'nightly'`, `'weekly'`, or 5-field cron).\n"
+        } else {
+            ""
+        };
+        let sched_rule = if comp_settings.allow_self_scheduling {
+            "\n             7. SELF-SCHEDULING, FUTURE FOLLOW-UPS & RECURRING ROUTINES: Whenever the user asks to perform, check, remind, follow up, or send something later in the future OR on a recurring schedule, use `computer_schedule` immediately (defaulting `mode='virtual'` for background reliability unless the user asks for their real screen `'host'`). ALSO, if an external process (deploy, download, email reply, render) will take >2 minutes to finish, NEVER block a live session polling `wait` — schedule yourself via `computer_schedule(action='schedule_once', when='5m'|'15m', name=..., prompt=...)` so you wake up automatically in the same thread to finish and notify the user!"
+        } else {
+            ""
+        };
+        let max_specs = comp_settings.max_specialists;
+        let skills_catalog = crate::skills::prompt_catalog(&project);
         let brief = format!(
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
-             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{attachments_block}\n\n\
+             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}\n\n\
              Available tools:\n\
-             - **Document & Presentation Studio (USE THESE FOR ALL PPTX / DOCX CREATION & EDITING — NEVER click LibreOffice GUI to make decks/docs!):**\n\
-               • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: **PREFERRED FOR ORIGINAL, HIGH-CRAFT DECKS & DOCS!** Runs your custom Python script in Taskmaster's pre-installed `doc-venv` (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`; fonts installed: `Lato`, `Liberation Serif`, `DejaVu Sans`) writing to `os.environ['OUTPUT_PATH']` (and reading optional `os.environ['SOURCE_PATH']` for uploaded templates). Automatically renders every slide/page via LibreOffice, displays an interactive slide/page preview + download card inline to the user, and returns a visual contact sheet so you can critique & polish your design!\n\
-               • `doc_create_pptx(title, theme, slides, filename?)`: fast declarative 16:9 PowerPoint builder (supports per-slide `theme` / `bg` / `accent` overrides so every page can still have its own visual mood!).\n\
+             - **Document & Presentation Studio (USE THESE FOR ALL PPTX / DOCX / XLSX / PDF WORK — NEVER click LibreOffice GUI to make decks/docs/sheets!):**\n\
+               • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: **PREFERRED FOR ORIGINAL, HIGH-CRAFT DECKS & DOCS!** Runs your custom Python script in Taskmaster's pre-installed `doc-venv` (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`; shared helper `from tm_theme import THEMES, resolve_theme, blend_hex`; fonts installed: `Lato`, `Liberation Serif`, `DejaVu Sans`) writing to `os.environ['OUTPUT_PATH']` (and reading optional `os.environ['SOURCE_PATH']` for uploaded templates) using ONE unified theme & color palette across EVERY slide! Automatically renders every slide/page via LibreOffice, displays an interactive slide/page preview + download card inline to the user, and returns a visual contact sheet so you can critique & polish your design!\n\
+               • `doc_create_pptx(title, theme, slides, filename?)`: fast declarative 16:9 PowerPoint builder enforcing ONE consistent `theme` across every slide.\n\
                • `doc_create_docx(title, theme, sections, subtitle?, kicker?, meta?, filename?)`: fast declarative executive Word doc builder.\n\
+               • `doc_create_xlsx(title, sheets, theme?, filename?)`: styled multi-sheet Excel (`.xlsx`) workbook builder with formulas (e.g. `=SUM(B2:B10)`), zebra shading, auto-fit columns, native charts (`bar`/`line`/`pie`), and inline LibreOffice preview.\n\
+               • `computer_pdf(action='summary'|'text'|'split'|'merge', path?|doc_id?, paths?, page_range?, filename?)`: fast native PDF metadata/text extraction, page-range splitting, and merging.\n\
                • `doc_inspect(doc_id? | path?)`: inspects any uploaded or local `.pptx`, `.docx`, `.pdf`, `.xlsx`, `.md`, or `.txt` to read exact slide/shape indices, styles, theme colors, tables, and text.\n\
                • `doc_edit_pptx` / `doc_edit_docx`: quick structured format-preserving edits on uploaded or existing files (or use `doc_build_script(doc_id=...)` for richer custom edits that still preserve the uploaded template's Slide Master & styles!).\n\
-             - `computer_screen`: capture the desktop screen overlaid with a **normalized 0–1000 coordinate grid** (`(0,0)` top-left, `(500,500)` center, `(999,999)` bottom-right) PLUS a `Visible UI elements` text map with exact `0–1000` click coordinates. Use SPARINGLY.\n\
+             - **Local Files, Point Inspection, Macros, Clipboard & System Tools (prefer over GUI file managers & full-screen retakes):**\n\
+               • `computer_files(action='list'|'search'|'read'|'move'|'copy'|'mkdir'|'zip'|'unzip'|'open', path?, dest?, query?)`: instant (~2ms) sandboxed file operations inside `~/Downloads`, `~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Videos`, and `/tmp`.\n\
+               • `computer_inspect_point(x, y, width?, height?)`: zoomed high-DPI crop + live AT-SPI2 widget inspection around normalized `(x, y)` without capturing a full-screen screenshot.\n\
+               • `computer_macro(action='save'|'run'|'list'|'delete', name?, kind='computer_act'|'browser_batch', steps?, vars?)`: save and replay repeatable multi-step workflows with `{{var}}` substitutions.\n\
+               • `computer_clipboard_history(action='read'|'write'|'history'|'sync', text?, direction?)`: scrubbed recent clipboard entries + instant Host <-> Virtual desktop clipboard sync.\n\
+               • `computer_system(action='status'|'mute'|'notify', muted?, title?, body?)`: live RAM, disk, audio sink, Wayland/CDP state, mute toggle, and desktop notifications.\n\
+              - **Live Video/Audio Meetings (`meet_*` tools — USE THESE whenever asked to join a Google Meet, Jitsi, or Zoom web call!):**\n\
+                • `meet_join(url, camera?, mute_mic?, captions?, record_audio?)`: boots isolated PipeWire virtual mic/speaker audio, opens the meeting in Virtual Chrome without leaking call sound to host speakers, turns camera off by default, joins, turns on live captions, and starts recording.\n\
+                • `meet_listen(wait_secs?, transcribe_audio?)`: gathers newly spoken captions, chat messages, call status, and optional raw audio STT.\n\
+                • `meet_speak(text, voice?, unmute?, remute?)`: speaks directly into the call via the virtual PipeWire microphone.\n\
+                • `meet_chat(action='send'|'read', message?)`: sends or reads messages in the in-call chat drawer.\n\
+                • `meet_leave(save_transcript?)`: hangs up cleanly, closes virtual audio bridges, and saves the Markdown transcript to `~/Documents/Taskmaster/meetings/`.\n\
+ {sched_tool_doc}             - `computer_screen`: capture the desktop screen overlaid with a **normalized 0–1000 coordinate grid** (`(0,0)` top-left, `(500,500)` center, `(999,999)` bottom-right) PLUS a `Visible UI elements` text map with exact `0–1000` click coordinates. Use SPARINGLY — never call just to orient when `LIVE DESKTOP STATE`, `ui_tree`, or `browser_dom` already gives the answer.\n\
              - `computer_act`: physically drive the desktop using **normalized 0–1000 coordinates** (automatically scaled to the real monitor pixels):\n\
-               • `switch_app(app, maximize=true, wait_after=0.8, capture_after=true)`: BEST WAY to focus/unminimize/open ANY app (e.g. `chrome`, `cursor`, `code`, `firefox`, `files`, `terminal`)! Presses the Windows/Super key, searches the app, focuses it cleanly, and maximizes it (`Super+Up`) so it is NEVER minimized or misaligned.\n\
+               • `ui_tree(filter?, max_elements?)`: **ZERO-SCREENSHOT semantic accessibility tree (~25ms)** of the active native desktop app/dialog (GTK, Files, LibreOffice, Settings, dialogs) with exact `0–1000` coords. Prefer before `computer_screen` on desktop UI!\n\
+               • `windows` / `focus_window(title)`: list and focus open windows by title without blind `Alt+Tab`.\n\
+               • `open_chrome_cdp(url?)`: on Host desktop when CDP tools aren't active yet and you need fast multi-step web automation, launches a clean CDP-enabled Chrome window (leaving user's personal Chrome profile untouched) so `browser_batch`/`browser_dom`/`browser_fill` work at ~15ms.\n\
+               • `switch_app(app, maximize=true, wait_after=0.8, capture_after=true)`: BEST WAY to focus/unminimize/open ANY app (e.g. `chrome`, `cursor`, `code`, `firefox`, `files`, `terminal`)! Fast-paths directly if already active, otherwise searches/launches and maximizes cleanly.\n\
                • `press(key)`: hardware OS keys & shortcuts (`Enter`/`Return`, `Esc`/`Escape`, `Ctrl+Enter`, `Tab`, `Super`/`Win`, `Alt+Tab`, `Super+Up`, `Super+d`, `Ctrl+l`, `Ctrl+t`, `Ctrl+w`, `Page_Down`).\n\
-               • `click_text(text, prefer?, near_x?, near_y?, wait_after?, capture_after?)`: EXACT OCR-grounded optical-center click on any visible button/link label (instant `<1ms` on cached frame, auto-refreshes stale frames!).\n\
-               • `click(x, y)` or `click(box=[left,top,right,bottom])` in **0–1000 normalized units**, `move`, `drag`, `type(text, press_enter?)`, `scroll(delta_y)`, `open_url(url)`, `batch(steps)`, `wait(seconds)`.\n\
+               • `click_text(text, prefer?, near_x?, near_y?, wait_after?, capture_after?)`: EXACT AT-SPI2 + OCR optical-center click on any visible button/link label (zero-screenshot when AT-SPI2 matches or cached frame is fresh!).\n\
+               • `click(x, y)` or `click(box=[left,top,right,bottom])` in **0–1000 normalized units**, `move`, `drag`, `type(text, press_enter?)`, `scroll(delta_y, delta_x?)`, `open_url(url)`, `batch(steps)` (up to **12 steps**), `wait(seconds, settled?)`, and `settle: true` with `wait_after` to return as soon as the screen visually stops changing.\n\\
              - `request_human_intervention(category, reason, instructions, options?)`: pause and ask the human cleanly whenever you need clarification, target confirmation (e.g. which contact/recipient to message, whether a video/file/chat is the right one, missing message content, ambiguous match), or human help (login/2FA/CAPTCHA/payment). Passing `options` gives the user one-click choice buttons plus a free-text reply.\n\
-             - `spawn_agent` / `spawn_agents`: delegate genuinely parallel independent subtasks (up to {MAX_SPECIALISTS_PER_SESSION}).\n\
+             - `spawn_agent` / `spawn_agents`: delegate genuinely parallel independent subtasks (up to {max_specs}).\n\
              - `web_search` / `web_fetch`: look up public URLs or info when needed.\n\n\
              Strict operating, execution & anti-lying verification rules:\n\
-             1. FOCUS / UNMINIMIZE FIRST: NEVER click blindly if the target app might be minimized, behind Taskmaster, or half-screen! Start by bringing the app cleanly to the foreground with `computer_act(action='switch_app', app='chrome', maximize=true, wait_after=0.8, capture_after=true)` or `open_url` + `press(key='Super+Up')`.\n\
+             1. ACT FIRST — ZERO WASTED SCREENSHOTS BEFORE ACTING: NEVER call `computer_screen` just to look around before opening an app or URL the user already named, or when `LIVE DESKTOP STATE` already shows what is open! Start directly with `browser_batch` (if CDP browser), `computer_act(action='switch_app', ...)` or `open_url`, or `batch([open_url, wait(1.5)], capture_after=true)`. Never set `capture_after: true` on every intermediate keystroke/click/wait — chain predictable sequences (up to 12 steps!) in ONE `batch` or `browser_batch` with only ONE `capture_after: true` (or `dom_after: true`) at the end!\n\
              2. COMPLETE UNAMBIGUOUS REQUESTS END-TO-END: When the target recipient/video/action is clear and unambiguous, finish the full workflow cleanly — including typing the message and sending/submitting.\n\
              3. ASK IMMEDIATELY WHEN CONFUSED OR AMBIGUOUS (NEVER GUESS!): Call `request_human_intervention` right away whenever you are uncertain about user intent or face multiple matches — for example:\n\
                 • Multiple people/chats/accounts match a name (`'Which Alex should I message?'` with `options` listing each contact).\n\
                 • Unsure whether the video, channel, link, file, or chat currently on screen is the exact right one (`category='confirm_target'`, e.g. `'Is this the right video?'` with `options=['Yes, play this one', 'No, pick another']`).\n\
                 • Unclear message wording, missing parameters, or irreversible external actions where confirmation avoids mistakes.\n\
                 • Login blockers: try saved browser autofill, cookies, or one-click SSO first; call `request_human_intervention` for 2FA/OTP/passkey, CAPTCHA, payment details, or blank un-prefilled passwords.\n\
-             4. INSTANT SPEED — USE `Enter`/`Esc`, RECALL SEEN BUTTONS, & BATCH: Every `computer_screen` or `capture_after: true` reply ALREADY includes a `Visible UI elements` text map with exact `0–1000` coordinates for every visible label! Read that map FIRST and click those exact coordinates (or `click_text`) — NEVER guess by eye, and DO NOT waste a turn calling `read_file` on the saved screenshot when the element is already in `Visible UI elements`. \n\
+             4. INSTANT SPEED — USE `Enter`/`Esc`, RECALL SEEN BUTTONS, & BATCH: Every `computer_screen` or `capture_after: true` reply ALREADY includes a `Visible UI elements` text map with exact `0–1000` coordinates for every visible label! Read that map FIRST and click those exact coordinates (or `click_text`) — NEVER guess by eye, NEVER take a second screenshot right after `capture_after: true`, and DO NOT waste a turn calling `read_file` on the saved screenshot when the element is already in `Visible UI elements`. \n\
                 • **Prefer keyboard (`Enter` & `Esc`) when faster:** After typing in a search box, URL bar, login form, or chat composer, pass `press_enter: true` on `type` (or `press('Enter')`, or `press('Ctrl+Enter')` if `Enter` adds a newline) to submit/send immediately instead of taking another screenshot to hunt for a Send/Search button! Use `press('Esc')` to instantly dismiss popups, modals, dropdowns, cookie banners, or overlays instead of hunting for a tiny `×` button.\n\
                 • **Recall already-seen button coordinates:** If you ALREADY saw where a button (e.g. `Send`, `Post`, `Search`, `Next`) sits in an earlier screenshot or `Visible UI elements` map and the page layout has not changed, reuse those exact `0–1000` coordinates directly (e.g. chain `[click(input), type('...'), click(send_x, send_y)]` or `[click(input), type('...', press_enter=true)]` in ONE `batch` with `capture_after: true`) — do NOT waste an extra screenshot just to re-locate a button you already know! For unlabeled icons you haven't seen yet, inspect the screenshot and pass `box: [left, top, right, bottom]`.\n\
-             5. STRICT ANTI-LYING & MANDATORY VISUAL PROOF: You are STRICTLY FORBIDDEN from claiming you sent a message, submitted a form, or completed a task unless you BOTH (a) executed the final action (`type(..., press_enter=true)` / `press('Enter')` / `click_text('Send')` / clicking the recalled Send button), AND (b) captured a post-action screenshot (`capture_after: true` or `computer_screen`) and VISUALLY CONFIRMED the completed result on screen (e.g. seeing your sent message inside the conversation history, NOT just in the draft input or inbox list). When examining multi-page docs/PDFs, scroll through every relevant page and cite concrete details you saw. If anything stopped you before completion, report honestly what is currently on screen and why — NEVER pretend it succeeded.\n\
-             6. BESPOKE 3-STEP FLOW FOR GREAT PRESENTATIONS & DOCUMENTS: Never recycle repetitive preset templates! Follow this creative flow for every PPTX or DOCX:\n\
-                (a) **Art Direction & Per-Page Rhythm:** Invent a fresh topic-specific visual identity (custom color palette, typography pairing using `Lato` & `Liberation Serif`, and **distinct per-slide visual themes/moods** — e.g. dramatic dark hero → crisp bright data/chart slide → tinted editorial split → custom visual diagram/timeline → high-contrast closing!).\n\
-                (b) **Code & Build with `doc_build_script`:** Write clean, custom Python (`python-pptx` / `python-docx` + `matplotlib`/`PIL` for crisp charts, custom vector-style graphics, diagrams, and clean grids with generous margins and `word_wrap = True`) saving to `os.environ['OUTPUT_PATH']`. When the user uploaded a `.pptx` or `.docx` template, ALWAYS call `doc_inspect` first, then load `os.environ['SOURCE_PATH']` in `doc_build_script` (or use `doc_edit_pptx`/`doc_edit_docx`) so the uploaded template's exact Slide Master, logos, fonts, and styles stay intact!\n\
-                (c) **Visual Critique & Polish:** Inspect the rendered slide/page contact sheet returned by `doc_build_script`. Check for clipped text, overlapping shapes, cramped margins, or bland slides — if anything isn't studio-grade, refine the script once and re-run before finishing. Always mention the saved path (`~/Documents/Taskmaster/...`) and note that the interactive preview & download card is ready above.{history_block}\n\n\
+             5. STRICT ANTI-LYING & MANDATORY VISUAL PROOF: You are STRICTLY FORBIDDEN from claiming you sent a message, submitted a form, or completed a task unless you BOTH (a) executed the final action (`type(..., press_enter=true)` / `press('Enter')` / `click_text('Send')` / `browser_batch` / `browser_fill` / `browser_click`), AND (b) confirmed the completed result via trailing `dom_after: true` / `browser_dom` or `capture_after: true` / `computer_screen` (seeing your sent message inside the conversation history or updated DOM, NOT just in the draft input). When examining multi-page docs/PDFs, scroll through every relevant page and cite concrete details you saw. If anything stopped you before completion, report honestly what is currently on screen and why — NEVER pretend it succeeded.\n\
+             6. STRICT THEME-COHERENT PRESENTATIONS & DOCUMENTS: Never mix conflicting slide themes or colors within one presentation! Follow this exact flow for every PPTX or DOCX:\n\
+                (a) **Theme Choice:** {pptx_theme_rule}\n\
+                (b) **One Unified Palette Across EVERY Slide:** Every single slide in the deck MUST use that exact same theme colors (`bg`, `surface`, `primary`, `accent`, `text`, `muted`) and typography (`Lato` & `Liberation Serif`). Vary the **slide layouts** (`hero`, `stats`, `cards`, `two_column`, `chart`, `table`, `timeline`, `quote`, `closing`), NEVER flip between dark/light slide backgrounds or swap accents mid-deck! In `doc_build_script`, define a single `THEME` constant dict at the top of the Python script and derive every slide background, shape, text, and Matplotlib chart strictly from `THEME`. When an uploaded template `.pptx`/`.docx` is attached, ALWAYS call `doc_inspect` first and reuse its exact Slide Master, fonts, logos, and colors via `os.environ['SOURCE_PATH']` or `doc_edit_pptx`.\n\
+                (c) **Visual Critique & Polish:** Inspect the rendered slide/page contact sheet returned by `doc_build_script` / `doc_create_pptx`. Verify that all slides share identical theme colors and zero text clips or overlaps — refine once if needed before finishing. Always mention the saved path (`~/Documents/Taskmaster/...`) and note that the interactive preview & download card is ready above.{sched_rule}{approval_policy_rule}{history_block}\n\n\
              User request:\n{task}"
         );
 
+        let turn_timeout = comp_settings.timeout_secs;
+        let turn_stall = comp_settings.stall_secs;
         let run_once = |chosen_model: Option<String>| {
             let brief_c = brief.clone();
             let scratch_c = scratch.clone();
@@ -894,6 +1254,8 @@ impl ComputerTeamManager {
             let mgr_stream = Arc::clone(self);
             let sid_stream = session_id.to_string();
             let tracker_stream = Arc::clone(&log_tracker);
+            let live_stream = Arc::clone(&live);
+            let harness_id_stream = harness_c.id().to_string();
             async move {
                 let worker_task = WorkerTask {
                     brief: brief_c,
@@ -905,8 +1267,8 @@ impl ComputerTeamManager {
                         url: mcp_url_c,
                         bearer_token: main_token_c,
                     }),
-                    timeout: Duration::from_secs(600),
-                    stall: Some(Duration::from_secs(75)),
+                    timeout: Duration::from_secs(turn_timeout),
+                    stall: Some(Duration::from_secs(turn_stall)),
                     read_only: true,
                     code_mode: false,
                     shell: None,
@@ -926,6 +1288,7 @@ impl ComputerTeamManager {
                     "main".to_string(),
                     "Main Agent".to_string(),
                     Arc::clone(&tracker_stream),
+                    Some((live_stream, harness_id_stream)),
                     rx,
                 );
 
@@ -968,15 +1331,24 @@ impl ComputerTeamManager {
         server_task.abort();
         let _ = std::fs::remove_dir_all(&scratch);
 
-        // Keep the session card thumbnail synced with the latest screen after fast CDP actions.
-        let needs_ui_screen_refresh = matches!(&run_res, Ok(s) if s.ok)
+        // Keep the Virtual Desktop card thumbnail synced with the latest screen after fast CDP actions.
+        let needs_ui_screen_refresh = crate::virtual_desktop::active_virtual_display().is_some()
+            && matches!(&run_res, Ok(s) if s.ok)
             && self
                 .get(session_id)
                 .map(|s| {
                     s.steps.iter().any(|st| {
                         matches!(
                             normalize_tool_name(&st.tool),
-                            "browser_click" | "browser_fill" | "browser_tabs" | "browser_dom"
+                            "browser_click"
+                                | "browser_fill"
+                                | "browser_batch"
+                                | "browser_tabs"
+                                | "browser_dom"
+                                | "browser_eval"
+                                | "browser_upload"
+                                | "browser_download"
+                                | "computer_macro"
                         )
                     })
                 })
@@ -985,8 +1357,19 @@ impl ComputerTeamManager {
             let _ = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now).await;
         }
 
+        type PlaybookLearnData = (String, bool, Vec<(String, String, bool)>);
+        let mut learned: Option<PlaybookLearnData> = None;
         match run_res {
             Ok(summary) => {
+                self.update_session(session_id, |s| {
+                    s.input_tokens = s.input_tokens.saturating_add(summary.usage.input);
+                    s.output_tokens = s.output_tokens.saturating_add(summary.usage.output);
+                    s.cache_read_tokens = s.cache_read_tokens.saturating_add(summary.usage.cache_read);
+                    s.cache_write_tokens = s.cache_write_tokens.saturating_add(summary.usage.cache_write);
+                    if let Some(cost) = summary.cost_usd {
+                        s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + cost);
+                    }
+                });
                 if let Some(limit) = reply::limit_of(&reply_text) {
                     let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
                     let sentence = reported.sentence();
@@ -1016,13 +1399,19 @@ impl ComputerTeamManager {
                             ver.verified,
                             ver.note
                         ));
-                        s.verification = Some(ver);
+                        s.verification = Some(ver.clone());
                         s.status = "done".into();
                         s.final_reply = trimmed.clone();
                         if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
                             main.status = "reported".into();
                             main.report = trimmed;
                         }
+                        let step_tuples = s
+                            .steps
+                            .iter()
+                            .map(|st| (st.tool.clone(), st.summary.clone(), st.ok))
+                            .collect();
+                        learned = Some((s.task.clone(), ver.verified, step_tuples));
                     });
                 } else {
                     let trimmed = reply_text.trim().to_string();
@@ -1051,6 +1440,12 @@ impl ComputerTeamManager {
                             main.status = "failed".into();
                             main.report = err_msg;
                         }
+                        let step_tuples = s
+                            .steps
+                            .iter()
+                            .map(|st| (st.tool.clone(), st.summary.clone(), st.ok))
+                            .collect();
+                        learned = Some((s.task.clone(), false, step_tuples));
                     });
                 }
             }
@@ -1076,6 +1471,9 @@ impl ComputerTeamManager {
                     }
                 });
             }
+        }
+        if let Some((ptask, pver, psteps)) = learned {
+            crate::computer_logs::learn_playbook_from_session(&ptask, pver, &psteps);
         }
         // Emit structured session log summary to the Computer Use logs collector.
         if let Some(snap) = self.get(session_id) {
@@ -1119,6 +1517,10 @@ struct TeamTools {
     worker_token: String,
     next_idx: Arc<Mutex<usize>>,
     log_tracker: Arc<Mutex<SessionLogTracker>>,
+    live: Arc<Live>,
+    max_specialists: usize,
+    timeout_secs: u64,
+    stall_secs: u64,
 }
 
 impl TeamTools {
@@ -1145,12 +1547,13 @@ impl TeamTools {
 
         let idx = {
             let mut n = self.next_idx.lock().unwrap();
-            if *n > MAX_SPECIALISTS_PER_SESSION {
+            let cap = self.max_specialists.clamp(1, 6);
+            if *n > cap {
                 return json!({
                     "ok": false,
                     "name": name,
                     "role": role,
-                    "error": format!("Specialist limit ({MAX_SPECIALISTS_PER_SESSION}) reached for this session. Stop spawning agents and synthesize your final reply to the user now."),
+                    "error": format!("Specialist limit ({cap}) reached for this session. Stop spawning agents and synthesize your final reply to the user now."),
                 });
             }
             let cur = *n;
@@ -1172,16 +1575,18 @@ impl TeamTools {
             });
         });
 
-        let cdp_hint = if crate::virtual_desktop::active_virtual_display().is_some() {
-            " For web pages in Virtual Chrome, prefer `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, and `browser_eval`, then finish with a fresh `browser_dom` or `computer_screen` to verify."
+        let cdp_hint = if crate::virtual_desktop::active_virtual_display().is_some()
+            || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+        {
+            " For web pages in Chrome, prefer `browser_batch` (chains up to 12 `open`/`navigate`/`click`/`fill`/`press`/`wait` steps in one call + returns DOM), `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_extract`, `browser_upload`, `browser_download`, and `browser_eval`."
         } else {
             ""
         };
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`), `request_human_intervention`, `web_search`, or `web_fetch`.{cdp_hint}\n\
+             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `web_search`, or `web_fetch`.{cdp_hint}\n\
              ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
-             When desktop interaction is part of your task, use the `0–1000` normalized coordinates from `Visible UI elements` or `computer_act(action='click_text', text='<exact button label>')` (with optional `prefer='right'` or `near_x`/`near_y`). Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and reuse already-seen button coordinates in a single `batch` instead of taking extra screenshots; capture one final `capture_after: true` screenshot to visually verify completion.\n\
+             When desktop interaction is part of your task, never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`, use `ui_tree` for fast zero-screenshot native UI inspection, use the `0–1000` normalized coordinates from `Visible UI elements` or `computer_act(action='click_text', text='<exact button label>')` (with optional `prefer='right'` or `near_x`/`near_y`). Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and chain intermediate steps in a single `batch` (up to 12) with `capture_after: true` only at the end.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
              Assigned task:\n{task_brief}"
         );
@@ -1196,8 +1601,8 @@ impl TeamTools {
                 url: self.mcp_url.clone(),
                 bearer_token: self.worker_token.clone(),
             }),
-            timeout: Duration::from_secs(600),
-            stall: Some(Duration::from_secs(60)),
+            timeout: Duration::from_secs(self.timeout_secs),
+            stall: Some(Duration::from_secs(self.stall_secs)),
             read_only: true,
             code_mode: false,
             shell: None,
@@ -1217,6 +1622,7 @@ impl TeamTools {
             agent_id.clone(),
             agent_id.clone(),
             Arc::clone(&self.log_tracker),
+            Some((Arc::clone(&self.live), harness.id().to_string())),
             rx,
         );
 
@@ -1224,6 +1630,17 @@ impl TeamTools {
         let (raw_report, denied_tools) = collector.await.unwrap_or_default();
         let report_text = raw_report.trim().to_string();
 
+        if let Ok(ref summary) = res {
+            self.manager.update_session(&self.session_id, |s| {
+                s.input_tokens = s.input_tokens.saturating_add(summary.usage.input);
+                s.output_tokens = s.output_tokens.saturating_add(summary.usage.output);
+                s.cache_read_tokens = s.cache_read_tokens.saturating_add(summary.usage.cache_read);
+                s.cache_write_tokens = s.cache_write_tokens.saturating_add(summary.usage.cache_write);
+                if let Some(cost) = summary.cost_usd {
+                    s.cost_usd = Some(s.cost_usd.unwrap_or(0.0) + cost);
+                }
+            });
+        }
         match res {
             Ok(summary) if summary.ok && !report_text.is_empty() && reply::limit_of(&report_text).is_none() => {
                 self.manager.update_session(&self.session_id, |s| {
@@ -1387,13 +1804,20 @@ impl Extension for TeamTools {
                         .collect()
                 })
                 .unwrap_or_default();
-            let agent_id = if grant.page == "main" { "main" } else { "worker" };
-            let agent_name = if grant.page == "main" { "Main Agent".to_string() } else { "Specialist Agent".to_string() };
+            let (agent_id, agent_name) = if grant.page == "main" {
+                ("main".to_string(), "Main Agent".to_string())
+            } else if let Some(sess) = self.manager.get(&self.session_id)
+                && let Some(active) = sess.agents.iter().rev().find(|a| a.id != "main" && a.status == "working")
+            {
+                (active.id.clone(), active.name.clone())
+            } else {
+                ("worker".to_string(), "Specialist Agent".to_string())
+            };
             let decision = self
                 .manager
                 .wait_for_human(
                     &self.session_id,
-                    agent_id,
+                    &agent_id,
                     HumanHandoffPrompt {
                         agent_name,
                         category,
@@ -1497,6 +1921,355 @@ fn normalize_tool_name(name: &str) -> &str {
         .unwrap_or(stripped)
 }
 
+fn clip_act_label(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in flat.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn short_url_host(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim());
+    clip_act_label(stripped, 36)
+}
+
+fn format_next_act(name: &str, input: &Value) -> String {
+    if let Some(summary) = input
+        .get("toolSummary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return clip_act_label(summary, 56);
+    }
+    let stripped = normalize_tool_name(name);
+    if stripped == "computer_screen" {
+        return if input.get("region").is_some() {
+            "Zoom into screen region".into()
+        } else {
+            "Capture desktop screen".into()
+        };
+    }
+    if stripped == "computer_act" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("act");
+        return match act {
+            "click" => {
+                let prefix = match input.get("button").and_then(Value::as_str) {
+                    Some("right") => "Right-click",
+                    Some("middle") => "Middle-click",
+                    _ if input.get("clicks").and_then(Value::as_u64) == Some(2) => "Double-click",
+                    _ => "Click",
+                };
+                if let (Some(x), Some(y)) = (input.get("x").and_then(Value::as_i64), input.get("y").and_then(Value::as_i64)) {
+                    format!("{prefix} ({x}, {y})")
+                } else {
+                    format!("{prefix} target")
+                }
+            }
+            "click_text" => {
+                let txt = input.get("text").and_then(Value::as_str).unwrap_or("element");
+                format!("Click \"{}\"", clip_act_label(txt, 32))
+            }
+            "find_text" => {
+                let txt = input.get("text").and_then(Value::as_str).unwrap_or("text");
+                format!("Find \"{}\"", clip_act_label(txt, 32))
+            }
+            "type" => {
+                let txt = input.get("text").and_then(Value::as_str).unwrap_or("");
+                let enter = if input
+                    .get("press_enter")
+                    .or_else(|| input.get("submit"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    " + Enter"
+                } else {
+                    ""
+                };
+                format!("Type \"{}\"{enter}", clip_act_label(txt, 26))
+            }
+            "press" => {
+                let key = input.get("key").and_then(Value::as_str).unwrap_or("key");
+                format!("Press {key}")
+            }
+            "switch_app" => {
+                let app = input.get("app").and_then(Value::as_str).unwrap_or("app");
+                format!("Switch to {app}")
+            }
+            "open_app" => {
+                let app = input.get("app").and_then(Value::as_str).unwrap_or("app");
+                format!("Open {app}")
+            }
+            "open_url" => {
+                let url = input.get("url").and_then(Value::as_str).unwrap_or("URL");
+                format!("Open {}", short_url_host(url))
+            }
+            "open_chrome_cdp" => {
+                if let Some(url) = input.get("url").and_then(Value::as_str) {
+                    format!("Open CDP Chrome: {}", short_url_host(url))
+                } else {
+                    "Open CDP Chrome".into()
+                }
+            }
+            "scroll" => {
+                let dy = input.get("delta_y").and_then(Value::as_i64).unwrap_or(3);
+                if dy >= 0 { "Scroll down".into() } else { "Scroll up".into() }
+            }
+            "drag" => "Drag on screen".into(),
+            "wait" => {
+                if input.get("settled").and_then(Value::as_bool) == Some(true) {
+                    "Wait for screen to settle".into()
+                } else {
+                    let secs = input.get("seconds").and_then(Value::as_f64).unwrap_or(2.0);
+                    format!("Wait {secs:.1}s")
+                }
+            }
+            "batch" => {
+                let steps = input.get("steps").and_then(Value::as_array);
+                let count = steps.map(|s| s.len()).unwrap_or(0);
+                let first = steps
+                    .and_then(|s| s.first())
+                    .map(|st| format_next_act("computer_act", st))
+                    .unwrap_or_else(|| "actions".into());
+                format!("Batch ({count}): {}", clip_act_label(&first, 36))
+            }
+            "focus_window" => {
+                let title = input.get("title").and_then(Value::as_str).unwrap_or("window");
+                format!("Focus \"{}\"", clip_act_label(title, 32))
+            }
+            "windows" => "List open windows".into(),
+            "ui_tree" => {
+                let flt = input.get("filter").and_then(Value::as_str).unwrap_or("").trim();
+                if flt.is_empty() {
+                    "Read UI accessibility tree".into()
+                } else {
+                    format!("Read UI tree \"{}\"", clip_act_label(flt, 28))
+                }
+            }
+            "cursor_pos" => "Check cursor position".into(),
+            "clipboard_read" => "Read clipboard".into(),
+            "clipboard_write" => "Copy to clipboard".into(),
+            _ => clip_act_label(&summarize_tool_call(name, input), 52),
+        };
+    }
+    if stripped == "browser_dom" {
+        let flt = input.get("filter").and_then(Value::as_str).unwrap_or("").trim();
+        return if flt.is_empty() {
+            "Inspect page DOM".into()
+        } else {
+            format!("Filter DOM \"{}\"", clip_act_label(flt, 32))
+        };
+    }
+    if stripped == "browser_click" {
+        let lbl = input
+            .get("text")
+            .or_else(|| input.get("selector"))
+            .and_then(Value::as_str)
+            .map(|s| format!("Click \"{}\"", clip_act_label(s, 34)))
+            .or_else(|| input.get("idx").and_then(Value::as_u64).map(|i| format!("Click element #{i}")));
+        return lbl.unwrap_or_else(|| "Click browser element".into());
+    }
+    if stripped == "browser_fill" {
+        let txt = input.get("text").and_then(Value::as_str).unwrap_or("");
+        let enter = if input.get("submit").or_else(|| input.get("press_enter")).and_then(Value::as_bool) == Some(true) {
+            " + Enter"
+        } else {
+            ""
+        };
+        return format!("Fill \"{}\"{enter}", clip_act_label(txt, 26));
+    }
+    if stripped == "browser_batch" {
+        let steps = input.get("steps").and_then(Value::as_array);
+        let count = steps.map(|s| s.len()).unwrap_or(0);
+        let first = steps
+            .and_then(|s| s.first())
+            .map(|st| {
+                let act = st.get("action").and_then(Value::as_str).unwrap_or("step");
+                match act {
+                    "open" | "navigate" => {
+                        let url = st.get("url").and_then(Value::as_str).unwrap_or("page");
+                        format!("{act} {}", short_url_host(url))
+                    }
+                    "fill" => {
+                        let txt = st.get("text").and_then(Value::as_str).unwrap_or("");
+                        format!("fill \"{}\"", clip_act_label(txt, 20))
+                    }
+                    "click" => {
+                        let lbl = st.get("text").or_else(|| st.get("selector")).and_then(Value::as_str);
+                        if let Some(l) = lbl {
+                            format!("click \"{}\"", clip_act_label(l, 22))
+                        } else if let Some(i) = st.get("idx").and_then(Value::as_u64) {
+                            format!("click #{i}")
+                        } else {
+                            "click".into()
+                        }
+                    }
+                    other => other.into(),
+                }
+            })
+            .unwrap_or_else(|| "steps".into());
+        return format!("Browser batch ({count}): {}", clip_act_label(&first, 32));
+    }
+    if stripped == "browser_tabs" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("list");
+        return match act {
+            "open" => format!("Open tab {}", short_url_host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+            "navigate" => format!("Go to {}", short_url_host(input.get("url").and_then(Value::as_str).unwrap_or(""))),
+            "switch" => "Switch Chrome tab".into(),
+            "close" => "Close Chrome tab".into(),
+            _ => "List Chrome tabs".into(),
+        };
+    }
+    if stripped == "browser_eval" {
+        return "Evaluate page script".into();
+    }
+    if stripped == "browser_upload" {
+        let first = input
+            .get("paths")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .or_else(|| input.get("path").and_then(Value::as_str))
+            .map(basename_or_full);
+        return match first {
+            Some(name) if !name.is_empty() => format!("Upload \"{}\"", clip_act_label(&name, 34)),
+            _ => "Upload file to page".into(),
+        };
+    }
+    if stripped == "browser_download" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("trigger");
+        return match act {
+            "list" => "List Downloads folder".into(),
+            "prepare" => "Set download directory".into(),
+            "wait" => "Wait for file download".into(),
+            _ => "Download file from page".into(),
+        };
+    }
+    if stripped == "browser_extract" {
+        let mode = input.get("mode").and_then(Value::as_str).unwrap_or("markdown");
+        return format!("Extract page {mode}");
+    }
+    if stripped == "doc_create_xlsx" {
+        let label = input
+            .get("filename")
+            .or_else(|| input.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or("spreadsheet");
+        return format!("Create Excel \"{}\"", clip_act_label(label, 32));
+    }
+    if stripped == "computer_pdf" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("summary");
+        let target = input
+            .get("path")
+            .or_else(|| input.get("filename"))
+            .or_else(|| input.get("doc_id"))
+            .and_then(Value::as_str)
+            .map(basename_or_full);
+        return match target {
+            Some(t) if !t.is_empty() => format!("PDF {act}: {}", clip_act_label(&t, 32)),
+            _ => format!("PDF {act}"),
+        };
+    }
+    if stripped == "computer_files" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("list");
+        let target = input
+            .get("path")
+            .or_else(|| input.get("dest"))
+            .or_else(|| input.get("query"))
+            .and_then(Value::as_str)
+            .map(basename_or_full);
+        return match target {
+            Some(t) if !t.is_empty() => format!("Files {act}: {}", clip_act_label(&t, 30)),
+            _ => format!("Files {act}"),
+        };
+    }
+    if stripped == "computer_inspect_point" {
+        let x = input.get("x").and_then(Value::as_i64).unwrap_or(0);
+        let y = input.get("y").and_then(Value::as_i64).unwrap_or(0);
+        return format!("Inspect point ({x}, {y})");
+    }
+    if stripped == "computer_macro" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("list");
+        if let Some(name) = input.get("name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return format!("Macro {act} \"{}\"", clip_act_label(name, 28));
+        }
+        return format!("Macro {act}");
+    }
+    if stripped == "computer_clipboard_history" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("read");
+        return format!("Clipboard {act}");
+    }
+    if stripped == "computer_system" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("status");
+        return format!("System {act}");
+    }
+    if stripped == "computer_schedule" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("list");
+        let label = input
+            .get("name")
+            .or_else(|| input.get("when"))
+            .or_else(|| input.get("schedule"))
+            .or_else(|| input.get("id"))
+            .and_then(Value::as_str);
+        return match (act, label) {
+            ("schedule_once", Some(n)) => format!("Schedule future \"{}\"", clip_act_label(n, 28)),
+            ("schedule_once", None) => "Schedule future task".into(),
+            ("create_routine", Some(n)) => format!("Create routine \"{}\"", clip_act_label(n, 28)),
+            ("create_routine", None) => "Create routine".into(),
+            ("run_now", Some(n)) => format!("Run routine {}", clip_act_label(n, 28)),
+            ("toggle", _) => {
+                if input.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    "Pause routine".into()
+                } else {
+                    "Enable routine".into()
+                }
+            }
+            ("delete", _) => "Delete routine".into(),
+            _ => "List routines".into(),
+        };
+    }
+    if stripped == "request_human_intervention" {
+        let reason = input.get("reason").and_then(Value::as_str).unwrap_or("your input");
+        return format!("Ask you: {}", clip_act_label(reason, 40));
+    }
+    if stripped == "spawn_agent" {
+        let agent = input.get("name").and_then(Value::as_str).unwrap_or("specialist");
+        return format!("Run {}", clip_act_label(agent, 36));
+    }
+    if stripped == "spawn_agents" {
+        let count = input.get("agents").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        return format!("Run {count} specialists");
+    }
+    if stripped == "invoke_subagent" {
+        let role = input
+            .get("Role")
+            .or_else(|| input.get("role"))
+            .or_else(|| input.get("TypeName"))
+            .and_then(Value::as_str)
+            .unwrap_or("subagent");
+        return format!("Run {}", clip_act_label(role, 40));
+    }
+    if stripped == "web_search" {
+        let q = input.get("query").and_then(Value::as_str).unwrap_or("web");
+        return format!("Search \"{}\"", clip_act_label(q, 34));
+    }
+    if stripped == "web_fetch" {
+        let url = input.get("url").and_then(Value::as_str).unwrap_or("page");
+        return format!("Fetch {}", short_url_host(url));
+    }
+    clip_act_label(&summarize_tool_call(name, input), 52)
+}
+
 fn summarize_tool_call(name: &str, input: &Value) -> String {
     let stripped = normalize_tool_name(name);
     if stripped == "computer_act" {
@@ -1540,7 +2313,13 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
     }
     if matches!(
         stripped,
-        "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx" | "doc_inspect"
+        "doc_build_script"
+            | "doc_create_pptx"
+            | "doc_create_docx"
+            | "doc_create_xlsx"
+            | "doc_edit_pptx"
+            | "doc_edit_docx"
+            | "doc_inspect"
     ) {
         let label = input
             .get("filename")
@@ -1552,27 +2331,130 @@ fn summarize_tool_call(name: &str, input: &Value) -> String {
             .unwrap_or_default();
         return format!("{stripped}{label}");
     }
+    if stripped == "computer_pdf" {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("summary");
+        let target = input
+            .get("path")
+            .or_else(|| input.get("filename"))
+            .or_else(|| input.get("doc_id"))
+            .and_then(Value::as_str)
+            .map(|s| format!(" \"{}\"", basename_or_full(s)))
+            .unwrap_or_default();
+        return format!("computer_pdf {act}{target}");
+    }
+    if stripped == "browser_batch" {
+        let steps = input.get("steps").and_then(Value::as_array);
+        let count = steps.map(|s| s.len()).unwrap_or(0);
+        let verbs: Vec<&str> = steps
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|st| st.get("action").and_then(Value::as_str))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let dom_tag = if input.get("dom_after").and_then(Value::as_bool) != Some(false)
+            || verbs.last().copied() == Some("dom")
+        {
+            " [+dom]"
+        } else {
+            ""
+        };
+        let has_send_click = steps
+            .map(|arr| {
+                arr.iter().any(|st| {
+                    st.get("action").and_then(Value::as_str) == Some("click")
+                        && st
+                            .get("text")
+                            .or_else(|| st.get("selector"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.to_ascii_lowercase().contains("send"))
+                })
+            })
+            .unwrap_or(false);
+        let send_tag = if has_send_click { " [send]" } else { "" };
+        return format!("browser_batch ({count}: {}){send_tag}{dom_tag}", verbs.join("->"));
+    }
     if matches!(
         stripped,
-        "browser_dom" | "browser_click" | "browser_fill" | "browser_eval" | "browser_tabs"
+        "browser_dom"
+            | "browser_click"
+            | "browser_fill"
+            | "browser_eval"
+            | "browser_tabs"
+            | "browser_upload"
+            | "browser_download"
+            | "browser_extract"
     ) {
         let detail = input
             .get("action")
+            .or_else(|| input.get("mode"))
             .or_else(|| input.get("url"))
             .or_else(|| input.get("label"))
             .or_else(|| input.get("text"))
             .or_else(|| input.get("selector"))
             .or_else(|| input.get("filter"))
+            .or_else(|| input.get("path"))
+            .or_else(|| {
+                input
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+            })
             .and_then(Value::as_str)
             .map(|s| {
-                let clip: String = s.chars().take(48).collect();
+                let clip: String = basename_or_full(s).chars().take(48).collect();
                 format!(" \"{clip}\"")
             })
             .or_else(|| input.get("idx").and_then(Value::as_u64).map(|i| format!(" #{i}")))
             .unwrap_or_default();
-        return format!("{stripped}{detail}");
+        let dom_tag = if input.get("dom_after").and_then(Value::as_bool) == Some(true) {
+            " [+dom]"
+        } else {
+            ""
+        };
+        return format!("{stripped}{detail}{dom_tag}");
+    }
+    if matches!(
+        stripped,
+        "computer_files" | "computer_macro" | "computer_clipboard_history" | "computer_system" | "computer_schedule"
+    ) {
+        let act = input.get("action").and_then(Value::as_str).unwrap_or("");
+        let target = input
+            .get("name")
+            .or_else(|| input.get("when"))
+            .or_else(|| input.get("schedule"))
+            .or_else(|| input.get("path"))
+            .or_else(|| input.get("dest"))
+            .or_else(|| input.get("query"))
+            .or_else(|| input.get("title"))
+            .or_else(|| input.get("id"))
+            .and_then(Value::as_str)
+            .map(|s| format!(" \"{}\"", basename_or_full(s).chars().take(40).collect::<String>()))
+            .unwrap_or_default();
+        if act.is_empty() {
+            return stripped.to_string();
+        }
+        return format!("{stripped} {act}{target}");
+    }
+    if stripped == "computer_inspect_point" {
+        let x = input.get("x").and_then(Value::as_i64).unwrap_or(0);
+        let y = input.get("y").and_then(Value::as_i64).unwrap_or(0);
+        return format!("computer_inspect_point ({x}, {y})");
     }
     stripped.to_string()
+}
+
+fn basename_or_full(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.contains("://") {
+        return short_url_host(trimmed);
+    }
+    std::path::Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
 }
 
 fn is_unknown_model_error(err: &anyhow::Error) -> bool {
@@ -1610,7 +2492,7 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
         }
         if matches!(
             tool,
-            "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_edit_pptx" | "doc_edit_docx"
+            "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_create_xlsx" | "doc_edit_pptx" | "doc_edit_docx"
         ) {
             action_count += 1;
             if st.ok {
@@ -1620,23 +2502,101 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             }
             continue;
         }
-        if matches!(tool, "browser_dom" | "browser_eval") {
+        if tool == "computer_pdf" {
+            action_count += 1;
+            if st.ok && (st.summary.starts_with("computer_pdf split") || st.summary.starts_with("computer_pdf merge")) {
+                mutating_actions += 1;
+                last_mut_idx = Some(idx);
+                last_screen_idx = Some(idx);
+            }
+            continue;
+        }
+        if tool == "computer_schedule" {
+            let mutating_sched = [
+                "computer_schedule schedule_once",
+                "computer_schedule create_routine",
+                "computer_schedule toggle",
+                "computer_schedule delete",
+                "computer_schedule run_now",
+            ]
+            .iter()
+            .any(|p| st.summary.starts_with(p));
+            if mutating_sched {
+                action_count += 1;
+                if st.ok {
+                    mutating_actions += 1;
+                    last_mut_idx = Some(idx);
+                    last_screen_idx = Some(idx);
+                    if st.summary.starts_with("computer_schedule schedule_once")
+                        || st.summary.starts_with("computer_schedule create_routine")
+                    {
+                        typed_or_sent = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(tool, "computer_files" | "computer_macro") {
+            let mutating_file = tool == "computer_files"
+                && [
+                    "computer_files move",
+                    "computer_files copy",
+                    "computer_files mkdir",
+                    "computer_files zip",
+                    "computer_files unzip",
+                ]
+                .iter()
+                .any(|p| st.summary.starts_with(p));
+            let running_macro = tool == "computer_macro" && st.summary.starts_with("computer_macro run");
+            if mutating_file || running_macro {
+                action_count += 1;
+                if st.ok {
+                    mutating_actions += 1;
+                    last_mut_idx = Some(idx);
+                    if mutating_file {
+                        last_screen_idx = Some(idx);
+                    }
+                }
+            }
+            continue;
+        }
+        if matches!(tool, "browser_dom" | "browser_eval" | "browser_extract" | "computer_inspect_point") {
             if st.ok {
                 last_screen_idx = Some(idx);
             }
             continue;
         }
-        if matches!(tool, "browser_click" | "browser_fill" | "browser_tabs") {
+        if matches!(
+            tool,
+            "browser_click" | "browser_fill" | "browser_tabs" | "browser_batch" | "browser_upload" | "browser_download"
+        ) {
             action_count += 1;
-            if tool != "browser_tabs" {
+            let low_sum = st.summary.to_ascii_lowercase();
+            let is_mut = match tool {
+                "browser_click" | "browser_fill" | "browser_upload" => true,
+                "browser_download" => !low_sum.contains("\"list\"") && !low_sum.contains("\"prepare\""),
+                "browser_batch" => ["click", "fill", "press", "key", "scroll"]
+                    .iter()
+                    .any(|v| low_sum.contains(v)),
+                _ => false,
+            };
+            if is_mut {
                 mutating_actions += 1;
                 last_mut_idx = Some(idx);
+                if tool == "browser_download" && st.ok {
+                    last_screen_idx = Some(idx);
+                }
             }
             if st.ok
                 && (tool == "browser_fill"
-                    || (tool == "browser_click" && st.summary.to_ascii_lowercase().contains("send")))
+                    || (tool == "browser_click" && low_sum.contains("send"))
+                    || (tool == "browser_batch"
+                        && (low_sum.contains("fill") || low_sum.contains("press") || low_sum.contains("send"))))
             {
                 typed_or_sent = true;
+            }
+            if st.ok && st.summary.contains("[+dom]") {
+                last_screen_idx = Some(idx);
             }
             continue;
         }
@@ -1673,6 +2633,22 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             typed_or_sent,
             post_action_screen,
             note: "Unverified: task asked to send/submit, but no typing or send action was executed.".into(),
+        };
+    }
+    let expects_tool_action = [
+        "open ", "click ", "create ", "make ", "build ", "schedule ", "download ", "upload ",
+        "move ", "copy ", "zip ", "extract ", "split ", "merge ",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw));
+    if load_computer_settings().strict_verification && expects_tool_action && steps.is_empty() {
+        return ComputerVerification {
+            verified: false,
+            action_count,
+            mutating_actions,
+            typed_or_sent,
+            post_action_screen,
+            note: "Unverified: task requested an action, but no computer, browser, document, or schedule tool was executed.".into(),
         };
     }
     if mutating_actions > 0 && !post_action_screen {
@@ -1756,7 +2732,7 @@ impl SessionLogTracker {
         }
     }
 
-    fn on_call(&mut self, id: String, agent: &str, raw_tool: &str, summary: String, input: Value) {
+    fn on_call(&mut self, id: String, agent: &str, raw_tool: &str, summary: String, input: Value) -> usize {
         self.total_steps += 1;
         let seq = self.total_steps;
         let tool = normalize_tool_name(raw_tool).to_string();
@@ -1774,7 +2750,10 @@ impl SessionLogTracker {
         {
             self.screen_count += 1;
         }
-        if tool == "computer_act" {
+        if tool == "computer_act"
+            || tool == "browser_batch"
+            || (tool == "computer_macro" && input.get("action").and_then(Value::as_str) == Some("run"))
+        {
             self.act_count += 1;
         } else if tool == "read_file" {
             self.read_file_count += 1;
@@ -1794,6 +2773,7 @@ impl SessionLogTracker {
                 denied_reason: None,
             },
         );
+        seq
     }
 
     fn on_permission_denied(&mut self, agent: &str, raw_tool: &str) -> Option<usize> {
@@ -1898,6 +2878,7 @@ fn spawn_agent_event_collector(
     activity_agent: String,
     step_agent: String,
     tracker_stream: Arc<std::sync::Mutex<SessionLogTracker>>,
+    usage_ctx: Option<(Arc<Live>, String)>,
     mut rx: mpsc::Receiver<HarnessEvent>,
 ) -> tokio::task::JoinHandle<(String, Vec<String>)> {
     tokio::spawn(async move {
@@ -1909,12 +2890,15 @@ fn spawn_agent_event_collector(
                     text.push_str(&chunk);
                 }
                 HarnessEvent::ToolCall { id, name, input } => {
+                    let next_act = format_next_act(&name, &input);
                     let summary = summarize_tool_call(&name, &input);
                     mgr_stream.push_activity(&sid_stream, &activity_agent, summary.clone());
                     mgr_stream.record_step(&sid_stream, &step_agent, &name, summary.clone(), true);
-                    tracker_stream.lock().unwrap().on_call(id, &step_agent, &name, summary, input);
+                    let seq = tracker_stream.lock().unwrap().on_call(id, &step_agent, &name, summary, input);
+                    crate::desktop_overlay::set_next_act_step("Next act", &next_act, Some(seq));
                 }
                 HarnessEvent::ToolResult { id, text: out, .. } => {
+                    crate::desktop_overlay::set_next_act_step("Thinking", "Planning next act…", None);
                     let snippet: String = out.trim().chars().take(90).collect();
                     if !snippet.is_empty() {
                         mgr_stream.push_activity(&sid_stream, &activity_agent, format!("Result: {snippet}"));
@@ -1937,6 +2921,11 @@ fn spawn_agent_event_collector(
                     );
                     if let Some(seq) = tracker_stream.lock().unwrap().on_permission_denied(&step_agent, &tool) {
                         mgr_stream.mark_step_failed(&sid_stream, seq);
+                    }
+                }
+                HarnessEvent::RateLimit(ref report) => {
+                    if let Some((ref live_stream, ref harness_id)) = usage_ctx {
+                        live_stream.usage.record_report(harness_id, report);
                     }
                 }
                 _ => {}
@@ -1966,6 +2955,39 @@ fn result_looks_failed(out: &str) -> bool {
         || low.contains("wayland remote desktop is not connected")
         || low.contains("\"iserror\":true")
         || low.contains("\"iserror\": true")
+}
+
+/// Resolve the default Computer Team harness from dedicated Computer Settings first,
+/// falling back to coding role settings when unset.
+pub fn resolve_default_harness(project: &std::path::Path, preferred: Option<&str>) -> String {
+    if let Some(p) = preferred.map(str::trim).filter(|s| !s.is_empty())
+        && tm_harness::harness(p).is_ok()
+    {
+        return p.to_string();
+    }
+    let comp = load_computer_settings();
+    if !comp.default_harness.is_empty() && tm_harness::harness(&comp.default_harness).is_ok() {
+        return comp.default_harness;
+    }
+    let settings = Settings::load(project).unwrap_or_default();
+    let w = settings.roles.get("worker").trim();
+    let m = settings.roles.get("master").trim();
+    if !w.is_empty() {
+        w.to_string()
+    } else if !m.is_empty() {
+        m.to_string()
+    } else {
+        "claude".to_string()
+    }
+}
+
+/// Resolve the preferred model for Computer Team (used when request omits `model`).
+pub fn resolve_default_model(preferred: Option<&str>) -> Option<String> {
+    if let Some(m) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m.to_string());
+    }
+    let comp = load_computer_settings();
+    (!comp.default_model.is_empty()).then_some(comp.default_model)
 }
 
 #[cfg(test)]
@@ -2023,5 +3045,328 @@ mod tests {
         ];
         let ver = compute_verification("Click BePro organization", &steps);
         assert!(!ver.verified);
+    }
+
+    #[test]
+    fn format_next_act_uses_tool_summary_or_clean_action_description() {
+        assert_eq!(
+            format_next_act(
+                "mcp_taskmaster_computer_act",
+                &json!({ "action": "click", "x": 322, "y": 490, "toolSummary": "Click media upload icon" })
+            ),
+            "Click media upload icon"
+        );
+        assert_eq!(
+            format_next_act(
+                "computer_act",
+                &json!({ "action": "type", "text": "hello world", "press_enter": true })
+            ),
+            "Type \"hello world\" + Enter"
+        );
+        assert_eq!(
+            format_next_act("computer_act", &json!({ "action": "press", "key": "Ctrl+Enter" })),
+            "Press Ctrl+Enter"
+        );
+        assert_eq!(
+            format_next_act("computer_screen", &json!({})),
+            "Capture desktop screen"
+        );
+        assert_eq!(
+            format_next_act(
+                "computer_act",
+                &json!({ "action": "batch", "steps": [{ "action": "click", "x": 100, "y": 200 }, { "action": "type", "text": "hi" }] })
+            ),
+            "Batch (2): Click (100, 200)"
+        );
+        assert_eq!(
+            format_next_act(
+                "computer_act",
+                &json!({ "action": "ui_tree", "filter": "Send" })
+            ),
+            "Read UI tree \"Send\""
+        );
+        assert_eq!(
+            format_next_act(
+                "browser_batch",
+                &json!({ "steps": [{ "action": "fill", "text": "hello" }, { "action": "click", "text": "Send" }] })
+            ),
+            "Browser batch (2): fill \"hello\""
+        );
+        assert_eq!(
+            format_next_act("computer_act", &json!({ "action": "wait", "settled": true })),
+            "Wait for screen to settle"
+        );
+        assert_eq!(
+            format_next_act("computer_act", &json!({ "action": "open_chrome_cdp", "url": "https://linkedin.com" })),
+            "Open CDP Chrome: linkedin.com"
+        );
+        assert_eq!(
+            format_next_act("browser_upload", &json!({ "paths": ["/home/naren/Downloads/deck.pptx"] })),
+            "Upload \"deck.pptx\""
+        );
+        assert_eq!(
+            format_next_act("browser_download", &json!({ "action": "list" })),
+            "List Downloads folder"
+        );
+        assert_eq!(
+            format_next_act("browser_extract", &json!({ "mode": "tables" })),
+            "Extract page tables"
+        );
+        assert_eq!(
+            format_next_act("doc_create_xlsx", &json!({ "title": "Q4 Budget", "filename": "Budget.xlsx" })),
+            "Create Excel \"Budget.xlsx\""
+        );
+        assert_eq!(
+            format_next_act("computer_pdf", &json!({ "action": "split", "path": "/tmp/report.pdf" })),
+            "PDF split: report.pdf"
+        );
+        assert_eq!(
+            format_next_act("computer_files", &json!({ "action": "search", "query": "invoice" })),
+            "Files search: invoice"
+        );
+        assert_eq!(
+            format_next_act("computer_inspect_point", &json!({ "x": 420, "y": 610 })),
+            "Inspect point (420, 610)"
+        );
+        assert_eq!(
+            format_next_act("computer_macro", &json!({ "action": "run", "name": "daily_standup" })),
+            "Macro run \"daily_standup\""
+        );
+        assert_eq!(
+            format_next_act("computer_clipboard_history", &json!({ "action": "sync" })),
+            "Clipboard sync"
+        );
+        assert_eq!(
+            format_next_act("computer_system", &json!({ "action": "status" })),
+            "System status"
+        );
+        assert_eq!(
+            format_next_act("computer_schedule", &json!({ "action": "schedule_once", "name": "Check build", "when": "20m" })),
+            "Schedule future \"Check build\""
+        );
+        assert_eq!(
+            format_next_act("computer_schedule", &json!({ "action": "create_routine", "name": "Morning inbox" })),
+            "Create routine \"Morning inbox\""
+        );
+    }
+
+    #[test]
+    fn verification_accepts_self_scheduled_future_send_without_false_failure() {
+        let steps = vec![ComputerStep {
+            seq: 1,
+            ts: 0,
+            agent: "Main Agent".into(),
+            tool: "computer_schedule".into(),
+            summary: summarize_tool_call(
+                "computer_schedule",
+                &json!({ "action": "schedule_once", "name": "Send morning update", "when": "tomorrow 09:00" }),
+            ),
+            ok: true,
+        }];
+        let ver = compute_verification("Schedule a task to send the update email tomorrow at 9am", &steps);
+        assert!(ver.verified, "expected self-schedule verification to pass: {}", ver.note);
+        assert!(ver.typed_or_sent);
+        assert!(ver.post_action_screen);
+    }
+
+    #[test]
+    fn verification_handles_xlsx_and_computer_files_without_false_screen_failure() {
+        let steps = vec![
+            ComputerStep {
+                seq: 1,
+                ts: 0,
+                agent: "Main Agent".into(),
+                tool: "doc_create_xlsx".into(),
+                summary: summarize_tool_call("doc_create_xlsx", &json!({ "filename": "Budget.xlsx" })),
+                ok: true,
+            },
+            ComputerStep {
+                seq: 2,
+                ts: 1,
+                agent: "Main Agent".into(),
+                tool: "computer_files".into(),
+                summary: summarize_tool_call("computer_files", &json!({ "action": "copy", "path": "/tmp/Budget.xlsx" })),
+                ok: true,
+            },
+        ];
+        let ver = compute_verification("Create budget excel and copy it", &steps);
+        assert!(ver.verified, "expected verification to pass: {}", ver.note);
+        assert_eq!(ver.mutating_actions, 2);
+        assert!(ver.post_action_screen);
+    }
+
+    #[test]
+    fn verification_accepts_browser_batch_and_dom_after() {
+        let steps = vec![ComputerStep {
+            seq: 1,
+            ts: 0,
+            agent: "Main Agent".into(),
+            tool: "browser_batch".into(),
+            summary: summarize_tool_call(
+                "browser_batch",
+                &json!({
+                    "steps": [
+                        { "action": "fill", "selector": "#msg", "text": "hi" },
+                        { "action": "click", "text": "Send" }
+                    ]
+                }),
+            ),
+            ok: true,
+        }];
+        let ver = compute_verification("Send hello message", &steps);
+        assert!(ver.verified, "expected verification to succeed: {}", ver.note);
+        assert!(ver.typed_or_sent);
+        assert!(ver.post_action_screen);
+    }
+
+    fn assert_strict_gemini_schema(tool: &str, path: &str, schema: &Value) {
+        let Some(obj) = schema.as_object() else {
+            panic!("{tool} {path}: schema node must be an object");
+        };
+        let ty = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{tool} {path}: missing string `type` (Gemini FunctionDeclaration requires `type` on every schema node)"));
+        assert!(
+            matches!(ty, "object" | "array" | "string" | "integer" | "number" | "boolean"),
+            "{tool} {path}: unsupported schema type `{ty}`"
+        );
+        if ty == "array" {
+            let items = obj
+                .get("items")
+                .unwrap_or_else(|| panic!("{tool} {path}: array schema missing `items` field"));
+            assert_strict_gemini_schema(tool, &format!("{path}.items"), items);
+        }
+        if ty == "object"
+            && let Some(props) = obj.get("properties").and_then(Value::as_object)
+        {
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                for r in req {
+                    let k = r.as_str().expect("required item must be string");
+                    assert!(
+                        props.contains_key(k),
+                        "{tool} {path}: required key `{k}` missing from `properties`"
+                    );
+                }
+            }
+            for (k, v) in props {
+                assert_strict_gemini_schema(tool, &format!("{path}.properties.{k}"), v);
+            }
+        }
+    }
+
+    #[test]
+    fn all_computer_tool_schemas_pass_strict_gemini_validation() {
+        let dir = std::env::temp_dir().join(format!("tm-schema-audit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(crate::store::FileStore::in_project(&dir));
+        let live = Arc::new(Live::new(store));
+        let records = Records::files(&dir);
+        let mgr = Arc::new(ComputerTeamManager::new());
+        let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral cdp port");
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        let cdp = BrowserCdpTools::with_port(cdp_port);
+        let team_tools: Arc<dyn Extension> = Arc::new(TeamTools {
+            manager: Arc::clone(&mgr),
+            session_id: "comp-test".into(),
+            default_harness: tm_harness::harness("claude").unwrap(),
+            default_model: None,
+            cwd: dir.clone(),
+            mcp_url: "http://127.0.0.1:0/mcp".into(),
+            worker_token: "tok".into(),
+            next_idx: Arc::new(Mutex::new(1)),
+            log_tracker: Arc::new(Mutex::new(SessionLogTracker::new("comp-test".into()))),
+            live: live.clone(),
+            max_specialists: 4,
+            timeout_secs: 600,
+            stall_secs: 75,
+        });
+        let exts: Vec<Arc<dyn Extension>> = vec![
+            WebTools::new(dir.clone(), Default::default(), "", live.clone(), records.clone()),
+            ComputerTools::new(true, live.clone()),
+            Arc::clone(&cdp) as Arc<dyn Extension>,
+            crate::meet::MeetTools::new(Arc::clone(&cdp), Arc::clone(&live), dir.clone()),
+            crate::computer_access::ComputerAccessTools::new(true, Arc::clone(&cdp)),
+            DocTools::new(None),
+            team_tools,
+            crate::flow_tools::FlowTools::new(dir.clone(), live.clone()),
+            crate::flow_tools::FlowTools::with_options(
+                dir.clone(),
+                live.clone(),
+                crate::flow_tools::FlowSchemaMode::Verbose,
+                crate::flow_tools::FlowAblationPolicy::Auto,
+            ),
+            crate::dev_tools::DevTools::new(dir.clone()),
+            crate::agent_tools::AgentTools::new(
+                dir.clone(),
+                live.clone(),
+                tm_harness::harness("claude").unwrap(),
+                None,
+            ),
+            crate::swarm::SwarmTools::new(
+                dir.clone(),
+                live.clone(),
+                tm_harness::harness("claude").unwrap(),
+                None,
+            ),
+            crate::plan_tools::PlanTools::new(),
+            crate::scheduler::ScheduleTools::for_computer(
+                Arc::clone(&mgr),
+                dir.clone(),
+                live,
+                records,
+                "claude".into(),
+                None,
+                "comp-test".into(),
+                0,
+            ),
+        ];
+        let main_grant = Grant { run: "comp-test".into(), page: "main".into(), unit: String::new() };
+        let planner_grant = Grant { run: "comp-test".into(), page: "master".into(), unit: String::new() };
+        let mut checked = 0usize;
+        for ext in exts {
+            for grant in [&main_grant, &planner_grant] {
+                for tool in ext.tools(grant) {
+                    let name = tool["name"].as_str().expect("tool name");
+                    assert!(!tool["description"].as_str().unwrap_or("").is_empty(), "{name}: empty description");
+                    assert_strict_gemini_schema(name, "parameters", &tool["inputSchema"]);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 20, "expected >=20 computer tool schemas audited, got {checked}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_settings_persist_and_sanitize() {
+        let dir = std::env::temp_dir().join(format!("tm-comp-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("computer-settings.json");
+        let saved = save_computer_settings_at(
+            &path,
+            ComputerSettings {
+                default_harness: "agy".into(),
+                default_model: "gemini-4-hydrogen-medium".into(),
+                default_mode: "HOST".into(),
+                approval_mode: "confirm_all_external".into(),
+                default_pptx_theme: "editorial".into(),
+                max_chain_depth: 99,
+                max_specialists: 10,
+                timeout_secs: 9999,
+                stall_secs: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.default_mode, "host");
+        assert_eq!(saved.max_chain_depth, 8);
+        assert_eq!(saved.max_specialists, 6);
+        assert_eq!(saved.timeout_secs, 1800);
+        assert_eq!(saved.stall_secs, 20);
+        let loaded = load_computer_settings_at(&path);
+        assert_eq!(loaded, saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

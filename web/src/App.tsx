@@ -3,7 +3,6 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
   ArchiveRestore,
-  BarChart2,
   BookOpen,
   Bug,
   ChevronDown,
@@ -13,6 +12,7 @@ import {
   CircleCheck,
   CircleDot,
   CircleX,
+  Clock,
   Compass,
   Cpu,
   FolderTree,
@@ -41,6 +41,7 @@ import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
+import { UsageButton } from "./components/UsageControl";
 import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
 import { isRunUnread, markRunSeen, prefs, setPrefs, useMotion, usePrefs } from "./prefs";
@@ -69,6 +70,7 @@ const PRIMARY_NAV: NavItem[] = [
   { to: "/", label: "Gallery", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
   { to: "/runs/new", label: "New run", icon: Plus },
   { to: "/computer", label: "Computer", icon: Monitor },
+  { to: "/routines", label: "Routines", icon: Clock },
   { to: "/files", label: "Files", icon: FolderTree },
 ];
 
@@ -126,6 +128,7 @@ const loaders = {
   knowledge: () => import("./pages/Knowledge"),
   newRun: () => import("./pages/NewRun"),
   computer: () => import("./pages/Computer"),
+  routines: () => import("./pages/Routines"),
   reviews: () => import("./pages/Reviews"),
   run: () => import("./pages/RunView"),
   providers: () => import("./pages/Providers"),
@@ -140,6 +143,7 @@ const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
 const NewRun = lazy(() => loaders.newRun().then((m) => ({ default: m.NewRun })));
 const ComputerPage = lazy(() => loaders.computer().then((m) => ({ default: m.Computer })));
+const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Routines })));
 const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
 const ReviewView = lazy(() => loaders.reviews().then((m) => ({ default: m.ReviewView })));
 const RunView = lazy(() => loaders.run().then((m) => ({ default: m.RunView })));
@@ -186,6 +190,7 @@ function Screen({ path }: { path: string }) {
   if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
   if (path === "/runs/new") return <NewRun />;
   if (path === "/computer") return <ComputerPage />;
+  if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
   if (path === "/knowledge") return <Knowledge />;
   if ((params = match(path, "/runs/:id"))) return <RunView key={params.id} id={params.id!} />;
@@ -217,6 +222,7 @@ function projectName(project: string | undefined): string {
 const PAGE_NAMES: Record<string, string> = {
   "/runs/new": "New run",
   "/computer": "Computer",
+  "/routines": "Routines",
   "/files": "Files",
   "/knowledge": "Knowledge Hub",
   "/dictionary": "Dictionary",
@@ -658,64 +664,6 @@ function useRuns(signedIn: boolean) {
   return { data, reload };
 }
 
-const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boolean }) {
-  const [items, setItems] = useState<
-    {
-      provider: string;
-      window_5h?: { pct: number; resets_at?: string };
-      window_7d?: { pct: number; resets_at?: string };
-      warning: boolean;
-    }[]
-  >([]);
-
-  useEffect(() => {
-    if (!signedIn) return;
-    let alive = true;
-    const load = () => {
-      if (document.visibilityState !== "visible") return;
-      api
-        .providerUsage()
-        .then((res) => {
-          if (alive) setItems(res.usage ?? []);
-        })
-        .catch(() => {});
-    };
-    const initial = window.setTimeout(load, 1200);
-    const interval = window.setInterval(load, 30_000);
-    return () => {
-      alive = false;
-      window.clearTimeout(initial);
-      window.clearInterval(interval);
-    };
-  }, [signedIn]);
-
-  if (!items.length) return null;
-  return (
-    <div className="usage-meter" aria-label="Provider usage">
-      {items.map((u) => {
-        const w5 = u.window_5h ? `${Math.round(u.window_5h.pct)}%` : null;
-        const w7 = u.window_7d ? `${Math.round(u.window_7d.pct)}%` : null;
-        const tip = [
-          u.window_5h ? `5h: ${Math.round(u.window_5h.pct)}%${u.window_5h.resets_at ? ` (resets ${u.window_5h.resets_at})` : ""}` : null,
-          u.window_7d ? `7d: ${Math.round(u.window_7d.pct)}%${u.window_7d.resets_at ? ` (resets ${u.window_7d.resets_at})` : ""}` : null,
-          u.warning ? "Near limit (Auto routes away)" : null,
-        ]
-          .filter(Boolean)
-          .join(" · ");
-        return (
-          <div key={u.provider} className={`usage-pill ${u.warning ? "warn" : ""}`} title={tip} data-warning={u.warning ? "true" : undefined}>
-            <span className="usage-name">{u.provider}</span>
-            <span className="usage-vals mono">
-              {w5 && <span>5h {w5}</span>}
-              {w7 && <span>7d {w7}</span>}
-            </span>
-          </div>
-        );
-      })}
-    </div>
-  );
-});
-
 function SideFooter({ path, onPick }: { path: string; onPick: () => void }) {
   return (
     <div className="side-foot">
@@ -734,17 +682,7 @@ function SideFooter({ path, onPick }: { path: string; onPick: () => void }) {
               <Settings size={15} strokeWidth={1.6} />
             </Link>
           </Tip>
-          <Tip label="Scorecard & operations">
-            <Link
-              to="/settings?tab=operations"
-              className="side-foot-ico-btn"
-              aria-label="Scorecard and operations"
-              onMouseEnter={preloadSettingsPage}
-              onClick={onPick}
-            >
-              <BarChart2 size={15} strokeWidth={1.6} />
-            </Link>
-          </Tip>
+          <UsageButton />
         </div>
       </div>
     </div>
@@ -976,6 +914,13 @@ export function App() {
   usePrefetchScreens();
 
   useEffect(() => {
+    const dark = signedIn && p.theme === "dark";
+    document.documentElement.classList.toggle("theme-dark", dark);
+    const color = "#000000";
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
+  }, [p.theme, signedIn]);
+
+  useEffect(() => {
     if (signedIn && path === "/signed-in") navigate("/", true);
     // A pairing link opened in a browser that is already signed in: leave the link unused,
     // so another device can still take it.
@@ -1117,7 +1062,6 @@ export function App() {
           />
           <aside className={`side ${drawer ? "open" : ""}`} aria-label="Main">
             <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
-              <img src="/icon.png" alt="" width={16} height={16} />
               <span>Taskmaster</span>
             </Link>
             <div className="side-search">
@@ -1164,7 +1108,6 @@ export function App() {
               )}
             </nav>
             <RunList runs={runs.data} path={path} onPick={closeDrawer} />
-            <UsageMeter signedIn={signedIn} />
             <SideFooter path={path} onPick={closeDrawer} />
           </aside>
           {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}

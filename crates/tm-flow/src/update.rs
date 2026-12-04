@@ -349,6 +349,7 @@ pub fn build(tree: &Path) -> anyhow::Result<BuildReport> {
             parsed_paths.push(shard.path.clone());
             shards.insert(shard.path.clone(), shard);
         }
+        resolve_cross_stack_endpoints(tree, &mut shards)?;
     }
 
     // Reconcile planned nodes & unit owns edges if a plan seed exists.
@@ -1212,6 +1213,190 @@ pub fn ensure_fresh(tree: &Path, files: &[String]) -> anyhow::Result<Vec<String>
         update_files(tree, &stale)?;
     }
     Ok(stale)
+}
+
+/// Fast incremental freshness check via `git status --porcelain -z` (or full `ensure_fresh` outside git).
+/// Only re-parses dirty/untracked/deleted source files so interactive sessions stay synchronized.
+pub fn ensure_fresh_fast(tree: &Path) -> anyhow::Result<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(tree)
+        .args(["status", "--porcelain", "-z", "-uall"])
+        .output();
+    let Ok(out) = out else {
+        return ensure_fresh(tree, &[]);
+    };
+    if !out.status.success() {
+        return ensure_fresh(tree, &[]);
+    }
+    let mut dirty = Vec::new();
+    for entry in String::from_utf8_lossy(&out.stdout).split('\0') {
+        if entry.len() < 4 {
+            continue;
+        }
+        let rel = normalize_rel_path(&entry[3..]);
+        if rel.is_empty() || is_flow_path(&rel) || has_ignored_dir(&rel) {
+            continue;
+        }
+        if detect_language(&rel).is_some() {
+            dirty.push(rel);
+        }
+    }
+    if dirty.is_empty() {
+        return Ok(Vec::new());
+    }
+    ensure_fresh(tree, &dirty)
+}
+
+fn normalize_endpoint_key(raw: &str) -> Option<String> {
+    let before_q = raw.split(['?', '#']).next().unwrap_or(raw).trim();
+    if !before_q.starts_with("/api/") {
+        return None;
+    }
+    let segs: Vec<&str> = before_q
+        .split('/')
+        .map(|seg| {
+            if seg.starts_with('{') || seg.starts_with(':') || seg.starts_with("${") {
+                ":*"
+            } else {
+                seg
+            }
+        })
+        .collect();
+    Some(segs.join("/"))
+}
+
+fn extract_quoted_api_paths(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for quote in ['"', '\'', '`'] {
+        let mut rest = line;
+        while let Some(pos) = rest.find(&format!("{quote}/api/")) {
+            let after = &rest[pos + 1..];
+            if let Some(end) = after.find(quote) {
+                if let Some(norm) = normalize_endpoint_key(&after[..end]) {
+                    out.push(norm);
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn enclosing_symbol_for_line(shard: &Shard, line_no: u32) -> String {
+    let mut best: Option<&crate::model::Node> = None;
+    for n in &shard.nodes {
+        if n.kind != crate::model::NodeKind::File
+            && n.span[0] <= line_no
+            && n.span[1] >= line_no
+            && best.is_none_or(|b| (n.span[1] - n.span[0]) < (b.span[1] - b.span[0]))
+        {
+            best = Some(n);
+        }
+    }
+    best.map(|n| n.id.clone())
+        .unwrap_or_else(|| crate::model::file_node_id(&shard.lang, &shard.path))
+}
+
+/// Link frontend API calls (`/api/...`) directly to backend route handlers via `EdgeKind::CallsEndpoint`.
+fn resolve_cross_stack_endpoints(
+    tree: &Path,
+    shards: &mut BTreeMap<String, Shard>,
+) -> anyhow::Result<()> {
+    let mut endpoint_handlers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut caller_hits: Vec<(String, String, String)> = Vec::new();
+
+    for (path, shard) in shards.iter() {
+        let Ok(content) = std::fs::read_to_string(tree.join(path)) else {
+            continue;
+        };
+        if !content.contains("/api/") {
+            continue;
+        }
+        let is_backend = shard.lang == "rust" || shard.lang == "python" || path.contains("server") || path.contains("routes");
+        for (idx, line) in content.lines().enumerate() {
+            if !line.contains("/api/") {
+                continue;
+            }
+            let apis = extract_quoted_api_paths(line);
+            if apis.is_empty() {
+                continue;
+            }
+            let line_no = idx as u32 + 1;
+            let trimmed = line.trim();
+            let is_route_def = is_backend
+                && (trimmed.contains(".route(")
+                    || trimmed.contains("@app.")
+                    || trimmed.contains("@router.")
+                    || trimmed.contains("axum::routing::"));
+            if is_route_def {
+                let target_id = trimmed
+                    .split([',', '(', ')'])
+                    .filter_map(|part| part.trim().rsplit("::").next())
+                    .find_map(|ident| {
+                        let clean = ident.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+                        shard
+                            .nodes
+                            .iter()
+                            .find(|n| n.kind != crate::model::NodeKind::File && n.name == clean)
+                            .map(|n| n.id.clone())
+                    })
+                    .unwrap_or_else(|| enclosing_symbol_for_line(shard, line_no));
+                for api_key in apis {
+                    endpoint_handlers
+                        .entry(api_key)
+                        .or_default()
+                        .push(target_id.clone());
+                }
+            } else {
+                let caller_id = enclosing_symbol_for_line(shard, line_no);
+                for api_key in apis {
+                    caller_hits.push((path.clone(), caller_id.clone(), api_key));
+                }
+            }
+        }
+    }
+
+    if endpoint_handlers.is_empty() || caller_hits.is_empty() {
+        return Ok(());
+    }
+
+    let mut per_file_new_edges: HashMap<String, Vec<crate::model::Edge>> = HashMap::new();
+    for (caller_file, caller_id, api_key) in caller_hits {
+        if let Some(handlers) = endpoint_handlers.get(&api_key) {
+            for h in handlers {
+                if h == &caller_id {
+                    continue;
+                }
+                per_file_new_edges.entry(caller_file.clone()).or_default().push(
+                    crate::model::Edge {
+                        from: caller_id.clone(),
+                        to: h.clone(),
+                        kind: crate::model::EdgeKind::CallsEndpoint,
+                        conf: crate::model::Confidence::Import,
+                    },
+                );
+            }
+        }
+    }
+
+    for (path, new_edges) in per_file_new_edges {
+        if let Some(shard) = shards.get_mut(&path) {
+            let prev_len = shard.edges.len();
+            shard.edges.retain(|e| e.kind != crate::model::EdgeKind::CallsEndpoint);
+            for e in new_edges {
+                if !shard.edges.contains(&e) {
+                    shard.edges.push(e);
+                }
+            }
+            if shard.edges.len() != prev_len || shard.edges.iter().any(|e| e.kind == crate::model::EdgeKind::CallsEndpoint) {
+                write_shard(tree, shard)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pure blob check across every tracked source file and every stored shard.

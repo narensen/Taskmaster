@@ -395,30 +395,8 @@ pub(crate) async fn start_computer_session(
     if task.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "`task` is required"));
     }
-    let harness = body
-        .harness
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-            let w = settings.roles.get("worker").trim();
-            let m = settings.roles.get("master").trim();
-            if !w.is_empty() {
-                w.to_string()
-            } else if !m.is_empty() {
-                m.to_string()
-            } else {
-                "claude".to_string()
-            }
-        });
-    let model = body
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let harness = crate::computer_team::resolve_default_harness(&app.project(), body.harness.as_deref());
+    let model = crate::computer_team::resolve_default_model(body.model.as_deref());
     let parent_session_id = body
         .parent_session_id
         .as_deref()
@@ -722,6 +700,56 @@ pub(super) async fn test_notification(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "sent": sent }))
 }
 
+pub(super) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply {
+    let mut items = crate::notify::list_inbox();
+    // Prepend live unresolved Computer `needs_human` handoffs so waiting prompts are always visible on top.
+    for s in app.computer_team.list_full() {
+        if s.status == "needs_human"
+            && let Some(ho) = s.handoff
+        {
+            let route = format!("/computer?session={}", s.id);
+            if !items.iter().any(|it| it.route.as_deref() == Some(route.as_str()) && !it.read) {
+                items.insert(
+                    0,
+                    crate::notify::InboxNotification {
+                        id: format!("live-handoff-{}", s.id),
+                        kind: "human_needed".into(),
+                        title: if ho.reason.trim().is_empty() {
+                            "Computer needs your input".into()
+                        } else {
+                            ho.reason
+                        },
+                        detail: ho.instructions,
+                        route: Some(route),
+                        created_at: crate::time::rfc3339(s.created_at),
+                        read: false,
+                    },
+                );
+            }
+        }
+    }
+    let unread = items.iter().filter(|i| !i.read).count();
+    ok(json!({ "items": items, "unread": unread }))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct ReadNotificationBody {
+    #[serde(default)]
+    id: Option<String>,
+}
+
+pub(super) async fn mark_notifications_read(body: Option<Json<ReadNotificationBody>>) -> Reply {
+    let id = body.and_then(|b| b.0.id);
+    let items = crate::notify::mark_inbox_read(id.as_deref());
+    let unread = items.iter().filter(|i| !i.read).count();
+    ok(json!({ "items": items, "unread": unread }))
+}
+
+pub(super) async fn clear_notifications_feed() -> Reply {
+    crate::notify::clear_inbox();
+    ok(json!({ "items": [], "unread": 0 }))
+}
+
 // --- Scheduled runs (Item 4.6) ---
 
 #[derive(Deserialize)]
@@ -729,7 +757,12 @@ pub(super) struct ScheduleBody {
     #[serde(default)]
     id: String,
     name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
     schedule: String,
+    #[serde(default)]
+    when: Option<String>,
     prompt: String,
     enabled: Option<bool>,
     auto_approve: Option<bool>,
@@ -746,16 +779,30 @@ pub(super) async fn list_schedules(State(app): State<Arc<App>>) -> Reply {
 }
 
 pub(super) async fn upsert_schedule(State(app): State<Arc<App>>, Json(body): Json<ScheduleBody>) -> Reply {
+    let kind = if body.kind.trim().is_empty() && body.when.as_deref().is_some_and(|w| !w.trim().is_empty()) {
+        "once".to_string()
+    } else if body.kind.trim().is_empty() {
+        "cron".to_string()
+    } else {
+        body.kind
+    };
+    let schedule = body
+        .when
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&body.schedule)
+        .to_string();
     let item = crate::scheduler::ScheduledRun {
         id: body.id,
         name: body.name,
-        schedule: body.schedule,
+        kind,
+        schedule,
         prompt: body.prompt,
         enabled: body.enabled.unwrap_or(true),
         auto_approve: body.auto_approve.unwrap_or(false),
         max_cost_usd: body.max_cost_usd,
-        last_run_at: None,
-        last_run_id: None,
+        ..Default::default()
     };
     let saved = crate::scheduler::upsert(&app.project(), item)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
@@ -768,7 +815,7 @@ pub(super) async fn toggle_schedule(
     Json(body): Json<ToggleBody>,
 ) -> Reply {
     let updated = crate::scheduler::toggle(&app.project(), &id, body.enabled)
-        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     let Some(schedule) = updated else {
         return Err(fail(StatusCode::NOT_FOUND, format!("schedule `{id}` not found")));
     };
@@ -779,6 +826,259 @@ pub(super) async fn remove_schedule(State(app): State<Arc<App>>, UrlPath(id): Ur
     let removed = crate::scheduler::remove(&app.project(), &id)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     ok(json!({ "removed": removed }))
+}
+
+pub(super) async fn run_schedule(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let project = app.project();
+    let sched = crate::scheduler::get_schedule(&project, &id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("schedule `{id}` not found")))?;
+    let run_id = app.launch_scheduled_run(sched).await?;
+    let _ = crate::scheduler::mark_ran(&project, &id, &run_id);
+    ok(json!({ "run_id": run_id }))
+}
+
+// --- Computer Team routines & self-scheduled future tasks ---
+
+#[derive(Deserialize)]
+pub(super) struct ComputerRoutineBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    schedule: String,
+    when: Option<String>,
+    delay_secs: Option<u64>,
+    #[serde(default)]
+    prompt: String,
+    macro_name: Option<String>,
+    #[serde(default)]
+    mode: String,
+    harness: Option<String>,
+    model: Option<String>,
+    parent_session_id: Option<String>,
+    enabled: Option<bool>,
+    notify: Option<bool>,
+}
+
+pub(super) async fn list_computer_routines() -> Reply {
+    let now = tokio::task::spawn_blocking(crate::scheduler::local_clock_now)
+        .await
+        .ok();
+    let routines = crate::scheduler::list_routines();
+    ok(json!({
+        "now_local": now.as_ref().map(crate::scheduler::format_local_clock),
+        "routines": routines,
+    }))
+}
+
+pub(super) async fn upsert_computer_routine(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ComputerRoutineBody>,
+) -> Reply {
+    let kind = if body.kind.trim().is_empty()
+        && (body.delay_secs.is_some() || body.when.as_deref().is_some_and(|w| !w.trim().is_empty()))
+    {
+        "once".to_string()
+    } else if body.kind.trim().is_empty() {
+        "cron".to_string()
+    } else {
+        body.kind
+    };
+    let mut run_at_unix = None;
+    let mut run_at = None;
+    let schedule = if kind == "once" {
+        let now = crate::scheduler::local_clock_now();
+        let spec = body.when.as_deref().or((!body.schedule.trim().is_empty()).then_some(body.schedule.as_str()));
+        let (ts, label) = crate::scheduler::parse_future_when(spec, body.delay_secs, &now, 5)
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        run_at_unix = Some(ts);
+        run_at = Some(crate::time::rfc3339(ts));
+        label
+    } else {
+        body.schedule
+    };
+    let harness = Some(crate::computer_team::resolve_default_harness(
+        &app.project(),
+        body.harness.as_deref(),
+    ));
+    let item = crate::scheduler::ComputerRoutine {
+        id: body.id,
+        name: body.name,
+        kind,
+        schedule,
+        run_at_unix,
+        run_at,
+        prompt: body.prompt,
+        macro_name: body.macro_name,
+        mode: if body.mode.trim().is_empty() { "virtual".into() } else { body.mode },
+        harness,
+        model: body.model.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
+        parent_session_id: body.parent_session_id.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
+        created_by: "user".into(),
+        enabled: body.enabled.unwrap_or(true),
+        notify: body.notify.unwrap_or(true),
+        ..Default::default()
+    };
+    let saved = crate::scheduler::upsert_routine(item)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "routine": saved }))
+}
+
+pub(super) async fn toggle_computer_routine(
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ToggleBody>,
+) -> Reply {
+    let updated = crate::scheduler::toggle_routine(&id, body.enabled)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let Some(routine) = updated else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("computer routine `{id}` not found")));
+    };
+    ok(json!({ "routine": routine }))
+}
+
+pub(super) async fn remove_computer_routine(UrlPath(id): UrlPath<String>) -> Reply {
+    let removed = crate::scheduler::remove_routine(&id)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "removed": removed }))
+}
+
+pub(super) async fn run_computer_routine(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let project = app.project();
+    let records = app.records();
+    let (routine, session_id) = crate::scheduler::trigger_computer_routine(
+        &app.computer_team,
+        &project,
+        &app.live,
+        &records,
+        &id,
+    )
+    .await
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "routine": routine, "session_id": session_id }))
+}
+
+#[derive(Deserialize, Default)]
+pub(super) struct RelayRoutineBody {
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    acknowledge_only: bool,
+}
+
+pub(super) async fn relay_computer_routine(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<RelayRoutineBody>>,
+) -> Reply {
+    let payload = body.map(|b| b.0).unwrap_or_default();
+    let project = app.project();
+    let records = app.records();
+    let (routine, session_id) = crate::scheduler::relay_computer_routine(
+        &app.computer_team,
+        &project,
+        &app.live,
+        &records,
+        &id,
+        payload.message,
+        payload.acknowledge_only,
+    )
+    .await
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "routine": routine, "session_id": session_id }))
+}
+
+pub(super) async fn clear_completed_computer_routines() -> Reply {
+    let removed = crate::scheduler::clear_completed_routines()
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "removed": removed }))
+}
+
+pub(super) async fn get_computer_settings() -> Reply {
+    let settings = crate::computer_team::load_computer_settings();
+    ok(json!({ "settings": settings }))
+}
+
+pub(super) async fn update_computer_settings(
+    Json(body): Json<crate::computer_team::ComputerSettings>,
+) -> Reply {
+    let saved = crate::computer_team::save_computer_settings(body)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "settings": saved }))
+}
+
+pub(super) async fn list_computer_macros() -> Reply {
+    ok(json!({ "macros": crate::computer_access::list_saved_macros() }))
+}
+
+pub(super) async fn run_computer_macro(
+    UrlPath(name): UrlPath<String>,
+    body: Option<Json<serde_json::Value>>,
+) -> Reply {
+    let cdp = crate::browser_cdp::BrowserCdpTools::new();
+    let vars = body.map(|b| b.0).unwrap_or(serde_json::Value::Null);
+    let result = crate::computer_access::run_saved_macro(&cdp, &name, &vars)
+        .await
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "result": result }))
+}
+
+pub(super) async fn remove_computer_macro(UrlPath(name): UrlPath<String>) -> Reply {
+    let removed = crate::computer_access::delete_saved_macro(&name)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "removed": removed }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct OpenComputerFileBody {
+    path: String,
+}
+
+fn decode_file_uri_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(super) async fn open_computer_file(Json(body): Json<OpenComputerFileBody>) -> Reply {
+    let decoded = decode_file_uri_path(&body.path);
+    if decoded.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "path is required"));
+    }
+    let path = std::path::Path::new(&decoded);
+    if !path.exists() {
+        return Err(fail(StatusCode::NOT_FOUND, format!("file not found: {decoded}")));
+    }
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(opener)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open {decoded}: {err}")))?;
+    ok(json!({ "ok": true, "path": decoded }))
 }
 
 // --- Issue intake (Item 4.2) ---

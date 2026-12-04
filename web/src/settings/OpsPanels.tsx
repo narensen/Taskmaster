@@ -114,6 +114,7 @@ export function WebhookNotificationsSection() {
 export function SchedulesSection() {
   const loaded = useCachedLoad(keys.schedules, api.schedules, 30_000);
   const [name, setName] = useState("");
+  const [kind, setKind] = useState<"cron" | "once">("cron");
   const [schedule, setSchedule] = useState("nightly");
   const [prompt, setPrompt] = useState("");
   const [cap, setCap] = useState("");
@@ -127,7 +128,9 @@ export function SchedulesSection() {
       const parsedCap = cap.trim() ? Number(cap.trim()) : undefined;
       await api.upsertSchedule({
         name: name.trim(),
-        schedule: schedule.trim() || "nightly",
+        kind,
+        schedule: kind === "cron" ? schedule.trim() || "nightly" : undefined,
+        when: kind === "once" ? schedule.trim() || "20m" : undefined,
         prompt: prompt.trim(),
         max_cost_usd: parsedCap && Number.isFinite(parsedCap) ? parsedCap : undefined,
       });
@@ -135,7 +138,7 @@ export function SchedulesSection() {
       setPrompt("");
       setCap("");
       await loaded.reload();
-      toast("Schedule saved");
+      toast(kind === "once" ? "Future run scheduled" : "Schedule saved");
     } catch (err) {
       toast("Invalid schedule", err instanceof Error ? err.message : String(err));
     } finally {
@@ -147,7 +150,7 @@ export function SchedulesSection() {
     <OpsSection
       id="schedules"
       title="Scheduled runs"
-      note="Recurring runs on a preset (hourly, nightly, weekly) or 5-field cron expression."
+      note="Recurring runs on a preset (hourly, morning, weekdays, nightly, weekly, cron) or one-shot future tasks (20m, tomorrow 09:00), executed automatically by the daemon."
     >
       <div className="ops-stack" data-testid="ops-schedules">
         {(loaded.data ?? []).length === 0 ? (
@@ -159,8 +162,14 @@ export function SchedulesSection() {
                 <div className="grow">
                   <div className="row gap">
                     <strong>{s.name}</strong>
-                    <span className="mono small muted">{s.schedule}</span>
+                    <span className="mono small muted">{s.kind === "once" ? `once (${s.schedule})` : s.schedule}</span>
                     {s.max_cost_usd != null && <span className="mono small muted">cap ${s.max_cost_usd}</span>}
+                    {s.next_run_at && s.enabled && (
+                      <span className="mono small muted">next {new Date(s.next_run_at).toLocaleString()}</span>
+                    )}
+                    {s.last_run_id && (
+                      <span className="mono small muted">last {s.last_run_id}</span>
+                    )}
                   </div>
                   <div className="muted small clip">{s.prompt}</div>
                 </div>
@@ -169,6 +178,21 @@ export function SchedulesSection() {
                   label={`Enable ${s.name}`}
                   onChange={(enabled) => void api.toggleSchedule(s.id, enabled).then(() => loaded.reload())}
                 />
+                <button
+                  type="button"
+                  className="icon"
+                  onClick={() =>
+                    void api.runSchedule(s.id).then(
+                      (res) => {
+                        toast("Schedule started", res.run_id);
+                        void loaded.reload();
+                      },
+                      (err) => toast("Could not run schedule", err instanceof Error ? err.message : String(err)),
+                    )
+                  }
+                >
+                  run
+                </button>
                 <button type="button" className="icon" onClick={() => void api.removeSchedule(s.id).then(() => loaded.reload())}>
                   remove
                 </button>
@@ -178,12 +202,32 @@ export function SchedulesSection() {
         )}
         <form className="ops-form-grid" onSubmit={(e) => void add(e)}>
           <input placeholder="Name (e.g. Nightly audit)" value={name} onChange={(e) => setName(e.target.value)} />
-          <input className="mono" placeholder="nightly | hourly | 0 3 * * *" value={schedule} onChange={(e) => setSchedule(e.target.value)} />
+          <div className="row gap">
+            <select
+              className="mono small"
+              value={kind}
+              onChange={(e) => {
+                const next = e.target.value as "cron" | "once";
+                setKind(next);
+                setSchedule(next === "once" ? "20m" : "nightly");
+              }}
+              aria-label="Schedule kind"
+            >
+              <option value="cron">recurring</option>
+              <option value="once">once</option>
+            </select>
+            <input
+              className="mono grow"
+              placeholder={kind === "once" ? "20m | 18:30 | tomorrow 09:00" : "nightly | weekdays | 0 3 * * *"}
+              value={schedule}
+              onChange={(e) => setSchedule(e.target.value)}
+            />
+          </div>
           <input className="mono" type="number" step="0.5" min="0.1" placeholder="Cap USD" value={cap} onChange={(e) => setCap(e.target.value)} />
           <input className="ops-span-full" placeholder="Prompt for the scheduled run" value={prompt} onChange={(e) => setPrompt(e.target.value)} />
           <div>
             <button className="small" disabled={busy || !name.trim() || !prompt.trim()}>
-              {busy ? "Adding…" : "Add schedule"}
+              {busy ? "Adding…" : kind === "once" ? "Schedule future run" : "Add schedule"}
             </button>
           </div>
         </form>

@@ -1239,16 +1239,31 @@ async fn collect_snapshot(
         }
     }
 
-    // A host frame only while a computer session is actually running, or the virtual
-    // desktop is up. Computer use merely being enabled must not snapshot the person's
-    // screen on the idle/active poll (that is the random shutter).
-    let allow_screen = comp_working || crate::virtual_desktop::active_virtual_display().is_some();
+    // In Virtual Computer mode, live frames come from the isolated Xvfb display.
+    // In Host mode, NEVER poll the user's real screen every 2s in the background —
+    // only relay frames already captured by an active agent/user action.
+    let in_virtual = crate::virtual_desktop::active_virtual_display().is_some();
     let mut screen_upload: Option<(String, String, Vec<u8>)> = None;
     let mut next_hash = prev_screen_hash.map(str::to_string);
-    if allow_screen {
+    if in_virtual {
         let prev = prev_screen_hash.map(str::to_string);
         if let Ok(Ok(preview)) = tokio::task::spawn_blocking(move || {
             crate::computer_use::capture_screen_preview(prev.as_deref())
+        })
+        .await
+        {
+            next_hash = Some(preview.hash.clone());
+            if !preview.unchanged
+                && let Some(b64) = preview.data
+                && let Ok(bytes) = BASE64_STD.decode(b64.as_bytes())
+            {
+                screen_upload = Some((preview.hash, preview.mime, bytes));
+            }
+        }
+    } else if comp_working {
+        let prev = prev_screen_hash.map(str::to_string);
+        if let Ok(Some(preview)) = tokio::task::spawn_blocking(move || {
+            crate::computer_use::cached_screen_preview(prev.as_deref())
         })
         .await
         {

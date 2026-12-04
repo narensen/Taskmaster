@@ -24,16 +24,54 @@ pub fn rfc3339(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
 }
 
-/// Read a UTC `YYYY-MM-DDTHH:MM:SSZ` (what [`rfc3339`] writes) back to seconds since the epoch.
+/// Read an RFC 3339 timestamp (`Z`, `±HH:MM`, or naive UTC helper) back to seconds since the Unix epoch.
 pub fn parse_rfc3339(text: &str) -> Option<u64> {
-    let text = text.trim().strip_suffix('Z')?;
-    let (date, time) = text.split_once('T')?;
+    let trimmed = text.trim();
+    let (date_raw, time_raw) = trimmed.split_once('T').or_else(|| trimmed.split_once('t'))?;
+    let (time_core, offset_secs) = if let Some(stripped) = time_raw.strip_suffix('Z').or_else(|| time_raw.strip_suffix('z')) {
+        (stripped, 0i64)
+    } else if let Some((core, tz)) = time_raw.rsplit_once('+') {
+        (core, parse_tz_offset(tz)?)
+    } else if let Some((core, tz)) = time_raw.rsplit_once('-') {
+        (core, -parse_tz_offset(tz)?)
+    } else {
+        return None;
+    };
+    let naive = parse_naive_datetime_parts(date_raw, time_core)?;
+    let adjusted = naive as i64 - offset_secs;
+    u64::try_from(adjusted).ok()
+}
+
+/// Parse `"YYYY-MM-DD"` and `"HH:MM[:SS[.fff]]"` as naive seconds since Unix epoch without timezone shift.
+pub fn parse_naive_datetime_parts(date: &str, time: &str) -> Option<u64> {
     let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    let mut t = time.split(':').map(|p| p.split('.').next().and_then(|n| n.parse::<u64>().ok()));
-    let (h, min, sec) = (t.next()??, t.next()??, t.next()??);
+    if d.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut t = time.split(':');
+    let h = t.next()?.parse::<u64>().ok()?;
+    let min = t.next()?.parse::<u64>().ok()?;
+    let sec = match t.next() {
+        Some(raw) => raw.split('.').next()?.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if t.next().is_some() || h >= 24 || min >= 60 || sec >= 60 {
+        return None;
+    }
     let days = days_from_civil(y, m, day);
     (days >= 0).then(|| days as u64 * 86_400 + h * 3600 + min * 60 + sec)
+}
+
+fn parse_tz_offset(tz: &str) -> Option<i64> {
+    let (hh, mm) = match tz.split_once(':') {
+        Some((h, m)) => (h, m),
+        None if tz.len() == 4 => (&tz[..2], &tz[2..4]),
+        None => return None,
+    };
+    let h = hh.parse::<i64>().ok()?;
+    let m = mm.parse::<i64>().ok()?;
+    (h <= 23 && m < 60).then_some(h * 3600 + m * 60)
 }
 
 /// Howard Hinnant's `days_from_civil`: a Gregorian date to days since 1970-01-01.
@@ -45,6 +83,18 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Break `secs` since Unix epoch into UTC `(year, month, day, hour, min, sec, dow)` where `dow` is `0` (Sun)..`6` (Sat).
+pub fn utc_components(secs: u64) -> (i64, u32, u32, u32, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let tod = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    let h = (tod / 3600) as u32;
+    let min = ((tod % 3600) / 60) as u32;
+    let s = (tod % 60) as u32;
+    let dow = (days + 4).rem_euclid(7) as u32;
+    (y, m, d, h, min, s, dow)
 }
 
 /// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a Gregorian date.
@@ -78,5 +128,18 @@ mod tests {
             assert_eq!(parse_rfc3339(&rfc3339(secs)), Some(secs));
         }
         assert_eq!(parse_rfc3339("not a time"), None);
+        assert_eq!(
+            parse_rfc3339("2026-12-05T09:00:00+05:30"),
+            parse_rfc3339("2026-12-05T03:30:00Z")
+        );
+    }
+
+    #[test]
+    fn utc_components_computes_calendar_and_weekday() {
+        // 1970-01-01 was a Thursday (dow = 4).
+        assert_eq!(utc_components(0), (1970, 1, 1, 0, 0, 0, 4));
+        // 2026-12-04T17:26:56Z is a Friday (dow = 5).
+        let ts = parse_rfc3339("2026-12-04T17:26:56Z").unwrap();
+        assert_eq!(utc_components(ts), (2026, 12, 4, 17, 26, 56, 5));
     }
 }

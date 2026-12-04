@@ -41,8 +41,8 @@ pub use retrieval::{
     ContextRelation, DEFAULT_SMART_CONTEXT_BUDGET, FederatedHit, ImpactResult, ImpactedNode,
     MAX_SMART_CONTEXT_BUDGET, SmartContextResult, SmartContextSlice, TaintFinding, TaintResult,
     TokenSavings, blast_radius, blast_radius_with_graph, federated_search,
-    federated_search_graphs, smart_context, smart_context_with_graph, trace_taint,
-    trace_taint_with_graph,
+    federated_search_graphs, smart_context, smart_context_with_graph,
+    smart_context_with_options, trace_path_with_graph, trace_taint, trace_taint_with_graph,
 };
 pub use search::{
     FileHit, SearchConfig, SearchHit, SearchResult, detect_dominant_language, embed_text,
@@ -52,5 +52,5 @@ pub use search::{
 pub use store::FlowDb;
 pub use update::{
     BuildReport, SeedReport, UpdateReport, build, discover_source_files, ensure_fresh,
-    seed_from_plan, update_files, verify_all,
+    ensure_fresh_fast, seed_from_plan, update_files, verify_all,
 };

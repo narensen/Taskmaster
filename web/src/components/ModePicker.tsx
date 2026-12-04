@@ -23,7 +23,7 @@ export const MODES: { id: RunMode; label: string; icon: typeof Bot; title: strin
     id: "agent",
     label: "Agent",
     icon: Bot,
-    title: "Agent: one agent owns the whole project and fixes what is wrong across as many files as it takes. No planning step.",
+    title: "Agent (Direct ADE): one interactive agent owns the workspace with .flow retrieval, LSP, skills, and recursive subagents. No planning step.",
   },
 ];
 

@@ -9,7 +9,7 @@ import { api, followTerminal } from "../api";
 import { usePrefs } from "../prefs";
 import { terminalTheme } from "./theme";
 
-const FONT = 'ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace';
+const FONT = '"Ubuntu Mono", ui-monospace, monospace';
 
 function make(theme: "dark" | "light", input: boolean): Terminal {
   return new Terminal({

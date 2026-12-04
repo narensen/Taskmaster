@@ -16,6 +16,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   ExternalLink,
   FileText,
@@ -34,6 +35,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  Settings as SettingsIcon,
   ShieldAlert,
   Square,
   Trash2,
@@ -43,12 +45,15 @@ import {
   api,
   type ComputerSession,
   type ComputerSessionSummary,
+  type ComputerSettings,
   type DocArtifact,
   type ProviderStatus,
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
 import { BotMarkdown } from "../components/BotMarkdown";
 import { ComputerLogsPanel } from "../components/ComputerLogsPanel";
+import { ComputerRoutinesPanel } from "../components/ComputerRoutinesPanel";
+import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { DocPreviewCard } from "../components/DocPreviewCard";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
@@ -167,7 +172,9 @@ export function Computer() {
   const [resuming, setResuming] = useState(false);
   const [chatsOpen, setChatsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<"screen" | "logs">("screen");
+  const [drawerTab, setDrawerTab] = useState<"screen" | "routines" | "settings" | "logs">("screen");
+  const [activeRoutineCount, setActiveRoutineCount] = useState(0);
+  const [compSettings, setCompSettings] = useState<ComputerSettings | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
@@ -194,6 +201,19 @@ export function Computer() {
 
   useEffect(() => {
     if (userPicked.current || installedProviders.length === 0) return;
+    if (compSettings?.default_harness) {
+      const dedicated = installedProviders.find((p) => p.id === compSettings.default_harness);
+      if (dedicated) {
+        setSelectedProvider(dedicated.id);
+        setSelectedModel(
+          compSettings.default_model ||
+            dedicated.models.find((m) => m.default)?.id ||
+            dedicated.models[0]?.id ||
+            "",
+        );
+        return;
+      }
+    }
     const currentStatus = selectedProvider ? statusById.get(selectedProvider) : undefined;
     if (selectedProvider && currentStatus?.signed_in !== false) return;
     const signedIn = installedProviders.find((p) => statusById.get(p.id)?.signed_in === true);
@@ -215,7 +235,7 @@ export function Computer() {
         "";
       setSelectedModel(defModel);
     }
-  }, [installedProviders, settings.data, selectedProvider, statusById]);
+  }, [installedProviders, settings.data, selectedProvider, statusById, compSettings]);
 
   const activeProvider = useMemo(
     () => installedProviders.find((p) => p.id === selectedProvider) ?? null,
@@ -268,11 +288,56 @@ export function Computer() {
     );
   };
 
+  const openSessionById = async (sessionId: string) => {
+    const res = await api.computerSessions().catch(() => null);
+    const list = res?.sessions ?? sessions;
+    if (res) setSessions(list);
+    const grouped = groupThreads(list);
+    const found = grouped.find((t) => t.turnIds.includes(sessionId));
+    if (found) {
+      await openThread(found);
+      return;
+    }
+    const single = await api.getComputerSession(sessionId).catch(() => null);
+    if (single) {
+      setActiveRootId(single.parent_session_id ?? single.id);
+      setTurns([single]);
+    }
+  };
+
   useEffect(() => {
     loadStatus();
     loadSessions();
     void api.setup().then((res) => setProviderStatuses(res.providers), () => {});
+    void api.computerSettings().then(setCompSettings, () => {});
+    void api.computerRoutines().then(
+      (res) => setActiveRoutineCount(res.routines.filter((r) => r.enabled).length),
+      () => {},
+    );
+    const targetSid = new URLSearchParams(window.location.search).get("session");
+    if (targetSid) {
+      void openSessionById(targetSid);
+    }
   }, []);
+
+  // Refresh session list & routines periodically when scheduled routines are armed
+  // so self-scheduled follow-ups appear live in the open thread.
+  useEffect(() => {
+    if (activeRoutineCount === 0 && !drawerOpen) return;
+    const timer = window.setInterval(() => {
+      void api.computerSessions().then((res) => {
+        setSessions(res.sessions);
+        if (activeRootId) {
+          const grouped = groupThreads(res.sessions);
+          const cur = grouped.find((t) => t.rootId === activeRootId);
+          if (cur && cur.turnIds.length > turns.length) {
+            void openThread(cur);
+          }
+        }
+      }, () => {});
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [activeRoutineCount, drawerOpen, activeRootId, turns.length]);
 
   // Poll ONLY the active running/needs_human turn; update that turn in place.
   useEffect(() => {
@@ -448,7 +513,7 @@ export function Computer() {
     }
   };
 
-  const toggleDrawer = (force?: boolean, tab?: "screen" | "logs") => {
+  const toggleDrawer = (force?: boolean, tab?: "screen" | "routines" | "settings" | "logs") => {
     if (tab && drawerOpen && drawerTab !== tab && force === undefined) {
       setDrawerTab(tab);
       return;
@@ -565,10 +630,18 @@ export function Computer() {
 
   const sendPrompt = async (promptText: string, parentOverride?: string | null) => {
     const prompt = promptText.trim();
-    if (!prompt || launching || inSandbox) return;
+    const isRunning = activeSession?.status === "running";
+    if (!prompt || launching || isRunning) return;
     setLaunching(true);
     setError(null);
     try {
+      if (activeSession?.status === "needs_human" && parentOverride === undefined) {
+        const updated = await api.resumeComputerSession(activeSession.id, prompt);
+        setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+        setDraft("");
+        loadSessions();
+        return;
+      }
       if (!caps?.enabled) {
         const updated = await api.setComputerUse(true);
         setCaps(updated);
@@ -610,7 +683,7 @@ export function Computer() {
   const onComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (draft.trim() && !launching && !inSandbox) {
+      if (draft.trim() && !launching && activeSession?.status !== "running") {
         void sendPrompt(draft);
       }
     }
@@ -802,7 +875,7 @@ export function Computer() {
         </div>
 
         <div className="comp-composer-send">
-          {inSandbox ? (
+          {activeSession?.status === "running" ? (
             <button
               type="button"
               className="comp-send-btn is-stop"
@@ -1032,6 +1105,26 @@ export function Computer() {
                 </span>
               </button>
             )}
+            <button
+              type="button"
+              className={`comp-head-pill ${drawerOpen && drawerTab === "routines" ? "is-open" : ""}`}
+              onClick={() => toggleDrawer(undefined, "routines")}
+              title="Schedule future tasks & recurring Computer routines"
+              data-testid="computer-routines-btn"
+            >
+              <Clock size={12} aria-hidden />
+              <span>Routines{activeRoutineCount > 0 ? ` (${activeRoutineCount})` : ""}</span>
+            </button>
+            <button
+              type="button"
+              className={`comp-head-pill ${drawerOpen && drawerTab === "settings" ? "is-open" : ""}`}
+              onClick={() => toggleDrawer(undefined, "settings")}
+              title="Dedicated Computer models, safety, and routine settings"
+              data-testid="computer-settings-btn"
+            >
+              <SettingsIcon size={12} aria-hidden />
+              <span>Settings</span>
+            </button>
             <button
               type="button"
               className={`comp-head-pill ${drawerOpen && drawerTab === "logs" ? "is-open" : ""}`}
@@ -1305,6 +1398,26 @@ export function Computer() {
                             </div>
                           )}
 
+                          {turn.task.startsWith("[SCHEDULED ") &&
+                            turn.status !== "running" &&
+                            turn.id === activeSession?.id && (
+                              <div className="comp-routine-followup row gap small">
+                                <span className="muted small">Routine finished — finished your part?</span>
+                                <button
+                                  type="button"
+                                  className="ghost small"
+                                  disabled={launching}
+                                  onClick={() =>
+                                    void sendPrompt(
+                                      "I have done it — please review, verify, or continue with any follow-up.",
+                                    )
+                                  }
+                                >
+                                  I’ve done it
+                                </button>
+                              </div>
+                            )}
+
                           {/* Anti-lying visual verification status */}
                           {turn.verification && (
                             <div
@@ -1392,6 +1505,24 @@ export function Computer() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={drawerTab === "routines"}
+                  className={`comp-drawer-tab ${drawerTab === "routines" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("routines")}
+                >
+                  Routines
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "settings"}
+                  className={`comp-drawer-tab ${drawerTab === "settings" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("settings")}
+                >
+                  Settings
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={drawerTab === "logs"}
                   className={`comp-drawer-tab ${drawerTab === "logs" ? "is-on" : ""}`}
                   onClick={() => setDrawerTab("logs")}
@@ -1465,6 +1596,27 @@ export function Computer() {
                   sessions.length * 1000 +
                   sessions.filter((s) => s.status !== "running").length
                 }
+              />
+            ) : drawerTab === "routines" ? (
+              <ComputerRoutinesPanel
+                refreshKey={sessions.length * 1000 + turns.length}
+                harness={selectedProvider}
+                model={selectedModel}
+                activeSessionId={activeSession?.id ?? null}
+                onOpenSession={(sid) => void openSessionById(sid)}
+                onCountChange={setActiveRoutineCount}
+              />
+            ) : drawerTab === "settings" ? (
+              <ComputerSettingsPanel
+                compact
+                onSaved={(saved) => {
+                  setCompSettings(saved);
+                  if (saved.default_harness) {
+                    userPicked.current = false;
+                    setSelectedProvider(saved.default_harness);
+                    if (saved.default_model) setSelectedModel(saved.default_model);
+                  }
+                }}
               />
             ) : (
               <>

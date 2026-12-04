@@ -81,10 +81,23 @@
 //! GET  /api/notifications         notification preferences
 //! POST /api/notifications         update notification preferences
 //! POST /api/notifications/test    send a test notification
-//! GET  /api/schedules             scheduled recurring runs
+//! GET  /api/schedules             scheduled recurring and one-shot project runs
 //! POST /api/schedules             add or update a schedule
 //! POST /api/schedules/{id}/toggle enable or disable a schedule
 //! POST /api/schedules/{id}/remove remove a schedule
+//! POST /api/schedules/{id}/run    trigger a schedule immediately
+//! GET  /api/computer/routines     Computer Team routines and scheduled future tasks
+//! POST /api/computer/routines     create or update a routine or one-shot future task
+//! POST /api/computer/routines/{id}/toggle enable or pause a Computer routine
+//! POST /api/computer/routines/{id}/remove remove a Computer routine
+//! POST /api/computer/routines/{id}/run    run a Computer routine immediately
+//! POST /api/computer/routines/clear-completed remove finished one-shot tasks
+//! GET  /api/computer/settings     dedicated Computer Team & Routines settings
+//! POST /api/computer/settings     update dedicated Computer Team & Routines settings
+//! GET  /api/computer/macros       list saved Computer macros
+//! POST /api/computer/macros/{name}/run    replay a saved macro
+//! POST /api/computer/macros/{name}/remove delete a saved macro
+//! POST /api/computer/open-file  open a local file:// path in the host's default application
 //! GET  /api/web-access            Phase 1 web access settings, vault status, and cache stats
 //! POST /api/web-access            update web access settings and vault provider API key
 //! POST /api/web-access/cache/clear clear cached web fetches
@@ -489,6 +502,7 @@ impl Server {
         let router = router(app.clone());
         let _ = app.router.set(router.clone());
         app.spawn_alerts();
+        crate::scheduler::spawn_runner(Arc::downgrade(&app));
         crate::supabase::SupabaseBridge::spawn(app.clone());
         // Opened to LAN or Tailscale from Connect before: open it again.
         if let Ok(settings) = crate::settings::Settings::load(&app.project()) {
@@ -541,6 +555,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/search", get(web_search))
         .route("/api/providers", get(providers))
         .route("/api/providers/usage", get(provider_usage))
+        .route("/api/providers/usage/refresh", post(provider_usage_refresh))
         .route("/api/templates", get(templates))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/open", post(open_project))
@@ -562,6 +577,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/notes", get(desk::notes).post(desk::add_note))
         .route("/api/runs/{id}/notes/batch", post(desk::add_notes_batch))
         .route("/api/runs/{id}/notes/{note}", post(desk::edit_note))
+        .route("/api/runs/{id}/notes/{note}/promote", post(desk::promote_note))
+        .route("/api/runs/{id}/swarm", get(desk::get_swarm).post(desk::post_swarm))
         .route("/api/runs/{id}/rewind", post(rewind_run))
         .route("/api/runs/{id}/terminal", post(desk::terminal))
         .route("/api/runs/{id}/diff", get(desk::diff))
@@ -667,9 +684,24 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/mcp/{name}/remove", post(ops::remove_mcp))
         .route("/api/notifications", get(ops::get_notifications).post(ops::update_notifications))
         .route("/api/notifications/test", post(ops::test_notification))
+        .route("/api/notifications/feed", get(ops::get_notifications_feed))
+        .route("/api/notifications/read", post(ops::mark_notifications_read))
+        .route("/api/notifications/clear", post(ops::clear_notifications_feed))
         .route("/api/schedules", get(ops::list_schedules).post(ops::upsert_schedule))
         .route("/api/schedules/{id}/toggle", post(ops::toggle_schedule))
         .route("/api/schedules/{id}/remove", post(ops::remove_schedule))
+        .route("/api/schedules/{id}/run", post(ops::run_schedule))
+        .route("/api/computer/routines", get(ops::list_computer_routines).post(ops::upsert_computer_routine))
+        .route("/api/computer/routines/clear-completed", post(ops::clear_completed_computer_routines))
+        .route("/api/computer/routines/{id}/toggle", post(ops::toggle_computer_routine))
+        .route("/api/computer/routines/{id}/remove", post(ops::remove_computer_routine))
+        .route("/api/computer/routines/{id}/run", post(ops::run_computer_routine))
+        .route("/api/computer/routines/{id}/relay", post(ops::relay_computer_routine))
+        .route("/api/computer/settings", get(ops::get_computer_settings).post(ops::update_computer_settings))
+        .route("/api/computer/macros", get(ops::list_computer_macros))
+        .route("/api/computer/macros/{name}/run", post(ops::run_computer_macro))
+        .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
+        .route("/api/computer/open-file", post(ops::open_computer_file))
         .route("/api/issues/parse", post(ops::parse_issue))
         .route("/api/runs/{id}/attachments", get(ops::list_attachments).post(ops::add_attachment))
         .route("/api/runs/{id}/pr/status", get(ops::pr_status))
@@ -824,7 +856,7 @@ async fn json_errors(request: Request, next: Next) -> Response {
     reply
 }
 
-pub(crate) struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(StatusCode, pub(crate) String);
 
 pub(crate) fn fail(status: StatusCode, message: impl Into<String>) -> ApiError {
     ApiError(status, message.into())
@@ -973,7 +1005,7 @@ impl App {
         self.project_slot.lock().unwrap().clone()
     }
 
-    fn records(&self) -> Records {
+    pub(crate) fn records(&self) -> Records {
         self.records_slot.lock().unwrap().clone()
     }
 
@@ -1808,6 +1840,35 @@ pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<New
     accepted(json!({ "id": id }))
 }
 
+impl App {
+    /// Launch a project run triggered by a due or manually-run [`crate::scheduler::ScheduledRun`].
+    pub(crate) async fn launch_scheduled_run(
+        self: &Arc<Self>,
+        sched: crate::scheduler::ScheduledRun,
+    ) -> Result<String, ApiError> {
+        let id = format!("sched-{}", random_hex(4)?);
+        let body = NewRun {
+            id: Some(id.clone()),
+            prompt: Some(sched.prompt),
+            plan: None,
+            yes: sched.auto_approve,
+            roles: serde_json::Map::new(),
+            models: serde_json::Map::new(),
+            parallel: None,
+            timeout_secs: None,
+            template: None,
+            max_cost_usd: sched.max_cost_usd,
+            mode: None,
+            permission_mode: None,
+            goal: None,
+            goal_max_turns: None,
+            computer_use: None,
+        };
+        let _ = create_run(State(Arc::clone(self)), Json(body)).await?;
+        Ok(id)
+    }
+}
+
 pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let run = app.known(&id)?;
     let mut view = app.view(&id, &run)?;
@@ -2334,10 +2395,43 @@ async fn providers(State(app): State<Arc<App>>, Query(query): Query<HashMap<Stri
 
 async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
     let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let usage = app.live.usage.clone();
+    let oauth_polling = saved.usage.oauth_polling;
+    let _ = tokio::task::spawn_blocking(move || {
+        usage.refresh(oauth_polling);
+    })
+    .await;
+    let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
     ok(json!({
         "usage": app.live.usage.snapshot(),
         "oauth_polling": saved.usage.oauth_polling,
         "warning_threshold_pct": crate::usage::WARNING_THRESHOLD_PCT,
+        "activity": activity,
+    }))
+}
+
+async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
+    let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+    let usage = app.live.usage.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        usage.refresh(true);
+    })
+    .await;
+    for st in tm_harness::setup::provider_statuses().await {
+        if st.installed && st.signed_in == Some(true) {
+            app.live.usage.record_signed_in_fallback(
+                &st.id,
+                st.account,
+                "Signed in · usage updates live as runs execute".into(),
+            );
+        }
+    }
+    let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
+    ok(json!({
+        "usage": app.live.usage.snapshot(),
+        "oauth_polling": saved.usage.oauth_polling,
+        "warning_threshold_pct": crate::usage::WARNING_THRESHOLD_PCT,
+        "activity": activity,
     }))
 }
 

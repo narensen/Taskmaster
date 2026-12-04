@@ -73,7 +73,7 @@ const DEFAULTS: Prefs = {
   searchEndpoint: "",
   motion: true,
   density: "comfortable",
-  theme: "dark",
+  theme: "light",
   roleDefaults: {},
   daemons: [],
   runFlags: {},

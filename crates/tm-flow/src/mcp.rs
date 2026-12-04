@@ -16,7 +16,7 @@ use crate::model::{Edge, FLOW_DIR, Node};
 use crate::query::{MAX_QUERY_CHARS, execute_op, read_node_source_slice};
 use crate::retrieval::{
     DEFAULT_SMART_CONTEXT_BUDGET, blast_radius_with_graph, federated_search_graphs,
-    smart_context_with_graph, trace_taint_with_graph,
+    trace_taint_with_graph,
 };
 use crate::search::{SearchConfig, hybrid_locate_files_in_tree_with_config};
 use crate::store::FlowDb;
@@ -26,6 +26,7 @@ struct CachedWorkspace {
     dir: PathBuf,
     label: String,
     index_mtime: Option<SystemTime>,
+    last_fresh_check: Option<SystemTime>,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
 }
@@ -51,6 +52,7 @@ impl CachedWorkspace {
             .to_string();
         Ok(Self {
             index_mtime: Self::sqlite_mtime(&dir),
+            last_fresh_check: Some(SystemTime::now()),
             dir,
             label,
             nodes,
@@ -59,6 +61,14 @@ impl CachedWorkspace {
     }
 
     fn refresh_if_changed(&mut self) -> anyhow::Result<()> {
+        let should_probe = self
+            .last_fresh_check
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|d| d >= std::time::Duration::from_secs(1));
+        if should_probe {
+            let _ = crate::update::ensure_fresh_fast(&self.dir);
+            self.last_fresh_check = Some(SystemTime::now());
+        }
         let cur = Self::sqlite_mtime(&self.dir);
         if cur != self.index_mtime {
             let db = FlowDb::open_or_rebuild(&self.dir)?;
@@ -220,6 +230,19 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "flow_path",
+            "description": "Shortest call, import, or HTTP endpoint path between two symbols or files.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "depth": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
             "name": "flow_source",
             "description": "Exact AST line span of symbol ID(s).",
             "inputSchema": {
@@ -281,11 +304,12 @@ fn call_tool(cache: &mut [CachedWorkspace], name: &str, args: &Value) -> Value {
                     .unwrap_or(DEFAULT_SMART_CONTEXT_BUDGET);
                 let depth = args["depth"].as_u64().map(|n| n as usize).unwrap_or(2);
                 let include_tests = args["include_tests"].as_bool().unwrap_or(true);
+                let signatures_only = args["signatures_only"].as_bool().unwrap_or(false);
                 let extra_refs: Vec<(&str, &[Node], &[Edge])> = rest
                     .iter()
                     .map(|w| (w.label.as_str(), w.nodes.as_slice(), w.edges.as_slice()))
                     .collect();
-                smart_context_with_graph(
+                crate::retrieval::smart_context_with_options(
                     &primary.dir,
                     &primary.nodes,
                     &primary.edges,
@@ -293,6 +317,7 @@ fn call_tool(cache: &mut [CachedWorkspace], name: &str, args: &Value) -> Value {
                     budget,
                     depth,
                     include_tests,
+                    signatures_only,
                     &extra_refs,
                 )
                 .map(|(_, text)| text)
@@ -355,6 +380,13 @@ fn call_tool(cache: &mut [CachedWorkspace], name: &str, args: &Value) -> Value {
                 let target = args["target"].as_str().map(str::trim).filter(|s| !s.is_empty());
                 let depth = args["depth"].as_u64().map(|n| n as usize).unwrap_or(4);
                 trace_taint_with_graph(&primary.dir, &primary.nodes, &primary.edges, target, depth)
+                    .map(|(_, text)| text)
+            }
+            "flow_path" => {
+                let from = args["from"].as_str().unwrap_or("").trim();
+                let to = args["to"].as_str().unwrap_or("").trim();
+                let depth = args["depth"].as_u64().map(|n| n as usize).unwrap_or(5);
+                crate::retrieval::trace_path_with_graph(&primary.nodes, &primary.edges, from, to, depth)
                     .map(|(_, text)| text)
             }
             "flow_source" => {

@@ -3,12 +3,14 @@
 //! Connects over loopback (`http://127.0.0.1:9222`) to the isolated Chrome instance running
 //! inside Taskmaster's Virtual Computer (`Xvfb`) and exposes ultra-fast (~10–25ms) DOM
 //! inspection and interaction MCP tools:
-//! - `browser_dom`: list visible interactive elements (`idx`, `tag`, `role`, `label`, `selector`, `0–1000` coords) + page text.
-//! - `browser_click`: click any element by `idx`, CSS `selector`, or visible `text` using real CDP mouse events.
-//! - `browser_fill`: focus + clear + insert arbitrary text (including React/contenteditable/Unicode/newlines) via CDP `Input.insertText` + optional `Enter` submit.
+//! - `browser_dom`: list visible interactive elements (`idx`, `tag`, `role`, `label`, `selector`, `0–1000` coords) + page text across document, open shadow roots, and same-origin iframes.
+//! - `browser_click`: click any element by `idx`, CSS `selector`, or visible `text` using real CDP mouse events, with optional `dom_after`.
+//! - `browser_fill`: focus + clear + insert arbitrary text (including React/contenteditable/Unicode/newlines) via CDP `Input.insertText` + optional `Enter` submit and `dom_after`.
+//! - `browser_batch`: execute up to 12 browser steps (`open`, `navigate`, `switch`, `click`, `fill`, `press`, `scroll`, `wait`, `dom`) over a single CDP WebSocket connection.
 //! - `browser_eval`: run JavaScript in the active tab and return JSON.
 //! - `browser_tabs`: list, switch, open, navigate, or close tabs in Virtual Chrome.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,10 +100,27 @@ fn open_target_http(port: u16, target_url: &str) -> anyhow::Result<CdpTarget> {
     resp.into_json().context("invalid JSON from Chrome /json/new")
 }
 
-/// Lightweight per-call CDP WebSocket session bound to one page tab.
+struct PooledCdp {
+    tab_id: String,
+    ws_url: String,
+    page: CdpPage,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadEvent {
+    guid: String,
+    filename: String,
+    state: String,
+    received_bytes: u64,
+}
+
+/// Persistent or per-call CDP WebSocket session bound to one page tab.
 struct CdpPage {
     socket: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     next_id: u64,
+    monitoring_enabled: bool,
+    events: Vec<String>,
+    downloads: Vec<DownloadEvent>,
 }
 
 impl CdpPage {
@@ -113,7 +132,139 @@ impl CdpPage {
         .await
         .context("timed out connecting to Chrome tab WebSocket")?
         .context("could not connect to Chrome tab WebSocket")?;
-        Ok(Self { socket, next_id: 0 })
+        Ok(Self {
+            socket,
+            next_id: 0,
+            monitoring_enabled: false,
+            events: Vec::new(),
+            downloads: Vec::new(),
+        })
+    }
+
+    fn record_event(&mut self, val: &Value) {
+        let Some(method) = val.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let params = val.get("params").unwrap_or(&Value::Null);
+        let msg = match method {
+            "Runtime.exceptionThrown" => {
+                let desc = params
+                    .pointer("/exceptionDetails/exception/description")
+                    .or_else(|| params.pointer("/exceptionDetails/text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("uncaught exception");
+                Some(format!("JS error: {}", clip_cdp_msg(desc, 160)))
+            }
+            "Runtime.consoleAPICalled" => {
+                if params.get("type").and_then(Value::as_str) != Some("error") {
+                    return;
+                }
+                let joined = params
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|a| {
+                                a.get("value")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| a.get("description").and_then(Value::as_str))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                if joined.trim().is_empty() {
+                    return;
+                }
+                Some(format!("Console error: {}", clip_cdp_msg(&joined, 160)))
+            }
+            "Network.responseReceived" => {
+                let status = params.pointer("/response/status").and_then(Value::as_u64).unwrap_or(0);
+                if status < 400 {
+                    return;
+                }
+                let url = params.pointer("/response/url").and_then(Value::as_str).unwrap_or("");
+                if url.ends_with("/favicon.ico") && status == 404 {
+                    return;
+                }
+                Some(format!("HTTP {status}: {}", clip_cdp_msg(url, 120)))
+            }
+            "Network.loadingFailed" => {
+                if params.get("canceled").and_then(Value::as_bool) == Some(true) {
+                    return;
+                }
+                let err_txt = params.get("errorText").and_then(Value::as_str).unwrap_or("failed");
+                Some(format!("Network error: {}", clip_cdp_msg(err_txt, 120)))
+            }
+            "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
+                let guid = params.get("guid").and_then(Value::as_str).unwrap_or("").to_string();
+                let filename = params
+                    .get("suggestedFilename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !guid.is_empty() {
+                    if let Some(ex) = self.downloads.iter_mut().find(|d| d.guid == guid) {
+                        if !filename.is_empty() {
+                            ex.filename = filename;
+                        }
+                    } else {
+                        if self.downloads.len() >= 20 {
+                            self.downloads.remove(0);
+                        }
+                        self.downloads.push(DownloadEvent {
+                            guid,
+                            filename,
+                            state: "inProgress".into(),
+                            received_bytes: 0,
+                        });
+                    }
+                }
+                None
+            }
+            "Browser.downloadProgress" | "Page.downloadProgress" => {
+                let guid = params.get("guid").and_then(Value::as_str).unwrap_or("").to_string();
+                let st = params.get("state").and_then(Value::as_str).unwrap_or("inProgress").to_string();
+                let bytes = params.get("receivedBytes").and_then(Value::as_u64).unwrap_or(0);
+                if !guid.is_empty() {
+                    if let Some(ex) = self.downloads.iter_mut().find(|d| d.guid == guid) {
+                        ex.state = st;
+                        ex.received_bytes = bytes;
+                    } else {
+                        if self.downloads.len() >= 20 {
+                            self.downloads.remove(0);
+                        }
+                        self.downloads.push(DownloadEvent {
+                            guid,
+                            filename: String::new(),
+                            state: st,
+                            received_bytes: bytes,
+                        });
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(m) = msg {
+            if self.events.len() >= 15 {
+                self.events.remove(0);
+            }
+            self.events.push(m);
+        }
+    }
+
+    fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
+    }
+
+    async fn enable_monitoring(&mut self) {
+        if self.monitoring_enabled {
+            return;
+        }
+        let _ = self.call("Runtime.enable", json!({})).await;
+        let _ = self.call("Network.enable", json!({})).await;
+        self.monitoring_enabled = true;
     }
 
     async fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
@@ -144,6 +295,7 @@ impl CdpPage {
                 }
                 return Ok(val.get("result").cloned().unwrap_or(Value::Null));
             }
+            self.record_event(&val);
         }
     }
 
@@ -170,6 +322,29 @@ impl CdpPage {
         Ok(res.pointer("/result/value").cloned().unwrap_or(Value::Null))
     }
 
+    async fn eval_remote_object(&mut self, expr: &str) -> anyhow::Result<Option<String>> {
+        let res = self
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "awaitPromise": true,
+                    "returnByValue": false,
+                    "userGesture": true,
+                }),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            let desc = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JS exception");
+            bail!("Page JS error: {desc}");
+        }
+        Ok(res.pointer("/result/objectId").and_then(Value::as_str).map(str::to_string))
+    }
+
     async fn dispatch_click(&mut self, x: f64, y: f64) -> anyhow::Result<()> {
         self.call(
             "Input.dispatchMouseEvent",
@@ -190,43 +365,221 @@ impl CdpPage {
     }
 
     async fn dispatch_enter(&mut self) -> anyhow::Result<()> {
-        self.call(
-            "Input.dispatchKeyEvent",
-            json!({
-                "type": "rawKeyDown",
-                "key": "Enter",
-                "code": "Enter",
-                "windowsVirtualKeyCode": 13,
-                "nativeVirtualKeyCode": 13,
-                "text": "\r",
-            }),
-        )
-        .await?;
+        self.dispatch_key("Enter").await
+    }
+
+    async fn dispatch_key(&mut self, combo: &str) -> anyhow::Result<()> {
+        let (modifiers, key_tok) = parse_cdp_key_combo(combo)?;
+        let (key, code, vk, text) = cdp_key_spec(&key_tok)?;
+        let mut down = json!({
+            "type": "rawKeyDown",
+            "key": key,
+            "code": code,
+            "windowsVirtualKeyCode": vk,
+            "nativeVirtualKeyCode": vk,
+            "modifiers": modifiers,
+        });
+        if modifiers == 0 && !text.is_empty() {
+            down["text"] = Value::String(text.clone());
+        }
+        self.call("Input.dispatchKeyEvent", down).await?;
         self.call(
             "Input.dispatchKeyEvent",
             json!({
                 "type": "keyUp",
-                "key": "Enter",
-                "code": "Enter",
-                "windowsVirtualKeyCode": 13,
-                "nativeVirtualKeyCode": 13,
+                "key": key,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+                "modifiers": modifiers,
             }),
         )
         .await?;
         Ok(())
     }
+
+    async fn dispatch_scroll(&mut self, delta_x: f64, delta_y: f64, x: f64, y: f64) -> anyhow::Result<()> {
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "deltaX": delta_x,
+                "deltaY": delta_y,
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn wait_ready(&mut self, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(200, 8000));
+        while Instant::now() < deadline {
+            if let Ok(state) = self.eval_json("document.readyState").await
+                && matches!(state.as_str(), Some("interactive" | "complete"))
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+    }
+
+    /// Wait in-page until `document.readyState !== 'loading'` and structural DOM mutations
+    /// have gone quiet for `quiet_ms`, returning early on fast pages instead of fixed sleeps.
+    async fn wait_dom_settled(&mut self, max_wait_ms: u64, quiet_ms: u64) -> bool {
+        let max_ms = max_wait_ms.clamp(120, 8000);
+        let q_ms = quiet_ms.clamp(50, 1500);
+        let expr = format!(
+            "(function(){{ return new Promise(function(resolve){{ \
+                var done = false; var tQuiet = null; var tMax = null; var obs = null; \
+                function finish(s){{ if(done) return; done = true; try{{ if(obs) obs.disconnect(); }}catch(e){{}} clearTimeout(tQuiet); clearTimeout(tMax); resolve(Boolean(s)); }} \
+                function bump(){{ clearTimeout(tQuiet); tQuiet = setTimeout(function(){{ if(document.readyState !== 'loading') finish(true); }}, {q_ms}); }} \
+                tMax = setTimeout(function(){{ finish(false); }}, {max_ms}); \
+                try {{ var target = document.body || document.documentElement; \
+                  if(target) {{ obs = new MutationObserver(bump); obs.observe(target, {{ childList: true, subtree: true, characterData: true }}); }} \
+                }} catch(e) {{}} \
+                bump(); \
+            }}); }})()"
+        );
+        self.eval_json(&expr).await.ok().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
 }
 
+fn clip_cdp_msg(s: &str, max_chars: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (i, ch) in flat.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_cdp_key_combo(combo: &str) -> anyhow::Result<(u32, String)> {
+    let mut modifiers = 0u32;
+    let mut key_tok = String::new();
+    for raw in combo.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+        match raw.to_ascii_lowercase().as_str() {
+            "alt" => modifiers |= 1,
+            "ctrl" | "control" => modifiers |= 2,
+            "meta" | "super" | "cmd" | "win" => modifiers |= 4,
+            "shift" => modifiers |= 8,
+            _ => key_tok = raw.to_string(),
+        }
+    }
+    if key_tok.is_empty() {
+        bail!("invalid key specification `{combo}`");
+    }
+    Ok((modifiers, key_tok))
+}
+
+fn cdp_key_spec(tok: &str) -> anyhow::Result<(String, String, u32, String)> {
+    let low = tok.to_ascii_lowercase();
+    let mapped = match low.as_str() {
+        "enter" | "return" => ("Enter", "Enter", 13, "\r"),
+        "tab" => ("Tab", "Tab", 9, "\t"),
+        "esc" | "escape" => ("Escape", "Escape", 27, ""),
+        "backspace" => ("Backspace", "Backspace", 8, ""),
+        "delete" | "del" => ("Delete", "Delete", 46, ""),
+        "space" => (" ", "Space", 32, " "),
+        "up" | "arrowup" => ("ArrowUp", "ArrowUp", 38, ""),
+        "down" | "arrowdown" => ("ArrowDown", "ArrowDown", 40, ""),
+        "left" | "arrowleft" => ("ArrowLeft", "ArrowLeft", 37, ""),
+        "right" | "arrowright" => ("ArrowRight", "ArrowRight", 39, ""),
+        "home" => ("Home", "Home", 36, ""),
+        "end" => ("End", "End", 35, ""),
+        "pageup" | "pgup" => ("PageUp", "PageUp", 33, ""),
+        "pagedown" | "pgdn" => ("PageDown", "PageDown", 34, ""),
+        _ if tok.len() == 1 => {
+            let ch = tok.chars().next().unwrap();
+            if ch.is_ascii_alphabetic() {
+                let up = ch.to_ascii_uppercase();
+                let vk = up as u32;
+                return Ok((
+                    tok.to_string(),
+                    format!("Key{up}"),
+                    vk,
+                    tok.to_string(),
+                ));
+            }
+            if ch.is_ascii_digit() {
+                return Ok((
+                    tok.to_string(),
+                    format!("Digit{ch}"),
+                    ch as u32,
+                    tok.to_string(),
+                ));
+            }
+            return Ok((tok.to_string(), tok.to_string(), 0, tok.to_string()));
+        }
+        _ => bail!("unsupported key `{tok}` for CDP dispatch"),
+    };
+    Ok((
+        mapped.0.to_string(),
+        mapped.1.to_string(),
+        mapped.2,
+        mapped.3.to_string(),
+    ))
+}
+
+/// Shared JS helper snippet (injected inside `DOM_SNAPSHOT_JS` and `LOCATE_ELEMENT_JS`)
+/// to traverse the main document, open `shadowRoot` trees, and same-origin `iframe` documents
+/// while computing top-level viewport coordinate offsets.
+const COLLECT_ROOTS_JS: &str = r#"
+  function collectRoots() {
+    const roots = [];
+    const seenDocs = new Set([document]);
+    let visitedNodes = 0;
+    function visit(root, doc, ox, oy, depth) {
+      if (!root || depth > 4 || visitedNodes > 6000) return;
+      roots.push({ root, doc, ox, oy });
+      let nodes = [];
+      try { nodes = root.querySelectorAll('*'); } catch (e) { return; }
+      const cap = Math.min(nodes.length, 6000 - visitedNodes);
+      for (let i = 0; i < cap; i++) {
+        visitedNodes++;
+        const el = nodes[i];
+        if (el.shadowRoot) {
+          visit(el.shadowRoot, doc, ox, oy, depth + 1);
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            const idoc = el.contentDocument;
+            if (idoc && !seenDocs.has(idoc)) {
+              seenDocs.add(idoc);
+              const fr = el.getBoundingClientRect();
+              if (fr.width >= 4 && fr.height >= 4) {
+                visit(idoc, idoc, ox + fr.left, oy + fr.top, depth + 1);
+              }
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    visit(document, document, 0, 0, 0);
+    return roots;
+  }
+"#;
+
 /// JavaScript executed inside the active Chrome tab to stamp `data-tm-idx` on visible
-/// interactive elements and return a compact structured DOM map + viewport `0–1000` coords.
+/// interactive elements (across document, open shadow roots, and same-origin iframes)
+/// and return a compact structured DOM map + viewport `0–1000` coords.
 const DOM_SNAPSHOT_JS: &str = r#"(function(filterStr, maxEls, includeText) {
   const filter = (filterStr || '').trim().toLowerCase();
   const limit = Math.max(10, Math.min(150, maxEls || 80));
   const vw = window.innerWidth || 1920;
   const vh = window.innerHeight || 1080;
+__COLLECT_ROOTS__
+  const roots = collectRoots();
 
-  // Clear previous transient index markers
-  document.querySelectorAll('[data-tm-idx]').forEach(el => el.removeAttribute('data-tm-idx'));
+  // Clear previous transient index markers across all reachable roots.
+  for (const r of roots) {
+    try { r.root.querySelectorAll('[data-tm-idx]').forEach(el => el.removeAttribute('data-tm-idx')); } catch (e) {}
+  }
 
   const selector = [
     'a[href]', 'button', 'input:not([type="hidden"])', 'textarea', 'select',
@@ -236,23 +589,24 @@ const DOM_SNAPSHOT_JS: &str = r#"(function(filterStr, maxEls, includeText) {
     '[contenteditable=""]', '[data-testid]', '[aria-label]'
   ].join(',');
 
-  function isVisible(el) {
-    const st = window.getComputedStyle(el);
+  function isVisible(el, doc, ox, oy) {
+    const win = (doc && doc.defaultView) || window;
+    const st = win.getComputedStyle(el);
     if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
     const r = el.getBoundingClientRect();
     if (r.width < 4 || r.height < 4) return false;
-    if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) return false;
+    if (r.bottom + oy < 0 || r.right + ox < 0 || r.top + oy > vh || r.left + ox > vw) return false;
     return true;
   }
 
-  function bestLabel(el) {
+  function bestLabel(el, doc) {
     const aria = el.getAttribute('aria-label') || '';
     const ph = el.getAttribute('placeholder') || '';
     const title = el.getAttribute('title') || '';
     const alt = el.getAttribute('alt') || '';
     let labelText = '';
-    if (el.id) {
-      const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
+    if (el.id && doc) {
+      const lab = doc.querySelector('label[for="' + CSS.escape(el.id) + '"]');
       if (lab) labelText = (lab.innerText || '').trim();
     }
     const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -260,75 +614,93 @@ const DOM_SNAPSHOT_JS: &str = r#"(function(filterStr, maxEls, includeText) {
     return raw.slice(0, 90);
   }
 
-  function bestSelector(el, idx) {
-    if (el.id && /^[A-Za-z_][A-Za-z0-9_:-]*$/.test(el.id)) return '#' + el.id;
-    const dt = el.getAttribute('data-testid');
-    if (dt) return '[data-testid="' + dt.replace(/"/g, '\\"') + '"]';
+  function bestSelector(el, idx, inNested) {
+    if (!inNested) {
+      if (el.id && /^[A-Za-z_][A-Za-z0-9_:-]*$/.test(el.id)) return '#' + el.id;
+      const dt = el.getAttribute('data-testid');
+      if (dt) return '[data-testid="' + dt.replace(/"/g, '\\"') + '"]';
+    }
     return '[data-tm-idx="' + idx + '"]';
   }
 
   const seen = new Set();
   const elements = [];
   let idx = 1;
-  for (const el of document.querySelectorAll(selector)) {
+  for (const rt of roots) {
     if (elements.length >= limit) break;
-    if (seen.has(el) || !isVisible(el)) continue;
-    const tag = el.tagName.toLowerCase();
-    const role = el.getAttribute('role') || '';
-    const type = el.getAttribute('type') || '';
-    const isEditable = el.isContentEditable || tag === 'input' || tag === 'textarea' || tag === 'select';
-    const isInteractive = isEditable || tag === 'a' || tag === 'button' ||
-      ['button','link','textbox','searchbox','combobox','menuitem','tab','option','checkbox','switch'].includes(role);
-    if (!isInteractive) continue;
+    let found = [];
+    try { found = rt.root.querySelectorAll(selector); } catch (e) { continue; }
+    const inNested = rt.root !== document;
+    for (const el of found) {
+      if (elements.length >= limit) break;
+      if (seen.has(el) || !isVisible(el, rt.doc, rt.ox, rt.oy)) continue;
+      const tag = el.tagName.toLowerCase();
+      const role = el.getAttribute('role') || '';
+      const type = el.getAttribute('type') || '';
+      const isEditable = el.isContentEditable || tag === 'input' || tag === 'textarea' || tag === 'select';
+      const isInteractive = isEditable || tag === 'a' || tag === 'button' ||
+        ['button','link','textbox','searchbox','combobox','menuitem','tab','option','checkbox','switch'].includes(role);
+      if (!isInteractive) continue;
 
-    const label = bestLabel(el);
-    if (!label && !isEditable) continue;
+      const label = bestLabel(el, rt.doc);
+      if (!label && !isEditable) continue;
 
-    const r = el.getBoundingClientRect();
-    const cx = r.left + r.width / 2;
-    const cy = r.top + r.height / 2;
-    const nx = Math.max(0, Math.min(999, Math.round((cx / vw) * 1000)));
-    const ny = Math.max(0, Math.min(999, Math.round((cy / vh) * 1000)));
+      const r = el.getBoundingClientRect();
+      const cx = r.left + rt.ox + r.width / 2;
+      const cy = r.top + rt.oy + r.height / 2;
+      const nx = Math.max(0, Math.min(999, Math.round((cx / vw) * 1000)));
+      const ny = Math.max(0, Math.min(999, Math.round((cy / vh) * 1000)));
 
-    let val = '';
-    if (tag === 'input' && type.toLowerCase() === 'password') {
-      val = el.value ? '[password]' : '';
-    } else if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-      val = String(el.value || '').slice(0, 80);
-    } else if (el.isContentEditable) {
-      val = (el.innerText || '').trim().slice(0, 80);
+      let val = '';
+      if (tag === 'input' && type.toLowerCase() === 'password') {
+        val = el.value ? '[password]' : '';
+      } else if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+        val = String(el.value || '').slice(0, 80);
+      } else if (el.isContentEditable) {
+        val = (el.innerText || '').trim().slice(0, 80);
+      }
+
+      if (filter) {
+        const hay = (label + ' ' + tag + ' ' + role + ' ' + type + ' ' + val + ' ' + (el.getAttribute('href') || '')).toLowerCase();
+        if (!hay.includes(filter)) continue;
+      }
+
+      seen.add(el);
+      el.setAttribute('data-tm-idx', String(idx));
+      const item = {
+        idx,
+        tag,
+        label,
+        nx,
+        ny,
+        selector: bestSelector(el, idx, inNested),
+      };
+      if (role) item.role = role;
+      if (type) item.type = type;
+      if (val) item.value = val;
+      if (el.isContentEditable) item.editable = true;
+      if (rt.doc && rt.doc.activeElement === el) item.focused = true;
+      if (inNested) item.nested = true;
+      elements.push(item);
+      idx++;
     }
-
-    if (filter) {
-      const hay = (label + ' ' + tag + ' ' + role + ' ' + type + ' ' + val + ' ' + (el.getAttribute('href') || '')).toLowerCase();
-      if (!hay.includes(filter)) continue;
-    }
-
-    seen.add(el);
-    el.setAttribute('data-tm-idx', String(idx));
-    const item = {
-      idx,
-      tag,
-      label,
-      nx,
-      ny,
-      selector: bestSelector(el, idx),
-    };
-    if (role) item.role = role;
-    if (type) item.type = type;
-    if (val) item.value = val;
-    if (el.isContentEditable) item.editable = true;
-    if (document.activeElement === el) item.focused = true;
-    elements.push(item);
-    idx++;
   }
 
   let pageText = '';
   if (includeText) {
     pageText = (document.body ? (document.body.innerText || '') : '')
       .replace(/\n{3,}/g, '\n\n')
-      .trim()
-      .slice(0, 1400);
+      .trim();
+    if (pageText.length < 1400) {
+      for (const rt of roots) {
+        if (rt.doc !== document && rt.doc.body) {
+          const sub = (rt.doc.body.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+          if (sub) pageText = (pageText ? pageText + '\n' + sub : sub);
+          if (pageText.length >= 1400) break;
+        }
+      }
+    }
+    pageText = pageText.slice(0, 1400);
   }
 
   return {
@@ -341,58 +713,95 @@ const DOM_SNAPSHOT_JS: &str = r#"(function(filterStr, maxEls, includeText) {
   };
 })"#;
 
-/// JavaScript to locate one element by `idx`, CSS `selector`, or visible `text`/`label`,
-/// scroll it into view, focus it, and return its exact viewport click coordinates.
+/// JavaScript to locate one element by `idx`, CSS `selector`, or visible `text`/`label`
+/// across main document, open shadow roots, and same-origin iframes, scroll it into view,
+/// focus it, and return its exact top-level viewport click coordinates.
 const LOCATE_ELEMENT_JS: &str = r#"(function(idx, selector, textQuery, editableOnly) {
+__COLLECT_ROOTS__
+  const roots = collectRoots();
+  function frameOffset(doc) {
+    let ox = 0, oy = 0, d = doc;
+    try {
+      while (d && d !== document && d.defaultView && d.defaultView.frameElement) {
+        const fe = d.defaultView.frameElement;
+        const fr = fe.getBoundingClientRect();
+        ox += fr.left;
+        oy += fr.top;
+        d = fe.ownerDocument;
+      }
+    } catch (e) {}
+    return { ox, oy };
+  }
+
   let el = null;
   if (idx !== null && idx !== undefined) {
-    el = document.querySelector('[data-tm-idx="' + idx + '"]');
+    for (const rt of roots) {
+      el = rt.root.querySelector('[data-tm-idx="' + idx + '"]');
+      if (el) break;
+    }
   }
   if (!el && selector) {
-    try { el = document.querySelector(selector); } catch (e) {}
+    for (const rt of roots) {
+      try { el = rt.root.querySelector(selector); } catch (e) {}
+      if (el) break;
+    }
   }
   if (!el && textQuery) {
     const q = textQuery.trim().toLowerCase();
     const sel = editableOnly
       ? 'input:not([type="hidden"]),textarea,[contenteditable="true"],[contenteditable=""],[role="textbox"],[role="searchbox"],[role="combobox"]'
       : 'a,button,input:not([type="hidden"]),textarea,select,[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="combobox"],[role="menuitem"],[role="tab"],[contenteditable="true"],[aria-label]';
-    const candidates = Array.from(document.querySelectorAll(sel));
     let bestScore = -1;
-    for (const c of candidates) {
-      const st = window.getComputedStyle(c);
-      if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
-      const r = c.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4) continue;
-      const parts = [
-        c.getAttribute('aria-label') || '',
-        c.getAttribute('placeholder') || '',
-        c.getAttribute('title') || '',
-        c.getAttribute('name') || '',
-        (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim(),
-      ];
-      if (c.id) {
-        const lab = document.querySelector('label[for="' + CSS.escape(c.id) + '"]');
-        if (lab) parts.push((lab.innerText || '').trim());
-      }
-      let score = -1;
-      for (const p of parts) {
-        const lp = p.toLowerCase();
-        if (!lp) continue;
-        if (lp === q) score = Math.max(score, 100);
-        else if (lp.startsWith(q)) score = Math.max(score, 80);
-        else if (lp.includes(q)) score = Math.max(score, 60);
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        el = c;
+    for (const rt of roots) {
+      const win = (rt.doc && rt.doc.defaultView) || window;
+      let candidates = [];
+      try { candidates = Array.from(rt.root.querySelectorAll(sel)); } catch (e) { continue; }
+      for (const c of candidates) {
+        const st = win.getComputedStyle(c);
+        if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+        const r = c.getBoundingClientRect();
+        if (r.width < 4 || r.height < 4) continue;
+        const parts = [
+          c.getAttribute('aria-label') || '',
+          c.getAttribute('placeholder') || '',
+          c.getAttribute('title') || '',
+          c.getAttribute('name') || '',
+          (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim(),
+        ];
+        if (c.id && rt.doc) {
+          const lab = rt.doc.querySelector('label[for="' + CSS.escape(c.id) + '"]');
+          if (lab) parts.push((lab.innerText || '').trim());
+        }
+        let score = -1;
+        for (const p of parts) {
+          const lp = p.toLowerCase();
+          if (!lp) continue;
+          if (lp === q) score = Math.max(score, 100);
+          else if (lp.startsWith(q)) score = Math.max(score, 80);
+          else if (lp.includes(q)) score = Math.max(score, 60);
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          el = c;
+        }
       }
     }
   }
   if (!el) return { found: false };
+  try {
+    let cur = el.ownerDocument;
+    while (cur && cur !== document && cur.defaultView && cur.defaultView.frameElement) {
+      cur.defaultView.frameElement.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+      cur = cur.defaultView.frameElement.ownerDocument;
+    }
+  } catch (e) {}
   el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+  const off = frameOffset(el.ownerDocument);
   const r = el.getBoundingClientRect();
-  const cx = Math.max(1, Math.min((window.innerWidth || 1920) - 1, r.left + r.width / 2));
-  const cy = Math.max(1, Math.min((window.innerHeight || 1080) - 1, r.top + r.height / 2));
+  const vw = window.innerWidth || 1920;
+  const vh = window.innerHeight || 1080;
+  const cx = Math.max(1, Math.min(vw - 1, r.left + off.ox + r.width / 2));
+  const cy = Math.max(1, Math.min(vh - 1, r.top + off.oy + r.height / 2));
   try { el.focus({ preventScroll: true }); } catch (e) {}
   return {
     found: true,
@@ -402,18 +811,212 @@ const LOCATE_ELEMENT_JS: &str = r#"(function(idx, selector, textQuery, editableO
     label: (el.getAttribute('aria-label') || el.getAttribute('placeholder') || (el.innerText || '').trim()).slice(0, 80),
     x: cx,
     y: cy,
-    nx: Math.round((cx / (window.innerWidth || 1920)) * 1000),
-    ny: Math.round((cy / (window.innerHeight || 1080)) * 1000),
+    nx: Math.round((cx / vw) * 1000),
+    ny: Math.round((cy / vh) * 1000),
   };
 })"#;
+
+fn render_dom_snapshot_js(filter: &str, max_elements: u64, include_text: bool) -> anyhow::Result<String> {
+    let body = DOM_SNAPSHOT_JS.replace("__COLLECT_ROOTS__", COLLECT_ROOTS_JS);
+    Ok(format!(
+        "({body})({}, {}, {})",
+        serde_json::to_string(filter)?,
+        max_elements,
+        include_text
+    ))
+}
+
+const FIND_FILE_INPUT_JS: &str = r#"(function(idx, selector, labelQuery) {
+__COLLECT_ROOTS__
+  const roots = collectRoots();
+  if (idx !== null && idx !== undefined) {
+    for (const rt of roots) {
+      const el = rt.root.querySelector('[data-tm-idx="' + idx + '"]');
+      if (el && el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'file') return el;
+    }
+  }
+  if (selector) {
+    for (const rt of roots) {
+      try {
+        const el = rt.root.querySelector(selector);
+        if (el && el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'file') return el;
+      } catch (e) {}
+    }
+  }
+  const q = (labelQuery || '').trim().toLowerCase();
+  let first = null;
+  for (const rt of roots) {
+    let inputs = [];
+    try { inputs = rt.root.querySelectorAll('input[type="file"]'); } catch (e) { continue; }
+    for (const el of inputs) {
+      if (!first) first = el;
+      if (!q) return el;
+      const aria = (el.getAttribute('aria-label') || el.getAttribute('name') || el.getAttribute('accept') || '').toLowerCase();
+      if (aria.includes(q)) return el;
+    }
+  }
+  return first;
+})"#;
+
+const EXTRACT_PAGE_JS: &str = r#"(function(mode, selector, maxChars) {
+__COLLECT_ROOTS__
+  const roots = collectRoots();
+  const cap = Math.max(500, Math.min(24000, maxChars || 10000));
+  const normMode = (mode || 'markdown').toLowerCase();
+
+  let scope = null;
+  if (selector) {
+    for (const rt of roots) {
+      try { scope = rt.root.querySelector(selector); } catch (e) {}
+      if (scope) break;
+    }
+  }
+
+  if (normMode === 'tables') {
+    const tables = [];
+    for (const rt of roots) {
+      const container = scope && rt.root.contains(scope) ? scope : rt.root;
+      if (scope && container === rt.root) continue;
+      let list = [];
+      try { list = container.querySelectorAll('table'); } catch (e) { continue; }
+      for (const tbl of list) {
+        if (tables.length >= 12) break;
+        const capEl = tbl.querySelector('caption');
+        const rows = [];
+        let headers = [];
+        const trs = tbl.querySelectorAll('tr');
+        for (let r = 0; r < trs.length && rows.length < 80; r++) {
+          const cells = Array.from(trs[r].querySelectorAll('th,td')).map(c => (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim());
+          if (!cells.some(Boolean)) continue;
+          if (r === 0 && trs[r].querySelectorAll('th').length > 0 && headers.length === 0) {
+            headers = cells;
+          } else {
+            rows.push(cells);
+          }
+        }
+        if (headers.length > 0 || rows.length > 0) {
+          tables.push({
+            caption: capEl ? (capEl.innerText || '').trim() : '',
+            headers,
+            rows,
+          });
+        }
+      }
+    }
+    return { url: location.href, title: document.title || '', mode: 'tables', count: tables.length, tables };
+  }
+
+  if (normMode === 'links') {
+    const seen = new Set();
+    const links = [];
+    for (const rt of roots) {
+      const container = scope && rt.root.contains(scope) ? scope : rt.root;
+      if (scope && container === rt.root) continue;
+      let anchors = [];
+      try { anchors = container.querySelectorAll('a[href]'); } catch (e) { continue; }
+      for (const a of anchors) {
+        if (links.length >= 150) break;
+        const href = a.href || a.getAttribute('href') || '';
+        const text = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (!href || href.startsWith('javascript:') || seen.has(href + '|' + text)) continue;
+        seen.add(href + '|' + text);
+        links.push({ text: text.slice(0, 120), href: href.slice(0, 300) });
+      }
+    }
+    return { url: location.href, title: document.title || '', mode: 'links', count: links.length, links };
+  }
+
+  const rootTarget = scope || (normMode === 'article' ? (document.querySelector('main,article,[role="main"]') || document.body) : document.body);
+  if (!rootTarget) return { url: location.href, title: document.title || '', mode: normMode, content: '' };
+
+  const out = [];
+  let len = 0;
+  function pushLine(ln) {
+    const clean = (ln || '').replace(/\s+/g, ' ').trim();
+    if (!clean || len >= cap) return;
+    out.push(clean);
+    len += clean.length + 1;
+  }
+  const blocks = rootTarget.querySelectorAll('h1,h2,h3,h4,p,li,pre,blockquote,tr');
+  for (const el of blocks) {
+    if (len >= cap) break;
+    if (el.closest('nav,script,style,noscript,template') && !scope) continue;
+    const tag = el.tagName.toLowerCase();
+    const txt = (el.innerText || el.textContent || '').trim();
+    if (!txt) continue;
+    if (tag === 'h1') pushLine('# ' + txt);
+    else if (tag === 'h2') pushLine('## ' + txt);
+    else if (tag === 'h3' || tag === 'h4') pushLine('### ' + txt);
+    else if (tag === 'li') pushLine('- ' + txt);
+    else if (tag === 'tr') {
+      const cells = Array.from(el.querySelectorAll('th,td')).map(c => (c.innerText || '').replace(/\s+/g, ' ').trim());
+      if (cells.some(Boolean)) pushLine('| ' + cells.join(' | ') + ' |');
+    } else if (tag === 'pre') {
+      pushLine('```\n' + txt.slice(0, 1200) + '\n```');
+    } else {
+      pushLine(txt);
+    }
+  }
+  let md = out.join('\n');
+  if (!md) {
+    md = (rootTarget.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+  }
+  return {
+    url: location.href,
+    title: document.title || '',
+    mode: normMode,
+    chars: Math.min(md.length, cap),
+    truncated: md.length > cap,
+    content: md.slice(0, cap),
+  };
+})"#;
+
+fn render_locate_js(
+    idx: Option<u64>,
+    selector: Option<&str>,
+    text_query: Option<&str>,
+    editable_only: bool,
+) -> anyhow::Result<String> {
+    let body = LOCATE_ELEMENT_JS.replace("__COLLECT_ROOTS__", COLLECT_ROOTS_JS);
+    Ok(format!(
+        "({body})({}, {}, {}, {})",
+        serde_json::to_string(&idx)?,
+        serde_json::to_string(&selector)?,
+        serde_json::to_string(&text_query)?,
+        editable_only
+    ))
+}
+
+fn render_find_file_input_js(
+    idx: Option<u64>,
+    selector: Option<&str>,
+    label: Option<&str>,
+) -> anyhow::Result<String> {
+    let body = FIND_FILE_INPUT_JS.replace("__COLLECT_ROOTS__", COLLECT_ROOTS_JS);
+    Ok(format!(
+        "({body})({}, {}, {})",
+        serde_json::to_string(&idx)?,
+        serde_json::to_string(&selector)?,
+        serde_json::to_string(&label)?,
+    ))
+}
+
+fn render_extract_page_js(mode: &str, selector: Option<&str>, max_chars: u64) -> anyhow::Result<String> {
+    let body = EXTRACT_PAGE_JS.replace("__COLLECT_ROOTS__", COLLECT_ROOTS_JS);
+    Ok(format!(
+        "({body})({}, {}, {})",
+        serde_json::to_string(mode)?,
+        serde_json::to_string(&selector)?,
+        max_chars
+    ))
+}
 
 /// MCP Extension providing native Chrome CDP DOM tools for Virtual Computer and coding runs.
 pub struct BrowserCdpTools {
     port: u16,
     active_tab_id: Mutex<Option<String>>,
-    /// When `true` (coding runs with Computer access enabled), expose tools to Planner & Worker
-    /// roles whenever Virtual Desktop is installed (auto-booting it on first `browser_tabs(open)`),
-    /// while keeping Reviewer & Verifier read-only.
+    pool: tokio::sync::Mutex<Option<PooledCdp>>,
+    recording: Mutex<Option<(PathBuf, tokio::task::AbortHandle)>>,
     coding_run_enabled: bool,
 }
 
@@ -422,6 +1025,8 @@ impl BrowserCdpTools {
         Arc::new(Self {
             port: VIRTUAL_CDP_PORT,
             active_tab_id: Mutex::new(None),
+            pool: tokio::sync::Mutex::new(None),
+            recording: Mutex::new(None),
             coding_run_enabled: false,
         })
     }
@@ -430,6 +1035,8 @@ impl BrowserCdpTools {
         Arc::new(Self {
             port: VIRTUAL_CDP_PORT,
             active_tab_id: Mutex::new(None),
+            pool: tokio::sync::Mutex::new(None),
+            recording: Mutex::new(None),
             coding_run_enabled: enabled,
         })
     }
@@ -438,29 +1045,118 @@ impl BrowserCdpTools {
         Arc::new(Self {
             port,
             active_tab_id: Mutex::new(None),
+            pool: tokio::sync::Mutex::new(None),
+            recording: Mutex::new(None),
             coding_run_enabled: false,
         })
     }
 
-    fn resolve_active_target(&self) -> anyhow::Result<CdpTarget> {
-        let targets = list_page_targets(self.port)?;
-        if targets.is_empty() {
-            bail!("No open browser tabs found in Virtual Chrome (call `browser_tabs(action='open', url='https://...')` first).");
+    async fn invalidate_pool(&self) {
+        *self.pool.lock().await = None;
+    }
+
+    async fn acquire_page(&self, target: &CdpTarget, force_fresh: bool) -> anyhow::Result<CdpPage> {
+        if !force_fresh {
+            let mut guard = self.pool.lock().await;
+            if let Some(pooled) = guard.take()
+                && pooled.tab_id == target.id
+                && pooled.ws_url == target.ws_url
+            {
+                return Ok(pooled.page);
+            }
         }
+        let mut page = CdpPage::connect(&target.ws_url).await?;
+        page.enable_monitoring().await;
+        Ok(page)
+    }
+
+    async fn release_page(&self, target: &CdpTarget, page: CdpPage) {
+        *self.pool.lock().await = Some(PooledCdp {
+            tab_id: target.id.clone(),
+            ws_url: target.ws_url.clone(),
+            page,
+        });
+    }
+
+    async fn resolve_active_target_async(&self) -> anyhow::Result<CdpTarget> {
+        let port = self.port;
         let preferred = self.active_tab_id.lock().unwrap().clone();
-        if let Some(ref pid) = preferred
-            && let Some(found) = targets.iter().find(|t| &t.id == pid)
-        {
-            return Ok(found.clone());
-        }
-        // Prefer the first non-blank web page tab if available.
-        let chosen = targets
-            .iter()
-            .find(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
-            .unwrap_or(&targets[0])
-            .clone();
+        let chosen = tokio::task::spawn_blocking(move || -> anyhow::Result<CdpTarget> {
+            let targets = list_page_targets(port)?;
+            pick_active_target(&targets, preferred.as_deref())
+        })
+        .await??;
         *self.active_tab_id.lock().unwrap() = Some(chosen.id.clone());
         Ok(chosen)
+    }
+
+    pub(crate) async fn open_url_and_settle(&self, url: &str) -> anyhow::Result<CdpTarget> {
+        self.ensure_virtual_chrome(Some(url)).await?;
+        let target = if let Ok(t) = self.resolve_active_target_async().await {
+            let mut page = self.acquire_page(&t, false).await?;
+            if t.url != url {
+                page.call("Page.navigate", json!({ "url": url })).await?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                page.wait_dom_settled(4000, 200).await;
+            }
+            self.release_page(&t, page).await;
+            t
+        } else {
+            let port = self.port;
+            let u = url.to_string();
+            let opened = tokio::task::spawn_blocking(move || open_target_http(port, &u)).await??;
+            *self.active_tab_id.lock().unwrap() = Some(opened.id.clone());
+            let mut page = self.acquire_page(&opened, true).await?;
+            page.wait_dom_settled(4000, 200).await;
+            self.release_page(&opened, page).await;
+            opened
+        };
+        crate::computer_use::mark_capture_stale();
+        Ok(target)
+    }
+
+    pub(crate) async fn eval_active_json(&self, expr: &str) -> anyhow::Result<Value> {
+        self.ensure_virtual_chrome(None).await?;
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let res = page.eval_json(expr).await;
+        match res {
+            Ok(v) => {
+                self.release_page(&target, page).await;
+                Ok(v)
+            }
+            Err(err) => {
+                self.invalidate_pool().await;
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) async fn fill_and_enter_selector(&self, selector: &str, text: &str) -> anyhow::Result<Value> {
+        self.ensure_virtual_chrome(None).await?;
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let res = Self::exec_fill_on_page(
+            &mut page,
+            &target.title,
+            &json!({
+                "selector": selector,
+                "text": text,
+                "clear": true,
+                "press_enter": true,
+            }),
+        )
+        .await;
+        match res {
+            Ok(v) => {
+                self.release_page(&target, page).await;
+                Ok(v)
+            }
+            Err(err) => {
+                self.invalidate_pool().await;
+                Err(err)
+            }
+        }
     }
 
     /// Ensure Virtual Chrome is running with CDP open when the user is in Virtual mode
@@ -492,99 +1188,69 @@ impl BrowserCdpTools {
                 if is_cdp_reachable(self.port) {
                     return Ok(());
                 }
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
             }
             bail!("Virtual Chrome launched on {vdisp} but CDP port {} did not open within 6s", self.port);
         }
         bail!(
-            "Chrome CDP is not listening on 127.0.0.1:{}. Browser DOM tools work inside Virtual Computer Chrome (or Chrome launched with --remote-debugging-port={}). Fall back to `computer_act` / `computer_screen` on Host desktop.",
+            "Chrome CDP is not listening on 127.0.0.1:{}. Browser DOM tools work inside Virtual Computer Chrome (or Host Chrome launched with --remote-debugging-port={}). Fall back to `computer_act` / `computer_screen` on Host desktop.",
             self.port,
             self.port
         )
     }
 
-    async fn handle_dom(&self, args: &Value) -> anyhow::Result<Value> {
-        let port = self.port;
-        let target = tokio::task::spawn_blocking({
-            let preferred = self.active_tab_id.lock().unwrap().clone();
-            move || -> anyhow::Result<CdpTarget> {
-                let targets = list_page_targets(port)?;
-                if targets.is_empty() {
-                    bail!("No open browser tabs found in Virtual Chrome.");
-                }
-                if let Some(ref pid) = preferred
-                    && let Some(found) = targets.iter().find(|t| &t.id == pid)
-                {
-                    return Ok(found.clone());
-                }
-                Ok(targets
-                    .iter()
-                    .find(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
-                    .unwrap_or(&targets[0])
-                    .clone())
-            }
-        })
-        .await??;
-        *self.active_tab_id.lock().unwrap() = Some(target.id.clone());
-
+    async fn exec_dom_on_page(page: &mut CdpPage, args: &Value) -> anyhow::Result<Value> {
         let filter = args.get("filter").and_then(Value::as_str).unwrap_or("");
-        let max_elements = args.get("max_elements").and_then(Value::as_u64).unwrap_or(80).clamp(10, 150);
+        let max_elements = args
+            .get("max_elements")
+            .and_then(Value::as_u64)
+            .unwrap_or(80)
+            .clamp(10, 150);
         let include_text = args.get("include_text").and_then(Value::as_bool).unwrap_or(true);
-        let expr = format!(
-            "({DOM_SNAPSHOT_JS})({}, {}, {})",
-            serde_json::to_string(filter)?,
-            max_elements,
-            include_text
-        );
-        let mut page = CdpPage::connect(&target.ws_url).await?;
-        let snap = page.eval_json(&expr).await?;
-        Ok(json!({
-            "tab_id": target.id,
-            "dom": snap,
-        }))
+        let expr = render_dom_snapshot_js(filter, max_elements, include_text)?;
+        page.eval_json(&expr).await
     }
 
-    async fn handle_click(&self, args: &Value) -> anyhow::Result<Value> {
-        let target = self.resolve_active_target()?;
+    async fn exec_click_on_page(page: &mut CdpPage, tab_title: &str, args: &Value) -> anyhow::Result<Value> {
         let idx = args.get("idx").and_then(Value::as_u64);
-        let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-        let text = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let selector = args
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let text = args
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         if idx.is_none() && selector.is_none() && text.is_none() {
             bail!("browser_click requires one of `idx`, `selector`, or `text`.");
         }
-        let expr = format!(
-            "({LOCATE_ELEMENT_JS})({}, {}, {}, false)",
-            serde_json::to_string(&idx)?,
-            serde_json::to_string(&selector)?,
-            serde_json::to_string(&text)?,
-        );
-        let mut page = CdpPage::connect(&target.ws_url).await?;
+        let expr = render_locate_js(idx, selector, text, false)?;
         let loc = page.eval_json(&expr).await?;
         if loc.get("found").and_then(Value::as_bool) != Some(true) {
             bail!(
-                "Element not found in active tab (`{}`). Call `browser_dom` to see live visible elements.",
-                target.title
+                "Element not found in active tab (`{tab_title}`). Call `browser_dom` to see live visible elements."
             );
         }
         let x = loc.get("x").and_then(Value::as_f64).unwrap_or(0.0);
         let y = loc.get("y").and_then(Value::as_f64).unwrap_or(0.0);
         page.dispatch_click(x, y).await?;
         crate::computer_use::mark_capture_stale();
-        Ok(json!({
-            "ok": true,
-            "clicked": loc,
-            "tab_url": target.url,
-        }))
+        Ok(loc)
     }
 
-    async fn handle_fill(&self, args: &Value) -> anyhow::Result<Value> {
-        let target = self.resolve_active_target()?;
+    async fn exec_fill_on_page(page: &mut CdpPage, tab_title: &str, args: &Value) -> anyhow::Result<Value> {
         let text_val = args
             .get("text")
             .and_then(Value::as_str)
             .context("`text` is required for browser_fill")?;
         let idx = args.get("idx").and_then(Value::as_u64);
-        let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let selector = args
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let label = args
             .get("label")
             .or_else(|| args.get("placeholder"))
@@ -598,17 +1264,13 @@ impl BrowserCdpTools {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let mut page = CdpPage::connect(&target.ws_url).await?;
         let loc = if idx.is_some() || selector.is_some() || label.is_some() {
-            let expr = format!(
-                "({LOCATE_ELEMENT_JS})({}, {}, {}, true)",
-                serde_json::to_string(&idx)?,
-                serde_json::to_string(&selector)?,
-                serde_json::to_string(&label)?,
-            );
+            let expr = render_locate_js(idx, selector, label, true)?;
             let found = page.eval_json(&expr).await?;
             if found.get("found").and_then(Value::as_bool) != Some(true) {
-                bail!("Input element not found in active tab (`{}`). Call `browser_dom` to inspect inputs.", target.title);
+                bail!(
+                    "Input element not found in active tab (`{tab_title}`). Call `browser_dom` to inspect inputs."
+                );
             }
             let x = found.get("x").and_then(Value::as_f64).unwrap_or(0.0);
             let y = found.get("y").and_then(Value::as_f64).unwrap_or(0.0);
@@ -619,30 +1281,40 @@ impl BrowserCdpTools {
         };
 
         if clear {
-            // Select all & delete via DOM so React/contenteditable/inputs clear cleanly.
+            // Clear the active field inside its document (works across top document and same-origin iframes).
             let _ = page
                 .eval_json(
                     r#"(function() {
-                      const el = document.activeElement;
+                      let el = document.activeElement;
+                      while (el && el.tagName === 'IFRAME') {
+                        try {
+                          const sub = el.contentDocument && el.contentDocument.activeElement;
+                          if (!sub || sub === el) break;
+                          el = sub;
+                        } catch (e) { break; }
+                      }
+                      while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+                        el = el.shadowRoot.activeElement;
+                      }
                       if (!el) return false;
+                      const doc = el.ownerDocument || document;
+                      const win = doc.defaultView || window;
                       if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
                         el.select();
                       } else if (el.isContentEditable) {
-                        const sel = window.getSelection();
-                        const range = document.createRange();
+                        const sel = win.getSelection();
+                        const range = doc.createRange();
                         range.selectNodeContents(el);
                         sel.removeAllRanges();
                         sel.addRange(range);
                       }
-                      document.execCommand('delete');
+                      doc.execCommand('delete');
                       return true;
                     })()"#,
                 )
                 .await;
         }
 
-        // Native CDP Input.insertText handles React controlled inputs, contenteditable
-        // editors (LinkedIn/Gmail/WhatsApp/X), Unicode, emojis, and multiline text instantaneously.
         page.call("Input.insertText", json!({ "text": text_val })).await?;
 
         if submit {
@@ -658,8 +1330,280 @@ impl BrowserCdpTools {
         }))
     }
 
+    async fn maybe_dom_after(page: &mut CdpPage, args: &Value, default_dom: bool) -> anyhow::Result<Option<Value>> {
+        let dom_after = args
+            .get("dom_after")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_dom);
+        if !dom_after {
+            return Ok(None);
+        }
+        if let Some(wait_ms) = args.get("wait_ms").and_then(Value::as_u64) {
+            let clamped = wait_ms.min(3000);
+            if clamped > 0 {
+                tokio::time::sleep(Duration::from_millis(clamped)).await;
+            }
+            page.wait_ready(1500).await;
+        } else {
+            page.wait_dom_settled(900, 110).await;
+        }
+        let dom = Self::exec_dom_on_page(page, args).await?;
+        Ok(Some(dom))
+    }
+
+    async fn handle_dom(&self, args: &Value) -> anyhow::Result<Value> {
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let snap = match Self::exec_dom_on_page(&mut page, args).await {
+            Ok(s) => s,
+            Err(_) => {
+                page = self.acquire_page(&target, true).await?;
+                Self::exec_dom_on_page(&mut page, args).await?
+            }
+        };
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
+        let mut out = json!({
+            "tab_id": target.id,
+            "dom": snap,
+        });
+        attach_page_errors(&mut out, errors);
+        Ok(out)
+    }
+
+    async fn handle_click(&self, args: &Value) -> anyhow::Result<Value> {
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let loc = match Self::exec_click_on_page(&mut page, &target.title, args).await {
+            Ok(l) => l,
+            Err(first_err) if !first_err.to_string().contains("Element not found") => {
+                page = self.acquire_page(&target, true).await?;
+                Self::exec_click_on_page(&mut page, &target.title, args).await?
+            }
+            Err(e) => {
+                self.release_page(&target, page).await;
+                return Err(e);
+            }
+        };
+        let dom = Self::maybe_dom_after(&mut page, args, false).await?;
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
+        let mut out = json!({
+            "ok": true,
+            "clicked": loc,
+            "tab_url": target.url,
+        });
+        if let Some(d) = dom {
+            out["dom"] = d;
+        }
+        attach_page_errors(&mut out, errors);
+        Ok(out)
+    }
+
+    async fn handle_fill(&self, args: &Value) -> anyhow::Result<Value> {
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let mut out = match Self::exec_fill_on_page(&mut page, &target.title, args).await {
+            Ok(res) => res,
+            Err(first_err) if !first_err.to_string().contains("Input element not found") => {
+                page = self.acquire_page(&target, true).await?;
+                Self::exec_fill_on_page(&mut page, &target.title, args).await?
+            }
+            Err(e) => {
+                self.release_page(&target, page).await;
+                return Err(e);
+            }
+        };
+        if let Some(d) = Self::maybe_dom_after(&mut page, args, false).await? {
+            out["dom"] = d;
+        }
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
+        attach_page_errors(&mut out, errors);
+        Ok(out)
+    }
+
+    async fn handle_batch(&self, args: &Value) -> anyhow::Result<Value> {
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .context("`steps` array is required for browser_batch")?;
+        if steps.is_empty() {
+            bail!("`steps` cannot be empty");
+        }
+        if steps.len() > 12 {
+            bail!("browser_batch accepts at most 12 steps (got {})", steps.len());
+        }
+
+        let first_act = steps[0]
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let mut target: Option<CdpTarget> = None;
+        let mut page: Option<CdpPage> = None;
+        if first_act != "open" {
+            let t = self.resolve_active_target_async().await?;
+            let mut p = self.acquire_page(&t, false).await?;
+            // Quick probe on pooled socket so mid-batch failures don't occur from stale tab WS.
+            if p.eval_json("1").await.is_err() {
+                p = self.acquire_page(&t, true).await?;
+            }
+            page = Some(p);
+            target = Some(t);
+        }
+
+        let mut results = Vec::with_capacity(steps.len());
+        let mut last_step_was_dom = false;
+
+        for (i, step) in steps.iter().enumerate() {
+            let act = step
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .with_context(|| format!("step {i} missing `action`"))?
+                .to_ascii_lowercase();
+            last_step_was_dom = act == "dom";
+            match act.as_str() {
+                "open" => {
+                    let res = self.handle_tabs(&json!({ "action": "open", "url": step.get("url") })).await?;
+                    let t = self.resolve_active_target_async().await?;
+                    let mut p = self.acquire_page(&t, true).await?;
+                    p.wait_dom_settled(2200, 140).await;
+                    target = Some(t);
+                    page = Some(p);
+                    results.push(json!({ "step": i, "action": "open", "result": res }));
+                }
+                "navigate" => {
+                    let url = step
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                        .with_context(|| format!("step {i} navigate requires http(s) url"))?;
+                    if page.is_none() {
+                        let t = self.resolve_active_target_async().await?;
+                        page = Some(self.acquire_page(&t, false).await?);
+                        target = Some(t);
+                    }
+                    let p = page.as_mut().unwrap();
+                    p.call("Page.navigate", json!({ "url": url })).await?;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    p.wait_dom_settled(2400, 140).await;
+                    crate::computer_use::mark_capture_stale();
+                    results.push(json!({ "step": i, "action": "navigate", "url": url }));
+                }
+                "switch" => {
+                    let tid = step
+                        .get("tab_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .with_context(|| format!("step {i} switch requires tab_id"))?
+                        .to_string();
+                    let port = self.port;
+                    let tid_c = tid.clone();
+                    tokio::task::spawn_blocking(move || activate_target_http(port, &tid_c)).await??;
+                    *self.active_tab_id.lock().unwrap() = Some(tid.clone());
+                    let t = self.resolve_active_target_async().await?;
+                    page = Some(self.acquire_page(&t, true).await?);
+                    target = Some(t);
+                    crate::computer_use::mark_capture_stale();
+                    results.push(json!({ "step": i, "action": "switch", "tab_id": tid }));
+                }
+                "click" => {
+                    let t = target.as_ref().context("no active browser tab")?;
+                    let p = page.as_mut().unwrap();
+                    let loc = Self::exec_click_on_page(p, &t.title, step).await?;
+                    results.push(json!({ "step": i, "action": "click", "clicked": loc }));
+                }
+                "fill" => {
+                    let t = target.as_ref().context("no active browser tab")?;
+                    let p = page.as_mut().unwrap();
+                    let res = Self::exec_fill_on_page(p, &t.title, step).await?;
+                    results.push(json!({ "step": i, "action": "fill", "result": res }));
+                }
+                "press" | "key" => {
+                    let p = page.as_mut().context("no active browser tab")?;
+                    let key = step
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .with_context(|| format!("step {i} press requires `key`"))?;
+                    p.dispatch_key(key).await?;
+                    crate::computer_use::mark_capture_stale();
+                    results.push(json!({ "step": i, "action": "press", "key": key }));
+                }
+                "scroll" => {
+                    let p = page.as_mut().context("no active browser tab")?;
+                    let dx = step.get("delta_x").or_else(|| step.get("dx")).and_then(Value::as_f64).unwrap_or(0.0);
+                    let dy = step.get("delta_y").or_else(|| step.get("dy")).and_then(Value::as_f64).unwrap_or(500.0);
+                    let x = step.get("x").and_then(Value::as_f64).unwrap_or(640.0);
+                    let y = step.get("y").and_then(Value::as_f64).unwrap_or(420.0);
+                    p.dispatch_scroll(dx, dy, x, y).await?;
+                    crate::computer_use::mark_capture_stale();
+                    results.push(json!({ "step": i, "action": "scroll", "delta_x": dx, "delta_y": dy }));
+                }
+                "wait" => {
+                    let p = page.as_mut().context("no active browser tab")?;
+                    if let Some(needle) = step.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        let timeout_ms = step.get("timeout_ms").or_else(|| step.get("ms")).and_then(Value::as_u64).unwrap_or(4000).clamp(100, 10_000);
+                        let needle_js = serde_json::to_string(&needle.to_ascii_lowercase())?;
+                        let check_js = format!(
+                            "Boolean(document.body && (document.body.innerText || '').toLowerCase().includes({needle_js}))"
+                        );
+                        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                        let mut matched = false;
+                        while Instant::now() < deadline {
+                            if p.eval_json(&check_js).await.ok().and_then(|v| v.as_bool()) == Some(true) {
+                                matched = true;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(75)).await;
+                        }
+                        results.push(json!({ "step": i, "action": "wait", "text": needle, "matched": matched }));
+                    } else if step.get("settled").and_then(Value::as_bool) == Some(true) {
+                        let timeout_ms = step.get("timeout_ms").or_else(|| step.get("ms")).and_then(Value::as_u64).unwrap_or(1800);
+                        let settled = p.wait_dom_settled(timeout_ms, 130).await;
+                        results.push(json!({ "step": i, "action": "wait", "settled": settled }));
+                    } else {
+                        let ms = step.get("ms").and_then(Value::as_u64).unwrap_or(200).clamp(10, 5000);
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        results.push(json!({ "step": i, "action": "wait", "ms": ms }));
+                    }
+                }
+                "dom" => {
+                    let p = page.as_mut().context("no active browser tab")?;
+                    let dom = Self::exec_dom_on_page(p, step).await?;
+                    results.push(json!({ "step": i, "action": "dom", "dom": dom }));
+                }
+                other => bail!("unknown browser_batch action `{other}` at step {i}"),
+            }
+        }
+
+        let mut out = json!({
+            "ok": true,
+            "steps_executed": results.len(),
+            "results": results,
+        });
+        if let (Some(t), Some(mut p)) = (target, page) {
+            if !last_step_was_dom
+                && let Some(dom) = Self::maybe_dom_after(&mut p, args, true).await?
+            {
+                out["dom"] = dom;
+            }
+            let errors = p.take_errors();
+            attach_page_errors(&mut out, errors);
+            self.release_page(&t, p).await;
+        }
+        Ok(out)
+    }
+
     async fn handle_eval(&self, args: &Value) -> anyhow::Result<Value> {
-        let target = self.resolve_active_target()?;
+        let target = self.resolve_active_target_async().await?;
         let js = args
             .get("js")
             .or_else(|| args.get("expression"))
@@ -667,14 +1611,233 @@ impl BrowserCdpTools {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("`js` expression is required for browser_eval")?;
-        let mut page = CdpPage::connect(&target.ws_url).await?;
-        let val = page.eval_json(js).await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let val = match page.eval_json(js).await {
+            Ok(v) => v,
+            Err(first_err) if !first_err.to_string().contains("Page JS error") => {
+                page = self.acquire_page(&target, true).await?;
+                page.eval_json(js).await?
+            }
+            Err(e) => {
+                self.release_page(&target, page).await;
+                return Err(e);
+            }
+        };
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
         let mut s = serde_json::to_string(&val).unwrap_or_default();
         if s.len() > 16_000 {
             s.truncate(16_000);
-            return Ok(json!({ "ok": true, "truncated": true, "value_preview": s }));
+            let mut out = json!({ "ok": true, "truncated": true, "value_preview": s });
+            attach_page_errors(&mut out, errors);
+            return Ok(out);
         }
-        Ok(json!({ "ok": true, "value": val }))
+        let mut out = json!({ "ok": true, "value": val });
+        attach_page_errors(&mut out, errors);
+        Ok(out)
+    }
+
+    /// Public entry point so `computer_access` macros can replay a `browser_batch` directly.
+    pub(crate) async fn run_batch(&self, args: &Value) -> anyhow::Result<Value> {
+        self.handle_batch(args).await
+    }
+
+    async fn handle_upload(&self, args: &Value) -> anyhow::Result<Value> {
+        let mut raw_paths = Vec::new();
+        if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+            for p in arr {
+                if let Some(s) = p.as_str() {
+                    raw_paths.push(s.to_string());
+                }
+            }
+        } else if let Some(single) = args.get("path").and_then(Value::as_str) {
+            raw_paths.push(single.to_string());
+        }
+        let resolved_paths = resolve_upload_paths(&raw_paths)?;
+        let idx = args.get("idx").and_then(Value::as_u64);
+        let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let label = args.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let find_expr = render_find_file_input_js(idx, selector, label)?;
+        let obj_id = match page.eval_remote_object(&find_expr).await {
+            Ok(Some(oid)) => oid,
+            Ok(None) => {
+                self.release_page(&target, page).await;
+                bail!("No <input type=\"file\"> element found on `{}` (pass `selector` or open the upload form first).", target.title);
+            }
+            Err(_) => {
+                page = self.acquire_page(&target, true).await?;
+                page.eval_remote_object(&find_expr)
+                    .await?
+                    .context("No <input type=\"file\"> element found on active page")?
+            }
+        };
+        let _ = page.call("DOM.enable", json!({})).await;
+        page.call(
+            "DOM.setFileInputFiles",
+            json!({
+                "files": resolved_paths,
+                "objectId": obj_id,
+            }),
+        )
+        .await?;
+        let dom = Self::maybe_dom_after(&mut page, args, false).await?;
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
+        crate::computer_use::mark_capture_stale();
+        let mut out = json!({
+            "ok": true,
+            "uploaded_count": resolved_paths.len(),
+            "files": resolved_paths,
+        });
+        if let Some(d) = dom {
+            out["dom"] = d;
+        }
+        attach_page_errors(&mut out, errors);
+        Ok(out)
+    }
+
+    async fn handle_download(&self, args: &Value) -> anyhow::Result<Value> {
+        let save_dir = resolve_download_dir(args.get("save_dir").and_then(Value::as_str))?;
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| {
+                if args.get("idx").is_some()
+                    || args.get("selector").is_some()
+                    || args.get("text").is_some()
+                    || args.get("url").is_some()
+                {
+                    "trigger".into()
+                } else {
+                    "list".into()
+                }
+            });
+        if action == "list" {
+            let files = list_recent_files_in(&save_dir, 15)?;
+            return Ok(json!({
+                "ok": true,
+                "download_dir": save_dir.display().to_string(),
+                "count": files.len(),
+                "files": files,
+            }));
+        }
+
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let dl_str = save_dir.display().to_string();
+        if page
+            .call(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allow",
+                    "downloadPath": dl_str,
+                    "eventsEnabled": true,
+                }),
+            )
+            .await
+            .is_err()
+        {
+            let _ = page
+                .call(
+                    "Page.setDownloadBehavior",
+                    json!({ "behavior": "allow", "downloadPath": dl_str }),
+                )
+                .await;
+        }
+        if action == "prepare" {
+            self.release_page(&target, page).await;
+            return Ok(json!({
+                "ok": true,
+                "download_dir": save_dir.display().to_string(),
+                "ready": true,
+            }));
+        }
+
+        page.downloads.clear();
+        let before = snapshot_dir_files(&save_dir);
+        let started_at = std::time::SystemTime::now();
+        if action == "trigger" {
+            if let Some(url) = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            {
+                let _ = page.call("Page.navigate", json!({ "url": url })).await;
+            } else if args.get("idx").is_some()
+                || args.get("selector").is_some()
+                || args.get("text").is_some()
+            {
+                Self::exec_click_on_page(&mut page, &target.title, args).await?;
+            } else {
+                self.release_page(&target, page).await;
+                bail!("browser_download(action='trigger') requires `url`, `idx`, `selector`, or `text`");
+            }
+        }
+
+        let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(12_000).clamp(500, 30_000);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let mut completed: Option<(PathBuf, u64)> = None;
+        while Instant::now() < deadline {
+            // Pump pending CDP download events cleanly.
+            let _ = page.eval_json("1").await;
+            if let Some(ev) = page.downloads.iter().find(|d| d.state == "canceled") {
+                let fname = ev.filename.clone();
+                self.release_page(&target, page).await;
+                bail!("Download canceled ({fname})");
+            }
+            if let Some(newest) = find_new_completed_file(&save_dir, &before, started_at) {
+                completed = Some(newest);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
+        let Some((path, size_bytes)) = completed else {
+            bail!("Timed out after {timeout_ms}ms waiting for download in {}", save_dir.display());
+        };
+        let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let mut out = json!({
+            "ok": true,
+            "path": path.display().to_string(),
+            "filename": filename,
+            "size_bytes": size_bytes,
+            "download_dir": save_dir.display().to_string(),
+        });
+        attach_page_errors(&mut out, errors);
+        Ok(out)
+    }
+
+    async fn handle_extract(&self, args: &Value) -> anyhow::Result<Value> {
+        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("markdown");
+        let selector = args.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(10_000).clamp(500, 24_000);
+
+        let target = self.resolve_active_target_async().await?;
+        let mut page = self.acquire_page(&target, false).await?;
+        let expr = render_extract_page_js(mode, selector, max_chars)?;
+        let val = match page.eval_json(&expr).await {
+            Ok(v) => v,
+            Err(_) => {
+                page = self.acquire_page(&target, true).await?;
+                page.eval_json(&expr).await?
+            }
+        };
+        let errors = page.take_errors();
+        self.release_page(&target, page).await;
+        let mut out = json!({
+            "ok": true,
+            "extracted": val,
+        });
+        attach_page_errors(&mut out, errors);
+        Ok(out)
     }
 
     async fn handle_tabs(&self, args: &Value) -> anyhow::Result<Value> {
@@ -687,6 +1850,14 @@ impl BrowserCdpTools {
         let port = self.port;
         match action.as_str() {
             "list" => {
+                if !is_cdp_reachable(port) {
+                    return Ok(json!({
+                        "ok": true,
+                        "chrome_running": false,
+                        "count": 0,
+                        "tabs": [],
+                    }));
+                }
                 let targets = tokio::task::spawn_blocking(move || list_page_targets(port)).await??;
                 let active_id = self.active_tab_id.lock().unwrap().clone();
                 let tabs: Vec<Value> = targets
@@ -701,7 +1872,7 @@ impl BrowserCdpTools {
                         })
                     })
                     .collect();
-                Ok(json!({ "ok": true, "count": tabs.len(), "tabs": tabs }))
+                Ok(json!({ "ok": true, "chrome_running": true, "count": tabs.len(), "tabs": tabs }))
             }
             "open" => {
                 let url = args
@@ -710,10 +1881,14 @@ impl BrowserCdpTools {
                     .map(str::trim)
                     .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                     .context("`url` (http:// or https://) is required for browser_tabs(action='open')")?;
+                self.invalidate_pool().await;
                 if !is_cdp_reachable(port) {
                     self.ensure_virtual_chrome(Some(url)).await?;
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    let target = self.resolve_active_target()?;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let target = self.resolve_active_target_async().await?;
+                    let mut page = self.acquire_page(&target, true).await?;
+                    page.wait_dom_settled(2200, 140).await;
+                    self.release_page(&target, page).await;
                     crate::computer_use::mark_capture_stale();
                     return Ok(json!({ "ok": true, "launched_chrome": true, "tab": { "id": target.id, "url": target.url, "title": target.title } }));
                 }
@@ -722,6 +1897,10 @@ impl BrowserCdpTools {
                 let tid = tab.id.clone();
                 let _ = tokio::task::spawn_blocking(move || activate_target_http(port, &tid)).await;
                 *self.active_tab_id.lock().unwrap() = Some(tab.id.clone());
+                if let Ok(mut page) = self.acquire_page(&tab, true).await {
+                    page.wait_dom_settled(2200, 140).await;
+                    self.release_page(&tab, page).await;
+                }
                 crate::computer_use::mark_capture_stale();
                 Ok(json!({ "ok": true, "tab": { "id": tab.id, "url": tab.url, "title": tab.title } }))
             }
@@ -734,16 +1913,25 @@ impl BrowserCdpTools {
                     .context("`url` (http:// or https://) is required for browser_tabs(action='navigate')")?;
                 if !is_cdp_reachable(port) {
                     self.ensure_virtual_chrome(Some(url)).await?;
-                    tokio::time::sleep(Duration::from_millis(600)).await;
-                    let target = self.resolve_active_target()?;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    let target = self.resolve_active_target_async().await?;
+                    let mut page = self.acquire_page(&target, true).await?;
+                    page.wait_dom_settled(2200, 140).await;
+                    self.release_page(&target, page).await;
                     crate::computer_use::mark_capture_stale();
                     return Ok(json!({ "ok": true, "launched_chrome": true, "url": target.url }));
                 }
-                let target = self.resolve_active_target()?;
-                let mut page = CdpPage::connect(&target.ws_url).await?;
+                let target = self.resolve_active_target_async().await?;
+                let mut page = self.acquire_page(&target, false).await?;
                 page.call("Page.navigate", json!({ "url": url })).await?;
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                page.wait_dom_settled(2400, 140).await;
+                let errors = page.take_errors();
+                self.release_page(&target, page).await;
                 crate::computer_use::mark_capture_stale();
-                Ok(json!({ "ok": true, "tab_id": target.id, "navigated_to": url }))
+                let mut out = json!({ "ok": true, "tab_id": target.id, "navigated_to": url });
+                attach_page_errors(&mut out, errors);
+                Ok(out)
             }
             "switch" => {
                 let tid = args
@@ -756,6 +1944,7 @@ impl BrowserCdpTools {
                 let tid_c = tid.clone();
                 tokio::task::spawn_blocking(move || activate_target_http(port, &tid_c)).await??;
                 *self.active_tab_id.lock().unwrap() = Some(tid.clone());
+                self.invalidate_pool().await;
                 crate::computer_use::mark_capture_stale();
                 Ok(json!({ "ok": true, "active_tab_id": tid }))
             }
@@ -769,10 +1958,13 @@ impl BrowserCdpTools {
                     .to_string();
                 let tid_c = tid.clone();
                 tokio::task::spawn_blocking(move || close_target_http(port, &tid_c)).await??;
-                let mut guard = self.active_tab_id.lock().unwrap();
-                if guard.as_deref() == Some(tid.as_str()) {
-                    *guard = None;
+                {
+                    let mut guard = self.active_tab_id.lock().unwrap();
+                    if guard.as_deref() == Some(tid.as_str()) {
+                        *guard = None;
+                    }
                 }
+                self.invalidate_pool().await;
                 crate::computer_use::mark_capture_stale();
                 Ok(json!({ "ok": true, "closed_tab_id": tid }))
             }
@@ -781,12 +1973,279 @@ impl BrowserCdpTools {
     }
 }
 
+fn attach_page_errors(out: &mut Value, errors: Vec<String>) {
+    if !errors.is_empty() {
+        out["page_errors"] = json!(errors);
+    }
+}
+
+fn resolve_upload_paths(raw: &[String]) -> anyhow::Result<Vec<String>> {
+    if raw.is_empty() {
+        bail!("browser_upload requires `paths` (non-empty array of local file paths)");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw.iter().take(12) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Some(ref h) = home
+        {
+            h.join(rest)
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let canon = std::fs::canonicalize(&expanded)
+            .with_context(|| format!("upload file not found: {}", expanded.display()))?;
+        if !canon.is_file() {
+            bail!("upload path is not a regular file: {}", canon.display());
+        }
+        if is_sensitive_path(&canon) {
+            bail!("refusing to upload sensitive/credential file: {}", canon.display());
+        }
+        out.push(canon.display().to_string());
+    }
+    if out.is_empty() {
+        bail!("browser_upload requires at least one valid file path");
+    }
+    Ok(out)
+}
+
+fn is_sensitive_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let lower = s.to_ascii_lowercase();
+    let file = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    lower.contains("/.ssh/")
+        || lower.contains("/.gnupg/")
+        || lower.contains("/.aws/")
+        || lower.contains("/.kube/")
+        || lower.ends_with("/.taskmaster/hosts.json")
+        || lower.ends_with("/.taskmaster/supabase.json")
+        || file == ".env"
+        || file.starts_with(".env.")
+}
+
+fn resolve_download_dir(raw: Option<&str>) -> anyhow::Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if let Some(rest) = s.strip_prefix("~/") {
+                home.join(rest)
+            } else {
+                PathBuf::from(s)
+            }
+        }
+        None => home.join("Downloads").join("Taskmaster"),
+    };
+    if is_sensitive_path(&path) {
+        bail!("refusing sensitive download path: {}", path.display());
+    }
+    std::fs::create_dir_all(&path)
+        .with_context(|| format!("failed creating download dir {}", path.display()))?;
+    Ok(path)
+}
+
+fn snapshot_dir_files(dir: &std::path::Path) -> std::collections::HashMap<String, (u64, std::time::SystemTime)> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.ends_with(".crdownload") || name.ends_with(".tmp") || name.starts_with('.') {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata()
+            && let Ok(mtime) = meta.modified()
+        {
+            map.insert(name, (meta.len(), mtime));
+        }
+    }
+    map
+}
+
+fn find_new_completed_file(
+    dir: &std::path::Path,
+    before: &std::collections::HashMap<String, (u64, std::time::SystemTime)>,
+    started_at: std::time::SystemTime,
+) -> Option<(PathBuf, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    let mut has_active_tmp = false;
+    let mut candidates = Vec::new();
+    for ent in entries.flatten() {
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.ends_with(".crdownload") || name.ends_with(".part") {
+            has_active_tmp = true;
+            continue;
+        }
+        let p = ent.path();
+        if !p.is_file() || name.ends_with(".tmp") || name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        let is_new = match before.get(&name) {
+            Some(&(prev_len, prev_mtime)) => mtime > prev_mtime || (meta.len() != prev_len && meta.len() > 0),
+            None => mtime >= started_at.checked_sub(Duration::from_secs(1)).unwrap_or(started_at),
+        };
+        if is_new && meta.len() > 0 {
+            candidates.push((mtime, p, meta.len()));
+        }
+    }
+    if has_active_tmp && candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p, sz)| (p, sz))
+}
+
+fn list_recent_files_in(dir: &std::path::Path, limit: usize) -> anyhow::Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for ent in std::fs::read_dir(dir)?.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata() {
+            let secs = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            rows.push((
+                secs,
+                json!({
+                    "name": name,
+                    "path": p.display().to_string(),
+                    "size_bytes": meta.len(),
+                    "modified_unix": secs,
+                }),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(limit);
+    Ok(rows.into_iter().map(|(_, v)| v).collect())
+}
+
+fn pick_active_target(targets: &[CdpTarget], preferred: Option<&str>) -> anyhow::Result<CdpTarget> {
+    if targets.is_empty() {
+        bail!("No open browser tabs found in Virtual Chrome (call `browser_tabs(action='open', url='https://...')` first).");
+    }
+    if let Some(pid) = preferred
+        && let Some(found) = targets.iter().find(|t| t.id == pid)
+    {
+        return Ok(found.clone());
+    }
+    Ok(targets
+        .iter()
+        .find(|t| t.url.starts_with("http://") || t.url.starts_with("https://"))
+        .unwrap_or(&targets[0])
+        .clone())
+}
+
 fn mcp_ok(text: &str) -> Value {
     json!({ "content": [{ "type": "text", "text": text }] })
 }
 
 fn mcp_err(text: &str) -> Value {
     json!({ "isError": true, "content": [{ "type": "text", "text": text }] })
+}
+
+impl BrowserCdpTools {
+    async fn handle_record(&self, args: &Value) -> anyhow::Result<Value> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        match action {
+            "start" => {
+                self.ensure_virtual_chrome(None).await?;
+                let fps = args.get("fps").and_then(Value::as_u64).unwrap_or(2).clamp(1, 5);
+                let frame_dir = std::env::temp_dir().join(format!(
+                    "tm-rec-{}",
+                    crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())
+                ));
+                std::fs::create_dir_all(&frame_dir)?;
+                let port = self.port;
+                let preferred = self.active_tab_id.lock().unwrap().clone();
+                let dir_clone = frame_dir.clone();
+                let handle = tokio::spawn(async move {
+                    let mut idx = 0u32;
+                    let interval = Duration::from_millis(1000 / fps);
+                    while idx < 180 {
+                        let tab_pref = preferred.clone();
+                        let target = tokio::task::spawn_blocking(move || {
+                            let targets = list_page_targets(port)?;
+                            pick_active_target(&targets, tab_pref.as_deref())
+                        })
+                        .await;
+                        if let Ok(Ok(tgt)) = target
+                            && let Ok(mut page) = CdpPage::connect(&tgt.ws_url).await
+                            && let Ok(resp) = page.call("Page.captureScreenshot", json!({ "format": "png" })).await
+                            && let Some(b64) = resp["data"].as_str()
+                            && let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                        {
+                            idx += 1;
+                            let _ = std::fs::write(dir_clone.join(format!("frame_{idx:04}.png")), bytes);
+                        }
+                        tokio::time::sleep(interval).await;
+                    }
+                });
+                if let Some((old_dir, prev)) = self.recording.lock().unwrap().replace((frame_dir.clone(), handle.abort_handle())) {
+                    prev.abort();
+                    let _ = std::fs::remove_dir_all(old_dir);
+                }
+                Ok(json!({ "ok": true, "recording": true, "frames_dir": frame_dir.display().to_string() }))
+            }
+            "stop" => {
+                let taken = self.recording.lock().unwrap().take();
+                let Some((frame_dir, abort)) = taken else {
+                    anyhow::bail!("no active browser recording");
+                };
+                abort.abort();
+                let out_dir = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("Documents")
+                    .join("Taskmaster")
+                    .join("recordings");
+                let _ = std::fs::create_dir_all(&out_dir);
+                let stem = crate::secret::random_hex(4).unwrap_or_else(|_| "rec".into());
+                let webm_path = out_dir.join(format!("browser-{stem}.webm"));
+                let ff = tokio::process::Command::new("ffmpeg")
+                    .args(["-y", "-framerate", "2", "-i"])
+                    .arg(frame_dir.join("frame_%04d.png"))
+                    .arg(&webm_path)
+                    .output()
+                    .await;
+                let saved = if ff.is_ok_and(|o| o.status.success()) && webm_path.exists() {
+                    let _ = std::fs::remove_dir_all(&frame_dir);
+                    webm_path.display().to_string()
+                } else {
+                    frame_dir.display().to_string()
+                };
+                Ok(json!({ "ok": true, "recording": false, "path": saved }))
+            }
+            other => anyhow::bail!("browser_record action must be 'start' or 'stop', got `{other}`"),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -818,19 +2277,21 @@ impl Extension for BrowserCdpTools {
             }),
             json!({
                 "name": "browser_click",
-                "description": "Click an exact element in Virtual Chrome via CDP (~15ms, zero OCR misses!). Target by `idx` from `browser_dom`, CSS `selector`, or visible `text`.",
+                "description": "Click an exact element in Chrome via CDP (~15ms, zero OCR misses, works across open shadow roots and same-origin iframes). Target by `idx` from `browser_dom`, CSS `selector`, or visible `text`. Set `dom_after: true` to return updated DOM in the same call.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "idx": { "type": "integer", "description": "Element `idx` returned by the latest `browser_dom` call" },
                         "selector": { "type": "string", "description": "CSS selector (e.g. '#submit', '[aria-label=\"Send\"]')" },
-                        "text": { "type": "string", "description": "Visible button/link label or aria-label to match" }
+                        "text": { "type": "string", "description": "Visible button/link label or aria-label to match" },
+                        "dom_after": { "type": "boolean", "description": "Set true to include fresh `browser_dom` state after clicking (saves a full turn)" },
+                        "wait_ms": { "type": "integer", "description": "Optional ms (0-3000) to settle before `dom_after` (default 120)" }
                     }
                 }
             }),
             json!({
                 "name": "browser_fill",
-                "description": "Focus an input/textarea/contenteditable field in Virtual Chrome and insert text instantaneously via native CDP `Input.insertText` (~15ms — works on React, LinkedIn, Gmail, WhatsApp Web, Unicode, emojis, and multiline text!). Set `submit: true` to press Enter immediately.",
+                "description": "Focus an input/textarea/contenteditable field in Chrome and insert text instantaneously via native CDP `Input.insertText` (~15ms — works on React, LinkedIn, Gmail, WhatsApp Web, Unicode, emojis, multiline text, and shadow/iframe inputs!). Set `submit: true` to press Enter, and `dom_after: true` for updated DOM.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["text"],
@@ -840,13 +2301,56 @@ impl Extension for BrowserCdpTools {
                         "selector": { "type": "string", "description": "CSS selector of the input/contenteditable" },
                         "label": { "type": "string", "description": "Visible label, placeholder, or aria-label of the input" },
                         "clear": { "type": "boolean", "description": "Clear existing value before inserting (default true)" },
-                        "submit": { "type": "boolean", "description": "Press Enter immediately after filling (default false)" }
+                        "submit": { "type": "boolean", "description": "Press Enter immediately after filling (default false)" },
+                        "dom_after": { "type": "boolean", "description": "Set true to include fresh `browser_dom` state after filling (saves a full turn)" },
+                        "wait_ms": { "type": "integer", "description": "Optional ms (0-3000) to settle before `dom_after` (default 120)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "browser_batch",
+                "description": "FASTEST browser execution (~30-200ms): execute up to 12 browser actions sequentially over one persistent CDP connection, automatically returning the updated DOM at the end (unless `dom_after: false`). Actions: `open` (url), `navigate` (url), `switch` (tab_id), `click` (idx/selector/text), `fill` (text, idx/selector/label, clear, submit), `press` (key), `scroll` (delta_y/delta_x), `wait` (ms OR text+timeout_ms), `dom`.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["steps"],
+                    "properties": {
+                        "steps": {
+                            "type": "array",
+                            "maxItems": 12,
+                            "items": {
+                                "type": "object",
+                                "required": ["action"],
+                                "properties": {
+                                    "action": { "type": "string", "enum": ["open", "navigate", "switch", "click", "fill", "press", "key", "scroll", "wait", "dom"] },
+                                    "url": { "type": "string" },
+                                    "tab_id": { "type": "string" },
+                                    "idx": { "type": "integer" },
+                                    "selector": { "type": "string" },
+                                    "label": { "type": "string" },
+                                    "text": { "type": "string" },
+                                    "clear": { "type": "boolean" },
+                                    "submit": { "type": "boolean" },
+                                    "key": { "type": "string" },
+                                    "delta_x": { "type": "number" },
+                                    "delta_y": { "type": "number" },
+                                    "ms": { "type": "integer" },
+                                    "timeout_ms": { "type": "integer" },
+                                    "settled": { "type": "boolean", "description": "For wait: resolve as soon as DOM mutations settle" },
+                                    "filter": { "type": "string" },
+                                    "include_text": { "type": "boolean" }
+                                }
+                            }
+                        },
+                        "dom_after": { "type": "boolean", "description": "Return final DOM snapshot after batch completes (default true)" },
+                        "wait_ms": { "type": "integer", "description": "Ms to wait before trailing `dom_after` (default 120)" },
+                        "filter": { "type": "string", "description": "Optional DOM filter for trailing `dom_after`" },
+                        "include_text": { "type": "boolean", "description": "Include page_text in trailing `dom_after` (default true)" }
                     }
                 }
             }),
             json!({
                 "name": "browser_eval",
-                "description": "Execute a JavaScript expression in the active Virtual Chrome tab and return the JSON result (~15ms).",
+                "description": "Execute a JavaScript expression in the active Chrome tab and return the JSON result (~15ms).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["js"],
@@ -857,13 +2361,68 @@ impl Extension for BrowserCdpTools {
             }),
             json!({
                 "name": "browser_tabs",
-                "description": "Manage Virtual Chrome tabs over CDP: `list`, `open(url)`, `navigate(url)`, `switch(tab_id)`, or `close(tab_id)`. Automatically launches Virtual Chrome if not running yet.",
+                "description": "Manage Chrome tabs over CDP: `list`, `open(url)`, `navigate(url)`, `switch(tab_id)`, or `close(tab_id)`. Automatically launches Virtual Chrome if not running yet in Virtual mode.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["list", "open", "navigate", "switch", "close"] },
                         "url": { "type": "string", "description": "http(s):// URL for `open` or `navigate`" },
                         "tab_id": { "type": "string", "description": "Tab ID from `list` for `switch` or `close`" }
+                    }
+                }
+            }),
+            json!({
+                "name": "browser_upload",
+                "description": "Upload local file(s) straight to an <input type='file'> (including shadow roots & iframes) via CDP `DOM.setFileInputFiles` — completely bypasses slow native OS file picker dialogs!",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["paths"],
+                    "properties": {
+                        "paths": { "type": "array", "items": { "type": "string" }, "description": "Local file path(s) to attach (e.g. ~/Downloads/deck.pptx)" },
+                        "idx": { "type": "integer", "description": "Optional `idx` of <input type='file'> from `browser_dom`" },
+                        "selector": { "type": "string", "description": "Optional CSS selector for <input type='file'>" },
+                        "label": { "type": "string", "description": "Optional aria-label/name/accept hint to match" },
+                        "dom_after": { "type": "boolean" }
+                    }
+                }
+            }),
+            json!({
+                "name": "browser_download",
+                "description": "Configure Chrome downloads into a local folder, trigger a download (`idx`/`selector`/`text`/`url`), wait for completion, and return exact saved file path & size (`action`: `trigger`, `wait`, `prepare`, `list`).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["trigger", "wait", "prepare", "list"] },
+                        "save_dir": { "type": "string", "description": "Optional directory (default ~/Downloads/Taskmaster)" },
+                        "url": { "type": "string", "description": "Direct file URL when action=trigger" },
+                        "idx": { "type": "integer", "description": "Button/link idx to click when action=trigger" },
+                        "selector": { "type": "string" },
+                        "text": { "type": "string" },
+                        "timeout_ms": { "type": "integer", "description": "Max ms to wait (default 12000)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "browser_extract",
+                "description": "Extract clean structured content from the active Chrome tab (~15ms): full readable `markdown`, HTML `tables` (headers+rows), clean deduplicated `links`, or main `article` text without scrolling screenshots.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string", "enum": ["markdown", "tables", "links", "article"] },
+                        "selector": { "type": "string", "description": "Optional CSS selector scoping extraction" },
+                        "max_chars": { "type": "integer", "description": "Max output chars (default 10000, max 24000)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "browser_record",
+                "description": "Start or stop video/GIF recording of the active Chrome tab and return the saved file path.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["start", "stop"] },
+                        "fps": { "type": "integer", "description": "Capture FPS when starting (default 2, max 5)" }
                     }
                 }
             }),
@@ -882,8 +2441,13 @@ impl Extension for BrowserCdpTools {
             "browser_dom" => self.handle_dom(args).await,
             "browser_click" => self.handle_click(args).await,
             "browser_fill" => self.handle_fill(args).await,
+            "browser_batch" => self.handle_batch(args).await,
             "browser_eval" => self.handle_eval(args).await,
             "browser_tabs" => self.handle_tabs(args).await,
+            "browser_upload" => self.handle_upload(args).await,
+            "browser_download" => self.handle_download(args).await,
+            "browser_extract" => self.handle_extract(args).await,
+            "browser_record" => self.handle_record(args).await,
             _ => return None,
         };
         Some(match res {
@@ -923,6 +2487,8 @@ mod tests {
         let tools = Arc::new(BrowserCdpTools {
             port,
             active_tab_id: Mutex::new(None),
+            pool: tokio::sync::Mutex::new(None),
+            recording: Mutex::new(None),
             coding_run_enabled: true,
         });
 
@@ -931,12 +2497,67 @@ mod tests {
         let reviewer = Grant { run: "r".into(), page: "reviewer".into(), unit: String::new() };
         let verifier = Grant { run: "r".into(), page: "verifier".into(), unit: String::new() };
 
-        assert_eq!(tools.tools(&planner).len(), 5);
-        assert_eq!(tools.tools(&worker).len(), 5);
+        assert_eq!(tools.tools(&planner).len(), 10);
+        assert_eq!(tools.tools(&worker).len(), 10);
         assert!(tools.tools(&reviewer).is_empty());
         assert!(tools.tools(&verifier).is_empty());
 
         assert!(tools.call(&reviewer, "browser_tabs", &json!({})).await.is_none());
         assert!(tools.call(&verifier, "browser_dom", &json!({})).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn browser_upload_blocks_sensitive_files_and_extract_script_renders_cleanly() {
+        let dir = std::env::temp_dir().join(format!("tm-cdp-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        let secret = dir.join(".ssh").join("id_ed25519");
+        std::fs::write(&secret, "PRIVATE").unwrap();
+        let err = resolve_upload_paths(&[secret.display().to_string()]).unwrap_err();
+        assert!(err.to_string().contains("sensitive"), "{err:#}");
+
+        let ok_file = dir.join("report.txt");
+        std::fs::write(&ok_file, "ok").unwrap();
+        let ok = resolve_upload_paths(&[ok_file.display().to_string()]).unwrap();
+        assert_eq!(ok.len(), 1);
+
+        let ex_js = render_extract_page_js("tables", None, 4000).unwrap();
+        assert!(ex_js.contains("collectRoots"));
+        assert!(!ex_js.contains("__COLLECT_ROOTS__"));
+
+        let up_js = render_find_file_input_js(None, None, Some("resume")).unwrap();
+        assert!(up_js.contains("input[type=\"file\"]"));
+        assert!(!up_js.contains("__COLLECT_ROOTS__"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn browser_batch_validates_steps_and_renders_shadow_iframe_dom_scripts() {
+        let tools = BrowserCdpTools::with_port(19229);
+        let grant = Grant { run: "r".into(), page: "main".into(), unit: String::new() };
+
+        let empty = tools
+            .call(&grant, "browser_batch", &json!({ "steps": [] }))
+            .await
+            .expect("call returns error mcp payload");
+        assert_eq!(empty.get("isError").and_then(Value::as_bool), Some(true));
+
+        let too_many: Vec<Value> = (0..13).map(|_| json!({ "action": "wait", "ms": 10 })).collect();
+        let over = tools
+            .call(&grant, "browser_batch", &json!({ "steps": too_many }))
+            .await
+            .expect("call returns error mcp payload");
+        assert_eq!(over.get("isError").and_then(Value::as_bool), Some(true));
+
+        let dom_js = render_dom_snapshot_js("send", 50, true).unwrap();
+        assert!(dom_js.contains("shadowRoot"));
+        assert!(dom_js.contains("contentDocument"));
+        assert!(!dom_js.contains("__COLLECT_ROOTS__"));
+
+        let loc_js = render_locate_js(Some(3), None, None, false).unwrap();
+        assert!(loc_js.contains("frameOffset"));
+        assert!(!loc_js.contains("__COLLECT_ROOTS__"));
+
+        assert_eq!(parse_cdp_key_combo("Ctrl+Shift+a").unwrap(), (10, "a".into()));
     }
 }

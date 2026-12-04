@@ -1,11 +1,26 @@
 import { Fragment, type ReactNode } from "react";
+import { api } from "../api";
 
-/** Render inline Markdown (**bold**, *italic*, `code`, [label](https://...), bare https:// URLs)
+function openLocalFile(href: string) {
+  void api.openComputerFile(href).catch((err) => {
+    console.warn("Failed to open local file:", href, err);
+  });
+}
+
+function decodeFileLabel(href: string): string {
+  try {
+    return decodeURIComponent(href.replace(/^file:\/\//, ""));
+  } catch {
+    return href.replace(/^file:\/\//, "");
+  }
+}
+
+/** Render inline Markdown (**bold**, *italic*, `code`, [label](https://...|file://...), bare URLs)
  * safely as React elements with zero dangerouslySetInnerHTML. */
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|`([^`\n]+?)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]+))/g;
+    /(\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|`([^`\n]+?)`|\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/)[^\s)]+)\)|((?:https?:\/\/|file:\/\/\/)[^\s<>()]+))/g;
   let last = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -25,19 +40,54 @@ function renderInline(text: string): ReactNode[] {
         </code>,
       );
     } else if (match[5] !== undefined && match[6] !== undefined) {
-      nodes.push(
-        <a key={key++} href={match[6]} target="_blank" rel="noreferrer">
-          {match[5]}
-        </a>,
-      );
+      const href = match[6];
+      if (href.startsWith("file://")) {
+        nodes.push(
+          <a
+            key={key++}
+            href={href}
+            className="comp-file-link"
+            title={`Open ${decodeFileLabel(href)}`}
+            onClick={(e) => {
+              e.preventDefault();
+              openLocalFile(href);
+            }}
+          >
+            {match[5]}
+          </a>,
+        );
+      } else {
+        nodes.push(
+          <a key={key++} href={href} target="_blank" rel="noreferrer">
+            {match[5]}
+          </a>,
+        );
+      }
     } else if (match[7] !== undefined) {
       const cleaned = match[7].replace(/[.,;:!?)]+$/, "");
       const trailing = match[7].slice(cleaned.length);
-      nodes.push(
-        <a key={key++} href={cleaned} target="_blank" rel="noreferrer">
-          {cleaned}
-        </a>,
-      );
+      if (cleaned.startsWith("file://")) {
+        nodes.push(
+          <a
+            key={key++}
+            href={cleaned}
+            className="comp-file-link"
+            title={`Open ${decodeFileLabel(cleaned)}`}
+            onClick={(e) => {
+              e.preventDefault();
+              openLocalFile(cleaned);
+            }}
+          >
+            {decodeFileLabel(cleaned)}
+          </a>,
+        );
+      } else {
+        nodes.push(
+          <a key={key++} href={cleaned} target="_blank" rel="noreferrer">
+            {cleaned}
+          </a>,
+        );
+      }
       if (trailing) nodes.push(trailing);
     }
     last = match.index + match[0].length;

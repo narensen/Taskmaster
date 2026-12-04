@@ -31,6 +31,243 @@ pub fn log_path() -> Option<PathBuf> {
     Some(base.join("taskmaster").join("computer-logs.jsonl"))
 }
 
+pub fn playbooks_path() -> Option<PathBuf> {
+    log_path().map(|p| p.with_file_name("computer-playbooks.json"))
+}
+
+const MAX_PLAYBOOKS: usize = 64;
+static PLAYBOOK_LOCK: Mutex<()> = Mutex::new(());
+
+/// Learned execution hints per web domain or desktop app across Computer sessions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerPlaybook {
+    pub key: String,
+    pub preferred_path: String,
+    #[serde(default)]
+    pub working_patterns: Vec<String>,
+    #[serde(default)]
+    pub pitfalls: Vec<String>,
+    pub successes: u32,
+    pub failures: u32,
+    pub updated_at: String,
+}
+
+fn extract_playbook_keys(text: &str) -> Vec<String> {
+    let low = text.to_ascii_lowercase();
+    let mut keys = Vec::new();
+    // Extract explicit domain hosts from URLs or bare hostnames (e.g. linkedin.com, web.whatsapp.com).
+    for raw in low.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '<' | '>')) {
+        let stripped = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(raw);
+        let host = stripped.split(['/', '?', '#']).next().unwrap_or("").trim_start_matches("www.");
+        let host = host.split(':').next().unwrap_or("");
+        if host.contains('.')
+            && host.len() >= 4
+            && host.len() <= 64
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            && host
+                .split('.')
+                .next_back()
+                .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+            && !matches!(host, "127.0.0.1" | "localhost")
+            && !keys.iter().any(|k| k == host)
+        {
+            keys.push(host.to_string());
+        }
+    }
+    const KNOWN_APPS: &[(&str, &[&str])] = &[
+        ("linkedin.com", &["linkedin"]),
+        ("web.whatsapp.com", &["whatsapp"]),
+        ("mail.google.com", &["gmail"]),
+        ("youtube.com", &["youtube"]),
+        ("github.com", &["github"]),
+        ("slack.com", &["slack"]),
+        ("discord.com", &["discord"]),
+        ("x.com", &["twitter", " x.com"]),
+        ("notion.so", &["notion"]),
+        ("chrome", &["chrome", "google-chrome"]),
+        ("firefox", &["firefox"]),
+        ("cursor", &["cursor"]),
+        ("vscode", &["vscode", "vs code"]),
+        ("files", &["nautilus", "file manager"]),
+        ("terminal", &["terminal", "gnome-terminal"]),
+        ("libreoffice", &["libreoffice"]),
+    ];
+    for (canonical, aliases) in KNOWN_APPS {
+        if aliases.iter().any(|a| low.contains(a)) && !keys.iter().any(|k| k == canonical) {
+            keys.push((*canonical).to_string());
+        }
+    }
+    keys.truncate(6);
+    keys
+}
+
+fn push_unique_capped(list: &mut Vec<String>, item: String, max_len: usize) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(pos) = list.iter().position(|existing| existing == trimmed) {
+        list.remove(pos);
+    }
+    list.insert(0, trimmed.to_string());
+    list.truncate(max_len);
+}
+
+pub fn learn_playbook_from_session(
+    task: &str,
+    verified: bool,
+    step_summaries: &[(String, String, bool)],
+) {
+    let Some(path) = playbooks_path() else {
+        return;
+    };
+    learn_playbook_into(&path, task, verified, step_summaries);
+}
+
+fn learn_playbook_into(
+    path: &Path,
+    task: &str,
+    verified: bool,
+    step_summaries: &[(String, String, bool)],
+) {
+    let mut combined = String::from(task);
+    let mut used_cdp = false;
+    let mut used_ui_tree = false;
+    let mut good_steps = Vec::new();
+    let mut bad_steps = Vec::new();
+    for (tool, summary, ok) in step_summaries {
+        combined.push(' ');
+        combined.push_str(summary);
+        let tlow = tool.to_ascii_lowercase();
+        if tlow.starts_with("browser_") {
+            used_cdp = true;
+        }
+        if summary.to_ascii_lowercase().contains("ui_tree") {
+            used_ui_tree = true;
+        }
+        let clean = truncate_scrubbed(summary, 90);
+        if *ok && (tlow.starts_with("browser_") || tlow == "computer_act") {
+            if good_steps.len() < 3 && !clean.is_empty() && clean != "wait" {
+                good_steps.push(clean);
+            }
+        } else if !*ok && bad_steps.len() < 2 && !clean.is_empty() {
+            bad_steps.push(format!("Failed step: {clean}"));
+        }
+    }
+    let keys = extract_playbook_keys(&combined);
+    if keys.is_empty() || (good_steps.is_empty() && bad_steps.is_empty()) {
+        return;
+    }
+    let pref = if used_cdp {
+        "browser_cdp"
+    } else if used_ui_tree {
+        "desktop_ui_tree"
+    } else {
+        "desktop_batch"
+    };
+    let pattern = if verified && !good_steps.is_empty() {
+        Some(good_steps.join(" -> "))
+    } else {
+        None
+    };
+
+    let _guard = PLAYBOOK_LOCK.lock().unwrap();
+    let mut books: Vec<ComputerPlaybook> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let now = crate::time::rfc3339_now();
+    for key in keys {
+        if let Some(pos) = books.iter().position(|b| b.key == key) {
+            let b = &mut books[pos];
+            if used_cdp || verified {
+                b.preferred_path = pref.to_string();
+            }
+            if verified {
+                b.successes = b.successes.saturating_add(1);
+                if let Some(ref pat) = pattern {
+                    push_unique_capped(&mut b.working_patterns, pat.clone(), 4);
+                }
+            } else {
+                b.failures = b.failures.saturating_add(1);
+            }
+            for bad in &bad_steps {
+                push_unique_capped(&mut b.pitfalls, bad.clone(), 3);
+            }
+            b.updated_at = now.clone();
+        } else {
+            let mut working_patterns = Vec::new();
+            if let Some(ref pat) = pattern {
+                working_patterns.push(pat.clone());
+            }
+            books.push(ComputerPlaybook {
+                key,
+                preferred_path: pref.to_string(),
+                working_patterns,
+                pitfalls: bad_steps.clone(),
+                successes: u32::from(verified),
+                failures: u32::from(!verified),
+                updated_at: now.clone(),
+            });
+        }
+    }
+    books.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.successes.cmp(&a.successes)));
+    books.truncate(MAX_PLAYBOOKS);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&books) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+/// Recall compact verified playbooks relevant to the user's request and current live windows/tabs.
+pub fn format_relevant_playbooks(task: &str, live_ctx: &str) -> String {
+    let Some(path) = playbooks_path() else {
+        return String::new();
+    };
+    format_relevant_playbooks_from(&path, task, live_ctx)
+}
+
+fn format_relevant_playbooks_from(path: &Path, task: &str, live_ctx: &str) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(books) = serde_json::from_str::<Vec<ComputerPlaybook>>(&raw) else {
+        return String::new();
+    };
+    let hay = format!("{task} {live_ctx}");
+    let keys = extract_playbook_keys(&hay);
+    if keys.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for b in books {
+        if !keys.iter().any(|k| k == &b.key) {
+            continue;
+        }
+        let mut parts = vec![format!("[{} | ok:{} pref:{}]", b.key, b.successes, b.preferred_path)];
+        if let Some(pat) = b.working_patterns.first() {
+            parts.push(format!("Worked: {pat}"));
+        }
+        if let Some(pit) = b.pitfalls.first() {
+            parts.push(format!("Avoid: {pit}"));
+        }
+        lines.push(format!("- {}", parts.join(" | ")));
+        if lines.len() >= 3 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nLEARNED PLAYBOOKS FOR TARGET APPS/SITES:\n{}", lines.join("\n"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepLogEntry {
     pub ts: String,
@@ -130,7 +367,7 @@ pub struct ComputerLogsReport {
     pub sessions: Vec<SessionTraceView>,
 }
 
-fn truncate_scrubbed(s: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_scrubbed(s: &str, max_chars: usize) -> String {
     let scrubbed = crate::secrets::redact_text(s);
     let compact: String = scrubbed
         .split_whitespace()
@@ -181,7 +418,7 @@ pub fn classify_step_issue(
     if low.contains("circuit_breaker") {
         return Some("circuit_breaker".into());
     }
-    if low.contains("refused to click") && low.contains("top hud") {
+    if low.contains("refused to click") && (low.contains("top hud") || low.contains("top-right hud")) {
         return Some("hud_blocked".into());
     }
     if low.contains("no visible match found") {
@@ -532,6 +769,21 @@ mod tests {
         assert_eq!(filtered.sessions.len(), 1);
         let empty = build_report_from(Some(&path), 50, None, false, Some("circuit_breaker"));
         assert!(empty.sessions.is_empty());
+
+        let pb_path = dir.join("computer-playbooks.json");
+        learn_playbook_into(
+            &pb_path,
+            "Send DM on linkedin.com with secret ghp_1234567890abcdef1234567890abcdef",
+            true,
+            &[
+                ("browser_batch".into(), "browser_batch (2: fill->click) [+dom]".into(), true),
+                ("computer_act".into(), "click_text \"Bad\" sk-1234567890abcdef1234567890abcdef".into(), false),
+            ],
+        );
+        let recalled = format_relevant_playbooks_from(&pb_path, "Open linkedin.com messages", "");
+        assert!(recalled.contains("linkedin.com"));
+        assert!(recalled.contains("browser_cdp"));
+        assert!(!recalled.contains("1234567890abcdef"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

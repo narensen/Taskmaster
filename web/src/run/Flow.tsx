@@ -262,16 +262,16 @@ function HtmlPreviewBlock({ title, html, height }: { title: string; html: string
   const srcDoc = useMemo(() => {
     const style = getComputedStyle(document.documentElement);
     const vars = [
-      `--background: ${style.getPropertyValue("--bg").trim() || "#0b0b0c"};`,
-      `--foreground: ${style.getPropertyValue("--ink").trim() || "#f4f4f5"};`,
-      `--ink: ${style.getPropertyValue("--ink").trim() || "#f4f4f5"};`,
-      `--muted: ${style.getPropertyValue("--muted").trim() || "#8b8b93"};`,
-      `--muted-foreground: ${style.getPropertyValue("--muted").trim() || "#8b8b93"};`,
-      `--border: ${style.getPropertyValue("--line").trim() || "rgba(255,255,255,0.1)"};`,
-      `--line: ${style.getPropertyValue("--line").trim() || "rgba(255,255,255,0.1)"};`,
-      `--secondary: rgba(255,255,255,0.06);`,
-      `--font-sans: ${style.getPropertyValue("--sans").trim() || "Inter, system-ui, sans-serif"};`,
-      `--font-mono: ${style.getPropertyValue("--mono").trim() || "ui-monospace, monospace"};`,
+      `--background: ${style.getPropertyValue("--bg").trim() || "#000000"};`,
+      `--foreground: ${style.getPropertyValue("--ink").trim() || "#E6E6E6"};`,
+      `--ink: ${style.getPropertyValue("--ink").trim() || "#E6E6E6"};`,
+      `--muted: ${style.getPropertyValue("--muted").trim() || "#7A7A7A"};`,
+      `--muted-foreground: ${style.getPropertyValue("--muted").trim() || "#7A7A7A"};`,
+      `--border: ${style.getPropertyValue("--line").trim() || "#1F1F1F"};`,
+      `--line: ${style.getPropertyValue("--line").trim() || "#1F1F1F"};`,
+      `--secondary: #0A0A0A;`,
+      `--font-sans: ${style.getPropertyValue("--sans").trim() || '"Ubuntu Mono", ui-monospace, monospace'};`,
+      `--font-mono: ${style.getPropertyValue("--mono").trim() || '"Ubuntu Mono", ui-monospace, monospace'};`,
     ].join(" ");
     const inject = `<style>:root{${vars}}html,body{background:transparent;color:var(--foreground);font-family:var(--font-sans);margin:0;}</style>`;
     return html.includes("</head>") ? html.replace("</head>", `${inject}</head>`) : `${inject}${html}`;

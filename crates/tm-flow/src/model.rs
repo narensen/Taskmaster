@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 pub const FLOW_DIR: &str = ".flow";
 
 /// Current `.flow` on-disk schema version. Bumping this forces a clean rebuild.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Builder version stamped into `.flow/meta.json`.
 pub const BUILDER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -79,6 +79,7 @@ pub enum EdgeKind {
     Owns,
     ContractOf,
     Tests,
+    CallsEndpoint,
 }
 
 impl EdgeKind {
@@ -91,6 +92,7 @@ impl EdgeKind {
             EdgeKind::Owns => "owns",
             EdgeKind::ContractOf => "contract_of",
             EdgeKind::Tests => "tests",
+            EdgeKind::CallsEndpoint => "calls_endpoint",
         }
     }
 
@@ -103,6 +105,7 @@ impl EdgeKind {
             "owns" => Some(EdgeKind::Owns),
             "contract_of" => Some(EdgeKind::ContractOf),
             "tests" => Some(EdgeKind::Tests),
+            "calls_endpoint" => Some(EdgeKind::CallsEndpoint),
             _ => None,
         }
     }

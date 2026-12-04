@@ -1,9 +1,9 @@
-//! Native desktop sandbox border & dedicated Taskmaster Agent Cursor overlay.
+//! Native desktop sandbox border & top-right AI status bar overlay.
 //!
 //! Renders 4 crisp 8px matte-black edge borders with a subtle inner hairline, a floating
-//! Dynamic-Island-style top HUD capsule (`● Taskmaster Running | Stop` or
-//! `● Human Needed · <reason> | Done`), and a dedicated monochrome `Taskmaster` Agent
-//! Cursor offset +4px from the click hotspot `(x, y)`.
+//! top-right status bar (`TASKMASTER · NEXT ACT` / `<next act>` | `Stop`, or
+//! `HUMAN NEEDED` / `<reason>` | `Done`), and a dedicated monochrome `Taskmaster` Agent
+//! Cursor offset +12px from the click hotspot `(x, y)`.
 //!
 //! There is NO full-screen window over the center of the display, so Wayland RemoteDesktop
 //! clicks and human login/2FA inputs always hit underlying apps directly.
@@ -92,14 +92,27 @@ class TopPill(Gtk.Window):
         self.sw = sw
         self.mode = 'running'
         self.reason = ''
+        self.phase = 'Starting'
+        self.act_text = 'Preparing next step…'
+        self.step = None
+        self.dock = 'right'
+        self.custom_x = None
+        self.px = 0
+        self.py = 0
+        self.dragging = False
+        self.drag_origin_root_x = 0.0
+        self.drag_origin_px = 0
+        self._last_emitted_rect = None
         self.pulse = 0.0
         self.btn_hover = False
         self.pad = 10
-        self.pw = 254
-        self.ph = 36
+        self.pw = 290
+        self.ph = 44
         self.win_w = self.pw + self.pad * 2
         self.win_h = self.ph + self.pad * 2
-        self.btn_rect = (0, 0, 58, 24)
+        self.btn_rect = (0, 0, 58, 26)
+        self._measure_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+        self._measure_cr = cairo.Context(self._measure_surf)
 
         screen = self.get_screen()
         vis = screen.get_rgba_visual()
@@ -114,45 +127,128 @@ class TopPill(Gtk.Window):
         self.stick()
         self.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
             | Gdk.EventMask.LEAVE_NOTIFY_MASK
         )
         self.connect('draw', self.on_draw)
         self.connect('button-press-event', self.on_click)
+        self.connect('button-release-event', self.on_release)
         self.connect('motion-notify-event', self.on_motion)
         self.connect('leave-notify-event', self.on_leave)
         self.relayout()
         self.show_all()
 
+    def _measure(self, size, weight, text):
+        self._measure_cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, weight)
+        self._measure_cr.set_font_size(size)
+        return self._measure_cr.text_extents(text).x_advance
+
+    def _ellipsize(self, size, weight, text, max_w):
+        if self._measure(size, weight, text) <= max_w:
+            return text
+        lo, hi = 0, len(text)
+        best = '…'
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = text[:mid].rstrip() + '…'
+            if self._measure(size, weight, cand) <= max_w:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    def _kicker_and_headline(self):
+        if self.mode == 'needs_human':
+            return 'HUMAN NEEDED', (self.reason or 'Action required').strip()
+        step_part = f" · STEP {self.step}" if self.step else ""
+        kicker = f"TASKMASTER{step_part} · {(self.phase or 'Running').strip().upper()}"
+        headline = (self.act_text or 'Taskmaster Running').strip()
+        return kicker, headline
+
     def relayout(self):
-        if self.mode == 'running':
-            self.pw = 248
-        else:
-            short = (self.reason or 'Action required')[:38]
-            self.pw = min(520, max(300, 200 + len(short) * 7))
-        self.ph = 36
+        kicker, headline = self._kicker_and_headline()
+        min_pw = 248
+        max_pw = min(460, max(min_pw, self.sw - 2 * BORDER - 36))
+        left_pad = 30
+        right_block = 84
+        kw = self._measure(9.5, cairo.FONT_WEIGHT_BOLD, kicker)
+        hw = self._measure(12.0, cairo.FONT_WEIGHT_BOLD, headline)
+        needed = left_pad + max(kw, hw) + right_block
+        self.pw = int(max(min_pw, min(max_pw, math.ceil(needed))))
+        self.ph = 44
         self.win_w = self.pw + self.pad * 2
         self.win_h = self.ph + self.pad * 2
         btn_w = 58
-        btn_h = 24
+        btn_h = 26
         self.btn_rect = (
-            self.pad + self.pw - btn_w - 7,
+            self.pad + self.pw - btn_w - 8,
             self.pad + int((self.ph - btn_h) / 2),
             btn_w,
             btn_h,
         )
-        px = int((self.sw - self.win_w) / 2)
-        py = BORDER + 4 - self.pad
+        left_px = max(0, BORDER + 10 - self.pad)
+        right_px = max(0, self.sw - BORDER - 10 - self.pw - self.pad)
+        if self.dock == 'left':
+            px = left_px
+        elif self.dock == 'custom' and self.custom_x is not None:
+            px = max(left_px, min(right_px, int(self.custom_x)))
+        else:
+            px = right_px
+        py = max(0, BORDER + 6 - self.pad)
+        self.px = px
+        self.py = py
         self.set_default_size(self.win_w, self.win_h)
+        self.move(px, py)
         self.resize(self.win_w, self.win_h)
-        self.move(px, max(0, py))
+        self.move(px, py)
+        self._emit_rect()
         self.queue_draw()
+
+    def _emit_rect(self):
+        rect = (self.px + self.pad, self.py + self.pad, self.pw, self.ph, self.sw)
+        if rect != self._last_emitted_rect:
+            self._last_emitted_rect = rect
+            sys.stdout.write(json.dumps({
+                'event': 'hud_rect',
+                'x': rect[0],
+                'y': rect[1],
+                'w': rect[2],
+                'h': rect[3],
+                'sw': self.sw,
+                'sh': self.sh_ref if hasattr(self, 'sh_ref') else 1080,
+            }) + '\n')
+            sys.stdout.flush()
+
+    def dodge_from(self, x, y, src_w=None, src_h=None):
+        lx = float(x) * (self.sw / float(src_w)) if src_w and float(src_w) > 0 else float(x)
+        ly = float(y)
+        hx = self.px + self.pad
+        hy = self.py + self.pad
+        if (hx - 28) <= lx <= (hx + self.pw + 28) and (hy - 16) <= ly <= (hy + self.ph + 28):
+            center_x = hx + self.pw / 2.0
+            self.dock = 'left' if center_x > (self.sw / 2.0) else 'right'
+            self.custom_x = None
+            self.relayout()
+            return True
+        return False
 
     def in_btn(self, x, y):
         bx, by, bw, bh = self.btn_rect
         return bx <= x <= bx + bw and by <= y <= by + bh
 
     def on_motion(self, _, ev):
+        if self.dragging:
+            dx = ev.x_root - self.drag_origin_root_x
+            left_px = max(0, BORDER + 10 - self.pad)
+            right_px = max(0, self.sw - BORDER - 10 - self.pw - self.pad)
+            new_px = max(left_px, min(right_px, int(round(self.drag_origin_px + dx))))
+            self.dock = 'custom'
+            self.custom_x = new_px
+            self.px = new_px
+            self.move(new_px, self.py)
+            return True
         h = self.in_btn(ev.x, ev.y)
         if h != self.btn_hover:
             self.btn_hover = h
@@ -171,6 +267,26 @@ class TopPill(Gtk.Window):
             sys.stdout.write(json.dumps({'event': action}) + '\n')
             sys.stdout.flush()
             return True
+        if ev.button == 1:
+            self.dragging = True
+            self.drag_origin_root_x = ev.x_root
+            self.drag_origin_px = self.px
+            return True
+        return False
+
+    def on_release(self, _, ev):
+        if ev.button == 1 and self.dragging:
+            self.dragging = False
+            left_px = max(0, BORDER + 10 - self.pad)
+            right_px = max(0, self.sw - BORDER - 10 - self.pw - self.pad)
+            if abs(self.px - left_px) <= 60:
+                self.dock = 'left'
+                self.custom_x = None
+            elif abs(self.px - right_px) <= 60:
+                self.dock = 'right'
+                self.custom_x = None
+            self.relayout()
+            return True
         return False
 
     def on_draw(self, _, cr):
@@ -180,15 +296,15 @@ class TopPill(Gtk.Window):
         cr.set_operator(cairo.OPERATOR_OVER)
 
         ox, oy, pw, ph = self.pad, self.pad, self.pw, self.ph
-        r = ph / 2.0
+        r = 12.0
 
-        # Soft layered shadow under the floating capsule
+        # Soft layered shadow under the floating status bar
         for spread, alpha in [(5, 0.14), (3, 0.22), (1.5, 0.30)]:
             rounded_rect(cr, ox - spread * 0.4, oy + spread * 0.55, pw + spread * 0.8, ph + spread * 0.4, r + spread * 0.4)
             cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
             cr.fill()
 
-        # Capsule body (deep obsidian matte)
+        # Bar body (deep obsidian matte)
         rounded_rect(cr, ox, oy, pw, ph, r)
         cr.set_source_rgba(0.04, 0.04, 0.045, 0.96)
         cr.fill_preserve()
@@ -201,7 +317,7 @@ class TopPill(Gtk.Window):
 
         # Breathing status dot + subtle halo
         wave = 0.5 + 0.5 * math.sin(self.pulse)
-        dot_x = ox + 17.5
+        dot_x = ox + 16.5
         dot_y = oy + ph / 2.0
         if self.mode == 'needs_human':
             cr.set_source_rgba(0.96, 0.72, 0.24, 0.18 + 0.16 * wave)
@@ -213,30 +329,32 @@ class TopPill(Gtk.Window):
             cr.arc(dot_x, dot_y, 7.0, 0, 2.0 * math.pi)
             cr.fill()
             cr.set_source_rgba(1.0, 1.0, 1.0, 0.65 + 0.35 * wave)
-        cr.arc(dot_x, dot_y, 3.6, 0, 2.0 * math.pi)
+        cr.arc(dot_x, dot_y, 3.5, 0, 2.0 * math.pi)
         cr.fill()
 
-        # Crisp status label
+        bx, by, bw, bh = self.btn_rect
+        max_text_w = max(80.0, (bx - 12.0) - (ox + 29.0))
+        kicker, headline = self._kicker_and_headline()
+        kicker_clip = self._ellipsize(9.5, cairo.FONT_WEIGHT_BOLD, kicker, max_text_w)
+        head_clip = self._ellipsize(12.0, cairo.FONT_WEIGHT_BOLD, headline, max_text_w)
+
+        # Two-line status readout: kicker (NEXT ACT / THINKING / HUMAN NEEDED) + actual act
+        cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(9.5)
+        if self.mode == 'needs_human':
+            cr.set_source_rgba(0.98, 0.76, 0.28, 0.96)
+        else:
+            cr.set_source_rgba(0.62, 0.62, 0.68, 0.95)
+        cr.move_to(ox + 29.0, oy + 16.0)
+        cr.show_text(kicker_clip)
+
         cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
         cr.set_font_size(12.0)
-        if self.mode == 'needs_human':
-            cr.set_source_rgba(0.98, 0.98, 0.98, 0.98)
-            cr.move_to(ox + 30, dot_y + 4.0)
-            cr.show_text('Human Needed')
-            ext = cr.text_extents('Human Needed')
-            if self.reason:
-                cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
-                cr.set_font_size(11.5)
-                cr.set_source_rgba(0.72, 0.72, 0.76, 0.92)
-                cr.move_to(ox + 30 + ext.x_advance + 7, dot_y + 4.0)
-                cr.show_text(f'· {self.reason[:36]}')
-        else:
-            cr.set_source_rgba(0.96, 0.96, 0.97, 0.96)
-            cr.move_to(ox + 30, dot_y + 4.0)
-            cr.show_text('Taskmaster Running')
+        cr.set_source_rgba(0.97, 0.97, 0.98, 0.98)
+        cr.move_to(ox + 29.0, oy + 32.5)
+        cr.show_text(head_clip)
 
         # Subtle vertical divider before action button
-        bx, by, bw, bh = self.btn_rect
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
         cr.set_line_width(1.0)
         cr.move_to(bx - 8.5, oy + 9)
@@ -244,7 +362,7 @@ class TopPill(Gtk.Window):
         cr.stroke()
 
         # Single pill action button: Stop (running) or Done (needs_human)
-        rounded_rect(cr, bx, by, bw, bh, bh / 2.0)
+        rounded_rect(cr, bx, by, bw, bh, 8.0)
         if self.mode == 'needs_human':
             cr.set_source_rgba(1.0, 1.0, 1.0, 1.0 if self.btn_hover else 0.90)
             cr.fill()
@@ -302,9 +420,14 @@ class AgentCursor(Gtk.Window):
         if win is not None:
             win.input_shape_combine_region(cairo.Region(), 0, 0)
 
-    def move_to(self, x, y, clicked=False):
-        self.target_x = float(x)
-        self.target_y = float(y)
+    def move_to(self, x, y, clicked=False, src_w=None, src_h=None):
+        tx = float(x)
+        ty = float(y)
+        if src_w and src_h and float(src_w) > 0 and float(src_h) > 0:
+            tx = tx * (self.sw / float(src_w))
+            ty = ty * (self.sh / float(src_h))
+        self.target_x = tx
+        self.target_y = ty
         self.cur_x = self.target_x
         self.cur_y = self.target_y
         if not self.active:
@@ -403,6 +526,8 @@ edges = [
     EdgeBorder('right', sw - BORDER, BORDER, BORDER, sh - 2 * BORDER),
 ]
 pill = TopPill(sw)
+pill.sh_ref = sh
+pill._emit_rect()
 cursor_win = AgentCursor(sw, sh)
 
 def on_tick():
@@ -422,15 +547,34 @@ def apply_cmd(msg):
         mode = msg.get('mode', 'running')
         pill.mode = mode
         pill.reason = msg.get('reason', '') or ''
+        if 'phase' in msg and msg.get('phase') is not None:
+            pill.phase = str(msg.get('phase'))
+        if 'text' in msg and msg.get('text') is not None:
+            pill.act_text = str(msg.get('text'))
+        if 'step' in msg:
+            s = msg.get('step')
+            pill.step = int(s) if s is not None and int(s) > 0 else None
         pill.relayout()
         for e in edges:
             e.mode = mode
             e.queue_draw()
+    elif cmd == 'act':
+        pill.phase = str(msg.get('phase') or 'Next act')
+        pill.act_text = str(msg.get('text') or '')
+        if 'step' in msg:
+            s = msg.get('step')
+            pill.step = int(s) if s is not None and int(s) > 0 else None
+        pill.relayout()
+    elif cmd == 'dodge':
+        x = msg.get('x')
+        y = msg.get('y')
+        if x is not None and y is not None:
+            pill.dodge_from(x, y, msg.get('src_w'), msg.get('src_h'))
     elif cmd == 'cursor':
         x = msg.get('x')
         y = msg.get('y')
         if x is not None and y is not None:
-            cursor_win.move_to(x, y, bool(msg.get('click')))
+            cursor_win.move_to(x, y, bool(msg.get('click')), msg.get('src_w'), msg.get('src_h'))
     return False
 
 def reader():
@@ -454,10 +598,65 @@ struct OverlayHandle {
     stdin: ChildStdin,
 }
 
+#[derive(Clone, Copy)]
+struct HudRect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    sw: i64,
+    sh: i64,
+}
+
 static OVERLAY: OnceLock<Mutex<Option<OverlayHandle>>> = OnceLock::new();
+static HUD_RECT: OnceLock<Mutex<Option<HudRect>>> = OnceLock::new();
 
 fn slot() -> &'static Mutex<Option<OverlayHandle>> {
     OVERLAY.get_or_init(|| Mutex::new(None))
+}
+
+fn hud_slot() -> &'static Mutex<Option<HudRect>> {
+    HUD_RECT.get_or_init(|| Mutex::new(None))
+}
+
+/// Current live floating HUD pill bounds `(x, y, w, h)` scaled to active screen dims, if active.
+pub fn active_hud_rect() -> Option<(i64, i64, i64, i64)> {
+    let r = *hud_slot().lock().unwrap();
+    let r = r?;
+    if let Some((fw, fh)) = crate::wayland_input::last_screen_dims()
+        && r.sw > 0
+        && r.sh > 0
+    {
+        let sx = fw as f64 / r.sw as f64;
+        let sy = fh as f64 / r.sh as f64;
+        return Some((
+            (r.x as f64 * sx).round() as i64,
+            (r.y as f64 * sy).round() as i64,
+            (r.w as f64 * sx).round() as i64,
+            (r.h as f64 * sy).round() as i64,
+        ));
+    }
+    Some((r.x, r.y, r.w, r.h))
+}
+
+/// If the floating status pill overlaps frame coordinates `(x, y)`, dock it to the opposite
+/// corner and wait briefly so the AI can click top-right/top-left app controls cleanly.
+pub fn dodge_point_if_needed(x: i64, y: i64, src_w: u32, src_h: u32) -> bool {
+    let Some((hx, hy, hw, hh)) = active_hud_rect() else {
+        return false;
+    };
+    if x >= hx - 16 && x <= hx + hw + 16 && y >= hy - 10 && y <= hy + hh + 16 {
+        send_json(json!({
+            "cmd": "dodge",
+            "x": x,
+            "y": y,
+            "src_w": src_w,
+            "src_h": src_h,
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        return true;
+    }
+    false
 }
 
 fn has_display() -> bool {
@@ -476,8 +675,10 @@ where
     }
     stop();
     let mut cmd = Command::new("python3");
-    cmd.env("GDK_BACKEND", "x11")
-        .args(["-u", "-c", OVERLAY_SCRIPT])
+    if std::env::var("DISPLAY").ok().is_some_and(|v| !v.trim().is_empty()) {
+        cmd.env("GDK_BACKEND", "x11");
+    }
+    cmd.args(["-u", "-c", OVERLAY_SCRIPT])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -499,7 +700,25 @@ where
                 if let Ok(val) = serde_json::from_str::<Value>(&line)
                     && let Some(ev) = val.get("event").and_then(Value::as_str)
                 {
-                    cb(ev);
+                    if ev == "hud_rect"
+                        && let (Some(x), Some(y), Some(w), Some(h)) = (
+                            val.get("x").and_then(Value::as_i64),
+                            val.get("y").and_then(Value::as_i64),
+                            val.get("w").and_then(Value::as_i64),
+                            val.get("h").and_then(Value::as_i64),
+                        )
+                    {
+                        *hud_slot().lock().unwrap() = Some(HudRect {
+                            x,
+                            y,
+                            w,
+                            h,
+                            sw: val.get("sw").and_then(Value::as_i64).unwrap_or(1920),
+                            sh: val.get("sh").and_then(Value::as_i64).unwrap_or(1080),
+                        });
+                    } else {
+                        cb(ev);
+                    }
                 }
             }
         });
@@ -521,16 +740,59 @@ pub fn set_state(mode: &str, reason: &str) {
     send_json(json!({ "cmd": "state", "mode": mode, "reason": reason }));
 }
 
+pub fn set_next_act(phase: &str, text: &str) {
+    set_next_act_step(phase, text, None);
+}
+
+pub fn set_next_act_step(phase: &str, text: &str, step: Option<usize>) {
+    let mut payload = json!({ "cmd": "act", "phase": phase, "text": text });
+    if let Some(s) = step {
+        payload["step"] = json!(s);
+    }
+    send_json(payload);
+}
+
 pub fn show_cursor(x: i64, y: i64, click: bool) {
     send_json(json!({ "cmd": "cursor", "x": x, "y": y, "click": click }));
 }
 
+/// Move the pointer overlay using coordinates measured in `(src_w, src_h)` frame space.
+pub fn show_cursor_in_frame(x: i64, y: i64, src_w: u32, src_h: u32, click: bool) {
+    send_json(json!({
+        "cmd": "cursor",
+        "x": x,
+        "y": y,
+        "src_w": src_w,
+        "src_h": src_h,
+        "click": click,
+    }));
+}
+
 pub fn stop() {
+    *hud_slot().lock().unwrap() = None;
     let mut guard = slot().lock().unwrap();
     if let Some(mut handle) = guard.take() {
         let _ = handle.stdin.write_all(b"{\"cmd\":\"close\"}\n");
         let _ = handle.stdin.flush();
         let _ = handle.child.kill();
         let _ = handle.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OVERLAY_SCRIPT;
+
+    #[test]
+    fn status_bar_anchors_top_right_and_renders_next_act() {
+        assert!(OVERLAY_SCRIPT.contains("self.sw - BORDER - 10 - self.pw - self.pad"));
+        assert!(!OVERLAY_SCRIPT.contains("int((self.sw - self.win_w) / 2)"));
+        assert!(OVERLAY_SCRIPT.contains("elif cmd == 'act':"));
+        assert!(OVERLAY_SCRIPT.contains("self.act_text"));
+        assert!(OVERLAY_SCRIPT.contains("self.phase"));
+        assert!(OVERLAY_SCRIPT.contains("STEP {self.step}"));
+        assert!(OVERLAY_SCRIPT.contains("msg.get('src_w')"));
+        assert!(OVERLAY_SCRIPT.contains("def dodge_from"));
+        assert!(OVERLAY_SCRIPT.contains("'event': 'hud_rect'"));
     }
 }

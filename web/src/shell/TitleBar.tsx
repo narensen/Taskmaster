@@ -7,6 +7,8 @@ import { Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lu
 import { Link } from "../router";
 import { MOD, isDesktop, isMac, ownTitleBar, windowControls } from "../desktop";
 import { Tip } from "../components/Tip";
+import { NotificationsButton } from "../components/NotificationsControl";
+import { UsageButton } from "../components/UsageControl";
 import { setPrefs, usePrefs } from "../prefs";
 import { GitChip } from "./GitChip";
 
@@ -26,13 +28,13 @@ function Controls() {
   return (
     <div className="win-controls" role="group" aria-label="Window">
       <button type="button" className="win-btn" aria-label="Minimize" onClick={windowControls.minimize}>
-        <Minus size={14} strokeWidth={1.5} />
+        <Minus size={11} strokeWidth={1.75} />
       </button>
       <button type="button" className="win-btn" aria-label={max ? "Restore" : "Maximize"} onClick={windowControls.toggleMaximize}>
-        {max ? <Copy size={12} strokeWidth={1.5} style={{ transform: "scaleX(-1)" }} /> : <Square size={12} strokeWidth={1.5} />}
+        {max ? <Copy size={10} strokeWidth={1.75} style={{ transform: "scaleX(-1)" }} /> : <Square size={10} strokeWidth={1.75} />}
       </button>
       <button type="button" className="win-btn close" aria-label="Close" onClick={windowControls.close}>
-        <X size={15} strokeWidth={1.5} />
+        <X size={11} strokeWidth={1.75} />
       </button>
     </div>
   );
@@ -90,6 +92,8 @@ export function TitleBar({
       <div className="tb-fill" {...drag} />
       <div className="tb-actions">
         {extra}
+        <NotificationsButton />
+        <UsageButton placement="top" showLabel />
         <Tip label="Terminal" keys={`${MOD} J`}>
           <button type="button" className={`tb-btn ${terminalOpen ? "on" : ""}`} aria-label="Terminal" aria-pressed={terminalOpen} onClick={onTerminal}>
             <SquareTerminal size={14} strokeWidth={1.75} />

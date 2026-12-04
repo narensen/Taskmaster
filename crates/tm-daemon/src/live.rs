@@ -303,7 +303,11 @@ impl Live {
             hub: Arc::new(SignalHub::new()),
             cmd_output: CommandOutputHub::default(),
             approvals: Arc::default(),
-            usage: crate::usage::UsageTracker::new(),
+            usage: if cfg!(test) {
+                crate::usage::UsageTracker::new()
+            } else {
+                crate::usage::UsageTracker::load_default()
+            },
             mcp_stats: Mutex::new(HashMap::new()),
             alerts: std::sync::OnceLock::new(),
         }

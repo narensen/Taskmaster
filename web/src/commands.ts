@@ -7,8 +7,9 @@ import { navigate } from "./router";
 export interface Command {
   id: string;
   label: string;
-  group: "Go" | "Run" | "Panel" | "Agent" | "Connect";
+  group: "Go" | "Run" | "Panel" | "Agent" | "Connect" | "Mode";
   hint?: string;
+  insertText?: string;
   run: () => void;
 }
 
@@ -70,6 +71,91 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
     { id: "pair-device", label: "Pair a phone or another computer", group: "Connect", hint: "A one-time link and QR code", run: () => navigate("/connect#pair") },
     { id: "connect-agent", label: "Use Taskmaster from Claude Code or Codex (MCP)", group: "Connect", hint: "A token and copy-paste setup", run: () => navigate("/connect#agents") },
     { id: "add-machine", label: "Add another machine", group: "Connect", hint: "Paste its pairing link", run: () => navigate("/connect#machines") },
+    {
+      id: "swarm",
+      label: "/swarm",
+      group: "Mode",
+      hint: "Multi-agent board & parallel sharded workers",
+      insertText: "Use `swarm` (`action: \"title\"`, `action: \"add\"` with sharded `tasks` or named workers, and `action: \"post\"`) to coordinate parallel agents.\n\nGoal: ",
+      run: () => navigate("/runs/new"),
+    },
+    {
+      id: "workflow",
+      label: "/workflow",
+      group: "Mode",
+      hint: "Python DAG orchestration with run_workflow",
+      insertText: "Use `run_workflow` (`from tm_workflow import agent, parallel, pipeline, phase`) to orchestrate this workflow.\n\nWorkflow: ",
+      run: () => navigate("/runs/new"),
+    },
+    {
+      id: "plan",
+      label: "/plan",
+      group: "Mode",
+      hint: "Step-by-step plan before editing code",
+      insertText: "Create an explicit step-by-step plan with file targets and verification checks before editing code.\n\nTask: ",
+      run: () => navigate("/runs/new"),
+    },
+    {
+      id: "goal",
+      label: "/goal",
+      group: "Mode",
+      hint: "Thorough autonomous execution until verified",
+      insertText: "Work thoroughly until every requirement is implemented and all verification checks pass.\n\nGoal: ",
+      run: () => navigate("/runs/new"),
+    },
+    {
+      id: "boost",
+      label: "/boost",
+      group: "Mode",
+      hint: "Deep multi-perspective planning & verification",
+      insertText: "Use deep analysis, multi-angle review via `delegate_task`, and full test verification.\n\nTask: ",
+      run: () => navigate("/runs/new"),
+    },
+    {
+      id: "compact",
+      label: "/compact",
+      group: "Mode",
+      hint: "Summarize & fork context checkpoint",
+      insertText: "Summarize key findings so far and save a context fork via `thread_transfer` (`action: \"fork\"`).",
+      run: () => navigate("/"),
+    },
+    {
+      id: "learn",
+      label: "/learn",
+      group: "Mode",
+      hint: "Record insight in Errorography",
+      insertText: "Capture what we solved and record the pattern via Errorography / notes.",
+      run: () => navigate("/errorography"),
+    },
+    {
+      id: "schedule",
+      label: "/schedule",
+      group: "Mode",
+      hint: "Recurring schedules & routines",
+      run: () => navigate("/routines"),
+    },
+    {
+      id: "browser",
+      label: "/browser",
+      group: "Mode",
+      hint: "Computer desktop & browser automation",
+      run: () => (ctx ? ctx.openTab("preview") : navigate("/computer")),
+    },
+    {
+      id: "meet",
+      label: "/meet",
+      group: "Mode",
+      hint: "Join a Google Meet / Jitsi / Zoom call with virtual mic & captions",
+      insertText: "Join this meeting using `meet_join`, turn on captions, listen via `meet_listen`, participate cleanly with `meet_speak` / `meet_chat`, and summarize with `meet_leave`.\n\nMeeting URL: ",
+      run: () => navigate("/computer"),
+    },
+    {
+      id: "review",
+      label: "/review",
+      group: "Mode",
+      hint: "Pull requests & code reviews",
+      run: () => navigate("/reviews"),
+    },
   ];
   if (ctx) {
     list.push({ id: "agent-master", label: "Master", group: "Agent", run: () => ctx.focusAgent("master") });

@@ -213,6 +213,32 @@ pub fn smart_context_with_graph(
     include_tests: bool,
     extra_workspaces: &[(&str, &[Node], &[Edge])],
 ) -> anyhow::Result<(SmartContextResult, String)> {
+    smart_context_with_options(
+        tree,
+        all_nodes,
+        all_edges,
+        query_or_id,
+        budget_chars,
+        depth,
+        include_tests,
+        false,
+        extra_workspaces,
+    )
+}
+
+/// Execute `smart_context` with optional `signatures_only` compact skeleton mode.
+#[allow(clippy::too_many_arguments)]
+pub fn smart_context_with_options(
+    tree: &Path,
+    all_nodes: &[Node],
+    all_edges: &[Edge],
+    query_or_id: &str,
+    budget_chars: usize,
+    depth: usize,
+    include_tests: bool,
+    signatures_only: bool,
+    extra_workspaces: &[(&str, &[Node], &[Edge])],
+) -> anyhow::Result<(SmartContextResult, String)> {
     let budget = budget_chars.clamp(600, MAX_SMART_CONTEXT_BUDGET);
     let max_hops = depth.clamp(1, MAX_HOPS);
 
@@ -256,10 +282,12 @@ pub fn smart_context_with_graph(
     let mut rel_seen: BTreeSet<(String, String)> = BTreeSet::new();
     let mut tests_map: BTreeMap<String, Node> = BTreeMap::new();
     let mut referenced_paths: BTreeSet<String> = BTreeSet::new();
+    let mut focus_paths: BTreeSet<String> = BTreeSet::new();
 
     for fn_node in &focus_nodes {
         if !fn_node.path.is_empty() {
             referenced_paths.insert(fn_node.path.clone());
+            focus_paths.insert(fn_node.path.clone());
         }
     }
 
@@ -276,8 +304,12 @@ pub fn smart_context_with_graph(
                     if peer.kind == NodeKind::Unit {
                         continue;
                     }
-                    if include_tests && (e.kind == EdgeKind::Tests || tm_core::is_test_path(&peer.path)) {
-                        tests_map.insert(peer.id.clone(), peer.clone());
+                    if include_tests && tm_core::is_test_path(&peer.path) {
+                        if !focus_ids.contains(&peer.id) {
+                            tests_map.insert(peer.id.clone(), peer.clone());
+                        }
+                    } else if peer.kind == NodeKind::File && focus_paths.contains(&peer.path) {
+                        // Skip self-containing file nodes in Imports/ImportedBy noise.
                     } else if !focus_ids.contains(&peer.id) && rel_seen.insert(("out".into(), peer.id.clone())) {
                         relations.push(ContextRelation {
                             relation: outgoing_label(e.kind).into(),
@@ -302,7 +334,11 @@ pub fn smart_context_with_graph(
                         continue;
                     }
                     if include_tests && (e.kind == EdgeKind::Tests || tm_core::is_test_path(&peer.path)) {
-                        tests_map.insert(peer.id.clone(), peer.clone());
+                        if !focus_ids.contains(&peer.id) {
+                            tests_map.insert(peer.id.clone(), peer.clone());
+                        }
+                    } else if peer.kind == NodeKind::File && focus_paths.contains(&peer.path) {
+                        // Skip self-containing file nodes in Imports/ImportedBy noise.
                     } else if !focus_ids.contains(&peer.id) && rel_seen.insert(("in".into(), peer.id.clone())) {
                         relations.push(ContextRelation {
                             relation: incoming_label(e.kind).into(),
@@ -346,11 +382,27 @@ pub fn smart_context_with_graph(
     let source_budget = (budget * 65) / 100;
     let mut used_source = 0usize;
     for node in &focus_nodes {
-        let Ok(slice) = read_node_source_slice(tree, node) else { continue };
         let remaining = source_budget.saturating_sub(used_source);
-        if remaining < 120 {
+        if remaining < 80 {
             break;
         }
+        if signatures_only {
+            let sig = if node.sig.is_empty() {
+                node.name.clone()
+            } else {
+                node.sig.clone()
+            };
+            let (code, truncated) = clip_with_ellipses(&sig, remaining);
+            used_source += code.len();
+            focus_slices.push(SmartContextSlice {
+                node: node.clone(),
+                span: [node.span[0], node.span[1]],
+                code,
+                truncated,
+            });
+            continue;
+        }
+        let Ok(slice) = read_node_source_slice(tree, node) else { continue };
         let (code, truncated) = clip_with_ellipses(&slice.code, remaining);
         used_source += code.len();
         focus_slices.push(SmartContextSlice {
@@ -760,45 +812,43 @@ pub fn trace_taint_with_graph(
     let node_by_id: HashMap<&str, &Node> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut call_out: HashMap<&str, Vec<&Node>> = HashMap::new();
     for e in all_edges {
-        if e.kind == EdgeKind::Calls
+        if matches!(e.kind, EdgeKind::Calls | EdgeKind::CallsEndpoint)
             && let (Some(&src), Some(&dst)) = (node_by_id.get(e.from.as_str()), node_by_id.get(e.to.as_str()))
         {
             call_out.entry(src.id.as_str()).or_default().push(dst);
         }
     }
 
-    let mut source_nodes: Vec<(&Node, String, bool)> = Vec::new();
-    let mut sink_map: HashMap<&str, (String, String, bool)> = HashMap::new();
+    let mut source_nodes: Vec<(&Node, String)> = Vec::new();
+    let mut sink_map: HashMap<&str, (String, String)> = HashMap::new();
+    let mut sanitized_nodes: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut scanned = 0usize;
 
     for n in all_nodes {
         if matches!(n.kind, NodeKind::File | NodeKind::Unit) || tm_core::is_test_path(&n.path) {
             continue;
         }
-        if let Some(scope) = &scoped_ids
-            && !scope.contains(&n.id)
-        {
-            // Keep sinks everywhere so paths from scoped entrypoints can still reach them.
-        }
         let Ok(slice) = read_node_source_slice(tree, n) else { continue };
         scanned += 1;
         let lower = slice.code.to_ascii_lowercase();
-        let has_sanitizer = SANITIZERS.iter().any(|s| lower.contains(&s.to_ascii_lowercase()));
+        if SANITIZERS.iter().any(|s| lower.contains(&s.to_ascii_lowercase())) {
+            sanitized_nodes.insert(n.id.as_str());
+        }
 
         if let Some(src_pat) = TAINT_SOURCES.iter().find(|pat| lower.contains(&pat.to_ascii_lowercase()))
             && scoped_ids.as_ref().is_none_or(|s| s.contains(&n.id))
         {
-            source_nodes.push((n, (*src_pat).to_string(), has_sanitizer));
+            source_nodes.push((n, (*src_pat).to_string()));
         }
         if let Some((kind, sink_pat)) = TAINT_SINKS.iter().find(|(_, pat)| lower.contains(&pat.to_ascii_lowercase())) {
-            sink_map.insert(n.id.as_str(), ((*kind).to_string(), (*sink_pat).to_string(), has_sanitizer));
+            sink_map.insert(n.id.as_str(), ((*kind).to_string(), (*sink_pat).to_string()));
         }
     }
 
     let mut findings: Vec<TaintFinding> = Vec::new();
     let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
 
-    for (src, src_hint, src_sanitized) in source_nodes {
+    for (src, src_hint) in source_nodes {
         // BFS call chain from source node to any sink node up to `hops`.
         let mut queue: VecDeque<Vec<&Node>> = VecDeque::new();
         let mut visited: BTreeSet<&str> = BTreeSet::new();
@@ -807,15 +857,16 @@ pub fn trace_taint_with_graph(
 
         while let Some(chain) = queue.pop_front() {
             let tail = *chain.last().unwrap();
-            if let Some((sink_kind, sink_hint, sink_sanitized)) = sink_map.get(tail.id.as_str())
+            if let Some((sink_kind, sink_hint)) = sink_map.get(tail.id.as_str())
                 && seen_pairs.insert((src.id.clone(), tail.id.clone()))
             {
                 let path_str = chain.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(" -> ");
+                let is_sanitized = chain.iter().any(|n| sanitized_nodes.contains(n.id.as_str()));
                 findings.push(TaintFinding {
                     sink_kind: sink_kind.clone(),
                     source_hint: src_hint.clone(),
                     sink_hint: sink_hint.clone(),
-                    sanitized: src_sanitized || *sink_sanitized,
+                    sanitized: is_sanitized,
                     path: chain.iter().map(|&n| n.clone()).collect(),
                     evidence: format!("{path_str} (`{src_hint}` -> `{sink_hint}`)"),
                 });
@@ -874,6 +925,7 @@ fn outgoing_label(kind: EdgeKind) -> &'static str {
         EdgeKind::Implements => "implements",
         EdgeKind::ContractOf => "contract",
         EdgeKind::Tests => "tests",
+        EdgeKind::CallsEndpoint => "calls_endpoint",
         EdgeKind::Owns => "owns",
     }
 }
@@ -886,8 +938,102 @@ fn incoming_label(kind: EdgeKind) -> &'static str {
         EdgeKind::Implements => "implementor",
         EdgeKind::ContractOf => "used_by",
         EdgeKind::Tests => "tested_by",
+        EdgeKind::CallsEndpoint => "endpoint_caller",
         EdgeKind::Owns => "owned_by",
     }
+}
+
+/// Shortest call/import/endpoint path between two symbols or files in `.flow`.
+pub fn trace_path_with_graph(
+    all_nodes: &[Node],
+    all_edges: &[Edge],
+    from_query: &str,
+    to_query: &str,
+    depth: usize,
+) -> anyhow::Result<(Vec<Node>, String)> {
+    let max_hops = depth.clamp(1, 8);
+    let resolve_ids = |q: &str| -> BTreeSet<String> {
+        let trimmed = q.trim();
+        let exact_matches: BTreeSet<String> = all_nodes
+            .iter()
+            .filter(|n| n.id == trimmed || n.name == trimmed)
+            .map(|n| n.id.clone())
+            .collect();
+        if !exact_matches.is_empty() {
+            return exact_matches;
+        }
+        hybrid_search(all_nodes, all_edges, trimmed, 1, true)
+            .hits
+            .into_iter()
+            .map(|h| h.node.id)
+            .collect()
+    };
+    let start_ids = resolve_ids(from_query);
+    let goal_ids = resolve_ids(to_query);
+    if start_ids.is_empty() || goal_ids.is_empty() {
+        return Ok((
+            Vec::new(),
+            format!("No matching nodes found for `{from_query}` -> `{to_query}`."),
+        ));
+    }
+
+    let node_by_id: HashMap<&str, &Node> = all_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut adj: HashMap<&str, Vec<(&Node, &'static str)>> = HashMap::new();
+    for e in all_edges {
+        if e.kind == EdgeKind::Owns {
+            continue;
+        }
+        if let (Some(&src), Some(&dst)) = (node_by_id.get(e.from.as_str()), node_by_id.get(e.to.as_str())) {
+            adj.entry(src.id.as_str())
+                .or_default()
+                .push((dst, outgoing_label(e.kind)));
+        }
+    }
+
+    let mut queue: VecDeque<Vec<(&Node, Option<&'static str>)>> = VecDeque::new();
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    for sid in &start_ids {
+        if let Some(&n) = node_by_id.get(sid.as_str()) {
+            visited.insert(n.id.as_str());
+            queue.push_back(vec![(n, None)]);
+        }
+    }
+
+    while let Some(chain) = queue.pop_front() {
+        let (tail, _) = *chain.last().unwrap();
+        if goal_ids.contains(&tail.id) && chain.len() > 1 {
+            let mut text = format!(
+                "path `{from_query}` -> `{to_query}` ({} hop(s)):\n",
+                chain.len() - 1
+            );
+            for (idx, (n, edge_lbl)) in chain.iter().enumerate() {
+                let prefix = match edge_lbl {
+                    Some(lbl) => format!("  {idx}. [{lbl}] "),
+                    None => "  start: ".into(),
+                };
+                let _ = writeln!(text, "{prefix}{} ({}:{})", n.id, n.path, n.span[0]);
+            }
+            let nodes_out = chain.into_iter().map(|(n, _)| n.clone()).collect();
+            return Ok((nodes_out, text));
+        }
+        if chain.len() > max_hops {
+            continue;
+        }
+        if let Some(neighbors) = adj.get(tail.id.as_str()) {
+            for &(next, lbl) in neighbors {
+                if visited.insert(next.id.as_str()) {
+                    let mut next_chain = chain.clone();
+                    next_chain.push((next, Some(lbl)));
+                    queue.push_back(next_chain);
+                }
+            }
+        }
+    }
+
+    Ok((
+        Vec::new(),
+        format!("No directed path within {max_hops} hops from `{from_query}` to `{to_query}`."),
+    ))
 }
 
 fn rel_priority(rel: &ContextRelation) -> (u8, u8) {
@@ -899,7 +1045,7 @@ fn rel_priority(rel: &ContextRelation) -> (u8, u8) {
     let kind = match rel.edge_kind {
         EdgeKind::ContractOf => 6,
         EdgeKind::Implements | EdgeKind::Inherits => 5,
-        EdgeKind::Calls => 4,
+        EdgeKind::Calls | EdgeKind::CallsEndpoint => 4,
         EdgeKind::Imports => 3,
         EdgeKind::Tests => 2,
         EdgeKind::Owns => 1,

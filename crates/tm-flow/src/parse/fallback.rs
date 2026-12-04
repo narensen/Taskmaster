@@ -33,7 +33,12 @@ pub fn parse(path: &str, lang: &str, source: &str, blob: &str) -> ParsedFile {
 
     for (idx, raw) in all_lines.iter().enumerate() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') || line.starts_with("/*") {
+        let is_md = matches!(ext.as_str(), "md" | "mdx");
+        if line.is_empty()
+            || line.starts_with("//")
+            || (!is_md && line.starts_with('#'))
+            || line.starts_with("/*")
+        {
             extract_import_line(&ext, line, &mut imports);
             continue;
         }
@@ -141,6 +146,39 @@ pub fn parse(path: &str, lang: &str, source: &str, blob: &str) -> ParsedFile {
                 ],
             )
             .map(|(name, kind)| (name, kind, true, clean_signature(line.trim_end_matches('{')))),
+            "md" | "mdx" if line.starts_with('#') => {
+                let heading = line.trim_start_matches('#').trim();
+                (!heading.is_empty()).then(|| {
+                    let clean = heading
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
+                        .collect::<String>()
+                        .trim()
+                        .replace(' ', "_");
+                    (clean, NodeKind::Module, true, clean_signature(line))
+                })
+            }
+            "css" | "scss" if !raw.starts_with(' ') && !raw.starts_with('\t') && line.ends_with('{') => {
+                let sel = line.trim_end_matches('{').trim();
+                (!sel.is_empty() && !sel.starts_with('@')).then(|| {
+                    let name = sel.split([',', ':', ' ']).next().unwrap_or(sel).trim().to_string();
+                    (name, NodeKind::Type, true, clean_signature(sel))
+                })
+            }
+            "toml" if line.starts_with('[') && line.ends_with(']') => {
+                let sect = line.trim_matches(['[', ']', ' ']);
+                (!sect.is_empty()).then(|| (sect.to_string(), NodeKind::Module, true, clean_signature(line)))
+            }
+            "json" if !raw.starts_with("    ") && line.starts_with('"') && line.contains("\":") => {
+                line.split_once("\":").map(|(k, _)| {
+                    let name = k.trim_matches('"').to_string();
+                    (name, NodeKind::Const, true, clean_signature(line))
+                })
+            }
+            "yaml" | "yml" if !raw.starts_with(' ') && !raw.starts_with('\t') && line.ends_with(':') => {
+                let key = line.trim_end_matches(':').trim();
+                (!key.is_empty()).then(|| (key.to_string(), NodeKind::Module, true, clean_signature(line)))
+            }
             "sql" => {
                 let upper = line.to_ascii_lowercase();
                 match_prefixes(

@@ -12,7 +12,6 @@ import { afterStart, problemWith, SEATS, seatChoice, toRequest, useChoice } from
 import { prefetchRun, useProviders, useSettings } from "../query";
 import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
 import { runStarted } from "../notify";
-import { EmptyRuns } from "../lazy";
 import { Loading } from "../ui";
 import { Link, navigate } from "../router";
 import { ExternalLink } from "../paths";
@@ -660,7 +659,6 @@ export function Gallery() {
       {!settings.data && runs.length === 0 && <Loading rows={2} tall label="Loading the gallery" />}
       {settings.data && list.length === 0 && (
         <section className="home-empty" aria-label="No runs yet">
-          <EmptyRuns />
           <p>{name ? <>No runs in {name} yet. <Link to="/runs/new">Start one inside it</Link>, or describe a new project above.</> : "No projects yet. Describe one above and Taskmaster builds it."}</p>
         </section>
       )}

@@ -490,6 +490,8 @@ struct Driver {
     dev_tools: Arc<crate::dev_tools::DevTools>,
     /// Interactive `ask_user`, `request_secret`, and `delegate_task` MCP tools.
     agent_tools: Arc<crate::agent_tools::AgentTools>,
+    /// Multi-agent Swarm board & Python DAG workflow runner (`swarm`, `run_workflow`).
+    swarm_tools: Arc<crate::swarm::SwarmTools>,
     /// Schema-enforced `submit_plan` MCP extension for the planner.
     plan_tools: Arc<crate::plan_tools::PlanTools>,
     /// Status-line MCP extension (O6) always available to every agent.
@@ -816,6 +818,12 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         harnesses.master.clone(),
         config.models.master.clone(),
     );
+    let swarm_tools = crate::swarm::SwarmTools::new(
+        project.clone(),
+        live.clone(),
+        harnesses.worker.clone(),
+        config.models.worker.clone(),
+    );
     // Local computer use (`computer_screen`, `computer_act`) + Virtual Chrome CDP DOM bridge
     // (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_eval`) so coding
     // runs can set up local services, dashboards, or desktop dependencies while coding.
@@ -823,6 +831,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         config.computer_use.unwrap_or(loaded_settings.computer_use) || crate::computer_use::computer_use_env_enabled();
     let computer_tools = crate::computer_use::ComputerTools::new(computer_enabled, live.clone());
     let browser_cdp_tools = crate::browser_cdp::BrowserCdpTools::for_coding_run(computer_enabled);
+    let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
     // Schema-enforced `submit_plan` MCP tool for the planner.
     let plan_tools = crate::plan_tools::PlanTools::new();
     let mut extensions: Vec<Arc<dyn tm_dictionary::Extension>> = Vec::new();
@@ -837,10 +846,13 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     extensions.push(flow_tools.clone());
     extensions.push(dev_tools.clone());
     extensions.push(agent_tools.clone());
+    extensions.push(swarm_tools.clone());
     extensions.push(computer_tools);
     if computer_enabled {
         extensions.push(browser_cdp_tools);
+        extensions.push(meet_tools);
     }
+    extensions.push(crate::scheduler::ScheduleTools::for_coding(project.clone()));
     extensions.push(plan_tools.clone());
     mcp.extend(Arc::new(crate::code::Extensions(extensions)));
     mcp.on_reply({
@@ -855,6 +867,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     mcp.grant(&security_token, Grant { run: run_id.clone(), page: "reviewer".into(), unit: "security".into() });
     mcp.grant(&verifier_token, Grant { run: run_id.clone(), page: "verifier".into(), unit: String::new() });
     mcp.grant(&master_token, Grant { run: run_id, page: "master".into(), unit: String::new() });
+    agent_tools.attach_mcp(mcp.clone(), url.clone());
 
     let project_config = crate::project_config::load(&project)?;
     if let Some(loaded) = &project_config
@@ -927,6 +940,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         flow_tools,
         dev_tools,
         agent_tools,
+        swarm_tools,
         plan_tools,
         status_tools,
         checks: JoinSet::new(),
@@ -972,6 +986,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     driver.flow_tools.set_flow_root(driver.tree.clone());
     driver.dev_tools.set_root(driver.tree.clone());
     driver.agent_tools.set_root(driver.tree.clone());
+    driver.swarm_tools.attach_runtime(driver.tree.clone(), driver.mcp.clone(), driver.url.clone());
     if let Some(code) = &driver.code {
         code.set_flow_root(driver.tree.clone());
         code.set_project_root(driver.project.clone());
@@ -2371,6 +2386,18 @@ impl Driver {
             if !plan.pages.iter().any(|p| p.skills.contains(&name)) {
                 for page in &mut plan.pages {
                     page.skills.push(name.clone());
+                }
+            }
+        }
+        if self.config.mode == crate::RunMode::Agent {
+            for name in crate::skills::auto_match_prompt(&self.tree, prompt)
+                .into_iter()
+                .filter(|n| enabled.contains(n))
+            {
+                for page in &mut plan.pages {
+                    if !page.skills.contains(&name) {
+                        page.skills.push(name.clone());
+                    }
                 }
             }
         }
@@ -7570,6 +7597,12 @@ impl Driver {
                     }
                 }
                 None => brief.push_str(&format!("\nDictionary `{key}` is not published yet.\n")),
+            }
+        }
+        if self.config.mode == crate::RunMode::Agent {
+            let catalog_block = crate::skills::prompt_catalog(&self.tree);
+            if !catalog_block.is_empty() {
+                brief.push_str(&catalog_block);
             }
         }
         if !page.cites.is_empty() {

@@ -670,6 +670,99 @@ pub async fn edit_note(
     }
 }
 
+/// Promote a queued follow-up note so the running turn reads it immediately as an active steer.
+pub async fn promote_note(
+    State(app): State<Arc<App>>,
+    UrlPath((id, note)): UrlPath<(String, String)>,
+) -> Reply {
+    app.known(&id)?;
+    if app.live.edit_note_full(&id, &note, None, Some(false))? {
+        app.live.notify_events(&id);
+        app.wake_for_note(&id)?;
+        ok(json!({ "ok": true, "notes": app.live.notes(&id) }))
+    } else {
+        Err(fail(StatusCode::CONFLICT, "that note was delivered or does not exist"))
+    }
+}
+
+pub async fn get_swarm(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    app.known(&id)?;
+    ok(json!(crate::swarm::load_board(&app.project(), &id)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SwarmActionBody {
+    action: String,
+    title: Option<String>,
+    author: Option<String>,
+    message: Option<String>,
+    worker: Option<String>,
+}
+
+pub async fn post_swarm(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<SwarmActionBody>,
+) -> Reply {
+    app.known(&id)?;
+    let mut board = crate::swarm::load_board(&app.project(), &id);
+    let action = body.action.trim().to_ascii_lowercase();
+    match action.as_str() {
+        "title" => {
+            let Some(title) = body.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(fail(StatusCode::BAD_REQUEST, "`title` is required"));
+            };
+            board.title = Some(title.to_string());
+        }
+        "post" => {
+            let Some(msg) = body.message.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(fail(StatusCode::BAD_REQUEST, "`message` is required"));
+            };
+            let author = body
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(PERSON)
+                .to_string();
+            let seq = board.posts.len() + 1;
+            board.posts.push(crate::swarm::SwarmPost {
+                seq,
+                author: author.clone(),
+                message: msg.to_string(),
+                at: crate::time::rfc3339_now(),
+            });
+            app.live.push(
+                &id,
+                &json!(author),
+                "swarm_post",
+                json!({ "seq": seq, "message": msg }),
+            );
+        }
+        "kill" => {
+            let Some(worker) = body.worker.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(fail(StatusCode::BAD_REQUEST, "`worker` is required"));
+            };
+            if let Some(entry) = board.workers.get_mut(worker) {
+                entry.state = "killed".into();
+                entry.updated_at = crate::time::rfc3339_now();
+            } else {
+                return Err(fail(StatusCode::NOT_FOUND, format!("unknown swarm worker `{worker}`")));
+            }
+        }
+        other => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported swarm action `{other}` (expected 'title', 'post', or 'kill')"),
+            ));
+        }
+    }
+    crate::swarm::save_board(&app.project(), &id, &board);
+    app.live.notify_events(&id);
+    ok(json!(board))
+}
+
 // The terminal.
 
 #[derive(Deserialize)]

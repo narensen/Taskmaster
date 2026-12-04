@@ -42,6 +42,7 @@ pub struct DevTools {
     root: RwLock<PathBuf>,
     lsp: Arc<LspManager>,
     procs: Mutex<HashMap<String, ManagedProc>>,
+    pr_watches: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     next_proc_id: AtomicU64,
 }
 
@@ -51,6 +52,7 @@ impl DevTools {
             root: RwLock::new(project),
             lsp: Arc::new(LspManager::new()),
             procs: Mutex::new(HashMap::new()),
+            pr_watches: Mutex::new(HashMap::new()),
             next_proc_id: AtomicU64::new(1),
         })
     }
@@ -453,11 +455,18 @@ impl DevTools {
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
             let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
             let mut req = agent.request(&method, &url);
+            let has_ct = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
             for (k, v) in headers {
                 req = req.set(&k, &v);
             }
             let resp = match body {
-                Some(Value::String(s)) => req.send_string(&s),
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim_start();
+                    if !has_ct && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                        req = req.set("Content-Type", "application/json");
+                    }
+                    req.send_string(&s)
+                }
                 Some(v) if !v.is_null() => req.send_json(v),
                 _ => req.call(),
             };
@@ -688,7 +697,7 @@ impl Extension for DevTools {
                             "url": { "type": "string" },
                             "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"] },
                             "headers": { "type": "object" },
-                            "body": {}
+                            "body": { "type": "string", "description": "Optional JSON or raw text request body" }
                         }
                     }
                 }),
@@ -735,6 +744,61 @@ impl Extension for DevTools {
                         "properties": { "proc_id": { "type": "string" } }
                     }
                 }),
+                json!({
+                    "name": "watch_pull_request",
+                    "description": "Watch an open GitHub PR in the background and push desktop/inbox alerts when checks fail, pass, merge, or new reviews arrive.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["number"],
+                        "properties": {
+                            "number": { "type": "integer" },
+                            "until": { "type": "string", "enum": ["checks", "merged"] }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "unwatch_pull_request",
+                    "description": "Stop background watching on a pull request.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["number"],
+                        "properties": { "number": { "type": "integer" } }
+                    }
+                }),
+                json!({
+                    "name": "device_list",
+                    "description": "List connected Android (adb) devices/emulators and iOS simulators.",
+                    "inputSchema": { "type": "object", "properties": {} }
+                }),
+                json!({
+                    "name": "device_screenshot",
+                    "description": "Capture a PNG screenshot of a connected Android emulator/device or iOS simulator.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "device_id": { "type": "string" },
+                            "platform": { "type": "string", "enum": ["android", "ios"] }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "device_act",
+                    "description": "Send tap, text, keyevent, or URL open actions to a connected Android/iOS device.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["tap", "type", "key", "open_url"] },
+                            "device_id": { "type": "string" },
+                            "platform": { "type": "string", "enum": ["android", "ios"] },
+                            "x": { "type": "integer" },
+                            "y": { "type": "integer" },
+                            "text": { "type": "string" },
+                            "key": { "type": "string" },
+                            "url": { "type": "string" }
+                        }
+                    }
+                }),
             ]);
         }
         out
@@ -759,6 +823,169 @@ impl Extension for DevTools {
             "proc_status" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_status(args).await),
             "proc_list" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_list()),
             "proc_kill" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_kill(args).await),
+            _ => self.call_dev_ext(grant, name, args).await,
+        }
+    }
+}
+
+impl DevTools {
+    async fn handle_watch_pr(&self, args: &Value) -> Value {
+        let Some(num) = args.get("number").and_then(Value::as_u64) else {
+            return mcp_err("`number` (PR number) is required");
+        };
+        let key = num.to_string();
+        let until = args.get("until").and_then(Value::as_str).unwrap_or("checks").to_string();
+        let root = self.active_root();
+        let handle = tokio::spawn(async move {
+            let mut last_state = String::new();
+            for _ in 0..120 {
+                let out = tokio::process::Command::new("gh")
+                    .current_dir(&root)
+                    .args(["pr", "view", &key, "--json", "state,mergeStateStatus,statusCheckRollup,reviewDecision,url"])
+                    .output()
+                    .await;
+                if let Ok(o) = out
+                    && o.status.success()
+                {
+                    let cur = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    if !last_state.is_empty() && cur != last_state {
+                        crate::notify::send_desktop(
+                            &format!("PR #{key} update"),
+                            &cur.chars().take(240).collect::<String>(),
+                        );
+                        if cur.contains("\"MERGED\"") || cur.contains("\"CLOSED\"") || until == "checks" {
+                            break;
+                        }
+                    }
+                    last_state = cur;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        if let Some(prev) = self.pr_watches.lock().unwrap().insert(num.to_string(), handle.abort_handle()) {
+            prev.abort();
+        }
+        mcp_ok(&json!({ "watching": true, "number": num }).to_string())
+    }
+
+    fn handle_unwatch_pr(&self, args: &Value) -> Value {
+        let key = args.get("number").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+        let removed = self.pr_watches.lock().unwrap().remove(&key).map(|h| {
+            h.abort();
+            true
+        }).unwrap_or(false);
+        mcp_ok(&json!({ "unwatched": removed, "number": key }).to_string())
+    }
+
+    async fn handle_device_list(&self) -> Value {
+        let mut devices = Vec::new();
+        if let Ok(out) = tokio::process::Command::new("adb").args(["devices", "-l"]).output().await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                let t = line.trim();
+                if !t.is_empty() {
+                    devices.push(json!({ "platform": "android", "raw": t }));
+                }
+            }
+        }
+        if cfg!(target_os = "macos")
+            && let Ok(out) = tokio::process::Command::new("xcrun").args(["simctl", "list", "devices", "booted"]).output().await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if t.contains("(Booted)") {
+                    devices.push(json!({ "platform": "ios", "raw": t }));
+                }
+            }
+        }
+        mcp_ok(&json!({ "devices": devices }).to_string())
+    }
+
+    async fn handle_device_screenshot(&self, args: &Value) -> Value {
+        let dir = std::env::temp_dir().join("tm-devices");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!(
+            "dev-{}.png",
+            crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())
+        ));
+        let platform = args.get("platform").and_then(Value::as_str).unwrap_or("android");
+        let dev_id = args.get("device_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        if platform == "ios" {
+            let mut cmd = tokio::process::Command::new("xcrun");
+            cmd.args(["simctl", "io", dev_id.unwrap_or("booted"), "screenshot"]).arg(&path);
+            match cmd.output().await {
+                Ok(o) if o.status.success() => return mcp_ok(&json!({ "ok": true, "path": path.display().to_string() }).to_string()),
+                Ok(o) => return mcp_err(&String::from_utf8_lossy(&o.stderr)),
+                Err(e) => return mcp_err(&format!("xcrun failed: {e}")),
+            }
+        }
+        let mut cmd = tokio::process::Command::new("adb");
+        if let Some(id) = dev_id {
+            cmd.args(["-s", id]);
+        }
+        cmd.args(["exec-out", "screencap", "-p"]);
+        match cmd.output().await {
+            Ok(o) if o.status.success() => {
+                if let Err(e) = std::fs::write(&path, &o.stdout) {
+                    return mcp_err(&format!("failed to write screenshot: {e}"));
+                }
+                mcp_ok(&json!({ "ok": true, "path": path.display().to_string(), "bytes": o.stdout.len() }).to_string())
+            }
+            Ok(o) => mcp_err(&format!("adb screencap failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => mcp_err(&format!("adb not found or failed: {e}")),
+        }
+    }
+
+    async fn handle_device_act(&self, args: &Value) -> Value {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return mcp_err("`action` is required");
+        };
+        let dev_id = args.get("device_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let mut cmd = tokio::process::Command::new("adb");
+        if let Some(id) = dev_id {
+            cmd.args(["-s", id]);
+        }
+        cmd.arg("shell");
+        match action {
+            "tap" => {
+                let x = args.get("x").and_then(Value::as_i64).unwrap_or(0).to_string();
+                let y = args.get("y").and_then(Value::as_i64).unwrap_or(0).to_string();
+                cmd.args(["input", "tap", &x, &y]);
+            }
+            "type" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                cmd.args(["input", "text", text]);
+            }
+            "key" => {
+                let key = args.get("key").and_then(Value::as_str).unwrap_or("KEYCODE_ENTER");
+                cmd.args(["input", "keyevent", key]);
+            }
+            "open_url" => {
+                let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                cmd.args(["am", "start", "-a", "android.intent.action.VIEW", "-d", url]);
+            }
+            other => return mcp_err(&format!("unknown device_act `{other}`")),
+        }
+        match cmd.output().await {
+            Ok(o) if o.status.success() => mcp_ok(&json!({ "ok": true, "action": action }).to_string()),
+            Ok(o) => mcp_err(&format!("adb action failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => mcp_err(&format!("adb failed: {e}")),
+        }
+    }
+
+    async fn call_dev_ext(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        let role = WebRole::from_grant(grant);
+        if !matches!(role, WebRole::Worker | WebRole::Planner) {
+            return None;
+        }
+        match tm_dictionary::strip_dict_prefix(name) {
+            "watch_pull_request" => Some(self.handle_watch_pr(args).await),
+            "unwatch_pull_request" => Some(self.handle_unwatch_pr(args)),
+            "device_list" => Some(self.handle_device_list().await),
+            "device_screenshot" => Some(self.handle_device_screenshot(args).await),
+            "device_act" => Some(self.handle_device_act(args).await),
             _ => None,
         }
     }

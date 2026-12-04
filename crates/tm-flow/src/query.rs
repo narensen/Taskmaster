@@ -592,21 +592,27 @@ fn execute_single(q: &FlowQuery<'_>, op: &str, args: &Value) -> anyhow::Result<Q
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .unwrap_or(2);
+            let nodes = q.db.all_nodes()?;
+            let edges = q.db.all_edges()?;
             let include_tests = args
                 .get("include_tests")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let workspaces: Vec<std::path::PathBuf> = string_list(args.get("workspaces"))
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .collect();
-            let (res, text) = crate::retrieval::smart_context(
+            let signatures_only = args
+                .get("signatures_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let _ = args.get("workspaces");
+            let (res, text) = crate::retrieval::smart_context_with_options(
                 q.tree,
+                &nodes,
+                &edges,
                 query,
                 budget,
                 depth,
                 include_tests,
-                &workspaces,
+                signatures_only,
+                &[],
             )?;
             Ok(QueryOutput {
                 json: crate::retrieval::format_smart_context_json(&res),
@@ -667,6 +673,33 @@ fn execute_single(q: &FlowQuery<'_>, op: &str, args: &Value) -> anyhow::Result<Q
             let (res, text) = crate::retrieval::trace_taint(q.tree, target, depth)?;
             Ok(QueryOutput {
                 json: serde_json::to_value(&res)?,
+                text,
+            })
+        }
+        "path" => {
+            let from = args
+                .get("from")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("`path` requires non-empty `from`"))?;
+            let to = args
+                .get("to")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("`path` requires non-empty `to`"))?;
+            let depth = args
+                .get("depth")
+                .or_else(|| args.get("k"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(5);
+            let nodes = q.db.all_nodes()?;
+            let edges = q.db.all_edges()?;
+            let (chain, text) = crate::retrieval::trace_path_with_graph(&nodes, &edges, from, to, depth)?;
+            Ok(QueryOutput {
+                json: json!({ "from": from, "to": to, "nodes": chain }),
                 text,
             })
         }

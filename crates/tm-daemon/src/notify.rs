@@ -8,6 +8,117 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxNotification {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub read: bool,
+}
+
+fn inbox_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn inbox_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".taskmaster").join("notifications-feed.json"))
+}
+
+pub fn push_inbox(kind: &str, title: &str, detail: &str, route: Option<&str>) {
+    let Some(path) = inbox_path() else {
+        return;
+    };
+    let _g = inbox_lock().lock().unwrap();
+    let mut items: Vec<InboxNotification> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let id = format!(
+        "ntf-{}",
+        crate::secret::random_hex(4).unwrap_or_else(|_| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .to_string()
+        })
+    );
+    items.insert(
+        0,
+        InboxNotification {
+            id,
+            kind: kind.to_string(),
+            title: crate::secrets::redact_text(title),
+            detail: crate::secrets::redact_text(detail),
+            route: route.map(str::to_string),
+            created_at: crate::time::rfc3339_now(),
+            read: false,
+        },
+    );
+    items.truncate(60);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec_pretty(&items)
+        && std::fs::write(&tmp, &bytes).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub fn list_inbox() -> Vec<InboxNotification> {
+    let Some(path) = inbox_path() else {
+        return Vec::new();
+    };
+    let _g = inbox_lock().lock().unwrap();
+    std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn mark_inbox_read(id: Option<&str>) -> Vec<InboxNotification> {
+    let Some(path) = inbox_path() else {
+        return Vec::new();
+    };
+    let _g = inbox_lock().lock().unwrap();
+    let mut items: Vec<InboxNotification> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    for item in &mut items {
+        if id.is_none_or(|target| target == item.id) {
+            item.read = true;
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(&items) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    items
+}
+
+pub fn clear_inbox() {
+    let Some(path) = inbox_path() else {
+        return;
+    };
+    let _g = inbox_lock().lock().unwrap();
+    let _ = std::fs::write(&path, b"[]");
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationConfig {
     pub desktop: bool,
@@ -97,8 +208,16 @@ pub async fn dispatch(
         return Ok(false);
     }
     let mut sent = false;
+    let route = if run_id.starts_with("comp-") {
+        Some(format!("/computer?session={run_id}"))
+    } else if !run_id.is_empty() && run_id != "test" {
+        Some(format!("/runs/{run_id}"))
+    } else {
+        None
+    };
+    push_inbox(kind.as_str(), title, detail, route.as_deref());
     if cfg.desktop {
-        send_desktop(title, detail);
+        send_desktop_os_only(title, detail);
         sent = true;
     }
     if let Some(url) = cfg.webhook_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
@@ -124,7 +243,12 @@ pub async fn dispatch(
     Ok(sent)
 }
 
-fn send_desktop(title: &str, detail: &str) {
+pub(crate) fn send_desktop(title: &str, detail: &str) {
+    push_inbox("desktop", title, detail, Some("/computer"));
+    send_desktop_os_only(title, detail);
+}
+
+fn send_desktop_os_only(title: &str, detail: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = Command::new("notify-send")

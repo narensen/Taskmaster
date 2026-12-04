@@ -643,7 +643,22 @@ export interface AgentEntry {
     | "docs"
     | "html_render"
     | "interaction_requested"
-    | "advisories";
+    | "advisories"
+    | "swarm_post"
+    | "swarm_worker_start"
+    | "swarm_worker_done"
+    | "structured_output"
+    | "worktree_handoff"
+    | "thread_forked"
+    | "thread_merged"
+    | "thread_sent"
+    | "watch_pull_request"
+    | "device_screenshot"
+    | "meet_joined"
+    | "meet_caption"
+    | "meet_spoke"
+    | "meet_chat"
+    | "meet_left";
   /** Tool call id, on a `tool_call` and on the `output` that belongs to it. */
   id?: string;
   text?: string;
@@ -665,6 +680,11 @@ export interface AgentEntry {
   error?: string;
   /** On an `end` the daemon wrote for a call that was cut off by a cancel or a stop. */
   stopped?: boolean;
+  branch?: string;
+  worktree?: string;
+  message?: string;
+  worker?: string;
+  fork_id?: string;
   /** On a person's `turn`: which turn of the run it opens (the first is 1), and who takes it. */
   turn?: number;
   mode?: RunMode;
@@ -1320,6 +1340,16 @@ export interface UserMcpServer {
   require_approval: boolean;
 }
 
+export interface InboxNotification {
+  id: string;
+  kind: string;
+  title: string;
+  detail: string;
+  route?: string | null;
+  created_at: string;
+  read: boolean;
+}
+
 export interface NotificationConfig {
   desktop: boolean;
   webhook_url?: string | null;
@@ -1331,13 +1361,115 @@ export interface NotificationConfig {
 export interface ScheduledRun {
   id: string;
   name: string;
+  kind?: "cron" | "once" | string;
   schedule: string;
+  run_at?: string | null;
   prompt: string;
   enabled: boolean;
   auto_approve: boolean;
   max_cost_usd?: number | null;
+  run_count?: number;
   last_run_at?: string | null;
   last_run_id?: string | null;
+  last_status?: string | null;
+  last_acknowledged_at?: string | null;
+  last_acknowledged_note?: string | null;
+  next_run_at?: string | null;
+}
+
+export interface ProviderUsageWindow {
+  pct: number;
+  resets_at?: string;
+}
+
+export interface ProviderUsageEntry {
+  provider: string;
+  window_5h?: ProviderUsageWindow;
+  window_7d?: ProviderUsageWindow;
+  plan?: string;
+  note?: string;
+  source: string;
+  updated_at: string;
+  warning: boolean;
+}
+
+export interface ProviderUsageSnapshot {
+  usage: ProviderUsageEntry[];
+  oauth_polling: boolean;
+  warning_threshold_pct: number;
+  activity?: {
+    input: number;
+    output: number;
+    cache_read: number;
+    cache_write: number;
+    tokens: number;
+    cost_usd: number;
+    coding_runs: number;
+    computer_sessions: number;
+    providers: {
+      provider: string;
+      input: number;
+      output: number;
+      cache_read: number;
+      cache_write: number;
+      tokens: number;
+      cost_usd: number;
+      turns: number;
+    }[];
+  };
+}
+
+export interface ComputerRoutine {
+  id: string;
+  name: string;
+  kind: "cron" | "once" | string;
+  schedule: string;
+  run_at?: string | null;
+  prompt: string;
+  macro_name?: string | null;
+  mode: "virtual" | "host" | "keep" | string;
+  harness?: string | null;
+  model?: string | null;
+  parent_session_id?: string | null;
+  chain_depth?: number;
+  created_by: "user" | "agent" | string;
+  enabled: boolean;
+  notify: boolean;
+  run_count: number;
+  last_run_at?: string | null;
+  last_run_id?: string | null;
+  last_status?: string | null;
+  last_acknowledged_at?: string | null;
+  last_acknowledged_note?: string | null;
+  next_run_at?: string | null;
+  created_at?: string;
+}
+
+export interface ComputerSettings {
+  default_harness: string;
+  default_model: string;
+  specialist_harness: string;
+  specialist_model: string;
+  default_mode: "virtual" | "host" | string;
+  approval_mode: "confirm_sensitive" | "confirm_all_external" | "autonomous" | string;
+  default_pptx_theme: string;
+  allow_self_scheduling: boolean;
+  max_chain_depth: number;
+  default_routine_mode: "virtual" | "host" | string;
+  routine_notifications: boolean;
+  max_specialists: number;
+  timeout_secs: number;
+  stall_secs: number;
+  capture_settle_ms: number;
+  strict_verification: boolean;
+}
+
+export interface SavedMacro {
+  name: string;
+  kind: "computer_act" | "browser_batch" | string;
+  steps: number;
+  description: string;
+  updated_at: string;
 }
 
 export interface IssueParseResult {
@@ -1551,20 +1683,11 @@ export const api = {
     const query = [harness ? `harness=${enc(harness)}` : "", fresh ? "fresh=1" : ""].filter(Boolean).join("&");
     return call<{ providers: Provider[] }>("GET", `/api/providers${query ? `?${query}` : ""}`).then((r) => r.providers);
   },
-  /** Provider 5-hour and 7-day usage windows reported by provider CLIs (O4). */
+  /** Provider 5-hour/7-day usage windows and cumulative token/cost activity. */
   providerUsage: () =>
-    call<{
-      usage: {
-        provider: string;
-        window_5h?: { pct: number; resets_at?: string };
-        window_7d?: { pct: number; resets_at?: string };
-        source: string;
-        updated_at: string;
-        warning: boolean;
-      }[];
-      oauth_polling: boolean;
-      warning_threshold_pct: number;
-    }>("GET", "/api/providers/usage"),
+    call<ProviderUsageSnapshot>("GET", "/api/providers/usage"),
+  refreshProviderUsage: () =>
+    call<ProviderUsageSnapshot>("POST", "/api/providers/usage/refresh", {}),
   setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup"),
   setProviderKey: (id: string, api_key: string) =>
     call<{ ok: boolean; configured: boolean }>("POST", `/api/setup/providers/${enc(id)}/key`, { api_key }),
@@ -1737,6 +1860,16 @@ export const api = {
     if (queued !== undefined) body.queued = queued;
     return call<{ notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/${enc(note)}`, body);
   },
+  promoteNote: (id: string, note: string) =>
+    call<{ ok: boolean; notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/${enc(note)}/promote`, {}),
+  swarm: (id: string) =>
+    call<{
+      title?: string;
+      workers: Record<string, { name: string; role: string; harness: string; model?: string; workspace: string; worktree_path?: string; state: string; tokens: number; cost_usd?: number; summary?: string; updated_at: string }>;
+      posts: { seq: number; author: string; message: string; at: string }[];
+    }>("GET", `/api/runs/${enc(id)}/swarm`),
+  postSwarm: (id: string, body: { action: "title" | "post" | "kill"; title?: string; author?: string; message?: string; worker?: string }) =>
+    call<{ ok?: boolean }>("POST", `/api/runs/${enc(id)}/swarm`, body),
   turnCheckpoints: (id: string) =>
     call<{ turn_checkpoints: { turn: number; commit: string }[] }>("GET", `/api/runs/${enc(id)}/checkpoints`).then(
       (r) => r.turn_checkpoints,
@@ -1771,6 +1904,7 @@ export const api = {
   setAgentTimeout: (secs: number) => call<DaemonSettings>("POST", "/api/settings", { agent_timeout_secs: secs }),
   setSettle: (body: { settle_after_merge_mins?: number; settle_idle_days?: number }) => call<DaemonSettings>("POST", "/api/settings", body),
   setLabs: (body: { labs_suggest_next?: boolean }) => call<DaemonSettings>("POST", "/api/settings", body),
+  setUsagePolling: (enabled: boolean) => call<DaemonSettings>("POST", "/api/settings", { usage_oauth_polling: enabled }),
   logs: () => call<{ path: string | null; lines: string[] }>("GET", "/api/logs"),
   exportSettings: () => call<{ settings: Record<string, unknown>; note: string }>("GET", "/api/settings/export"),
   importSettings: (settings: unknown) => call<DaemonSettings>("POST", "/api/settings/import", { settings }),
@@ -1871,12 +2005,59 @@ export const api = {
   updateNotifications: (cfg: NotificationConfig) =>
     call<{ notifications: NotificationConfig }>("POST", "/api/notifications", cfg).then((r) => r.notifications),
   testNotification: () => call<{ sent: boolean }>("POST", "/api/notifications/test", {}),
+  notificationsFeed: () =>
+    call<{ items: InboxNotification[]; unread: number }>("GET", "/api/notifications/feed"),
+  markNotificationsRead: (id?: string) =>
+    call<{ items: InboxNotification[]; unread: number }>("POST", "/api/notifications/read", { id }),
+  clearNotificationsFeed: () =>
+    call<{ items: InboxNotification[]; unread: number }>("POST", "/api/notifications/clear", {}),
   schedules: () => call<{ schedules: ScheduledRun[] }>("GET", "/api/schedules").then((r) => r.schedules),
-  upsertSchedule: (body: { id?: string; name: string; schedule: string; prompt: string; enabled?: boolean; auto_approve?: boolean; max_cost_usd?: number }) =>
+  upsertSchedule: (body: { id?: string; name: string; kind?: string; schedule?: string; when?: string; prompt: string; enabled?: boolean; auto_approve?: boolean; max_cost_usd?: number }) =>
     call<{ schedule: ScheduledRun }>("POST", "/api/schedules", body).then((r) => r.schedule),
   toggleSchedule: (id: string, enabled: boolean) =>
     call<{ schedule: ScheduledRun }>("POST", `/api/schedules/${enc(id)}/toggle`, { enabled }).then((r) => r.schedule),
   removeSchedule: (id: string) => call<{ removed: boolean }>("POST", `/api/schedules/${enc(id)}/remove`, {}),
+  runSchedule: (id: string) => call<{ run_id: string }>("POST", `/api/schedules/${enc(id)}/run`, {}),
+  computerRoutines: () =>
+    call<{ now_local?: string | null; routines: ComputerRoutine[] }>("GET", "/api/computer/routines"),
+  upsertComputerRoutine: (body: {
+    id?: string;
+    name?: string;
+    kind?: "cron" | "once";
+    schedule?: string;
+    when?: string;
+    delay_secs?: number;
+    prompt: string;
+    macro_name?: string;
+    mode?: "virtual" | "host" | "keep";
+    harness?: string;
+    model?: string;
+    parent_session_id?: string;
+    enabled?: boolean;
+    notify?: boolean;
+  }) => call<{ routine: ComputerRoutine }>("POST", "/api/computer/routines", body).then((r) => r.routine),
+  toggleComputerRoutine: (id: string, enabled: boolean) =>
+    call<{ routine: ComputerRoutine }>("POST", `/api/computer/routines/${enc(id)}/toggle`, { enabled }).then((r) => r.routine),
+  removeComputerRoutine: (id: string) =>
+    call<{ removed: boolean }>("POST", `/api/computer/routines/${enc(id)}/remove`, {}),
+  runComputerRoutine: (id: string) =>
+    call<{ routine: ComputerRoutine; session_id?: string | null }>("POST", `/api/computer/routines/${enc(id)}/run`, {}),
+  relayComputerRoutine: (id: string, body?: { message?: string; acknowledge_only?: boolean }) =>
+    call<{ routine: ComputerRoutine; session_id?: string | null }>("POST", `/api/computer/routines/${enc(id)}/relay`, body ?? {}),
+  openComputerFile: (path: string) =>
+    call<{ ok: boolean; path: string }>("POST", "/api/computer/open-file", { path }),
+  clearCompletedRoutines: () =>
+    call<{ removed: number }>("POST", "/api/computer/routines/clear-completed", {}),
+  computerSettings: () =>
+    call<{ settings: ComputerSettings }>("GET", "/api/computer/settings").then((r) => r.settings),
+  updateComputerSettings: (body: ComputerSettings) =>
+    call<{ settings: ComputerSettings }>("POST", "/api/computer/settings", body).then((r) => r.settings),
+  computerMacros: () =>
+    call<{ macros: SavedMacro[] }>("GET", "/api/computer/macros").then((r) => r.macros),
+  runComputerMacro: (name: string, vars?: Record<string, string>) =>
+    call<{ ok: boolean; result: unknown }>("POST", `/api/computer/macros/${enc(name)}/run`, vars ?? {}),
+  removeComputerMacro: (name: string) =>
+    call<{ removed: boolean }>("POST", `/api/computer/macros/${enc(name)}/remove`, {}),
   parseIssue: (url: string, fetch = false) =>
     call<IssueParseResult>("POST", "/api/issues/parse", { url, fetch }),
   attachments: (id: string) =>

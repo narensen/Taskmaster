@@ -109,6 +109,18 @@ fn doc_venv_python() -> Result<PathBuf> {
     Ok(py)
 }
 
+const TM_THEME_PY: &str = r#"from doc_engine import (
+    PPTX_THEMES as THEMES,
+    resolve_pptx_theme as resolve_theme,
+    _blend_hex as blend_hex,
+    hex_to_rgb_tuple,
+)
+
+def rgb(hex_str):
+    from pptx.dml.color import RGBColor
+    return RGBColor(*hex_to_rgb_tuple(hex_str))
+"#;
+
 fn ensure_engine_script() -> Result<PathBuf> {
     let root = docs_root()?;
     let script = root.join("doc_engine.py");
@@ -118,6 +130,14 @@ fn ensure_engine_script() -> Result<PathBuf> {
     };
     if needs_write {
         std::fs::write(&script, ENGINE_PY)?;
+    }
+    let theme_helper = root.join("tm_theme.py");
+    let needs_theme = match std::fs::read_to_string(&theme_helper) {
+        Ok(existing) => existing != TM_THEME_PY,
+        Err(_) => true,
+    };
+    if needs_theme {
+        std::fs::write(&theme_helper, TM_THEME_PY)?;
     }
     Ok(script)
 }
@@ -509,7 +529,9 @@ fn run_custom_doc_script(
     if script_src.len() > 200_000 {
         bail!("`script` exceeds maximum length (200 KB)");
     }
+    let _ = ensure_engine_script();
     let py = doc_venv_python()?;
+    let engine_dir = docs_root()?;
     let work_dir = std::env::temp_dir().join(format!(
         "tm-doc-script-{}-{}",
         std::process::id(),
@@ -519,11 +541,16 @@ fn run_custom_doc_script(
     let script_file = work_dir.join("build_doc.py");
     std::fs::write(&script_file, script_src)?;
 
+    let pythonpath = match std::env::var("PYTHONPATH") {
+        Ok(prev) if !prev.trim().is_empty() => format!("{}:{prev}", engine_dir.display()),
+        _ => engine_dir.display().to_string(),
+    };
     let mut cmd = Command::new(&py);
     cmd.arg(&script_file)
         .current_dir(&work_dir)
         .env("OUTPUT_PATH", out_path)
         .env("WORK_DIR", &work_dir)
+        .env("PYTHONPATH", pythonpath)
         .env("MPLBACKEND", "Agg")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -761,7 +788,7 @@ impl Extension for DocTools {
             "paragraphs": { "type": "array", "items": { "type": "string" } },
             "bullets": { "type": "array", "items": { "type": "string" } },
             "numbered": { "type": "array", "items": { "type": "string" } },
-            "callout": { "description": "String or { title, text }" },
+            "callout": { "type": "string", "description": "Callout text" },
             "stats": { "type": "array", "items": { "type": "object" } },
             "table": { "type": "object", "description": "{ headers: string[], rows: string[][] }" },
             "chart": { "type": "object", "description": "{ type: bar|hbar|line|pie|donut, title?, unit?, labels, values?, series? }" }
@@ -769,7 +796,7 @@ impl Extension for DocTools {
         vec![
             json!({
                 "name": "doc_build_script",
-                "description": "PREFERRED FOR BESPOKE, DESIGNER-GRADE PPTX & DOCX: Run custom Python code inside Taskmaster's pre-installed doc-venv (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`) to craft a completely original presentation or document with per-slide custom art direction, bespoke palettes, custom diagrams/illustrations/charts, and unique layouts (so decks NEVER look like repetitive templates!). Write the final file to `os.environ['OUTPUT_PATH']` (and read optional `os.environ['SOURCE_PATH']` when editing an uploaded template). Taskmaster automatically renders every slide/page via LibreOffice, displays an interactive inline preview & download card to the user, and returns a visual contact-sheet image so you can critique and polish any layout flaw.",
+                "description": "PREFERRED FOR BESPOKE, DESIGNER-GRADE PPTX & DOCX: Run custom Python code inside Taskmaster's pre-installed doc-venv (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`). Helper `from tm_theme import resolve_theme, blend_hex, rgb` is pre-configured on PYTHONPATH so every slide keeps ONE cohesive deck-wide theme & unified color palette! Write the final file to `os.environ['OUTPUT_PATH']` (and read optional `os.environ['SOURCE_PATH']`). Taskmaster automatically renders previews, audits PPTX slide color coherence, and displays an inline preview & download card.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["format", "script"],
@@ -785,15 +812,16 @@ impl Extension for DocTools {
             }),
             json!({
                 "name": "doc_create_pptx",
-                "description": "Create a polished, designer-grade 16:9 PowerPoint (.pptx) presentation with curated themes, varied visual layouts (hero, stats, cards, two_column, chart, table, timeline, bullets, quote, closing), embedded high-DPI matplotlib charts, and automatic slide preview rendering displayed directly to the user in Taskmaster.",
+                "description": "Create a polished, designer-grade 16:9 PowerPoint (.pptx) presentation with ONE coherent theme applied identically across every slide, varied visual layouts (hero, stats, cards, two_column, chart, table, timeline, bullets, quote, closing), embedded theme-matched matplotlib charts, and automatic slide preview rendering displayed directly to the user in Taskmaster.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["title", "slides"],
+                    "required": ["title", "theme", "slides"],
                     "properties": {
                         "filename": { "type": "string", "description": "Output filename, e.g. 'Lofi_Study_Guide.pptx'" },
                         "title": { "type": "string", "description": "Presentation title (also shown in slide footers)" },
                         "theme": {
-                            "description": "Curated theme name ('midnight', 'editorial', 'forest', 'minimal', 'lofi', 'corporate') or custom object { name?, bg?, surface?, primary?, accent?, text?, muted? }"
+                            "type": "string",
+                            "description": "REQUIRED cohesive theme applied identically to ALL slides ('midnight', 'editorial', 'forest', 'minimal', 'lofi', 'corporate') or JSON string '{name?, bg?, ...}'. Ask the user first if they did not specify one or say 'your wish'."
                         },
                         "slides": {
                             "type": "array",
@@ -819,7 +847,8 @@ impl Extension for DocTools {
                         "kicker": { "type": "string" },
                         "meta": { "type": "string", "description": "Author / Date metadata line" },
                         "theme": {
-                            "description": "Theme name ('executive', 'editorial', 'technical', 'forest', 'minimal') or custom { name?, primary?, accent?, surface?, border? }"
+                            "type": "string",
+                            "description": "Theme name ('executive', 'editorial', 'technical', 'forest', 'minimal') or JSON string"
                         },
                         "sections": {
                             "type": "array",
@@ -878,6 +907,55 @@ impl Extension for DocTools {
                     }
                 }
             }),
+            json!({
+                "name": "doc_create_xlsx",
+                "description": "Create a styled multi-sheet Excel (.xlsx) workbook with theme-matched headers, formulas (e.g. '=SUM(B2:B10)'), zebra shading, auto-fit columns, optional native charts (`bar`, `line`, `pie`), and inline LibreOffice preview card.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["title", "sheets"],
+                    "properties": {
+                        "filename": { "type": "string", "description": "Output filename, e.g. 'Budget_2026.xlsx'" },
+                        "title": { "type": "string" },
+                        "theme": { "type": "string", "description": "Theme name ('executive', 'editorial', 'technical', 'forest', 'minimal')" },
+                        "sheets": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["rows"],
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "headers": { "type": "array", "items": { "type": "string" } },
+                                    "rows": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "items": { "type": "string", "description": "Cell text, number, or formula starting with '='" }
+                                        }
+                                    },
+                                    "freeze_header": { "type": "boolean" },
+                                    "chart": { "type": "object", "properties": { "type": { "type": "string" }, "title": { "type": "string" } } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "name": "computer_pdf",
+                "description": "Fast PDF reader & toolkit: extract metadata & per-page text (`summary` / `text` with `page_range` like '1-5'), `split` selected pages into a new PDF, or `merge` multiple PDFs into one.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["summary", "text", "split", "merge"] },
+                        "doc_id": { "type": "string" },
+                        "path": { "type": "string", "description": "Path to source PDF (supports ~/)" },
+                        "paths": { "type": "array", "items": { "type": "string" }, "description": "List of PDF paths for merge" },
+                        "page_range": { "type": "string", "description": "1-based pages or ranges, e.g. '1-3,6'" },
+                        "filename": { "type": "string", "description": "Output filename for split/merge" },
+                        "max_chars": { "type": "integer" }
+                    }
+                }
+            }),
         ]
     }
 
@@ -889,7 +967,14 @@ impl Extension for DocTools {
             .unwrap_or(stripped);
         if !matches!(
             tool,
-            "doc_build_script" | "doc_create_pptx" | "doc_create_docx" | "doc_inspect" | "doc_edit_pptx" | "doc_edit_docx"
+            "doc_build_script"
+                | "doc_create_pptx"
+                | "doc_create_docx"
+                | "doc_create_xlsx"
+                | "doc_inspect"
+                | "doc_edit_pptx"
+                | "doc_edit_docx"
+                | "computer_pdf"
         ) {
             return None;
         }
@@ -939,9 +1024,23 @@ impl Extension for DocTools {
                     std::fs::create_dir_all(&dir)?;
                     let out_path = dir.join(&filename);
                     let stdout = run_custom_doc_script(script, &out_path, src_path.as_deref())?;
+                    let theme_audit = if ext == ".pptx" {
+                        run_engine("audit_pptx_theme", &json!({ "path": out_path.display().to_string() })).ok()
+                    } else {
+                        None
+                    };
+                    let theme_warning = theme_audit
+                        .as_ref()
+                        .filter(|v| v.get("coherent").and_then(Value::as_bool) == Some(false))
+                        .map(|v| {
+                            format!(
+                                "WARNING: Slide backgrounds vary ({:?}) — all slides must share the exact same theme! Refine with one unified THEME palette and re-run doc_build_script.",
+                                v.get("distinct").cloned().unwrap_or(Value::Null)
+                            )
+                        });
                     let source_kind = if src_path.is_some() { "edited" } else { "generated" };
                     let (art, sheet) = finalize_artifact(id, filename, title, &out_path, source_kind, true)?;
-                    let summary = json!({
+                    let mut summary = json!({
                         "ok": true,
                         "doc_id": art.id,
                         "filename": art.filename,
@@ -949,8 +1048,11 @@ impl Extension for DocTools {
                         "path": art.desktop_path.as_deref().unwrap_or(&art.path),
                         "internal_path": art.path,
                         "stdout": stdout.chars().take(400).collect::<String>(),
-                        "note": "Custom script built and rendered previews successfully, and attached the inline preview card for the user. Visually critique the contact-sheet image above for any clipped text, overlap, or weak contrast; if anything can look sharper, refine and re-run doc_build_script once."
+                        "note": "Custom script built and rendered previews successfully, and attached the inline preview card for the user. Visually critique the contact-sheet image above for any clipped text, overlap, or theme consistency before finishing."
                     });
+                    if let Some(warn) = theme_warning {
+                        summary["theme_warning"] = json!(warn);
+                    }
                     Ok((summary.to_string(), Some(art), sheet))
                 }
                 "doc_create_pptx" => {
@@ -1091,6 +1193,102 @@ impl Extension for DocTools {
                     });
                     Ok((summary.to_string(), Some(art), sheet))
                 }
+                "doc_create_xlsx" => {
+                    let title = args_owned.get("title").and_then(Value::as_str).unwrap_or("Workbook").to_string();
+                    let raw_name = args_owned
+                        .get("filename")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&title);
+                    let filename = sanitize_filename(raw_name, ".xlsx");
+                    let id = new_doc_id("xlsx");
+                    let dir = doc_dir(&id)?;
+                    std::fs::create_dir_all(&dir)?;
+                    let out_path = dir.join(&filename);
+                    let mut payload = args_owned.clone();
+                    payload["output_path"] = json!(out_path.display().to_string());
+                    let engine_res = run_engine("create_xlsx", &payload)?;
+                    let (art, sheet) = finalize_artifact(id, filename, title, &out_path, "generated", true)?;
+                    let summary = json!({
+                        "ok": true,
+                        "doc_id": art.id,
+                        "filename": art.filename,
+                        "page_count": art.page_count,
+                        "sheets": engine_res.get("sheets"),
+                        "path": art.desktop_path.as_deref().unwrap_or(&art.path),
+                        "internal_path": art.path,
+                        "note": "Saved Excel workbook, rendered previews, and attached inline preview card."
+                    });
+                    Ok((summary.to_string(), Some(art), sheet))
+                }
+                "computer_pdf" => {
+                    let action = args_owned
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("summary")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if matches!(action.as_str(), "split" | "merge") {
+                        let raw_name = args_owned
+                            .get("filename")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(if action == "merge" { "Merged.pdf" } else { "Split.pdf" });
+                        let filename = sanitize_filename(raw_name, ".pdf");
+                        let id = new_doc_id("pdf");
+                        let dir = doc_dir(&id)?;
+                        std::fs::create_dir_all(&dir)?;
+                        let out_path = dir.join(&filename);
+                        let mut payload = json!({
+                            "action": action,
+                            "output_path": out_path.display().to_string(),
+                            "page_range": args_owned.get("page_range"),
+                        });
+                        if action == "merge" {
+                            let paths = args_owned
+                                .get("paths")
+                                .and_then(Value::as_array)
+                                .context("`paths` array required for pdf merge")?;
+                            let resolved: Result<Vec<String>> = paths
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(|p| resolve_input_path(&json!({ "path": p })).map(|pb| pb.display().to_string()))
+                                .collect();
+                            payload["source_paths"] = json!(resolved?);
+                        } else {
+                            let src = resolve_input_path(&args_owned)?;
+                            payload["source_path"] = json!(src.display().to_string());
+                        }
+                        let engine_res = run_engine("pdf", &payload)?;
+                        let title = Path::new(&filename)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&filename)
+                            .to_string();
+                        let (art, sheet) = finalize_artifact(id, filename, title, &out_path, "generated", true)?;
+                        let summary = json!({
+                            "ok": true,
+                            "doc_id": art.id,
+                            "filename": art.filename,
+                            "page_count": engine_res.get("page_count"),
+                            "path": art.desktop_path.as_deref().unwrap_or(&art.path),
+                            "internal_path": art.path,
+                        });
+                        Ok((summary.to_string(), Some(art), sheet))
+                    } else {
+                        let src = resolve_input_path(&args_owned)?;
+                        let engine_res = run_engine(
+                            "pdf",
+                            &json!({
+                                "action": action,
+                                "source_path": src.display().to_string(),
+                                "page_range": args_owned.get("page_range"),
+                                "max_chars": args_owned.get("max_chars"),
+                            }),
+                        )?;
+                        Ok((engine_res.to_string(), None, None))
+                    }
+                }
                 _ => unreachable!(),
             }
         })
@@ -1145,6 +1343,76 @@ print("built 2 bespoke slides")
         let stdout = run_custom_doc_script(script, &out, None).unwrap();
         assert!(stdout.contains("built 2 bespoke slides"));
         assert!(out.is_file() && std::fs::metadata(&out).unwrap().len() > 1000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_pptx_enforces_single_coherent_theme_across_all_slides() {
+        let dir = std::env::temp_dir().join(format!("tm-doc-theme-coh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("coherent.pptx");
+        let res = run_engine(
+            "create_pptx",
+            &json!({
+                "title": "Coherent Deck",
+                "theme": "editorial",
+                "output_path": out.display().to_string(),
+                "slides": [
+                    { "layout": "hero", "title": "Intro", "bg": "#000000", "theme": "midnight" },
+                    { "layout": "bullets", "title": "Body", "bullets": ["Point A", "Point B"], "accent": "#FF00FF" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        let inspected = run_engine("inspect", &json!({ "path": out.display().to_string() })).unwrap();
+        assert_eq!(inspected.get("slide_count").and_then(Value::as_u64), Some(2));
+        // Inspect slide XML background colors directly: both slides must share editorial #FAF7F2, never #000000 or midnight #0F172A.
+        let checker = format!(
+            "from pptx import Presentation\nprs = Presentation({:?})\nbgs = [str(s.background.fill.fore_color.rgb) for s in prs.slides]\nassert bgs == ['FAF7F2', 'FAF7F2'], bgs\nprint('THEME_OK', bgs)",
+            out.display().to_string()
+        );
+        let py = doc_venv_python().unwrap();
+        let out_py = Command::new(py).args(["-c", &checker]).output().unwrap();
+        assert!(out_py.status.success(), "{}", String::from_utf8_lossy(&out_py.stderr));
+        let audit = run_engine("audit_pptx_theme", &json!({ "path": out.display().to_string() })).unwrap();
+        assert_eq!(audit.get("coherent").and_then(Value::as_bool), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_xlsx_and_tm_theme_module_work_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("tm-xlsx-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("budget.xlsx");
+        let res = run_engine(
+            "create_xlsx",
+            &json!({
+                "title": "Q1 Budget",
+                "theme": "executive",
+                "output_path": out.display().to_string(),
+                "sheets": [{
+                    "name": "Summary",
+                    "headers": ["Item", "Amount"],
+                    "rows": [["Compute", 1200], ["Storage", 300], ["Total", "=SUM(B2:B3)"]]
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res.get("ok").and_then(Value::as_bool), Some(true));
+        assert!(out.is_file() && std::fs::metadata(&out).unwrap().len() > 1000);
+
+        let _ = ensure_engine_script().unwrap();
+        let py_dir = docs_root().unwrap();
+        let py = doc_venv_python().unwrap();
+        let test_py = Command::new(py)
+            .env("PYTHONPATH", &py_dir)
+            .args(["-c", "from tm_theme import resolve_theme; t = resolve_theme('forest'); assert t['bg'] == '#0B1F1A'"])
+            .output()
+            .unwrap();
+        assert!(test_py.status.success(), "{}", String::from_utf8_lossy(&test_py.stderr));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

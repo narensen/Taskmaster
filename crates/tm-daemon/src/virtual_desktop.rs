@@ -15,6 +15,28 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_WIDTH: u32 = 1920;
 const DEFAULT_HEIGHT: u32 = 1080;
 
+/// PipeWire virtual speaker sink name where Virtual Chrome sends incoming call audio
+/// (silent on the user's physical headphones/speakers).
+pub const MEET_SINK_NAME: &str = "tm_meet_spk_in";
+/// PipeWire monitor source mirroring `MEET_SINK_NAME` for `pw-record`.
+pub const MEET_MONITOR_NAME: &str = "tm_meet_spk_mon";
+/// PipeWire input sink where `pw-play` sends Taskmaster's synthesized speech.
+pub const MEET_MIC_IN_NAME: &str = "tm_meet_mic_in";
+/// PipeWire virtual microphone source read by Chrome/WebRTC (`PULSE_SOURCE`).
+pub const MEET_MIC_SOURCE_NAME: &str = "tm_meet_mic";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VirtualAudioStatus {
+    pub active: bool,
+    pub available: bool,
+    pub sink: String,
+    pub monitor: String,
+    pub mic_in: String,
+    pub mic_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Loopback Chrome DevTools Protocol port exposed by Virtual Computer Chrome instances.
 pub const VIRTUAL_CDP_PORT: u16 = 9222;
 
@@ -77,9 +99,34 @@ impl Drop for RunningVirtual {
     }
 }
 
+struct RunningAudio {
+    spk_bridge: Child,
+    mic_bridge: Child,
+}
+
+impl RunningAudio {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.spk_bridge.try_wait(), Ok(None)) && matches!(self.mic_bridge.try_wait(), Ok(None))
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.spk_bridge.kill();
+        let _ = self.spk_bridge.wait();
+        let _ = self.mic_bridge.kill();
+        let _ = self.mic_bridge.wait();
+    }
+}
+
+impl Drop for RunningAudio {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 struct VirtualState {
     mode: DesktopMode,
     running: Option<RunningVirtual>,
+    audio: Option<RunningAudio>,
 }
 
 static STATE: OnceLock<Mutex<VirtualState>> = OnceLock::new();
@@ -89,8 +136,157 @@ fn state() -> &'static Mutex<VirtualState> {
         Mutex::new(VirtualState {
             mode: DesktopMode::Host,
             running: None,
+            audio: None,
         })
     })
+}
+
+/// Start isolated PipeWire virtual speaker+monitor and virtual mic bridges so Chrome/WebRTC
+/// can receive meeting audio cleanly without leaking to physical speakers and speak via `pw-play`.
+pub fn ensure_virtual_audio() -> VirtualAudioStatus {
+    let available = has_bin("pw-loopback") && has_bin("pw-play") && has_bin("pw-record");
+    if cfg!(test) || !available {
+        return VirtualAudioStatus {
+            active: false,
+            available,
+            sink: MEET_SINK_NAME.into(),
+            monitor: MEET_MONITOR_NAME.into(),
+            mic_in: MEET_MIC_IN_NAME.into(),
+            mic_source: MEET_MIC_SOURCE_NAME.into(),
+            error: (!available).then(|| "pw-loopback / pw-play / pw-record not found on PATH".into()),
+        };
+    }
+
+    let mut guard = state().lock().unwrap();
+    if let Some(ref mut a) = guard.audio {
+        if a.is_alive() {
+            return VirtualAudioStatus {
+                active: true,
+                available: true,
+                sink: MEET_SINK_NAME.into(),
+                monitor: MEET_MONITOR_NAME.into(),
+                mic_in: MEET_MIC_IN_NAME.into(),
+                mic_source: MEET_MIC_SOURCE_NAME.into(),
+                error: None,
+            };
+        }
+        a.shutdown();
+        guard.audio = None;
+    }
+
+    let Ok(pw_loopback) = tm_harness::sandbox::resolve_binary("pw-loopback") else {
+        return VirtualAudioStatus {
+            active: false,
+            available: false,
+            sink: MEET_SINK_NAME.into(),
+            monitor: MEET_MONITOR_NAME.into(),
+            mic_in: MEET_MIC_IN_NAME.into(),
+            mic_source: MEET_MIC_SOURCE_NAME.into(),
+            error: Some("pw-loopback not installed".into()),
+        };
+    };
+
+    let spk = Command::new(&pw_loopback)
+        .args([
+            "-n",
+            "tm-meet-spk",
+            "--capture-props",
+            &format!("media.class=Audio/Sink node.name={MEET_SINK_NAME} node.description=\"Taskmaster Meet Speaker\""),
+            "--playback-props",
+            &format!("media.class=Audio/Source node.name={MEET_MONITOR_NAME} node.description=\"Taskmaster Meet Monitor\""),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    let mic = Command::new(&pw_loopback)
+        .args([
+            "-n",
+            "tm-meet-mic",
+            "--capture-props",
+            &format!("media.class=Audio/Sink node.name={MEET_MIC_IN_NAME} node.description=\"Taskmaster Virtual Mic Input\""),
+            "--playback-props",
+            &format!("media.class=Audio/Source node.name={MEET_MIC_SOURCE_NAME} node.description=\"Taskmaster Virtual Mic\""),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+
+    match (spk, mic) {
+        (Ok(s), Ok(m)) => {
+            guard.audio = Some(RunningAudio {
+                spk_bridge: s,
+                mic_bridge: m,
+            });
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(450));
+            ensure_virtual_audio_nodes_unmuted();
+            crate::log::note("virtual-desktop: started isolated PipeWire virtual mic + speaker bridges");
+            VirtualAudioStatus {
+                active: true,
+                available: true,
+                sink: MEET_SINK_NAME.into(),
+                monitor: MEET_MONITOR_NAME.into(),
+                mic_in: MEET_MIC_IN_NAME.into(),
+                mic_source: MEET_MIC_SOURCE_NAME.into(),
+                error: None,
+            }
+        }
+        (s, m) => {
+            if let Ok(mut child) = s {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Ok(mut child) = m {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            VirtualAudioStatus {
+                active: false,
+                available: true,
+                sink: MEET_SINK_NAME.into(),
+                monitor: MEET_MONITOR_NAME.into(),
+                mic_in: MEET_MIC_IN_NAME.into(),
+                mic_source: MEET_MIC_SOURCE_NAME.into(),
+                error: Some("failed spawning pw-loopback virtual audio bridges".into()),
+            }
+        }
+    }
+}
+
+/// Tear down the isolated PipeWire virtual mic and speaker bridges cleanly.
+pub fn stop_virtual_audio() {
+    let mut guard = state().lock().unwrap();
+    if let Some(mut a) = guard.audio.take() {
+        a.shutdown();
+        crate::log::note("virtual-desktop: stopped isolated PipeWire virtual audio bridges");
+    }
+}
+
+fn ensure_virtual_audio_nodes_unmuted() {
+    let Ok(pw_cli) = tm_harness::sandbox::resolve_binary("pw-cli") else {
+        return;
+    };
+    let Ok(wpctl) = tm_harness::sandbox::resolve_binary("wpctl") else {
+        return;
+    };
+    let Ok(out) = Command::new(pw_cli).args(["ls", "Node"]).output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for block in text.split("\tid ") {
+        if block.contains("tm_meet_")
+            && let Some(nid) = block.split(',').next().map(str::trim).filter(|s| s.chars().all(|c| c.is_ascii_digit()))
+        {
+            let _ = Command::new(&wpctl).args(["set-mute", nid, "0"]).status();
+            let _ = Command::new(&wpctl).args(["set-volume", nid, "1.0"]).status();
+        }
+    }
 }
 
 fn has_bin(name: &str) -> bool {
@@ -119,6 +315,13 @@ pub fn virtual_chrome_profile_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join(".taskmaster").join("virtual-chrome")
+}
+
+pub fn host_cdp_chrome_profile_dir() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".taskmaster").join("host-cdp-chrome")
 }
 
 /// Configure a child command so X11/GTK/Qt/Electron/Chrome apps render strictly inside
@@ -304,6 +507,7 @@ pub fn start() -> anyhow::Result<VirtualDesktopStatus> {
     });
     drop(guard);
 
+    sync_clipboard_to_virtual(&display);
     crate::computer_use::mark_capture_stale();
     Ok(status())
 }
@@ -322,12 +526,15 @@ pub fn set_mode(mode: DesktopMode) -> anyhow::Result<VirtualDesktopStatus> {
     }
 }
 
-/// Power off the virtual desktop (`Xvfb` + WM) and switch back to `Host` mode.
+/// Power off the virtual desktop (`Xvfb` + WM + virtual audio bridges) and switch back to `Host` mode.
 pub fn stop() -> VirtualDesktopStatus {
     let mut guard = state().lock().unwrap();
     if let Some(mut r) = guard.running.take() {
         crate::log::note(&format!("virtual-desktop: stopping Xvfb {}", r.display));
         r.shutdown();
+    }
+    if let Some(mut a) = guard.audio.take() {
+        a.shutdown();
     }
     guard.mode = DesktopMode::Host;
     drop(guard);
@@ -341,24 +548,39 @@ pub fn stop() -> VirtualDesktopStatus {
 pub fn launch_browser_in_virtual(display: &str, url: Option<&str>) -> anyhow::Result<String> {
     let profile = virtual_chrome_profile_dir();
     let _ = std::fs::create_dir_all(&profile);
+    let audio = ensure_virtual_audio();
 
     for bin_name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
         if let Ok(bin) = tm_harness::sandbox::resolve_binary(bin_name) {
             let mut cmd = Command::new(bin);
             apply_virtual_env(&mut cmd, display);
-            cmd.args([
-                &format!("--user-data-dir={}", profile.display()),
-                "--ozone-platform=x11",
-                "--window-position=0,0",
-                &format!("--window-size={DEFAULT_WIDTH},{DEFAULT_HEIGHT}"),
-                "--start-maximized",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-dev-shm-usage",
-                &format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
-                "--remote-debugging-address=127.0.0.1",
-                "--remote-allow-origins=*",
-            ]);
+            if audio.active {
+                cmd.env("PULSE_SINK", MEET_SINK_NAME)
+                    .env("PULSE_SOURCE", MEET_MIC_SOURCE_NAME);
+            }
+            let mut args = vec![
+                format!("--user-data-dir={}", profile.display()),
+                "--ozone-platform=x11".into(),
+                "--window-position=0,0".into(),
+                format!("--window-size={DEFAULT_WIDTH},{DEFAULT_HEIGHT}"),
+                "--start-maximized".into(),
+                "--no-first-run".into(),
+                "--no-default-browser-check".into(),
+                "--disable-dev-shm-usage".into(),
+                "--force-renderer-accessibility".into(),
+                "--disable-background-timer-throttling".into(),
+                "--disable-renderer-backgrounding".into(),
+                format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
+                "--remote-debugging-address=127.0.0.1".into(),
+                "--remote-allow-origins=*".into(),
+            ];
+            if audio.active {
+                args.push("--use-fake-ui-for-media-stream".into());
+                args.push("--autoplay-policy=no-user-gesture-required".into());
+            } else {
+                args.push("--mute-audio".into());
+            }
+            cmd.args(&args);
             if let Some(u) = url {
                 cmd.arg(u);
             }
@@ -393,6 +615,135 @@ pub fn launch_browser_in_virtual(display: &str, url: Option<&str>) -> anyhow::Re
         });
     }
     bail!("no browser installed (install google-chrome, chromium, or firefox)")
+}
+
+/// Sync current host clipboard text (if <=64KB) into the isolated Xvfb display.
+pub fn sync_clipboard_to_virtual(display: &str) {
+    let Ok(xclip_bin) = tm_harness::sandbox::resolve_binary("xclip") else {
+        return;
+    };
+    let host_text = if crate::wayland_input::is_wayland()
+        && let Ok(wl_paste) = tm_harness::sandbox::resolve_binary("wl-paste")
+        && let Ok(out) = Command::new(wl_paste).args(["--no-newline"]).output()
+        && out.status.success()
+        && !out.stdout.is_empty()
+        && out.stdout.len() <= 64 * 1024
+    {
+        Some(out.stdout)
+    } else if let Ok(out) = Command::new(&xclip_bin).args(["-o", "-selection", "clipboard"]).output()
+        && out.status.success()
+        && !out.stdout.is_empty()
+        && out.stdout.len() <= 64 * 1024
+    {
+        Some(out.stdout)
+    } else {
+        None
+    };
+    let Some(bytes) = host_text else {
+        return;
+    };
+    let mut cmd = Command::new(xclip_bin);
+    apply_virtual_env(&mut cmd, display);
+    if let Ok(mut child) = cmd
+        .args(["-i", "-selection", "clipboard"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            let _ = stdin.write_all(&bytes);
+        }
+        let _ = child.wait();
+    }
+}
+
+/// Copy current isolated Xvfb clipboard text (<=64KB) back onto the Host clipboard.
+pub fn sync_clipboard_from_virtual(display: &str) -> bool {
+    let Ok(xclip_bin) = tm_harness::sandbox::resolve_binary("xclip") else {
+        return false;
+    };
+    let mut cmd = Command::new(&xclip_bin);
+    apply_virtual_env(&mut cmd, display);
+    let Ok(out) = cmd.args(["-o", "-selection", "clipboard"]).output() else {
+        return false;
+    };
+    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > 64 * 1024 {
+        return false;
+    }
+    let (prog, prog_args): (PathBuf, &[&str]) = if crate::wayland_input::is_wayland()
+        && let Ok(wl) = tm_harness::sandbox::resolve_binary("wl-copy")
+    {
+        (wl, &[])
+    } else {
+        (xclip_bin, &["-i", "-selection", "clipboard"])
+    };
+    if let Ok(mut child) = Command::new(prog)
+        .args(prog_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            let _ = stdin.write_all(&out.stdout);
+        }
+        return child.wait().is_ok_and(|s| s.success());
+    }
+    false
+}
+
+/// Launch a dedicated Host Chrome instance with loopback CDP (`--remote-debugging-port=9222`)
+/// and accessibility enabled, using its own profile directory so the user's personal Chrome
+/// stays untouched and CDP always binds cleanly.
+pub fn launch_cdp_chrome_host(url: Option<&str>) -> anyhow::Result<String> {
+    if crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT) {
+        if let Some(u) = url {
+            let enc = crate::search::build_url("", u);
+            let enc_url = enc.strip_prefix("?q=").unwrap_or(u);
+            let endpoint = format!("http://127.0.0.1:{VIRTUAL_CDP_PORT}/json/new?{enc_url}");
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(2500)).build();
+            let _ = agent.put(&endpoint).call().or_else(|_| agent.get(&endpoint).call());
+            return Ok(format!("opened {u} in CDP Chrome on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+        }
+        return Ok(format!("CDP Chrome already active on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+    }
+    let profile = host_cdp_chrome_profile_dir();
+    let _ = std::fs::create_dir_all(&profile);
+    for bin_name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
+        if let Ok(bin) = tm_harness::sandbox::resolve_binary(bin_name) {
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                &format!("--user-data-dir={}", profile.display()),
+                "--start-maximized",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--force-renderer-accessibility",
+                &format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-allow-origins=*",
+            ]);
+            if let Some(u) = url {
+                cmd.arg(u);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to launch `{bin_name}` with CDP"))?;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < deadline {
+                if crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT) {
+                    return Ok(format!("launched {bin_name} with CDP on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            bail!("Launched `{bin_name}` but CDP port {VIRTUAL_CDP_PORT} did not open within 6s");
+        }
+    }
+    bail!("no Chrome/Chromium binary installed on PATH")
 }
 
 /// Launch any requested app strictly inside the isolated virtual display.

@@ -37,7 +37,27 @@ static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new()
 static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
 static LAST_CAPTURE_OCR: OnceLock<Mutex<Option<Vec<CachedOcrWord>>>> = OnceLock::new();
 static LAST_CAPTURE_STALE: AtomicBool = AtomicBool::new(true);
+static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn record_capture_time() {
+    LAST_CAPTURE_MS.store(epoch_millis(), Ordering::Relaxed);
+}
+
+fn last_capture_age_ms() -> u64 {
+    let ts = LAST_CAPTURE_MS.load(Ordering::Relaxed);
+    if ts == 0 {
+        return u64::MAX;
+    }
+    epoch_millis().saturating_sub(ts)
+}
 
 pub fn mark_capture_stale() {
     LAST_CAPTURE_STALE.store(true, Ordering::Relaxed);
@@ -95,6 +115,12 @@ fn has_bin(name: &str) -> bool {
     tm_harness::sandbox::resolve_binary(name).is_ok()
 }
 
+fn is_gnome_desktop() -> bool {
+    let cur = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_ascii_lowercase();
+    let sess = std::env::var("DESKTOP_SESSION").unwrap_or_default().to_ascii_lowercase();
+    cur.contains("gnome") || cur.contains("ubuntu") || sess.contains("gnome") || sess.contains("ubuntu")
+}
+
 /// Build a `Command` targeting the active display: if Virtual Computer mode is active,
 /// pins `DISPLAY` to the virtual `Xvfb` display and strips `WAYLAND_DISPLAY` so nothing
 /// ever leaks onto the user's host desktop.
@@ -146,8 +172,8 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         Some("scrot".into())
     } else if has_bin("import") {
         Some("import".into())
-    } else if has_bin("gnome-screenshot") {
-        // Last: gnome-screenshot flashes the screen and plays a shutter.
+    } else if !is_gnome_desktop() && has_bin("gnome-screenshot") {
+        // Never pick gnome-screenshot on GNOME: it flashes the screen white and plays a shutter.
         Some("gnome-screenshot".into())
     } else {
         None
@@ -186,7 +212,9 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
-    let window_backend = if has_bin("wmctrl") {
+    let window_backend = if !in_virtual && wayland_portal_ready {
+        Some("wayland-atspi".into())
+    } else if has_bin("wmctrl") {
         Some("wmctrl".into())
     } else if has_bin("xdotool") {
         Some("xdotool".into())
@@ -242,7 +270,7 @@ pub fn computer_use_env_enabled() -> bool {
 }
 
 const MAX_ACTS_PER_SESSION: usize = 40;
-const MAX_SCREENS_PER_SESSION: usize = 20;
+const MAX_SCREENS_PER_SESSION: usize = 25;
 
 type AgentShot = (String, &'static str, String);
 
@@ -288,21 +316,6 @@ impl ComputerTools {
     }
 
     async fn handle_screen(&self, grant: &Grant, args: &Value) -> Value {
-        {
-            let mut g = self.guard.lock().unwrap();
-            g.screens += 1;
-            g.consecutive_screens += 1;
-            if g.screens > MAX_SCREENS_PER_SESSION {
-                return mcp_err(
-                    "CIRCUIT_BREAKER: Screenshot limit reached for this session. STOP taking screenshots and either report your findings or call `request_human_intervention`.",
-                );
-            }
-            if g.consecutive_screens >= 3 {
-                return mcp_err(
-                    "CIRCUIT_BREAKER: You took 3 screenshots in a row with no action in between. STOP looping — either perform a concrete action, call `request_human_intervention`, or give your final answer now.",
-                );
-            }
-        }
         let region = args.get("region").and_then(|r| {
             let x = r.get("x").and_then(Value::as_f64)?;
             let y = r.get("y").and_then(Value::as_f64)?;
@@ -328,6 +341,30 @@ impl ComputerTools {
                 ))
             }
         });
+        {
+            let mut g = self.guard.lock().unwrap();
+            if region.is_none()
+                && g.consecutive_screens >= 1
+                && !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
+                && last_capture_age_ms() < 2_000
+            {
+                return mcp_err(
+                    "You already have the current full-screen screenshot with no action taken since. Act directly using those coordinates / `click_text`, pass `region` to zoom, or call `computer_act(action='wait', ...)` if waiting for a page to load.",
+                );
+            }
+            g.screens += 1;
+            g.consecutive_screens += 1;
+            if g.screens > MAX_SCREENS_PER_SESSION {
+                return mcp_err(
+                    "CIRCUIT_BREAKER: Screenshot limit reached for this session. STOP taking screenshots and either report your findings or call `request_human_intervention`.",
+                );
+            }
+            if g.consecutive_screens >= 3 {
+                return mcp_err(
+                    "CIRCUIT_BREAKER: You took 3 screenshots in a row with no action in between. STOP looping — either perform a concrete action, call `request_human_intervention`, or give your final answer now.",
+                );
+            }
+        }
         let caps = detect_capabilities(self.enabled);
         let Some(backend) = caps.screenshot_backend.clone() else {
             let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
@@ -360,7 +397,12 @@ impl ComputerTools {
             .unwrap_or(0.0);
         {
             let mut g = self.guard.lock().unwrap();
-            g.consecutive_screens = 0;
+            if capture_after {
+                g.screens += 1;
+                g.consecutive_screens = 1;
+            } else {
+                g.consecutive_screens = 0;
+            }
             g.acts += 1;
             if g.acts > MAX_ACTS_PER_SESSION {
                 return mcp_err(
@@ -414,10 +456,17 @@ impl ComputerTools {
         }
         let action_owned = action.to_string();
         let enabled = self.enabled;
+        let settle_after = args_owned.get("settle").and_then(Value::as_bool).unwrap_or(false);
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>)> {
             let msg = run_computer_action(&action_owned, &args_owned)?;
             if wait_after > 0.05 {
-                std::thread::sleep(std::time::Duration::from_secs_f64(wait_after));
+                if settle_after {
+                    let _ = wait_until_visually_settled((wait_after * 1000.0) as u64);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(wait_after));
+                }
+            } else if settle_after {
+                let _ = wait_until_visually_settled(2200);
             }
             let shot = if capture_after {
                 let caps = detect_capabilities(enabled);
@@ -471,7 +520,6 @@ fn capture_screen_with_backend_bytes() -> anyhow::Result<(&'static str, String, 
         let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
         bail!("No screenshot tool installed. Install with: {hint}");
     };
-    let bytes = capture_screen_bytes(&backend)?;
     let static_name = match backend.as_str() {
         "scrot" => "scrot",
         "import" => "import",
@@ -480,7 +528,17 @@ fn capture_screen_with_backend_bytes() -> anyhow::Result<(&'static str, String, 
         "xdg-desktop-portal" => "xdg-desktop-portal",
         _ => "screen",
     };
+    let bytes = capture_screen_bytes_fast(&backend)?;
     Ok((static_name, backend, bytes))
+}
+
+/// Fast screen capture helper: on Wayland portal, pulls raw P6 PPM via persistent PipeWire
+/// `appsink` (~3–5ms) instead of single-shot PNG compression. Falls back cleanly to PNG bytes.
+fn capture_screen_bytes_fast(backend: &str) -> anyhow::Result<Vec<u8>> {
+    if backend == "xdg-desktop-portal" {
+        return crate::wayland_input::capture_portal_frame_raw();
+    }
+    capture_screen_bytes(backend)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -493,11 +551,47 @@ pub struct ScreenPreview {
     pub unchanged: bool,
 }
 
+fn encode_preview_from_bytes(
+    bytes: &[u8],
+    info: String,
+    since_hash: Option<&str>,
+) -> ScreenPreview {
+    if let Some(res) = preview_via_vision_worker(bytes, since_hash) {
+        return ScreenPreview {
+            mime: res.mime,
+            data: res.data,
+            info,
+            hash: res.hash,
+            unchanged: res.unchanged,
+        };
+    }
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let fallback_hash = format!("{:x}", bytes.len());
+    ScreenPreview {
+        mime: "image/png".into(),
+        data: Some(b64),
+        info,
+        hash: fallback_hash,
+        unchanged: false,
+    }
+}
+
+/// Build a lightweight live monitor preview purely from the most recent already-captured
+/// frame in memory (0 OS screenshots). Used by background phone sync in Host mode so we
+/// never poll or snapshot the user's screen between AI tool calls.
+pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> {
+    let bytes = last_capture_raw()?;
+    let info = last_capture()
+        .map(|(_, info)| info)
+        .unwrap_or_else(|| format!("Cached screen ({} bytes).", bytes.len()));
+    Some(encode_preview_from_bytes(&bytes, info, since_hash))
+}
+
 /// Capture a lightweight live monitor preview (downscaled <=1280px JPEG + frame md5 hash).
 /// When `since_hash` matches the live frame, returns `unchanged: true` with `data: None` (0 bytes).
 pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
     let (_, backend, bytes) = capture_screen_with_backend_bytes()?;
-    let dims = png_dimensions(&bytes)
+    let dims = image_dimensions(&bytes)
         .map(|(w, h)| {
             crate::wayland_input::record_screen_dims(w, h);
             format!("screen: {w}x{h} ")
@@ -507,25 +601,9 @@ pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<Screen
     let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes.clone());
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    record_capture_time();
 
-    if let Some(res) = preview_via_vision_worker(&bytes, since_hash) {
-        return Ok(ScreenPreview {
-            mime: res.mime,
-            data: res.data,
-            info,
-            hash: res.hash,
-            unchanged: res.unchanged,
-        });
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let fallback_hash = format!("{:x}", bytes.len());
-    Ok(ScreenPreview {
-        mime: "image/png".into(),
-        data: Some(b64),
-        info,
-        hash: fallback_hash,
-        unchanged: false,
-    })
+    Ok(encode_preview_from_bytes(&bytes, info, since_hash))
 }
 
 pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
@@ -567,58 +645,16 @@ pub fn execute_action_with_capture(
 }
 
 fn capture_screen_portal() -> anyhow::Result<Vec<u8>> {
-    // Prefer the persistent warm D-Bus helper in wayland_input (~0ms startup overhead).
-    if let Ok(bytes) = crate::wayland_input::capture_portal_screenshot() {
-        return Ok(bytes);
-    }
-    const SCRIPT: &str = r#"
-import dbus, os, sys, urllib.parse
-from dbus.mainloop.glib import DBusGMainLoop
-from gi.repository import GLib
-
-DBusGMainLoop(set_as_default=True)
-bus = dbus.SessionBus()
-portal = bus.get_object('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop')
-iface = dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')
-
-loop = GLib.MainLoop()
-holder = {}
-def on_resp(response, results):
-    holder['code'] = int(response)
-    holder['uri'] = str(results.get('uri', ''))
-    loop.quit()
-
-req_path = iface.Screenshot('', {'interactive': dbus.Boolean(False), 'modal': dbus.Boolean(False)})
-bus.add_signal_receiver(on_resp, signal_name='Response', dbus_interface='org.freedesktop.portal.Request', path=req_path)
-GLib.timeout_add_seconds(6, loop.quit)
-loop.run()
-
-if holder.get('code') != 0 or not holder.get('uri'):
-    sys.stderr.write(f"portal screenshot failed: {holder}\n")
-    sys.exit(1)
-
-path = urllib.parse.unquote(urllib.parse.urlparse(holder['uri']).path)
-sys.stdout.write(path)
-"#;
-    let out = Command::new("python3")
-        .args(["-c", SCRIPT])
-        .stdin(Stdio::null())
-        .output()
-        .context("could not run python3 for xdg-desktop-portal screenshot")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("xdg-desktop-portal screenshot failed: {stderr}");
-    }
-    let file_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    let bytes = std::fs::read(&file_path)
-        .with_context(|| format!("could not read portal screenshot `{}`", file_path.display()))?;
-    let _ = std::fs::remove_file(&file_path);
-    Ok(bytes)
+    // Strictly capture via the silent PipeWire screencast session in wayland_input.
+    // Never fall back to `org.freedesktop.portal.Screenshot`, which on GNOME flashes
+    // the whole screen white and plays the camera shutter sound.
+    crate::wayland_input::capture_portal_screenshot()
 }
 
 struct GridAndOcrResult {
     jpeg_b64: String,
     jpeg_len: usize,
+    clean_b64: Option<String>,
     words: Vec<CachedOcrWord>,
     elements_text: String,
 }
@@ -639,16 +675,16 @@ struct VisionWorker {
 static VISION_WORKER: OnceLock<Mutex<Option<VisionWorker>>> = OnceLock::new();
 
 const VISION_WORKER_SCRIPT: &str = r#"
-import base64, cairo, hashlib, io, json, os, re, subprocess, sys
+import base64, cairo, concurrent.futures, hashlib, io, json, os, re, subprocess, sys
 from PIL import Image, ImageOps, ImageStat
 
 last_hash = None
 last_words = []
 last_elements = ''
+_pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
 
-def draw_grid_jpeg(raw, region):
-    src = cairo.ImageSurface.create_from_png(io.BytesIO(raw))
-    sw, sh = src.get_width(), src.get_height()
+def draw_grid_jpeg(im_rgb, region):
+    sw, sh = im_rgb.size
     if region:
         rx, ry, rw, rh = [int(v) for v in region]
         rx = max(0, min(sw - 40, rx))
@@ -656,26 +692,22 @@ def draw_grid_jpeg(raw, region):
         rw = max(40, min(sw - rx, rw))
         rh = max(40, min(sh - ry, rh))
         scale = 1.35 if rw <= 700 and rh <= 500 else 1.0
-        out_w, out_h = int(rw * scale), int(rh * scale)
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
-        cr = cairo.Context(surf)
-        cr.scale(scale, scale)
-        cr.set_source_surface(src, -rx, -ry)
-        cr.paint()
+        out_w, out_h = int(round(rw * scale)), int(round(rh * scale))
+        sub = im_rgb.crop((rx, ry, rx + rw, ry + rh))
+        if abs(scale - 1.0) > 0.01:
+            sub = sub.resize((out_w, out_h), Image.Resampling.LANCZOS)
         ox, oy, span_w, span_h = rx, ry, rw, rh
     else:
-        # Compact 960px wide JPEG (~35-55KB) keeps MCP images inline and avoids offload read_file turns.
-        target_w = 960 if sw > 960 else sw
+        # Compact 896px wide JPEG (~25-45KB) keeps MCP images fast and avoids offload turns.
+        target_w = 896 if sw > 896 else sw
         scale = target_w / float(sw)
         out_w, out_h = int(round(sw * scale)), int(round(sh * scale))
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, out_w, out_h)
-        cr = cairo.Context(surf)
-        cr.scale(scale, scale)
-        cr.set_source_surface(src, 0, 0)
-        cr.paint()
+        sub = im_rgb.resize((out_w, out_h), Image.Resampling.BILINEAR) if out_w != sw else im_rgb
         ox, oy, span_w, span_h = 0, 0, sw, sh
 
-    cr.identity_matrix()
+    bgra_buf = bytearray(sub.convert('RGBA').tobytes('raw', 'BGRA'))
+    surf = cairo.ImageSurface.create_for_data(bgra_buf, cairo.FORMAT_ARGB32, out_w, out_h, out_w * 4)
+    cr = cairo.Context(surf)
     cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
     cr.set_font_size(10.0)
 
@@ -729,7 +761,7 @@ def draw_grid_jpeg(raw, region):
     surf.flush()
     im_grid = Image.frombuffer('RGB', (out_w, out_h), surf.get_data(), 'raw', 'BGRX', surf.get_stride(), 1)
     jpg_buf = io.BytesIO()
-    im_grid.save(jpg_buf, format='JPEG', quality=68, optimize=True)
+    im_grid.save(jpg_buf, format='JPEG', quality=65, optimize=True)
     jpg_raw = jpg_buf.getvalue()
     return base64.b64encode(jpg_raw).decode('ascii'), len(jpg_raw), sw, sh
 
@@ -737,12 +769,12 @@ def tesseract_words(gray_img, inv_scale):
     obuf = io.BytesIO()
     gray_img.save(obuf, format='PPM')
     env = dict(os.environ)
-    env.setdefault('OMP_THREAD_LIMIT', '4')
+    env.setdefault('OMP_THREAD_LIMIT', '1')
     p = subprocess.run(
         ['tesseract', 'stdin', 'stdout', '--oem', '1', '--psm', '11', '-c', 'tessedit_do_invert=0', 'tsv'],
         input=obuf.getvalue(),
         capture_output=True,
-        timeout=3.5,
+        timeout=2.8,
         env=env,
     )
     words = []
@@ -771,9 +803,9 @@ def tesseract_words(gray_img, inv_scale):
         words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': top + h / 2.0})
     return words
 
-def run_fast_ocr(raw, sw, sh):
+def run_fast_ocr(im_rgb, sw, sh, hud_rect=None):
     global last_hash, last_words, last_elements
-    orig = Image.open(io.BytesIO(raw)).convert('L')
+    orig = im_rgb.convert('L')
     # Frame-hash skip: if screen pixels are unchanged, reuse cached OCR in <1ms.
     thumb = orig.resize((64, 36), Image.Resampling.BILINEAR)
     hval = hashlib.md5(thumb.tobytes()).hexdigest()
@@ -781,7 +813,7 @@ def run_fast_ocr(raw, sw, sh):
         return last_words, last_elements
 
     # Downscale to 1280px wide (~2.25x fewer pixels than 1080p) and feed uncompressed PGM
-    # directly to Tesseract (--oem 1 --psm 11), cutting OCR time from ~3.2s to ~0.35s.
+    # directly to Tesseract (--oem 1 --psm 11), cutting OCR time from ~3.2s to ~0.24s.
     ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
     gray = orig.resize((int(round(sw * ocr_scale)), int(round(sh * ocr_scale))), Image.Resampling.BILINEAR) if ocr_scale < 0.99 else orig
     if ocr_scale >= 0.99:
@@ -803,7 +835,11 @@ def run_fast_ocr(raw, sw, sh):
             if not placed:
                 rows.append([wd])
 
-        pill_l, pill_r = (sw // 2) - 290, (sw // 2) + 290
+        if hud_rect and len(hud_rect) == 4:
+            hx, hy, hw, hh = [int(v) for v in hud_rect]
+            pill_l, pill_r, pill_t, pill_b = hx - 6, hx + hw + 6, hy - 6, hy + hh + 6
+        else:
+            pill_l, pill_r, pill_t, pill_b = max(0, sw - 500), sw, 0, 66
         phrases = []
         for row in rows:
             row.sort(key=lambda item: item['x'])
@@ -826,7 +862,7 @@ def run_fast_ocr(raw, sw, sh):
             cy = int(round((y1 + y2) / 2.0)) + 2
             if cx <= 10 or cx >= sw - 10 or cy <= 10 or cy >= sh - 10:
                 continue
-            if cy <= 52 and pill_l <= cx <= pill_r:
+            if pill_t <= cy <= pill_b and pill_l <= cx <= pill_r:
                 continue
             label = ' '.join(w['t'] for w in ph).strip()
             if len(label) < 2:
@@ -846,13 +882,12 @@ def run_fast_ocr(raw, sw, sh):
         last_elements = elements_str
     return words, elements_str
 
-def find_text_fast(raw, query):
+def find_text_fast(img, query):
     def norm(s):
         return re.sub(r'[^a-z0-9]+', '', s.lower())
     q_tokens = [norm(t) for t in query.split() if norm(t)]
     if not q_tokens:
         return []
-    img = Image.open(io.BytesIO(raw)).convert('RGB')
     sw, sh = img.size
     ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
     gray_full = img.convert('L')
@@ -937,8 +972,14 @@ def find_text_fast(raw, query):
             dedup.append(h)
     return dedup
 
-def encode_preview_jpeg(raw, since_hash):
-    img = Image.open(io.BytesIO(raw)).convert('RGB')
+def encode_clean_jpeg_b64(img):
+    sw, sh = img.size
+    out = img.resize((1280, int(round(sh * (1280.0 / sw)))), Image.Resampling.BILINEAR) if sw > 1280 else img
+    jbuf = io.BytesIO()
+    out.save(jbuf, format='JPEG', quality=82)
+    return base64.b64encode(jbuf.getvalue()).decode('ascii')
+
+def encode_preview_jpeg(img, since_hash):
     thumb = img.resize((160, 90), Image.Resampling.BILINEAR)
     hval = hashlib.md5(thumb.tobytes()).hexdigest()
     if since_hash and since_hash == hval:
@@ -966,15 +1007,31 @@ for line in sys.stdin:
         mode = req.get('mode', 'grid_ocr')
         with open(png_path, 'rb') as f:
             raw = f.read()
+        im_rgb = Image.open(io.BytesIO(raw)).convert('RGB')
         if mode == 'preview':
-            resp = encode_preview_jpeg(raw, req.get('since_hash'))
+            resp = encode_preview_jpeg(im_rgb, req.get('since_hash'))
+        elif mode == 'luma_hash':
+            tiny = im_rgb.convert('L').resize((32, 18), Image.Resampling.BILINEAR)
+            resp = {'ok': True, 'luma': list(tiny.tobytes())}
         elif mode == 'find_text':
-            resp = {'ok': True, 'matches': find_text_fast(raw, req.get('query', ''))}
+            resp = {'ok': True, 'matches': find_text_fast(im_rgb, req.get('query', ''))}
         else:
             region = req.get('region')
-            jpeg_b64, jpeg_len, sw, sh = draw_grid_jpeg(raw, region)
-            words, elements_text = ([], '') if region else run_fast_ocr(raw, sw, sh)
+            want_clean = bool(req.get('want_clean', False))
+            hud_rect = req.get('hud_rect')
+            sw_hdr, sh_hdr = im_rgb.size
+            fut_clean = _pool.submit(encode_clean_jpeg_b64, im_rgb) if want_clean else None
+            if region:
+                jpeg_b64, jpeg_len, sw, sh = draw_grid_jpeg(im_rgb, region)
+                words, elements_text = [], ''
+            else:
+                fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, None)
+                fut_ocr = _pool.submit(run_fast_ocr, im_rgb, sw_hdr, sh_hdr, hud_rect)
+                jpeg_b64, jpeg_len, sw, sh = fut_grid.result()
+                words, elements_text = fut_ocr.result()
             resp = {'ok': True, 'jpeg_b64': jpeg_b64, 'jpeg_len': jpeg_len, 'words': words, 'elements_text': elements_text}
+            if fut_clean is not None:
+                resp['clean_b64'] = fut_clean.result()
     except Exception as e:
         resp = {'ok': False, 'error': str(e)}
     sys.stdout.write(json.dumps(resp) + '\n')
@@ -1071,19 +1128,26 @@ fn preview_via_vision_worker(raw_png: &[u8], since_hash: Option<&str>) -> Option
 /// fast downscaled single-pass OCR using a persistent warm Python worker daemon
 /// (zero startup latency + frame-hash OCR cache skip).
 fn annotate_grid_and_ocr(
-    raw_png: &[u8],
+    raw_bytes: &[u8],
     region: Option<(i64, i64, i64, i64)>,
+    want_clean: bool,
 ) -> Option<GridAndOcrResult> {
-    let parsed = vision_worker_call(
-        raw_png,
-        json!({ "mode": "grid_ocr", "region": region.map(|(x, y, w, h)| json!([x, y, w, h])) }),
-    )?;
+    let mut payload = json!({
+        "mode": "grid_ocr",
+        "region": region.map(|(x, y, w, h)| json!([x, y, w, h])),
+        "want_clean": want_clean,
+    });
+    if let Some((hx, hy, hw, hh)) = crate::desktop_overlay::active_hud_rect() {
+        payload["hud_rect"] = json!([hx, hy, hw, hh]);
+    }
+    let parsed = vision_worker_call(raw_bytes, payload)?;
     let jpeg_b64 = parsed.get("jpeg_b64")?.as_str()?.to_string();
     let jpeg_len = parsed
         .get("jpeg_len")
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .unwrap_or_else(|| (jpeg_b64.len() * 3) / 4);
+    let clean_b64 = parsed.get("clean_b64").and_then(Value::as_str).map(str::to_string);
     let mut words = Vec::new();
     if let Some(arr) = parsed.get("words").and_then(Value::as_array) {
         for item in arr {
@@ -1114,7 +1178,7 @@ fn annotate_grid_and_ocr(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    Some(GridAndOcrResult { jpeg_b64, jpeg_len, words, elements_text })
+    Some(GridAndOcrResult { jpeg_b64, jpeg_len, clean_b64, words, elements_text })
 }
 
 /// macOS `screencapture` still pops the floating thumbnail (and, on some releases, the
@@ -1264,7 +1328,7 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
 fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let bytes = capture_screen_bytes(backend)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    let dims = png_dimensions(&bytes)
+    let dims = image_dimensions(&bytes)
         .map(|(w, h)| {
             crate::wayland_input::record_screen_dims(w, h);
             format!("screen: {w}x{h} ")
@@ -1276,6 +1340,7 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((b64.clone(), info.clone()));
     clear_cached_ocr();
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    record_capture_time();
     Ok((b64, info))
 }
 
@@ -1285,9 +1350,9 @@ fn capture_screen_for_agent(
     backend: &str,
     region: Option<(i64, i64, i64, i64)>,
 ) -> anyhow::Result<(String, &'static str, String)> {
-    let raw_bytes = capture_screen_bytes(backend)?;
-    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
-    let dims = png_dimensions(&raw_bytes)
+    let raw_bytes = capture_screen_bytes_fast(backend)?;
+    let is_png = raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let dims = image_dimensions(&raw_bytes)
         .map(|(w, h)| {
             crate::wayland_input::record_screen_dims(w, h);
             format!("screen: {w}x{h} ")
@@ -1296,10 +1361,20 @@ fn capture_screen_for_agent(
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let clean_info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", raw_bytes.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw_bytes.clone());
-    *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    record_capture_time();
 
-    let (agent_b64, encoded_len, mime, elements_text) = match annotate_grid_and_ocr(&raw_bytes, region) {
+    let res_opt = annotate_grid_and_ocr(&raw_bytes, region, !is_png);
+    if let Some(clean_j) = res_opt.as_ref().and_then(|r| r.clean_b64.clone()) {
+        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_j, clean_info.clone()));
+    } else if is_png {
+        let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
+    } else if let Some(prev) = preview_via_vision_worker(&raw_bytes, None).and_then(|p| p.data) {
+        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((prev, clean_info.clone()));
+    }
+
+    let (agent_b64, encoded_len, mime, elements_text) = match res_opt {
         Some(res) => {
             if !res.words.is_empty() {
                 set_cached_ocr(res.words);
@@ -1310,20 +1385,31 @@ fn capture_screen_for_agent(
         }
         None => {
             clear_cached_ocr();
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
-            (b64, raw_bytes.len(), "image/png", String::new())
+            if is_png {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+                (b64, raw_bytes.len(), "image/png", String::new())
+            } else {
+                bail!("Vision worker failed to encode screen frame");
+            }
         }
     };
+    let win_ctx = if crate::virtual_desktop::active_virtual_display().is_none() {
+        crate::wayland_input::active_window_summary()
+            .map(|s| format!("\n{s}"))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let grid_note = if let Some((x, y, w, h)) = region {
-        format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.")
+        format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.{win_ctx}")
     } else if !elements_text.is_empty() {
         format!(
-            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
+            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).{win_ctx}\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
             encoded_len / 1024
         )
     } else {
         format!(
-            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right). Prefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) or pass 0–1000 coordinates to click(x,y).",
+            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).{win_ctx}\nPrefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) or pass 0–1000 coordinates to click(x,y).",
             encoded_len / 1024
         )
     };
@@ -1688,9 +1774,8 @@ fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
     let backend = caps
         .screenshot_backend
         .context("no screenshot backend available for OCR grounding")?;
-    let raw = capture_screen_bytes(&backend)?;
-    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-    let dims = png_dimensions(&raw)
+    let raw = capture_screen_bytes_fast(&backend)?;
+    let dims = image_dimensions(&raw)
         .map(|(w, h)| {
             crate::wayland_input::record_screen_dims(w, h);
             format!("screen: {w}x{h} ")
@@ -1698,9 +1783,15 @@ fn capture_fresh_raw_screenshot(settle_ms: u64) -> anyhow::Result<Vec<u8>> {
         .unwrap_or_default();
     let info = format!("Captured fresh OCR frame via {backend} ({dims}{} bytes).", raw.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw.clone());
-    *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, info));
+    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, info));
+    } else if let Some(prev) = preview_via_vision_worker(&raw, None).and_then(|p| p.data) {
+        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((prev, info));
+    }
     clear_cached_ocr();
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    record_capture_time();
     Ok(raw)
 }
 
@@ -1718,7 +1809,7 @@ fn ensure_raw_screenshot() -> anyhow::Result<(Vec<u8>, bool)> {
 
 /// Run OCR lookup: first tries instant (<1ms) in-Rust match against cached OCR words,
 /// then falls back to multi-pass Python OCR, and auto-refreshes once if a cached frame
-/// returned zero matches (e.g. an async page finished loading after the last capture).
+/// returned zero matches and is older than 1.5s.
 fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>> {
     if !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
         && let Some(cached_words) = get_cached_ocr()
@@ -1730,7 +1821,7 @@ fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>>
     }
     let (raw, was_cached) = ensure_raw_screenshot()?;
     let matches = filter_non_overlay_matches(ocr_find_text(&raw, query)?);
-    if !matches.is_empty() || !was_cached {
+    if !matches.is_empty() || !was_cached || last_capture_age_ms() < 1_500 {
         return Ok(matches);
     }
     crate::log::note(&format!(
@@ -1740,19 +1831,72 @@ fn ocr_find_non_overlay_with_retry(query: &str) -> anyhow::Result<Vec<OcrMatch>>
     Ok(filter_non_overlay_matches(ocr_find_text(&fresh, query)?))
 }
 
-/// Filter out OCR matches that fall inside Taskmaster's own top HUD pill or 8px black frame.
+fn sample_luma_vec(backend: &str) -> Option<Vec<u8>> {
+    let bytes = capture_screen_bytes_fast(backend).ok()?;
+    let parsed = vision_worker_call(&bytes, json!({ "mode": "luma_hash" }))?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    parsed
+        .get("luma")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect())
+}
+
+/// Wait until two consecutive downscaled desktop frames ~120ms apart stabilize
+/// (mean luma delta <= 1.8), stopping early on fast screens or capping at `max_ms`.
+fn wait_until_visually_settled(max_ms: u64) -> u64 {
+    let caps = detect_capabilities(true);
+    let Some(backend) = caps.screenshot_backend else {
+        std::thread::sleep(std::time::Duration::from_millis(max_ms.min(1200)));
+        return max_ms.min(1200);
+    };
+    let start = std::time::Instant::now();
+    let max_dur = std::time::Duration::from_millis(max_ms.clamp(250, 8000));
+    let Some(mut prev) = sample_luma_vec(&backend) else {
+        std::thread::sleep(std::time::Duration::from_millis(max_ms.min(1200)));
+        return start.elapsed().as_millis() as u64;
+    };
+    while start.elapsed() < max_dur {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let Some(cur) = sample_luma_vec(&backend) else {
+            break;
+        };
+        if !prev.is_empty() && prev.len() == cur.len() {
+            let sum_diff: u64 = prev
+                .iter()
+                .zip(cur.iter())
+                .map(|(&a, &b)| (a as i32 - b as i32).unsigned_abs() as u64)
+                .sum();
+            let mean_diff = sum_diff as f64 / cur.len() as f64;
+            if mean_diff <= 1.8 {
+                break;
+            }
+        }
+        prev = cur;
+    }
+    start.elapsed().as_millis() as u64
+}
+
+fn is_in_top_hud(x: i64, y: i64, sw: u32) -> bool {
+    if let Some((hx, hy, hw, hh)) = crate::desktop_overlay::active_hud_rect() {
+        return x >= hx - 4 && x <= hx + hw + 4 && y >= hy - 4 && y <= hy + hh + 4;
+    }
+    let sw_i = sw.max(1) as i64;
+    let hud_left = (sw_i - 500).max(0);
+    y <= 66 && x >= hud_left && x <= sw_i
+}
+
+/// Filter out OCR matches that fall inside Taskmaster's own top-right status bar or 8px black frame.
 fn filter_non_overlay_matches(matches: Vec<OcrMatch>) -> Vec<OcrMatch> {
     let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
-    let sw = sw as i64;
-    let sh = sh as i64;
-    let pill_left = (sw / 2) - 290;
-    let pill_right = (sw / 2) + 290;
+    let sw_i = sw as i64;
+    let sh_i = sh as i64;
     matches
         .into_iter()
         .filter(|m| {
-            let in_border = m.cx <= 10 || m.cx >= sw - 10 || m.cy <= 10 || m.cy >= sh - 10;
-            let in_pill = m.cy <= 52 && m.cx >= pill_left && m.cx <= pill_right;
-            !in_border && !in_pill
+            let in_border = m.cx <= 10 || m.cx >= sw_i - 10 || m.cy <= 10 || m.cy >= sh_i - 10;
+            !in_border && !is_in_top_hud(m.cx, m.cy, sw)
         })
         .collect()
 }
@@ -1827,8 +1971,6 @@ fn closest_visible_ocr_hints(query: &str, sw: u32, sh: u32) -> String {
 
     let sw_i = sw as i64;
     let sh_i = sh as i64;
-    let pill_left = (sw_i / 2) - 290;
-    let pill_right = (sw_i / 2) + 290;
 
     let mut phrases: Vec<(i32, String, i64, i64)> = Vec::new();
     for mut row in rows {
@@ -1855,7 +1997,7 @@ fn closest_visible_ocr_hints(query: &str, sw: u32, sh: u32) -> String {
             if cx <= 10 || cx >= sw_i - 10 || cy <= 10 || cy >= sh_i - 10 {
                 continue;
             }
-            if cy <= 52 && cx >= pill_left && cx <= pill_right {
+            if is_in_top_hud(cx, cy, sw) {
                 continue;
             }
             let label = g.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
@@ -1963,13 +2105,29 @@ fn try_x11_clipboard_paste(text: &str) -> bool {
     true
 }
 
-fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return None;
+/// Extract width & height from PNG IHDR or binary PPM (`P6`/`P5`) header.
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
     }
-    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    Some((w, h))
+    if bytes.len() >= 10 && (bytes.starts_with(b"P6") || bytes.starts_with(b"P5")) {
+        let head = std::str::from_utf8(&bytes[..bytes.len().min(96)]).ok()?;
+        let mut tokens = Vec::with_capacity(4);
+        for line in head.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            for tok in trimmed.split_whitespace() {
+                tokens.push(tok);
+                if tokens.len() >= 3 {
+                    let w: u32 = tokens[1].parse().ok()?;
+                    let h: u32 = tokens[2].parse().ok()?;
+                    return Some((w, h));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Move the X11 cursor directly to the exact target pixel `(target_x, target_y)` without
@@ -1981,6 +2139,12 @@ fn smooth_move_xdotool(target_x: i64, target_y: i64) -> anyhow::Result<()> {
 }
 
 fn get_cursor_pos() -> anyhow::Result<String> {
+    if crate::virtual_desktop::active_virtual_display().is_none()
+        && crate::wayland_input::is_connected()
+        && let Ok(pos) = crate::wayland_input::cursor_pos()
+    {
+        return Ok(pos);
+    }
     if has_bin("xdotool") {
         let out = make_cmd("xdotool").args(["getmouselocation"]).output()?;
         if out.status.success() {
@@ -2061,6 +2225,47 @@ fn is_normalized_coords(args: &Value) -> bool {
         || args.get("normalized").and_then(Value::as_bool) == Some(true)
 }
 
+pub(crate) fn denorm_point(nx: f64, ny: f64) -> (i64, i64, u32, u32) {
+    let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+    let (px, py) = denorm_xy(nx, ny, sw, sh);
+    (px, py, sw, sh)
+}
+
+/// Capture a tight zoomed high-res crop around pixel coordinates `(px, py)` plus nearby OCR labels.
+pub(crate) fn inspect_point_crop(
+    px: i64,
+    py: i64,
+    crop_w: u32,
+    crop_h: u32,
+) -> anyhow::Result<(String, &'static str, String)> {
+    let caps = detect_capabilities(true);
+    let backend = caps
+        .screenshot_backend
+        .context("no screenshot backend installed")?;
+    let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+    let cw = (crop_w as i64).clamp(120, sw as i64);
+    let ch = (crop_h as i64).clamp(80, sh as i64);
+    let rx = (px - cw / 2).clamp(0, (sw as i64 - cw).max(0));
+    let ry = (py - ch / 2).clamp(0, (sh as i64 - ch).max(0));
+    let (b64, mime, mut info) = capture_screen_for_agent(&backend, Some((rx, ry, cw, ch)))?;
+    if let Some(words) = get_cached_ocr() {
+        let near: Vec<String> = words
+            .iter()
+            .filter(|w| {
+                let cx = w.x + w.w / 2;
+                let cy = w.cy as i64;
+                (cx - px).abs() <= cw / 2 && (cy - py).abs() <= ch / 2
+            })
+            .take(12)
+            .map(|w| format!("\"{}\"", w.text))
+            .collect();
+        if !near.is_empty() {
+            info.push_str(&format!("\nNearby OCR words: {}", near.join(", ")));
+        }
+    }
+    Ok((b64, mime, info))
+}
+
 fn denorm_xy(nx: f64, ny: f64, sw: u32, sh: u32) -> (i64, i64) {
     let sw = sw.max(1) as f64;
     let sh = sh.max(1) as f64;
@@ -2118,13 +2323,21 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             .get("steps")
             .and_then(Value::as_array)
             .context("`steps` array is required for action=batch")?;
+        if steps.len() > 12 {
+            bail!("batch supports up to 12 steps (got {})", steps.len());
+        }
         let mut results = Vec::new();
-        for (i, step) in steps.iter().take(6).enumerate() {
+        let mut prev_act = "";
+        for (i, step) in steps.iter().enumerate() {
             let Some(sub_act) = step.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                 bail!("batch step {} is missing `action`", i + 1);
             };
             if sub_act == "batch" {
                 bail!("nested batch is not allowed");
+            }
+            // Brief focus-settle pause when typing right after a click, hotkey, or window focus.
+            if sub_act == "type" && matches!(prev_act, "click" | "click_text" | "press" | "switch_app" | "focus_window") {
+                std::thread::sleep(std::time::Duration::from_millis(55));
             }
             let mut sub_step = step.clone();
             if normalized
@@ -2136,10 +2349,20 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             }
             let r = run_computer_action(sub_act, &sub_step)?;
             results.push(format!("{}. {r}", i + 1));
+            prev_act = sub_act;
         }
         return Ok(results.join(" | "));
     }
     if action == "wait" {
+        if args.get("settled").and_then(Value::as_bool) == Some(true) {
+            let max_ms = args
+                .get("seconds")
+                .and_then(Value::as_f64)
+                .map(|s| (s.clamp(0.3, 8.0) * 1000.0).round() as u64)
+                .unwrap_or(2500);
+            let elapsed = wait_until_visually_settled(max_ms);
+            return Ok(format!("screen settled in {elapsed}ms"));
+        }
         let secs = args
             .get("seconds")
             .and_then(Value::as_f64)
@@ -2148,11 +2371,47 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         std::thread::sleep(std::time::Duration::from_secs_f64(secs));
         return Ok(format!("waited {secs:.1}s"));
     }
+    let virtual_display = crate::virtual_desktop::active_virtual_display();
+    let in_virtual = virtual_display.is_some();
+
+    if action == "ui_tree" {
+        if !in_virtual && crate::wayland_input::is_wayland() {
+            return crate::wayland_input::execute("ui_tree", args);
+        }
+        bail!("`ui_tree` requires Wayland AT-SPI2 on Host desktop; in Virtual Chrome use `browser_dom` or `computer_screen`.");
+    }
     if action == "find_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for find_text")?;
-        let matches = ocr_find_non_overlay_with_retry(query)?;
+        let mut matches = Vec::new();
+        if !in_virtual && crate::wayland_input::is_wayland()
+            && let Ok(ui_hits) = crate::wayland_input::find_ui_elements(query, args.get("app").and_then(Value::as_str))
+        {
+            for item in ui_hits {
+                if let (Some(px), Some(py), Some(name)) = (
+                    item.get("px").and_then(Value::as_i64),
+                    item.get("py").and_then(Value::as_i64),
+                    item.get("name").and_then(Value::as_str),
+                ) {
+                    let qlow = query.to_ascii_lowercase();
+                    matches.push(OcrMatch {
+                        cx: px,
+                        cy: py,
+                        x: px,
+                        y: py,
+                        w: 20,
+                        h: 20,
+                        matched: name.to_string(),
+                        exact: name.trim().to_ascii_lowercase() == qlow,
+                    });
+                }
+            }
+            matches = filter_non_overlay_matches(matches);
+        }
         if matches.is_empty() {
-            return Ok(format!("No visible match found for `{query}` on the current screenshot."));
+            matches = ocr_find_non_overlay_with_retry(query)?;
+        }
+        if matches.is_empty() {
+            return Ok(format!("No visible match found for `{query}` via AT-SPI2 or OCR."));
         }
         let (cur_sw, cur_sh) = crate::wayland_input::last_screen_dims().unwrap_or((sw, sh));
         let summary: Vec<String> = matches
@@ -2171,16 +2430,47 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     }
     if action == "click_text" {
         let query = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).context("`text` is required for click_text")?;
-        let matches = ocr_find_non_overlay_with_retry(query)?;
+        let mut grounded_via = "OCR";
+        let mut matches = Vec::new();
+        if !in_virtual && crate::wayland_input::is_wayland()
+            && let Ok(ui_hits) = crate::wayland_input::find_ui_elements(query, args.get("app").and_then(Value::as_str))
+        {
+            for item in ui_hits {
+                if let (Some(px), Some(py), Some(name)) = (
+                    item.get("px").and_then(Value::as_i64),
+                    item.get("py").and_then(Value::as_i64),
+                    item.get("name").and_then(Value::as_str),
+                ) {
+                    let qlow = query.to_ascii_lowercase();
+                    matches.push(OcrMatch {
+                        cx: px,
+                        cy: py,
+                        x: px,
+                        y: py,
+                        w: 20,
+                        h: 20,
+                        matched: name.to_string(),
+                        exact: name.trim().to_ascii_lowercase() == qlow,
+                    });
+                }
+            }
+            matches = filter_non_overlay_matches(matches);
+            if !matches.is_empty() {
+                grounded_via = "AT-SPI2";
+            }
+        }
+        if matches.is_empty() {
+            matches = ocr_find_non_overlay_with_retry(query)?;
+        }
         let (cur_sw, cur_sh) = crate::wayland_input::last_screen_dims().unwrap_or((sw, sh));
         if matches.is_empty() {
-            crate::log::note(&format!("computer: click_text missed `{query}` after fresh OCR"));
+            crate::log::note(&format!("computer: click_text missed `{query}` after AT-SPI2 + OCR"));
             let hints = closest_visible_ocr_hints(query, cur_sw, cur_sh);
             if hints.is_empty() {
-                bail!("Could not find `{query}` on the current screenshot via OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
+                bail!("Could not find `{query}` on the current screen via AT-SPI2 or OCR. Switch/focus the target app (`switch_app`) or scroll so `{query}` is visible.");
             }
             bail!(
-                "Could not find `{query}` on the current screenshot via OCR. Visible nearby labels (0–1000 coords): {hints}. Click one directly or scroll so `{query}` is visible."
+                "Could not find `{query}` on the current screen via AT-SPI2 or OCR. Visible nearby labels (0–1000 coords): {hints}. Click one directly or scroll so `{query}` is visible."
             );
         }
         let mut pick_args = args.clone();
@@ -2207,12 +2497,10 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         let click_res = run_computer_action("click", &click_args)?;
         let (nx, ny) = norm_xy(best.cx, best.cy, cur_sw, cur_sh);
         return Ok(format!(
-            "OCR grounded `{}` at norm ({nx}, {ny}) [px ({}, {}), {} total match(es)] -> {}",
+            "{grounded_via} grounded `{}` at norm ({nx}, {ny}) [px ({}, {}), {} total match(es)] -> {}",
             best.matched, best.cx, best.cy, matches.len(), click_res
         ));
     }
-    let virtual_display = crate::virtual_desktop::active_virtual_display();
-    let in_virtual = virtual_display.is_some();
 
     if action == "switch_app" {
         let app = args
@@ -2274,15 +2562,15 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         return Ok(final_msg);
     }
-    // Guard: never let the agent click inside our own Top HUD pill (host overlay only).
+    // Guard: automatically slide the floating HUD off the target corner when active; refuse if still inside.
     if !in_virtual
         && action == "click"
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
     {
-        let (sw, _) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
-        let half = (sw as i64) / 2;
-        if y <= 50 && x >= half - 290 && x <= half + 290 {
-            bail!("Refused to click ({x}, {y}): that coordinate is inside Taskmaster's own top HUD pill.");
+        let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+        crate::desktop_overlay::dodge_point_if_needed(x, y, sw, sh);
+        if is_in_top_hud(x, y, sw) {
+            bail!("Refused to click ({x}, {y}): that coordinate is inside Taskmaster's own top-right HUD status bar.");
         }
     }
     if matches!(
@@ -2295,7 +2583,11 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         && matches!(action, "move" | "click" | "drag" | "scroll")
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
     {
-        crate::desktop_overlay::show_cursor(x, y, action == "click");
+        if let Some((fw, fh)) = crate::wayland_input::last_screen_dims() {
+            crate::desktop_overlay::show_cursor_in_frame(x, y, fw, fh, action == "click");
+        } else {
+            crate::desktop_overlay::show_cursor(x, y, action == "click");
+        }
     }
     // On Wayland (host screen only), route pointer & keyboard actions through the native
     // RemoteDesktop portal instead of XWayland-only xdotool.
@@ -2487,6 +2779,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             bail!("scroll requires xdotool")
         }
         "windows" => {
+            if !in_virtual && crate::wayland_input::is_wayland() {
+                return crate::wayland_input::execute("windows", args);
+            }
             if has_bin("wmctrl") {
                 return run_cmd_checked("wmctrl", &["-l".into()]);
             }
@@ -2497,6 +2792,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         "focus_window" => {
             let title = args.get("title").and_then(Value::as_str).context("`title` is required")?;
+            if !in_virtual && crate::wayland_input::is_wayland() {
+                return crate::wayland_input::execute("focus_window", args);
+            }
             if has_bin("wmctrl") {
                 run_cmd_checked("wmctrl", &["-a".into(), title.into()])?;
                 return Ok(format!("focused window matching `{title}`"));
@@ -2550,6 +2848,19 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 .spawn()
                 .with_context(|| format!("failed to open `{url}` with `{opener}`"))?;
             Ok(format!("opened {url} via {opener}"))
+        }
+        "open_chrome_cdp" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(validate_open_url)
+                .transpose()?;
+            if let Some(ref vdisp) = virtual_display {
+                return crate::virtual_desktop::launch_browser_in_virtual(vdisp, url);
+            }
+            crate::virtual_desktop::launch_cdp_chrome_host(url)
         }
         "clipboard_read" => {
             if !in_virtual && has_bin("wl-paste") {
@@ -2607,7 +2918,7 @@ impl Extension for ComputerTools {
         vec![
             json!({
                 "name": "computer_screen",
-                "description": "Capture the desktop screen overlaid with a normalized 0–1000 coordinate grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right) plus a text map of visible UI labels & exact 0–1000 coordinates. Optionally pass `region` in 0–1000 units to zoom with a 50-unit grid.",
+                "description": "Capture the desktop screen overlaid with a normalized 0–1000 coordinate grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right) plus a text map of visible UI labels & exact 0–1000 coordinates. Do NOT call before `open_url` or `switch_app` when the target app/URL is known, and do NOT call again if `capture_after` already returned the latest frame. Optionally pass `region` in 0–1000 units to zoom with a 50-unit grid.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2634,16 +2945,18 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["switch_app", "click_text", "find_text", "batch", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": ["switch_app", "click_text", "find_text", "ui_tree", "batch", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "open_chrome_cdp", "cursor_pos", "clipboard_read", "clipboard_write"]
                         },
                         "maximize": { "type": "boolean", "description": "For switch_app: whether to maximize the focused window via Super+Up (default true) so buttons are unclipped and full-screen" },
                         "steps": {
                             "type": "array",
-                            "description": "Up to 6 sequential action objects to execute in one fast turn when action=batch (all coordinates in normalized 0–1000 space)",
+                            "description": "Up to 12 sequential action objects to execute in one fast turn when action=batch (all coordinates in normalized 0–1000 space)",
                             "items": { "type": "object" }
                         },
+                        "settle": { "type": "boolean", "description": "Set true to return early as soon as the screen visually stops changing instead of waiting the full wait_after timeout" },
+                        "settled": { "type": "boolean", "description": "For action=wait: stop waiting early as soon as UI pixels settle (0.3s to `seconds` max)" },
                         "wait_after": { "type": "number", "description": "Optional seconds (0-8) to wait right after this action before returning/capturing (saves an extra wait turn)" },
-                        "capture_after": { "type": "boolean", "description": "If true, automatically capture and return the updated screen + Visible UI elements map right after this action + wait_after" },
+                        "capture_after": { "type": "boolean", "description": "Set true ONLY when you need to inspect changed UI after completing a step or batch; leave false (default) when chaining intermediate actions" },
                         "seconds": { "type": "number", "description": "Seconds to wait for action=wait (0.2 to 8, default 2)" },
                         "near_x": { "type": "integer", "description": "Optional approximate normalized X (0–999) to disambiguate multiple matches for click_text" },
                         "near_y": { "type": "integer", "description": "Optional approximate normalized Y (0–999) to disambiguate multiple matches for click_text" },
@@ -2665,7 +2978,8 @@ impl Extension for ComputerTools {
                         "text": { "type": "string", "description": "Text to type or copy to clipboard" },
                         "press_enter": { "type": "boolean", "description": "For action=type: automatically press Enter right after typing (fast submit/send for search bars, URLs, forms, and chat boxes without needing a separate screenshot or Send click)" },
                         "key": { "type": "string", "description": "Key or OS shortcut chord, e.g. Enter, Return, Esc, Escape, Ctrl+Enter, Tab, Super, Win, Alt+Tab, Super+Up, Super+d, Ctrl+l, Ctrl+t, Page_Down" },
-                        "delta_y": { "type": "integer", "description": "Scroll amount (positive down, negative up)" },
+                        "delta_y": { "type": "integer", "description": "Vertical scroll amount (positive down, negative up)" },
+                        "delta_x": { "type": "integer", "description": "Horizontal scroll amount (positive right, negative left, Wayland)" },
                         "title": { "type": "string", "description": "Window title substring for focus_window" },
                         "app": { "type": "string", "description": "App name for switch_app or open_app, e.g. chrome, cursor, code, firefox, files, terminal" },
                         "url": { "type": "string", "description": "HTTP(S) URL to open in the browser for open_url" }
@@ -2739,10 +3053,12 @@ mod tests {
         assert_eq!(resolve_box_center(&json!({ "box": [100, 100, 50, 150] })), None);
         assert_eq!(resolve_box_center(&json!({ "box": [1, 2, 3] })), None);
 
-        let err_xy = run_computer_action("click", &json!({ "x": 960, "y": 20 })).unwrap_err();
-        assert!(err_xy.to_string().contains("top HUD pill"), "{err_xy:#}");
-        let err_box = run_computer_action("click", &json!({ "box": [900, 10, 1020, 44] })).unwrap_err();
-        assert!(err_box.to_string().contains("top HUD pill"), "{err_box:#}");
+        let err_xy = run_computer_action("click", &json!({ "x": 1760, "y": 24 })).unwrap_err();
+        assert!(err_xy.to_string().contains("top-right HUD status bar"), "{err_xy:#}");
+        let err_box = run_computer_action("click", &json!({ "box": [1680, 12, 1840, 48] })).unwrap_err();
+        assert!(err_box.to_string().contains("top-right HUD status bar"), "{err_box:#}");
+        assert!(!is_in_top_hud(960, 20, 1920));
+        assert!(is_in_top_hud(1760, 24, 1920));
     }
 
     #[test]
@@ -2752,19 +3068,59 @@ mod tests {
         assert_eq!(denorm_xy(999.0, 999.0, 1920, 1080), (1918, 1079));
         assert_eq!(norm_xy(960, 540, 1920, 1080), (500, 500));
 
-        // Normalized (500, 18) -> (960, 19) px on 1920x1080, which must trigger TopPill guard.
+        // Normalized (900, 22) -> (1728, 24) px on 1920x1080, which must trigger the Top-Right HUD guard.
         let err_norm = run_computer_action(
             "click",
-            &json!({ "x": 500, "y": 18, "coord_space": "normalized" }),
+            &json!({ "x": 900, "y": 22, "coord_space": "normalized" }),
         )
         .unwrap_err();
-        assert!(err_norm.to_string().contains("top HUD pill"), "{err_norm:#}");
+        assert!(err_norm.to_string().contains("top-right HUD status bar"), "{err_norm:#}");
 
         let err_norm_box = run_computer_action(
             "click",
-            &json!({ "box": [470, 5, 530, 35], "coord_space": "normalized" }),
+            &json!({ "box": [860, 10, 940, 40], "coord_space": "normalized" }),
         )
         .unwrap_err();
-        assert!(err_norm_box.to_string().contains("top HUD pill"), "{err_norm_box:#}");
+        assert!(err_norm_box.to_string().contains("top-right HUD status bar"), "{err_norm_box:#}");
+    }
+
+    #[tokio::test]
+    async fn handle_screen_refuses_immediate_duplicate_capture_after_act_screen() {
+        let dir = std::env::temp_dir().join(format!("tm-comp-dup-{}", std::process::id()));
+        let store = Arc::new(FileStore::in_project(&dir));
+        let live = Arc::new(Live::new(store));
+        let tools = ComputerTools::new(true, live);
+        let grant = Grant { run: "r-dup".into(), page: "main".into(), unit: String::new() };
+
+        *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(vec![0u8; 8]);
+        LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+        record_capture_time();
+        {
+            let mut g = tools.guard.lock().unwrap();
+            g.consecutive_screens = 1;
+        }
+
+        let res = tools.handle_screen(&grant, &json!({})).await;
+        assert_eq!(res["isError"], true);
+        let msg = res["content"][0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("Already") || msg.contains("already have the current full-screen screenshot"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_oversized_batch_and_exposes_ui_tree_schema() {
+        let too_many: Vec<Value> = (0..13).map(|_| json!({ "action": "wait", "seconds": 0.2 })).collect();
+        let err = run_computer_action("batch", &json!({ "steps": too_many })).unwrap_err();
+        assert!(err.to_string().contains("up to 12 steps"), "{err:#}");
+
+        let dir = std::env::temp_dir().join(format!("tm-comp-ui-{}", std::process::id()));
+        let store = Arc::new(FileStore::in_project(&dir));
+        let live = Arc::new(Live::new(store));
+        let on = ComputerTools::new(true, live);
+        let master = Grant { run: "r-ui".into(), page: "main".into(), unit: String::new() };
+        let tools = on.tools(&master);
+        let act_tool = tools.iter().find(|t| t["name"] == "computer_act").unwrap();
+        let actions = act_tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|v| v == "ui_tree"));
+        assert!(act_tool["inputSchema"]["properties"]["delta_x"].is_object());
     }
 }

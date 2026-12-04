@@ -1,18 +1,187 @@
-//! Scheduled recurring runs (nightly dependency bumps, flaky-test sweeps, docs refresh) (Item 4.6).
+//! Recurring cron routines and self-scheduled future tasks.
 //!
-//! Persists schedules in `.taskmaster/schedules.json` and supports presets (`hourly`,
-//! `nightly`, `weekly`) as well as standard 5-field cron expressions (`min hour dom month dow`).
+//! Manages two clean persistent stores:
+//! - Project coding schedules in `<project>/.taskmaster/schedules.json` (`hourly`, `nightly`,
+//!   `weekdays`, `weekly`, 5-field cron, or one-shot future runs).
+//! - Global Computer Team routines & self-scheduled future tasks in
+//!   `~/.taskmaster/computer-routines.json`.
+//!
+//! [`spawn_runner`] ticks every 10 seconds inside `tm-daemon serve`, evaluates schedules in local
+//! wall-clock time, prevents same-minute duplicate firing and overlapping runs, executes due
+//! Computer routines / macros / coding runs, and sends desktop/webhook notifications on finish.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tm_dictionary::{Extension, Grant};
+
+use crate::computer_team::ComputerTeamManager;
+use crate::live::Live;
+use crate::store::Records;
+
+const MAX_ROUTINES: usize = 48;
+#[cfg(test)]
+const MAX_SELF_SCHEDULE_DEPTH: u32 = 4;
+const MIN_AGENT_ONCE_DELAY_SECS: u64 = 15;
+const MIN_USER_ONCE_DELAY_SECS: u64 = 5;
+const MAX_ONCE_HORIZON_SECS: u64 = 90 * 86_400;
+const TICK_SECS: u64 = 10;
+
+static SCHEDULE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ROUTINE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn sched_lock() -> &'static Mutex<()> {
+    SCHEDULE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn routine_lock() -> &'static Mutex<()> {
+    ROUTINE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_cron_kind() -> String {
+    "cron".into()
+}
+
+fn default_routine_mode() -> String {
+    "virtual".into()
+}
+
+fn default_creator() -> String {
+    "user".into()
+}
+
+/// Snapshot of local wall-clock calendar fields + UTC offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallClock {
+    pub unix_secs: u64,
+    pub min: u32,
+    pub hour: u32,
+    pub dom: u32,
+    pub month: u32,
+    pub dow: u32,
+    pub offset_secs: i64,
+    pub tz_abbr: String,
+}
+
+impl WallClock {
+    /// Build a [`WallClock`] from UTC epoch seconds + fixed signed UTC offset.
+    pub fn from_unix_offset(unix_secs: u64, offset_secs: i64, tz_abbr: &str) -> Self {
+        let shifted = (unix_secs as i64 + offset_secs).max(0) as u64;
+        let (_y, month, dom, hour, min, _sec, dow) = crate::time::utc_components(shifted);
+        Self {
+            unix_secs,
+            min,
+            hour,
+            dom,
+            month,
+            dow,
+            offset_secs,
+            tz_abbr: tz_abbr.to_string(),
+        }
+    }
+}
+
+/// Read the system's current local wall-clock time via POSIX `date`, falling back to UTC.
+pub fn local_clock_now() -> WallClock {
+    let sys_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(out) = std::process::Command::new("date")
+        .arg("+%s:%M:%H:%d:%m:%w:%z:%Z")
+        .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout);
+        let parts: Vec<&str> = raw.trim().split(':').collect();
+        if parts.len() >= 8
+            && let (Ok(unix_secs), Ok(min), Ok(hour), Ok(dom), Ok(month), Ok(dow)) = (
+                parts[0].parse::<u64>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<u32>(),
+                parts[3].parse::<u32>(),
+                parts[4].parse::<u32>(),
+                parts[5].parse::<u32>(),
+            )
+        {
+            let offset_secs = parse_z_offset(parts[6]).unwrap_or(0);
+            let tz_abbr = parts[7..].join(":");
+            return WallClock {
+                unix_secs,
+                min,
+                hour,
+                dom,
+                month,
+                dow,
+                offset_secs,
+                tz_abbr,
+            };
+        }
+    }
+    WallClock::from_unix_offset(sys_unix, 0, "UTC")
+}
+
+fn parse_z_offset(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 5 {
+        return None;
+    }
+    let sign = match &s[..1] {
+        "+" => 1i64,
+        "-" => -1i64,
+        _ => return None,
+    };
+    let rest = &s[1..];
+    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() >= 4 {
+        (&rest[..2], &rest[2..4])
+    } else {
+        return None;
+    };
+    let h = hh.parse::<i64>().ok()?;
+    let m = mm.parse::<i64>().ok()?;
+    (h <= 23 && m < 60).then_some(sign * (h * 3600 + m * 60))
+}
+
+/// Format a [`WallClock`] cleanly for prompts & API diagnostics (`YYYY-MM-DD HH:MM TZ (+HH:MM)`).
+pub fn format_local_clock(clock: &WallClock) -> String {
+    format_local_unix(clock.unix_secs, clock)
+}
+
+/// Render UTC `unix_secs` in `clock`'s local offset.
+pub fn format_local_unix(unix_secs: u64, clock: &WallClock) -> String {
+    let shifted = (unix_secs as i64 + clock.offset_secs).max(0) as u64;
+    let (y, m, d, h, min, _sec, _dow) = crate::time::utc_components(shifted);
+    let sign = if clock.offset_secs >= 0 { '+' } else { '-' };
+    let abs = clock.offset_secs.abs();
+    let oh = abs / 3600;
+    let om = (abs % 3600) / 60;
+    format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02} {} ({sign}{oh:02}:{om:02})", clock.tz_abbr)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScheduledRun {
     pub id: String,
     pub name: String,
-    /// `hourly`, `nightly`, `weekly`, or a 5-field cron expression (`0 2 * * *`).
+    /// `cron` or `once`.
+    #[serde(default = "default_cron_kind")]
+    pub kind: String,
+    /// `hourly`, `nightly`, `weekdays`, `weekly`, 5-field cron (`0 2 * * *`), or one-shot label.
     pub schedule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at: Option<String>,
     pub prompt: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -20,48 +189,177 @@ pub struct ScheduledRun {
     pub auto_approve: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub run_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_acknowledged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_acknowledged_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_slot_minute: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
 }
 
-fn default_true() -> bool {
-    true
+impl Default for ScheduledRun {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: default_cron_kind(),
+            schedule: "nightly".into(),
+            run_at_unix: None,
+            run_at: None,
+            prompt: String::new(),
+            enabled: true,
+            auto_approve: false,
+            max_cost_usd: None,
+            run_count: 0,
+            last_run_at: None,
+            last_run_id: None,
+            last_status: None,
+            last_acknowledged_at: None,
+            last_acknowledged_note: None,
+            last_slot_minute: None,
+            next_run_at: None,
+        }
+    }
+}
+
+/// Global Computer Team recurring routine or self-scheduled future one-shot task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComputerRoutine {
+    pub id: String,
+    pub name: String,
+    /// `"cron"` (recurring routine) or `"once"` (future one-shot task).
+    #[serde(default = "default_cron_kind")]
+    pub kind: String,
+    /// Preset / 5-field cron for `"cron"`, or human/local schedule label for `"once"`.
+    pub schedule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at: Option<String>,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macro_name: Option<String>,
+    /// `"virtual"` (isolated Xvfb), `"host"` (real laptop desktop), or `"keep"`.
+    #[serde(default = "default_routine_mode")]
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub chain_depth: u32,
+    /// `"user"` | `"agent"`
+    #[serde(default = "default_creator")]
+    pub created_by: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify: bool,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_acknowledged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_acknowledged_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_slot_minute: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+impl Default for ComputerRoutine {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: default_cron_kind(),
+            schedule: "morning".into(),
+            run_at_unix: None,
+            run_at: None,
+            prompt: String::new(),
+            macro_name: None,
+            mode: default_routine_mode(),
+            harness: None,
+            model: None,
+            parent_session_id: None,
+            chain_depth: 0,
+            created_by: default_creator(),
+            enabled: true,
+            notify: true,
+            run_count: 0,
+            last_run_at: None,
+            last_run_id: None,
+            last_status: None,
+            last_acknowledged_at: None,
+            last_acknowledged_note: None,
+            last_slot_minute: None,
+            next_run_at: None,
+            created_at: String::new(),
+        }
+    }
 }
 
 fn store_path(project: &Path) -> PathBuf {
     project.join(".taskmaster").join("schedules.json")
 }
 
-pub fn list(project: &Path) -> Vec<ScheduledRun> {
-    let Ok(bytes) = std::fs::read(store_path(project)) else { return Vec::new() };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+pub fn routines_path() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".taskmaster").join("computer-routines.json"))
 }
 
-fn save_all(project: &Path, items: &[ScheduledRun]) -> anyhow::Result<()> {
-    let path = store_path(project);
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(items)?)?;
-    std::fs::rename(&tmp, &path)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
 /// Expand preset keywords into standard 5-field cron strings and validate syntax.
-pub fn normalize_cron(expr: &str) -> anyhow::Result<String> {
+pub fn normalize_cron(expr: &str) -> Result<String> {
     let trimmed = expr.trim();
     let expanded = match trimmed.to_ascii_lowercase().as_str() {
         "hourly" | "@hourly" => "0 * * * *",
         "nightly" | "daily" | "@daily" => "0 2 * * *",
+        "morning" => "0 9 * * *",
+        "noon" => "0 12 * * *",
+        "evening" => "0 18 * * *",
+        "weekdays" => "0 9 * * 1-5",
+        "weekends" => "0 10 * * 0,6",
         "weekly" | "@weekly" => "0 3 * * 1",
+        "every_5m" | "5m" => "*/5 * * * *",
+        "every_10m" | "10m" => "*/10 * * * *",
+        "every_15m" | "15m" => "*/15 * * * *",
+        "every_30m" | "30m" => "*/30 * * * *",
         _ => trimmed,
     };
     let fields: Vec<&str> = expanded.split_whitespace().collect();
     if fields.len() != 5 {
-        anyhow::bail!("schedule must be `hourly`, `nightly`, `weekly`, or a 5-field cron expression");
+        bail!("schedule must be a preset (`morning`, `weekdays`, `hourly`, `nightly`, `weekly`, `every_15m`) or a 5-field cron expression");
     }
     for (idx, f) in fields.iter().enumerate() {
         let (min, max) = match idx {
@@ -69,10 +367,10 @@ pub fn normalize_cron(expr: &str) -> anyhow::Result<String> {
             1 => (0, 23),
             2 => (1, 31),
             3 => (1, 12),
-            _ => (0, 6),
+            _ => (0, 7),
         };
         if !valid_cron_field(f, min, max) {
-            anyhow::bail!("invalid cron field `{f}` at position {}", idx + 1);
+            bail!("invalid cron field `{f}` at position {}", idx + 1);
         }
     }
     Ok(expanded.to_string())
@@ -80,7 +378,7 @@ pub fn normalize_cron(expr: &str) -> anyhow::Result<String> {
 
 fn valid_cron_field(field: &str, min: u32, max: u32) -> bool {
     for part in field.split(',') {
-        let (base, step) = match part.split_once('/') {
+        let (base, _step) = match part.split_once('/') {
             Some((b, s)) => {
                 let Ok(step_val) = s.parse::<u32>() else { return false };
                 if step_val == 0 {
@@ -90,7 +388,6 @@ fn valid_cron_field(field: &str, min: u32, max: u32) -> bool {
             }
             None => (part, None),
         };
-        let _ = step;
         if base == "*" {
             continue;
         }
@@ -113,29 +410,51 @@ fn valid_cron_field(field: &str, min: u32, max: u32) -> bool {
 pub fn matches_cron(expr: &str, min: u32, hour: u32, dom: u32, month: u32, dow: u32) -> bool {
     let Ok(norm) = normalize_cron(expr) else { return false };
     let parts: Vec<&str> = norm.split_whitespace().collect();
-    let vals = [min, hour, dom, month, dow];
-    parts.iter().zip(vals).all(|(f, v)| field_matches(f, v))
+    if parts.len() != 5 {
+        return false;
+    }
+    field_matches(parts[0], min, false)
+        && field_matches(parts[1], hour, false)
+        && field_matches(parts[2], dom, false)
+        && field_matches(parts[3], month, false)
+        && field_matches(parts[4], dow, true)
 }
 
-fn field_matches(field: &str, value: u32) -> bool {
+fn cron_max_per_hour(norm_expr: &str) -> usize {
+    let Some(min_field) = norm_expr.split_whitespace().next() else {
+        return 60;
+    };
+    (0..60).filter(|&m| field_matches(min_field, m, false)).count()
+}
+
+fn field_matches(field: &str, value: u32, is_dow: bool) -> bool {
     for part in field.split(',') {
         let (base, step) = match part.split_once('/') {
             Some((b, s)) => (b, s.parse::<u32>().ok().filter(|&n| n > 0)),
             None => (part, None),
         };
+        let norm_val = |v: u32| -> u32 { if is_dow && v == 7 { 0 } else { v } };
+        let val_matches = |target: u32| -> bool {
+            let nv = norm_val(target);
+            nv == value || (is_dow && value == 0 && target == 7)
+        };
         let in_range = if base == "*" {
             true
         } else if let Some((a, b)) = base.split_once('-') {
-            a.parse::<u32>().ok().zip(b.parse::<u32>().ok()).is_some_and(|(lo, hi)| value >= lo && value <= hi)
+            a.parse::<u32>()
+                .ok()
+                .zip(b.parse::<u32>().ok())
+                .is_some_and(|(lo, hi)| (lo..=hi).any(val_matches))
         } else {
-            base.parse::<u32>().ok() == Some(value)
+            base.parse::<u32>().ok().is_some_and(val_matches)
         };
         if !in_range {
             continue;
         }
         if let Some(step) = step {
             let start = base.split('-').next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-            if (value.saturating_sub(start)).is_multiple_of(step) {
+            let sv = if is_dow && value == 0 && start >= 7 { 7 } else { value };
+            if (sv.saturating_sub(start)).is_multiple_of(step) {
                 return true;
             }
         } else {
@@ -145,72 +464,1531 @@ fn field_matches(field: &str, value: u32) -> bool {
     false
 }
 
-pub fn upsert(project: &Path, mut item: ScheduledRun) -> anyhow::Result<ScheduledRun> {
+/// Compute next future UTC epoch seconds matching `expr` in `now`'s local timezone.
+pub fn next_cron_unix(expr: &str, now: &WallClock) -> Option<u64> {
+    let norm = normalize_cron(expr).ok()?;
+    let parts: Vec<&str> = norm.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let start_unix = ((now.unix_secs / 60) + 1) * 60;
+    // Scan up to 35 days (50,400 minutes) to cover monthly & weekday schedules cleanly in <0.2ms.
+    for step in 0..50_400u64 {
+        let ts = start_unix + step * 60;
+        let shifted = (ts as i64 + now.offset_secs).max(0) as u64;
+        let (_y, month, dom, hour, min, _sec, dow) = crate::time::utc_components(shifted);
+        if field_matches(parts[0], min, false)
+            && field_matches(parts[1], hour, false)
+            && field_matches(parts[2], dom, false)
+            && field_matches(parts[3], month, false)
+            && field_matches(parts[4], dow, true)
+        {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+/// Parse time-of-day (`"09:30"`, `"17:05:30"`, `"9am"`, `"5:30pm"`) into `(hour, min, sec)`.
+fn parse_time_of_day(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    let is_am = if let Some(stripped) = s.strip_suffix("am") {
+        s = stripped.trim().to_string();
+        true
+    } else {
+        false
+    };
+    let is_pm = if !is_am && let Some(stripped) = s.strip_suffix("pm") {
+        s = stripped.trim().to_string();
+        true
+    } else {
+        false
+    };
+    let mut parts = s.split(':');
+    let mut h = parts.next()?.trim().parse::<u32>().ok()?;
+    let min = match parts.next() {
+        Some(p) => p.trim().parse::<u32>().ok()?,
+        None if is_am || is_pm => 0,
+        None => return None,
+    };
+    let sec = match parts.next() {
+        Some(p) => p.trim().split('.').next()?.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() || min >= 60 || sec >= 60 {
+        return None;
+    }
+    if is_am {
+        if !(1..=12).contains(&h) {
+            return None;
+        }
+        if h == 12 {
+            h = 0;
+        }
+    } else if is_pm {
+        if !(1..=12).contains(&h) {
+            return None;
+        }
+        if h < 12 {
+            h += 12;
+        }
+    } else if h >= 24 {
+        return None;
+    }
+    Some((h, min, sec))
+}
+
+fn parse_relative_delay(raw: &str) -> Option<u64> {
+    let s = raw
+        .trim()
+        .to_ascii_lowercase()
+        .strip_prefix("in ")
+        .unwrap_or(raw.trim())
+        .trim()
+        .trim_start_matches('+')
+        .trim()
+        .to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    let idx = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(s.len());
+    if idx == 0 {
+        return None;
+    }
+    let num: f64 = s[..idx].parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let unit = s[idx..].trim();
+    let mult = match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0,
+        "d" | "day" | "days" => 86_400.0,
+        "" => 1.0,
+        _ => return None,
+    };
+    let secs = (num * mult).round();
+    (secs >= 1.0 && secs <= (MAX_ONCE_HORIZON_SECS as f64) * 2.0).then_some(secs as u64)
+}
+
+fn format_delay_label(secs: u64) -> String {
+    if secs < 90 {
+        format!("in {secs}s")
+    } else if secs < 5400 {
+        format!("in {}m", secs.div_ceil(60))
+    } else if secs < 2 * 86_400 {
+        let hrs = secs as f64 / 3600.0;
+        if (hrs - hrs.round()).abs() < 0.05 {
+            format!("in {}h", hrs.round() as u64)
+        } else {
+            format!("in {hrs:.1}h")
+        }
+    } else {
+        format!("in {}d", secs / 86_400)
+    }
+}
+
+/// Parse a future one-shot trigger specification into `(target_unix_secs, human_label)`.
+///
+/// Accepts:
+/// - `delay_secs` integer OR relative strings (`"20m"`, `"in 2h"`, `"90s"`, `"1d"`),
+/// - `"tomorrow"` / `"tomorrow 09:30"` / `"tomorrow at 5pm"`,
+/// - bare wall-clock `"HH:MM"` / `"9am"` / `"6:30pm"` (today, or tomorrow if already passed),
+/// - local datetime `"YYYY-MM-DD HH:MM"` / `"YYYY-MM-DDTHH:MM"`,
+/// - full RFC 3339 (`"2026-12-05T09:00:00+05:30"`, `"2026-12-05T03:30:00Z"`).
+pub fn parse_future_when(
+    spec: Option<&str>,
+    delay_secs: Option<u64>,
+    now: &WallClock,
+    min_delay_secs: u64,
+) -> Result<(u64, String)> {
+    let (target_unix, raw_label) = if let Some(d) = delay_secs {
+        if d < min_delay_secs {
+            bail!("one-shot delay must be at least {min_delay_secs} seconds");
+        }
+        if d > MAX_ONCE_HORIZON_SECS {
+            bail!("one-shot delay cannot exceed 90 days");
+        }
+        let ts = now.unix_secs.saturating_add(d);
+        (ts, format_delay_label(d))
+    } else {
+        let text = spec
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("pass `when` (e.g. '20m', 'tomorrow 09:00', ISO time) or `delay_secs`")?;
+        if let Some(d) = parse_relative_delay(text) {
+            if d < min_delay_secs {
+                bail!("one-shot delay `{text}` must be at least {min_delay_secs} seconds");
+            }
+            if d > MAX_ONCE_HORIZON_SECS {
+                bail!("one-shot delay `{text}` cannot exceed 90 days");
+            }
+            (now.unix_secs.saturating_add(d), format_local_unix(now.unix_secs + d, now))
+        } else if let Some(ts) = crate::time::parse_rfc3339(text) {
+            (ts, format_local_unix(ts, now))
+        } else {
+            let low = text.to_ascii_lowercase();
+            if low == "tomorrow" || low.starts_with("tomorrow ") {
+                let time_part = low
+                    .strip_prefix("tomorrow")
+                    .unwrap_or("")
+                    .trim()
+                    .strip_prefix("at ")
+                    .unwrap_or(low.strip_prefix("tomorrow").unwrap_or("").trim())
+                    .trim();
+                let (hh, mm, ss) = if time_part.is_empty() {
+                    (9, 0, 0)
+                } else {
+                    parse_time_of_day(time_part)
+                        .with_context(|| format!("could not parse tomorrow time `{text}`"))?
+                };
+                let shifted_now = (now.unix_secs as i64 + now.offset_secs).max(0) as u64;
+                let tomorrow_shifted = shifted_now + 86_400;
+                let (y, m, d, _, _, _, _) = crate::time::utc_components(tomorrow_shifted);
+                let naive = crate::time::parse_naive_datetime_parts(
+                    &format!("{y:04}-{m:02}-{d:02}"),
+                    &format!("{hh:02}:{mm:02}:{ss:02}"),
+                )
+                .context("invalid tomorrow date")?;
+                let utc_ts = (naive as i64 - now.offset_secs).max(0) as u64;
+                (utc_ts, format_local_unix(utc_ts, now))
+            } else if let Some((hh, mm, ss)) = parse_time_of_day(text) {
+                let shifted_now = (now.unix_secs as i64 + now.offset_secs).max(0) as u64;
+                let (y, m, d, _, _, _, _) = crate::time::utc_components(shifted_now);
+                let naive_today = crate::time::parse_naive_datetime_parts(
+                    &format!("{y:04}-{m:02}-{d:02}"),
+                    &format!("{hh:02}:{mm:02}:{ss:02}"),
+                )
+                .context("invalid local time")?;
+                let mut utc_ts = (naive_today as i64 - now.offset_secs).max(0) as u64;
+                if utc_ts <= now.unix_secs + 15 {
+                    utc_ts = utc_ts.saturating_add(86_400);
+                }
+                (utc_ts, format_local_unix(utc_ts, now))
+            } else if let Some((date_part, time_part)) = text.split_once(' ').or_else(|| text.split_once('T')) {
+                let tclean = time_part.trim().strip_prefix("at ").unwrap_or(time_part.trim());
+                let (hh, mm, ss) = parse_time_of_day(tclean)
+                    .with_context(|| format!("could not parse time in `{text}`"))?;
+                let naive = crate::time::parse_naive_datetime_parts(
+                    date_part.trim(),
+                    &format!("{hh:02}:{mm:02}:{ss:02}"),
+                )
+                .with_context(|| format!("could not parse date `{text}` (use YYYY-MM-DD HH:MM)"))?;
+                let utc_ts = (naive as i64 - now.offset_secs).max(0) as u64;
+                (utc_ts, format_local_unix(utc_ts, now))
+            } else {
+                bail!("unrecognized `when` format `{text}` (examples: '20m', '2h', '09:30', 'tomorrow 09:00', '2026-12-05 14:00')");
+            }
+        }
+    };
+    if target_unix < now.unix_secs + min_delay_secs {
+        bail!("scheduled time must be at least {min_delay_secs}s in the future");
+    }
+    if target_unix > now.unix_secs + MAX_ONCE_HORIZON_SECS {
+        bail!("scheduled time cannot be more than 90 days in the future");
+    }
+    Ok((target_unix, raw_label))
+}
+
+fn refresh_sched_next_run(item: &mut ScheduledRun, now: &WallClock) {
+    if !item.enabled {
+        item.next_run_at = None;
+        return;
+    }
+    if item.kind == "once" {
+        item.next_run_at = item.run_at.clone();
+    } else {
+        item.next_run_at = next_cron_unix(&item.schedule, now).map(crate::time::rfc3339);
+    }
+}
+
+fn refresh_routine_next_run(r: &mut ComputerRoutine, now: &WallClock) {
+    if !r.enabled {
+        r.next_run_at = None;
+        return;
+    }
+    if r.kind == "once" {
+        r.next_run_at = r.run_at.clone();
+    } else {
+        r.next_run_at = next_cron_unix(&r.schedule, now).map(crate::time::rfc3339);
+    }
+}
+
+pub fn list(project: &Path) -> Vec<ScheduledRun> {
+    let _g = sched_lock().lock().unwrap();
+    let now = local_clock_now();
+    let Ok(bytes) = std::fs::read(store_path(project)) else {
+        return Vec::new();
+    };
+    let mut items: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
+    for item in &mut items {
+        refresh_sched_next_run(item, &now);
+    }
+    items
+}
+
+fn save_all_locked(project: &Path, items: &[ScheduledRun]) -> Result<()> {
+    write_json_atomic(&store_path(project), &items)
+}
+
+pub fn upsert(project: &Path, mut item: ScheduledRun) -> Result<ScheduledRun> {
     if item.name.trim().is_empty() {
-        anyhow::bail!("schedule name cannot be empty");
+        bail!("schedule name cannot be empty");
     }
     if item.prompt.trim().is_empty() {
-        anyhow::bail!("schedule prompt cannot be empty");
+        bail!("schedule prompt cannot be empty");
     }
-    item.schedule = normalize_cron(&item.schedule)?;
+    let now = local_clock_now();
+    if item.kind.trim().is_empty() {
+        item.kind = "cron".into();
+    }
+    if item.kind == "once" {
+        let (ts, label) = if let Some(existing_ts) = item.run_at_unix {
+            if existing_ts < now.unix_secs + MIN_USER_ONCE_DELAY_SECS {
+                bail!("scheduled time must be in the future");
+            }
+            (existing_ts, format_local_unix(existing_ts, &now))
+        } else {
+            parse_future_when(Some(&item.schedule), None, &now, MIN_USER_ONCE_DELAY_SECS)?
+        };
+        item.run_at_unix = Some(ts);
+        item.run_at = Some(crate::time::rfc3339(ts));
+        item.schedule = label;
+    } else {
+        item.kind = "cron".into();
+        item.schedule = normalize_cron(&item.schedule)?;
+        item.run_at_unix = None;
+        item.run_at = None;
+    }
+    let _g = sched_lock().lock().unwrap();
     if item.id.trim().is_empty() {
-        item.id = crate::secret::random_hex(5)?;
+        item.id = format!("sc-{}", crate::secret::random_hex(4)?);
     }
-    let mut items = list(project);
+    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     if let Some(existing) = items.iter_mut().find(|s| s.id == item.id) {
+        if item.last_run_at.is_none() {
+            item.last_run_at = existing.last_run_at.clone();
+        }
+        if item.last_run_id.is_none() {
+            item.last_run_id = existing.last_run_id.clone();
+        }
+        if item.last_slot_minute.is_none() {
+            item.last_slot_minute = existing.last_slot_minute;
+        }
+        if item.run_count == 0 {
+            item.run_count = existing.run_count;
+        }
         *existing = item.clone();
     } else {
         items.push(item.clone());
     }
-    save_all(project, &items)?;
+    save_all_locked(project, &items)?;
+    refresh_sched_next_run(&mut item, &now);
     Ok(item)
 }
 
-pub fn toggle(project: &Path, id: &str, enabled: bool) -> anyhow::Result<Option<ScheduledRun>> {
-    let mut items = list(project);
+pub fn toggle(project: &Path, id: &str, enabled: bool) -> Result<Option<ScheduledRun>> {
+    let now = local_clock_now();
+    let _g = sched_lock().lock().unwrap();
+    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let mut updated = None;
     for item in &mut items {
         if item.id == id {
             item.enabled = enabled;
+            refresh_sched_next_run(item, &now);
             updated = Some(item.clone());
         }
     }
     if updated.is_some() {
-        save_all(project, &items)?;
+        save_all_locked(project, &items)?;
     }
     Ok(updated)
 }
 
-pub fn remove(project: &Path, id: &str) -> anyhow::Result<bool> {
-    let mut items = list(project);
+pub fn remove(project: &Path, id: &str) -> Result<bool> {
+    let _g = sched_lock().lock().unwrap();
+    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let before = items.len();
     items.retain(|s| s.id != id);
-    save_all(project, &items)?;
+    save_all_locked(project, &items)?;
     Ok(items.len() != before)
 }
 
-pub fn mark_ran(project: &Path, id: &str, run_id: &str) -> anyhow::Result<()> {
-    let mut items = list(project);
+pub fn get_schedule(project: &Path, id: &str) -> Option<ScheduledRun> {
+    list(project).into_iter().find(|s| s.id == id)
+}
+
+pub fn mark_ran(project: &Path, id: &str, run_id: &str) -> Result<()> {
+    let _g = sched_lock().lock().unwrap();
+    let mut items: Vec<ScheduledRun> = std::fs::read(store_path(project))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     for item in &mut items {
         if item.id == id {
             item.last_run_at = Some(crate::time::rfc3339_now());
             item.last_run_id = Some(run_id.to_string());
+            item.last_status = Some("started".into());
         }
     }
-    save_all(project, &items)
+    save_all_locked(project, &items)
+}
+
+pub fn claim_due_schedules(project: &Path, now: &WallClock) -> Vec<ScheduledRun> {
+    let _g = sched_lock().lock().unwrap();
+    let path = store_path(project);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let mut items: Vec<ScheduledRun> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let slot_min = (now.unix_secs / 60) as i64;
+    let mut due = Vec::new();
+    let mut dirty = false;
+    for item in &mut items {
+        if !item.enabled {
+            continue;
+        }
+        let is_due = if item.kind == "once" {
+            item.run_at_unix.is_some_and(|ts| now.unix_secs >= ts)
+        } else {
+            item.last_slot_minute != Some(slot_min)
+                && matches_cron(&item.schedule, now.min, now.hour, now.dom, now.month, now.dow)
+        };
+        if !is_due {
+            continue;
+        }
+        dirty = true;
+        item.last_slot_minute = Some(slot_min);
+        item.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+        item.run_count = item.run_count.saturating_add(1);
+        item.last_status = Some("starting".into());
+        if item.kind == "once" {
+            item.enabled = false;
+        }
+        due.push(item.clone());
+    }
+    if dirty {
+        let _ = save_all_locked(project, &items);
+    }
+    due
+}
+
+// ---------------------------------------------------------------------------
+// Global Computer Team Routines & Future Self-Scheduled Tasks
+// ---------------------------------------------------------------------------
+
+pub fn list_routines() -> Vec<ComputerRoutine> {
+    let Ok(path) = routines_path() else {
+        return Vec::new();
+    };
+    list_routines_at(&path, &local_clock_now())
+}
+
+pub fn list_routines_at(path: &Path, now: &WallClock) -> Vec<ComputerRoutine> {
+    let _g = routine_lock().lock().unwrap();
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let mut items: Vec<ComputerRoutine> = serde_json::from_slice(&bytes).unwrap_or_default();
+    for r in &mut items {
+        refresh_routine_next_run(r, now);
+    }
+    items.sort_by(|a, b| {
+        b.enabled
+            .cmp(&a.enabled)
+            .then_with(|| a.next_run_at.cmp(&b.next_run_at))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+    items
+}
+
+pub fn get_routine(id: &str) -> Option<ComputerRoutine> {
+    list_routines().into_iter().find(|r| r.id == id)
+}
+
+pub fn upsert_routine(routine: ComputerRoutine) -> Result<ComputerRoutine> {
+    let path = routines_path()?;
+    upsert_routine_at(&path, routine, &local_clock_now())
+}
+
+pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock) -> Result<ComputerRoutine> {
+    let is_agent = item.created_by == "agent";
+    if item.name.trim().is_empty() {
+        let fallback = item.prompt.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
+        if fallback.is_empty() {
+            bail!("routine `name` cannot be empty");
+        }
+        item.name = fallback.chars().take(52).collect();
+    }
+    item.name = item.name.trim().chars().take(80).collect();
+    item.prompt = item.prompt.trim().to_string();
+    item.macro_name = item
+        .macro_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if item.prompt.is_empty() && item.macro_name.is_none() {
+        bail!("routine requires `prompt` or `macro_name`");
+    }
+    if let Some(ref mac) = item.macro_name
+        && item.prompt.is_empty()
+        && !crate::computer_access::macro_exists(mac)
+    {
+        bail!("saved macro `{mac}` not found");
+    }
+    item.mode = match item.mode.trim().to_ascii_lowercase().as_str() {
+        "host" | "screen" => "host".into(),
+        "keep" => "keep".into(),
+        _ => "virtual".into(),
+    };
+    if item.kind.trim().is_empty() {
+        item.kind = "cron".into();
+    }
+    if item.kind == "once" {
+        let max_depth = crate::computer_team::load_computer_settings().max_chain_depth;
+        if is_agent && item.chain_depth > max_depth {
+            bail!(
+                "Self-scheduling chain limit ({max_depth}) reached; ask the user before scheduling another follow-up."
+            );
+        }
+        let min_delay = if is_agent { MIN_AGENT_ONCE_DELAY_SECS } else { MIN_USER_ONCE_DELAY_SECS };
+        let (ts, label) = if let Some(ts) = item.run_at_unix {
+            if ts < now.unix_secs + min_delay {
+                bail!("scheduled time must be at least {min_delay}s in the future");
+            }
+            (ts, format_local_unix(ts, now))
+        } else {
+            parse_future_when(Some(&item.schedule), None, now, min_delay)?
+        };
+        item.run_at_unix = Some(ts);
+        item.run_at = Some(crate::time::rfc3339(ts));
+        item.schedule = label;
+    } else if item.kind == "cron" {
+        let norm = normalize_cron(&item.schedule)?;
+        if is_agent && cron_max_per_hour(&norm) > 12 {
+            bail!("Minimum recurring interval for autonomous routines is every 5 minutes (`*/5 * * * *`)");
+        }
+        item.schedule = norm;
+        item.run_at_unix = None;
+        item.run_at = None;
+    } else {
+        bail!("routine `kind` must be `once` or `cron`");
+    }
+    if item.created_at.trim().is_empty() {
+        item.created_at = crate::time::rfc3339(now.unix_secs);
+    }
+
+    let _g = routine_lock().lock().unwrap();
+    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if item.id.trim().is_empty() {
+        item.id = format!("rt-{}", crate::secret::random_hex(4)?);
+    }
+    if let Some(existing) = list.iter_mut().find(|r| r.id == item.id) {
+        if item.last_run_at.is_none() {
+            item.last_run_at = existing.last_run_at.clone();
+        }
+        if item.last_run_id.is_none() {
+            item.last_run_id = existing.last_run_id.clone();
+        }
+        if item.last_status.is_none() {
+            item.last_status = existing.last_status.clone();
+        }
+        if item.run_count == 0 {
+            item.run_count = existing.run_count;
+        }
+        *existing = item.clone();
+    } else {
+        if list.len() >= MAX_ROUTINES {
+            if let Some(pos) = list.iter().rposition(|r| !r.enabled && r.kind == "once") {
+                list.remove(pos);
+            } else {
+                bail!("maximum saved routines ({MAX_ROUTINES}) reached; delete unused routines first");
+            }
+        }
+        list.insert(0, item.clone());
+    }
+    write_json_atomic(path, &list)?;
+    refresh_routine_next_run(&mut item, now);
+    Ok(item)
+}
+
+pub fn toggle_routine(id: &str, enabled: bool) -> Result<Option<ComputerRoutine>> {
+    let path = routines_path()?;
+    toggle_routine_at(&path, id, enabled, &local_clock_now())
+}
+
+pub fn toggle_routine_at(
+    path: &Path,
+    id: &str,
+    enabled: bool,
+    now: &WallClock,
+) -> Result<Option<ComputerRoutine>> {
+    let _g = routine_lock().lock().unwrap();
+    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut updated = None;
+    for r in &mut list {
+        if r.id == id {
+            if enabled && r.kind == "once" && r.run_at_unix.is_some_and(|ts| ts <= now.unix_secs) {
+                bail!("this one-shot task already passed; edit `when` or create a new schedule");
+            }
+            r.enabled = enabled;
+            refresh_routine_next_run(r, now);
+            updated = Some(r.clone());
+        }
+    }
+    if updated.is_some() {
+        write_json_atomic(path, &list)?;
+    }
+    Ok(updated)
+}
+
+pub fn remove_routine(id: &str) -> Result<bool> {
+    let path = routines_path()?;
+    remove_routine_at(&path, id)
+}
+
+pub fn remove_routine_at(path: &Path, id: &str) -> Result<bool> {
+    let _g = routine_lock().lock().unwrap();
+    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let before = list.len();
+    list.retain(|r| r.id != id);
+    write_json_atomic(path, &list)?;
+    Ok(list.len() != before)
+}
+
+/// Remove all disabled one-shot history entries while leaving active tasks & recurring routines intact.
+pub fn clear_completed_routines() -> Result<usize> {
+    let path = routines_path()?;
+    clear_completed_routines_at(&path)
+}
+
+pub fn clear_completed_routines_at(path: &Path) -> Result<usize> {
+    let _g = routine_lock().lock().unwrap();
+    let mut list: Vec<ComputerRoutine> = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let before = list.len();
+    list.retain(|r| r.kind != "once" || r.enabled);
+    let removed = before.saturating_sub(list.len());
+    if removed > 0 {
+        write_json_atomic(path, &list)?;
+    }
+    Ok(removed)
+}
+
+pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
+    let Ok(path) = routines_path() else { return };
+    let _g = routine_lock().lock().unwrap();
+    let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    for r in &mut list {
+        if r.id == id {
+            if let Some(sid) = session_id {
+                r.last_run_id = Some(sid.to_string());
+            }
+            r.last_status = Some(status.to_string());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_json_atomic(&path, &list);
+    }
+}
+
+pub fn claim_due_routines_at(
+    path: &Path,
+    now: &WallClock,
+    active_sessions: &HashMap<String, String>,
+    host_busy: bool,
+) -> Vec<ComputerRoutine> {
+    let _g = routine_lock().lock().unwrap();
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let mut list: Vec<ComputerRoutine> = serde_json::from_slice(&bytes).unwrap_or_default();
+    let slot_min = (now.unix_secs / 60) as i64;
+    let mut claimed = Vec::new();
+    let mut dirty = false;
+    for r in &mut list {
+        if !r.enabled {
+            continue;
+        }
+        // Overlap guard: skip if the previous triggered session is still active.
+        if let Some(ref prev_id) = r.last_run_id
+            && let Some(st) = active_sessions.get(prev_id)
+            && matches!(st.as_str(), "running" | "needs_human")
+        {
+            continue;
+        }
+        // Defer virtual desktop switches while an interactive host-screen session is running.
+        if r.mode == "virtual" && host_busy {
+            continue;
+        }
+        let is_due = if r.kind == "once" {
+            r.run_at_unix.is_some_and(|ts| now.unix_secs >= ts)
+        } else {
+            r.last_slot_minute != Some(slot_min)
+                && matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow)
+        };
+        if !is_due {
+            continue;
+        }
+        dirty = true;
+        r.last_slot_minute = Some(slot_min);
+        r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+        r.run_count = r.run_count.saturating_add(1);
+        r.last_status = Some("running".into());
+        if r.kind == "once" {
+            r.enabled = false;
+            r.next_run_at = None;
+        }
+        claimed.push(r.clone());
+        if claimed.len() >= 2 {
+            break;
+        }
+    }
+    if dirty {
+        let _ = write_json_atomic(path, &list);
+    }
+    claimed
+}
+
+async fn execute_claimed_routine(
+    team: Arc<ComputerTeamManager>,
+    project: PathBuf,
+    live: Arc<Live>,
+    records: Records,
+    routine: ComputerRoutine,
+) -> Result<Option<String>> {
+    match routine.mode.as_str() {
+        "virtual" => {
+            if crate::virtual_desktop::active_virtual_display().is_none() {
+                let _ = tokio::task::spawn_blocking(crate::virtual_desktop::start).await?;
+            }
+        }
+        "host" => {
+            if crate::virtual_desktop::active_virtual_display().is_some() {
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Host)
+                })
+                .await?;
+            }
+        }
+        _ => {}
+    }
+
+    // Fast path: macro-only routine (no AI prompt needed).
+    if routine.prompt.trim().is_empty()
+        && let Some(ref mac) = routine.macro_name
+    {
+        let cdp = crate::browser_cdp::BrowserCdpTools::new();
+        match crate::computer_access::run_saved_macro(&cdp, mac, &json!({})).await {
+            Ok(_) => {
+                record_routine_status(&routine.id, None, "done");
+                if routine.notify {
+                    crate::notify::send_desktop(
+                        &format!("Routine finished: {}", routine.name),
+                        &format!("Ran saved macro `{mac}` cleanly."),
+                    );
+                }
+                return Ok(None);
+            }
+            Err(err) => {
+                record_routine_status(&routine.id, None, "failed");
+                if routine.notify {
+                    crate::notify::send_desktop(
+                        &format!("Routine failed: {}", routine.name),
+                        &format!("{err:#}"),
+                    );
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let harness_id = crate::computer_team::resolve_default_harness(
+        &project,
+        routine.harness.as_deref(),
+    );
+    let macro_note = routine
+        .macro_name
+        .as_deref()
+        .map(|m| format!("\n- Attached macro available: call `computer_macro(action='run', name='{m}')` when helpful."))
+        .unwrap_or_default();
+    let full_prompt = format!(
+        "[SCHEDULED {} · \"{}\"{}]\n\
+         - Scheduled trigger: {}{macro_note}\n\
+         - If you are following up on an earlier session, read its prior actions and report clearly.\n\n\
+         {}",
+        if routine.kind == "once" { "TASK" } else { "ROUTINE" },
+        routine.name,
+        if routine.created_by == "agent" { " · self-scheduled" } else { "" },
+        routine.schedule,
+        routine.prompt,
+    );
+
+    let session = team.start_with_options(
+        full_prompt,
+        harness_id,
+        routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
+        routine.parent_session_id.clone(),
+        Vec::new(),
+        project.clone(),
+        live,
+        records,
+        routine.chain_depth,
+    )?;
+    let sid = session.id.clone();
+    record_routine_status(&routine.id, Some(&sid), "running");
+
+    // Lightweight completion/needs_human watcher so routine status & desktop notifications stay accurate.
+    let rid = routine.id.clone();
+    let rname = routine.name.clone();
+    let notify_on = routine.notify;
+    let sid_watch = sid.clone();
+    tokio::spawn(async move {
+        let mut notified_human = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(cur) = team.get(&sid_watch) else {
+                record_routine_status(&rid, Some(&sid_watch), "done");
+                break;
+            };
+            match cur.status.as_str() {
+                "needs_human" => {
+                    record_routine_status(&rid, Some(&sid_watch), "needs_human");
+                    if notify_on && !notified_human {
+                        notified_human = true;
+                        let reason = cur
+                            .handoff
+                            .as_ref()
+                            .map(|h| h.reason.clone())
+                            .unwrap_or_else(|| "Needs human input".into());
+                        crate::notify::send_desktop(&format!("Routine paused: {rname}"), &reason);
+                    }
+                }
+                "running" => {
+                    notified_human = false;
+                }
+                other => {
+                    record_routine_status(&rid, Some(&sid_watch), other);
+                    if notify_on {
+                        let detail = if other == "done" {
+                            cur.final_reply.lines().next().unwrap_or("Completed cleanly.").chars().take(180).collect::<String>()
+                        } else {
+                            cur.error.clone().unwrap_or_else(|| format!("Ended with status `{other}`"))
+                        };
+                        let cfg = crate::notify::load(&project);
+                        if cfg.webhook_url.is_some() {
+                            let _ = crate::notify::dispatch(
+                                &cfg,
+                                crate::notify::NotifyKind::RunFinished,
+                                &sid_watch,
+                                &format!("Routine {other}: {rname}"),
+                                &detail,
+                            )
+                            .await;
+                        }
+                        crate::notify::send_desktop(&format!("Routine {other}: {rname}"), &detail);
+                    }
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(Some(sid))
+}
+
+/// Immediately trigger a saved Computer routine by ID (HTTP `Run now` or MCP `run_now`).
+pub async fn trigger_computer_routine(
+    team: &Arc<ComputerTeamManager>,
+    project: &Path,
+    live: &Arc<Live>,
+    records: &Records,
+    id: &str,
+) -> Result<(ComputerRoutine, Option<String>)> {
+    let path = routines_path()?;
+    let now = local_clock_now();
+    let active_statuses = team.session_statuses();
+    let routine = {
+        let _g = routine_lock().lock().unwrap();
+        let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let Some(r) = list.iter_mut().find(|r| r.id == id) else {
+            bail!("computer routine `{id}` not found");
+        };
+        if let Some(ref prev_id) = r.last_run_id
+            && let Some(st) = active_statuses.get(prev_id)
+            && matches!(st.as_str(), "running" | "needs_human")
+        {
+            bail!("routine `{}` is already active (`{prev_id}`)", r.name);
+        }
+        r.last_run_at = Some(crate::time::rfc3339(now.unix_secs));
+        r.run_count = r.run_count.saturating_add(1);
+        r.last_status = Some("running".into());
+        if r.kind == "once" {
+            r.enabled = false;
+        }
+        let cloned = r.clone();
+        write_json_atomic(&path, &list)?;
+        cloned
+    };
+    let sid = execute_claimed_routine(
+        Arc::clone(team),
+        project.to_path_buf(),
+        Arc::clone(live),
+        records.clone(),
+        routine.clone(),
+    )
+    .await?;
+    let fresh = get_routine(&routine.id).unwrap_or(routine);
+    Ok((fresh, sid))
+}
+
+/// Relay human completion ("I have done it") back to a finished, paused, or acknowledged routine.
+pub async fn relay_computer_routine(
+    team: &Arc<ComputerTeamManager>,
+    project: &Path,
+    live: &Arc<Live>,
+    records: &Records,
+    id: &str,
+    message: Option<String>,
+    acknowledge_only: bool,
+) -> Result<(ComputerRoutine, Option<String>)> {
+    let path = routines_path()?;
+    let now = local_clock_now();
+    let now_iso = crate::time::rfc3339(now.unix_secs);
+    let note = message
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("I have done it.")
+        .to_string();
+    let active_statuses = team.session_statuses();
+
+    let (routine, resume_sid) = {
+        let _g = routine_lock().lock().unwrap();
+        let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let Some(r) = list.iter_mut().find(|r| r.id == id) else {
+            bail!("computer routine `{id}` not found");
+        };
+        r.last_acknowledged_at = Some(now_iso.clone());
+        r.last_acknowledged_note = Some(note.clone());
+
+        let paused_sid = r
+            .last_run_id
+            .as_ref()
+            .filter(|sid| active_statuses.get(sid.as_str()).is_some_and(|st| st == "needs_human"))
+            .cloned();
+
+        if paused_sid.is_some() {
+            r.last_status = Some("running".into());
+        } else if acknowledge_only {
+            r.last_status = Some("acknowledged".into());
+            if r.kind == "once" {
+                r.enabled = false;
+                r.next_run_at = None;
+            }
+        }
+        let cloned = r.clone();
+        write_json_atomic(&path, &list)?;
+        (cloned, paused_sid)
+    };
+
+    if let Some(sid) = resume_sid {
+        let _ = team.resume_handoff(&sid, Some(note));
+        let fresh = get_routine(&routine.id).unwrap_or(routine);
+        return Ok((fresh, Some(sid)));
+    }
+
+    if acknowledge_only {
+        let fresh = get_routine(&routine.id).unwrap_or(routine);
+        let sid = fresh.last_run_id.clone();
+        return Ok((fresh, sid));
+    }
+
+    let harness_id = crate::computer_team::resolve_default_harness(project, routine.harness.as_deref());
+    let model = routine
+        .model
+        .clone()
+        .or_else(|| crate::computer_team::resolve_default_model(None));
+    let parent_sid = routine
+        .last_run_id
+        .clone()
+        .or_else(|| routine.parent_session_id.clone());
+    let follow_prompt = format!(
+        "[ROUTINE COMPLETION RELAY · \"{}\"]\n\
+         - Original task: {}\n\
+         - User update: {note}\n\n\
+         The user confirmed they completed their action after this routine. Review prior steps/context and proceed with any remaining follow-up steps or confirm clearly.",
+        routine.name, routine.prompt
+    );
+    let session = team.start_with_options(
+        follow_prompt,
+        harness_id,
+        model,
+        parent_sid,
+        Vec::new(),
+        project.to_path_buf(),
+        Arc::clone(live),
+        records.clone(),
+        routine.chain_depth,
+    )?;
+    let sid = session.id.clone();
+    {
+        let _g = routine_lock().lock().unwrap();
+        let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if let Some(r) = list.iter_mut().find(|r| r.id == id) {
+            r.last_run_id = Some(sid.clone());
+            r.last_run_at = Some(now_iso);
+            r.last_status = Some("running".into());
+            let _ = write_json_atomic(&path, &list);
+        }
+    }
+    let rid = routine.id.clone();
+    let sid_watch = sid.clone();
+    let team_watch = Arc::clone(team);
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16 * 60);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(cur) = team_watch.get(&sid_watch) else {
+                record_routine_status(&rid, Some(&sid_watch), "done");
+                break;
+            };
+            match cur.status.as_str() {
+                "running" => {}
+                other => {
+                    record_routine_status(&rid, Some(&sid_watch), other);
+                    if other != "needs_human" {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let fresh = get_routine(&routine.id).unwrap_or(routine);
+    Ok((fresh, Some(sid)))
+}
+
+/// Spawn the daemon background scheduler runner for both Computer routines and project runs.
+pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
+    tokio::spawn(async move {
+        // Brief startup settle so HTTP listener and local providers finish warming.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        loop {
+            let Some(app) = app.upgrade() else { return };
+            let now = tokio::task::spawn_blocking(local_clock_now)
+                .await
+                .unwrap_or_else(|_| {
+                    let unix_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    WallClock::from_unix_offset(unix_secs, 0, "UTC")
+                });
+
+            // 1. Due Computer Team routines & self-scheduled one-shot tasks.
+            if let Ok(rpath) = routines_path() {
+                let statuses = app.computer_team.session_statuses();
+                let host_busy = app.computer_team.has_active_host_session();
+                let claimed = claim_due_routines_at(&rpath, &now, &statuses, host_busy);
+                for routine in claimed {
+                    let team = Arc::clone(&app.computer_team);
+                    let project = app.project();
+                    let live = Arc::clone(&app.live);
+                    let records = app.records();
+                    crate::log::note(&format!(
+                        "scheduler: firing computer {} `{}` ({})",
+                        routine.kind, routine.name, routine.id
+                    ));
+                    tokio::spawn(async move {
+                        if let Err(err) = execute_claimed_routine(team, project, live, records, routine.clone()).await {
+                            record_routine_status(&routine.id, None, "failed");
+                            crate::log::note(&format!(
+                                "scheduler: computer routine `{}` failed: {err:#}",
+                                routine.name
+                            ));
+                        }
+                    });
+                }
+            }
+
+            // 2. Due project coding schedules (`.taskmaster/schedules.json`).
+            let project = app.project();
+            let due_code = claim_due_schedules(&project, &now);
+            for sched in due_code {
+                let app_c = Arc::clone(&app);
+                let proj_c = project.clone();
+                crate::log::note(&format!(
+                    "scheduler: launching project schedule `{}` ({})",
+                    sched.name, sched.id
+                ));
+                tokio::spawn(async move {
+                    let sid = sched.id.clone();
+                    match app_c.launch_scheduled_run(sched).await {
+                        Ok(run_id) => {
+                            let _ = mark_ran(&proj_c, &sid, &run_id);
+                        }
+                        Err(err) => {
+                            crate::log::note(&format!(
+                                "scheduler: project schedule `{sid}` could not start: {}",
+                                err.1
+                            ));
+                        }
+                    }
+                });
+            }
+
+            drop(app);
+            tokio::time::sleep(Duration::from_secs(TICK_SECS)).await;
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// MCP Extension: `computer_schedule` (Computer Team) & `schedule_task` (Planner)
+// ---------------------------------------------------------------------------
+
+enum ScheduleMode {
+    Computer {
+        team: Arc<ComputerTeamManager>,
+        project: PathBuf,
+        live: Arc<Live>,
+        records: Records,
+        harness: String,
+        model: Option<String>,
+        session_id: String,
+        chain_depth: u32,
+    },
+    Coding {
+        project: PathBuf,
+    },
+}
+
+pub struct ScheduleTools {
+    mode: ScheduleMode,
+}
+
+impl ScheduleTools {
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_computer(
+        team: Arc<ComputerTeamManager>,
+        project: PathBuf,
+        live: Arc<Live>,
+        records: Records,
+        harness: String,
+        model: Option<String>,
+        session_id: String,
+        chain_depth: u32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            mode: ScheduleMode::Computer {
+                team,
+                project,
+                live,
+                records,
+                harness,
+                model,
+                session_id,
+                chain_depth,
+            },
+        })
+    }
+
+    pub fn for_coding(project: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            mode: ScheduleMode::Coding { project },
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Extension for ScheduleTools {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        match &self.mode {
+            ScheduleMode::Computer { .. } => {
+                if grant.page != "main" || !crate::computer_team::load_computer_settings().allow_self_scheduling {
+                    return Vec::new();
+                }
+                vec![json!({
+                    "name": "computer_schedule",
+                    "description": "Schedule yourself for a future one-shot task (`schedule_once`, e.g. 'in 20m', 'tomorrow 09:00', '18:30', or ISO timestamp) OR create/manage recurring Computer routines (`create_routine`, `list`, `toggle`, `delete`, `run_now`). Self-scheduled one-shot tasks wake up automatically in the same conversation thread!",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["schedule_once", "create_routine", "list", "toggle", "delete", "run_now"] },
+                            "name": { "type": "string", "description": "Short descriptive title" },
+                            "prompt": { "type": "string", "description": "Complete self-contained instructions to execute when triggered" },
+                            "when": { "type": "string", "description": "For schedule_once: '20m', '2h', 'tomorrow 09:00', '17:30', or ISO datetime" },
+                            "delay_secs": { "type": "integer", "description": "Alternative to `when` for schedule_once (minimum 15s)" },
+                            "schedule": { "type": "string", "description": "For create_routine: 'morning', 'weekdays', 'hourly', 'nightly', 'weekly', 'every_15m', or 5-field cron" },
+                            "mode": { "type": "string", "enum": ["virtual", "host", "keep"], "description": "Default 'virtual' (runs silently in background Xvfb without disturbing user's real screen)" },
+                            "macro_name": { "type": "string", "description": "Optional saved computer_macro name" },
+                            "notify": { "type": "boolean", "description": "Send desktop notification when finished or needing input (default true)" },
+                            "new_thread": { "type": "boolean", "description": "Start a brand-new session instead of continuing current thread context (default false)" },
+                            "id": { "type": "string", "description": "Routine ID for toggle / delete / run_now" },
+                            "enabled": { "type": "boolean", "description": "True/false for toggle" }
+                        }
+                    }
+                })]
+            }
+            ScheduleMode::Coding { .. } => {
+                if grant.page != "master" {
+                    return Vec::new();
+                }
+                vec![json!({
+                    "name": "schedule_task",
+                    "description": "Schedule a future one-shot coding run (`schedule_once`) or recurring project schedule (`create_routine`: hourly, nightly, weekdays, weekly, cron), or `list` / `toggle` / `delete` project schedules.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["schedule_once", "create_routine", "list", "toggle", "delete"] },
+                            "name": { "type": "string" },
+                            "prompt": { "type": "string" },
+                            "when": { "type": "string" },
+                            "delay_secs": { "type": "integer" },
+                            "schedule": { "type": "string" },
+                            "auto_approve": { "type": "boolean" },
+                            "max_cost_usd": { "type": "number" },
+                            "id": { "type": "string" },
+                            "enabled": { "type": "boolean" }
+                        }
+                    }
+                })]
+            }
+        }
+    }
+
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        let stripped = tm_dictionary::strip_dict_prefix(name);
+        let tool = stripped
+            .strip_prefix("mcp_taskmaster_")
+            .or_else(|| stripped.strip_prefix("taskmaster_"))
+            .unwrap_or(stripped);
+        match &self.mode {
+            ScheduleMode::Computer {
+                team,
+                project,
+                live,
+                records,
+                harness,
+                model,
+                session_id,
+                chain_depth,
+            } => {
+                if grant.page != "main" || tool != "computer_schedule" {
+                    return None;
+                }
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                if action == "run_now" {
+                    let Some(id) = args.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Some(mcp_err("`id` is required for run_now"));
+                    };
+                    return Some(
+                        match trigger_computer_routine(team, project, live, records, id).await {
+                            Ok((routine, sid)) => mcp_ok(
+                                &json!({
+                                    "ok": true,
+                                    "routine": routine,
+                                    "triggered_session_id": sid,
+                                })
+                                .to_string(),
+                            ),
+                            Err(err) => mcp_err(&format!("{err:#}")),
+                        },
+                    );
+                }
+                let args_c = args.clone();
+                let harness_c = harness.clone();
+                let model_c = model.clone();
+                let sid_c = session_id.clone();
+                let depth = *chain_depth;
+                let res = tokio::task::spawn_blocking(move || {
+                    handle_computer_schedule_sync(&action, &args_c, &harness_c, model_c, &sid_c, depth)
+                })
+                .await;
+                Some(match res {
+                    Ok(Ok(val)) => mcp_ok(&val.to_string()),
+                    Ok(Err(err)) => mcp_err(&format!("{err:#}")),
+                    Err(err) => mcp_err(&format!("schedule task panicked: {err}")),
+                })
+            }
+            ScheduleMode::Coding { project } => {
+                if grant.page != "master" || tool != "schedule_task" {
+                    return None;
+                }
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                let proj = project.clone();
+                let args_c = args.clone();
+                let res = tokio::task::spawn_blocking(move || handle_coding_schedule_sync(&proj, &action, &args_c))
+                    .await;
+                Some(match res {
+                    Ok(Ok(val)) => mcp_ok(&val.to_string()),
+                    Ok(Err(err)) => mcp_err(&format!("{err:#}")),
+                    Err(err) => mcp_err(&format!("schedule task panicked: {err}")),
+                })
+            }
+        }
+    }
+}
+
+fn handle_computer_schedule_sync(
+    action: &str,
+    args: &Value,
+    harness: &str,
+    model: Option<String>,
+    session_id: &str,
+    chain_depth: u32,
+) -> Result<Value> {
+    let now = local_clock_now();
+    match action {
+        "list" => {
+            let items = list_routines();
+            Ok(json!({
+                "ok": true,
+                "now_local": format_local_clock(&now),
+                "count": items.len(),
+                "routines": items,
+            }))
+        }
+        "schedule_once" | "create_routine" => {
+            let is_once = action == "schedule_once";
+            let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            let macro_name = args
+                .get("macro_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default();
+            let new_thread = args.get("new_thread").and_then(Value::as_bool).unwrap_or(false);
+            let comp_cfg = crate::computer_team::load_computer_settings();
+            if !comp_cfg.allow_self_scheduling {
+                bail!("Autonomous self-scheduling is turned off in Computer Settings.");
+            }
+            let mode = args
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or(&comp_cfg.default_routine_mode)
+                .to_string();
+            let notify = args
+                .get("notify")
+                .and_then(Value::as_bool)
+                .unwrap_or(comp_cfg.routine_notifications);
+            let (schedule, run_at_unix, run_at) = if is_once {
+                let when_raw = args.get("when").and_then(Value::as_str);
+                let delay_secs = args.get("delay_secs").and_then(Value::as_u64);
+                let (ts, label) = parse_future_when(when_raw, delay_secs, &now, MIN_AGENT_ONCE_DELAY_SECS)?;
+                (label, Some(ts), Some(crate::time::rfc3339(ts)))
+            } else {
+                let sched = args
+                    .get("schedule")
+                    .and_then(Value::as_str)
+                    .context("`schedule` cron or preset is required for create_routine")?
+                    .to_string();
+                (sched, None, None)
+            };
+            let item = ComputerRoutine {
+                id: args.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                name,
+                kind: if is_once { "once".into() } else { "cron".into() },
+                schedule,
+                run_at_unix,
+                run_at,
+                prompt,
+                macro_name,
+                mode,
+                harness: Some(harness.to_string()),
+                model,
+                parent_session_id: if is_once && !new_thread && !session_id.is_empty() {
+                    Some(session_id.to_string())
+                } else {
+                    None
+                },
+                chain_depth: if is_once { chain_depth.saturating_add(1) } else { 0 },
+                created_by: "agent".into(),
+                enabled: true,
+                notify,
+                ..Default::default()
+            };
+            let saved = upsert_routine(item)?;
+            Ok(json!({
+                "ok": true,
+                "now_local": format_local_clock(&now),
+                "routine": saved,
+            }))
+        }
+        "toggle" => {
+            let id = args.get("id").and_then(Value::as_str).map(str::trim).context("`id` is required")?;
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let updated = toggle_routine(id, enabled)?
+                .with_context(|| format!("routine `{id}` not found"))?;
+            Ok(json!({ "ok": true, "routine": updated }))
+        }
+        "delete" => {
+            let id = args.get("id").and_then(Value::as_str).map(str::trim).context("`id` is required")?;
+            let removed = remove_routine(id)?;
+            Ok(json!({ "ok": true, "removed": removed, "id": id }))
+        }
+        other => bail!("unknown computer_schedule action `{other}`"),
+    }
+}
+
+fn handle_coding_schedule_sync(project: &Path, action: &str, args: &Value) -> Result<Value> {
+    let now = local_clock_now();
+    match action {
+        "list" => {
+            let items = list(project);
+            Ok(json!({
+                "ok": true,
+                "now_local": format_local_clock(&now),
+                "schedules": items,
+            }))
+        }
+        "schedule_once" | "create_routine" => {
+            let is_once = action == "schedule_once";
+            let prompt = args.get("prompt").and_then(Value::as_str).context("`prompt` required")?.trim().to_string();
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| prompt.split_whitespace().take(6).collect::<Vec<_>>().join(" "));
+            let (schedule, run_at_unix, run_at) = if is_once {
+                let when_raw = args.get("when").and_then(Value::as_str);
+                let delay_secs = args.get("delay_secs").and_then(Value::as_u64);
+                let (ts, label) = parse_future_when(when_raw, delay_secs, &now, MIN_AGENT_ONCE_DELAY_SECS)?;
+                (label, Some(ts), Some(crate::time::rfc3339(ts)))
+            } else {
+                let s = args.get("schedule").and_then(Value::as_str).context("`schedule` required")?.to_string();
+                let norm = normalize_cron(&s)?;
+                if cron_max_per_hour(&norm) > 12 {
+                    bail!("Minimum recurring interval for autonomous schedules is every 5 minutes (`*/5 * * * *`)");
+                }
+                (norm, None, None)
+            };
+            let item = ScheduledRun {
+                id: args.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                name,
+                kind: if is_once { "once".into() } else { "cron".into() },
+                schedule,
+                run_at_unix,
+                run_at,
+                prompt,
+                enabled: true,
+                auto_approve: args.get("auto_approve").and_then(Value::as_bool).unwrap_or(false),
+                max_cost_usd: args.get("max_cost_usd").and_then(Value::as_f64),
+                ..Default::default()
+            };
+            let saved = upsert(project, item)?;
+            Ok(json!({ "ok": true, "schedule": saved }))
+        }
+        "toggle" => {
+            let id = args.get("id").and_then(Value::as_str).context("`id` required")?;
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let updated = toggle(project, id, enabled)?.with_context(|| format!("schedule `{id}` not found"))?;
+            Ok(json!({ "ok": true, "schedule": updated }))
+        }
+        "delete" => {
+            let id = args.get("id").and_then(Value::as_str).context("`id` required")?;
+            let removed = remove(project, id)?;
+            Ok(json!({ "ok": true, "removed": removed, "id": id }))
+        }
+        other => bail!("unknown schedule_task action `{other}`"),
+    }
+}
+
+fn mcp_ok(text: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn mcp_err(message: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn test_clock() -> WallClock {
+        // 2026-12-04 22:50 IST (+05:30) == 2026-12-04 17:20:00Z
+        let unix_secs = crate::time::parse_rfc3339("2026-12-04T17:20:00Z").unwrap();
+        WallClock::from_unix_offset(unix_secs, 5 * 3600 + 1800, "IST")
+    }
+
     #[test]
     fn cron_matching_and_schedule_crud_work() {
         assert_eq!(normalize_cron("nightly").unwrap(), "0 2 * * *");
+        assert_eq!(normalize_cron("weekdays").unwrap(), "0 9 * * 1-5");
+        assert_eq!(normalize_cron("every_15m").unwrap(), "*/15 * * * *");
         assert!(matches_cron("nightly", 0, 2, 15, 6, 3));
         assert!(!matches_cron("nightly", 1, 2, 15, 6, 3));
         assert!(matches_cron("*/15 9-17 * * 1-5", 30, 14, 1, 1, 3));
         assert!(!matches_cron("*/15 9-17 * * 1-5", 30, 14, 1, 1, 0));
+        assert!(matches_cron("0 9 * * 7", 0, 9, 6, 12, 0));
 
         let dir = std::env::temp_dir().join(format!("tm-sched-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -218,15 +1996,11 @@ mod tests {
         let saved = upsert(
             &dir,
             ScheduledRun {
-                id: String::new(),
                 name: "Nightly flaky sweep".into(),
                 schedule: "nightly".into(),
                 prompt: "Run the test suite and fix flaky tests.".into(),
-                enabled: true,
-                auto_approve: false,
                 max_cost_usd: Some(2.0),
-                last_run_at: None,
-                last_run_id: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -235,6 +2009,161 @@ mod tests {
         assert!(!toggled.enabled);
         assert!(remove(&dir, &saved.id).unwrap());
         assert!(list(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_relative_local_tomorrow_and_rfc3339_future_times() {
+        let now = test_clock();
+
+        let (ts_rel, _) = parse_future_when(Some("20m"), None, &now, 15).unwrap();
+        assert_eq!(ts_rel, now.unix_secs + 1200);
+
+        let (ts_hrs, _) = parse_future_when(Some("in 1.5h"), None, &now, 15).unwrap();
+        assert_eq!(ts_hrs, now.unix_secs + 5400);
+
+        // Bare 23:10 today is 20 minutes ahead in IST (+05:30).
+        let (ts_bare, _) = parse_future_when(Some("23:10"), None, &now, 15).unwrap();
+        assert_eq!(ts_bare, now.unix_secs + 1200);
+
+        // Bare 09:00 already passed today -> resolves tomorrow 09:00 IST (03:30 UTC).
+        let (ts_am, _) = parse_future_when(Some("9am"), None, &now, 15).unwrap();
+        assert_eq!(ts_am, crate::time::parse_rfc3339("2026-12-05T03:30:00Z").unwrap());
+
+        let (ts_tom, _) = parse_future_when(Some("tomorrow 14:30"), None, &now, 15).unwrap();
+        assert_eq!(ts_tom, crate::time::parse_rfc3339("2026-12-05T09:00:00Z").unwrap());
+
+        // Tight loops (<15s) are refused for autonomous agent self-scheduling.
+        assert!(parse_future_when(Some("5s"), None, &now, 15).is_err());
+
+        // Next cron timestamp for weekdays matches next morning at 09:00 local = Dec 7 (Monday) since Dec 4 is Friday night!
+        let next_wk = next_cron_unix("weekdays", &now).unwrap();
+        assert_eq!(next_wk, crate::time::parse_rfc3339("2026-12-07T03:30:00Z").unwrap());
+    }
+
+    #[test]
+    fn routine_claim_dedups_cron_minute_fires_once_once_and_respects_chain_depth() {
+        let now = test_clock();
+        let dir = std::env::temp_dir().join(format!("tm-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("routines.json");
+
+        // 1. Agent cron faster than 5m is rejected.
+        let fast = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Spam".into(),
+                kind: "cron".into(),
+                schedule: "* * * * *".into(),
+                prompt: "Loop".into(),
+                created_by: "agent".into(),
+                ..Default::default()
+            },
+            &now,
+        );
+        assert!(fast.is_err());
+
+        // 2. Agent self-scheduling exceeding chain depth is rejected.
+        let too_deep = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Too deep".into(),
+                kind: "once".into(),
+                schedule: "5m".into(),
+                prompt: "Follow up".into(),
+                created_by: "agent".into(),
+                chain_depth: MAX_SELF_SCHEDULE_DEPTH + 1,
+                ..Default::default()
+            },
+            &now,
+        );
+        assert!(too_deep.is_err());
+
+        // 3. Valid future one-shot + matching recurring routine.
+        let ts = now.unix_secs + 60;
+        let once = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Deploy check".into(),
+                kind: "once".into(),
+                schedule: crate::time::rfc3339(ts),
+                run_at_unix: Some(ts),
+                run_at: Some(crate::time::rfc3339(ts)),
+                prompt: "Check Vercel deploy status".into(),
+                created_by: "agent".into(),
+                parent_session_id: Some("comp-abcd".into()),
+                chain_depth: 1,
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+
+        let cron_r = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Every 10m check".into(),
+                kind: "cron".into(),
+                schedule: "*/10 * * * *".into(),
+                prompt: "Check notifications".into(),
+                created_by: "agent".into(),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+
+        // At T+0 (`min == 50`, `every_10m` matches `50`, `once` not yet due):
+        let active = HashMap::new();
+        let due_t0 = claim_due_routines_at(&rpath, &now, &active, false);
+        assert_eq!(due_t0.len(), 1);
+        assert_eq!(due_t0[0].id, cron_r.id);
+
+        // Same minute 15s later -> cron MUST NOT double-fire.
+        let now_same_min = WallClock::from_unix_offset(now.unix_secs + 15, now.offset_secs, &now.tz_abbr);
+        assert!(claim_due_routines_at(&rpath, &now_same_min, &active, false).is_empty());
+
+        // At T+60s -> one-shot fires once and disables itself.
+        let now_t60 = WallClock::from_unix_offset(ts, now.offset_secs, &now.tz_abbr);
+        let due_t60 = claim_due_routines_at(&rpath, &now_t60, &active, false);
+        assert_eq!(due_t60.len(), 1);
+        assert_eq!(due_t60[0].id, once.id);
+        let all_after = list_routines_at(&rpath, &now_t60);
+        let once_after = all_after.iter().find(|r| r.id == once.id).unwrap();
+        assert!(!once_after.enabled);
+        assert_eq!(once_after.run_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_tools_only_expose_to_coordinator_and_planner() {
+        let dir = std::env::temp_dir().join(format!("tm-sched-tools-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let coding = ScheduleTools::for_coding(dir.clone());
+        let master = Grant { run: "r1".into(), page: "master".into(), unit: String::new() };
+        let worker = Grant { run: "r1".into(), page: "worker".into(), unit: String::new() };
+        assert_eq!(coding.tools(&master).len(), 1);
+        assert_eq!(coding.tools(&master)[0]["name"], "schedule_task");
+        assert!(coding.tools(&worker).is_empty());
+
+        let mgr = Arc::new(ComputerTeamManager::new());
+        let live = Arc::new(Live::new(Arc::new(crate::store::FileStore::in_project(&dir))));
+        let comp = ScheduleTools::for_computer(
+            mgr,
+            dir.clone(),
+            live,
+            Records::files(&dir),
+            "claude".into(),
+            None,
+            "comp-1".into(),
+            0,
+        );
+        let main = Grant { run: "comp-1".into(), page: "main".into(), unit: String::new() };
+        assert_eq!(comp.tools(&main).len(), 1);
+        assert_eq!(comp.tools(&main)[0]["name"], "computer_schedule");
+        assert!(comp.tools(&worker).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

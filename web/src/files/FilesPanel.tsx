@@ -334,8 +334,8 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
                           patch={patch}
                           disableWorkerPool
                           options={{
-                            theme: { dark: "min-dark", light: "min-light" },
-                            themeType: p.theme,
+                            theme: { dark: "min-dark", light: "min-dark" },
+                            themeType: "dark",
                             diffStyle: "unified",
                             disableFileHeader: true,
                             overflow: "scroll",

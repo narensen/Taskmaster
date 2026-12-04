@@ -29,6 +29,7 @@ pub enum FlowAblationPolicy {
 struct CachedGraph {
     root: PathBuf,
     mtime: Option<SystemTime>,
+    last_fresh_check: Option<SystemTime>,
     nodes: Arc<Vec<tm_flow::Node>>,
     edges: Arc<Vec<tm_flow::Edge>>,
 }
@@ -89,13 +90,28 @@ impl FlowTools {
         if !root.join(tm_flow::FLOW_DIR).is_dir() {
             let _ = tm_flow::build(root);
         }
+        let should_probe = {
+            let guard = cache.read().unwrap();
+            guard.as_ref().is_none_or(|c| {
+                c.root != root
+                    || c.last_fresh_check
+                        .and_then(|t| t.elapsed().ok())
+                        .is_none_or(|d| d >= std::time::Duration::from_secs(1))
+            })
+        };
+        if should_probe {
+            let _ = tm_flow::ensure_fresh_fast(root);
+        }
         let cur_mtime = Self::sqlite_mtime(root);
         {
-            let guard = cache.read().unwrap();
-            if let Some(c) = guard.as_ref()
+            let mut guard = cache.write().unwrap();
+            if let Some(c) = guard.as_mut()
                 && c.root == root
                 && c.mtime == cur_mtime
             {
+                if should_probe {
+                    c.last_fresh_check = Some(SystemTime::now());
+                }
                 return Ok((c.nodes.clone(), c.edges.clone()));
             }
         }
@@ -106,6 +122,7 @@ impl FlowTools {
         *cache.write().unwrap() = Some(CachedGraph {
             root: root.to_path_buf(),
             mtime: updated_mtime,
+            last_fresh_check: Some(SystemTime::now()),
             nodes: nodes.clone(),
             edges: edges.clone(),
         });
@@ -191,7 +208,8 @@ impl FlowTools {
                         .unwrap_or(tm_flow::DEFAULT_SMART_CONTEXT_BUDGET);
                     let depth = args_owned["depth"].as_u64().map(|n| n as usize).unwrap_or(2);
                     let include_tests = args_owned["include_tests"].as_bool().unwrap_or(true);
-                    let (res, text) = tm_flow::smart_context_with_graph(
+                    let signatures_only = args_owned["signatures_only"].as_bool().unwrap_or(false);
+                    let (res, text) = tm_flow::smart_context_with_options(
                         &root,
                         &nodes,
                         &edges,
@@ -199,6 +217,7 @@ impl FlowTools {
                         budget,
                         depth,
                         include_tests,
+                        signatures_only,
                         &[],
                     )?;
                     Ok(tm_flow::QueryOutput {
@@ -265,6 +284,20 @@ impl FlowTools {
                         text,
                     })
                 }
+                "path" => {
+                    let from = args_owned["from"].as_str().unwrap_or("").trim();
+                    let to = args_owned["to"].as_str().unwrap_or("").trim();
+                    let depth = args_owned["depth"]
+                        .as_u64()
+                        .or_else(|| args_owned["k"].as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(5);
+                    let (chain, text) = tm_flow::trace_path_with_graph(&nodes, &edges, from, to, depth)?;
+                    Ok(tm_flow::QueryOutput {
+                        json: json!({ "from": from, "to": to, "nodes": chain }),
+                        text,
+                    })
+                }
                 _ => tm_flow::execute_op(&root, &op_for_task, &args_owned),
             }
         })
@@ -296,7 +329,7 @@ impl Extension for FlowTools {
         match self.schema_mode {
             FlowSchemaMode::Slim => vec![json!({
                 "name": "flow_query",
-                "description": "Query .flow code graph (locate|smart_context|search|find|node|neighbors|source|impact|taint|batch).",
+                "description": "Query .flow code graph (locate|smart_context|search|find|node|neighbors|source|impact|taint|path|batch).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -305,6 +338,9 @@ impl Extension for FlowTools {
                         "id": { "type": "string" },
                         "ids": { "type": "array", "items": { "type": "string" } },
                         "target": { "type": "string" },
+                        "from": { "type": "string" },
+                        "to": { "type": "string" },
+                        "signatures_only": { "type": "boolean" },
                         "budget": { "type": "integer" },
                         "limit": { "type": "integer" },
                         "queries": { "type": "array", "items": { "type": "object" } }
@@ -319,11 +355,14 @@ impl Extension for FlowTools {
                     "properties": {
                         "op": {
                             "type": "string",
-                            "enum": ["smart_context", "locate", "search", "find", "node", "neighbors", "source", "impact", "blast_radius", "taint", "batch"],
-                            "description": "Operation to run against .flow: 'locate' ranks repository files via field-weighted AST BM25F + whole-token file BM25; 'smart_context' returns token-budgeted focus source slices + 1-hop dependencies; 'search' returns top hybrid symbol hits; 'find' looks up symbol IDs by exact/prefix match; 'node' inspects one symbol; 'neighbors' traverses k-hop edges; 'source' reads exact span lines for id/ids; 'impact'/'blast_radius' traces reverse transitive callers and affected tests; 'taint' traces static source-to-sink chains; 'batch' executes multiple sub-ops in a single round-trip."
+                            "enum": ["smart_context", "locate", "search", "find", "node", "neighbors", "source", "impact", "blast_radius", "taint", "path", "batch"],
+                            "description": "Operation to run against .flow: 'locate' ranks repository files via field-weighted AST BM25F + whole-token file BM25; 'smart_context' returns token-budgeted focus source slices + 1-hop dependencies; 'search' returns top hybrid symbol hits; 'find' looks up symbol IDs by exact/prefix match; 'node' inspects one symbol; 'neighbors' traverses k-hop edges; 'source' reads exact span lines for id/ids; 'impact'/'blast_radius' traces reverse transitive callers and affected tests; 'taint' traces static source-to-sink chains; 'path' finds shortest call/import/endpoint path between two symbols; 'batch' executes multiple sub-ops in a single round-trip."
                         },
                         "query": { "type": "string", "description": "Natural-language issue description, stack-trace identifier, symbol name, or path pattern used by smart_context, locate, search, find, impact, or taint." },
                         "target": { "type": "string", "description": "Canonical node ID (e.g. py:pkg/mod.py#Class.method), symbol name, or relative file path targeted by impact, blast_radius, or taint analysis." },
+                        "from": { "type": "string", "description": "Source symbol/file query for op='path'." },
+                        "to": { "type": "string", "description": "Destination symbol/file query for op='path'." },
+                        "signatures_only": { "type": "boolean", "description": "When true in smart_context, emit concise signatures + spans instead of full bodies." },
                         "id": { "type": "string", "description": "Exact canonical .flow node ID used by node, neighbors, source, smart_context, or impact." },
                         "ids": { "type": "array", "items": { "type": "string" }, "description": "List of exact .flow node IDs to fetch atomically in one source call without full-file reads." },
                         "queries": { "type": "array", "items": { "type": "object" }, "description": "Array of sub-operation objects (each containing op and its parameters) to run sequentially in one batched MCP call." },

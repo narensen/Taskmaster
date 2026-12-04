@@ -566,6 +566,56 @@ export class SurfaceBuilder {
             });
           }
           break;
+        case "swarm_post":
+          if (e.message) {
+            call.items.push({ t: "life", text: `Swarm board: ${e.message}`, at: e.at });
+          }
+          break;
+        case "swarm_worker_start":
+          call.items.push({ t: "life", text: `Swarm spawned worker ${e.worker ?? ""}`, at: e.at });
+          break;
+        case "swarm_worker_done":
+          call.items.push({ t: "life", text: `Swarm worker ${e.worker ?? ""} ${e.ok === false ? "failed" : "finished"}`, at: e.at });
+          break;
+        case "structured_output":
+          call.items.push({ t: "life", text: "Submitted schema-validated structured output.", at: e.at });
+          break;
+        case "worktree_handoff":
+          call.items.push({ t: "life", text: `Switched worktree to branch ${e.branch ?? ""}`, at: e.at });
+          break;
+        case "thread_forked":
+          call.items.push({ t: "life", text: `Forked context snapshot ${e.fork_id ?? ""}`, at: e.at });
+          break;
+        case "thread_merged":
+          call.items.push({ t: "life", text: `Merged context ${e.fork_id ?? ""} back into run`, at: e.at });
+          break;
+        case "watch_pull_request":
+          call.items.push({ t: "life", text: `PR watch started${e.url ? `: ${e.url}` : ""}`, at: e.at });
+          break;
+        case "device_screenshot":
+          call.items.push({ t: "life", text: "Captured mobile simulator screenshot.", at: e.at });
+          break;
+        case "meet_joined":
+          call.items.push({ t: "life", text: `Joined meeting${e.url ? `: ${e.url}` : ""}`, at: e.at });
+          break;
+        case "meet_caption":
+          if (e.message) {
+            call.items.push({ t: "life", text: `Meeting captions: ${e.message}`, at: e.at });
+          }
+          break;
+        case "meet_spoke":
+          if (e.text) {
+            call.items.push({ t: "life", text: `Spoke in meeting: ${e.text}`, at: e.at });
+          }
+          break;
+        case "meet_chat":
+          if (e.message) {
+            call.items.push({ t: "life", text: `Sent meeting chat: ${e.message}`, at: e.at });
+          }
+          break;
+        case "meet_left":
+          call.items.push({ t: "life", text: "Left meeting call and saved transcript.", at: e.at });
+          break;
         case "stalled":
           call.items.push({ t: "life", text: `Stalled waiting on its model; fresh agent ${e.restart ?? 1} started.`, at: e.at });
           break;

@@ -78,6 +78,12 @@ pub fn detect_language(rel_path: &str) -> Option<Language> {
         "vue" => Some(Language::Fallback("vue")),
         "svelte" => Some(Language::Fallback("svelte")),
         "tf" => Some(Language::Fallback("terraform")),
+        "md" | "mdx" => Some(Language::Fallback("markdown")),
+        "css" | "scss" => Some(Language::Fallback("css")),
+        "json" => Some(Language::Fallback("json")),
+        "toml" => Some(Language::Fallback("toml")),
+        "yaml" | "yml" => Some(Language::Fallback("yaml")),
+        "html" | "htm" => Some(Language::Fallback("html")),
         _ => None,
     }
 }

@@ -1297,7 +1297,7 @@ export function RunView({ id }: { id: string }) {
                           type="button"
                           className="link small"
                           onClick={() => {
-                            void api.editNote(id, n.id, undefined, false).then(() => {
+                            void api.promoteNote(id, n.id).then(() => {
                               data.reloadNotes();
                               toast("Promoted to steer now");
                             });

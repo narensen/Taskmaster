@@ -120,7 +120,7 @@ export function CodeView({
     };
   }, [content, path]);
 
-  const virtual = useVirtualizer({ count: lines.length, getScrollElement: () => scroller.current, estimateSize: () => 20, overscan: 24 });
+  const virtual = useVirtualizer({ count: lines.length, getScrollElement: () => scroller.current, estimateSize: () => 22, overscan: 24 });
 
   useEffect(() => {
     if (line && line.n >= 1) virtual.scrollToIndex(Math.min(lines.length - 1, line.n - 1), { align: "center" });

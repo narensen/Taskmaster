@@ -4602,6 +4602,67 @@ mod http {
         assert_eq!(r1["schedule"]["id"], r2["schedule"]["id"]);
         let (_, listed_scheds) = client.get("/api/schedules").await;
         assert_eq!(listed_scheds["schedules"].as_array().unwrap().len(), 1);
+        assert!(listed_scheds["schedules"][0]["next_run_at"].is_string());
+
+        // 3b. Toggle & trigger one-shot project schedule cleanly via HTTP API
+        let sid = r1["schedule"]["id"].as_str().unwrap();
+        let (st_t, tog) = client.post(&format!("/api/schedules/{sid}/toggle"), json!({ "enabled": false })).await;
+        assert_eq!(st_t, 200, "{tog}");
+        assert_eq!(tog["schedule"]["enabled"], false);
+        let (st_o, once_sched) = client
+            .post(
+                "/api/schedules",
+                json!({ "name": "One-shot check", "kind": "once", "when": "20m", "prompt": "Verify checks" }),
+            )
+            .await;
+        assert_eq!(st_o, 200, "{once_sched}");
+        assert_eq!(once_sched["schedule"]["kind"], "once");
+        assert!(once_sched["schedule"]["run_at"].is_string());
+        let once_id = once_sched["schedule"]["id"].as_str().unwrap();
+        let _ = client.post(&format!("/api/schedules/{once_id}/remove"), json!({})).await;
+
+        // 3c. Computer routines & future self-scheduled tasks HTTP API
+        let (rt_st, rt_once) = client
+            .post(
+                "/api/computer/routines",
+                json!({
+                    "name": "Test future ping",
+                    "kind": "once",
+                    "when": "15m",
+                    "prompt": "Check browser notification",
+                    "mode": "virtual"
+                }),
+            )
+            .await;
+        assert_eq!(rt_st, 200, "{rt_once}");
+        let rt_id = rt_once["routine"]["id"].as_str().unwrap().to_string();
+        assert_eq!(rt_once["routine"]["kind"], "once");
+        assert!(rt_once["routine"]["next_run_at"].is_string());
+
+        let (rt_list_st, rt_list) = client.get("/api/computer/routines").await;
+        assert_eq!(rt_list_st, 200, "{rt_list}");
+        assert!(
+            rt_list["routines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"].as_str() == Some(rt_id.as_str()))
+        );
+        let (rt_tog_st, rt_tog) = client
+            .post(&format!("/api/computer/routines/{rt_id}/toggle"), json!({ "enabled": false }))
+            .await;
+        assert_eq!(rt_tog_st, 200, "{rt_tog}");
+        assert_eq!(rt_tog["routine"]["enabled"], false);
+        let (rt_rm_st, rt_rm) = client.post(&format!("/api/computer/routines/{rt_id}/remove"), json!({})).await;
+        assert_eq!(rt_rm_st, 200, "{rt_rm}");
+        assert_eq!(rt_rm["removed"], true);
+
+        let (cs_st, cs_body) = client.get("/api/computer/settings").await;
+        assert_eq!(cs_st, 200, "{cs_body}");
+        assert!(cs_body["settings"]["strict_verification"].is_boolean());
+        let (mac_st, mac_body) = client.get("/api/computer/macros").await;
+        assert_eq!(mac_st, 200, "{mac_body}");
+        assert!(mac_body["macros"].is_array());
 
         // 4. Remote runners & environments never leak tokens in API JSON
         let (r_status, runner) = client

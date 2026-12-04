@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -30,8 +30,16 @@ struct MeetSessionState {
     captions_seen: Vec<String>,
     chats_seen: HashSet<String>,
     transcript: Vec<String>,
+    transcript_path: Option<PathBuf>,
     recorder: Option<Child>,
     recording_wav: Option<PathBuf>,
+    watcher: Option<tokio::task::AbortHandle>,
+}
+
+static SHARED_MEET_STATE: OnceLock<Mutex<MeetSessionState>> = OnceLock::new();
+
+fn shared_meet_state() -> &'static Mutex<MeetSessionState> {
+    SHARED_MEET_STATE.get_or_init(|| Mutex::new(MeetSessionState::default()))
 }
 
 /// MCP extension giving Taskmaster agents end-to-end Google Meet / Jitsi / Zoom web call tools.
@@ -39,26 +47,11 @@ pub struct MeetTools {
     cdp: Arc<BrowserCdpTools>,
     live: Arc<Live>,
     root: PathBuf,
-    state: Mutex<MeetSessionState>,
-}
-
-impl Drop for MeetTools {
-    fn drop(&mut self) {
-        if let Some(mut rec) = self.state.lock().unwrap().recorder.take() {
-            let _ = rec.kill();
-            let _ = rec.wait();
-        }
-    }
 }
 
 impl MeetTools {
     pub fn new(cdp: Arc<BrowserCdpTools>, live: Arc<Live>, root: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            cdp,
-            live,
-            root,
-            state: Mutex::new(MeetSessionState::default()),
-        })
+        Arc::new(Self { cdp, live, root })
     }
 
     async fn handle_join(&self, grant: &Grant, args: &Value) -> Value {
@@ -78,6 +71,12 @@ impl MeetTools {
         let mute_mic = args.get("mute_mic").and_then(Value::as_bool).unwrap_or(false);
         let enable_captions = args.get("captions").and_then(Value::as_bool).unwrap_or(true);
         let record_audio = args.get("record_audio").and_then(Value::as_bool).unwrap_or(true);
+        let display_name = args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Taskmaster Notetaker");
 
         let audio = tokio::task::spawn_blocking(virtual_desktop::ensure_virtual_audio)
             .await
@@ -95,20 +94,23 @@ impl MeetTools {
             return mcp_err(&format!("failed to open meeting URL in Virtual Chrome: {err:#}"));
         }
 
-        // Wait briefly for pre-join React/Meet controls to hydrate, then configure devices & click Join.
+        // Wait briefly for pre-join React/Meet/Jitsi controls to hydrate, then fill guest name, configure devices, and click Join.
         let mut join_info = Value::Null;
         for attempt in 0..8 {
-            tokio::time::sleep(Duration::from_millis(if attempt == 0 { 900 } else { 700 })).await;
-            let js = build_join_js(want_camera, mute_mic, audio.active, enable_captions);
+            tokio::time::sleep(Duration::from_millis(if attempt == 0 { 700 } else { 550 })).await;
+            let js = build_join_js(want_camera, mute_mic, audio.active, enable_captions, display_name);
             match self.cdp.eval_active_json(&js).await {
                 Ok(v) => {
                     join_info = v.clone();
+                    if v["blockedReason"].as_str().is_some_and(|s| !s.is_empty()) {
+                        break;
+                    }
                     let clicked = v["clickedJoin"].as_bool().unwrap_or(false);
                     let in_call = v["inCall"].as_bool().unwrap_or(false);
                     if in_call || clicked {
                         if clicked && !in_call {
-                            tokio::time::sleep(Duration::from_millis(2200)).await;
-                            let check = build_join_js(want_camera, mute_mic, audio.active, enable_captions);
+                            tokio::time::sleep(Duration::from_millis(2000)).await;
+                            let check = build_join_js(want_camera, mute_mic, audio.active, enable_captions, display_name);
                             if let Ok(v2) = self.cdp.eval_active_json(&check).await {
                                 join_info = v2;
                             }
@@ -131,15 +133,106 @@ impl MeetTools {
             None
         };
 
+        let transcript_file = if !cfg!(test) {
+            let dir = meetings_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let stem = crate::secret::random_hex(4).unwrap_or_else(|_| "notes".into());
+            let p = dir.join(format!("meet-{stem}.md"));
+            let header = format!("# Meeting Transcript\n\nURL: {url}\nStarted: {}\n\n", crate::time::rfc3339_now());
+            let _ = std::fs::write(&p, header);
+            Some(p)
+        } else {
+            None
+        };
+
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = shared_meet_state().lock().unwrap();
+            if let Some(old_watch) = st.watcher.take() {
+                old_watch.abort();
+            }
             st.active_url = Some(url.clone());
             st.in_call = in_call;
             st.captions_seen.clear();
             st.chats_seen.clear();
+            st.transcript.clear();
             st.transcript.push(format!("## Meeting joined: {url}"));
+            st.transcript_path = transcript_file.clone();
             if let Some(ref p) = wav_path {
                 st.recording_wav = Some(p.clone());
+            }
+            if !cfg!(test) {
+                let cdp_watch = Arc::clone(&self.cdp);
+                let live_watch = Arc::clone(&self.live);
+                let run_watch = grant.run.clone();
+                let tag_watch = WebRole::agent_tag(grant);
+                let handle = tokio::spawn(async move {
+                    let mut idle_ended_ticks = 0u32;
+                    for _ in 0..3600 {
+                        tokio::time::sleep(Duration::from_millis(1800)).await;
+                        let Ok(scrape) = cdp_watch.eval_active_json(JS_SCRAPE_CALL).await else {
+                            idle_ended_ticks += 1;
+                            if idle_ended_ticks > 15 {
+                                break;
+                            }
+                            continue;
+                        };
+                        let still_in = scrape["inCall"].as_bool().unwrap_or(false);
+                        let status = scrape["status"].as_str().unwrap_or("unknown");
+                        let raw_caps: Vec<String> = scrape["captions"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default();
+                        let raw_chats: Vec<String> = scrape["chats"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default();
+
+                        let mut appended_lines = Vec::new();
+                        {
+                            let mut s = shared_meet_state().lock().unwrap();
+                            s.in_call = still_in;
+                            let d_cap = merge_caption_delta(&mut s.captions_seen, &raw_caps);
+                            for l in &d_cap {
+                                s.transcript.push(l.clone());
+                                appended_lines.push(l.clone());
+                            }
+                            for c in &raw_chats {
+                                if s.chats_seen.insert(c.clone()) {
+                                    let line = format!("[Chat] {c}");
+                                    s.transcript.push(line.clone());
+                                    appended_lines.push(line);
+                                }
+                            }
+                            if !appended_lines.is_empty()
+                                && let Some(ref path) = s.transcript_path
+                            {
+                                use std::io::Write as _;
+                                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                    for l in &appended_lines {
+                                        let _ = writeln!(f, "- {l}");
+                                    }
+                                }
+                            }
+                        }
+                        if !appended_lines.is_empty() {
+                            live_watch.push(
+                                &run_watch,
+                                &tag_watch,
+                                "meet_caption",
+                                json!({ "lines": appended_lines, "message": appended_lines.join(" | ").chars().take(240).collect::<String>() }),
+                            );
+                        }
+                        if status == "ended" && !still_in {
+                            idle_ended_ticks += 1;
+                            if idle_ended_ticks >= 3 {
+                                break;
+                            }
+                        } else {
+                            idle_ended_ticks = 0;
+                        }
+                    }
+                });
+                st.watcher = Some(handle.abort_handle());
             }
         }
 
@@ -152,6 +245,7 @@ impl MeetTools {
                 "in_call": in_call,
                 "audio_active": audio.active,
                 "recording_wav": wav_path,
+                "transcript_path": transcript_file,
             }),
         );
 
@@ -162,6 +256,7 @@ impl MeetTools {
                 "in_call": in_call,
                 "virtual_audio": audio,
                 "recording_wav": wav_path,
+                "transcript_path": transcript_file,
                 "dom_state": join_info,
             })
             .to_string(),
@@ -188,7 +283,7 @@ impl MeetTools {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = shared_meet_state().lock().unwrap();
         if let Some(mut old) = st.recorder.replace(child) {
             let _ = old.kill();
             let _ = old.wait();
@@ -210,25 +305,29 @@ impl MeetTools {
             None
         };
 
-        let scrape = match self.cdp.eval_active_json(JS_SCRAPE_CALL).await {
-            Ok(v) => v,
-            Err(err) => return mcp_err(&format!("failed inspecting meeting tab: {err:#}")),
-        };
-
-        let in_call = scrape["inCall"].as_bool().unwrap_or(false);
-        let status_label = scrape["status"].as_str().unwrap_or("unknown").to_string();
-        let raw_captions: Vec<String> = scrape["captions"]
-            .as_array()
+        let scrape = self.cdp.eval_active_json(JS_SCRAPE_CALL).await.ok();
+        let in_call = scrape.as_ref().and_then(|s| s["inCall"].as_bool()).unwrap_or(false);
+        let status_label = scrape
+            .as_ref()
+            .and_then(|s| s["status"].as_str())
+            .unwrap_or("tab_unavailable")
+            .to_string();
+        let raw_captions: Vec<String> = scrape
+            .as_ref()
+            .and_then(|s| s["captions"].as_array())
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        let raw_chats: Vec<String> = scrape["chats"]
-            .as_array()
+        let raw_chats: Vec<String> = scrape
+            .as_ref()
+            .and_then(|s| s["chats"].as_array())
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
 
-        let (new_captions, new_chats, recent_transcript) = {
-            let mut st = self.state.lock().unwrap();
-            st.in_call = in_call;
+        let (new_captions, new_chats, full_transcript, transcript_path, wav_path) = {
+            let mut st = shared_meet_state().lock().unwrap();
+            if scrape.is_some() {
+                st.in_call = in_call;
+            }
             let delta_cap = merge_caption_delta(&mut st.captions_seen, &raw_captions);
             for line in &delta_cap {
                 st.transcript.push(line.clone());
@@ -243,8 +342,29 @@ impl MeetTools {
             if let Some(ref audio_tx) = audio_transcript {
                 st.transcript.push(format!("[Audio] {audio_tx}"));
             }
-            let tail_start = st.transcript.len().saturating_sub(20);
-            (delta_cap, delta_chat, st.transcript[tail_start..].to_vec())
+            if (!delta_cap.is_empty() || !delta_chat.is_empty() || audio_transcript.is_some())
+                && let Some(ref path) = st.transcript_path
+            {
+                use std::io::Write as _;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    for l in &delta_cap {
+                        let _ = writeln!(f, "- {l}");
+                    }
+                    for c in &delta_chat {
+                        let _ = writeln!(f, "- [Chat] {c}");
+                    }
+                    if let Some(ref a) = audio_transcript {
+                        let _ = writeln!(f, "- [Audio] {a}");
+                    }
+                }
+            }
+            (
+                delta_cap,
+                delta_chat,
+                st.transcript.clone(),
+                st.transcript_path.clone(),
+                st.recording_wav.clone(),
+            )
         };
 
         if !new_captions.is_empty() || audio_transcript.is_some() {
@@ -272,7 +392,9 @@ impl MeetTools {
                 "new_captions": new_captions,
                 "new_chats": new_chats,
                 "audio_transcript": audio_transcript,
-                "recent_transcript": recent_transcript,
+                "full_transcript": full_transcript,
+                "transcript_path": transcript_path,
+                "recording_wav": wav_path,
             })
             .to_string(),
         )
@@ -345,7 +467,7 @@ impl MeetTools {
 
         match play_res {
             Ok(o) if o.status.success() => {
-                self.state
+                shared_meet_state()
                     .lock()
                     .unwrap()
                     .transcript
@@ -382,7 +504,7 @@ impl MeetTools {
         if let Err(err) = self.cdp.fill_and_enter_selector(selector, msg).await {
             return mcp_err(&format!("failed sending meeting chat message: {err:#}"));
         }
-        self.state
+        shared_meet_state()
             .lock()
             .unwrap()
             .transcript
@@ -400,14 +522,17 @@ impl MeetTools {
         let save = args.get("save_transcript").and_then(Value::as_bool).unwrap_or(true);
         let _ = self.cdp.eval_active_json(JS_LEAVE_CALL).await;
 
-        let (wav_path, lines) = {
-            let mut st = self.state.lock().unwrap();
+        let (wav_path, lines, existing_path) = {
+            let mut st = shared_meet_state().lock().unwrap();
             st.in_call = false;
+            if let Some(w) = st.watcher.take() {
+                w.abort();
+            }
             if let Some(mut rec) = st.recorder.take() {
                 let _ = rec.kill();
                 let _ = rec.wait();
             }
-            (st.recording_wav.take(), st.transcript.clone())
+            (st.recording_wav.take(), st.transcript.clone(), st.transcript_path.take())
         };
 
         tokio::task::spawn_blocking(virtual_desktop::stop_virtual_audio)
@@ -415,12 +540,14 @@ impl MeetTools {
             .ok();
 
         let transcript_path = if save && !cfg!(test) && !lines.is_empty() {
-            let dir = meetings_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let stem = crate::secret::random_hex(4).unwrap_or_else(|_| "notes".into());
-            let path = dir.join(format!("meet-{stem}.md"));
+            let path = existing_path.unwrap_or_else(|| {
+                let dir = meetings_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let stem = crate::secret::random_hex(4).unwrap_or_else(|_| "notes".into());
+                dir.join(format!("meet-{stem}.md"))
+            });
             let body = format!(
-                "# Meeting Transcript\n\nRecorded at {}\n\n{}\n",
+                "# Meeting Transcript\n\nSaved at {}\n\n{}\n",
                 crate::time::rfc3339_now(),
                 lines.join("\n")
             );
@@ -679,53 +806,80 @@ fn pcm_has_speech(wav: &[u8]) -> bool {
     (sum_sq / count as f64).sqrt() > 140.0
 }
 
-fn build_join_js(camera: bool, mute_mic: bool, has_audio: bool, captions: bool) -> String {
+fn build_join_js(camera: bool, mute_mic: bool, has_audio: bool, captions: bool, display_name: &str) -> String {
+    let name_json = serde_json::to_string(display_name).unwrap_or_else(|_| "\"Taskmaster Notetaker\"".into());
     format!(
         r#"(() => {{
   const wantCam = {camera};
   const wantMute = {mute_mic};
   const hasAudio = {has_audio};
   const wantCaptions = {captions};
-  const vis = (el) => el && el.offsetParent !== null && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
-  const btns = [...document.querySelectorAll('button, [role="button"]')].filter(vis);
-  const textOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim();
+  const displayName = {name_json};
+  const vis = (el) => {{
+    if (!el || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1;
+  }};
+  const btns = [...document.querySelectorAll('button, [role="button"], [data-testid^="prejoin."]')].filter(vis);
+  const textOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).replace(/\s+/g, ' ').trim();
+
+  // Fill display name input on guest pre-join screens (Jitsi / Google Meet).
+  const nameInput = document.querySelector('input[data-testid="prejoin.inputName"], input[placeholder*="name" i], input[aria-label*="Your name" i], input[autocomplete="name"]');
+  if (nameInput && vis(nameInput) && !nameInput.value.trim()) {{
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    if (setter) setter.call(nameInput, displayName);
+    else nameInput.value = displayName;
+    nameInput.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    nameInput.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  }}
 
   // Dismiss helper overlays when needed.
   if (!hasAudio) {{
-    const cont = btns.find(b => /continue without/i.test(textOf(b)));
+    const cont = btns.find(b => /continue without|join without audio/i.test(textOf(b)));
     if (cont) cont.click();
   }}
-  const gotIt = btns.find(b => /^(got it|dismiss)$/i.test(textOf(b)));
+  const gotIt = btns.find(b => /^(got it|dismiss|ok)$/i.test(textOf(b)));
   if (gotIt) gotIt.click();
 
   // Configure camera & microphone toggles cleanly.
-  const camBtn = btns.find(b => /camera/i.test(textOf(b)) && !/settings/i.test(textOf(b)));
+  const camBtn = btns.find(b => /camera|video/i.test(textOf(b)) && !/settings/i.test(textOf(b)));
   if (camBtn) {{
-    const isOff = camBtn.getAttribute('data-is-muted') === 'true' || /turn on camera/i.test(textOf(camBtn));
+    const isOff = camBtn.getAttribute('data-is-muted') === 'true' || /turn on camera|start camera|unmute video/i.test(textOf(camBtn));
     if (!wantCam && !isOff) camBtn.click();
     if (wantCam && isOff) camBtn.click();
   }}
-  const micBtn = btns.find(b => /microphone|\bmic\b/i.test(textOf(b)) && !/settings/i.test(textOf(b)));
+  const micBtn = btns.find(b => /microphone|\bmic\b|audio/i.test(textOf(b)) && !/settings|speaker|without audio/i.test(textOf(b)));
   if (micBtn) {{
-    const isOff = micBtn.getAttribute('data-is-muted') === 'true' || /turn on microphone/i.test(textOf(micBtn));
+    const isOff = micBtn.getAttribute('data-is-muted') === 'true' || /turn on microphone|unmute/i.test(textOf(micBtn));
     if (wantMute && !isOff) micBtn.click();
     if (!wantMute && isOff) micBtn.click();
   }}
 
-  const joinBtn = btns.find(b => /^(join now|ask to join|switch here|join meeting|join call|join)$/i.test((b.innerText || '').trim()) || /join now|ask to join|join meeting/i.test(textOf(b)));
+  const joinBtn = document.querySelector('[data-testid="prejoin.joinMeeting"], [jsname="Qx7uuf"]') ||
+    btns.find(b => /^(join now|ask to join|switch here|join meeting|join call|join)$/i.test(textOf(b)) || /join now|ask to join|join meeting/i.test(textOf(b)));
   let clickedJoin = false;
-  if (joinBtn) {{
+  if (joinBtn && vis(joinBtn)) {{
     joinBtn.click();
     clickedJoin = true;
   }}
 
-  const leaveBtn = btns.find(b => /leave call|hang up|end call/i.test(textOf(b)));
-  const inCall = Boolean(leaveBtn);
+  const leaveBtn = btns.find(b => /leave call|leave meeting|hang up|end call/i.test(textOf(b))) ||
+    document.querySelector('[data-testid*="hangup" i], [aria-label*="Leave" i]');
+  const inCall = Boolean(leaveBtn && vis(leaveBtn));
 
   if (inCall && wantCaptions) {{
-    const capBtn = btns.find(b => /turn on captions|show captions/i.test(textOf(b)));
+    const capBtn = btns.find(b => /turn on captions|show captions|toggle subtitles|closed captions/i.test(textOf(b)));
     if (capBtn) capBtn.click();
   }}
+
+  const bodyTxt = (document.body && document.body.innerText) || '';
+  const blockedReason = /you can't join this video call|no one can join a meeting unless invited/i.test(bodyTxt)
+    ? 'Meeting host blocked uninvited guests (sign Virtual Chrome into an invited Google account).'
+    : /waiting for a host|log-in.*moderator/i.test(bodyTxt)
+      ? 'Meeting host room requires moderator login (prefer https://meet.ffmuc.net/... for open guest rooms).'
+      : '';
 
   return {{
     url: location.href,
@@ -734,47 +888,46 @@ fn build_join_js(camera: bool, mute_mic: bool, has_audio: bool, captions: bool) 
     clickedJoin,
     hasCamBtn: Boolean(camBtn),
     hasMicBtn: Boolean(micBtn),
-    waitingRoom: /asking to be let in|waiting for the host/i.test((document.body && document.body.innerText) || '')
+    waitingRoom: /asking to be let in|waiting for the host|lobby/i.test(bodyTxt),
+    blockedReason,
+    visibleButtons: (!inCall && !clickedJoin) ? btns.slice(0, 12).map(textOf).filter(Boolean) : []
   }};
 }})()"#
     )
 }
 
 const JS_SCRAPE_CALL: &str = r#"(() => {
-  const btns = [...document.querySelectorAll('button, [role="button"]')];
-  const textOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).trim();
-  const inCall = btns.some(b => /leave call|hang up|end call/i.test(textOf(b)));
+  const btns = [...document.querySelectorAll('button, [role="button"], [data-testid*="hangup" i]')];
+  const textOf = (el) => ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).replace(/\s+/g, ' ').trim();
+  const inCall = btns.some(b => /leave call|leave meeting|hang up|end call/i.test(textOf(b)) || (b.getAttribute('data-testid') || '').toLowerCase().includes('hangup'));
   const bodyTxt = (document.body && document.body.innerText) || '';
   const status = inCall
     ? 'in_call'
-    : /you left the meeting|returning to home screen/i.test(bodyTxt)
-      ? 'ended'
-      : /asking to be let in|waiting for the host/i.test(bodyTxt)
-        ? 'waiting_room'
-        : 'pre_join';
+    : /connection lost|trying to reconnect/i.test(bodyTxt)
+      ? 'disconnected'
+      : /you left the meeting|returning to home screen/i.test(bodyTxt)
+        ? 'ended'
+        : /asking to be let in|waiting for the host|lobby/i.test(bodyTxt)
+          ? 'waiting_room'
+          : 'pre_join';
 
+  const uiNoise = /connection lost|trying to reconnect|you left the meeting|return to home|no one can join|turn on microphone|turn off camera|you are muted|waiting for the host/i;
   const captions = [];
-  // Google Meet caption containers
-  for (const row of document.querySelectorAll('[jsname="YSxPC"], .a4cQT .nMcdL, [class*="caption"]')) {
+  for (const row of document.querySelectorAll('[jsname="YSxPC"], [jsname="tgaKEf"], .a4cQT .nMcdL, [data-testid*="caption" i], .caption-window, [class*="caption-container" i]')) {
     const spk = (row.querySelector('.KcIKyf, [jsname="r4nke"], .author')?.innerText || '').trim();
     const txt = (row.querySelector('.iTTPOb, .bh44bd, .VbkSUe, span')?.innerText || row.innerText || '').trim();
-    if (txt) captions.push(spk && !txt.startsWith(spk) ? `${spk}: ${txt}` : txt);
-  }
-  if (!captions.length) {
-    for (const el of document.querySelectorAll('[aria-live="polite"], [aria-live="assertive"]')) {
-      const t = (el.innerText || '').trim();
-      if (t && t.length > 1 && t.length < 400 && !/microphone|camera|captions/i.test(t)) captions.push(t);
-    }
+    const combined = spk && !txt.startsWith(spk) ? `${spk}: ${txt}` : txt;
+    if (combined && !uiNoise.test(combined)) captions.push(combined);
   }
 
   const chats = [];
-  for (const m of document.querySelectorAll('[jsname="dTKtvb"], .GDhqjd, [data-message-text]')) {
+  for (const m of document.querySelectorAll('[jsname="dTKtvb"], .GDhqjd, [data-message-text], [data-testid="chat-message"]')) {
     const who = (m.querySelector('.YTbUzc, .author')?.innerText || 'Participant').trim();
     const txt = (m.getAttribute('data-message-text') || m.querySelector('.oIy2qc, .message-body')?.innerText || m.innerText || '').trim();
-    if (txt) chats.push(`${who}: ${txt}`);
+    if (txt && !uiNoise.test(txt)) chats.push(`${who}: ${txt}`);
   }
 
-  return { status, inCall, captions: captions.slice(-15), chats: chats.slice(-15) };
+  return { status, inCall, captions: captions.slice(-20), chats: chats.slice(-20) };
 })()"#;
 
 const JS_ENSURE_MIC_UNMUTED: &str = r#"(() => {
@@ -825,12 +978,13 @@ impl Extension for MeetTools {
         vec![
             json!({
                 "name": "meet_join",
-                "description": "Join a live Google Meet, Jitsi, or Zoom web meeting in Virtual Chrome with isolated PipeWire virtual mic/speaker audio, optional camera, auto-enabled captions, and call recording.",
+                "description": "Join a live Google Meet, Jitsi (use https://meet.ffmuc.net/<room> to create open zero-login rooms), or Zoom web meeting in Virtual Chrome with isolated PipeWire virtual mic/speaker audio, auto-enabled captions, and continuous background transcript logging.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["url"],
                     "properties": {
-                        "url": { "type": "string", "description": "Meeting URL (e.g. https://meet.google.com/xxx-yyyy-zzz)" },
+                        "url": { "type": "string", "description": "Meeting URL (e.g. https://meet.google.com/xxx-yyyy-zzz or https://meet.ffmuc.net/RoomName)" },
+                        "name": { "type": "string", "description": "Guest display name if prompted (default 'Taskmaster Notetaker')" },
                         "camera": { "type": "boolean", "description": "Enable camera (default false)" },
                         "mute_mic": { "type": "boolean", "description": "Join with mic muted (default false)" },
                         "captions": { "type": "boolean", "description": "Auto-enable live captions (default true)" },

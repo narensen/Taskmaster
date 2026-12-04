@@ -1207,7 +1207,7 @@ impl ComputerTeamManager {
                • `computer_clipboard_history(action='read'|'write'|'history'|'sync', text?, direction?)`: scrubbed recent clipboard entries + instant Host <-> Virtual desktop clipboard sync.\n\
                • `computer_system(action='status'|'mute'|'notify', muted?, title?, body?)`: live RAM, disk, audio sink, Wayland/CDP state, mute toggle, and desktop notifications.\n\
               - **Live Video/Audio Meetings (`meet_*` tools — USE THESE whenever asked to join a Google Meet, Jitsi, or Zoom web call!):**\n\
-                • `meet_join(url, camera?, mute_mic?, captions?, record_audio?)`: boots isolated PipeWire virtual mic/speaker audio, opens the meeting in Virtual Chrome without leaking call sound to host speakers, turns camera off by default, joins, turns on live captions, and starts recording.\n\
+                • `meet_join(url, name?, camera?, mute_mic?, captions?, record_audio?)`: boots isolated PipeWire virtual mic/speaker audio, opens the meeting in Virtual Chrome without leaking call sound to host speakers, fills guest display name if needed, joins, enables live captions, and starts continuous background transcript capture + WAV recording. When asked to CREATE an instant open room, use `https://meet.ffmuc.net/Taskmaster-...` (zero moderator login required) instead of `meet.jit.si`.\n\
                 • `meet_listen(wait_secs?, transcribe_audio?)`: gathers newly spoken captions, chat messages, call status, and optional raw audio STT.\n\
                 • `meet_speak(text, voice?, unmute?, remute?)`: speaks directly into the call via the virtual PipeWire microphone.\n\
                 • `meet_chat(action='send'|'read', message?)`: sends or reads messages in the in-call chat drawer.\n\

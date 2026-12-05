@@ -1074,6 +1074,7 @@ impl ComputerTeamManager {
             computer_tools,
             browser_cdp_tools,
             meet_tools,
+            crate::user_memory::UserMemoryTools::global(),
             computer_access_tools,
             doc_tools,
             schedule_tools,
@@ -1188,9 +1189,10 @@ impl ComputerTeamManager {
         };
         let max_specs = comp_settings.max_specialists;
         let skills_catalog = crate::skills::prompt_catalog(&project);
+        let user_memory_block = crate::user_memory::UserMemoryStore::global().render_prompt_block(16);
         let brief = format!(
             "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
-             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}\n\n\
+             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}{user_memory_block}\n\n\
              Available tools:\n\
              - **Document & Presentation Studio (USE THESE FOR ALL PPTX / DOCX / XLSX / PDF WORK — NEVER click LibreOffice GUI to make decks/docs/sheets!):**\n\
                • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: **PREFERRED FOR ORIGINAL, HIGH-CRAFT DECKS & DOCS!** Runs your custom Python script in Taskmaster's pre-installed `doc-venv` (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`; shared helper `from tm_theme import THEMES, resolve_theme, blend_hex`; fonts installed: `Lato`, `Liberation Serif`, `DejaVu Sans`) writing to `os.environ['OUTPUT_PATH']` (and reading optional `os.environ['SOURCE_PATH']` for uploaded templates) using ONE unified theme & color palette across EVERY slide! Automatically renders every slide/page via LibreOffice, displays an interactive slide/page preview + download card inline to the user, and returns a visual contact sheet so you can critique & polish your design!\n\
@@ -3286,6 +3288,7 @@ mod tests {
             ComputerTools::new(true, live.clone()),
             Arc::clone(&cdp) as Arc<dyn Extension>,
             crate::meet::MeetTools::new(Arc::clone(&cdp), Arc::clone(&live), dir.clone()),
+            crate::user_memory::UserMemoryTools::global(),
             crate::computer_access::ComputerAccessTools::new(true, Arc::clone(&cdp)),
             DocTools::new(None),
             team_tools,

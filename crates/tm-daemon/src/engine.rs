@@ -847,6 +847,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     extensions.push(dev_tools.clone());
     extensions.push(agent_tools.clone());
     extensions.push(swarm_tools.clone());
+    extensions.push(crate::user_memory::UserMemoryTools::global());
     extensions.push(computer_tools);
     if computer_enabled {
         extensions.push(browser_cdp_tools);
@@ -7604,6 +7605,10 @@ impl Driver {
             if !catalog_block.is_empty() {
                 brief.push_str(&catalog_block);
             }
+        }
+        let user_memory_block = crate::user_memory::UserMemoryStore::global().render_prompt_block(12);
+        if !user_memory_block.is_empty() {
+            brief.push_str(&user_memory_block);
         }
         if !page.cites.is_empty() {
             // Each lookup is another model turn; the entries are already here.

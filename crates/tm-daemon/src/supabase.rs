@@ -51,6 +51,8 @@ const REQUIRED_TABLES: &[&str] = &[
     "tm_computer_state",
     "tm_interactions",
     "tm_commands",
+    "tm_user_memories",
+    "tm_cloud_state",
 ];
 
 /// Non-secret Supabase configuration saved locally on disk.
@@ -174,6 +176,9 @@ struct SnapshotPayload {
     run_ids: Vec<String>,
     computer_row: Value,
     interactions: Vec<Value>,
+    memory_rows: Vec<Value>,
+    memory_ids: Vec<String>,
+    cloud_state_rows: Vec<Value>,
     screen_upload: Option<(String, String, Vec<u8>)>,
     has_active_work: bool,
 }
@@ -200,6 +205,13 @@ pub struct SupabaseBridge {
     last_screen_hash: Mutex<Option<String>>,
     sync_lock: AsyncMutex<()>,
     wake: Notify,
+}
+
+impl SupabaseBridge {
+    /// Wake the background sync loop immediately after a state mutation.
+    pub fn wake_sync(&self) {
+        self.wake.notify_one();
+    }
 }
 
 /// Default config path (`~/.taskmaster/supabase.json`) when running `tm-daemon serve`.
@@ -641,6 +653,17 @@ impl SupabaseBridge {
             .await;
         }
 
+        // 2.5 Pull any remote personal user memories saved from paired devices before pushing
+        let mem_client = client.clone();
+        let mid_mem = cfg.machine_id.clone();
+        if let Ok(remote_mems) =
+            tokio::task::spawn_blocking(move || mem_client.fetch_user_memories(&mid_mem))
+                .await
+                .unwrap_or(Ok(Vec::new()))
+        {
+            crate::user_memory::UserMemoryStore::global().merge_remote(remote_mems);
+        }
+
         // 3. Collect local daemon state & push to Supabase
         let prev_hash = self.last_screen_hash.lock().unwrap().clone();
         let snap = collect_snapshot(app, &cfg, prev_hash.as_deref()).await;
@@ -1006,6 +1029,32 @@ impl SupabaseClient {
         Ok(true)
     }
 
+    fn fetch_user_memories(&self, machine_id: &str) -> anyhow::Result<Vec<crate::user_memory::UserMemory>> {
+        let path = format!(
+            "/rest/v1/tm_user_memories?machine_id=eq.{machine_id}&select=memory_id,category,content,pinned,importance,source,created_at,updated_at"
+        );
+        let value = self.call_json(self.req("GET", &path), None)?;
+        let rows = value.as_array().cloned().unwrap_or_default();
+        let out = rows
+            .into_iter()
+            .filter_map(|r| {
+                let id = r["memory_id"].as_str()?.to_string();
+                let content = r["content"].as_str()?.to_string();
+                Some(crate::user_memory::UserMemory {
+                    id,
+                    category: r["category"].as_str().unwrap_or("fact").to_string(),
+                    content,
+                    pinned: r["pinned"].as_bool().unwrap_or(false),
+                    importance: r["importance"].as_u64().unwrap_or(3).clamp(1, 5) as u8,
+                    source: r["source"].as_str().unwrap_or("supabase").to_string(),
+                    created_at: r["created_at"].as_str().unwrap_or_default().to_string(),
+                    updated_at: r["updated_at"].as_str().unwrap_or_default().to_string(),
+                })
+            })
+            .collect();
+        Ok(out)
+    }
+
     fn fetch_pending_commands(&self, machine_id: &str) -> anyhow::Result<Vec<SupabaseCommand>> {
         let path = format!(
             "/rest/v1/tm_commands?machine_id=eq.{machine_id}&status=eq.pending&select=id,kind,payload_json&order=created_at.asc&limit=10"
@@ -1065,7 +1114,30 @@ impl SupabaseClient {
         if !snap.interactions.is_empty() {
             self.upsert_rows("tm_interactions", "machine_id,interaction_id", &snap.interactions)?;
         }
+
+        // Sync personal user memories & unified cloud state namespaces
+        self.sync_deleted_memories(machine_id, &snap.memory_ids);
+        if !snap.memory_rows.is_empty() {
+            self.upsert_rows("tm_user_memories", "machine_id,memory_id", &snap.memory_rows)?;
+        }
+        if !snap.cloud_state_rows.is_empty() {
+            self.upsert_rows("tm_cloud_state", "machine_id,namespace", &snap.cloud_state_rows)?;
+        }
         Ok(())
+    }
+
+    fn sync_deleted_memories(&self, machine_id: &str, keep_ids: &[String]) {
+        let path = if keep_ids.is_empty() {
+            format!("/rest/v1/tm_user_memories?machine_id=eq.{machine_id}")
+        } else {
+            let list = keep_ids
+                .iter()
+                .map(|s| format!("\"{}\"", s.replace('"', "")))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("/rest/v1/tm_user_memories?machine_id=eq.{machine_id}&memory_id=not.in.({list})")
+        };
+        let _ = self.call_json(self.req("DELETE", &path), None);
     }
 
     fn sync_deleted_runs(&self, machine_id: &str, keep_ids: &[String]) {
@@ -1292,6 +1364,137 @@ async fn collect_snapshot(
         "updated_at": rfc3339_now(),
     });
 
+    let memories = crate::user_memory::UserMemoryStore::global().list(None, None);
+    let memory_ids: Vec<String> = memories.iter().map(|m| m.id.clone()).collect();
+    let memory_rows: Vec<Value> = memories
+        .iter()
+        .map(|m| {
+            json!({
+                "machine_id": cfg.machine_id,
+                "memory_id": m.id,
+                "category": m.category,
+                "content": m.content,
+                "pinned": m.pinned,
+                "importance": m.importance,
+                "source": m.source,
+                "created_at": m.created_at,
+                "updated_at": m.updated_at,
+            })
+        })
+        .collect();
+
+    let usage_data = body_of(crate::api::provider_usage(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let spend_data = body_of(
+        crate::api::ops::monthly_spend(State(app.clone()), Query(std::collections::HashMap::new()))
+            .await,
+    )
+    .await
+    .unwrap_or_else(|_| json!({}));
+    let notifs_data = body_of(crate::api::ops::get_notifications_feed(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let routines_data = body_of(crate::api::ops::list_computer_routines().await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let schedules_data = body_of(crate::api::ops::list_schedules(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let comp_settings_data = body_of(crate::api::ops::get_computer_settings().await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let exported_settings = body_of(crate::api::desk::export_settings(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let skills_data = body_of(crate::api::skills::list(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let errorography_data = body_of(crate::api::errorography(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let scorecard_data = body_of(crate::api::scorecard(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let runners_data = body_of(crate::api::ops::list_runners(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let envs_data = body_of(crate::api::ops::list_environments(State(app.clone())).await)
+        .await
+        .unwrap_or_else(|_| json!({}));
+
+    let swarm_boards: Value = json!(
+        run_ids
+            .iter()
+            .filter_map(|rid| {
+                let b = crate::swarm::load_board(&project_path, rid);
+                if b.title.is_none() && b.workers.is_empty() && b.posts.is_empty() {
+                    None
+                } else {
+                    Some((rid.clone(), b))
+                }
+            })
+            .collect::<std::collections::BTreeMap<String, crate::swarm::SwarmBoard>>()
+    );
+
+    let now_ts = rfc3339_now();
+    let cloud_state_rows = vec![
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "usage",
+            "state_json": { "providers": usage_data, "spend": spend_data },
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "notifications",
+            "state_json": notifs_data,
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "routines",
+            "state_json": { "computer": routines_data, "schedules": schedules_data },
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "computer_settings",
+            "state_json": comp_settings_data,
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "settings",
+            "state_json": exported_settings,
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "skills",
+            "state_json": skills_data,
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "errorography",
+            "state_json": { "errorography": errorography_data, "scorecard": scorecard_data },
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "runners",
+            "state_json": { "runners": runners_data, "environments": envs_data },
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "swarms",
+            "state_json": swarm_boards,
+            "updated_at": now_ts,
+        }),
+    ];
+
     let machine_row = json!({
         "id": cfg.machine_id,
         "name": cfg.machine_name,
@@ -1304,6 +1507,7 @@ async fn collect_snapshot(
             "project_name": project_name,
             "run_count": run_ids.len(),
             "pending_interactions": interactions.len(),
+            "memory_count": memory_ids.len(),
             "computer_enabled": comp_enabled,
             "computer_mode": comp_mode,
         },
@@ -1315,6 +1519,9 @@ async fn collect_snapshot(
         run_ids,
         computer_row,
         interactions,
+        memory_rows,
+        memory_ids,
+        cloud_state_rows,
         screen_upload,
         has_active_work: any_run_active || comp_working,
     }
@@ -1488,6 +1695,58 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
                 crate::api::ops::computer_screen(State(app.clone()), Some(Json(body))).await,
             )
             .await
+        }
+        "memory.save" => {
+            let content = payload["content"]
+                .as_str()
+                .ok_or("content is required")?;
+            let saved = crate::user_memory::UserMemoryStore::global()
+                .upsert(
+                    payload.get("id").and_then(Value::as_str),
+                    payload.get("category").and_then(Value::as_str),
+                    content,
+                    payload.get("pinned").and_then(Value::as_bool),
+                    payload.get("importance").and_then(Value::as_u64).map(|v| v as u8),
+                    "supabase",
+                )
+                .map_err(|e| format!("{e:#}"))?;
+            Ok(json!({ "ok": true, "memory": saved }))
+        }
+        "memory.delete" => {
+            let id = payload["memory_id"]
+                .as_str()
+                .or_else(|| payload["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("memory_id is required")?;
+            let removed = crate::user_memory::UserMemoryStore::global().delete(id);
+            Ok(json!({ "ok": true, "removed": removed, "id": id }))
+        }
+        "note.promote" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let note_id = payload["note_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("note_id is required")?
+                .to_string();
+            body_of(crate::api::desk::promote_note(State(app.clone()), UrlPath((run_id, note_id))).await).await
+        }
+        "swarm.post" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let body: crate::api::desk::SwarmActionBody = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid swarm.post payload: {e}"))?;
+            body_of(crate::api::desk::post_swarm(State(app.clone()), UrlPath(run_id), Json(body)).await).await
         }
         other => Err(format!("unknown remote command `{other}`")),
     }

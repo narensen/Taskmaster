@@ -1019,6 +1019,17 @@ export interface SupabasePhone {
   last_seen_at: string | null;
 }
 
+export interface UserMemory {
+  id: string;
+  category: string;
+  content: string;
+  pinned: boolean;
+  importance: number;
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface SupabaseStatus {
   available: boolean;
   enabled: boolean;
@@ -2093,6 +2104,16 @@ export const api = {
 
   // Cloud phone relay via Supabase
   supabase: () => call<SupabaseStatus>("GET", "/api/connect/supabase"),
+  memories: (category?: string, q?: string) => {
+    const qs = new URLSearchParams();
+    if (category) qs.set("category", category);
+    if (q) qs.set("q", q);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return call<{ memories: UserMemory[] }>("GET", `/api/memories${suffix}`).then((r) => r.memories);
+  },
+  saveMemory: (body: { id?: string; category?: string; content: string; pinned?: boolean; importance?: number }) =>
+    call<{ ok: boolean; memory: UserMemory }>("POST", "/api/memories", body),
+  deleteMemory: (id: string) => call<{ ok: boolean; id: string }>("POST", `/api/memories/${enc(id)}/delete`, {}),
   supabaseMigration: () => call<{ sql: string }>("GET", "/api/connect/supabase/migration"),
   configureSupabase: (body: {
     url?: string;

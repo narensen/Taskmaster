@@ -84,6 +84,16 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await expect(page.getByRole("dialog", { name: "Provider usage limits" })).toBeVisible();
   await page.getByRole("banner").getByRole("button", { name: "Notifications" }).click();
   await expect(page.getByRole("dialog", { name: "Notifications" })).toBeVisible();
+
+  // 9. Personal User Memory tab saves, lists, and deletes personal memories cleanly
+  await open("/settings?tab=memory");
+  const memPanel = page.getByTestId("user-memory-panel");
+  await expect(memPanel).toBeVisible();
+  await page.getByTestId("user-memory-input").fill("Prefer terse dark-mode UI without clutter");
+  await page.getByTestId("user-memory-save").click();
+  await expect(memPanel).toContainText("Prefer terse dark-mode UI without clutter");
+  await memPanel.locator("[title='Forget memory']").first().click();
+  await expect(memPanel).not.toContainText("Prefer terse dark-mode UI without clutter");
 });
 
 test("Composer slash commands, Swarm board API, and queued note promotion work end-to-end", async ({ open, openFixture, daemon, page }) => {

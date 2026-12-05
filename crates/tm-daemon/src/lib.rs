@@ -88,6 +88,7 @@ pub mod skills;
 pub mod swarm;
 pub mod updater;
 pub mod usage;
+pub mod user_memory;
 pub mod sqlite;
 pub mod store;
 pub mod supabase;

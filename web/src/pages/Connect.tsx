@@ -866,6 +866,9 @@ function SupabaseCard() {
               )}
             </div>
           </div>
+          <p className="small muted" style={{ marginTop: 6 }}>
+            Synced tables &amp; namespaces: Runs, Computer &amp; Screens, Interactions, Personal Memories (<code>tm_user_memories</code>), Usage &amp; Spend, Notifications, Routines &amp; Schedules, Settings, Skills, Errorography, and Swarms (<code>tm_cloud_state</code>).
+          </p>
           {s.last_error && <p className="small connect-warn" style={{ marginTop: 6 }}>{s.last_error}</p>}
         </div>
       )}

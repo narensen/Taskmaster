@@ -110,6 +110,32 @@ create index if not exists idx_tm_commands_pending
   on public.tm_commands(machine_id, created_at asc)
   where status = 'pending';
 
+-- 8. Personal User Memories synced privately across sessions & devices (no secrets/tokens)
+create table if not exists public.tm_user_memories (
+  machine_id text not null references public.tm_machines(id) on delete cascade,
+  memory_id text not null,
+  category text not null default 'fact',
+  content text not null,
+  pinned boolean not null default false,
+  importance integer not null default 3,
+  source text not null default 'user',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (machine_id, memory_id)
+);
+
+create index if not exists idx_tm_user_memories_machine_updated
+  on public.tm_user_memories(machine_id, pinned desc, importance desc, updated_at desc);
+
+-- 9. Unified cloud state namespaces (usage, notifications, routines, settings, skills, errorography, swarms, meetings)
+create table if not exists public.tm_cloud_state (
+  machine_id text not null references public.tm_machines(id) on delete cascade,
+  namespace text not null,
+  state_json jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now(),
+  primary key (machine_id, namespace)
+);
+
 -- Helper: true when the authenticated Supabase user is actively paired to `target_machine_id`.
 create or replace function public.is_paired_for_machine(target_machine_id text)
 returns boolean
@@ -190,6 +216,8 @@ alter table public.tm_runs enable row level security;
 alter table public.tm_computer_state enable row level security;
 alter table public.tm_interactions enable row level security;
 alter table public.tm_commands enable row level security;
+alter table public.tm_user_memories enable row level security;
+alter table public.tm_cloud_state enable row level security;
 
 -- Strict RLS policies for paired phone users (`sb_publishable_...` alone sees 0 rows)
 drop policy if exists "paired phones read machines" on public.tm_machines;
@@ -234,6 +262,25 @@ create policy "paired phones insert commands"
   to authenticated
   with check (user_id = auth.uid() and public.is_paired_for_machine(machine_id));
 
+drop policy if exists "paired phones read user memories" on public.tm_user_memories;
+create policy "paired phones read user memories"
+  on public.tm_user_memories for select
+  to authenticated
+  using (public.is_paired_for_machine(machine_id));
+
+drop policy if exists "paired phones write user memories" on public.tm_user_memories;
+create policy "paired phones write user memories"
+  on public.tm_user_memories for all
+  to authenticated
+  using (public.is_paired_for_machine(machine_id))
+  with check (public.is_paired_for_machine(machine_id));
+
+drop policy if exists "paired phones read cloud state" on public.tm_cloud_state;
+create policy "paired phones read cloud state"
+  on public.tm_cloud_state for select
+  to authenticated
+  using (public.is_paired_for_machine(machine_id));
+
 -- Private Storage bucket for Computer screenshots / run captures
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values (
@@ -264,7 +311,9 @@ begin
     'tm_runs',
     'tm_computer_state',
     'tm_interactions',
-    'tm_commands'
+    'tm_commands',
+    'tm_user_memories',
+    'tm_cloud_state'
   ] loop
     begin
       execute format('alter publication supabase_realtime add table public.%I', tbl);

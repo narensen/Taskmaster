@@ -2,6 +2,7 @@ import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo
 import {
   Activity,
   Bell,
+  Bookmark,
   Cpu,
   Keyboard,
   Monitor,
@@ -35,11 +36,12 @@ import {
 } from "../settings/OpsPanels";
 import { WebAccessSection } from "../settings/WebAccessSection";
 import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
+import { UserMemoryPanel } from "../components/UserMemoryPanel";
 import { Problem, Switch } from "../ui";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
-type TabId = "agents" | "computer" | "connection" | "tools" | "operations" | "appearance" | "alerts" | "help";
+type TabId = "agents" | "computer" | "memory" | "connection" | "tools" | "operations" | "appearance" | "alerts" | "help";
 
 interface TabDef {
   id: TabId;
@@ -75,6 +77,13 @@ const TABS: TabDef[] = [
     note: "Dedicated Computer models, desktop safety, presentations, and routines.",
     icon: Monitor,
     items: [["computer-settings", "Computer & Routines"]],
+  },
+  {
+    id: "memory",
+    label: "Memory",
+    note: "Personal facts, preferences, contacts & Supabase sync.",
+    icon: Bookmark,
+    items: [["user-memory", "Personal User Memory"]],
   },
   {
     id: "connection",
@@ -1594,6 +1603,19 @@ export function Settings() {
                 </div>
                 <div className="settings-body">
                   <ComputerSettingsPanel />
+                </div>
+              </section>
+            </div>
+          )}
+          {visited.has("memory") && (
+            <div hidden={paneTab !== "memory"} className="settings-tab-pane">
+              <section id="user-memory" className="settings-section" aria-labelledby="h-user-memory">
+                <div className="settings-head">
+                  <h2 className="section-title" id="h-user-memory">Personal User Memory</h2>
+                  <p className="muted small">Save important things about you alone (preferences, contacts, timezone, habits). Synced across sessions and Supabase when connected.</p>
+                </div>
+                <div className="settings-body">
+                  <UserMemoryPanel />
                 </div>
               </section>
             </div>

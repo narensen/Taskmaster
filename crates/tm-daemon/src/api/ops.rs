@@ -31,7 +31,7 @@ pub(super) async fn prometheus_metrics(State(app): State<Arc<App>>) -> Response 
 }
 
 /// `GET /api/metrics/spend?threshold=<usd>` — monthly project spend with alert check (Item 3.8).
-pub(super) async fn monthly_spend(
+pub(crate) async fn monthly_spend(
     State(app): State<Arc<App>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
@@ -98,7 +98,7 @@ pub(super) struct NodeBody {
     token: Option<String>,
 }
 
-pub(super) async fn list_runners(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn list_runners(State(app): State<Arc<App>>) -> Reply {
     let nodes = crate::mesh::list_nodes(&app.project(), "runners.json");
     ok(json!({ "runners": nodes }))
 }
@@ -136,7 +136,7 @@ pub(super) async fn probe_runner(State(app): State<Arc<App>>, UrlPath(id): UrlPa
     ok(json!({ "health": health }))
 }
 
-pub(super) async fn list_environments(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn list_environments(State(app): State<Arc<App>>) -> Reply {
     let envs = crate::mesh::list_nodes(&app.project(), "environments.json");
     ok(json!({ "environments": envs }))
 }
@@ -700,7 +700,7 @@ pub(super) async fn test_notification(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "sent": sent }))
 }
 
-pub(super) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn get_notifications_feed(State(app): State<Arc<App>>) -> Reply {
     let mut items = crate::notify::list_inbox();
     // Prepend live unresolved Computer `needs_human` handoffs so waiting prompts are always visible on top.
     for s in app.computer_team.list_full() {
@@ -774,7 +774,7 @@ pub(super) struct ToggleBody {
     enabled: bool,
 }
 
-pub(super) async fn list_schedules(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn list_schedules(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "schedules": crate::scheduler::list(&app.project()) }))
 }
 
@@ -863,7 +863,7 @@ pub(super) struct ComputerRoutineBody {
     notify: Option<bool>,
 }
 
-pub(super) async fn list_computer_routines() -> Reply {
+pub(crate) async fn list_computer_routines() -> Reply {
     let now = tokio::task::spawn_blocking(crate::scheduler::local_clock_now)
         .await
         .ok();
@@ -999,7 +999,7 @@ pub(super) async fn clear_completed_computer_routines() -> Reply {
     ok(json!({ "removed": removed }))
 }
 
-pub(super) async fn get_computer_settings() -> Reply {
+pub(crate) async fn get_computer_settings() -> Reply {
     let settings = crate::computer_team::load_computer_settings();
     ok(json!({ "settings": settings }))
 }
@@ -1453,5 +1453,62 @@ pub(super) async fn run_web_activity(
     let (_, entries) = app.live.read(&id, 0);
     let items = crate::web_access::summarize_run_web_activity(&entries);
     ok(json!({ "items": items }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct MemoriesQuery {
+    category: Option<String>,
+    q: Option<String>,
+}
+
+/// `GET /api/memories` — list or search personal user memories.
+pub(crate) async fn list_user_memories(Query(query): Query<MemoriesQuery>) -> Reply {
+    let memories = crate::user_memory::UserMemoryStore::global()
+        .list(query.category.as_deref(), query.q.as_deref());
+    ok(json!({ "memories": memories }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct SaveUserMemoryBody {
+    id: Option<String>,
+    category: Option<String>,
+    content: String,
+    pinned: Option<bool>,
+    importance: Option<u8>,
+}
+
+/// `POST /api/memories` — save or update one personal memory about the user and trigger cloud sync.
+pub(crate) async fn upsert_user_memory(
+    State(app): State<Arc<App>>,
+    Json(body): Json<SaveUserMemoryBody>,
+) -> Reply {
+    let saved = crate::user_memory::UserMemoryStore::global()
+        .upsert(
+            body.id.as_deref(),
+            body.category.as_deref(),
+            &body.content,
+            body.pinned,
+            body.importance,
+            "user",
+        )
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
+    ok(json!({ "ok": true, "memory": saved }))
+}
+
+/// `POST /api/memories/{id}/delete` — delete one personal user memory and sync deletion to Supabase.
+pub(crate) async fn delete_user_memory(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let removed = crate::user_memory::UserMemoryStore::global().delete(&id);
+    if removed {
+        app.supabase.wake_sync();
+        ok(json!({ "ok": true, "id": id }))
+    } else {
+        Err(fail(StatusCode::NOT_FOUND, format!("unknown memory `{id}`")))
+    }
 }
 

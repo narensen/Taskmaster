@@ -175,7 +175,7 @@ mod race;
 mod settle;
 mod setup;
 mod switch;
-mod skills;
+pub(crate) mod skills;
 mod studio;
 mod terms;
 
@@ -703,6 +703,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
         .route("/api/computer/open-file", post(ops::open_computer_file))
         .route("/api/issues/parse", post(ops::parse_issue))
+        .route("/api/memories", get(ops::list_user_memories).post(ops::upsert_user_memory))
+        .route("/api/memories/{id}/delete", post(ops::delete_user_memory))
         .route("/api/runs/{id}/attachments", get(ops::list_attachments).post(ops::add_attachment))
         .route("/api/runs/{id}/pr/status", get(ops::pr_status))
         .route("/api/runs/{id}/pr/sync", post(ops::pr_sync))
@@ -2393,7 +2395,7 @@ async fn providers(State(app): State<Arc<App>>, Query(query): Query<HashMap<Stri
     ok(json!({ "providers": reports }))
 }
 
-async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
     let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
     let usage = app.live.usage.clone();
     let oauth_polling = saved.usage.oauth_polling;
@@ -2700,11 +2702,11 @@ async fn show_entry(State(app): State<Arc<App>>, UrlPath(key): UrlPath<String>) 
     }
 }
 
-async fn errorography(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn errorography(State(app): State<Arc<App>>) -> Reply {
     ok(json!(app.records().book()?))
 }
 
-async fn scorecard(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn scorecard(State(app): State<Arc<App>>) -> Reply {
     ok(json!(app.records().scorecard(crate::store::SCORECARD_RUNS)?))
 }
 

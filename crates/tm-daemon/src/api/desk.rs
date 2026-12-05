@@ -692,7 +692,7 @@ pub async fn get_swarm(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub struct SwarmActionBody {
+pub(crate) struct SwarmActionBody {
     action: String,
     title: Option<String>,
     author: Option<String>,

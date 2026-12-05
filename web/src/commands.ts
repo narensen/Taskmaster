@@ -156,6 +156,13 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
       hint: "Pull requests & code reviews",
       run: () => navigate("/reviews"),
     },
+    {
+      id: "memory",
+      label: "/memory",
+      group: "Mode",
+      hint: "Personal user memories & Supabase sync",
+      run: () => navigate("/settings?tab=memory"),
+    },
   ];
   if (ctx) {
     list.push({ id: "agent-master", label: "Master", group: "Agent", run: () => ctx.focusAgent("master") });

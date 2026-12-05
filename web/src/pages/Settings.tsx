@@ -667,7 +667,7 @@ function ProjectYamlCard() {
   if (!d) return null;
 
   return (
-    <div className="yaml-card" data-testid="project-yaml" style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+    <div className="yaml-card" data-testid="project-yaml">
       <div className="row between gap wrap">
         <div>
           <strong className="small">taskmaster.yaml</strong>

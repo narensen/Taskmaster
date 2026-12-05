@@ -17480,3 +17480,511 @@ html.theme-dark {
 .orb-companion.mood-done .orb-mood-pill {
   color: var(--good);
 }
+
+
+/* ===== Studio Step 3: Run Studio, New Run, Race & Workspace Pages ===== */
+
+/* Sync symbolic & status CSS tokens with dark/light Studio palettes */
+.shell.theme-dark,
+html.theme-dark {
+  --sym-good: #34D399;
+  --sym-bad: #FF7B7B;
+  --sym-warn: #FBBF24;
+  --sym-info: #C8C8D2;
+  --sym-violet: #C8C8D2;
+  --sym-cyan: #C8C8D2;
+  --sym-muted: #9A9AA6;
+}
+
+.shell.theme-light {
+  --sym-good: #047857;
+  --sym-bad: #C92A2A;
+  --sym-warn: #92400E;
+  --sym-info: #2D2D33;
+  --sym-violet: #2D2D33;
+  --sym-cyan: #2D2D33;
+  --sym-muted: #5E5E68;
+}
+
+/* Passive toasts never intercept pointer hits on underlying controls; actions stay clickable */
+[data-sonner-toaster],
+[data-sonner-toast] {
+  pointer-events: none;
+}
+
+[data-sonner-toast] button,
+.toast-action,
+.toast-x {
+  pointer-events: auto;
+}
+
+.toast {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-pop);
+  color: var(--ink);
+}
+
+.toast-title {
+  color: var(--ink);
+}
+
+.toast-detail {
+  color: var(--muted);
+}
+
+/* Run View Header & Segmented Lens Strip */
+.shell .flow-top {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 8px 16px;
+  gap: 10px;
+}
+
+.shell .flow-top-phase,
+.shell .flow-top-perm,
+.shell .flow-top-budget,
+.shell .goal-status,
+.shell .agent-diff-btn {
+  border-radius: var(--r-ctl) !important;
+  border: 1px solid var(--line) !important;
+  background: var(--bg-elev);
+  color: var(--ink-2);
+  padding: 3px 9px;
+}
+
+.shell .flow-top-branch,
+.shell .merged-into {
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--muted);
+  padding: 3px 9px;
+}
+
+.shell button.flow-top-perm:hover,
+.shell a.flow-top-perm:hover,
+.shell .agent-diff-btn:hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--line-strong) !important;
+  color: var(--ink);
+}
+
+.shell .lens-bar {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 7px 16px;
+  gap: 12px;
+}
+
+.shell .lens-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--line);
+  border-radius: calc(var(--r-ctl) + 2px);
+}
+
+.shell .lens-tab {
+  border-radius: var(--r-ctl) !important;
+  border: 1px solid transparent !important;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 11px;
+  font-weight: 500;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.shell .lens-tab:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.shell .lens-tab.on {
+  background: var(--bg-elev);
+  color: var(--ink);
+  border: 1px solid var(--line) !important;
+  border-bottom-color: var(--line) !important;
+  border-radius: var(--r-ctl) !important;
+  box-shadow: var(--shadow-1);
+}
+
+.shell .filter-chip {
+  border-radius: 999px !important;
+  border: 1px solid var(--line) !important;
+  background: transparent;
+  color: var(--muted);
+  padding: 3px 10px;
+}
+
+.shell .filter-chip:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+  border-color: var(--line-strong) !important;
+}
+
+.shell .filter-chip.on {
+  background: var(--bg-active);
+  color: var(--ink);
+  border-color: var(--line-strong) !important;
+  border-radius: 999px !important;
+}
+
+/* Stream Timeline Cards, Dense Tool Outputs, Urgent Callouts */
+.shell .user-prompt {
+  background: var(--bg-elev) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: var(--r-card) !important;
+  box-shadow: var(--shadow-1) !important;
+  padding: 14px 18px !important;
+}
+
+.shell .plan-card,
+.shell .plan-card.plan-drafting,
+.shell .agent-card,
+.shell .agent-card.is-master,
+.shell .agent-card.is-worker,
+.shell .agent-card.is-open,
+.shell .past-turn {
+  background: var(--bg-elev) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: var(--r-card) !important;
+  box-shadow: var(--shadow-1) !important;
+  padding: 14px 16px !important;
+}
+
+.shell .agent-card + .agent-card {
+  margin-top: 10px;
+  border-top: 1px solid var(--line) !important;
+}
+
+.shell .agent-card.focused {
+  border-color: var(--line-strong) !important;
+  box-shadow: var(--shadow-2) !important;
+  outline: none;
+}
+
+.shell .plan-worker {
+  border-radius: var(--r-pane) !important;
+  border: 1px solid var(--line) !important;
+  background: var(--bg-elev-2) !important;
+  padding: 8px 10px !important;
+}
+
+.shell .plan-worker:hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--line-strong) !important;
+}
+
+.shell .step-body,
+.shell .step-io,
+.shell .agent-thought-body {
+  background: var(--bg-sunken) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: var(--r-pane) !important;
+  padding: 10px 12px !important;
+}
+
+.shell .approval-dock {
+  background: var(--bg-elev);
+  border: 1px solid var(--coral-line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-2);
+}
+
+.shell .approval-dock-ico,
+.shell .approval-dock-title {
+  color: var(--bad);
+}
+
+.shell .approval-dock-cmd {
+  background: var(--bg-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+  color: var(--ink);
+}
+
+.shell .limit-note,
+.shell .problem {
+  background: var(--bg-elev);
+  border: 1px solid var(--coral-line);
+  border-radius: var(--r-card);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-1);
+}
+
+.shell .done-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+}
+
+.shell .done-card.good {
+  border-color: color-mix(in srgb, var(--good) 42%, var(--line));
+}
+
+.shell .done-card.bad {
+  border-color: var(--coral-line);
+}
+
+.shell .done-card.good .done-ico {
+  color: var(--good);
+}
+
+.shell .done-card.bad .done-ico {
+  color: var(--bad);
+}
+
+.shell .run .composer,
+.shell .flow-composer .composer {
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-2);
+}
+
+/* Mission DAG, Review Lens & Telemetry Studio Surfaces */
+.shell .mission-empty-card,
+.shell .mission-drawer,
+.shell .workbench-unit-card,
+.shell .workbench-contract-card,
+.shell .review-banner,
+.shell .review-result,
+.shell .token-ledger,
+.shell .fork-panel {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+}
+
+.shell .dag-viewport {
+  background: var(--bg-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+}
+
+.shell .dag-node,
+.shell .checkpoint-node {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+  box-shadow: var(--shadow-1);
+}
+
+.shell .dag-node:hover,
+.shell .checkpoint-node:hover {
+  border-color: var(--line-strong);
+}
+
+.shell .dag-node.selected,
+.shell .checkpoint-node.selected {
+  border-color: var(--ink);
+  box-shadow: var(--shadow-2);
+}
+
+.shell .telemetry-kpi-grid .kpi-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+  color: var(--ink);
+}
+
+/* Right Side Panel (Diff / Files / Preview / Computer / Terminal) */
+.shell .panel {
+  background: var(--bg-side);
+  border-left: 1px solid var(--line);
+}
+
+.shell .panel-tabs {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 6px 10px;
+  gap: 4px;
+}
+
+.shell .panel-tab {
+  border-radius: var(--r-ctl) !important;
+  border: 1px solid transparent !important;
+}
+
+.shell .panel-tab.on {
+  background: var(--bg-elev);
+  border: 1px solid var(--line) !important;
+  border-bottom-color: var(--line) !important;
+  border-radius: var(--r-ctl) !important;
+  box-shadow: var(--shadow-1);
+}
+
+.shell .diff-file,
+.shell .live-preview,
+.shell .live-preview-frame,
+.shell .rcp-head,
+.shell .rcp-card {
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+  background: var(--bg-elev);
+}
+
+/* New Run (/runs/new) Centered Composer & Drawers (keeps .ask-hero auto centering) */
+.shell .ask-hero .composer,
+.shell .ask-page .composer {
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-2);
+}
+
+.shell .ask-hero .composer:focus-within,
+.shell .ask-page .composer:focus-within {
+  border-color: color-mix(in srgb, var(--ink) 32%, transparent);
+  box-shadow: var(--shadow-2), 0 0 0 3px var(--faint);
+}
+
+.shell .ask-issue-bar,
+.shell .ask-advanced,
+.shell .doctor-drawer {
+  background: var(--bg-elev) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: var(--r-card) !important;
+  box-shadow: var(--shadow-1) !important;
+  padding: 14px 16px !important;
+}
+
+.shell .role-deck .seat {
+  background: var(--bg-elev-2) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: var(--r-pane) !important;
+  padding: 10px 12px !important;
+  box-shadow: none !important;
+}
+
+.shell .role-deck .seat:hover {
+  border-color: var(--line-strong) !important;
+}
+
+.shell .doctor-pill {
+  border-radius: 999px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--bg-elev) !important;
+  padding: 4px 10px !important;
+}
+
+.shell .ask-ideas .idea {
+  border-radius: 999px !important;
+  border: 1px solid var(--line) !important;
+  background: var(--bg-elev) !important;
+  color: var(--ink-2);
+  padding: 6px 13px !important;
+}
+
+.shell .ask-ideas .idea:hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--line-strong) !important;
+  color: var(--ink);
+}
+
+/* Race (/races/:id) Studio Grid & Winner Callout */
+.shell .race-col {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+  padding: 16px;
+}
+
+.shell .race-col.won {
+  border-color: color-mix(in srgb, var(--good) 52%, var(--line-strong));
+  box-shadow: var(--shadow-2);
+}
+
+.shell .race-frame {
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+  background: var(--bg-sunken);
+}
+
+/* Workspace & System Pages (/reviews, /files, /knowledge, /dictionary, /errorography, /skills, /providers, /connect, /settings, /routines) */
+.shell .review-row,
+.shell .item,
+.shell .model-group,
+.shell .skill,
+.shell .connect-card,
+.shell .update-box,
+.shell .settings-modern .settings-body {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+}
+
+.shell .review-row:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-2);
+}
+
+.shell .atlas-module-card,
+.shell .atlas-table-wrap,
+.shell .skill-hit,
+.shell .yaml-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+}
+
+.shell .yaml-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+}
+
+.shell .log-view,
+.shell .job-output,
+.shell .connect-cmd,
+.shell .connect-url,
+.shell .report-text pre {
+  background: var(--bg-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+  color: var(--ink-2);
+}
+
+.shell .settings-bar-tab,
+.shell .settings-jump-pill {
+  border-radius: var(--r-ctl);
+}
+
+.shell .settings-bar-tab.on {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+
+.shell .settings-search-pop {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-pop);
+}
+
+/* Compact Density Adjustments for Step 3 */
+.shell.density-compact .flow-top {
+  padding: 6px 12px;
+}
+
+.shell.density-compact .lens-bar {
+  padding: 5px 12px;
+}
+
+.shell.density-compact .user-prompt,
+.shell.density-compact .plan-card,
+.shell.density-compact .agent-card,
+.shell.density-compact .past-turn,
+.shell.density-compact .ask-advanced,
+.shell.density-compact .race-col,
+.shell.density-compact .settings-modern .settings-body {
+  padding: 10px 12px !important;
+}

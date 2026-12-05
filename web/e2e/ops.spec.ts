@@ -176,12 +176,12 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
   const botsPage = page.getByTestId("bots-page");
   await expect(botsPage).toBeVisible();
 
-  // 1. Chad Taskmaster PA hero card and interactive 3D mascot canvases render with real WebGL/2D pixels
+  // 1. Only Chad Taskmaster PA is built-in (no pre-seeded specialist cards), and interactive 3D canvas renders real pixels
   const hero = page.getByTestId("chad-pa-hero");
   await expect(hero).toContainText("Taskmaster");
   await expect(hero).toContainText("Main Personal Assistant");
   await expect(hero.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "chad");
-  await expect(page.getByTestId("bots-grid")).toContainText("Milo");
+  await expect(page.locator(".bot-card")).toHaveCount(0);
 
   await page.waitForTimeout(350);
   const canvasStats = await page.evaluate(() => {
@@ -196,7 +196,7 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
       };
     });
   });
-  expect(canvasStats.length).toBeGreaterThanOrEqual(6);
+  expect(canvasStats.length).toBeGreaterThanOrEqual(1);
   for (const s of canvasStats) {
     expect(s.w).toBeGreaterThan(0);
     expect(s.hasPixels, `canvas for ${s.model} had no painted pixels`).toBeTruthy();

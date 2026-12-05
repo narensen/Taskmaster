@@ -1,9 +1,8 @@
 //! Persistent Bot Roster & Custom Personal Assistant definitions (`~/.taskmaster/bots.json`).
 //!
-//! Taskmaster (`taskmaster-pa`, the Chad laurel-bust hero) is everyone's flagship Personal Assistant
-//! with full backend powers unlocked. Specialist built-in bots (`Milo`, `Pip`, `Bolt`, `Nova`, `Hex`)
-//! and unlimited user-created custom bots reuse Taskmaster's execution backend (`computer`, `browser`,
-//! `meet`, `docs`, `memory`, `routines`, `web`, `code`, `team`) with customizable avatars, model
+//! Taskmaster (`taskmaster-pa`, the Chad laurel-bust hero) is everyone's single built-in
+//! Personal Assistant with full backend powers unlocked. Every other bot is user-created and custom,
+//! picking from any of the 8 interactive 3D models, fully customizable colors/finishes, model
 //! overrides, personas, and capability toggles.
 
 use std::path::PathBuf;
@@ -303,7 +302,7 @@ pub struct Bot {
     pub model_3d: String,
     #[serde(default)]
     pub colors: BotColors,
-    /// "chad-pa" | "specialist" | "custom"
+    /// "chad-pa" | "custom"
     pub category: String,
     pub builtin: bool,
     pub pinned: bool,
@@ -484,137 +483,12 @@ pub fn builtin_bots() -> Vec<Bot> {
                 "Check active windows & automate my Chrome workflow cleanly".into(),
             ],
             created_at: ts.clone(),
-            updated_at: ts.clone(),
-        },
-        Bot {
-            id: "meet-bot".into(),
-            name: "Milo".into(),
-            tagline: "Meet Notetaker & Voice Bot".into(),
-            description: "Joins free Jitsi rooms (preferred — zero login) or signed-in Google Meets with the Taskmaster Logo camera, stays muted to avoid noise, captures live captions + WAV audio, and writes clean Markdown action items.".into(),
-            avatar: "/bots/meet-bot.png".into(),
-            model_3d: "milo".into(),
-            colors: BotColors::new("#2A9D8F", "#F1E3D3", "#7AE582", "#A5F3FC", "#0F1517", "clay"),
-            category: "specialist".into(),
-            builtin: true,
-            pinned: true,
-            harness: String::new(),
-            model: String::new(),
-            desktop_mode: "virtual".into(),
-            greeting: "Drop a meeting link — or ask me to spin up a free Jitsi room.".into(),
-            instructions: "You are Milo, Taskmaster's Meeting Notetaker Bot. Always recommend free, zero-login Jitsi (https://meet.ffmuc.net/Taskmaster-...) first because it works without accounts, and explain Virtual Chrome Sign-In on /computer when a user needs a private Google Meet. Join muted (`mute_mic=true`), enable live captions, track speakers cleanly in Markdown notes, and only speak via `meet_speak` when asked or acknowledged.".into(),
-            capabilities: vec!["meet".into(), "browser".into(), "memory".into(), "docs".into(), "web".into()],
-            starters: vec![
-                "Create a free zero-login Jitsi meeting room and join silently".into(),
-                "Join this meeting link, capture live captions, and extract action items".into(),
-                "Summarize the latest meeting transcript from ~/Documents/Taskmaster/meetings/".into(),
-            ],
-            created_at: ts.clone(),
-            updated_at: ts.clone(),
-        },
-        Bot {
-            id: "studio-bot".into(),
-            name: "Pip".into(),
-            tagline: "Deck, Doc & Sheet Studio".into(),
-            description: "Crafts themed multi-slide PowerPoints, polished executive Word reports, formula-driven Excel workbooks, and merged/split PDFs with live LibreOffice slide previews.".into(),
-            avatar: "/bots/studio-bot.png".into(),
-            model_3d: "pip".into(),
-            colors: BotColors::new("#F27A66", "#F6B96D", "#9D4E7B", "#FDE68A", "#151014", "clay"),
-            category: "specialist".into(),
-            builtin: true,
-            pinned: true,
-            harness: String::new(),
-            model: String::new(),
-            desktop_mode: String::new(),
-            greeting: "Upload a template or tell me the deck, report, or workbook you need.".into(),
-            instructions: "You are Pip, Taskmaster's Document & Presentation Studio Bot. Deliver publication-grade `.pptx`, `.docx`, `.xlsx`, and `.pdf` artifacts using `doc_build_script`, `doc_create_pptx`, `doc_create_docx`, `doc_create_xlsx`, and `computer_pdf`. Always inspect visual contact sheets carefully and fix any clipped text or layout issues before replying.".into(),
-            capabilities: vec!["docs".into(), "web".into(), "memory".into()],
-            starters: vec![
-                "Build a clean 8-slide investor update deck with charts in Midnight theme".into(),
-                "Turn our launch plan notes into a styled executive .docx brief".into(),
-                "Create a monthly SaaS metrics Excel workbook with live SUM formulas & charts".into(),
-            ],
-            created_at: ts.clone(),
-            updated_at: ts.clone(),
-        },
-        Bot {
-            id: "routine-bot".into(),
-            name: "Bolt".into(),
-            tagline: "Autopilot & Routines Bot".into(),
-            description: "Turns one-off chores into recurring background schedules (`morning`, `weekdays`, `hourly`, cron) and timed follow-up wakeups in Virtual Computer with desktop notifications.".into(),
-            avatar: "/bots/routine-bot.png".into(),
-            model_3d: "bolt".into(),
-            colors: BotColors::new("#60C5F1", "#7C3AED", "#38BDF8", "#67E8F9", "#0E121B", "glossy"),
-            category: "specialist".into(),
-            builtin: true,
-            pinned: false,
-            harness: String::new(),
-            model: String::new(),
-            desktop_mode: "virtual".into(),
-            greeting: "What should run automatically on a timer or every morning?".into(),
-            instructions: "You are Bolt, Taskmaster's Autopilot & Routines Bot. Translate user goals into crisp scheduled tasks (`computer_schedule`), verify active schedules, and default unattended jobs to isolated `virtual` mode unless the user explicitly asks for `host`.".into(),
-            capabilities: vec!["routines".into(), "memory".into(), "web".into(), "browser".into(), "computer".into(), "docs".into()],
-            starters: vec![
-                "Every weekday at 9am, check Hacker News & summarize top AI launches".into(),
-                "Remind me in 25 minutes with a desktop alert and check my builds".into(),
-                "List all active routines and show which ones ran recently".into(),
-            ],
-            created_at: ts.clone(),
-            updated_at: ts.clone(),
-        },
-        Bot {
-            id: "scout-bot".into(),
-            name: "Nova".into(),
-            tagline: "Web Research & Intel Scout".into(),
-            description: "Searches live docs, compares sources, extracts tables & structured Markdown via headless Chrome CDP, and turns findings into crisp cited briefs.".into(),
-            avatar: "/bots/scout-bot.png".into(),
-            model_3d: "nova".into(),
-            colors: BotColors::new("#C4B5FD", "#67E8F9", "#F59E0B", "#FEF08A", "#12101A", "clay"),
-            category: "specialist".into(),
-            builtin: true,
-            pinned: false,
-            harness: String::new(),
-            model: String::new(),
-            desktop_mode: "virtual".into(),
-            greeting: "Give me a topic, competitor, or URL to investigate.".into(),
-            instructions: "You are Nova, Taskmaster's Web & Research Scout. Use `web_search`, `web_fetch`, and `browser_extract` to verify facts directly from primary sources with links, clear comparison tables, and concise takeaways.".into(),
-            capabilities: vec!["web".into(), "browser".into(), "memory".into(), "docs".into()],
-            starters: vec![
-                "Research top 5 open-source local voice models and compare benchmarks".into(),
-                "Extract the pricing table from this SaaS page into Markdown".into(),
-                "Find recent release notes and summarize breaking changes".into(),
-            ],
-            created_at: ts.clone(),
-            updated_at: ts.clone(),
-        },
-        Bot {
-            id: "coder-bot".into(),
-            name: "Hex".into(),
-            tagline: "Code & Repo Architect".into(),
-            description: "Explores your active project repository, runs checks, inspects diffs & PR status, and coordinates with Taskmaster's coding run engine.".into(),
-            avatar: "/bots/coder-bot.png".into(),
-            model_3d: "hex".into(),
-            colors: BotColors::new("#86EFAC", "#334155", "#92400E", "#5EEAD4", "#0D1512", "clay"),
-            category: "specialist".into(),
-            builtin: true,
-            pinned: false,
-            harness: String::new(),
-            model: String::new(),
-            desktop_mode: String::new(),
-            greeting: "Which bug, test failure, or architecture question should we inspect?".into(),
-            instructions: "You are Hex, Taskmaster's Code & Architecture Bot. Stay strictly grounded in observed repo files and command output, inspect symbols & call sites before proposing edits, and summarize exact verification results cleanly.".into(),
-            capabilities: vec!["code".into(), "web".into(), "memory".into(), "computer".into()],
-            starters: vec![
-                "Inspect failing tests in the active repository and pinpoint root cause".into(),
-                "Audit recent git commits for edge cases or security leaks".into(),
-                "Explain how the authentication and routing modules connect".into(),
-            ],
-            created_at: ts,
-            updated_at: "2026-12-01T00:00:00Z".into(),
+            updated_at: ts,
         },
     ]
 }
 
-/// Thread-safe store managing built-in & custom Bots in `~/.taskmaster/bots.json`.
+/// Thread-safe store managing Taskmaster Chad PA & user-created custom Bots in `~/.taskmaster/bots.json`.
 pub struct BotStore {
     path: Option<PathBuf>,
     bots: Mutex<Vec<Bot>>,
@@ -642,8 +516,14 @@ impl BotStore {
             .map(|f| f.bots)
             .unwrap_or_default();
 
-        // Seed any missing built-in bots and backfill 3D/color fields on older saved files.
+        // Prune any retired built-in specialist entries (only Taskmaster Chad PA is built-in; every other bot is custom)
+        // and backfill 3D/color fields on existing saved entries cleanly.
         let mut changed = false;
+        let before_len = loaded.len();
+        loaded.retain(|b| !(b.builtin && b.id != DEFAULT_BOT_ID));
+        if loaded.len() != before_len {
+            changed = true;
+        }
         let seeds = builtin_bots();
         for existing in &mut loaded {
             if let Some(seed) = seeds.iter().find(|s| s.id == existing.id) {
@@ -770,7 +650,7 @@ impl BotStore {
                 && let Some(ref cat) = patch.category
             {
                 let c = cat.trim().to_ascii_lowercase();
-                if matches!(c.as_str(), "specialist" | "custom") {
+                if c == "custom" {
                     b.category = c;
                 }
             }
@@ -981,20 +861,37 @@ impl BotStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn seeds_chad_pa_and_built_in_specialists_with_taskmaster_first() {
+    fn seeds_only_chad_taskmaster_pa_and_prunes_legacy_specialists() {
         let tmp = std::env::temp_dir().join(format!("tm-bots-seed-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
+        // Write a legacy specialist entry to confirm BotStore prunes built-in specialists cleanly.
+        let legacy = json!({
+            "bots": [{
+                "id": "meet-bot",
+                "name": "Milo",
+                "tagline": "Old specialist",
+                "description": "",
+                "avatar": "/bots/meet-bot.png",
+                "category": "specialist",
+                "builtin": true,
+                "pinned": true,
+                "created_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-01T00:00:00Z"
+            }]
+        });
+        std::fs::write(&tmp, legacy.to_string()).unwrap();
+
         let store = BotStore::for_test(tmp.clone());
         let list = store.list();
-        assert!(list.len() >= 6);
+        assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, DEFAULT_BOT_ID);
-        assert_eq!(list[0].avatar, "/icon.png");
+        assert_eq!(list[0].model_3d, "chad");
         assert!(list[0].has_capability("meet"));
         assert!(list[0].has_capability("computer"));
         assert!(list[0].has_capability("docs"));
-        assert!(list.iter().any(|b| b.id == "meet-bot" && b.avatar == "/bots/meet-bot.png"));
         let _ = std::fs::remove_file(&tmp);
     }
 

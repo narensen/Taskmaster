@@ -23,7 +23,7 @@ import { BotEditorModal } from "../components/BotEditorModal";
 import { toast } from "../overlay";
 import { navigate } from "../router";
 
-type FilterTab = "all" | "pinned" | "builtin" | "custom";
+type FilterTab = "all" | "pinned";
 
 export function Bots() {
   const [bots, setBots] = useState<Bot[]>([]);
@@ -69,9 +69,7 @@ export function Bots() {
     const needle = query.trim().toLowerCase();
     return bots.filter((b) => {
       if (b.id === chadPa?.id && !needle && tab === "all") return false;
-      if (tab === "pinned" && !b.pinned) return false;
-      if (tab === "builtin" && !b.builtin) return false;
-      if (tab === "custom" && b.builtin) return false;
+      if (tab === "pinned" && (!b.pinned || b.id === chadPa?.id)) return false;
       if (!needle) return true;
       return (
         b.name.toLowerCase().includes(needle) ||
@@ -128,7 +126,7 @@ export function Bots() {
           <h1 className="bots-title">Taskmaster Bot Store</h1>
           <p className="muted">
             Everyone&apos;s main Personal Assistant is Taskmaster — backed by our full computer, meetings,
-            presentations, routines, memory, and code engine. Spin up specialist or custom bots below.
+            presentations, routines, memory, and code engine. Create your own custom 3D bots below.
           </p>
         </div>
         <div className="row gap">
@@ -229,7 +227,7 @@ export function Bots() {
 
       <div className="bots-toolbar">
         <div className="bots-tabs" role="tablist" aria-label="Filter bots">
-          {(["all", "pinned", "builtin", "custom"] as const).map((t) => (
+          {(["all", "pinned"] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -238,13 +236,7 @@ export function Bots() {
               className={`bots-tab ${tab === t ? "is-on" : ""}`}
               onClick={() => setTab(t)}
             >
-              {t === "all"
-                ? "All"
-                : t === "pinned"
-                  ? "Pinned"
-                  : t === "builtin"
-                    ? "Built-in"
-                    : "Custom"}
+              {t === "all" ? "All Custom Bots" : "Pinned"}
             </button>
           ))}
         </div>
@@ -265,9 +257,9 @@ export function Bots() {
       ) : otherBots.length === 0 ? (
         <div className="bots-empty">
           <p className="small muted">
-            {tab === "custom"
-              ? "No custom bots yet. Create one with its own cute 3D logo, instructions, and backend powers."
-              : "No bots match your filter."}
+            {query.trim() || tab === "pinned"
+              ? "No custom bots match your filter."
+              : "No custom bots yet. Pick any 3D model, customize every color, and connect your favorite tools."}
           </p>
           <button
             type="button"
@@ -309,11 +301,7 @@ export function Bots() {
                   <div className="small muted clip">{bot.tagline}</div>
                   <div className="row gap" style={{ marginTop: 4 }}>
                     <span className="bot-kind-chip">
-                      {bot.id === "taskmaster-pa"
-                        ? "Main PA"
-                        : bot.builtin
-                          ? "Specialist"
-                          : "Custom"}
+                      {bot.id === "taskmaster-pa" ? "Main PA" : "Custom"}
                     </span>
                     {bot.harness && (
                       <span className="bot-model-chip mono">

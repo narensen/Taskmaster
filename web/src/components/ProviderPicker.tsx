@@ -161,6 +161,12 @@ function ProviderColumns({
   );
 }
 
+function preventScrollFocus(e: Event) {
+  e.preventDefault();
+  const target = e.currentTarget as HTMLElement | null;
+  requestAnimationFrame(() => target?.focus({ preventScroll: true }));
+}
+
 export function ProviderPicker({
   label,
   providers,
@@ -258,7 +264,16 @@ export function ProviderPicker({
       </Popover.Trigger>
       {open && (
         <Popover.Portal>
-          <Popover.Content asChild side={side} sideOffset={6} align={align} collisionPadding={12} sticky="always" hideWhenDetached>
+          <Popover.Content
+            asChild
+            side={side}
+            sideOffset={6}
+            align={align}
+            collisionPadding={12}
+            sticky="always"
+            hideWhenDetached
+            onOpenAutoFocus={preventScrollFocus}
+          >
             <div className="pop prov-pop">
               <ProviderColumns
                 providers={providers}
@@ -375,7 +390,16 @@ export function WorkersPicker({
       </Popover.Trigger>
       {open && (
         <Popover.Portal>
-          <Popover.Content asChild side={side} sideOffset={6} align={align} collisionPadding={12} sticky="always" hideWhenDetached>
+          <Popover.Content
+            asChild
+            side={side}
+            sideOffset={6}
+            align={align}
+            collisionPadding={12}
+            sticky="always"
+            hideWhenDetached
+            onOpenAutoFocus={preventScrollFocus}
+          >
             <div className="pop prov-pop workers-pop">
               <div className="workers-count-bar">
                 <div className="workers-count-label">

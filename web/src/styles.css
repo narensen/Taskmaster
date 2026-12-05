@@ -17108,3 +17108,375 @@ html.theme-dark {
     padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
   }
 }
+
+
+/* ===== Studio Step 2: Computer, Bots & Orb ===== */
+
+/* Shared 3D Bot Stage Ambient Aura (strictly behind 3D canvas — never tints UI text/buttons) */
+.bot-stage-aura {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 22px;
+  flex: none;
+  background: radial-gradient(
+    circle at 50% 48%,
+    color-mix(in srgb, var(--bot-glow, #9A9AA6) 24%, transparent) 0%,
+    transparent 70%
+  );
+  transition: transform var(--t-fast) var(--ease);
+}
+
+.bot-stage-aura.is-hero {
+  padding: 10px;
+  border-radius: 32px;
+  background: radial-gradient(
+    circle at 50% 48%,
+    color-mix(in srgb, var(--bot-glow, #9A9AA6) 26%, transparent) 0%,
+    transparent 72%
+  );
+}
+
+.comp-bot-page.mood-listening .bot-stage-aura.is-hero,
+.comp-bot-page.mood-error .bot-stage-aura.is-hero {
+  background: radial-gradient(
+    circle at 50% 48%,
+    color-mix(in srgb, var(--bad) 26%, transparent) 0%,
+    transparent 72%
+  );
+}
+
+/* Bot Hardware Swatch Dots (micro palette preview beside name/model) */
+.bot-swatch-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-sunken);
+}
+
+.bot-swatch-dots i {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: block;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+/* Bot Store Studio Cards & Toolbar */
+.shell .bot-hero-card,
+.shell .bot-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+  transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+}
+
+.shell .bot-card:hover,
+.shell .bot-hero-card:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-2);
+}
+
+.shell .bot-starter-chip {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  color: var(--ink);
+  transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+
+.shell .bot-starter-chip:hover {
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+}
+
+.shell .bots-tabs {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 3px;
+}
+
+.shell .bots-tab {
+  border-radius: 999px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.shell .bots-tab.is-on {
+  background: var(--bg-active);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.shell .bots-search {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+}
+
+.shell .bot-badge-pa,
+.shell .bot-kind-chip,
+.shell .bot-model-chip,
+.shell .bot-cap-pill {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+}
+
+/* Bot Editor Modal */
+.shell .bot-modal-backdrop {
+  background: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(6px);
+}
+
+.shell .bot-modal {
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-pop);
+}
+
+.shell .bot-field input[type="text"],
+.shell .bot-field select,
+.shell .bot-field textarea {
+  background: var(--bg-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  color: var(--ink);
+}
+
+.shell .bot-avatar-opt,
+.shell .bot-cap-item,
+.shell .bot-swatch-pill {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  color: var(--ink-2);
+}
+
+.shell .bot-avatar-opt.is-picked,
+.shell .bot-cap-item.is-on {
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+/* Computer Workspace (/computer): Chrome Pills, Quick Switcher, Urgent States, Drawer */
+.shell .comp-bot-page {
+  background: var(--bg);
+}
+
+.shell .comp-chat-head {
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.shell .comp-head-pill,
+.shell .comp-mode-seg {
+  border-radius: var(--r-ctl);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink-2);
+}
+
+.shell .comp-head-pill:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.shell .comp-head-pill.is-open,
+.shell .comp-mode-btn.is-on {
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.shell .comp-bot-dot-chip {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  border-radius: 999px;
+}
+
+.shell .comp-bot-dot-chip.is-on {
+  background: var(--bg-active);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+.shell .comp-suggestion-chip {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-ctl);
+  color: var(--ink-2);
+}
+
+.shell .comp-suggestion-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+/* Message Stream & Composer Surfaces */
+.shell .comp-msg-user {
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  color: var(--ink);
+}
+
+.shell .comp-composer {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-2);
+}
+
+.shell .comp-composer:focus-within {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-2), 0 0 0 2px var(--focus-ring);
+}
+
+.shell .comp-queued-bar,
+.shell .comp-voice-interim {
+  background: var(--bg-elev-2);
+  color: var(--ink);
+}
+
+/* Handoff & Status Badges (verified high contrast in both Dark & Light) */
+.shell .comp-handoff-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--coral-line);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-1);
+}
+
+.shell .comp-handoff-card .comp-handoff-pill,
+.shell .comp-status-tag.comp-status-needs_human,
+.shell .comp-status-tag.comp-status-failed {
+  color: var(--bad);
+  border-color: var(--coral-line);
+  background: var(--bg-elev-2);
+}
+
+.shell .comp-dot-needs_human,
+.shell .comp-dot-failed {
+  background: var(--bad);
+}
+
+.shell .comp-dot-running {
+  background: var(--ask);
+}
+
+.shell .comp-dot-done {
+  background: var(--good);
+}
+
+/* Dense Steps, Code Blocks, Docs & Side Drawer */
+.shell .comp-steps-card,
+.shell .comp-specialist-card,
+.shell .comp-md-codewrap,
+.shell .comp-md-table-wrap,
+.shell .comp-doc-card {
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: var(--r-pane);
+}
+
+.shell .comp-md-codehead,
+.shell .comp-md-table th {
+  background: var(--bg-elev-2);
+  color: var(--ink);
+}
+
+.shell .comp-drawer {
+  background: var(--bg-side);
+  border-left: 1px solid var(--line);
+}
+
+.shell .comp-drawer-tab {
+  border-radius: var(--r-ctl);
+  color: var(--muted);
+}
+
+.shell .comp-drawer-tab.is-on {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+
+/* Compact Density Adjustments */
+.shell.density-compact .comp-hero-identity .bot-stage-aura.is-hero {
+  transform: scale(0.76);
+  margin: -10px;
+}
+
+.shell.density-compact .bot-hero-card,
+.shell.density-compact .bot-card {
+  padding: 12px;
+}
+
+/* Floating Transparent Orb Companion (/orb) */
+.orb-companion {
+  background: rgba(14, 14, 17, 0.94);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 20px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
+}
+
+.orb-companion-aura {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border-radius: 999px;
+  background: radial-gradient(
+    circle at 50% 50%,
+    color-mix(in srgb, var(--bot-glow, #38BDF8) 28%, transparent) 0%,
+    transparent 70%
+  );
+  transition: transform 90ms var(--ease);
+}
+
+.orb-companion.mood-listening .orb-companion-aura,
+.orb-companion.mood-error .orb-companion-aura {
+  background: radial-gradient(
+    circle at 50% 50%,
+    color-mix(in srgb, var(--bad) 28%, transparent) 0%,
+    transparent 70%
+  );
+}
+
+.orb-mood-pill {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ink-2);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.orb-companion.mood-listening .orb-mood-pill,
+.orb-companion.mood-error .orb-mood-pill {
+  color: var(--bad);
+  border-color: var(--coral-line);
+}
+
+.orb-companion.mood-thinking .orb-mood-pill,
+.orb-companion.mood-speaking .orb-mood-pill {
+  color: var(--ask);
+}
+
+.orb-companion.mood-done .orb-mood-pill {
+  color: var(--good);
+}

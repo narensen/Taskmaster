@@ -66,8 +66,8 @@ import {
   type UiPreviewCard,
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
-import { BotAvatar } from "../components/BotAvatar";
-import type { BotMood } from "../components/BotScene3D";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
+import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { BotMarkdown } from "../components/BotMarkdown";
 import { ComputerLogsPanel } from "../components/ComputerLogsPanel";
@@ -449,6 +449,7 @@ export function Computer() {
   const botHeroMood: BotMood = useMemo(() => {
     if (voicePhase === "speaking") return "speaking";
     if (voicePhase === "listening") return "listening";
+    if (activeSession?.status === "needs_human") return "listening";
     if (voicePhase === "processing" || inSandbox) return "thinking";
     if (activeSession?.status === "failed") return "error";
     if (activeSession?.status === "done") return "done";
@@ -1438,10 +1439,15 @@ export function Computer() {
     </form>
   );
 
+  const activeBotModel = (activeBot?.model_3d || "chad") as BotModel3D;
+  const activeBotColors = activeBot?.colors ?? DEFAULT_MODEL_COLORS[activeBotModel] ?? DEFAULT_MODEL_COLORS.chad;
+  const activeBotGlow = activeBotColors.primary || DEFAULT_MODEL_COLORS.chad.primary;
+
   return (
     <div
-      className={`comp-bot-page ${inSandbox ? "comp-bot-live" : ""}`}
+      className={`comp-bot-page ${inSandbox ? "comp-bot-live" : ""} mood-${botHeroMood}`}
       data-testid="computer-page"
+      style={{ "--bot-glow": activeBotGlow } as React.CSSProperties}
     >
       {/* Center Messaging Canvas (chat history opens as a header popup instead of a permanent sidebar) */}
       <div className="comp-chat-main">
@@ -1575,7 +1581,7 @@ export function Computer() {
                   <BotAvatar
                     avatar={activeBot?.avatar || "/icon.png"}
                     model3d={activeBot?.model_3d}
-                    colors={activeBot?.colors}
+                    colors={{ ...activeBotColors, bg: "transparent" }}
                     name={activeBot?.name || "Taskmaster"}
                     size={20}
                     isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
@@ -1879,16 +1885,18 @@ export function Computer() {
           <div className="comp-hero-wrap">
             <div className="comp-hero">
               <div className="comp-hero-identity">
-                <BotAvatar
-                  avatar={activeBot?.avatar || "/icon.png"}
-                  model3d={activeBot?.model_3d}
-                  colors={activeBot?.colors}
-                  name={activeBot?.name || "Taskmaster"}
-                  size={108}
-                  mood={botHeroMood}
-                  audioLevel={audioLevel}
-                  isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
-                />
+                <div className="bot-stage-aura is-hero">
+                  <BotAvatar
+                    avatar={activeBot?.avatar || "/icon.png"}
+                    model3d={activeBot?.model_3d}
+                    colors={{ ...activeBotColors, bg: "transparent" }}
+                    name={activeBot?.name || "Taskmaster"}
+                    size={108}
+                    mood={botHeroMood}
+                    audioLevel={audioLevel}
+                    isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
+                  />
+                </div>
                 <div className="row gap small">
                   <h1 className="comp-hero-title">
                     {activeBot && activeBot.id !== "taskmaster-pa"
@@ -1910,6 +1918,8 @@ export function Computer() {
                 <div className="comp-bot-dots" aria-label="Quick bot switcher">
                   {bots.filter((b) => b.pinned || b.id === activeBot?.id).map((b) => {
                     const on = b.id === (activeBot?.id || "taskmaster-pa");
+                    const bm = (b.model_3d || "lumi") as BotModel3D;
+                    const bc = b.colors ?? DEFAULT_MODEL_COLORS[bm] ?? DEFAULT_MODEL_COLORS.lumi;
                     return (
                       <button
                         key={b.id}
@@ -1922,7 +1932,7 @@ export function Computer() {
                         <BotAvatar
                           avatar={b.avatar}
                           model3d={b.model_3d}
-                          colors={b.colors}
+                          colors={{ ...bc, bg: "transparent" }}
                           name={b.name}
                           size={24}
                           isMainPa={b.id === "taskmaster-pa"}

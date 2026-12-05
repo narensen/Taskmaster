@@ -258,14 +258,19 @@ export function BotEditorModal({
       >
         <div className="bot-modal-head">
           <div className="row gap">
-            <BotAvatar
-              avatar={avatar}
-              model3d={model3d}
-              colors={colors}
-              name={name || "New Bot"}
-              size={64}
-              isMainPa={bot?.id === "taskmaster-pa" || model3d === "chad"}
-            />
+            <div
+              className="bot-stage-aura"
+              style={{ "--bot-glow": colors.primary } as React.CSSProperties}
+            >
+              <BotAvatar
+                avatar={avatar}
+                model3d={model3d}
+                colors={{ ...colors, bg: "transparent" }}
+                name={name || "New Bot"}
+                size={68}
+                isMainPa={bot?.id === "taskmaster-pa" || model3d === "chad"}
+              />
+            </div>
             <div>
               <div className="strong">{bot ? `Configure ${bot.name}` : "Create a Custom 3D Bot"}</div>
               <div className="small muted">

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Mic, MicOff, Square, X } from "lucide-react";
 import { api, type Bot, type ComputerSession } from "../api";
-import { BotAvatar } from "../components/BotAvatar";
-import type { BotMood } from "../components/BotScene3D";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
+import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { openMainRoute } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
@@ -111,6 +111,25 @@ export function OrbCompanion() {
               ? "done"
               : "idle";
 
+  const moodLabel =
+    mood === "speaking"
+      ? "Speaking"
+      : mood === "listening"
+        ? "Listening"
+        : mood === "thinking"
+          ? "Thinking"
+          : mood === "error"
+            ? "Check error"
+            : mood === "done"
+              ? "Done"
+              : "Ready";
+
+  const resolvedModel = (bot?.model_3d || "orb") as BotModel3D;
+  const activeColors = {
+    ...(bot?.colors ?? DEFAULT_MODEL_COLORS[resolvedModel] ?? DEFAULT_MODEL_COLORS.orb),
+    bg: "transparent",
+  };
+
   const toggleMic = () => {
     const vc = voiceRef.current;
     if (!vc) return;
@@ -128,15 +147,24 @@ export function OrbCompanion() {
     session?.final_reply || session?.stream_text || (session?.status === "running" ? "Thinking…" : "");
 
   return (
-    <div className="orb-companion" data-testid="orb-companion">
+    <div
+      className={`orb-companion mood-${mood}`}
+      data-testid="orb-companion"
+      style={{ "--bot-glow": activeColors.primary } as React.CSSProperties}
+    >
       <div className="orb-companion-top" data-tauri-drag-region>
-        <span className="small strong clip">{bot?.name || "Taskmaster Orb"}</span>
+        <div className="row gap small" style={{ minWidth: 0 }}>
+          <span className={`studio-hero-dot mood-${mood}`} aria-hidden />
+          <span className="small strong clip">{bot?.name || "Taskmaster Orb"}</span>
+        </div>
         <div className="row gap small">
+          <span className="orb-mood-pill">{moodLabel}</span>
           <button
             type="button"
             className="orb-mini-btn"
             onClick={() => void openMainRoute(`/computer${bot ? `?bot=${encodeURIComponent(bot.id)}` : ""}`)}
             title="Open full workspace"
+            aria-label="Open full workspace"
           >
             <ArrowUpRight size={12} />
           </button>
@@ -145,6 +173,7 @@ export function OrbCompanion() {
             className="orb-mini-btn"
             onClick={() => window.close()}
             title="Close companion"
+            aria-label="Close companion"
           >
             <X size={12} />
           </button>
@@ -152,16 +181,21 @@ export function OrbCompanion() {
       </div>
 
       <div className="orb-companion-stage">
-        <BotAvatar
-          avatar={bot?.avatar}
-          model3d={bot?.model_3d || "orb"}
-          colors={bot?.colors}
-          name={bot?.name || "Dots Orb"}
-          size={132}
-          mood={mood}
-          audioLevel={audioLevel}
-          isMainPa={bot?.id === "taskmaster-pa"}
-        />
+        <div
+          className="orb-companion-aura"
+          style={{ transform: `scale(${1 + audioLevel * 0.08})` }}
+        >
+          <BotAvatar
+            avatar={bot?.avatar}
+            model3d={resolvedModel}
+            colors={activeColors}
+            name={bot?.name || "Dots Orb"}
+            size={132}
+            mood={mood}
+            audioLevel={audioLevel}
+            isMainPa={bot?.id === "taskmaster-pa"}
+          />
+        </div>
       </div>
 
       {(interim || replyPreview) && (

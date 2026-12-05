@@ -18,7 +18,8 @@ import {
   type BotCapabilityMeta,
   type ColorThemePreset,
 } from "../api";
-import { BotAvatar } from "../components/BotAvatar";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
+import type { BotModel3D } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { toast } from "../overlay";
 import { navigate } from "../router";
@@ -145,16 +146,22 @@ export function Bots() {
       </div>
 
       {chadPa && !query.trim() && tab === "all" && (
-        <section className="bot-hero-card" data-testid="chad-pa-hero">
+        <section
+          className="bot-hero-card"
+          data-testid="chad-pa-hero"
+          style={{ "--bot-glow": chadPa.colors?.primary || DEFAULT_MODEL_COLORS.chad.primary } as React.CSSProperties}
+        >
           <div className="bot-hero-main">
-            <BotAvatar
-              avatar={chadPa.avatar}
-              model3d={chadPa.model_3d}
-              colors={chadPa.colors}
-              name={chadPa.name}
-              size={96}
-              isMainPa
-            />
+            <div className="bot-stage-aura is-hero">
+              <BotAvatar
+                avatar={chadPa.avatar}
+                model3d={chadPa.model_3d}
+                colors={{ ...(chadPa.colors ?? DEFAULT_MODEL_COLORS.chad), bg: "transparent" }}
+                name={chadPa.name}
+                size={96}
+                isMainPa
+              />
+            </div>
             <div className="bot-hero-copy">
               <div className="row gap small">
                 <h2 className="bot-hero-name">{chadPa.name}</h2>
@@ -274,17 +281,27 @@ export function Bots() {
         </div>
       ) : (
         <div className="bots-grid" data-testid="bots-grid">
-          {otherBots.map((bot) => (
-            <article key={bot.id} className="bot-card" data-bot-id={bot.id}>
+          {otherBots.map((bot) => {
+            const rigKey = (bot.model_3d || "lumi") as BotModel3D;
+            const palette = bot.colors ?? DEFAULT_MODEL_COLORS[rigKey] ?? DEFAULT_MODEL_COLORS.lumi;
+            return (
+            <article
+              key={bot.id}
+              className="bot-card"
+              data-bot-id={bot.id}
+              style={{ "--bot-glow": palette.primary } as React.CSSProperties}
+            >
               <div className="bot-card-head">
-                <BotAvatar
-                  avatar={bot.avatar}
-                  model3d={bot.model_3d}
-                  colors={bot.colors}
-                  name={bot.name}
-                  size={64}
-                  isMainPa={bot.id === "taskmaster-pa"}
-                />
+                <div className="bot-stage-aura">
+                  <BotAvatar
+                    avatar={bot.avatar}
+                    model3d={bot.model_3d}
+                    colors={{ ...palette, bg: "transparent" }}
+                    name={bot.name}
+                    size={64}
+                    isMainPa={bot.id === "taskmaster-pa"}
+                  />
+                </div>
                 <div className="bot-card-meta grow">
                   <div className="row between gap">
                     <h3 className="bot-card-name clip">{bot.name}</h3>
@@ -299,9 +316,15 @@ export function Bots() {
                     </button>
                   </div>
                   <div className="small muted clip">{bot.tagline}</div>
-                  <div className="row gap" style={{ marginTop: 4 }}>
+                  <div className="row gap wrap" style={{ marginTop: 6 }}>
                     <span className="bot-kind-chip">
                       {bot.id === "taskmaster-pa" ? "Main PA" : "Custom"}
+                    </span>
+                    <span className="bot-swatch-dots" title={`Finish: ${palette.finish || "clay"}`} aria-hidden>
+                      <i style={{ background: palette.primary }} />
+                      <i style={{ background: palette.secondary }} />
+                      <i style={{ background: palette.accent }} />
+                      <i style={{ background: palette.eyes }} />
                     </span>
                     {bot.harness && (
                       <span className="bot-model-chip mono">
@@ -368,7 +391,8 @@ export function Bots() {
                 )}
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       )}
 

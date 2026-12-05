@@ -27,7 +27,6 @@ import {
   Laptop,
   Maximize2,
   MessageSquare,
-  MessageSquarePlus,
   Minimize2,
   Monitor,
   MousePointer2,
@@ -102,42 +101,28 @@ interface ConversationThread {
 }
 
 function groupThreads(sessions: ComputerSessionSummary[]): ConversationThread[] {
-  const byId = new Map<string, ComputerSessionSummary>();
-  for (const s of sessions) byId.set(s.id, s);
-
-  const rootOf = (id: string): string => {
-    let cur = id;
-    const seen = new Set<string>();
-    while (true) {
-      if (seen.has(cur)) return cur;
-      seen.add(cur);
-      const pid = byId.get(cur)?.parent_session_id;
-      if (!pid || !byId.has(pid)) return cur;
-      cur = pid;
-    }
-  };
-
+  // Enforce ONE persistent continuous conversation per bot (`bot_id`), isolated cleanly.
   const buckets = new Map<string, ComputerSessionSummary[]>();
   for (const s of sessions) {
-    const root = rootOf(s.id);
-    const list = buckets.get(root);
+    const botId = s.bot_id || "taskmaster-pa";
+    const list = buckets.get(botId);
     if (list) list.push(s);
-    else buckets.set(root, [s]);
+    else buckets.set(botId, [s]);
   }
 
   const threads: ConversationThread[] = [];
-  for (const [rootId, items] of buckets) {
+  for (const [botId, items] of buckets) {
     items.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
     const first = items[0];
     const last = items[items.length - 1];
     if (!first || !last) continue;
     threads.push({
-      rootId,
+      rootId: botId,
       latestId: last.id,
-      botId: last.bot_id || first.bot_id || "taskmaster-pa",
+      botId,
       botName: last.bot_name || first.bot_name || "Taskmaster",
       botAvatar: last.bot_avatar || first.bot_avatar || "/icon.png",
-      title: first.task,
+      title: last.task || first.task,
       status: last.status,
       harness: last.harness,
       model: last.model,
@@ -182,7 +167,6 @@ export function Computer() {
   const userPicked = useRef(false);
   const [providerStatuses, setProviderStatuses] = useState<ProviderStatus[]>([]);
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
-  const [activeRootId, setActiveRootId] = useState<string | null>(null);
   const [turns, setTurns] = useState<ComputerSession[]>([]);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [handoffNote, setHandoffNote] = useState("");
@@ -222,7 +206,12 @@ export function Computer() {
   }, [providerStatuses]);
 
   const threads = useMemo(() => groupThreads(sessions), [sessions]);
-  const activeSession = turns.length > 0 ? turns[turns.length - 1] : null;
+  const currentBotId = selectedBotId || "taskmaster-pa";
+  const visibleTurns = useMemo(
+    () => turns.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId),
+    [turns, currentBotId],
+  );
+  const activeSession = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1] : null;
   const inSandbox = activeSession?.status === "running" || activeSession?.status === "needs_human";
   const isVirtual = caps?.mode === "virtual" && Boolean(caps.virtual_desktop?.running);
 
@@ -279,6 +268,12 @@ export function Computer() {
     () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.id === "taskmaster-pa") ?? null,
     [bots, selectedBotId],
   );
+  const activeBotHasComputer = activeBot ? activeBot.capabilities.includes("computer") : true;
+  const activeBotHasBrowserOrMeet = activeBot
+    ? activeBot.capabilities.includes("computer") ||
+      activeBot.capabilities.includes("browser") ||
+      activeBot.capabilities.includes("meet")
+    : true;
 
   const loadBots = () => {
     void api.bots().then((res) => {
@@ -289,12 +284,22 @@ export function Computer() {
     }, () => {});
   };
 
+  const openBotChat = async (botId: string, list: ComputerSessionSummary[]) => {
+    const t = groupThreads(list).find((x) => x.botId === botId);
+    if (t) {
+      await openThread(t);
+    } else {
+      setTurns([]);
+      setScreen(null);
+      setError(null);
+    }
+  };
+
   const selectBot = (bot: Bot) => {
     setSelectedBotId(bot.id);
     setBotMenuOpen(false);
-    if (turns.length > 0 && !inSandbox) {
-      setActiveRootId(null);
-      setTurns([]);
+    if (!bot.capabilities.includes("computer") && drawerOpen && drawerTab === "screen") {
+      setDrawerOpen(false);
     }
     if (bot.harness && installedProviders.some((p) => p.id === bot.harness)) {
       userPicked.current = true;
@@ -306,6 +311,7 @@ export function Computer() {
     const q = new URLSearchParams(window.location.search);
     q.set("bot", bot.id);
     window.history.replaceState(null, "", `/computer?${q.toString()}`);
+    void openBotChat(bot.id, sessions);
   };
 
   const onProviderChange = (nextId: string) => {
@@ -323,17 +329,18 @@ export function Computer() {
   };
 
   const openThread = async (thread: ConversationThread) => {
-    setActiveRootId(thread.rootId);
-    if (thread.botId) setSelectedBotId(thread.botId);
+    if (thread.botId && thread.botId !== selectedBotId) {
+      setSelectedBotId(thread.botId);
+    }
     setError(null);
-    const ids = thread.turnIds.slice(-12);
+    const ids = thread.turnIds.slice(-20);
     const loaded = await Promise.all(
       ids.map((id) => api.getComputerSession(id).catch(() => null)),
     );
     const valid = loaded.filter((x): x is ComputerSession => x !== null);
     setTurns(valid);
     const lastScreen = [...valid].reverse().find((t) => t.latest_screen)?.latest_screen ?? null;
-    if (lastScreen) setScreen(lastScreen);
+    setScreen(lastScreen);
   };
 
   const loadSessions = () => {
@@ -342,12 +349,9 @@ export function Computer() {
         setSessions(res.sessions);
         if (!initialLoaded.current) {
           initialLoaded.current = true;
-          const grouped = groupThreads(res.sessions);
-          const liveThread = grouped.find(
-            (t) => t.status === "running" || t.status === "needs_human",
-          );
-          if (liveThread) {
-            void openThread(liveThread);
+          const sp = new URLSearchParams(window.location.search);
+          if (!sp.get("session")) {
+            void openBotChat(selectedBotId || "taskmaster-pa", res.sessions);
           }
         }
       },
@@ -367,7 +371,8 @@ export function Computer() {
     }
     const single = await api.getComputerSession(sessionId).catch(() => null);
     if (single) {
-      setActiveRootId(single.parent_session_id ?? single.id);
+      const botId = single.bot_id || "taskmaster-pa";
+      setSelectedBotId(botId);
       setTurns([single]);
     }
   };
@@ -400,17 +405,15 @@ export function Computer() {
     const timer = window.setInterval(() => {
       void api.computerSessions().then((res) => {
         setSessions(res.sessions);
-        if (activeRootId) {
-          const grouped = groupThreads(res.sessions);
-          const cur = grouped.find((t) => t.rootId === activeRootId);
-          if (cur && cur.turnIds.length > turns.length) {
-            void openThread(cur);
-          }
+        const grouped = groupThreads(res.sessions);
+        const cur = grouped.find((t) => t.botId === currentBotId);
+        if (cur && cur.turnIds.length > visibleTurns.length) {
+          void openThread(cur);
         }
       }, () => {});
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [activeRoutineCount, drawerOpen, activeRootId, turns.length]);
+  }, [activeRoutineCount, drawerOpen, currentBotId, visibleTurns.length]);
 
   // Poll ONLY the active running/needs_human turn; update that turn in place.
   useEffect(() => {
@@ -472,12 +475,12 @@ export function Computer() {
     return () => window.clearInterval(timer);
   }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, caps?.enabled, inSandbox]);
 
-  // Smooth auto-scroll when turns or latest steps grow.
+  // Smooth auto-scroll when visible turns or latest steps grow.
   const latestStepCount = activeSession?.steps?.length ?? 0;
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [turns.length, latestStepCount, latestActivityCount, activeSession?.status]);
+  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status]);
 
   // Auto-resize Grok-style composer textarea.
   useEffect(() => {
@@ -487,14 +490,13 @@ export function Computer() {
     el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
   }, [draft]);
 
-  const startNewChat = () => {
-    if (inSandbox) {
-      toast("A session is still running", "Stop it first or switch back from history.");
-    }
-    setActiveRootId(null);
-    setTurns([]);
+  const clearActiveBotChat = async () => {
+    await api.clearComputerSessions(currentBotId);
+    setTurns((prev) => prev.filter((t) => (t.bot_id || "taskmaster-pa") !== currentBotId));
+    setScreen(null);
     setError(null);
-    window.setTimeout(() => textareaRef.current?.focus(), 30);
+    loadSessions();
+    toast(`Cleared ${activeBot?.name || "bot"} chat`);
   };
 
   const toggle = async (next: boolean) => {
@@ -729,17 +731,17 @@ export function Computer() {
         loadSessions();
         return;
       }
-      if (!caps?.enabled) {
-        const updated = await api.setComputerUse(true);
-        setCaps(updated);
-      }
       const harness = selectedProvider || activeProvider?.id || undefined;
       const model = selectedModel || undefined;
+      const existingThread = threads.find((t) => t.botId === currentBotId);
       const parentId =
-        parentOverride !== undefined ? (parentOverride ?? undefined) : activeSession?.id;
+        parentOverride !== undefined
+          ? (parentOverride ?? undefined)
+          : (activeSession?.id ?? existingThread?.latestId);
       const attachmentIds = attachedDocs.map((d) => d.id);
       if (
         !parentId &&
+        activeBotHasComputer &&
         activeBot?.desktop_mode &&
         (activeBot.desktop_mode === "virtual" || activeBot.desktop_mode === "host") &&
         caps?.mode !== activeBot.desktop_mode
@@ -749,19 +751,13 @@ export function Computer() {
       }
       const started = await api.startComputerSession({
         task: prompt,
-        bot_id: activeBot?.id || selectedBotId || "taskmaster-pa",
+        bot_id: currentBotId,
         harness,
         model,
         parent_session_id: parentId,
         attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
       });
-      setTurns((prev) => {
-        if (!parentId) {
-          setActiveRootId(started.id);
-          return [started];
-        }
-        return [...prev, started];
-      });
+      setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
       setDraft("");
       setAttachedDocs([]);
       loadSessions();
@@ -792,13 +788,13 @@ export function Computer() {
 
   const deleteThread = async (thread: ConversationThread) => {
     try {
-      await api.deleteComputerSession(thread.latestId);
-      if (activeRootId === thread.rootId) {
-        setActiveRootId(null);
+      await api.clearComputerSessions(thread.botId);
+      if (thread.botId === currentBotId) {
         setTurns([]);
+        setScreen(null);
       }
       loadSessions();
-      toast("Conversation deleted");
+      toast(`Cleared ${thread.botName} chat`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -807,7 +803,6 @@ export function Computer() {
   const clearHistory = async () => {
     await api.clearComputerSessions();
     if (!inSandbox) {
-      setActiveRootId(null);
       setTurns([]);
     }
     loadSessions();
@@ -904,8 +899,8 @@ export function Computer() {
         placeholder={
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
-            : turns.length > 0
-              ? `Reply to ${activeBot?.name || "Taskmaster"}…`
+            : visibleTurns.length > 0
+              ? `Message ${activeBot?.name || "Taskmaster"}…`
               : activeBot && activeBot.id !== "taskmaster-pa"
                 ? `Message ${activeBot.name} — ${activeBot.tagline}…`
                 : "Ask Taskmaster (your PA) to handle docs, meetings, computer tasks, or code…"
@@ -961,16 +956,18 @@ export function Computer() {
           >
             <Paperclip size={14} />
           </button>
-          <button
-            type="button"
-            className="comp-icon-btn"
-            disabled={!caps?.enabled || capturing}
-            onClick={() => void capture(true)}
-            title="Capture live desktop screen"
-            aria-label="Capture live desktop screen"
-          >
-            <Camera size={14} />
-          </button>
+          {activeBotHasComputer && (
+            <button
+              type="button"
+              className="comp-icon-btn"
+              disabled={!caps?.enabled || capturing}
+              onClick={() => void capture(true)}
+              title="Capture live desktop screen"
+              aria-label="Capture live desktop screen"
+            >
+              <Camera size={14} />
+            </button>
+          )}
         </div>
 
         <div className="comp-composer-send">
@@ -1028,28 +1025,17 @@ export function Computer() {
                   <Popover.Content asChild side="bottom" align="start" sideOffset={8} collisionPadding={12} sticky="always">
                     <div className="pop comp-chats-pop" role="dialog" aria-label="Computer conversations">
                       <div className="comp-chats-pop-head">
-                        <span className="small strong">Chats</span>
-                        <button
-                          type="button"
-                          className="comp-head-pill"
-                          onClick={() => {
-                            startNewChat();
-                            setChatsOpen(false);
-                          }}
-                        >
-                          <MessageSquarePlus size={12} aria-hidden />
-                          <span>New chat</span>
-                        </button>
+                        <span className="small strong">Bot Chats (1 per bot)</span>
                       </div>
 
                       <div className="comp-rail-list">
                         {threads.length === 0 ? (
                           <div className="comp-rail-empty small muted">
-                            No conversations yet. Ask Taskmaster to control Chrome, Cursor, or any desktop app.
+                            No bot conversations yet. Each bot keeps one continuous chat here.
                           </div>
                         ) : (
                           threads.map((t) => {
-                            const isSelected = activeRootId === t.rootId;
+                            const isSelected = currentBotId === t.botId;
                             return (
                               <div
                                 key={t.rootId}
@@ -1060,7 +1046,9 @@ export function Computer() {
                                   className={`comp-thread-item ${isSelected ? "is-active" : ""}`}
                                   onClick={() => {
                                     setChatsOpen(false);
-                                    void openThread(t);
+                                    const b = botById.get(t.botId);
+                                    if (b) selectBot(b);
+                                    else void openThread(t);
                                   }}
                                 >
                                   <div className="comp-thread-head">
@@ -1074,11 +1062,12 @@ export function Computer() {
                                       isMainPa={t.botId === "taskmaster-pa"}
                                     />
                                     <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
-                                    <span className="comp-thread-title clip">{t.title}</span>
+                                    <span className="strong">{t.botName}</span>
+                                    <span className="comp-thread-title clip muted">· {t.title}</span>
                                   </div>
                                   <div className="comp-thread-meta">
                                     <span className="mono">{t.harness}</span>
-                                    {t.turnIds.length > 1 && <span>· {t.turnIds.length} turns</span>}
+                                    <span>· {t.turnIds.length} {t.turnIds.length === 1 ? "turn" : "turns"}</span>
                                     {t.totalSteps > 0 && <span>· {t.totalSteps} steps</span>}
                                     <span className="comp-thread-time">{formatRelativeTime(t.updatedAt)}</span>
                                   </div>
@@ -1086,8 +1075,8 @@ export function Computer() {
                                 <button
                                   type="button"
                                   className="comp-thread-del"
-                                  title="Delete conversation"
-                                  aria-label="Delete conversation"
+                                  title={`Clear ${t.botName} chat`}
+                                  aria-label={`Clear ${t.botName} chat`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void deleteThread(t);
@@ -1110,9 +1099,9 @@ export function Computer() {
                               void clearHistory();
                               setChatsOpen(false);
                             }}
-                            title="Clear saved computer conversations"
+                            title="Clear all bot conversations"
                           >
-                            <Trash2 size={12} /> Clear history
+                            <Trash2 size={12} /> Clear all chats
                           </button>
                         </div>
                       )}
@@ -1121,15 +1110,19 @@ export function Computer() {
                 </Popover.Portal>
               )}
             </Popover.Root>
-            <button
-              type="button"
-              className="comp-icon-btn"
-              onClick={startNewChat}
-              title="New chat"
-              aria-label="New chat"
-            >
-              <MessageSquarePlus size={14} />
-            </button>
+            {visibleTurns.length > 0 && (
+              <button
+                type="button"
+                className="comp-icon-btn"
+                disabled={inSandbox}
+                onClick={() => void clearActiveBotChat()}
+                title={`Clear ${activeBot?.name || "bot"} chat`}
+                aria-label="Clear active bot chat"
+                data-testid="computer-clear-chat-btn"
+              >
+                <Trash2 size={14} />
+              </button>
+            )}
             <Popover.Root open={botMenuOpen} onOpenChange={setBotMenuOpen} modal={false}>
               <Popover.Trigger asChild>
                 <button
@@ -1239,45 +1232,49 @@ export function Computer() {
                 </Popover.Portal>
               )}
             </Popover.Root>
-            <div className="comp-mode-seg" role="group" aria-label="Computer desktop mode">
+            {activeBotHasComputer && (
+              <div className="comp-mode-seg" role="group" aria-label="Computer desktop mode">
+                <button
+                  type="button"
+                  className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
+                  disabled={switchingMode}
+                  onClick={() => void switchMode("virtual")}
+                  title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
+                >
+                  <Monitor size={12} aria-hidden />
+                  <span>
+                    {switchingMode && !isVirtual
+                      ? "Booting…"
+                      : isVirtual
+                        ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
+                        : "Virtual"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
+                  disabled={switchingMode}
+                  onClick={() => void switchMode("host")}
+                  title="Control your real laptop desktop directly"
+                >
+                  <Laptop size={12} aria-hidden />
+                  <span>My Screen</span>
+                </button>
+              </div>
+            )}
+            {activeBotHasBrowserOrMeet && (
               <button
                 type="button"
-                className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
-                disabled={switchingMode}
-                onClick={() => void switchMode("virtual")}
-                title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
+                className="comp-head-pill"
+                disabled={openingVirtualLogin}
+                onClick={() => void openVirtualChromeLogin()}
+                title="Open Virtual Chrome on your screen to sign in once for private Google Meets (free Jitsi via meet.ffmuc.net is most preferred — zero login needed)"
+                data-testid="virtual-chrome-signin-btn"
               >
-                <Monitor size={12} aria-hidden />
-                <span>
-                  {switchingMode && !isVirtual
-                    ? "Booting…"
-                    : isVirtual
-                      ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
-                      : "Virtual"}
-                </span>
+                <ExternalLink size={12} aria-hidden />
+                <span>{openingVirtualLogin ? "Opening…" : "Virtual Chrome Sign-In"}</span>
               </button>
-              <button
-                type="button"
-                className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
-                disabled={switchingMode}
-                onClick={() => void switchMode("host")}
-                title="Control your real laptop desktop directly"
-              >
-                <Laptop size={12} aria-hidden />
-                <span>My Screen</span>
-              </button>
-            </div>
-            <button
-              type="button"
-              className="comp-head-pill"
-              disabled={openingVirtualLogin}
-              onClick={() => void openVirtualChromeLogin()}
-              title="Open Virtual Chrome on your screen to sign in once for private Google Meets (free Jitsi via meet.ffmuc.net is most preferred — zero login needed)"
-              data-testid="virtual-chrome-signin-btn"
-            >
-              <ExternalLink size={12} aria-hidden />
-              <span>{openingVirtualLogin ? "Opening…" : "Virtual Chrome Sign-In"}</span>
-            </button>
+            )}
             {inSandbox && activeSession && (
               <div className="comp-live-pill" role="status" aria-live="polite">
                 <span
@@ -1311,7 +1308,7 @@ export function Computer() {
           </div>
 
           <div className="row gap">
-            {caps?.wayland && (
+            {activeBotHasComputer && caps?.wayland && (
               <button
                 type="button"
                 className={`comp-head-pill ${caps.wayland_remote_connected ? "is-ready" : ""}`}
@@ -1358,24 +1355,37 @@ export function Computer() {
               <FileText size={12} aria-hidden />
               <span>Logs</span>
             </button>
-            <button
-              type="button"
-              className={`comp-head-pill ${drawerOpen && drawerTab === "screen" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "screen")}
-              title="Toggle Live Screen & Quick Controls"
-            >
-              <PanelRight size={13} aria-hidden />
-              <span>Screen &amp; tools</span>
-            </button>
-            <div className="comp-enable-switch" title="Enable or pause Computer control">
-              <Switch
-                on={Boolean(caps?.enabled)}
-                disabled={toggling || !caps}
-                label={caps?.enabled ? "Disable computer control" : "Enable computer control"}
-                onChange={(next) => void toggle(next)}
-              />
-              <span className="comp-enable-state small">{caps?.enabled ? "On" : "Off"}</span>
-            </div>
+            {activeBotHasComputer ? (
+              <>
+                <button
+                  type="button"
+                  className={`comp-head-pill ${drawerOpen && drawerTab === "screen" ? "is-open" : ""}`}
+                  onClick={() => toggleDrawer(undefined, "screen")}
+                  title="Toggle Live Screen & Quick Controls"
+                >
+                  <PanelRight size={13} aria-hidden />
+                  <span>Screen &amp; tools</span>
+                </button>
+                <div className="comp-enable-switch" title="Enable or pause Computer control">
+                  <Switch
+                    on={Boolean(caps?.enabled)}
+                    disabled={toggling || !caps}
+                    label={caps?.enabled ? "Disable computer control" : "Enable computer control"}
+                    onChange={(next) => void toggle(next)}
+                  />
+                  <span className="comp-enable-state small">{caps?.enabled ? "On" : "Off"}</span>
+                </div>
+              </>
+            ) : (
+              <span
+                className="comp-head-pill"
+                data-testid="computer-mcp-only-badge"
+                title="This bot runs pure MCP & chat tools without desktop screen access"
+              >
+                <Sparkles size={12} aria-hidden />
+                <span>MCP Mode</span>
+              </span>
+            )}
           </div>
         </header>
 
@@ -1401,7 +1411,7 @@ export function Computer() {
           </div>
         )}
 
-        {turns.length === 0 ? (
+        {visibleTurns.length === 0 ? (
           /* Bot-Centered Empty Landing State */
           <div className="comp-hero-wrap">
             <div className="comp-hero">
@@ -1494,7 +1504,7 @@ export function Computer() {
           <>
             <div className="comp-messages" role="log" aria-live="polite">
               <div className="comp-messages-inner">
-                {turns.map((turn) => {
+                {visibleTurns.map((turn) => {
                   const mainAgent = turn.agents.find((a) => a.id === "main") ?? turn.agents[0];
                   const specialists = turn.agents.filter((a) => a.id !== "main");
                   const stepsOpen = Boolean(expandedSteps[turn.id]);
@@ -1567,7 +1577,7 @@ export function Computer() {
                                 {stepsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                                 <span>
                                   {turn.steps.length}{" "}
-                                  {turn.steps.length === 1 ? "desktop action" : "desktop actions"}
+                                  {turn.steps.length === 1 ? "action" : "actions"}
                                 </span>
                                 <span className="comp-steps-preview mono clip">
                                   {turn.steps[turn.steps.length - 1]?.summary}
@@ -1789,15 +1799,17 @@ export function Computer() {
           <div className="comp-drawer-head">
             <div className="row gap small">
               <div className="comp-drawer-tabs" role="tablist" aria-label="Drawer view">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "screen"}
-                  className={`comp-drawer-tab ${drawerTab === "screen" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("screen")}
-                >
-                  {isVirtual ? `Virtual (${caps?.virtual_desktop?.display ?? "Xvfb"})` : "Screen"}
-                </button>
+                {activeBotHasComputer && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={drawerTab === "screen"}
+                    className={`comp-drawer-tab ${drawerTab === "screen" ? "is-on" : ""}`}
+                    onClick={() => setDrawerTab("screen")}
+                  >
+                    {isVirtual ? `Virtual (${caps?.virtual_desktop?.display ?? "Xvfb"})` : "Screen"}
+                  </button>
+                )}
                 <button
                   type="button"
                   role="tab"

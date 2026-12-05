@@ -242,3 +242,175 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
   await cardAgain.getByRole("button", { name: "Delete E2E Ops Bot" }).click();
   await expect(page.locator(".bot-card", { hasText: "E2E Ops Bot" })).toHaveCount(0);
 });
+
+test("each bot keeps one isolated continuous chat and non-computer MCP bots never auto-enable computer access", async ({ open, page }) => {
+  let toggleCalls = 0;
+  let lastStartedBody: Record<string, unknown> | null = null;
+  const paSession = {
+    id: "comp-pa-1",
+    bot_id: "taskmaster-pa",
+    bot_name: "Taskmaster",
+    bot_avatar: "/icon.png",
+    task: "Summarize my day",
+    harness: "grok-build",
+    model: null,
+    status: "done",
+    created_at: 1733300000,
+    parent_session_id: null,
+    agents: [{ id: "main", name: "Main Agent", role: "coordinator", task: "Summarize my day", harness: "grok-build", model: null, status: "reported", activity: [], report: "All caught up." }],
+    steps: [],
+    handoff: null,
+    latest_screen: null,
+    final_reply: "All caught up.",
+    error: null,
+  };
+  const mcpBotSession = {
+    id: "comp-mcp-1",
+    bot_id: "mcp-writer",
+    bot_name: "Writer Bot",
+    bot_avatar: "/icon.png",
+    task: "Draft weekly notes",
+    harness: "grok-build",
+    model: null,
+    status: "done",
+    created_at: 1733300100,
+    parent_session_id: null,
+    agents: [{ id: "main", name: "Main Agent", role: "coordinator", task: "Draft weekly notes", harness: "grok-build", model: null, status: "reported", activity: [], report: "Notes drafted via docs MCP." }],
+    steps: [{ seq: 1, ts: 1733300101, agent: "main", tool: "doc_create_docx", summary: "doc_create_docx \"weekly.docx\"", ok: true }],
+    handoff: null,
+    latest_screen: null,
+    final_reply: "Notes drafted via docs MCP.",
+    error: null,
+  };
+  const allSessions = [paSession, mcpBotSession];
+
+  await page.route("**/api/bots**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        bots: [
+          {
+            id: "taskmaster-pa",
+            name: "Taskmaster",
+            tagline: "Everyone's Personal Assistant",
+            description: "Main PA",
+            avatar: "/icon.png",
+            model_3d: "chad",
+            colors: { primary: "#E5E7EB", secondary: "#C4B5A0", accent: "#F59E0B", eyes: "#FFFFFF", bg: "#0A0A0D", finish: "marble" },
+            greeting: "Ready.",
+            instructions: "",
+            harness: "",
+            model: "",
+            desktop_mode: "virtual",
+            capabilities: ["computer", "browser", "meet", "docs", "memory"],
+            starters: [],
+            builtin: true,
+            pinned: true,
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+          {
+            id: "mcp-writer",
+            name: "Writer Bot",
+            tagline: "Docs & Memory only",
+            description: "MCP writer without desktop computer access",
+            avatar: "/icon.png",
+            model_3d: "milo",
+            colors: { primary: "#F48FB1", secondary: "#FCE4EC", accent: "#FDE047", eyes: "#FFF59D", bg: "#121118", finish: "clay" },
+            greeting: "Ready to write docs.",
+            instructions: "",
+            harness: "",
+            model: "",
+            desktop_mode: "virtual",
+            capabilities: ["docs", "memory", "web"],
+            starters: [],
+            builtin: false,
+            pinned: true,
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+        ],
+        avatars: [],
+        color_presets: [],
+        capabilities: [],
+      }),
+    });
+  });
+  await page.route("**/api/computer/status", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        enabled: false,
+        mode: "host",
+        os: "linux",
+        wayland: false,
+        wayland_remote_connected: false,
+        virtual_desktop: { supported: true, xvfb_installed: true, running: false, display: null, resolution: "1920x1080" },
+        screen_tool: null,
+        input_tool: null,
+        ocr_tool: null,
+        cdp_ready: false,
+        notes: [],
+      }),
+    });
+  });
+  await page.route("**/api/computer/toggle", async (route) => {
+    toggleCalls += 1;
+    await route.continue();
+  });
+  await page.route("**/api/computer/sessions**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === "/api/computer/sessions" && req.method() === "GET") {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ sessions: allSessions }) });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions" && req.method() === "POST") {
+      lastStartedBody = JSON.parse(req.postData() || "{}");
+      const created = {
+        ...mcpBotSession,
+        id: "comp-mcp-2",
+        task: String(lastStartedBody?.task ?? ""),
+        parent_session_id: lastStartedBody?.parent_session_id ?? null,
+        status: "done",
+        final_reply: "Follow-up complete without computer popup.",
+      };
+      allSessions.push(created);
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(created) });
+      return;
+    }
+    const id = url.pathname.split("/").pop();
+    const hit = allSessions.find((s) => s.id === id);
+    if (hit) {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(hit) });
+      return;
+    }
+    await route.fallback();
+  });
+
+  await open("/computer");
+  // Chad PA shows only its own isolated conversation initially
+  await expect(page.locator(".comp-messages")).toContainText("All caught up.");
+  await expect(page.locator(".comp-messages")).not.toContainText("Notes drafted via docs MCP.");
+
+  // Switch to MCP-only Writer Bot via Chats popup (lists 1 conversation per bot)
+  await page.getByTestId("computer-chats-btn").click();
+  const dialog = page.getByRole("dialog", { name: "Computer conversations" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator(".comp-thread-row")).toHaveCount(2);
+  await dialog.locator(".comp-thread-item", { hasText: "Writer Bot" }).click();
+
+  // Writer Bot loads ONLY its own isolated conversation, shows MCP Mode badge, and hides Computer controls
+  await expect(page.locator(".comp-messages")).toContainText("Notes drafted via docs MCP.");
+  await expect(page.locator(".comp-messages")).not.toContainText("All caught up.");
+  await expect(page.getByTestId("computer-mcp-only-badge")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Capture live desktop screen" })).toHaveCount(0);
+
+  // Sending a prompt to Writer Bot chains onto Writer Bot's own previous turn and NEVER auto-enables computer access
+  await page.getByLabel("Computer message").fill("Add Q4 summary section");
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect(page.locator(".comp-messages")).toContainText("Follow-up complete without computer popup.");
+  expect(toggleCalls).toBe(0);
+  expect(lastStartedBody?.bot_id).toBe("mcp-writer");
+  expect(lastStartedBody?.parent_session_id).toBe("comp-mcp-1");
+});

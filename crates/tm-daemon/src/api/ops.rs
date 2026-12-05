@@ -383,8 +383,20 @@ pub(super) async fn list_computer_sessions(State(app): State<Arc<App>>) -> Reply
     ok(json!({ "sessions": app.computer_team.list() }))
 }
 
-pub(super) async fn clear_computer_sessions(State(app): State<Arc<App>>) -> Reply {
-    app.computer_team.clear_history();
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct ClearComputerSessionsQuery {
+    bot_id: Option<String>,
+}
+
+pub(super) async fn clear_computer_sessions(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<ClearComputerSessionsQuery>,
+) -> Reply {
+    if let Some(bot_id) = q.bot_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        app.computer_team.clear_bot_history(bot_id);
+    } else {
+        app.computer_team.clear_history();
+    }
     ok(json!({ "ok": true }))
 }
 

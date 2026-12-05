@@ -280,14 +280,19 @@ fn dispatch(state: &McpState, grant: &Grant, msg: &Value) -> Result<Value, (i32,
     }
 }
 
-/// Every MCP tool-name prefix harnesses attach to Taskmaster's Dictionary server.
-pub const DICT_TOOL_PREFIXES: [&str; 6] = [
+/// Every MCP tool-name prefix harnesses attach to Taskmaster's Dictionary or Computer MCP server.
+/// Note: double-underscore prefixes MUST precede single-underscore ones so `taskmaster__foo`
+/// strips to `foo` instead of `_foo`.
+pub const DICT_TOOL_PREFIXES: [&str; 9] = [
     "mcp_dictionary_",
     "mcp__dictionary__",
     "dictionary__",
     "dictionary_",
     "dict__",
+    "mcp_taskmaster_",
+    "mcp__taskmaster__",
     "taskmaster__",
+    "taskmaster_",
 ];
 
 /// Strip any known Dictionary MCP server prefix from a tool name so aliases dispatch uniformly.
@@ -602,6 +607,10 @@ mod tests {
         for prefix in DICT_TOOL_PREFIXES {
             assert_eq!(strip_dict_prefix(&format!("{prefix}flow_query")), "flow_query");
         }
+        assert_eq!(strip_dict_prefix("taskmaster__computer_act"), "computer_act");
+        assert_eq!(strip_dict_prefix("taskmaster_computer_act"), "computer_act");
+        assert_eq!(strip_dict_prefix("mcp_taskmaster_computer_act"), "computer_act");
+        assert_eq!(strip_dict_prefix("mcp__taskmaster__computer_act"), "computer_act");
         assert_eq!(strip_dict_prefix("run_code"), "run_code");
         assert_eq!(strip_dict_prefix("other__tool"), "other__tool");
     }

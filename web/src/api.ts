@@ -1764,8 +1764,11 @@ export const api = {
     }>("POST", "/api/computer/act", body),
   computerSessions: () =>
     call<{ sessions: ComputerSessionSummary[] }>("GET", "/api/computer/sessions"),
-  clearComputerSessions: () =>
-    call<{ ok: boolean }>("DELETE", "/api/computer/sessions"),
+  clearComputerSessions: (botId?: string) =>
+    call<{ ok: boolean }>(
+      "DELETE",
+      botId ? `/api/computer/sessions?bot_id=${enc(botId)}` : "/api/computer/sessions",
+    ),
   deleteComputerSession: (id: string) =>
     call<{ ok: boolean; deleted: number }>("DELETE", `/api/computer/sessions/${enc(id)}`),
   startComputerSession: (body: {

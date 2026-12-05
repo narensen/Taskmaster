@@ -255,6 +255,79 @@ struct StreamTurn {
     usage: Usage,
     cost_usd: Option<f64>,
     model_used: Option<String>,
+    think_buf: String,
+    in_think: bool,
+}
+
+const THINK_OPEN_TAGS: [&str; 4] = ["<think>", "<thinking>", "<thought>", "<reasoning>"];
+const THINK_CLOSE_TAGS: [&str; 4] = ["</think>", "</thinking>", "</thought>", "</reasoning>"];
+
+fn push_filtered_content(turn: &mut StreamTurn, chunk: &str, events: &mpsc::Sender<HarnessEvent>) {
+    turn.think_buf.push_str(chunk);
+    loop {
+        let low = turn.think_buf.to_ascii_lowercase();
+        if !turn.in_think {
+            let earliest = THINK_OPEN_TAGS
+                .iter()
+                .filter_map(|tag| low.find(tag).map(|idx| (idx, tag.len())))
+                .min_by_key(|(idx, _)| *idx);
+            if let Some((idx, tag_len)) = earliest {
+                let before = turn.think_buf[..idx].to_string();
+                if !before.is_empty() {
+                    turn.text.push_str(&before);
+                    let _ = events.try_send(HarnessEvent::Text { text: before });
+                }
+                turn.think_buf.drain(..idx + tag_len);
+                turn.in_think = true;
+                continue;
+            }
+            // Hold back up to 11 trailing bytes in case an opening `<thought>` splits across chunks.
+            let hold = turn.think_buf.rfind('<').filter(|&i| turn.think_buf.len() - i <= 11);
+            let flush_end = hold.unwrap_or(turn.think_buf.len());
+            if flush_end > 0 {
+                let ready = turn.think_buf[..flush_end].to_string();
+                turn.think_buf.drain(..flush_end);
+                turn.text.push_str(&ready);
+                let _ = events.try_send(HarnessEvent::Text { text: ready });
+            }
+            break;
+        } else {
+            let earliest = THINK_CLOSE_TAGS
+                .iter()
+                .filter_map(|tag| low.find(tag).map(|idx| (idx, tag.len())))
+                .min_by_key(|(idx, _)| *idx);
+            if let Some((idx, tag_len)) = earliest {
+                let thought = turn.think_buf[..idx].to_string();
+                if !thought.is_empty() {
+                    let _ = events.try_send(HarnessEvent::Thought { text: thought });
+                }
+                turn.think_buf.drain(..idx + tag_len);
+                turn.in_think = false;
+                continue;
+            }
+            let hold = turn.think_buf.rfind('<').filter(|&i| turn.think_buf.len() - i <= 12);
+            let flush_end = hold.unwrap_or(turn.think_buf.len());
+            if flush_end > 0 {
+                let thought = turn.think_buf[..flush_end].to_string();
+                turn.think_buf.drain(..flush_end);
+                let _ = events.try_send(HarnessEvent::Thought { text: thought });
+            }
+            break;
+        }
+    }
+}
+
+fn flush_filtered_content(turn: &mut StreamTurn, events: &mpsc::Sender<HarnessEvent>) {
+    if turn.think_buf.is_empty() {
+        return;
+    }
+    let rem = std::mem::take(&mut turn.think_buf);
+    if turn.in_think {
+        let _ = events.try_send(HarnessEvent::Thought { text: rem });
+    } else {
+        turn.text.push_str(&rem);
+        let _ = events.try_send(HarnessEvent::Text { text: rem });
+    }
 }
 
 /// Parse one OpenAI/OpenRouter SSE `data: ...` JSON payload, updating `turn` and emitting events.
@@ -269,6 +342,7 @@ fn apply_sse_chunk(
         return Ok(false);
     }
     if trimmed == "[DONE]" {
+        flush_filtered_content(turn, events);
         return Ok(true);
     }
     let val: Value = match serde_json::from_str(trimmed) {
@@ -326,8 +400,7 @@ fn apply_sse_chunk(
             if let Some(content) = delta.get("content").and_then(Value::as_str)
                 && !content.is_empty()
             {
-                turn.text.push_str(content);
-                let _ = events.try_send(HarnessEvent::Text { text: content.to_string() });
+                push_filtered_content(turn, content, events);
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
@@ -852,6 +925,7 @@ impl OpenRouterSession {
                             break;
                         }
                     }
+                    flush_filtered_content(&mut turn, &ev);
                     turn.tool_calls = pending.into_values().collect();
                     Ok(turn)
                 })
@@ -1182,5 +1256,33 @@ mod tests {
         let ev2 = rx.try_recv().unwrap();
         assert_eq!(ev1, HarnessEvent::Thought { text: "thinking...".into() });
         assert_eq!(ev2, HarnessEvent::Text { text: "hello".into() });
+    }
+
+    #[test]
+    fn splits_inline_think_tags_out_of_content_stream() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut turn = StreamTurn::default();
+        let mut pending = BTreeMap::new();
+
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"<thi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"nk>secret plan</thi"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"nk>Final answer"}}]}"#,
+            "[DONE]",
+        ] {
+            apply_sse_chunk(chunk, &mut turn, &mut pending, &tx).unwrap();
+        }
+        assert_eq!(turn.text, "Final answer");
+        let mut thoughts = Vec::new();
+        let mut texts = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                HarnessEvent::Thought { text } => thoughts.push(text),
+                HarnessEvent::Text { text } => texts.push(text),
+                _ => {}
+            }
+        }
+        assert_eq!(thoughts.concat(), "secret plan");
+        assert_eq!(texts.concat(), "Final answer");
     }
 }

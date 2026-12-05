@@ -1079,7 +1079,7 @@ fn update_events(update: &Value) -> Vec<HarnessEvent> {
             let mut events = vec![HarnessEvent::ToolCall {
                 id: id.clone(),
                 name: tool_name(update),
-                input: update["rawInput"].clone(),
+                input: unwrap_raw_input(&update["rawInput"]),
             }];
             events.extend(tool_result(&id, update));
             events
@@ -1267,13 +1267,39 @@ fn read_cost(result: &Value) -> Option<f64> {
     places.iter().find_map(|place| keys.iter().find_map(|key| place[*key].as_f64()))
 }
 
+/// Unwrap harness-specific `rawInput` wrappers (such as Grok Build's `UseTool`
+/// `{ "variant": "UseTool", "tool_name": "...", "tool_input": { ... } }`) into the direct tool arguments.
+fn unwrap_raw_input(raw: &Value) -> Value {
+    if let Some(ti) = raw.get("tool_input") {
+        if ti.is_object() {
+            return ti.clone();
+        }
+        if let Some(s) = ti.as_str()
+            && let Ok(parsed) = serde_json::from_str::<Value>(s)
+            && parsed.is_object()
+        {
+            return parsed;
+        }
+    }
+    if raw.get("tool_name").is_some()
+        && let Some(args) = raw.get("arguments")
+        && args.is_object()
+    {
+        return args.clone();
+    }
+    raw.clone()
+}
+
 /// The tool being called. Antigravity gives a `name`; Grok Build puts an MCP tool's name in
 /// its input and a built-in's name in its metadata; the title is the last resort.
 fn tool_name(tool_call: &Value) -> String {
-    let name = tool_call["name"]
+    let direct = tool_call["name"]
         .as_str()
+        .filter(|s| !s.is_empty() && !matches!(*s, "UseTool" | "use_tool"));
+    let name = direct
         .or_else(|| tool_call["rawInput"]["tool_name"].as_str())
         .or_else(|| tool_call["_meta"]["x.ai/tool"]["name"].as_str())
+        .or_else(|| tool_call["name"].as_str())
         .or_else(|| tool_call["title"].as_str());
     name.unwrap_or_default().to_string()
 }
@@ -1286,7 +1312,7 @@ fn permission_request(tool_call: &Value) -> PermissionRequest {
         Some("fetch") => ToolKind::Fetch,
         _ => ToolKind::Other,
     };
-    let raw = &tool_call["rawInput"];
+    let raw = unwrap_raw_input(&tool_call["rawInput"]);
     let locations = tool_call["locations"].as_array().map(Vec::as_slice).unwrap_or_default();
     let mut paths: Vec<PathBuf> =
         locations.iter().filter_map(|l| l["path"].as_str()).map(PathBuf::from).collect();
@@ -1306,9 +1332,24 @@ fn permission_request(tool_call: &Value) -> PermissionRequest {
 
 /// Taskmaster's browser tools, however the harness prefixes their names.
 pub fn is_browser_tool(name: &str) -> bool {
-    ["browser_open", "browser_click", "browser_type", "browser_screenshot", "browser_console", "browser_audit"]
-        .iter()
-        .any(|tool| name.ends_with(tool))
+    [
+        "browser_open",
+        "browser_click",
+        "browser_type",
+        "browser_screenshot",
+        "browser_console",
+        "browser_audit",
+        "browser_batch",
+        "browser_dom",
+        "browser_fill",
+        "browser_eval",
+        "browser_tabs",
+        "browser_upload",
+        "browser_download",
+        "browser_extract",
+    ]
+    .iter()
+    .any(|tool| name.ends_with(tool))
 }
 
 /// Pick the one-off allow or reject option; never a standing "always" grant.
@@ -1397,6 +1438,27 @@ mod tests {
             "_meta": { "x.ai/tool": { "name": "use_tool", "kind": "use_tool" } }
         });
         assert_eq!(permission_request(&mcp).tool, "dict__cite");
+        let wrapped = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "name": "UseTool",
+            "rawInput": {
+                "variant": "UseTool",
+                "tool_name": "taskmaster__computer_act",
+                "tool_input": { "action": "open_url", "url": "https://mail.google.com" }
+            }
+        });
+        let events = update_events(&wrapped);
+        match &events[0] {
+            HarnessEvent::ToolCall { name, input, .. } => {
+                assert_eq!(name, "taskmaster__computer_act");
+                assert_eq!(input["action"], "open_url");
+                assert_eq!(input["url"], "https://mail.google.com");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(is_browser_tool("taskmaster__browser_batch"));
+        assert!(is_browser_tool("mcp__taskmaster__browser_dom"));
         let write = json!({
             "kind": "edit", "title": "Write `/w/greeting.ts`",
             "rawInput": { "variant": "Write", "file_path": "/w/greeting.ts", "content": "x" },

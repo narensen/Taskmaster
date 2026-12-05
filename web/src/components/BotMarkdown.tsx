@@ -1,5 +1,7 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Check, Copy, Eye } from "lucide-react";
 import { api } from "../api";
+import { languageOf, tokenize, type ThemedToken } from "../files/highlight";
 
 function openLocalFile(href: string) {
   void api.openComputerFile(href).catch((err) => {
@@ -15,12 +17,132 @@ function decodeFileLabel(href: string): string {
   }
 }
 
-/** Render inline Markdown (**bold**, *italic*, `code`, [label](https://...|file://...), bare URLs)
+const LANG_EXT: Record<string, string> = {
+  ts: "x.ts",
+  typescript: "x.ts",
+  tsx: "x.tsx",
+  js: "x.js",
+  javascript: "x.js",
+  jsx: "x.jsx",
+  json: "x.json",
+  jsonc: "x.json",
+  css: "x.css",
+  html: "x.html",
+  htm: "x.html",
+  md: "x.md",
+  markdown: "x.md",
+  rs: "x.rs",
+  rust: "x.rs",
+  toml: "x.toml",
+  yaml: "x.yaml",
+  yml: "x.yaml",
+  sh: "x.sh",
+  bash: "x.sh",
+  zsh: "x.sh",
+  shell: "x.sh",
+  py: "x.py",
+  python: "x.py",
+  go: "x.go",
+};
+
+function CodeBlock({ lang, code }: { lang: string; code: string }) {
+  const [tokens, setTokens] = useState<ThemedToken[][] | null>(null);
+  const [copied, setCopied] = useState(false);
+  const normLang = lang.trim().toLowerCase();
+  const canPreview = normLang === "svg" || normLang === "html";
+  const [showPreview, setShowPreview] = useState(normLang === "svg");
+
+  useEffect(() => {
+    let alive = true;
+    const fakePath = LANG_EXT[normLang];
+    if (!fakePath || !languageOf(fakePath)) {
+      setTokens(null);
+      return;
+    }
+    void tokenize(code, fakePath)
+      .then((res) => {
+        if (alive && res) setTokens(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [code, normLang]);
+
+  const copyCode = () => {
+    void navigator.clipboard?.writeText(code).catch(() => {});
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
+  };
+
+  const previewHtml =
+    normLang === "svg"
+      ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:transparent">${code}</body></html>`
+      : code;
+
+  return (
+    <div className="comp-md-codewrap">
+      <div className="comp-md-codehead mono small">
+        <span className="muted">{normLang || "code"}</span>
+        <div className="row gap small">
+          {canPreview && (
+            <button
+              type="button"
+              className="comp-md-codebtn"
+              onClick={() => setShowPreview((v) => !v)}
+              title={showPreview ? "Hide live preview" : "Preview inline"}
+            >
+              <Eye size={11} /> {showPreview ? "Hide preview" : "Preview"}
+            </button>
+          )}
+          <button
+            type="button"
+            className="comp-md-codebtn"
+            onClick={copyCode}
+            title="Copy snippet"
+          >
+            {copied ? <Check size={11} /> : <Copy size={11} />} {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+      </div>
+
+      {showPreview && canPreview && (
+        <div className="comp-md-svg-stage">
+          <iframe
+            title={`${normLang} preview`}
+            sandbox="allow-scripts"
+            srcDoc={previewHtml}
+            className="comp-md-svg-frame"
+          />
+        </div>
+      )}
+
+      <pre className="comp-md-pre mono">
+        <code>
+          {tokens
+            ? tokens.map((lineTokens, li) => (
+                <span key={li} className="comp-md-codeline">
+                  {lineTokens.map((tk, ti) => (
+                    <span key={ti} style={{ color: tk.color }}>
+                      {tk.content}
+                    </span>
+                  ))}
+                  {li < tokens.length - 1 ? "\n" : ""}
+                </span>
+              ))
+            : code}
+        </code>
+      </pre>
+    </div>
+  );
+}
+
+/** Render inline Markdown (**bold**, *italic*, ~~strike~~, `code`, ![img](url), [label](url), bare URLs)
  * safely as React elements with zero dangerouslySetInnerHTML. */
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|`([^`\n]+?)`|\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/)[^\s)]+)\)|((?:https?:\/\/|file:\/\/\/)[^\s<>()]+))/g;
+    /(!\[([^\]\n]*)\]\(((?:https?:\/\/|data:image\/)[^\s)]+)\)|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|~~([^~\n]+?)~~|`([^`\n]+?)`|\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/)[^\s)]+)\)|((?:https?:\/\/|file:\/\/\/)[^\s<>()]+))/g;
   let last = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -29,18 +151,30 @@ function renderInline(text: string): ReactNode[] {
     if (match.index > last) {
       nodes.push(text.slice(last, match.index));
     }
-    if (match[2] !== undefined) {
-      nodes.push(<strong key={key++}>{renderInline(match[2])}</strong>);
-    } else if (match[3] !== undefined) {
-      nodes.push(<em key={key++}>{match[3]}</em>);
+    if (match[2] !== undefined && match[3] !== undefined) {
+      nodes.push(
+        <img
+          key={key++}
+          src={match[3]}
+          alt={match[2] || "Embedded image"}
+          className="comp-md-img"
+          loading="lazy"
+        />,
+      );
     } else if (match[4] !== undefined) {
+      nodes.push(<strong key={key++}>{renderInline(match[4])}</strong>);
+    } else if (match[5] !== undefined) {
+      nodes.push(<em key={key++}>{match[5]}</em>);
+    } else if (match[6] !== undefined) {
+      nodes.push(<del key={key++}>{match[6]}</del>);
+    } else if (match[7] !== undefined) {
       nodes.push(
         <code key={key++} className="mono">
-          {match[4]}
+          {match[7]}
         </code>,
       );
-    } else if (match[5] !== undefined && match[6] !== undefined) {
-      const href = match[6];
+    } else if (match[8] !== undefined && match[9] !== undefined) {
+      const href = match[9];
       if (href.startsWith("file://")) {
         nodes.push(
           <a
@@ -53,19 +187,19 @@ function renderInline(text: string): ReactNode[] {
               openLocalFile(href);
             }}
           >
-            {match[5]}
+            {match[8]}
           </a>,
         );
       } else {
         nodes.push(
           <a key={key++} href={href} target="_blank" rel="noreferrer">
-            {match[5]}
+            {match[8]}
           </a>,
         );
       }
-    } else if (match[7] !== undefined) {
-      const cleaned = match[7].replace(/[.,;:!?)]+$/, "");
-      const trailing = match[7].slice(cleaned.length);
+    } else if (match[10] !== undefined) {
+      const cleaned = match[10].replace(/[.,;:!?)]+$/, "");
+      const trailing = match[10].slice(cleaned.length);
       if (cleaned.startsWith("file://")) {
         nodes.push(
           <a
@@ -99,6 +233,16 @@ function renderInline(text: string): ReactNode[] {
   return nodes;
 }
 
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
 export function BotMarkdown({ text }: { text: string }) {
   const lines = text.replace(/\r\n/g, "\n").split("\n");
   const blocks: ReactNode[] = [];
@@ -110,6 +254,7 @@ export function BotMarkdown({ text }: { text: string }) {
 
     // Fenced code block
     if (line.trimStart().startsWith("```")) {
+      const lang = line.trimStart().slice(3).trim();
       const codeLines: string[] = [];
       i++;
       while (i < lines.length && !(lines[i] ?? "").trimStart().startsWith("```")) {
@@ -117,11 +262,7 @@ export function BotMarkdown({ text }: { text: string }) {
         i++;
       }
       if (i < lines.length) i++;
-      blocks.push(
-        <pre key={key++} className="comp-md-pre mono">
-          <code>{codeLines.join("\n")}</code>
-        </pre>,
-      );
+      blocks.push(<CodeBlock key={key++} lang={lang} code={codeLines.join("\n")} />);
       continue;
     }
 
@@ -131,8 +272,15 @@ export function BotMarkdown({ text }: { text: string }) {
       continue;
     }
 
-    // Heading (# / ## / ###)
-    const heading = line.match(/^(#{1,3})\s+(.+)$/);
+    // Horizontal rule
+    if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(line)) {
+      blocks.push(<hr key={key++} className="comp-md-hr" />);
+      i++;
+      continue;
+    }
+
+    // Heading (# .. ####)
+    const heading = line.match(/^(#{1,4})\s+(.+)$/);
     if (heading && heading[2]) {
       blocks.push(
         <div key={key++} className="comp-md-heading">
@@ -140,6 +288,65 @@ export function BotMarkdown({ text }: { text: string }) {
         </div>,
       );
       i++;
+      continue;
+    }
+
+    // Blockquote (> ...)
+    if (/^\s*>\s?/.test(line)) {
+      const qLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i] ?? "")) {
+        qLines.push((lines[i] ?? "").replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      blocks.push(
+        <blockquote key={key++} className="comp-md-quote">
+          {qLines.map((qLine, idx) => (
+            <Fragment key={idx}>
+              {idx > 0 && <br />}
+              {renderInline(qLine)}
+            </Fragment>
+          ))}
+        </blockquote>,
+      );
+      continue;
+    }
+
+    // GFM Table (header + separator line)
+    if (
+      line.includes("|") &&
+      i + 1 < lines.length &&
+      (lines[i + 1] ?? "").includes("|") &&
+      isTableSeparator(lines[i + 1] ?? "")
+    ) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").includes("|") && (lines[i] ?? "").trim()) {
+        rows.push(splitTableRow(lines[i] ?? ""));
+        i++;
+      }
+      blocks.push(
+        <div key={key++} className="comp-md-table-wrap">
+          <table className="comp-md-table">
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={hi}>{renderInline(h)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, ri) => (
+                <tr key={ri}>
+                  {headers.map((_, ci) => (
+                    <td key={ci}>{renderInline(r[ci] ?? "")}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
       continue;
     }
 
@@ -183,9 +390,11 @@ export function BotMarkdown({ text }: { text: string }) {
       i < lines.length &&
       (lines[i] ?? "").trim() &&
       !(lines[i] ?? "").trimStart().startsWith("```") &&
-      !/^#{1,3}\s+/.test(lines[i] ?? "") &&
+      !/^#{1,4}\s+/.test(lines[i] ?? "") &&
+      !/^\s*>\s?/.test(lines[i] ?? "") &&
       !/^\s*[-*]\s+/.test(lines[i] ?? "") &&
-      !/^\s*\d+\.\s+/.test(lines[i] ?? "")
+      !/^\s*\d+\.\s+/.test(lines[i] ?? "") &&
+      !/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(lines[i] ?? "")
     ) {
       para.push(lines[i] ?? "");
       i++;

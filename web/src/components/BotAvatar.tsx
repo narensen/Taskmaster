@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { BotColors } from "../api";
+import type { BotModel3D, BotMood } from "./BotScene3D";
 
-type BotModel = "chad" | "milo" | "pip" | "bolt" | "nova" | "hex" | "rex" | "lumi";
+type BotModel = BotModel3D;
 
 const DEFAULT_MODEL_COLORS: Record<BotModel, BotColors> = {
   chad: {
@@ -68,10 +69,19 @@ const DEFAULT_MODEL_COLORS: Record<BotModel, BotColors> = {
     bg: "#161016",
     finish: "glossy",
   },
+  orb: {
+    primary: "#38BDF8",
+    secondary: "#818CF8",
+    accent: "#22D3EE",
+    eyes: "#F0F9FF",
+    bg: "#090D16",
+    finish: "glossy",
+  },
 };
 
 function resolveModel(model3d?: string | null, avatar?: string | null, isMainPa?: boolean): BotModel {
   const m = (model3d ?? "").trim().toLowerCase();
+  if (m === "orb" || m === "dots" || m === "voice") return "orb";
   if (
     m === "chad" ||
     m === "milo" ||
@@ -93,6 +103,7 @@ function resolveModel(model3d?: string | null, avatar?: string | null, isMainPa?
   if (hint.includes("scout")) return "nova";
   if (hint.includes("coder")) return "hex";
   if (hint.includes("ops")) return "rex";
+  if (hint.includes("orb") || hint.includes("dots")) return "orb";
   return "lumi";
 }
 
@@ -105,6 +116,7 @@ export function BotAvatar({
   isMainPa = false,
   interactive = true,
   mood = "idle",
+  audioLevel = 0,
   className = "",
 }: {
   avatar?: string | null;
@@ -114,7 +126,8 @@ export function BotAvatar({
   size?: number;
   isMainPa?: boolean;
   interactive?: boolean;
-  mood?: "idle" | "thinking" | "speaking";
+  mood?: BotMood;
+  audioLevel?: number;
   className?: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -124,7 +137,7 @@ export function BotAvatar({
       colors: BotColors;
       size: number;
       interactive?: boolean;
-      mood?: "idle" | "thinking" | "speaking";
+      mood?: BotMood;
     }) => void;
     setHovered: (h: boolean) => void;
     poke: () => void;
@@ -176,6 +189,14 @@ export function BotAvatar({
       mood,
     });
   }, [resolvedModel, resolvedColors, size, interactive, mood]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    void import("./BotScene3D").then(({ setBotAudioLevel }) => {
+      setBotAudioLevel(canvas, audioLevel);
+    });
+  }, [audioLevel]);
 
   const radius = size >= 64 ? 18 : size >= 40 ? 12 : size >= 24 ? 8 : 6;
 

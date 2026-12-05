@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ArrowUpRight, Check, Clock, Edit3, Play, Plus, RefreshCw, Repeat, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Check, Clock, Copy, Edit3, Eye, Play, Plus, RefreshCw, Repeat, Trash2, Webhook, X } from "lucide-react";
 import { api, type ComputerRoutine } from "../api";
 import { toast } from "../overlay";
 import { navigate } from "../router";
@@ -68,10 +68,11 @@ export function ComputerRoutinesPanel({
 
   // Composer / editor state
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [kind, setKind] = useState<"once" | "cron">("once");
+  const [kind, setKind] = useState<"once" | "cron" | "webhook" | "watch">("once");
   const [name, setName] = useState("");
   const [when, setWhen] = useState("15m");
   const [schedule, setSchedule] = useState("morning");
+  const [watchPath, setWatchPath] = useState("");
   const [mode, setMode] = useState<"virtual" | "host">("virtual");
   const [macroName, setMacroName] = useState("");
   const [notify, setNotify] = useState(true);
@@ -115,16 +116,23 @@ export function ComputerRoutinesPanel({
     setMacroName("");
     setWhen("15m");
     setSchedule("morning");
+    setWatchPath("");
     setNotify(true);
     setLinkThread(false);
   };
 
   const startEdit = (r: ComputerRoutine) => {
     setEditingId(r.id);
-    setKind(r.kind === "once" ? "once" : "cron");
+    if (r.kind === "once" || r.kind === "webhook" || r.kind === "watch") {
+      setKind(r.kind);
+    } else {
+      setKind("cron");
+    }
     setName(r.name);
     if (r.kind === "once") {
       setWhen(r.run_at ?? r.schedule ?? "15m");
+    } else if (r.kind === "watch") {
+      setWatchPath(r.watch_path ?? r.schedule ?? "");
     } else {
       setSchedule(r.schedule || "morning");
     }
@@ -144,7 +152,13 @@ export function ComputerRoutinesPanel({
         name: name.trim() || undefined,
         kind,
         when: kind === "once" ? when.trim() || "15m" : undefined,
-        schedule: kind === "cron" ? schedule.trim() || "morning" : undefined,
+        schedule:
+          kind === "cron"
+            ? schedule.trim() || "morning"
+            : kind === "webhook"
+              ? "webhook"
+              : undefined,
+        watch_path: kind === "watch" ? watchPath.trim() : undefined,
         prompt: prompt.trim(),
         macro_name: macroName.trim() || undefined,
         mode,
@@ -154,8 +168,20 @@ export function ComputerRoutinesPanel({
         parent_session_id: !editingId && linkThread && activeSessionId ? activeSessionId : undefined,
       });
       toast(
-        editingId ? "Routine updated" : kind === "once" ? "Future task scheduled" : "Routine saved",
-        created.next_run_at ? `Next: ${formatCountdownOrTime(created.next_run_at)}` : created.schedule,
+        editingId
+          ? "Routine updated"
+          : kind === "once"
+            ? "Future task scheduled"
+            : kind === "webhook"
+              ? "Webhook trigger ready"
+              : kind === "watch"
+                ? "File watch armed"
+                : "Routine saved",
+        created.webhook_token
+          ? `POST /api/computer/triggers/${created.webhook_token}`
+          : created.next_run_at
+            ? `Next: ${formatCountdownOrTime(created.next_run_at)}`
+            : created.schedule,
       );
       resetForm();
       await load();
@@ -289,6 +315,28 @@ export function ComputerRoutinesPanel({
               <Repeat size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
               Routine
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={kind === "webhook"}
+              className={`comp-drawer-tab ${kind === "webhook" ? "is-on" : ""}`}
+              onClick={() => setKind("webhook")}
+              data-testid="routine-tab-webhook"
+            >
+              <Webhook size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
+              Webhook
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={kind === "watch"}
+              className={`comp-drawer-tab ${kind === "watch" ? "is-on" : ""}`}
+              onClick={() => setKind("watch")}
+              data-testid="routine-tab-watch"
+            >
+              <Eye size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
+              Watch
+            </button>
           </div>
           <div className="row gap small">
             {editingId && (
@@ -321,7 +369,7 @@ export function ComputerRoutinesPanel({
               </button>
             ))}
           </div>
-        ) : (
+        ) : kind === "cron" ? (
           <div className="comp-logs-filters">
             {CRON_PRESETS.map((p) => (
               <button
@@ -333,6 +381,12 @@ export function ComputerRoutinesPanel({
                 {p.label}
               </button>
             ))}
+          </div>
+        ) : (
+          <div className="small muted">
+            {kind === "webhook"
+              ? "Fires immediately when an external service (GitHub, n8n, Zapier, curl) POSTs to its capability URL."
+              : "Fires automatically whenever the watched file or folder receives a newer modification timestamp."}
           </div>
         )}
 
@@ -348,6 +402,21 @@ export function ComputerRoutinesPanel({
               placeholder="20m | 18:30 | tomorrow 09:00"
               value={when}
               onChange={(e) => setWhen(e.target.value)}
+            />
+          ) : kind === "watch" ? (
+            <input
+              className="mono"
+              placeholder="~/Downloads or /path/to/inbox.txt"
+              value={watchPath}
+              onChange={(e) => setWatchPath(e.target.value)}
+              data-testid="routine-watch-path"
+            />
+          ) : kind === "webhook" ? (
+            <input
+              className="mono"
+              readOnly
+              value="Token generated on save"
+              aria-label="Webhook URL token"
             />
           ) : (
             <input
@@ -511,6 +580,20 @@ export function ComputerRoutinesPanel({
                       : "Paused"}
                 </span>
                 <div className="row gap small">
+                  {r.kind === "webhook" && r.webhook_token && (
+                    <button
+                      type="button"
+                      className="ghost small"
+                      onClick={() => {
+                        const url = `${window.location.origin}/api/computer/triggers/${r.webhook_token}`;
+                        void navigator.clipboard?.writeText(`curl -X POST ${url} -H 'content-type: application/json' -d '{"event":"manual"}'`);
+                        toast("Copied webhook curl", url);
+                      }}
+                      title="Copy webhook POST curl command"
+                    >
+                      <Copy size={11} /> Webhook URL
+                    </button>
+                  )}
                   {r.last_run_id && (
                     <button
                       type="button"

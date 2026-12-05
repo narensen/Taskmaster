@@ -62,6 +62,7 @@ import { MOD, isDesktop, isMac } from "./desktop";
 
 const PaletteLazy = lazy(() => import("./palette").then((m) => ({ default: m.Palette })));
 const ShortcutsLazy = lazy(() => import("./shell/Shortcuts").then((m) => ({ default: m.Shortcuts })));
+const OrbCompanionLazy = lazy(() => import("./pages/Orb").then((m) => ({ default: m.OrbCompanion })));
 
 export { typing };
 
@@ -1052,6 +1053,13 @@ export function App() {
   const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer";
 
   if (!signedIn) return <SignIn />;
+  if (path === "/orb") {
+    return (
+      <Suspense fallback={null}>
+        <OrbCompanionLazy />
+      </Suspense>
+    );
+  }
 
   return (
     <TipProvider>

@@ -69,3 +69,18 @@ export const windowControls = {
 
 /** ⌘ on a Mac, Ctrl elsewhere, for labels. */
 export const MOD = isMac ? "⌘" : "Ctrl";
+
+export async function toggleOrbWindow(): Promise<boolean | null> {
+  const t = tauri();
+  if (!t) return null;
+  return t.core.invoke<boolean>("toggle_orb_window");
+}
+
+export async function openMainRoute(route: string): Promise<void> {
+  const t = tauri();
+  if (!t) {
+    window.location.href = route;
+    return;
+  }
+  await t.core.invoke("open_main_route", { route });
+}

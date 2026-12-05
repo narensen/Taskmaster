@@ -1433,11 +1433,14 @@ export interface ProviderUsageSnapshot {
 export interface ComputerRoutine {
   id: string;
   name: string;
-  kind: "cron" | "once" | string;
+  kind: "cron" | "once" | "webhook" | "watch" | string;
   schedule: string;
   run_at?: string | null;
   prompt: string;
   macro_name?: string | null;
+  bot_id?: string | null;
+  watch_path?: string | null;
+  webhook_token?: string | null;
   mode: "virtual" | "host" | "keep" | string;
   harness?: string | null;
   model?: string | null;
@@ -1779,6 +1782,27 @@ export const api = {
     parent_session_id?: string;
     attachments?: string[];
   }) => call<ComputerSession>("POST", "/api/computer/sessions", body),
+  computerSessionStreamUrl: (id: string) => {
+    const t = token();
+    const base = `${server()}/api/computer/sessions/${enc(id)}/stream`;
+    return t ? `${base}?token=${enc(t)}` : base;
+  },
+  computerVoiceSpeak: async (body: { text: string; voice?: string; bot_id?: string }): Promise<Blob> => {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    const t = token();
+    if (t) headers.authorization = `Bearer ${t}`;
+    const res = await fetch(`${server()}/api/computer/voice/speak`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, `Voice synth failed (${res.status})`);
+    }
+    return res.blob();
+  },
+  computerVoiceTranscribe: (body: { audio_base64: string; mime?: string; filename?: string }) =>
+    call<{ ok: boolean; text: string; fallback: string | null }>("POST", "/api/computer/voice/transcribe", body),
   bots: () => call<BotsListResponse>("GET", "/api/bots"),
   saveBot: (body: BotUpsertPayload) =>
     call<{ ok: boolean; bot: Bot }>("POST", "/api/bots", body),
@@ -2057,12 +2081,14 @@ export const api = {
   upsertComputerRoutine: (body: {
     id?: string;
     name?: string;
-    kind?: "cron" | "once";
+    kind?: "cron" | "once" | "webhook" | "watch";
     schedule?: string;
     when?: string;
     delay_secs?: number;
     prompt: string;
     macro_name?: string;
+    bot_id?: string;
+    watch_path?: string;
     mode?: "virtual" | "host" | "keep";
     harness?: string;
     model?: string;
@@ -2358,6 +2384,14 @@ export interface ComputerVerification {
   note: string;
 }
 
+export interface UiPreviewCard {
+  id: string;
+  title: string;
+  html: string;
+  height?: number;
+  created_at: number;
+}
+
 export interface ComputerSession {
   id: string;
   bot_id?: string;
@@ -2407,6 +2441,9 @@ export interface ComputerSession {
   verification?: ComputerVerification | null;
   attachments?: DocArtifact[];
   artifacts?: DocArtifact[];
+  ui_previews?: UiPreviewCard[];
+  stream_text?: string;
+  stream_thought?: string;
 }
 
 export interface DocArtifact {
@@ -2519,6 +2556,10 @@ export interface Bot {
   greeting: string;
   instructions: string;
   capabilities: string[];
+  skills?: string[];
+  custom_mcps?: string[];
+  voice?: string;
+  auto_speak?: boolean;
   starters: string[];
   created_at: string;
   updated_at: string;
@@ -2563,5 +2604,9 @@ export interface BotUpsertPayload {
   greeting?: string;
   instructions?: string;
   capabilities?: string[];
+  skills?: string[];
+  custom_mcps?: string[];
+  voice?: string;
+  auto_speak?: boolean;
   starters?: string[];
 }

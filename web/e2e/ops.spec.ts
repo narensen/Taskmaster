@@ -414,3 +414,284 @@ test("each bot keeps one isolated continuous chat and non-computer MCP bots neve
   expect(lastStartedBody?.bot_id).toBe("mcp-writer");
   expect(lastStartedBody?.parent_session_id).toBe("comp-mcp-1");
 });
+
+test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer popups, triggers, and /orb route", async ({ open, page }) => {
+  let createdBotPayload: Record<string, unknown> | null = null;
+  let createdRoutinePayload: Record<string, unknown> | null = null;
+
+  await page.route("**/api/skills", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        skills: [
+          {
+            name: "deck-designer",
+            description: "Build clean slides",
+            enabled: true,
+            source: "local",
+            repo: "",
+          },
+        ],
+      }),
+    });
+  });
+
+  await page.route("**/api/memories**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        memories: [
+          {
+            id: "mem-1",
+            category: "preference",
+            content: "Prefer dark mode screenshots",
+            pinned: true,
+            importance: 5,
+            source: "user",
+            created_at: "2026-12-05T00:00:00Z",
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+        ],
+      }),
+    });
+  });
+
+  await page.route("**/api/bots", async (route) => {
+    const req = route.request();
+    if (req.method() === "POST") {
+      createdBotPayload = JSON.parse(req.postData() || "{}");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          bot: {
+            id: "orb-bot",
+            name: createdBotPayload?.name ?? "Orb Assistant",
+            tagline: createdBotPayload?.tagline ?? "Voice Orb",
+            description: "",
+            avatar: "/bots/spark-bot.png",
+            model_3d: createdBotPayload?.model_3d ?? "orb",
+            colors: createdBotPayload?.colors ?? {
+              primary: "#38BDF8",
+              secondary: "#818CF8",
+              accent: "#22D3EE",
+              eyes: "#F0F9FF",
+              bg: "#090D16",
+              finish: "glossy",
+            },
+            category: "custom",
+            builtin: false,
+            pinned: true,
+            harness: "",
+            model: "",
+            desktop_mode: "",
+            greeting: "Listening.",
+            instructions: "",
+            capabilities: ["web", "memory"],
+            skills: ["deck-designer"],
+            custom_mcps: [],
+            voice: "nova",
+            auto_speak: true,
+            starters: [],
+            created_at: "2026-12-05T00:00:00Z",
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        default_bot_id: "taskmaster-pa",
+        bots: [
+          {
+            id: "taskmaster-pa",
+            name: "Taskmaster",
+            tagline: "Personal Assistant · Chad",
+            description: "",
+            avatar: "/icon.png",
+            model_3d: "chad",
+            colors: {
+              primary: "#E5E7EB",
+              secondary: "#C4B5A0",
+              accent: "#F59E0B",
+              eyes: "#FFFFFF",
+              bg: "#0A0A0D",
+              finish: "marble",
+            },
+            category: "chad-pa",
+            builtin: true,
+            pinned: true,
+            harness: "",
+            model: "",
+            desktop_mode: "",
+            greeting: "How can I help today?",
+            instructions: "",
+            capabilities: ["computer", "web", "memory", "docs", "mcp"],
+            skills: [],
+            custom_mcps: [],
+            voice: "",
+            auto_speak: false,
+            starters: [],
+            created_at: "2026-12-05T00:00:00Z",
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+        ],
+        avatars: [
+          { id: "chad-pa", model_3d: "chad", label: "Taskmaster Bust", path: "/icon.png", style: "3D hero bust" },
+          { id: "dots-orb", model_3d: "orb", label: "Dots Orb", path: "/bots/spark-bot.png", style: "Voice orb" },
+        ],
+        color_presets: [],
+        capabilities: [
+          { id: "web", label: "Web", desc: "Web search" },
+          { id: "memory", label: "Memory", desc: "Personal memory" },
+        ],
+      }),
+    });
+  });
+
+  await page.route("**/api/computer/routines**", async (route) => {
+    const req = route.request();
+    if (req.method() === "POST") {
+      createdRoutinePayload = JSON.parse(req.postData() || "{}");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          routine: {
+            id: "rt-wh1",
+            name: createdRoutinePayload?.name || "GitHub Event",
+            kind: createdRoutinePayload?.kind || "webhook",
+            schedule: "webhook",
+            prompt: createdRoutinePayload?.prompt || "Handle event",
+            mode: "virtual",
+            webhook_token: "wh-testtoken123",
+            created_by: "user",
+            enabled: true,
+            notify: true,
+            run_count: 0,
+          },
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ now_local: "2026-12-05 14:00", routines: [] }),
+    });
+  });
+
+  await page.route("**/api/computer/sessions**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/computer/sessions") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          sessions: [
+            {
+              id: "comp-canvas-1",
+              bot_id: "taskmaster-pa",
+              bot_name: "Taskmaster",
+              bot_avatar: "/icon.png",
+              task: "Show KPI card",
+              harness: "claude",
+              model: null,
+              status: "done",
+              created_at: 1_760_000_000,
+              parent_session_id: null,
+              agent_count: 1,
+              step_count: 1,
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "comp-canvas-1",
+        bot_id: "taskmaster-pa",
+        bot_name: "Taskmaster",
+        bot_avatar: "/icon.png",
+        task: "Show KPI card",
+        harness: "claude",
+        model: null,
+        status: "done",
+        created_at: 1_760_000_000,
+        parent_session_id: null,
+        agents: [{ id: "main", name: "Taskmaster", role: "PA", task: "", harness: "claude", model: null, status: "done", activity: [], report: "" }],
+        steps: [],
+        handoff: null,
+        latest_screen: null,
+        final_reply: "| Metric | Value |\n| --- | --- |\n| Latency | 12ms |",
+        error: null,
+        ui_previews: [
+          {
+            id: "ui-1",
+            title: "KPI Card",
+            html: "<div>Hello Muse Canvas</div>",
+            height: 280,
+            created_at: 1_760_000_005,
+          },
+        ],
+      }),
+    });
+  });
+
+  await open("/computer");
+
+  // GFM table & Muse Canvas drawer
+  await expect(page.locator(".comp-md-table")).toContainText("Latency");
+  await page.getByTestId("computer-canvas-btn").click();
+  await expect(page.getByTestId("muse-canvas-panel")).toBeVisible();
+
+  // Memory drawer
+  await page.getByTestId("computer-memory-btn").click();
+  await expect(page.getByTestId("user-memory-panel")).toContainText("Prefer dark mode screenshots");
+
+  // Routines Webhook tab
+  await page.getByTestId("computer-routines-btn").click();
+  await page.getByTestId("routine-tab-webhook").click();
+  await page.locator(".comp-routine-prompt").fill("Process inbound alert");
+  await Promise.all([
+    page.waitForResponse((r) => r.url().includes("/api/computer/routines") && r.request().method() === "POST"),
+    page.getByTestId("computer-routine-submit").click(),
+  ]);
+  expect(createdRoutinePayload?.kind).toBe("webhook");
+
+  // Composer autocomplete popups (`/` slash & `$` skills) + Voice buttons present
+  await expect(page.getByTestId("comp-voice-mic-btn")).toBeVisible();
+  await expect(page.getByTestId("comp-voice-mode-btn")).toBeVisible();
+  const composer = page.getByLabel("Computer message");
+  await composer.fill("/ca");
+  await expect(page.getByTestId("comp-ac-menu")).toContainText("/canvas");
+  await composer.fill("$dec");
+  await expect(page.getByTestId("comp-ac-menu")).toContainText("$deck-designer");
+
+  // Dots Orb model + voice settings in /bots editor
+  await open("/bots");
+  await page.getByTestId("create-bot-btn").click();
+  await page.getByRole("radio", { name: /Dots/i }).click();
+  await page.getByTestId("bot-name-input").fill("Orb Assistant");
+  await page.getByLabel("Voice Persona").selectOption("nova");
+  await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/api/bots") && r.request().method() === "POST"),
+    page.getByTestId("bot-save-btn").click(),
+  ]);
+  expect(createdBotPayload?.model_3d).toBe("orb");
+  expect(createdBotPayload?.voice).toBe("nova");
+
+  // Frameless /orb route renders companion stage
+  await open("/orb");
+  await expect(page.getByTestId("orb-companion")).toBeVisible();
+});
+

@@ -9,6 +9,7 @@ import {
   FileText,
   Maximize2,
   Presentation,
+  Sparkles,
   X,
 } from "lucide-react";
 import { api, type DocArtifact } from "../api";
@@ -26,7 +27,13 @@ function KindIcon({ kind }: { kind: string }) {
   return <FileText size={15} strokeWidth={1.7} aria-hidden />;
 }
 
-export function DocPreviewCard({ artifact }: { artifact: DocArtifact }) {
+export function DocPreviewCard({
+  artifact,
+  onRevisePage,
+}: {
+  artifact: DocArtifact;
+  onRevisePage?: (pageNumber: number, artifact: DocArtifact) => void;
+}) {
   const [pageIdx, setPageIdx] = useState(0);
   const [lightbox, setLightbox] = useState(false);
   const [opening, setOpening] = useState(false);
@@ -98,6 +105,17 @@ export function DocPreviewCard({ artifact }: { artifact: DocArtifact }) {
           </div>
 
           <div className="comp-doc-actions">
+            {onRevisePage && total > 0 && (
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() => onRevisePage(safeIdx + 1, artifact)}
+                title={`Ask bot to revise ${unitLabel} ${safeIdx + 1}`}
+                data-testid="doc-revise-page-btn"
+              >
+                <Sparkles size={12} /> Revise {unitLabel} {safeIdx + 1}
+              </button>
+            )}
             {total > 0 && (
               <button
                 type="button"
@@ -230,6 +248,18 @@ export function DocPreviewCard({ artifact }: { artifact: DocArtifact }) {
                 )}
               </div>
               <div className="row gap">
+                {onRevisePage && total > 0 && (
+                  <button
+                    type="button"
+                    className="primary small"
+                    onClick={() => {
+                      setLightbox(false);
+                      onRevisePage(safeIdx + 1, artifact);
+                    }}
+                  >
+                    <Sparkles size={12} /> Revise {unitLabel} {safeIdx + 1}
+                  </button>
+                )}
                 <a className="comp-doc-dl-btn small" href={downloadUrl} download={artifact.filename}>
                   <Download size={12} /> Download
                 </a>

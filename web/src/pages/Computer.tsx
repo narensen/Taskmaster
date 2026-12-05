@@ -13,6 +13,7 @@ import {
   AppWindow,
   ArrowUp,
   Bot as BotIcon,
+  Brain,
   Camera,
   CheckCircle2,
   ChevronDown,
@@ -25,13 +26,17 @@ import {
   Hand,
   Keyboard,
   Laptop,
+  Layout,
   Maximize2,
   MessageSquare,
+  Mic,
+  MicOff,
   Minimize2,
   Monitor,
   MousePointer2,
   PanelRight,
   Paperclip,
+  PictureInPicture2,
   Play,
   Plus,
   Power,
@@ -42,6 +47,8 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -55,15 +62,22 @@ import {
   type ComputerSettings,
   type DocArtifact,
   type ProviderStatus,
+  type Skill,
+  type UiPreviewCard,
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
 import { BotAvatar } from "../components/BotAvatar";
+import type { BotMood } from "../components/BotScene3D";
 import { BotEditorModal } from "../components/BotEditorModal";
 import { BotMarkdown } from "../components/BotMarkdown";
 import { ComputerLogsPanel } from "../components/ComputerLogsPanel";
 import { ComputerRoutinesPanel } from "../components/ComputerRoutinesPanel";
 import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { DocPreviewCard } from "../components/DocPreviewCard";
+import { MuseCanvasPanel } from "../components/MuseCanvasPanel";
+import { UserMemoryPanel } from "../components/UserMemoryPanel";
+import { isDesktop, toggleOrbWindow } from "../desktop";
+import { VoiceController, type VoicePhase } from "../voice";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
@@ -83,6 +97,16 @@ const QUICK_TASKS = [
   "Write an executive Word doc (.docx) summarizing our Q3 roadmap with a table",
   "Open Chrome and search YouTube for relaxing lo-fi beats",
   "Take a screenshot and list what windows are visible on my desktop",
+];
+
+const SLASH_COMMANDS = [
+  { id: "voice", label: "/voice", desc: "Toggle full-duplex Voice Mode (Mic + Auto-Speak)" },
+  { id: "orb", label: "/orb", desc: "Pop open floating 3D Dots Orb voice companion" },
+  { id: "canvas", label: "/canvas", desc: "Open Muse Live Interactive Canvas drawer" },
+  { id: "memory", label: "/memory", desc: "Open Personal Memory drawer" },
+  { id: "routines", label: "/routines", desc: "Open Schedules, Webhooks & File Watch triggers" },
+  { id: "compare", label: "/compare", desc: "Ask bot to benchmark models side-by-side" },
+  { id: "clear", label: "/clear", desc: "Start a fresh conversation with this bot" },
 ];
 
 interface ConversationThread {
@@ -173,7 +197,9 @@ export function Computer() {
   const [resuming, setResuming] = useState(false);
   const [chatsOpen, setChatsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerTab, setDrawerTab] = useState<"screen" | "routines" | "settings" | "logs">("screen");
+  const [drawerTab, setDrawerTab] = useState<
+    "screen" | "canvas" | "memory" | "routines" | "settings" | "logs"
+  >("screen");
   const [activeRoutineCount, setActiveRoutineCount] = useState(0);
   const [compSettings, setCompSettings] = useState<ComputerSettings | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -183,12 +209,22 @@ export function Computer() {
   const [botAvatars, setBotAvatars] = useState<AvatarPreset[]>([]);
   const [botColorPresets, setBotColorPresets] = useState<ColorThemePreset[]>([]);
   const [botCaps, setBotCaps] = useState<BotCapabilityMeta[]>([]);
+  const [skillsList, setSkillsList] = useState<Skill[]>([]);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     () => new URLSearchParams(window.location.search).get("bot")?.trim() || "taskmaster-pa",
   );
   const [botMenuOpen, setBotMenuOpen] = useState(false);
   const [botEditorOpen, setBotEditorOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
+  const [voiceModeOn, setVoiceModeOn] = useState(false);
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [interimSpeech, setInterimSpeech] = useState("");
+  const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
+  const [acIdx, setAcIdx] = useState(0);
+  const historyCursorRef = useRef<number | null>(null);
+  const voiceRef = useRef<VoiceController | null>(null);
+  const lastSpokenSessionRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const initialLoaded = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -383,6 +419,7 @@ export function Computer() {
     loadBots();
     void api.setup().then((res) => setProviderStatuses(res.providers), () => {});
     void api.computerSettings().then(setCompSettings, () => {});
+    void api.skills().then(setSkillsList, () => {});
     void api.computerRoutines().then(
       (res) => setActiveRoutineCount(res.routines.filter((r) => r.enabled).length),
       () => {},
@@ -398,29 +435,140 @@ export function Computer() {
     }
   }, []);
 
-  // Refresh session list & routines periodically when scheduled routines are armed
-  // so self-scheduled follow-ups appear live in the open thread.
-  useEffect(() => {
-    if (activeRoutineCount === 0 && !drawerOpen) return;
-    const timer = window.setInterval(() => {
-      void api.computerSessions().then((res) => {
-        setSessions(res.sessions);
-        const grouped = groupThreads(res.sessions);
-        const cur = grouped.find((t) => t.botId === currentBotId);
-        if (cur && cur.turnIds.length > visibleTurns.length) {
-          void openThread(cur);
-        }
-      }, () => {});
-    }, 10_000);
-    return () => window.clearInterval(timer);
-  }, [activeRoutineCount, drawerOpen, currentBotId, visibleTurns.length]);
+  const sessionCanvasPreviews = useMemo<UiPreviewCard[]>(() => {
+    const out: UiPreviewCard[] = [];
+    for (const t of visibleTurns) {
+      for (const p of t.ui_previews ?? []) {
+        out.push(p);
+      }
+    }
+    return out;
+  }, [visibleTurns]);
 
-  // Poll ONLY the active running/needs_human turn; update that turn in place.
+  const botHeroMood: BotMood = useMemo(() => {
+    if (voicePhase === "speaking") return "speaking";
+    if (voicePhase === "listening") return "listening";
+    if (voicePhase === "processing" || inSandbox) return "thinking";
+    if (activeSession?.status === "failed") return "error";
+    if (activeSession?.status === "done") return "done";
+    return "idle";
+  }, [voicePhase, inSandbox, activeSession?.status]);
+
+  useEffect(() => {
+    const vc = new VoiceController({
+      onPhase: setVoicePhase,
+      onLevel: setAudioLevel,
+      onInterim: setInterimSpeech,
+      onTranscript: (text) => {
+        setInterimSpeech("");
+        if (voiceModeOn) {
+          void sendPrompt(text);
+        } else {
+          setDraft((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+          textareaRef.current?.focus();
+        }
+      },
+      onError: (msg) => toast("Voice input", msg),
+    });
+    voiceRef.current = vc;
+    return () => vc.dispose();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voiceModeOn, currentBotId, activeSession?.id]);
+
+  // Live SSE streaming subscription for active running turn + 4s fallback refresh.
   useEffect(() => {
     if (!activeSession || (activeSession.status !== "running" && activeSession.status !== "needs_human")) {
       return;
     }
     const id = activeSession.id;
+    let es: EventSource | null = null;
+    if (activeSession.status === "running" && typeof EventSource !== "undefined") {
+      es = new EventSource(api.computerSessionStreamUrl(id));
+      es.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            session_id?: string;
+            text?: string;
+            thought?: string;
+            activity?: string;
+            step?: { seq: number; ts: number; agent: string; tool: string; summary: string; ok: boolean };
+            artifact?: DocArtifact;
+            ui_preview?: UiPreviewCard;
+            status?: string;
+            final_reply?: string;
+            error?: string | null;
+          };
+          setTurns((prev) =>
+            prev.map((t) => {
+              if (t.id !== id) return t;
+              if (msg.type === "text_reset") {
+                return { ...t, stream_text: "" };
+              }
+              if (msg.type === "text_delta" && msg.text) {
+                return { ...t, stream_text: (t.stream_text || "") + msg.text };
+              }
+              if (msg.type === "thought_delta" && msg.thought) {
+                return { ...t, stream_thought: (t.stream_thought || "") + msg.thought };
+              }
+              if (msg.type === "activity" && msg.activity) {
+                const agents = t.agents.map((a, idx) =>
+                  idx === 0 || a.id === "main"
+                    ? { ...a, activity: [...a.activity.slice(-19), msg.activity!] }
+                    : a,
+                );
+                return { ...t, agents };
+              }
+              if (msg.type === "step" && msg.step) {
+                const exists = t.steps.some((s) => s.seq === msg.step!.seq);
+                const steps = exists
+                  ? t.steps.map((s) => (s.seq === msg.step!.seq ? msg.step! : s))
+                  : [...t.steps, msg.step!];
+                return { ...t, steps };
+              }
+              if (msg.type === "artifact" && msg.artifact) {
+                const arts = [...(t.artifacts ?? []).filter((a) => a.id !== msg.artifact!.id), msg.artifact];
+                return { ...t, artifacts: arts };
+              }
+              if (msg.type === "ui_preview" && msg.ui_preview) {
+                const previews = [
+                  ...(t.ui_previews ?? []).filter((p) => p.id !== msg.ui_preview!.id),
+                  msg.ui_preview,
+                ];
+                return { ...t, ui_previews: previews };
+              }
+              return t;
+            }),
+          );
+          if (msg.type === "ui_preview") {
+            setDrawerOpen(true);
+            setDrawerTab("canvas");
+          }
+          if (msg.type === "done" || msg.type === "needs_human") {
+            void api.getComputerSession(id).then((full) => {
+              setTurns((prev) => prev.map((t) => (t.id === full.id ? full : t)));
+              loadSessions();
+              if (
+                msg.type === "done" &&
+                full.final_reply &&
+                (voiceModeOn || activeBot?.auto_speak) &&
+                lastSpokenSessionRef.current !== full.id
+              ) {
+                lastSpokenSessionRef.current = full.id;
+                void voiceRef.current?.speak(full.final_reply, {
+                  voice: activeBot?.voice,
+                  botId: activeBot?.id,
+                });
+              }
+            });
+            if (msg.type === "done") es?.close();
+          }
+        } catch {
+          // Ignore malformed keepalive frames
+        }
+      };
+    }
+
     const timer = window.setInterval(() => {
       void api.getComputerSession(id).then((next) => {
         setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
@@ -431,9 +579,13 @@ export function Computer() {
           loadSessions();
         }
       }, () => {});
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [activeSession?.id, activeSession?.status, isVirtual, liveFeed]);
+    }, 3000);
+    return () => {
+      es?.close();
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSession?.id, activeSession?.status, isVirtual, liveFeed, voiceModeOn, activeBot?.auto_speak, activeBot?.voice, activeBot?.id]);
 
   const lastMonitorHash = useRef<string | undefined>(undefined);
 
@@ -602,7 +754,10 @@ export function Computer() {
     }
   };
 
-  const toggleDrawer = (force?: boolean, tab?: "screen" | "routines" | "settings" | "logs") => {
+  const toggleDrawer = (
+    force?: boolean,
+    tab?: "screen" | "canvas" | "memory" | "routines" | "settings" | "logs",
+  ) => {
     if (tab && drawerOpen && drawerTab !== tab && force === undefined) {
       setDrawerTab(tab);
       return;
@@ -770,13 +925,239 @@ export function Computer() {
 
   const onComposerSubmit = (e: FormEvent) => {
     e.preventDefault();
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    if (executeSlashIfExact(trimmed)) return;
+    if (activeSession?.status === "running") {
+      setQueuedPrompt(trimmed);
+      setDraft("");
+      toast("Message queued", "Will send automatically after this turn finishes");
+      return;
+    }
+    historyCursorRef.current = null;
     void sendPrompt(draft);
   };
 
+  useEffect(() => {
+    if (queuedPrompt && activeSession?.status !== "running" && !launching) {
+      const next = queuedPrompt;
+      setQueuedPrompt(null);
+      void sendPrompt(next);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queuedPrompt, activeSession?.status, launching]);
+
+  const executeSlashIfExact = (text: string): boolean => {
+    const cmd = text.trim().toLowerCase();
+    if (cmd === "/voice") {
+      setDraft("");
+      toggleVoiceMode();
+      return true;
+    }
+    if (cmd === "/orb") {
+      setDraft("");
+      if (isDesktop()) void toggleOrbWindow();
+      else navigate(`/orb?bot=${encodeURIComponent(currentBotId)}`);
+      return true;
+    }
+    if (cmd === "/canvas") {
+      setDraft("");
+      toggleDrawer(true, "canvas");
+      return true;
+    }
+    if (cmd === "/memory") {
+      setDraft("");
+      toggleDrawer(true, "memory");
+      return true;
+    }
+    if (cmd === "/routines") {
+      setDraft("");
+      toggleDrawer(true, "routines");
+      return true;
+    }
+    if (cmd === "/clear") {
+      setDraft("");
+      if (activeBot) {
+        const thread = threads.find((t) => t.botId === activeBot.id);
+        if (thread) void deleteThread(thread);
+        else setTurns([]);
+      }
+      return true;
+    }
+    if (cmd === "/compare") {
+      setDraft("Compare two approaches using compare_models and summarize the differences: ");
+      return true;
+    }
+    return false;
+  };
+
+  const toggleVoiceMic = () => {
+    const vc = voiceRef.current;
+    if (!vc) return;
+    if (voicePhase === "speaking") {
+      vc.stopSpeaking();
+      void vc.startListening({ autoVad: voiceModeOn });
+    } else if (voicePhase === "listening") {
+      void vc.stopListening();
+    } else {
+      void vc.startListening({ autoVad: voiceModeOn });
+    }
+  };
+
+  const toggleVoiceMode = () => {
+    setVoiceModeOn((prev) => {
+      const next = !prev;
+      toast(
+        next ? "Voice mode active" : "Voice mode muted",
+        next ? "Bot replies will speak aloud & mic hands-free enabled" : "Auto-speak paused",
+      );
+      if (!next) {
+        voiceRef.current?.stopSpeaking();
+        void voiceRef.current?.abortListening();
+      }
+      return next;
+    });
+  };
+
+  type AutocompleteItem = { id: string; label: string; desc: string; insert: string; kind: "slash" | "mention" | "skill" };
+
+  const autocompleteItems = useMemo<AutocompleteItem[]>(() => {
+    const raw = draft;
+    if (raw.startsWith("/") && !raw.includes("\n") && !raw.slice(1).includes(" ")) {
+      const q = raw.slice(1).toLowerCase();
+      return SLASH_COMMANDS.filter((c) => c.id.includes(q) || c.desc.toLowerCase().includes(q)).map(
+        (c) => ({ id: c.id, label: c.label, desc: c.desc, insert: c.label, kind: "slash" }),
+      );
+    }
+    const atMatch = raw.match(/(?:^|\s)@([^\s@]*)$/);
+    if (atMatch) {
+      const q = (atMatch[1] ?? "").toLowerCase();
+      const botItems: AutocompleteItem[] = bots
+        .filter((b) => b.name.toLowerCase().includes(q) || b.id.toLowerCase().includes(q))
+        .slice(0, 6)
+        .map((b) => ({
+          id: `bot-${b.id}`,
+          label: `@${b.name}`,
+          desc: b.tagline || b.id,
+          insert: `@${b.id}`,
+          kind: "mention",
+        }));
+      const docItems: AutocompleteItem[] = attachedDocs
+        .filter((d) => d.filename.toLowerCase().includes(q))
+        .slice(0, 4)
+        .map((d) => ({
+          id: `doc-${d.id}`,
+          label: `@${d.filename}`,
+          desc: "Attached document",
+          insert: `@${d.filename}`,
+          kind: "mention",
+        }));
+      return [...botItems, ...docItems];
+    }
+    const skillMatch = raw.match(/(?:^|\s)\$([^\s$]*)$/);
+    if (skillMatch) {
+      const q = (skillMatch[1] ?? "").toLowerCase();
+      return skillsList
+        .filter((s) => s.enabled !== false && s.name.toLowerCase().includes(q))
+        .slice(0, 8)
+        .map((s) => ({
+          id: `skill-${s.name}`,
+          label: `$${s.name}`,
+          desc: s.description || "Installed skill",
+          insert: `$${s.name}`,
+          kind: "skill",
+        }));
+    }
+    return [];
+  }, [draft, bots, attachedDocs, skillsList]);
+
+  useEffect(() => {
+    setAcIdx(0);
+  }, [autocompleteItems.length]);
+
+  const applyAutocomplete = (item: AutocompleteItem) => {
+    if (item.kind === "slash") {
+      if (!executeSlashIfExact(item.insert)) {
+        setDraft(item.insert);
+      }
+      return;
+    }
+    if (item.kind === "mention") {
+      setDraft((prev) => prev.replace(/(^|\s)@([^\s@]*)$/, `$1${item.insert} `));
+    } else {
+      setDraft((prev) => prev.replace(/(^|\s)\$([^\s$]*)$/, `$1${item.insert} `));
+    }
+    textareaRef.current?.focus();
+  };
+
+  const sentHistory = useMemo(
+    () => visibleTurns.map((t) => t.task).filter(Boolean),
+    [visibleTurns],
+  );
+
   const onComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (autocompleteItems.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setAcIdx((i) => (i + 1) % autocompleteItems.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setAcIdx((i) => (i - 1 + autocompleteItems.length) % autocompleteItems.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const picked = autocompleteItems[acIdx] ?? autocompleteItems[0];
+        if (picked) applyAutocomplete(picked);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setDraft((prev) => prev.trimEnd());
+        return;
+      }
+    }
+
+    if (e.key === "ArrowUp" && !draft.includes("\n") && sentHistory.length > 0) {
+      const el = textareaRef.current;
+      if (!el || el.selectionStart === 0) {
+        e.preventDefault();
+        const nextIdx =
+          historyCursorRef.current === null
+            ? sentHistory.length - 1
+            : Math.max(0, historyCursorRef.current - 1);
+        historyCursorRef.current = nextIdx;
+        setDraft(sentHistory[nextIdx] ?? "");
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" && historyCursorRef.current !== null && !draft.includes("\n")) {
+      e.preventDefault();
+      if (historyCursorRef.current + 1 >= sentHistory.length) {
+        historyCursorRef.current = null;
+        setDraft("");
+      } else {
+        historyCursorRef.current += 1;
+        setDraft(sentHistory[historyCursorRef.current] ?? "");
+      }
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (draft.trim() && !launching && activeSession?.status !== "running") {
+      const trimmed = draft.trim();
+      if (!trimmed) return;
+      if (executeSlashIfExact(trimmed)) return;
+      if (activeSession?.status === "running") {
+        setQueuedPrompt(trimmed);
+        setDraft("");
+        toast("Message queued", "Will send automatically after this turn finishes");
+        return;
+      }
+      if (!launching) {
+        historyCursorRef.current = null;
         void sendPrompt(draft);
       }
     }
@@ -889,21 +1270,66 @@ export function Computer() {
           ))}
         </div>
       )}
+      {queuedPrompt && (
+        <div className="comp-queued-bar small row between gap" data-testid="comp-queued-bar">
+          <span className="clip">
+            <strong>Queued next:</strong> {queuedPrompt}
+          </span>
+          <button
+            type="button"
+            className="comp-attach-rm"
+            onClick={() => setQueuedPrompt(null)}
+            aria-label="Cancel queued message"
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+      {interimSpeech && (
+        <div className="comp-voice-interim small muted">
+          <Mic size={11} aria-hidden /> <span>{interimSpeech}</span>
+        </div>
+      )}
+      {autocompleteItems.length > 0 && (
+        <div
+          className="comp-ac-menu"
+          role="listbox"
+          aria-label="Suggestions"
+          data-testid="comp-ac-menu"
+        >
+          {autocompleteItems.map((item, idx) => (
+            <button
+              key={item.id}
+              type="button"
+              role="option"
+              aria-selected={idx === acIdx}
+              className={`comp-ac-item ${idx === acIdx ? "is-picked" : ""}`}
+              onClick={() => applyAutocomplete(item)}
+            >
+              <span className="mono strong">{item.label}</span>
+              <span className="small muted clip">{item.desc}</span>
+            </button>
+          ))}
+        </div>
+      )}
       <textarea
         ref={textareaRef}
         className="comp-composer-input"
         rows={1}
         value={draft}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => {
+          historyCursorRef.current = null;
+          setDraft(e.target.value);
+        }}
         onKeyDown={onComposerKeyDown}
         placeholder={
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
             : visibleTurns.length > 0
-              ? `Message ${activeBot?.name || "Taskmaster"}…`
+              ? `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @ mentions, $ skills)`
               : activeBot && activeBot.id !== "taskmaster-pa"
-                ? `Message ${activeBot.name} — ${activeBot.tagline}…`
-                : "Ask Taskmaster (your PA) to handle docs, meetings, computer tasks, or code…"
+                ? `Message ${activeBot.name} — ${activeBot.tagline}… (/ commands, @ mentions, $ skills)`
+                : "Ask Taskmaster (your PA) anything… (try /voice, /canvas, @bot, $skill)"
         }
         aria-label="Computer message"
         disabled={launching}
@@ -956,6 +1382,44 @@ export function Computer() {
           >
             <Paperclip size={14} />
           </button>
+          <button
+            type="button"
+            className={`comp-icon-btn ${voicePhase === "listening" ? "is-live" : ""}`}
+            onClick={toggleVoiceMic}
+            title={
+              voicePhase === "listening"
+                ? "Stop listening & transcribe"
+                : voicePhase === "speaking"
+                  ? "Interrupt & speak"
+                  : "Dictate with microphone"
+            }
+            aria-label="Voice microphone"
+            data-testid="comp-voice-mic-btn"
+          >
+            {voicePhase === "listening" ? <MicOff size={14} /> : <Mic size={14} />}
+          </button>
+          <button
+            type="button"
+            className={`comp-icon-btn ${voiceModeOn ? "is-live" : ""}`}
+            onClick={toggleVoiceMode}
+            title={voiceModeOn ? "Voice Mode ON (Auto-speak + VAD)" : "Enable Voice Mode"}
+            aria-label="Toggle Voice Mode"
+            data-testid="comp-voice-mode-btn"
+          >
+            {voiceModeOn ? <Volume2 size={14} /> : <VolumeX size={14} />}
+          </button>
+          <button
+            type="button"
+            className="comp-icon-btn"
+            onClick={() => {
+              if (isDesktop()) void toggleOrbWindow();
+              else navigate(`/orb?bot=${encodeURIComponent(currentBotId)}`);
+            }}
+            title="Open Floating Dots Orb Voice Companion (/orb)"
+            aria-label="Open Floating Orb Companion"
+          >
+            <PictureInPicture2 size={14} />
+          </button>
           {activeBotHasComputer && (
             <button
               type="button"
@@ -971,7 +1435,17 @@ export function Computer() {
         </div>
 
         <div className="comp-composer-send">
-          {activeSession?.status === "running" ? (
+          {activeSession?.status === "running" && draft.trim() ? (
+            <button
+              type="submit"
+              className="comp-send-btn"
+              title="Queue follow-up message (Enter)"
+              aria-label="Queue message"
+              data-testid="comp-queue-btn"
+            >
+              <Plus size={15} />
+            </button>
+          ) : activeSession?.status === "running" ? (
             <button
               type="button"
               className="comp-send-btn is-stop"
@@ -1328,6 +1802,28 @@ export function Computer() {
             )}
             <button
               type="button"
+              className={`comp-head-pill ${drawerOpen && drawerTab === "canvas" ? "is-open" : ""}`}
+              onClick={() => toggleDrawer(undefined, "canvas")}
+              title="Muse Live Interactive Canvas & Previews"
+              data-testid="computer-canvas-btn"
+            >
+              <Layout size={12} aria-hidden />
+              <span>
+                Canvas{sessionCanvasPreviews.length > 0 ? ` (${sessionCanvasPreviews.length})` : ""}
+              </span>
+            </button>
+            <button
+              type="button"
+              className={`comp-head-pill ${drawerOpen && drawerTab === "memory" ? "is-open" : ""}`}
+              onClick={() => toggleDrawer(undefined, "memory")}
+              title="Personal Memory & Cross-Chat Context"
+              data-testid="computer-memory-btn"
+            >
+              <Brain size={12} aria-hidden />
+              <span>Memory</span>
+            </button>
+            <button
+              type="button"
               className={`comp-head-pill ${drawerOpen && drawerTab === "routines" ? "is-open" : ""}`}
               onClick={() => toggleDrawer(undefined, "routines")}
               title="Schedule future tasks & recurring Computer routines"
@@ -1422,7 +1918,8 @@ export function Computer() {
                   colors={activeBot?.colors}
                   name={activeBot?.name || "Taskmaster"}
                   size={108}
-                  mood={inSandbox ? "thinking" : "idle"}
+                  mood={botHeroMood}
+                  audioLevel={audioLevel}
                   isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
                 />
                 <div className="row gap small">
@@ -1542,7 +2039,8 @@ export function Computer() {
                               colors={botById.get(turn.bot_id || "taskmaster-pa")?.colors}
                               name={turn.bot_name || "Taskmaster"}
                               size={26}
-                              mood={isWorking ? "thinking" : "idle"}
+                              mood={turn.id === activeSession?.id ? botHeroMood : isWorking ? "thinking" : isFailed ? "error" : "idle"}
+                              audioLevel={turn.id === activeSession?.id ? audioLevel : 0}
                               isMainPa={(turn.bot_id || "taskmaster-pa") === "taskmaster-pa"}
                             />
                             <span className="strong">{turn.bot_name || "Taskmaster"}</span>
@@ -1557,11 +2055,27 @@ export function Computer() {
                             <span className="comp-time-tag">{formatRelativeTime(turn.created_at)}</span>
                           </div>
 
+                          {/* Live harness thought stream (strictly real reasoning tokens, collapsible) */}
+                          {isWorking && turn.stream_thought && (
+                            <details className="comp-thought-stream small muted">
+                              <summary>Thinking stream…</summary>
+                              <div className="comp-thought-body">{turn.stream_thought}</div>
+                            </details>
+                          )}
+
                           {/* Live working activity (strictly from real harness events) */}
                           {isWorking && lastActivity && (
                             <div className="comp-live-activity mono small">
                               <span className="spin" aria-hidden />
                               <span>{lastActivity}</span>
+                            </div>
+                          )}
+
+                          {/* Live SSE streaming token output */}
+                          {isWorking && turn.stream_text && !turn.final_reply && (
+                            <div className="comp-bot-reply comp-bot-streaming" data-testid="comp-live-stream">
+                              <BotMarkdown text={turn.stream_text} />
+                              <span className="comp-stream-caret" aria-hidden />
                             </div>
                           )}
 
@@ -1677,12 +2191,18 @@ export function Computer() {
                               <div className="comp-handoff-row">
                                 <input
                                   className="grow"
+                                  type={turn.handoff.category === "secret" ? "password" : "text"}
+                                  autoComplete="off"
                                   value={handoffNote}
                                   onChange={(e) => setHandoffNote(e.target.value)}
-                                  placeholder="Answer Computer's question or add a note…"
+                                  placeholder={
+                                    turn.handoff.category === "secret"
+                                      ? "Enter secret value (stored encrypted in OS Keychain)…"
+                                      : "Answer Computer's question or add a note…"
+                                  }
                                 />
                                 <button type="submit" className="primary small" disabled={resuming}>
-                                  <Play size={11} /> {resuming ? "Sending…" : "Done"}
+                                  <Play size={11} /> {resuming ? "Sending…" : turn.handoff.category === "secret" ? "Save Secret" : "Done"}
                                 </button>
                               </div>
                             </form>
@@ -1692,7 +2212,15 @@ export function Computer() {
                           {turn.artifacts && turn.artifacts.length > 0 && (
                             <div className="comp-doc-stack">
                               {turn.artifacts.map((art) => (
-                                <DocPreviewCard key={art.id} artifact={art} />
+                                <DocPreviewCard
+                                  key={art.id}
+                                  artifact={art}
+                                  onRevisePage={(pageNumber, artifact) => {
+                                    const unit = artifact.kind === "pptx" ? "Slide" : "Page";
+                                    setDraft(`Revise ${unit} ${pageNumber} in ${artifact.filename}: `);
+                                    textareaRef.current?.focus();
+                                  }}
+                                />
                               ))}
                             </div>
                           )}
@@ -1813,6 +2341,24 @@ export function Computer() {
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={drawerTab === "canvas"}
+                  className={`comp-drawer-tab ${drawerTab === "canvas" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("canvas")}
+                >
+                  Canvas{sessionCanvasPreviews.length > 0 ? ` (${sessionCanvasPreviews.length})` : ""}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "memory"}
+                  className={`comp-drawer-tab ${drawerTab === "memory" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("memory")}
+                >
+                  Memory
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={drawerTab === "routines"}
                   className={`comp-drawer-tab ${drawerTab === "routines" ? "is-on" : ""}`}
                   onClick={() => setDrawerTab("routines")}
@@ -1898,7 +2444,11 @@ export function Computer() {
           </div>
 
           <div className="comp-drawer-body">
-            {drawerTab === "logs" ? (
+            {drawerTab === "canvas" ? (
+              <MuseCanvasPanel previews={sessionCanvasPreviews} />
+            ) : drawerTab === "memory" ? (
+              <UserMemoryPanel />
+            ) : drawerTab === "logs" ? (
               <ComputerLogsPanel
                 refreshKey={
                   sessions.length * 1000 +

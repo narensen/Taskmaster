@@ -7,6 +7,8 @@ import {
   type BotCapabilityMeta,
   type BotColors,
   type ColorThemePreset,
+  type Skill,
+  type UserMcpServer,
 } from "../api";
 import { toast } from "../overlay";
 import { useProviders } from "../query";
@@ -30,6 +32,7 @@ const DEFAULT_AVATARS: AvatarPreset[] = [
   { id: "coder-bot", model_3d: "hex", label: "Hex", path: "/bots/coder-bot.png", style: "Glasses" },
   { id: "ops-bot", model_3d: "rex", label: "Rex", path: "/bots/ops-bot.png", style: "Cursor" },
   { id: "spark-bot", model_3d: "lumi", label: "Lumi", path: "/bots/spark-bot.png", style: "Star halo" },
+  { id: "dots-orb", model_3d: "orb", label: "Dots Orb", path: "/bots/spark-bot.png", style: "Voice orb" },
 ];
 
 const FALLBACK_COLOR_PRESETS: ColorThemePreset[] = [
@@ -38,6 +41,7 @@ const FALLBACK_COLOR_PRESETS: ColorThemePreset[] = [
   { id: "teal-mint", label: "Teal Mint", colors: { primary: "#2A9D8F", secondary: "#F1E3D3", accent: "#7AE582", eyes: "#A5F3FC", bg: "#0F1517", finish: "clay" } },
   { id: "coral-amber", label: "Coral Studio", colors: { primary: "#F27A66", secondary: "#F6B96D", accent: "#9D4E7B", eyes: "#FDE68A", bg: "#151014", finish: "clay" } },
   { id: "electric-sky", label: "Electric Sky", colors: { primary: "#60C5F1", secondary: "#7C3AED", accent: "#38BDF8", eyes: "#67E8F9", bg: "#0E121B", finish: "glossy" } },
+  { id: "orb-cyan", label: "Orb Cyan", colors: { primary: "#38BDF8", secondary: "#818CF8", accent: "#22D3EE", eyes: "#F0F9FF", bg: "#090D16", finish: "glossy" } },
   { id: "rose-spark", label: "Rose Gold", colors: { primary: "#F9A8D4", secondary: "#FDE68A", accent: "#FACC15", eyes: "#FFFBEB", bg: "#161016", finish: "glossy" } },
 ];
 
@@ -82,11 +86,19 @@ export function BotEditorModal({
   const [desktopMode, setDesktopMode] = useState("");
   const [pinned, setPinned] = useState(true);
   const [caps, setCaps] = useState<string[]>(["web", "memory", "docs"]);
+  const [skills, setSkills] = useState<string[]>([]);
+  const [customMcps, setCustomMcps] = useState<string[]>([]);
+  const [voice, setVoice] = useState("");
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [availableSkills, setAvailableSkills] = useState<Skill[]>([]);
+  const [availableMcps, setAvailableMcps] = useState<UserMcpServer[]>([]);
   const [startersText, setStartersText] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    api.skills().then(setAvailableSkills).catch(() => {});
+    api.mcpServers().then(setAvailableMcps).catch(() => {});
     if (bot) {
       setName(bot.name);
       setTagline(bot.tagline);
@@ -101,6 +113,10 @@ export function BotEditorModal({
       setDesktopMode(bot.desktop_mode || "");
       setPinned(bot.pinned);
       setCaps(bot.capabilities ?? []);
+      setSkills(bot.skills ?? []);
+      setCustomMcps(bot.custom_mcps ?? []);
+      setVoice(bot.voice ?? "");
+      setAutoSpeak(Boolean(bot.auto_speak));
       setStartersText((bot.starters ?? []).join("\n"));
     } else {
       const lumi = presetList.find((p) => p.model_3d === "lumi");
@@ -117,6 +133,10 @@ export function BotEditorModal({
       setDesktopMode("");
       setPinned(true);
       setCaps(["web", "memory", "docs", "computer"]);
+      setSkills([]);
+      setCustomMcps([]);
+      setVoice("");
+      setAutoSpeak(false);
       setStartersText("");
     }
   }, [open, bot]);
@@ -174,6 +194,10 @@ export function BotEditorModal({
         desktop_mode: desktopMode,
         pinned,
         capabilities: caps,
+        skills,
+        custom_mcps: customMcps,
+        voice,
+        auto_speak: autoSpeak,
         starters,
       };
       const res = bot ? await api.updateBot(bot.id, payload) : await api.saveBot(payload);
@@ -455,6 +479,89 @@ export function BotEditorModal({
               })}
             </div>
           </div>
+
+          <div className="bot-form-grid">
+            <label className="bot-field">
+              <span className="small strong">Voice Persona</span>
+              <select
+                value={voice}
+                onChange={(e) => setVoice(e.target.value)}
+                aria-label="Voice Persona"
+              >
+                <option value="">Default (Alloy / System)</option>
+                <option value="alloy">Alloy (Balanced)</option>
+                <option value="nova">Nova (Bright)</option>
+                <option value="shimmer">Shimmer (Warm)</option>
+                <option value="onyx">Onyx (Deep)</option>
+                <option value="echo">Echo (Crisp)</option>
+                <option value="fable">Fable (Expressive)</option>
+              </select>
+            </label>
+            <div className="bot-field" style={{ justifyContent: "flex-end" }}>
+              <label className="row gap small" style={{ cursor: "pointer", padding: "8px 0" }}>
+                <input
+                  type="checkbox"
+                  checked={autoSpeak}
+                  onChange={(e) => setAutoSpeak(e.target.checked)}
+                />
+                <span className="small">Auto-speak replies (Voice Mode)</span>
+              </label>
+            </div>
+          </div>
+
+          {availableSkills.length > 0 && (
+            <div className="bot-field">
+              <span className="small strong">Pinned Skills</span>
+              <div className="row gap wrap">
+                {availableSkills.map((sk) => {
+                  const on = skills.includes(sk.name);
+                  return (
+                    <button
+                      key={sk.name}
+                      type="button"
+                      className={`comp-pill-toggle small ${on ? "is-on" : ""}`}
+                      onClick={() =>
+                        setSkills((prev) =>
+                          prev.includes(sk.name) ? prev.filter((x) => x !== sk.name) : [...prev, sk.name],
+                        )
+                      }
+                      title={sk.description}
+                    >
+                      ${sk.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {availableMcps.length > 0 && (
+            <div className="bot-field">
+              <span className="small strong">Custom MCP Servers</span>
+              <div className="row gap wrap">
+                {availableMcps.map((srv) => {
+                  const on = customMcps.includes(srv.name);
+                  return (
+                    <button
+                      key={srv.name}
+                      type="button"
+                      className={`comp-pill-toggle small ${on ? "is-on" : ""}`}
+                      onClick={() =>
+                        setCustomMcps((prev) =>
+                          prev.includes(srv.name)
+                            ? prev.filter((x) => x !== srv.name)
+                            : [...prev, srv.name],
+                        )
+                      }
+                      title={srv.command}
+                    >
+                      {srv.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <label className="bot-field">
             <span className="small strong">System Persona &amp; Custom Instructions</span>

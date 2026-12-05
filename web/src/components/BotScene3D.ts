@@ -9,14 +9,17 @@ export type BotModel3D =
   | "nova"
   | "hex"
   | "rex"
-  | "lumi";
+  | "lumi"
+  | "orb";
+
+export type BotMood = "idle" | "listening" | "thinking" | "speaking" | "done" | "error";
 
 export interface BotRenderConfig {
   model3d: BotModel3D;
   colors: BotColors;
   size: number;
   interactive?: boolean;
-  mood?: "idle" | "thinking" | "speaking";
+  mood?: BotMood;
 }
 
 interface BotSlot {
@@ -32,6 +35,9 @@ interface BotSlot {
   eyeY: number;
   hoverAmount: number;
   pokeImpulse: number;
+  errorImpulse: number;
+  prevMood: BotMood;
+  audioLevel: number;
   blinkScale: number;
   nextBlinkAt: number;
   lastKey: string;
@@ -45,11 +51,15 @@ interface RigHandle {
   blinkTargets: THREE.Object3D[];
   orbiters: THREE.Object3D[];
   clockHands: THREE.Object3D[];
+  orbDots?: THREE.Object3D[];
+  orbCore?: THREE.Mesh;
+  haloRing?: THREE.Mesh;
   dispose: () => void;
 }
 
 export function inferModel3D(model3d?: string | null, avatarHint?: string | null): BotModel3D {
   const m = (model3d ?? "").trim().toLowerCase();
+  if (m === "dots" || m === "voice" || m === "orb") return "orb";
   if (
     m === "chad" ||
     m === "milo" ||
@@ -70,6 +80,7 @@ export function inferModel3D(model3d?: string | null, avatarHint?: string | null
   if (h.includes("scout")) return "nova";
   if (h.includes("coder")) return "hex";
   if (h.includes("ops")) return "rex";
+  if (h.includes("orb") || h.includes("dots")) return "orb";
   return "lumi";
 }
 
@@ -713,8 +724,117 @@ function buildCuteBotRig(model: Exclude<BotModel3D, "chad">, colors: BotColors):
   return { root, head, torso, eyeGroup, blinkTargets, orbiters, clockHands, dispose };
 }
 
+function buildOrbRig(colors: BotColors): RigHandle {
+  const root = new THREE.Group();
+  const torso = new THREE.Group();
+  const head = new THREE.Group();
+  const eyeGroup = new THREE.Group();
+  const blinkTargets: THREE.Object3D[] = [];
+  const orbiters: THREE.Object3D[] = [];
+  const orbDots: THREE.Object3D[] = [];
+
+  root.add(torso);
+  torso.add(head);
+
+  const shellMat = makeMaterial(colors.primary, colors.finish === "clay" ? "glossy" : colors.finish, {
+    emissive: colors.accent,
+    emissiveIntensity: 0.22,
+    transparent: true,
+    opacity: 0.88,
+  });
+  const auraMat = makeMaterial(colors.accent, "glossy", {
+    emissive: colors.accent,
+    emissiveIntensity: 0.35,
+    transparent: true,
+    opacity: 0.22,
+  });
+  const coreMat = makeMaterial(colors.eyes, "glossy", {
+    emissive: colors.eyes,
+    emissiveIntensity: 0.85,
+  });
+  const ringMat = makeMaterial(colors.secondary, "metallic", {
+    emissive: colors.secondary,
+    emissiveIntensity: 0.28,
+  });
+
+  // Glowing inner nucleus + translucent glass-like liquid core sphere
+  const nucleus = new THREE.Mesh(new THREE.SphereGeometry(0.38, 28, 28), coreMat);
+  head.add(nucleus);
+
+  const orbCore = new THREE.Mesh(new THREE.SphereGeometry(0.68, 32, 32), shellMat);
+  head.add(orbCore);
+
+  const aura = new THREE.Mesh(new THREE.SphereGeometry(0.84, 24, 24), auraMat);
+  head.add(aura);
+
+  // Subtle oblique orbital ring
+  const haloRing = new THREE.Mesh(new THREE.TorusGeometry(0.96, 0.028, 12, 42), ringMat);
+  haloRing.rotation.x = Math.PI * 0.36;
+  haloRing.rotation.y = 0.24;
+  head.add(haloRing);
+  orbiters.push(haloRing);
+
+  // Minimal reactive eye shimmer dots on the front of the orb
+  head.add(eyeGroup);
+  eyeGroup.position.set(0, 0.04, 0.63);
+  for (const side of [-1, 1]) {
+    const dotEye = new THREE.Mesh(new THREE.SphereGeometry(0.068, 14, 14), coreMat);
+    dotEye.scale.set(0.95, 1.35, 0.45);
+    dotEye.position.set(side * 0.17, 0, 0);
+    eyeGroup.add(dotEye);
+    blinkTargets.push(dotEye);
+  }
+
+  // Four ChatGPT Dots orbiting / dancing dynamically with voice RMS & thinking state
+  const dotColors: readonly [string, string, string, string] = [
+    colors.accent,
+    colors.primary,
+    colors.secondary,
+    colors.eyes,
+  ];
+  for (let i = 0; i < 4; i++) {
+    const col = dotColors[i] ?? colors.accent;
+    const dMat = makeMaterial(col, "glossy", {
+      emissive: col,
+      emissiveIntensity: 0.52,
+    });
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.145, 20, 20), dMat);
+    const angle = (i * Math.PI) / 2;
+    dot.position.set(Math.cos(angle) * 0.98, 0, Math.sin(angle) * 0.98);
+    root.add(dot);
+    orbDots.push(dot);
+  }
+
+  const dispose = () => {
+    root.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+        else obj.material.dispose();
+      }
+    });
+  };
+
+  return {
+    root,
+    head,
+    torso,
+    eyeGroup,
+    blinkTargets,
+    orbiters,
+    clockHands: [],
+    orbDots,
+    orbCore,
+    haloRing,
+    dispose,
+  };
+}
+
 function buildRig(config: BotRenderConfig): RigHandle {
   const { model3d, colors } = config;
+  if (model3d === "orb") {
+    return buildOrbRig(colors);
+  }
   if (model3d === "chad") {
     const mainMat = makeMaterial(colors.primary, colors.finish);
     const trimMat = makeMaterial(colors.secondary, colors.finish);
@@ -806,7 +926,7 @@ class SharedBotStage {
       }
     }
     if (px > this.pixelBuf) {
-      this.pixelBuf = Math.min(Math.max(px, 128), 320);
+      this.pixelBuf = Math.min(Math.max(px, 128), 720);
       this.renderer.setSize(this.pixelBuf, this.pixelBuf, false);
     }
     return true;
@@ -845,6 +965,9 @@ class SharedBotStage {
       eyeY: 0,
       hoverAmount: 0,
       pokeImpulse: 0,
+      errorImpulse: 0,
+      prevMood: config.mood ?? "idle",
+      audioLevel: 0,
       blinkScale: 1,
       nextBlinkAt: performance.now() + 1800 + (id % 5) * 700,
       lastKey: configKey(config),
@@ -856,6 +979,11 @@ class SharedBotStage {
 
     return {
       update: (next: BotRenderConfig) => {
+        const nextMood = next.mood ?? "idle";
+        if (nextMood === "error" && slot.prevMood !== "error") {
+          slot.errorImpulse = 1;
+        }
+        slot.prevMood = nextMood;
         slot.config = next;
         const k = configKey(next);
         if (k !== slot.lastKey || this.reducedMotion) {
@@ -878,6 +1006,14 @@ class SharedBotStage {
         this.ensureTick();
       },
     };
+  }
+
+  setAudioLevel(canvas: HTMLCanvasElement, level: number) {
+    const id = Number(canvas.dataset.botSlotId);
+    const slot = this.slots.get(id);
+    if (slot) {
+      slot.audioLevel = clamp(level, 0, 1);
+    }
   }
 
   private getOrBuildRig(config: BotRenderConfig): RigHandle {
@@ -908,10 +1044,15 @@ class SharedBotStage {
     // Soft reactive glow halo following cursor gently behind the 3D bot
     const cx = w * (0.5 + slot.eyeX * 1.4);
     const cy = h * (0.46 - slot.eyeY * 1.2);
-    const r = Math.max(w, h) * (0.58 + slot.hoverAmount * 0.12);
+    const voiceBoost = slot.config.mood === "speaking" || slot.config.mood === "listening" ? slot.audioLevel * 0.18 : 0;
+    const r = Math.max(w, h) * (0.58 + slot.hoverAmount * 0.12 + voiceBoost);
     const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
-    const accentCol = hexMix(glowHex, "#FFFFFF", 0.15);
-    grad.addColorStop(0, `rgba(${Math.round(accentCol.r * 255)}, ${Math.round(accentCol.g * 255)}, ${Math.round(accentCol.b * 255)}, ${0.26 + slot.hoverAmount * 0.12})`);
+    const effectiveGlow = slot.config.mood === "error" ? "#EF4444" : glowHex;
+    const accentCol = hexMix(effectiveGlow, "#FFFFFF", 0.15);
+    grad.addColorStop(
+      0,
+      `rgba(${Math.round(accentCol.r * 255)}, ${Math.round(accentCol.g * 255)}, ${Math.round(accentCol.b * 255)}, ${0.26 + slot.hoverAmount * 0.12 + voiceBoost})`,
+    );
     grad.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
@@ -922,6 +1063,27 @@ class SharedBotStage {
     const cx = w * 0.5 + slot.eyeX * w * 0.08;
     const cy = h * 0.52 - slot.eyeY * h * 0.08;
     const r = Math.min(w, h) * 0.28;
+    if (slot.config.model3d === "orb") {
+      const grad = ctx.createRadialGradient(cx, cy, r * 0.1, cx, cy, r * 1.15);
+      grad.addColorStop(0, c.eyes);
+      grad.addColorStop(0.5, c.primary);
+      grad.addColorStop(1, c.accent);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+      const t = performance.now() * 0.004;
+      const dots = [c.accent, c.primary, c.secondary, c.eyes];
+      for (let i = 0; i < 4; i++) {
+        const x = cx + (i - 1.5) * r * 0.6;
+        const y = cy + Math.sin(t + i * 1.2) * (r * 0.3 + slot.audioLevel * r * 0.45);
+        ctx.fillStyle = dots[i] ?? c.accent;
+        ctx.beginPath();
+        ctx.arc(x, y, r * 0.18, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
+    }
     ctx.fillStyle = c.primary;
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
@@ -940,7 +1102,7 @@ class SharedBotStage {
   private renderSlotOnce(slot: BotSlot, now: number) {
     const { canvas, config } = slot;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const px = Math.min(Math.max(Math.round(config.size * dpr), 48), 320);
+    const px = Math.min(Math.max(Math.round(config.size * dpr), 48), 720);
     if (canvas.width !== px || canvas.height !== px) {
       canvas.width = px;
       canvas.height = px;
@@ -957,31 +1119,77 @@ class SharedBotStage {
     }
 
     const rig = this.getOrBuildRig(config);
-    const phase = (now * 0.001 + slot.id * 0.7);
+    const mood = config.mood ?? "idle";
+    const phase = now * 0.001 + slot.id * 0.7;
     const reduced = this.reducedMotion;
-    const bob = reduced ? 0 : Math.sin(phase * 1.8) * 0.045;
-    const pokeLift = slot.pokeImpulse > 0 ? Math.sin(slot.pokeImpulse * Math.PI) * 0.14 : 0;
+    const speechAmp =
+      mood === "speaking"
+        ? Math.max(slot.audioLevel, reduced ? 0 : 0.32 + Math.sin(phase * 11) * 0.18)
+        : mood === "listening"
+          ? slot.audioLevel * 0.65
+          : 0;
 
-    rig.root.position.set(0, bob + pokeLift, slot.hoverAmount * 0.16);
-    rig.root.scale.setScalar(1 + slot.hoverAmount * 0.055);
-    rig.torso.rotation.y = slot.yaw * 0.35 + (slot.pokeImpulse > 0 ? Math.sin(slot.pokeImpulse * Math.PI * 2) * 0.25 : 0);
-    rig.torso.rotation.x = slot.pitch * 0.22;
+    const bob = reduced
+      ? 0
+      : mood === "done"
+        ? Math.abs(Math.sin(phase * 3.8)) * 0.09
+        : Math.sin(phase * (mood === "thinking" ? 2.8 : 1.8)) * 0.045;
+    const pokeLift = slot.pokeImpulse > 0 ? Math.sin(slot.pokeImpulse * Math.PI) * 0.14 : 0;
+    const listenZ = mood === "listening" ? 0.14 : 0;
+
+    rig.root.position.set(0, bob + pokeLift, slot.hoverAmount * 0.16 + listenZ);
+    rig.root.scale.setScalar(1 + slot.hoverAmount * 0.055 + speechAmp * 0.065);
+    rig.torso.rotation.y =
+      slot.yaw * 0.35 + (slot.pokeImpulse > 0 ? Math.sin(slot.pokeImpulse * Math.PI * 2) * 0.25 : 0);
+    rig.torso.rotation.x = slot.pitch * 0.22 + (mood === "listening" ? -0.08 : 0);
     rig.head.rotation.y = slot.yaw * 0.72;
     rig.head.rotation.x = slot.pitch * 0.58;
     rig.head.rotation.z = slot.roll;
 
     const baseEyeZ = config.model3d === "chad" ? 0.49 : 0.63;
-    const baseEyeY = config.model3d === "chad" ? 0.01 : 0.02;
+    const baseEyeY = config.model3d === "chad" ? 0.01 : config.model3d === "orb" ? 0.04 : 0.02;
     rig.eyeGroup.position.set(slot.eyeX * 0.75, baseEyeY + slot.eyeY * 0.6, baseEyeZ);
 
     for (const target of rig.blinkTargets) {
       target.scale.y = config.model3d === "chad" ? slot.blinkScale * 0.75 : slot.blinkScale;
     }
+
+    if (rig.orbCore) {
+      const pulse = 1 + speechAmp * 0.16 + (mood === "thinking" && !reduced ? Math.sin(phase * 4.5) * 0.04 : 0);
+      rig.orbCore.scale.setScalar(pulse);
+    }
+    if (rig.haloRing) {
+      rig.haloRing.rotation.z = reduced ? 0 : phase * (mood === "thinking" ? 2.4 : mood === "speaking" ? 1.8 : 0.65);
+    }
+    if (rig.orbDots) {
+      rig.orbDots.forEach((dot, idx) => {
+        if (mood === "speaking") {
+          const spread = (idx - 1.5) * 0.52;
+          const danceY = reduced ? 0 : Math.sin(phase * 10 + idx * 1.25) * (0.18 + speechAmp * 0.48);
+          dot.position.set(spread, danceY, 0.78);
+          dot.scale.setScalar(0.95 + speechAmp * 0.35);
+        } else if (mood === "thinking") {
+          const a = phase * 3.1 + (idx * Math.PI) / 2;
+          dot.position.set(Math.cos(a) * 1.02, Math.sin(a * 1.5) * 0.28, Math.sin(a) * 1.02);
+          dot.scale.setScalar(0.92);
+        } else if (mood === "listening") {
+          const a = phase * 1.2 + (idx * Math.PI) / 2;
+          const r = 1.08 + slot.audioLevel * 0.25;
+          dot.position.set(Math.cos(a) * r, 0, Math.sin(a) * r);
+          dot.scale.setScalar(1.0 + slot.audioLevel * 0.32);
+        } else {
+          const a = (reduced ? 0.25 : phase * 0.85) + (idx * Math.PI) / 2;
+          dot.position.set(Math.cos(a) * 0.96, Math.sin(phase * 2 + idx) * 0.08, Math.sin(a) * 0.96);
+          dot.scale.setScalar(0.85);
+        }
+      });
+    }
+
     for (const orb of rig.orbiters) {
       if (config.model3d === "lumi") {
-        orb.rotation.y = reduced ? 0.2 : phase * 1.4;
+        orb.rotation.y = reduced ? 0.2 : phase * (mood === "thinking" ? 3.2 : 1.4);
       } else if (config.model3d === "nova") {
-        orb.rotation.z = reduced ? 0.2 : phase * 1.1;
+        orb.rotation.z = reduced ? 0.2 : phase * (mood === "thinking" ? 2.8 : 1.1);
       } else if (config.model3d === "pip") {
         orb.position.y = 0.14 + (reduced ? 0 : Math.sin(phase * 2.2) * 0.06);
         orb.rotation.y = -0.35 + slot.yaw * 0.25;
@@ -990,7 +1198,7 @@ class SharedBotStage {
       }
     }
     for (const ch of rig.clockHands) {
-      ch.rotation.z = reduced ? -0.4 : -phase * 2.4;
+      ch.rotation.z = reduced ? -0.4 : -phase * (mood === "thinking" ? 4.8 : 2.4);
     }
 
     this.scene.add(rig.root);
@@ -1008,6 +1216,8 @@ class SharedBotStage {
   private stepPhysics(slot: BotSlot, now: number) {
     let targetYaw = 0;
     let targetPitch = 0;
+    let moodRoll = 0;
+    const mood = slot.config.mood ?? "idle";
 
     if (slot.config.interactive !== false && (this.hasPointer || slot.hovered)) {
       const rect = slot.canvas.getBoundingClientRect();
@@ -1020,15 +1230,30 @@ class SharedBotStage {
         targetYaw = dx * 0.55 * weight;
         targetPitch = dy * 0.42 * weight;
       }
-    } else if (slot.config.mood === "thinking" && !this.reducedMotion) {
-      targetYaw = Math.sin(now * 0.002) * 0.25;
-      targetPitch = -0.14;
+    }
+
+    // Layered expressive mood offsets (always active even while pointer tracks!).
+    if (!this.reducedMotion) {
+      if (mood === "thinking") {
+        targetYaw += Math.sin(now * 0.0022) * 0.14;
+        targetPitch -= 0.12;
+        moodRoll = Math.sin(now * 0.003) * 0.09;
+      } else if (mood === "listening") {
+        targetPitch -= 0.11;
+        moodRoll = 0.08;
+      } else if (mood === "speaking") {
+        targetPitch += Math.sin(now * 0.011) * (0.04 + slot.audioLevel * 0.08);
+      }
+    }
+    if (slot.errorImpulse > 0) {
+      targetYaw += Math.sin(slot.errorImpulse * Math.PI * 6) * 0.35;
+      slot.errorImpulse = Math.max(0, slot.errorImpulse - 0.065);
     }
 
     const lerpRate = this.reducedMotion ? 1 : 0.16;
     slot.yaw += (targetYaw - slot.yaw) * lerpRate;
     slot.pitch += (targetPitch - slot.pitch) * lerpRate;
-    slot.roll += (-targetYaw * 0.18 - slot.roll) * lerpRate;
+    slot.roll += (-targetYaw * 0.18 + moodRoll - slot.roll) * lerpRate;
     slot.eyeX += (clamp(targetYaw * 0.16, -0.09, 0.09) - slot.eyeX) * 0.24;
     slot.eyeY += (clamp(-targetPitch * 0.14, -0.07, 0.07) - slot.eyeY) * 0.24;
 
@@ -1078,4 +1303,10 @@ export function getSharedBotStage(): SharedBotStage {
     sharedStage = new SharedBotStage();
   }
   return sharedStage;
+}
+
+export function setBotAudioLevel(canvas: HTMLCanvasElement | null, level: number) {
+  if (canvas && sharedStage) {
+    sharedStage.setAudioLevel(canvas, level);
+  }
 }

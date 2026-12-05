@@ -3814,6 +3814,59 @@ pub fn resolve_default_model(preferred: Option<&str>) -> Option<String> {
 }
 
 #[cfg(test)]
+impl ComputerTeamManager {
+    pub(crate) fn insert_test_running_session(&self, id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.insert(
+            id.into(),
+            ComputerSession {
+                id: id.into(),
+                bot_id: "taskmaster-pa".into(),
+                bot_name: "Taskmaster".into(),
+                bot_avatar: "/icon.png".into(),
+                task: "Show chart".into(),
+                harness: "grok-build".into(),
+                model: None,
+                status: "running".into(),
+                created_at: 100,
+                parent_session_id: None,
+                agents: Vec::new(),
+                steps: Vec::new(),
+                handoff: None,
+                latest_screen: None,
+                final_reply: String::new(),
+                error: None,
+                limit: None,
+                verification: None,
+                attachments: Vec::new(),
+                artifacts: Vec::new(),
+                ui_previews: Vec::new(),
+                stream_text: String::new(),
+                stream_thought: String::new(),
+                chain_depth: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: None,
+            },
+        );
+    }
+
+    pub(crate) fn emit_test_stream_sequence(&self, id: &str) {
+        self.append_stream_text(id, "Live Stream Token");
+        self.attach_ui_preview(id, "KPI Card".into(), "<div>42</div>".into(), 320);
+        self.update_session(id, |s| {
+            s.status = "done".into();
+            s.final_reply = "Live Stream Token".into();
+        });
+        let mut ev = ComputerStreamEvent::of(id, "done");
+        ev.status = Some("done".into());
+        self.emit_stream(ev);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4287,43 +4340,7 @@ mod tests {
     #[test]
     fn ui_preview_and_stream_events_broadcast_live() {
         let mgr = ComputerTeamManager::new_ephemeral();
-        {
-            let mut sessions = mgr.sessions.lock().unwrap();
-            sessions.insert(
-                "s-live".into(),
-                ComputerSession {
-                    id: "s-live".into(),
-                    bot_id: "taskmaster-pa".into(),
-                    bot_name: "Taskmaster".into(),
-                    bot_avatar: "/icon.png".into(),
-                    task: "Show chart".into(),
-                    harness: "grok-build".into(),
-                    model: None,
-                    status: "running".into(),
-                    created_at: 100,
-                    parent_session_id: None,
-                    agents: Vec::new(),
-                    steps: Vec::new(),
-                    handoff: None,
-                    latest_screen: None,
-                    final_reply: String::new(),
-                    error: None,
-                    limit: None,
-                    verification: None,
-                    attachments: Vec::new(),
-                    artifacts: Vec::new(),
-                    ui_previews: Vec::new(),
-                    stream_text: String::new(),
-                    stream_thought: String::new(),
-                    chain_depth: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    cost_usd: None,
-                },
-            );
-        }
+        mgr.insert_test_running_session("s-live");
         let mut rx = mgr.subscribe_stream();
         mgr.append_stream_text("s-live", "Hello ");
         mgr.attach_ui_preview("s-live", "KPI Card".into(), "<div>42</div>".into(), 320);

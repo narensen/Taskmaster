@@ -78,6 +78,7 @@ import { MuseCanvasPanel } from "../components/MuseCanvasPanel";
 import { UserMemoryPanel } from "../components/UserMemoryPanel";
 import { isDesktop, toggleOrbWindow } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
+import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { useProviders, useSettings } from "../query";
@@ -475,98 +476,64 @@ export function Computer() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voiceModeOn, currentBotId, activeSession?.id]);
 
-  // Live SSE streaming subscription for active running turn + 4s fallback refresh.
+  // Live SSE streaming subscription for active running turn + 3s fallback refresh.
   useEffect(() => {
     if (!activeSession || (activeSession.status !== "running" && activeSession.status !== "needs_human")) {
       return;
     }
     const id = activeSession.id;
-    let es: EventSource | null = null;
-    if (activeSession.status === "running" && typeof EventSource !== "undefined") {
-      es = new EventSource(api.computerSessionStreamUrl(id));
-      es.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(ev.data) as {
-            type?: string;
-            session_id?: string;
-            text?: string;
-            thought?: string;
-            activity?: string;
-            step?: { seq: number; ts: number; agent: string; tool: string; summary: string; ok: boolean };
-            artifact?: DocArtifact;
-            ui_preview?: UiPreviewCard;
-            status?: string;
-            final_reply?: string;
-            error?: string | null;
-          };
+    const handleTerminal = (full: ComputerSession) => {
+      if (
+        full.final_reply &&
+        (voiceModeOn || activeBot?.auto_speak) &&
+        lastSpokenSessionRef.current !== full.id
+      ) {
+        lastSpokenSessionRef.current = full.id;
+        void voiceRef.current?.speak(full.final_reply, {
+          voice: activeBot?.voice,
+          botId: activeBot?.id,
+        });
+      }
+    };
+
+    let closeStream: (() => void) | null = null;
+    if (activeSession.status === "running") {
+      closeStream = subscribeComputerStream(id, {
+        onSnapshot: (snap) => {
+          setTurns((prev) => prev.map((t) => (t.id === snap.id ? snap : t)));
+          if (snap.status !== "running" && snap.status !== "needs_human") {
+            loadSessions();
+            handleTerminal(snap);
+            closeStream?.();
+          }
+        },
+        onEvent: (eventName, data) => {
+          const evKind = String(data.kind ?? data.type ?? eventName);
+          const hasPreview = evKind === "ui_preview" && Boolean(data.preview ?? data.ui_preview);
+          const needsRefresh =
+            evKind === "handoff" || evKind === "needs_human" || evKind === "done";
+          const terminal = evKind === "done";
           setTurns((prev) =>
-            prev.map((t) => {
-              if (t.id !== id) return t;
-              if (msg.type === "text_reset") {
-                return { ...t, stream_text: "" };
-              }
-              if (msg.type === "text_delta" && msg.text) {
-                return { ...t, stream_text: (t.stream_text || "") + msg.text };
-              }
-              if (msg.type === "thought_delta" && msg.thought) {
-                return { ...t, stream_thought: (t.stream_thought || "") + msg.thought };
-              }
-              if (msg.type === "activity" && msg.activity) {
-                const agents = t.agents.map((a, idx) =>
-                  idx === 0 || a.id === "main"
-                    ? { ...a, activity: [...a.activity.slice(-19), msg.activity!] }
-                    : a,
-                );
-                return { ...t, agents };
-              }
-              if (msg.type === "step" && msg.step) {
-                const exists = t.steps.some((s) => s.seq === msg.step!.seq);
-                const steps = exists
-                  ? t.steps.map((s) => (s.seq === msg.step!.seq ? msg.step! : s))
-                  : [...t.steps, msg.step!];
-                return { ...t, steps };
-              }
-              if (msg.type === "artifact" && msg.artifact) {
-                const arts = [...(t.artifacts ?? []).filter((a) => a.id !== msg.artifact!.id), msg.artifact];
-                return { ...t, artifacts: arts };
-              }
-              if (msg.type === "ui_preview" && msg.ui_preview) {
-                const previews = [
-                  ...(t.ui_previews ?? []).filter((p) => p.id !== msg.ui_preview!.id),
-                  msg.ui_preview,
-                ];
-                return { ...t, ui_previews: previews };
-              }
-              return t;
-            }),
+            prev.map((t) =>
+              t.id === id ? applyComputerStreamEvent(t, eventName, data).next : t,
+            ),
           );
-          if (msg.type === "ui_preview") {
+          if (hasPreview) {
             setDrawerOpen(true);
             setDrawerTab("canvas");
           }
-          if (msg.type === "done" || msg.type === "needs_human") {
+          if (needsRefresh) {
             void api.getComputerSession(id).then((full) => {
               setTurns((prev) => prev.map((t) => (t.id === full.id ? full : t)));
               loadSessions();
-              if (
-                msg.type === "done" &&
-                full.final_reply &&
-                (voiceModeOn || activeBot?.auto_speak) &&
-                lastSpokenSessionRef.current !== full.id
-              ) {
-                lastSpokenSessionRef.current = full.id;
-                void voiceRef.current?.speak(full.final_reply, {
-                  voice: activeBot?.voice,
-                  botId: activeBot?.id,
-                });
+              if (full.status !== "running" && full.status !== "needs_human") {
+                handleTerminal(full);
               }
             });
-            if (msg.type === "done") es?.close();
+            if (terminal) closeStream?.();
           }
-        } catch {
-          // Ignore malformed keepalive frames
-        }
-      };
+        },
+      });
     }
 
     const timer = window.setInterval(() => {
@@ -581,7 +548,7 @@ export function Computer() {
       }, () => {});
     }, 3000);
     return () => {
-      es?.close();
+      closeStream?.();
       window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

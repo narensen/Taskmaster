@@ -31,7 +31,9 @@ export const test = base.extend<{ daemon: Daemon; open: (path: string) => Promis
     await use(JSON.parse(readFileSync(STATE, "utf8")) as Daemon);
   },
   open: async ({ page, daemon }, use) => {
-    await page.addInitScript((token) => localStorage.setItem("taskmaster.token", token), daemon.token);
+    await page.addInitScript((token) => {
+      if (window.self === window.top) localStorage.setItem("taskmaster.token", token);
+    }, daemon.token);
     await use(async (path: string) => {
       await page.goto(daemon.url + path);
       return page;
@@ -40,7 +42,9 @@ export const test = base.extend<{ daemon: Daemon; open: (path: string) => Promis
   openFixture: async ({ page, daemon }, use) => {
     await use(async (path: string) => {
       if (!daemon.fixture) throw new Error("build the scripted daemon: cargo build -p tm-daemon --example ui_fixture");
-      await page.addInitScript((token) => localStorage.setItem("taskmaster.token", token), daemon.fixture.token);
+      await page.addInitScript((token) => {
+        if (window.self === window.top) localStorage.setItem("taskmaster.token", token);
+      }, daemon.fixture.token);
       await page.goto(daemon.fixture.url + path);
       return page;
     });

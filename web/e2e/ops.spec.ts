@@ -695,3 +695,321 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
   await expect(page.getByTestId("orb-companion")).toBeVisible();
 });
 
+test("stress-tests live SSE streaming, queueing, slide revision, secret masking, Shiki/SVG markdown, all 9 3D rigs, and mobile layout", async ({ open, page }) => {
+  const pageErrors: string[] = [];
+  const consoleErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  const allModels = ["chad", "milo", "pip", "bolt", "nova", "hex", "rex", "lumi", "orb"] as const;
+  let queuedSubmittedTask: string | null = null;
+  let secretSubmittedNote: string | null = null;
+  let streamCompleted = false;
+
+  await page.route("**/api/bots", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        default_bot_id: "taskmaster-pa",
+        bots: allModels.map((m, idx) => ({
+          id: m === "chad" ? "taskmaster-pa" : `bot-${m}`,
+          name: m === "chad" ? "Taskmaster" : `Bot ${m}`,
+          tagline: `${m} model`,
+          description: "",
+          avatar: "/icon.png",
+          model_3d: m,
+          colors: {
+            primary: "#38BDF8",
+            secondary: "#818CF8",
+            accent: "#22D3EE",
+            eyes: "#F0F9FF",
+            bg: "#090D16",
+            finish: idx % 2 === 0 ? "glossy" : "metallic",
+          },
+          category: m === "chad" ? "chad-pa" : "custom",
+          builtin: m === "chad",
+          pinned: true,
+          harness: "",
+          model: "",
+          desktop_mode: "",
+          greeting: "Ready",
+          instructions: "",
+          capabilities: ["web", "docs", "memory"],
+          skills: [],
+          custom_mcps: [],
+          voice: "",
+          auto_speak: false,
+          starters: [],
+          created_at: "2026-12-05T00:00:00Z",
+          updated_at: "2026-12-05T00:00:00Z",
+        })),
+        avatars: [],
+        color_presets: [],
+        capabilities: [],
+      }),
+    });
+  });
+
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+    "base64"
+  );
+  await page.route("**/api/computer/docs/**", async (route) => {
+    await route.fulfill({ status: 200, contentType: "image/png", body: tinyPng });
+  });
+
+  // Intercept /api/computer/sessions (register AFTER any narrower routes or dispatch inside one handler cleanly!)
+  await page.route("**/api/computer/sessions**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === "/api/computer/sessions/comp-live-1/stream") {
+      const frames = [
+        {
+          event: "thought_delta",
+          data: { session_id: "comp-live-1", kind: "thought_delta", thought: "Analyzing deck layout..." },
+        },
+        {
+          event: "text_delta",
+          data: {
+            session_id: "comp-live-1",
+            kind: "text_delta",
+            text: "```ts\nconst answer: number = 42;\n```\n\n```svg\n<svg width=\"40\" height=\"40\"><circle cx=\"20\" cy=\"20\" r=\"16\" fill=\"cyan\"/></svg>\n```\n",
+          },
+        },
+        {
+          event: "ui_preview",
+          data: {
+            session_id: "comp-live-1",
+            kind: "ui_preview",
+            preview: {
+              id: "pv-sse",
+              title: "Live Stream Chart",
+              html: "<div>SSE Chart</div>",
+              height: 240,
+              created_at: 1_760_000_100,
+            },
+          },
+        },
+      ];
+      const body = frames.map((f) => `event: ${f.event}\ndata: ${JSON.stringify(f.data)}\n\n`).join("");
+      await route.fulfill({
+        status: 200,
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        },
+        body,
+      });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions" && req.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          sessions: [
+            {
+              id: "comp-live-1",
+              bot_id: "taskmaster-pa",
+              bot_name: "Taskmaster",
+              bot_avatar: "/icon.png",
+              task: "Build live report",
+              harness: "claude",
+              model: null,
+              status: streamCompleted ? "needs_human" : "running",
+              created_at: 1_760_000_000,
+              parent_session_id: null,
+              agent_count: 1,
+              step_count: 1,
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions/comp-live-1/resume" && req.method() === "POST") {
+      const parsed = JSON.parse(req.postData() || "{}");
+      secretSubmittedNote = String(parsed.note ?? "");
+      streamCompleted = true;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          id: "comp-live-1",
+          bot_id: "taskmaster-pa",
+          bot_name: "Taskmaster",
+          bot_avatar: "/icon.png",
+          task: "Build live report",
+          harness: "claude",
+          model: null,
+          status: "done",
+          created_at: 1_760_000_000,
+          parent_session_id: null,
+          agents: [{ id: "main", name: "Taskmaster", role: "PA", task: "", harness: "claude", model: null, status: "done", activity: [], report: "" }],
+          steps: [],
+          handoff: null,
+          latest_screen: null,
+          final_reply: "All set.",
+          error: null,
+          artifacts: [
+            {
+              id: "art-deck-1",
+              filename: "q4-plan.pptx",
+              kind: "pptx",
+              title: "Q4 Plan",
+              path: "/tmp/q4-plan.pptx",
+              size_bytes: 2048,
+              page_count: 3,
+              source: "generated",
+              created_at: 1_760_000_110,
+              preview_urls: [
+                "/api/computer/docs/art-deck-1/pages/1",
+                "/api/computer/docs/art-deck-1/pages/2",
+                "/api/computer/docs/art-deck-1/pages/3",
+              ],
+              download_url: "/api/computer/docs/art-deck-1/download",
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions" && req.method() === "POST") {
+      const body = JSON.parse(req.postData() || "{}");
+      queuedSubmittedTask = String(body.task ?? "");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          id: "comp-live-2",
+          bot_id: "taskmaster-pa",
+          bot_name: "Taskmaster",
+          bot_avatar: "/icon.png",
+          task: queuedSubmittedTask,
+          harness: "claude",
+          model: null,
+          status: "done",
+          created_at: 1_760_000_200,
+          parent_session_id: "comp-live-1",
+          agents: [{ id: "main", name: "Taskmaster", role: "PA", task: "", harness: "claude", model: null, status: "done", activity: [], report: "" }],
+          steps: [],
+          handoff: null,
+          latest_screen: null,
+          final_reply: "Queued follow-up processed.",
+          error: null,
+        }),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        id: "comp-live-1",
+        bot_id: "taskmaster-pa",
+        bot_name: "Taskmaster",
+        bot_avatar: "/icon.png",
+        task: "Build live report",
+        harness: "claude",
+        model: null,
+        status: streamCompleted ? "needs_human" : "running",
+        created_at: 1_760_000_000,
+        parent_session_id: null,
+        agents: [{ id: "main", name: "Taskmaster", role: "PA", task: "", harness: "claude", model: null, status: "working", activity: ["Drafting deck"], report: "" }],
+        steps: [],
+        handoff: {
+          id: "ho-sec-1",
+          agent_name: "Taskmaster",
+          category: "secret",
+          reason: "Need Stripe API key",
+          instructions: "Provide STRIPE_KEY securely.",
+        },
+        latest_screen: null,
+        final_reply: "",
+        error: null,
+        artifacts: [
+          {
+            id: "art-deck-1",
+            filename: "q4-plan.pptx",
+            kind: "pptx",
+            title: "Q4 Plan",
+            path: "/tmp/q4-plan.pptx",
+            size_bytes: 2048,
+            page_count: 3,
+            source: "generated",
+            created_at: 1_760_000_110,
+            preview_urls: [
+              "/api/computer/docs/art-deck-1/pages/1",
+              "/api/computer/docs/art-deck-1/pages/2",
+              "/api/computer/docs/art-deck-1/pages/3",
+            ],
+            download_url: "/api/computer/docs/art-deck-1/download",
+          },
+        ],
+      }),
+    });
+  });
+
+  // 1. All 9 3D bot models render real pixels on /bots without WebGL errors
+  await open("/bots");
+  await page.waitForTimeout(450);
+  const renderedModels = await page.evaluate(() => {
+    const cards = [...document.querySelectorAll<HTMLElement>(".bot-avatar[data-model-3d]")];
+    return cards.map((el) => {
+      const c = el.querySelector("canvas");
+      const ctx = c?.getContext("2d");
+      const px = c && ctx ? ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data : null;
+      return {
+        model: el.getAttribute("data-model-3d"),
+        hasPixels: Boolean(px && (px[0]! > 0 || px[1]! > 0 || px[2]! > 0 || px[3]! > 0)),
+      };
+    });
+  });
+  for (const m of allModels) {
+    const hit = renderedModels.find((r) => r.model === m);
+    expect(hit, `model ${m} missing from /bots`).toBeTruthy();
+    expect(hit?.hasPixels, `model ${m} canvas was empty`).toBeTruthy();
+  }
+
+  // 2. Live SSE streaming + auto-Canvas + SVG/Shiki preview + Queue + Slide revision + Secret password input
+  await open("/computer");
+  await expect(page.getByTestId("comp-live-stream")).toContainText("const answer: number = 42;", { timeout: 6000 });
+  await expect(page.locator(".comp-md-svg-frame")).toHaveCount(1);
+  await expect(page.getByTestId("muse-canvas-panel")).toContainText("Live Stream Chart");
+  await expect(page.locator(".comp-thought-stream")).toContainText("Thinking stream");
+
+  // Message queue while status === 'running'
+  const composer = page.getByLabel("Computer message");
+  await composer.fill("Next: export summary CSV");
+  await page.getByTestId("comp-queue-btn").click();
+  await expect(page.getByTestId("comp-queued-bar")).toContainText("Next: export summary CSV");
+
+  // Click-a-slide 'Revise Slide 1' pre-fills composer
+  await page.getByTestId("doc-revise-page-btn").click();
+  await expect(composer).toHaveValue("Revise Slide 1 in q4-plan.pptx: ");
+
+  // Secret handoff input uses type='password' and submits cleanly (clearing 'running' -> auto-dispatching queue!)
+  const secretInput = page.locator('.comp-handoff-card input[type="password"]');
+  await expect(secretInput).toBeVisible();
+  await secretInput.fill("sk_test_super_secret");
+  await page.getByRole("button", { name: "Save Secret" }).click();
+  await expect.poll(() => secretSubmittedNote).toBe("sk_test_super_secret");
+  await expect.poll(() => queuedSubmittedTask).toBe("Next: export summary CSV");
+
+  // 3. Mobile 390x844 responsive check with drawer open
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole("tab", { name: "Memory" }).click();
+  await expect(page.getByTestId("user-memory-panel")).toBeVisible();
+  await page.getByRole("button", { name: "Close drawer" }).click();
+  await expect(page.getByTestId("computer-memory-btn")).toBeVisible();
+  await page.getByTestId("computer-memory-btn").click();
+  await expect(page.getByTestId("user-memory-panel")).toBeVisible();
+
+  expect(pageErrors, `Uncaught page errors: ${pageErrors.join("; ")}`).toEqual([]);
+  expect(consoleErrors, `Console errors: ${consoleErrors.join("; ")}`).toEqual([]);
+});
+
+

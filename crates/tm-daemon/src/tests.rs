@@ -15673,4 +15673,62 @@ async fn rsi_endpoints_scrub_secrets_and_enforce_explicit_consent() {
     assert!(raw_no_consent.contains("consent"), "{raw_no_consent}");
 }
 
+#[tokio::test]
+async fn computer_session_sse_stream_pushes_named_events_and_terminal_snapshot() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = repo("comp-sse-http");
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let opts = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(opts).await.unwrap();
+    let addr = server
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+
+    let mut pair_stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let pair_body = serde_json::json!({ "code": code }).to_string();
+    let pair_req = format!(
+        "POST /api/pair HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{pair_body}",
+        pair_body.len()
+    );
+    pair_stream.write_all(pair_req.as_bytes()).await.unwrap();
+    let mut pair_raw = String::new();
+    pair_stream.read_to_string(&mut pair_raw).await.unwrap();
+    let (_, pair_json_str) = pair_raw.split_once("\r\n\r\n").unwrap();
+    let token = serde_json::from_str::<serde_json::Value>(pair_json_str).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    server.computer_team().insert_test_running_session("s-sse-http");
+
+    let mut sse_stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let sse_req = format!(
+        "GET /api/computer/sessions/s-sse-http/stream?token={token} HTTP/1.1\r\nhost: {addr}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
+    );
+    sse_stream.write_all(sse_req.as_bytes()).await.unwrap();
+
+    // Wait briefly for initial snapshot to flush, then broadcast real events + completion.
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    server.computer_team().emit_test_stream_sequence("s-sse-http");
+
+    let mut sse_raw = String::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        sse_stream.read_to_string(&mut sse_raw),
+    )
+    .await;
+
+    assert!(sse_raw.contains("200 OK"), "{sse_raw}");
+    assert!(sse_raw.contains("text/event-stream"), "{sse_raw}");
+    assert!(sse_raw.contains("event: snapshot"), "{sse_raw}");
+    assert!(sse_raw.contains("event: text_delta"), "{sse_raw}");
+    assert!(sse_raw.contains("event: ui_preview"), "{sse_raw}");
+    assert!(sse_raw.contains("Live Stream Token"), "{sse_raw}");
+}
+
+
 

@@ -1,0 +1,140 @@
+import { api, type ComputerSession, type DocArtifact, type UiPreviewCard } from "./api";
+
+const STREAM_EVENTS = [
+  "text_reset",
+  "text_delta",
+  "thought_delta",
+  "activity",
+  "step",
+  "step_failed",
+  "artifact",
+  "ui_preview",
+  "handoff",
+  "needs_human",
+  "done",
+] as const;
+
+/** Apply a single decoded SSE event payload from `/api/computer/sessions/{id}/stream` onto a session copy. */
+export function applyComputerStreamEvent(
+  turn: ComputerSession,
+  eventName: string,
+  ev: Record<string, unknown>,
+): { next: ComputerSession; openedCanvas: boolean; needsRefresh: boolean; terminal: boolean } {
+  const kind = String(ev.kind ?? ev.type ?? eventName);
+  let next = turn;
+  let openedCanvas = false;
+  let needsRefresh = false;
+  let terminal = false;
+
+  if (kind === "text_reset") {
+    next = { ...turn, stream_text: "" };
+  } else if (kind === "text_delta" && typeof ev.text === "string" && ev.text) {
+    next = { ...turn, stream_text: (turn.stream_text || "") + ev.text };
+  } else if (kind === "thought_delta" && typeof ev.thought === "string" && ev.thought) {
+    next = { ...turn, stream_thought: (turn.stream_thought || "") + ev.thought };
+  } else if (kind === "activity") {
+    const line = String(ev.summary ?? ev.activity ?? "").trim();
+    if (line) {
+      const targetAgent = typeof ev.agent === "string" ? ev.agent : "main";
+      const agents = turn.agents.map((a, idx) =>
+        a.id === targetAgent || (targetAgent === "main" && idx === 0)
+          ? { ...a, activity: [...a.activity.slice(-19), line] }
+          : a,
+      );
+      next = { ...turn, agents };
+    }
+  } else if (kind === "step") {
+    const nested = ev.step as
+      | { seq: number; ts: number; agent: string; tool: string; summary: string; ok: boolean }
+      | undefined;
+    const step = nested ?? {
+      seq: Number(ev.seq ?? turn.steps.length + 1),
+      ts: Math.floor(Date.now() / 1000),
+      agent: String(ev.agent ?? "main"),
+      tool: String(ev.tool ?? "tool"),
+      summary: String(ev.summary ?? ""),
+      ok: ev.ok === undefined ? true : Boolean(ev.ok),
+    };
+    const exists = turn.steps.some((s) => s.seq === step.seq);
+    const steps = exists
+      ? turn.steps.map((s) => (s.seq === step.seq ? step : s))
+      : [...turn.steps, step];
+    next = { ...turn, steps };
+  } else if (kind === "step_failed" && typeof ev.seq === "number") {
+    const steps = turn.steps.map((s) => (s.seq === ev.seq ? { ...s, ok: false } : s));
+    next = { ...turn, steps };
+  } else if (kind === "artifact" && ev.artifact) {
+    const art = ev.artifact as DocArtifact;
+    const arts = [...(turn.artifacts ?? []).filter((a) => a.id !== art.id), art];
+    next = { ...turn, artifacts: arts };
+  } else if (kind === "ui_preview") {
+    const card = (ev.preview ?? ev.ui_preview) as UiPreviewCard | undefined;
+    if (card) {
+      const previews = [...(turn.ui_previews ?? []).filter((p) => p.id !== card.id), card];
+      next = { ...turn, ui_previews: previews };
+      openedCanvas = true;
+    }
+  } else if (kind === "handoff" || kind === "needs_human") {
+    const ho = (ev.handoff as ComputerSession["handoff"] | undefined) ?? turn.handoff;
+    next = { ...turn, status: "needs_human", handoff: ho ?? null };
+    needsRefresh = true;
+  } else if (kind === "done") {
+    terminal = true;
+    needsRefresh = true;
+  }
+
+  return { next, openedCanvas, needsRefresh, terminal };
+}
+
+/** Subscribe to both named (`snapshot`, `text_delta`, …) and default SSE events for one session. */
+export function subscribeComputerStream(
+  sessionId: string,
+  handlers: {
+    onSnapshot: (snap: ComputerSession) => void;
+    onEvent: (eventName: string, data: Record<string, unknown>) => void;
+    onError?: () => void;
+  },
+): () => void {
+  if (typeof EventSource === "undefined") return () => {};
+  const es = new EventSource(api.computerSessionStreamUrl(sessionId));
+
+  es.addEventListener("snapshot", (ev) => {
+    try {
+      const snap = JSON.parse((ev as MessageEvent<string>).data) as ComputerSession;
+      if (snap && snap.id) handlers.onSnapshot(snap);
+    } catch {
+      // Ignore malformed snapshot frame
+    }
+  });
+
+  const handleNamed = (eventName: string) => (ev: Event) => {
+    try {
+      const data = JSON.parse((ev as MessageEvent<string>).data) as Record<string, unknown>;
+      handlers.onEvent(eventName, data);
+    } catch {
+      // Ignore keepalive / malformed chunk
+    }
+  };
+
+  for (const name of STREAM_EVENTS) {
+    es.addEventListener(name, handleNamed(name));
+  }
+  es.onmessage = (ev) => {
+    try {
+      const data = JSON.parse(ev.data) as Record<string, unknown>;
+      const kind = String(data.kind ?? data.type ?? "message");
+      if (kind === "snapshot" && typeof data.id === "string") {
+        handlers.onSnapshot(data as unknown as ComputerSession);
+      } else {
+        handlers.onEvent(kind, data);
+      }
+    } catch {
+      // Ignore keepalive
+    }
+  };
+  if (handlers.onError) {
+    es.onerror = () => handlers.onError?.();
+  }
+
+  return () => es.close();
+}

@@ -5,6 +5,7 @@ import { BotAvatar } from "../components/BotAvatar";
 import type { BotMood } from "../components/BotScene3D";
 import { openMainRoute } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
+import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 
 /** Floating transparent always-on-top Dots / Bot companion route (`/orb`). */
 export function OrbCompanion() {
@@ -60,39 +61,41 @@ export function OrbCompanion() {
 
   useEffect(() => {
     if (!session || session.status !== "running") return;
-    const url = api.computerSessionStreamUrl(session.id);
-    const es = new EventSource(url);
-    es.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data) as {
-          type?: string;
-          status?: string;
-          final_reply?: string;
-          text?: string;
-        };
-        if (msg.type === "text_delta" && msg.text) {
-          setSession((prev) =>
-            prev ? { ...prev, stream_text: (prev.stream_text || "") + msg.text } : prev,
-          );
-        } else if (msg.type === "done") {
-          void api.getComputerSession(session.id).then((full) => {
-            setSession(full);
-            if (full.final_reply && lastSpokenId.current !== full.id) {
-              lastSpokenId.current = full.id;
-              void voiceRef.current?.speak(full.final_reply, {
-                voice: bot?.voice,
-                botId: bot?.id,
-              });
-            }
-          });
-          es.close();
-        }
-      } catch {
-        // Ignore parse error
+    const speakReply = (full: ComputerSession) => {
+      if (full.final_reply && lastSpokenId.current !== full.id) {
+        lastSpokenId.current = full.id;
+        void voiceRef.current?.speak(full.final_reply, {
+          voice: bot?.voice,
+          botId: bot?.id,
+        });
       }
     };
-    es.onerror = () => es.close();
-    return () => es.close();
+    let closeStream: (() => void) | null = null;
+    closeStream = subscribeComputerStream(session.id, {
+      onSnapshot: (snap) => {
+        setSession(snap);
+        if (snap.status !== "running" && snap.status !== "needs_human") {
+          speakReply(snap);
+          closeStream?.();
+        }
+      },
+      onEvent: (eventName, data) => {
+        const evKind = String(data.kind ?? data.type ?? eventName);
+        const terminal = evKind === "done";
+        setSession((prev) =>
+          prev ? applyComputerStreamEvent(prev, eventName, data).next : prev,
+        );
+        if (terminal) {
+          void api.getComputerSession(session.id).then((full) => {
+            setSession(full);
+            speakReply(full);
+          });
+          closeStream?.();
+        }
+      },
+      onError: () => closeStream?.(),
+    });
+    return () => closeStream?.();
   }, [session?.id, session?.status, bot?.voice, bot?.id]);
 
   const mood: BotMood =

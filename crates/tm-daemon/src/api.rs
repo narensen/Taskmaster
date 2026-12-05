@@ -308,6 +308,13 @@ impl Drop for Server {
     }
 }
 
+#[cfg(test)]
+impl Server {
+    pub(crate) fn computer_team(&self) -> &crate::computer_team::ComputerTeamManager {
+        &self.app.computer_team
+    }
+}
+
 struct Active {
     cancel: watch::Sender<bool>,
     cancel_mode: watch::Sender<crate::CancelMode>,

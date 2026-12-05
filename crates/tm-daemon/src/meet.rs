@@ -68,7 +68,7 @@ impl MeetTools {
         }
 
         let want_camera = args.get("camera").and_then(Value::as_bool).unwrap_or(true);
-        let mute_mic = args.get("mute_mic").and_then(Value::as_bool).unwrap_or(false);
+        let mute_mic = args.get("mute_mic").and_then(Value::as_bool).unwrap_or(true);
         let enable_captions = args.get("captions").and_then(Value::as_bool).unwrap_or(true);
         let record_audio = args.get("record_audio").and_then(Value::as_bool).unwrap_or(true);
         let display_name = args
@@ -250,18 +250,31 @@ impl MeetTools {
             }),
         );
 
-        mcp_ok(
-            &json!({
-                "ok": true,
-                "url": url,
-                "in_call": in_call,
-                "virtual_audio": audio,
-                "recording_wav": wav_path,
-                "transcript_path": transcript_file,
-                "dom_state": join_info,
-            })
-            .to_string(),
-        )
+        let blocked_reason = join_info["blockedReason"].as_str().unwrap_or("");
+        let mut resp = json!({
+            "ok": blocked_reason.is_empty(),
+            "url": url,
+            "in_call": in_call,
+            "mute_mic": mute_mic,
+            "virtual_audio": audio,
+            "recording_wav": wav_path,
+            "transcript_path": transcript_file,
+            "dom_state": join_info,
+        });
+        if !blocked_reason.is_empty() {
+            resp["blocked_reason"] = json!(blocked_reason);
+            resp["preferred_free_option"] = json!({
+                "provider": "Jitsi (meet.ffmuc.net)",
+                "recommended": true,
+                "url_example": "https://meet.ffmuc.net/Taskmaster-Room-9000",
+                "note": "Most preferred — completely free and requires zero login or invite."
+            });
+            resp["google_meet_option"] = json!({
+                "note": "For private Google Meet calls, click 'Sign in to Virtual Chrome' on /computer once so Virtual Chrome stays signed into an invited account."
+            });
+        }
+
+        mcp_ok(&resp.to_string())
     }
 
     fn start_audio_recording(&self) -> Option<PathBuf> {
@@ -462,7 +475,7 @@ impl MeetTools {
         };
         let _ = std::fs::remove_file(&tmp_wav);
 
-        if toggled_unmute && args.get("remute").and_then(Value::as_bool).unwrap_or(false) {
+        if toggled_unmute && args.get("remute").and_then(Value::as_bool).unwrap_or(true) {
             let _ = self.cdp.eval_active_json(JS_TOGGLE_MIC).await;
         }
 
@@ -957,7 +970,8 @@ fn build_join_js(camera: bool, mute_mic: bool, has_audio: bool, captions: bool, 
   }}
   const micBtn = btns.find(b => /microphone|\bmic\b|audio/i.test(textOf(b)) && !/settings|speaker|without audio/i.test(textOf(b)));
   if (micBtn) {{
-    const isOff = micBtn.getAttribute('data-is-muted') === 'true' || /turn on microphone|unmute/i.test(textOf(micBtn));
+    const micLbl = textOf(micBtn);
+    const isOff = micBtn.getAttribute('data-is-muted') === 'true' || (/turn on microphone|\bunmute\b/i.test(micLbl) && !/mute\s*\/\s*unmute/i.test(micLbl));
     if (wantMute && !isOff) micBtn.click();
     if (!wantMute && isOff) micBtn.click();
   }}
@@ -1083,15 +1097,15 @@ impl Extension for MeetTools {
         vec![
             json!({
                 "name": "meet_join",
-                "description": "Join a live Google Meet, Jitsi (use https://meet.ffmuc.net/<room> to create open zero-login rooms), or Zoom web meeting in Virtual Chrome with isolated PipeWire virtual mic/speaker audio, auto-enabled captions, and continuous background transcript logging.",
+                "description": "Join a live Jitsi (MOST PREFERRED — free & zero login at https://meet.ffmuc.net/<room>), Google Meet (works after one-time 'Sign in to Virtual Chrome' on /computer for private calls), or Zoom web meeting in Virtual Chrome with isolated PipeWire virtual mic/speaker audio, muted join by default, Taskmaster logo virtual camera, auto-enabled captions, and continuous background transcript logging.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["url"],
                     "properties": {
-                        "url": { "type": "string", "description": "Meeting URL (e.g. https://meet.google.com/xxx-yyyy-zzz or https://meet.ffmuc.net/RoomName)" },
+                        "url": { "type": "string", "description": "Meeting URL (most preferred free open room: https://meet.ffmuc.net/RoomName; or Google Meet https://meet.google.com/xxx-yyyy-zzz)" },
                         "name": { "type": "string", "description": "Guest display name if prompted (default 'Taskmaster Notetaker')" },
                         "camera": { "type": "boolean", "description": "Enable Taskmaster Logo virtual camera stream (default true; never uses physical webcam)" },
-                        "mute_mic": { "type": "boolean", "description": "Join with mic muted (default false)" },
+                        "mute_mic": { "type": "boolean", "description": "Join with mic muted to prevent ambient/join noise (default true)" },
                         "captions": { "type": "boolean", "description": "Auto-enable live captions (default true)" },
                         "record_audio": { "type": "boolean", "description": "Record virtual speaker WAV to ~/Documents/Taskmaster/meetings/ (default true)" }
                     }
@@ -1118,7 +1132,7 @@ impl Extension for MeetTools {
                         "text": { "type": "string", "description": "Exact words to speak aloud in the call" },
                         "voice": { "type": "string", "description": "Optional voice id (e.g. alloy, en)" },
                         "unmute": { "type": "boolean", "description": "Auto-unmute mic in UI before speaking (default true)" },
-                        "remute": { "type": "boolean", "description": "Re-mute mic immediately after speaking (default false)" }
+                        "remute": { "type": "boolean", "description": "Re-mute mic immediately after speaking (default true when auto-unmuted)" }
                     }
                 }
             }),
@@ -1201,5 +1215,12 @@ mod tests {
         assert!(js.contains("Taskmaster Logo Camera"));
         assert!(js.contains("captureStream"));
         assert!(js.contains("origGUM({ audio: c.audio, video: false })"));
+    }
+
+    #[test]
+    fn join_script_guards_dual_mute_unmute_label() {
+        let js = build_join_js(true, true, true, true, "Taskmaster Notetaker");
+        assert!(js.contains("const wantMute = true;"));
+        assert!(js.contains(r#"!/mute\s*\/\s*unmute/i.test(micLbl)"#));
     }
 }

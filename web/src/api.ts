@@ -1738,6 +1738,12 @@ export const api = {
     call<ComputerCapabilities>("POST", "/api/computer/mode", { mode }),
   stopVirtualDesktop: () =>
     call<ComputerCapabilities>("POST", "/api/computer/virtual/stop", {}),
+  loginVirtualChrome: (url?: string) =>
+    call<{ ok: boolean; message: string }>(
+      "POST",
+      "/api/computer/virtual/login",
+      url ? { url } : {},
+    ),
   computerWaylandConnect: () =>
     call<{ available: boolean; connected: boolean; width: number; height: number; has_saved_token: boolean }>(
       "POST",

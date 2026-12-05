@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { RefreshCw, Save } from "lucide-react";
+import { ExternalLink, RefreshCw, Save } from "lucide-react";
 import { api, type ComputerSettings } from "../api";
 import { toast } from "../overlay";
 import { useProviders } from "../query";
@@ -49,6 +49,7 @@ export function ComputerSettingsPanel({
   const [form, setForm] = useState<ComputerSettings>(DEFAULT_COMPUTER_SETTINGS);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [openingLogin, setOpeningLogin] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -80,6 +81,18 @@ export function ComputerSettingsPanel({
       toast("Could not save settings", err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openVirtualLogin = async () => {
+    setOpeningLogin(true);
+    try {
+      const res = await api.loginVirtualChrome("https://accounts.google.com");
+      toast("Virtual Chrome opened on your screen", res.message);
+    } catch (err) {
+      toast("Could not open Virtual Chrome", err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningLogin(false);
     }
   };
 
@@ -292,6 +305,30 @@ export function ComputerSettingsPanel({
               onChange={(e) => setForm((f) => ({ ...f, stall_secs: Number(e.target.value) || 75 }))}
             />
           </label>
+        </div>
+      </div>
+
+      <div className="comp-settings-group">
+        <div className="comp-settings-title">Meetings &amp; Virtual Browser</div>
+        <div className="comp-settings-rows">
+          <div className="row between gap small">
+            <div>
+              <div className="small strong">Meeting links (Jitsi vs. Google Meet)</div>
+              <div className="small muted">
+                Jitsi (<span className="mono">meet.ffmuc.net</span>) is most preferred — free and requires zero login.
+                For private Google Meet calls, sign into Virtual Chrome once on your screen.
+              </div>
+            </div>
+            <button
+              type="button"
+              className="ghost small"
+              disabled={openingLogin}
+              onClick={() => void openVirtualLogin()}
+              data-testid="settings-virtual-chrome-signin-btn"
+            >
+              <ExternalLink size={12} /> {openingLogin ? "Opening…" : "Virtual Chrome Sign-In"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -695,6 +695,67 @@ pub fn sync_clipboard_from_virtual(display: &str) -> bool {
     false
 }
 
+fn validate_login_url(url: Option<&str>) -> anyhow::Result<&str> {
+    let target = url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://accounts.google.com");
+    if !(target.starts_with("https://") || target.starts_with("http://")) {
+        bail!("invalid login URL: must start with http:// or https://");
+    }
+    Ok(target)
+}
+
+/// Launch the dedicated Virtual Chrome profile (`~/.taskmaster/virtual-chrome`) on the user's
+/// visible Host screen so any user can complete a one-time Google/SSO sign-in (with passkeys/2FA)
+/// without copying personal Host cookies. Later Virtual Computer runs reuse this signed-in profile.
+pub fn launch_virtual_chrome_login(url: Option<&str>) -> anyhow::Result<String> {
+    let target = validate_login_url(url)?;
+    let profile = virtual_chrome_profile_dir();
+    let _ = std::fs::create_dir_all(&profile);
+
+    // If Virtual Chrome is currently running headless inside Xvfb, close it so the Host window
+    // opens visibly on the user's screen instead of forwarding a hidden tab into Xvfb.
+    let virtual_browser_running =
+        active_virtual_display().is_some() || crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT);
+    if virtual_browser_running {
+        let pattern = format!("--user-data-dir={}", profile.display());
+        if let Ok(pkill) = tm_harness::sandbox::resolve_binary("pkill") {
+            let _ = Command::new(pkill).args(["-TERM", "-f", "--", &pattern]).status();
+            let lock = profile.join("SingletonLock");
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            while lock.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+
+    for bin_name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
+        if let Ok(bin) = tm_harness::sandbox::resolve_binary(bin_name) {
+            let mut cmd = Command::new(bin);
+            cmd.args([
+                &format!("--user-data-dir={}", profile.display()),
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--new-window",
+                target,
+            ]);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("failed to launch `{bin_name}` for Virtual Chrome sign-in"))?;
+            crate::log::note(&format!(
+                "virtual-desktop: opened `{bin_name}` on host display for Virtual Chrome sign-in ({target})"
+            ));
+            return Ok(format!(
+                "Opened Virtual Chrome (`{bin_name}`) on your screen for one-time sign-in ({target}). Your login stays saved in ~/.taskmaster/virtual-chrome."
+            ));
+        }
+    }
+    bail!("no Chrome/Chromium binary installed on PATH")
+}
+
 /// Launch a dedicated Host Chrome instance with loopback CDP (`--remote-debugging-port=9222`)
 /// and accessibility enabled, using its own profile directory so the user's personal Chrome
 /// stays untouched and CDP always binds cleanly.
@@ -827,5 +888,17 @@ mod tests {
         let st = status();
         assert_eq!(st.width, 1920);
         assert_eq!(st.height, 1080);
+    }
+
+    #[test]
+    fn validate_login_url_rejects_non_http_schemes() {
+        assert_eq!(validate_login_url(None).unwrap(), "https://accounts.google.com");
+        assert_eq!(validate_login_url(Some("   ")).unwrap(), "https://accounts.google.com");
+        assert_eq!(
+            validate_login_url(Some("https://meet.google.com/abc-defg-hij")).unwrap(),
+            "https://meet.google.com/abc-defg-hij"
+        );
+        assert!(validate_login_url(Some("file:///etc/passwd")).is_err());
+        assert!(validate_login_url(Some("javascript:alert(1)")).is_err());
     }
 }

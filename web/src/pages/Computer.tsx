@@ -149,6 +149,7 @@ export function Computer() {
   const [caps, setCaps] = useState<Awaited<ReturnType<typeof api.computerStatus>> | null>(null);
   const [toggling, setToggling] = useState(false);
   const [switchingMode, setSwitchingMode] = useState(false);
+  const [openingVirtualLogin, setOpeningVirtualLogin] = useState(false);
   const [connectingWayland, setConnectingWayland] = useState(false);
   const [screen, setScreen] = useState<{ mime: string; data: string; info: string } | null>(null);
   const [capturing, setCapturing] = useState(false);
@@ -481,6 +482,20 @@ export function Computer() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSwitchingMode(false);
+    }
+  };
+
+  const openVirtualChromeLogin = async () => {
+    setOpeningVirtualLogin(true);
+    setError(null);
+    try {
+      const res = await api.loginVirtualChrome("https://accounts.google.com");
+      toast("Virtual Chrome opened on your screen", res.message);
+      loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setOpeningVirtualLogin(false);
     }
   };
 
@@ -1054,6 +1069,17 @@ export function Computer() {
                 <span>My Screen</span>
               </button>
             </div>
+            <button
+              type="button"
+              className="comp-head-pill"
+              disabled={openingVirtualLogin}
+              onClick={() => void openVirtualChromeLogin()}
+              title="Open Virtual Chrome on your screen to sign in once for private Google Meets (free Jitsi via meet.ffmuc.net is most preferred — zero login needed)"
+              data-testid="virtual-chrome-signin-btn"
+            >
+              <ExternalLink size={12} aria-hidden />
+              <span>{openingVirtualLogin ? "Opening…" : "Virtual Chrome Sign-In"}</span>
+            </button>
             {inSandbox && activeSession && (
               <div className="comp-live-pill" role="status" aria-live="polite">
                 <span

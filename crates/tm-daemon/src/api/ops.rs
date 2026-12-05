@@ -477,6 +477,22 @@ pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply 
     ok(json!(crate::computer_use::detect_capabilities(enabled)))
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct VirtualLoginBody {
+    url: Option<String>,
+}
+
+pub(super) async fn computer_virtual_login(Json(body): Json<VirtualLoginBody>) -> Reply {
+    let url = body.url;
+    let message = tokio::task::spawn_blocking(move || {
+        crate::virtual_desktop::launch_virtual_chrome_login(url.as_deref())
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "message": message }))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ResumeComputerSessionBody {
     note: Option<String>,

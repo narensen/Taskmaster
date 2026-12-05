@@ -645,6 +645,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/toggle", post(ops::computer_toggle))
         .route("/api/computer/mode", post(ops::computer_mode))
         .route("/api/computer/virtual/stop", post(ops::computer_virtual_stop))
+        .route("/api/computer/virtual/login", post(ops::computer_virtual_login))
         .route("/api/computer/screen", post(ops::computer_screen))
         .route("/api/computer/act", post(ops::computer_act))
         .route("/api/computer/wayland/connect", post(ops::computer_wayland_connect))

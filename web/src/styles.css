@@ -15553,11 +15553,72 @@ button.tb-btn.tb-usage-btn.on {
 .bot-avatar.is-chad-pa {
   border-color: var(--ink-2);
 }
-.bot-avatar img {
+.bot-avatar img,
+.bot-avatar-canvas {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+.bot-avatar {
+  cursor: pointer;
+}
+.bot-palette-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.bot-swatch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.bot-swatch-pill:hover {
+  border-color: var(--ink-2);
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+.bot-swatch-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.bot-swatch-dots i {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  display: inline-block;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+.bot-color-pickers {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+.bot-color-cell {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+  cursor: pointer;
+}
+.bot-color-cell input[type="color"] {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
 }
 .bot-avatar-fallback {
   display: inline-flex;

@@ -2484,12 +2484,29 @@ export interface ComputerLogsReport {
   sessions: ComputerSessionLog[];
 }
 
+export interface BotColors {
+  primary: string;
+  secondary: string;
+  accent: string;
+  eyes: string;
+  bg: string;
+  finish: "clay" | "glossy" | "metallic" | "marble" | string;
+}
+
+export interface ColorThemePreset {
+  id: string;
+  label: string;
+  colors: BotColors;
+}
+
 export interface Bot {
   id: string;
   name: string;
   tagline: string;
   description: string;
   avatar: string;
+  model_3d?: string;
+  colors?: BotColors;
   category: "chad-pa" | "specialist" | "custom" | string;
   builtin: boolean;
   pinned: boolean;
@@ -2506,9 +2523,11 @@ export interface Bot {
 
 export interface AvatarPreset {
   id: string;
+  model_3d?: string;
   label: string;
   path: string;
   style: string;
+  default_colors?: BotColors;
 }
 
 export interface BotCapabilityMeta {
@@ -2520,6 +2539,7 @@ export interface BotCapabilityMeta {
 export interface BotsListResponse {
   bots: Bot[];
   avatars: AvatarPreset[];
+  color_presets?: ColorThemePreset[];
   capabilities: BotCapabilityMeta[];
   default_bot_id: string;
 }
@@ -2530,6 +2550,8 @@ export interface BotUpsertPayload {
   tagline?: string;
   description?: string;
   avatar?: string;
+  model_3d?: string;
+  colors?: Partial<BotColors>;
   category?: string;
   pinned?: boolean;
   harness?: string;

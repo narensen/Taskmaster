@@ -50,6 +50,7 @@ import {
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
+  type ColorThemePreset,
   type ComputerSession,
   type ComputerSessionSummary,
   type ComputerSettings,
@@ -196,6 +197,7 @@ export function Computer() {
   const [uploadingFile, setUploadingFile] = useState(false);
   const [bots, setBots] = useState<Bot[]>([]);
   const [botAvatars, setBotAvatars] = useState<AvatarPreset[]>([]);
+  const [botColorPresets, setBotColorPresets] = useState<ColorThemePreset[]>([]);
   const [botCaps, setBotCaps] = useState<BotCapabilityMeta[]>([]);
   const [selectedBotId, setSelectedBotId] = useState<string>(
     () => new URLSearchParams(window.location.search).get("bot")?.trim() || "taskmaster-pa",
@@ -267,6 +269,12 @@ export function Computer() {
     [installedProviders, selectedProvider],
   );
 
+  const botById = useMemo(() => {
+    const map = new Map<string, Bot>();
+    for (const b of bots) map.set(b.id, b);
+    return map;
+  }, [bots]);
+
   const activeBot = useMemo(
     () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.id === "taskmaster-pa") ?? null,
     [bots, selectedBotId],
@@ -276,6 +284,7 @@ export function Computer() {
     void api.bots().then((res) => {
       setBots(res.bots);
       setBotAvatars(res.avatars);
+      setBotColorPresets(res.color_presets ?? []);
       setBotCaps(res.capabilities);
     }, () => {});
   };
@@ -1057,8 +1066,11 @@ export function Computer() {
                                   <div className="comp-thread-head">
                                     <BotAvatar
                                       avatar={t.botAvatar}
+                                      model3d={botById.get(t.botId)?.model_3d}
+                                      colors={botById.get(t.botId)?.colors}
                                       name={t.botName}
-                                      size={16}
+                                      size={18}
+                                      interactive={false}
                                       isMainPa={t.botId === "taskmaster-pa"}
                                     />
                                     <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
@@ -1128,8 +1140,10 @@ export function Computer() {
                 >
                   <BotAvatar
                     avatar={activeBot?.avatar || "/icon.png"}
+                    model3d={activeBot?.model_3d}
+                    colors={activeBot?.colors}
                     name={activeBot?.name || "Taskmaster"}
-                    size={18}
+                    size={20}
                     isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
                   />
                   <span>{activeBot?.name || "Taskmaster"}</span>
@@ -1167,8 +1181,10 @@ export function Computer() {
                               >
                                 <BotAvatar
                                   avatar={b.avatar}
+                                  model3d={b.model_3d}
+                                  colors={b.colors}
                                   name={b.name}
-                                  size={28}
+                                  size={32}
                                   isMainPa={b.id === "taskmaster-pa"}
                                 />
                                 <span className="comp-bot-pop-copy">
@@ -1392,8 +1408,11 @@ export function Computer() {
               <div className="comp-hero-identity">
                 <BotAvatar
                   avatar={activeBot?.avatar || "/icon.png"}
+                  model3d={activeBot?.model_3d}
+                  colors={activeBot?.colors}
                   name={activeBot?.name || "Taskmaster"}
-                  size={84}
+                  size={108}
+                  mood={inSandbox ? "thinking" : "idle"}
                   isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
                 />
                 <div className="row gap small">
@@ -1426,7 +1445,14 @@ export function Computer() {
                         title={b.tagline}
                         data-testid={`bot-dot-${b.id}`}
                       >
-                        <BotAvatar avatar={b.avatar} name={b.name} size={22} isMainPa={b.id === "taskmaster-pa"} />
+                        <BotAvatar
+                          avatar={b.avatar}
+                          model3d={b.model_3d}
+                          colors={b.colors}
+                          name={b.name}
+                          size={24}
+                          isMainPa={b.id === "taskmaster-pa"}
+                        />
                         <span>{b.name}</span>
                       </button>
                     );
@@ -1502,8 +1528,11 @@ export function Computer() {
                           <div className="comp-bot-meta">
                             <BotAvatar
                               avatar={turn.bot_avatar || activeBot?.avatar || "/icon.png"}
+                              model3d={botById.get(turn.bot_id || "taskmaster-pa")?.model_3d}
+                              colors={botById.get(turn.bot_id || "taskmaster-pa")?.colors}
                               name={turn.bot_name || "Taskmaster"}
-                              size={22}
+                              size={26}
+                              mood={isWorking ? "thinking" : "idle"}
                               isMainPa={(turn.bot_id || "taskmaster-pa") === "taskmaster-pa"}
                             />
                             <span className="strong">{turn.bot_name || "Taskmaster"}</span>
@@ -2227,6 +2256,7 @@ export function Computer() {
         open={botEditorOpen}
         bot={editingBot}
         avatars={botAvatars}
+        colorPresets={botColorPresets}
         capabilities={botCaps}
         onClose={() => setBotEditorOpen(false)}
         onSaved={(saved) => {

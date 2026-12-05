@@ -32,64 +32,264 @@ pub const ALL_CAPABILITIES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BotColors {
+    pub primary: String,
+    pub secondary: String,
+    pub accent: String,
+    pub eyes: String,
+    pub bg: String,
+    pub finish: String,
+}
+
+impl Default for BotColors {
+    fn default() -> Self {
+        Self::new("#F48FB1", "#FCE4EC", "#FDE047", "#FFF59D", "#121118", "clay")
+    }
+}
+
+impl BotColors {
+    pub fn new(
+        primary: &str,
+        secondary: &str,
+        accent: &str,
+        eyes: &str,
+        bg: &str,
+        finish: &str,
+    ) -> Self {
+        Self {
+            primary: primary.into(),
+            secondary: secondary.into(),
+            accent: accent.into(),
+            eyes: eyes.into(),
+            bg: bg.into(),
+            finish: finish.into(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.primary.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColorThemePreset {
+    pub id: String,
+    pub label: String,
+    pub colors: BotColors,
+}
+
+pub fn color_presets() -> Vec<ColorThemePreset> {
+    vec![
+        ColorThemePreset {
+            id: "chad-marble".into(),
+            label: "Marble & Gold".into(),
+            colors: BotColors::new("#E5E7EB", "#C4B5A0", "#F59E0B", "#FFFFFF", "#0A0A0D", "marble"),
+        },
+        ColorThemePreset {
+            id: "chad-obsidian".into(),
+            label: "Obsidian Gold".into(),
+            colors: BotColors::new("#27272A", "#18181B", "#FACC15", "#67E8F9", "#09090C", "metallic"),
+        },
+        ColorThemePreset {
+            id: "teal-mint".into(),
+            label: "Teal Mint".into(),
+            colors: BotColors::new("#2A9D8F", "#F1E3D3", "#7AE582", "#A5F3FC", "#0F1517", "clay"),
+        },
+        ColorThemePreset {
+            id: "coral-amber".into(),
+            label: "Coral Studio".into(),
+            colors: BotColors::new("#F27A66", "#F6B96D", "#9D4E7B", "#FDE68A", "#151014", "clay"),
+        },
+        ColorThemePreset {
+            id: "electric-sky".into(),
+            label: "Electric Sky".into(),
+            colors: BotColors::new("#60C5F1", "#7C3AED", "#38BDF8", "#67E8F9", "#0E121B", "glossy"),
+        },
+        ColorThemePreset {
+            id: "lavender-star".into(),
+            label: "Lavender Orbit".into(),
+            colors: BotColors::new("#C4B5FD", "#67E8F9", "#F59E0B", "#FEF08A", "#12101A", "clay"),
+        },
+        ColorThemePreset {
+            id: "emerald-tech".into(),
+            label: "Emerald Tech".into(),
+            colors: BotColors::new("#86EFAC", "#334155", "#92400E", "#5EEAD4", "#0D1512", "clay"),
+        },
+        ColorThemePreset {
+            id: "sunset-pop".into(),
+            label: "Sunset Pop".into(),
+            colors: BotColors::new("#FB7144", "#FFF1DB", "#FDBA74", "#FFE4E6", "#16110E", "clay"),
+        },
+        ColorThemePreset {
+            id: "rose-spark".into(),
+            label: "Rose Gold".into(),
+            colors: BotColors::new("#F9A8D4", "#FDE68A", "#FACC15", "#FFFBEB", "#161016", "glossy"),
+        },
+        ColorThemePreset {
+            id: "cobalt-chrome".into(),
+            label: "Cobalt Chrome".into(),
+            colors: BotColors::new("#3B82F6", "#CBD5E1", "#38BDF8", "#93C5FD", "#0B1018", "metallic"),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AvatarPreset {
     pub id: String,
+    pub model_3d: String,
     pub label: String,
     pub path: String,
     pub style: String,
+    pub default_colors: BotColors,
 }
 
 pub fn avatar_presets() -> Vec<AvatarPreset> {
     vec![
         AvatarPreset {
             id: "chad-pa".into(),
-            label: "Taskmaster (Chad Bust)".into(),
+            model_3d: "chad".into(),
+            label: "Taskmaster Bust".into(),
             path: "/icon.png".into(),
-            style: "Monochrome classical hero PA".into(),
+            style: "3D sculpted hero PA".into(),
+            default_colors: BotColors::new("#E5E7EB", "#C4B5A0", "#F59E0B", "#FFFFFF", "#0A0A0D", "marble"),
         },
         AvatarPreset {
             id: "meet-bot".into(),
-            label: "Milo (Headphones & Mic)".into(),
+            model_3d: "milo".into(),
+            label: "Milo".into(),
             path: "/bots/meet-bot.png".into(),
-            style: "3D clay teal meeting mascot".into(),
+            style: "3D headphones & mic".into(),
+            default_colors: BotColors::new("#2A9D8F", "#F1E3D3", "#7AE582", "#A5F3FC", "#0F1517", "clay"),
         },
         AvatarPreset {
             id: "studio-bot".into(),
-            label: "Pip (Slides & Stylus)".into(),
+            model_3d: "pip".into(),
+            label: "Pip".into(),
             path: "/bots/studio-bot.png".into(),
-            style: "3D clay coral studio mascot".into(),
+            style: "3D beret & stylus".into(),
+            default_colors: BotColors::new("#F27A66", "#F6B96D", "#9D4E7B", "#FDE68A", "#151014", "clay"),
         },
         AvatarPreset {
             id: "routine-bot".into(),
-            label: "Bolt (Clock & Spark)".into(),
+            model_3d: "bolt".into(),
+            label: "Bolt".into(),
             path: "/bots/routine-bot.png".into(),
-            style: "3D clay sky/violet autopilot mascot".into(),
+            style: "3D lightning & clock".into(),
+            default_colors: BotColors::new("#60C5F1", "#7C3AED", "#38BDF8", "#67E8F9", "#0E121B", "glossy"),
         },
         AvatarPreset {
             id: "scout-bot".into(),
-            label: "Nova (Goggles & Compass)".into(),
+            model_3d: "nova".into(),
+            label: "Nova".into(),
             path: "/bots/scout-bot.png".into(),
-            style: "3D clay lavender explorer mascot".into(),
+            style: "3D goggles & compass".into(),
+            default_colors: BotColors::new("#C4B5FD", "#67E8F9", "#F59E0B", "#FEF08A", "#12101A", "clay"),
         },
         AvatarPreset {
             id: "coder-bot".into(),
-            label: "Hex (Glasses & Code)".into(),
+            model_3d: "hex".into(),
+            label: "Hex".into(),
             path: "/bots/coder-bot.png".into(),
-            style: "3D clay emerald coder mascot".into(),
+            style: "3D glasses & hoodie".into(),
+            default_colors: BotColors::new("#86EFAC", "#334155", "#92400E", "#5EEAD4", "#0D1512", "clay"),
         },
         AvatarPreset {
             id: "ops-bot".into(),
-            label: "Rex (Desktop Operator)".into(),
+            model_3d: "rex".into(),
+            label: "Rex".into(),
             path: "/bots/ops-bot.png".into(),
-            style: "3D clay tangerine desktop mascot".into(),
+            style: "3D cursor & heart".into(),
+            default_colors: BotColors::new("#FB7144", "#FFF1DB", "#FDBA74", "#FFE4E6", "#16110E", "clay"),
         },
         AvatarPreset {
             id: "spark-bot".into(),
-            label: "Lumi (Star Halo)".into(),
+            model_3d: "lumi".into(),
+            label: "Lumi".into(),
             path: "/bots/spark-bot.png".into(),
-            style: "3D clay rose/gold wildcard mascot".into(),
+            style: "3D star halo".into(),
+            default_colors: BotColors::new("#F9A8D4", "#FDE68A", "#FACC15", "#FFFBEB", "#161016", "glossy"),
         },
     ]
+}
+
+fn default_model_3d() -> String {
+    "lumi".into()
+}
+
+pub fn normalize_model_3d(raw: Option<&str>, avatar_hint: &str) -> String {
+    if let Some(m) = raw.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        return match m.as_str() {
+            "chad" | "milo" | "pip" | "bolt" | "nova" | "hex" | "rex" | "lumi" => m,
+            _ => "lumi".into(),
+        };
+    }
+    let low = avatar_hint.to_ascii_lowercase();
+    if low.contains("icon.png") || low.contains("chad") {
+        "chad".into()
+    } else if low.contains("meet") {
+        "milo".into()
+    } else if low.contains("studio") {
+        "pip".into()
+    } else if low.contains("routine") {
+        "bolt".into()
+    } else if low.contains("scout") {
+        "nova".into()
+    } else if low.contains("coder") {
+        "hex".into()
+    } else if low.contains("ops") {
+        "rex".into()
+    } else {
+        "lumi".into()
+    }
+}
+
+fn sanitize_hex(raw: Option<&str>, fallback: &str) -> anyhow::Result<String> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(fallback.to_string());
+    };
+    let clean = s.strip_prefix('#').unwrap_or(s);
+    if clean.len() == 6 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(format!("#{}", clean.to_ascii_uppercase()));
+    }
+    if clean.len() == 3 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        let expanded: String = clean.chars().flat_map(|c| [c, c]).collect();
+        return Ok(format!("#{}", expanded.to_ascii_uppercase()));
+    }
+    anyhow::bail!("invalid hex color `{s}` (expected #RRGGBB)")
+}
+
+fn sanitize_finish(raw: Option<&str>, fallback: &str) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("clay") => "clay".into(),
+        Some("glossy") => "glossy".into(),
+        Some("metallic") => "metallic".into(),
+        Some("marble") => "marble".into(),
+        _ => fallback.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BotColorsPatch {
+    pub primary: Option<String>,
+    pub secondary: Option<String>,
+    pub accent: Option<String>,
+    pub eyes: Option<String>,
+    pub bg: Option<String>,
+    pub finish: Option<String>,
+}
+
+impl BotColors {
+    pub fn apply_patch(&self, patch: &BotColorsPatch) -> anyhow::Result<Self> {
+        Ok(Self {
+            primary: sanitize_hex(patch.primary.as_deref(), &self.primary)?,
+            secondary: sanitize_hex(patch.secondary.as_deref(), &self.secondary)?,
+            accent: sanitize_hex(patch.accent.as_deref(), &self.accent)?,
+            eyes: sanitize_hex(patch.eyes.as_deref(), &self.eyes)?,
+            bg: sanitize_hex(patch.bg.as_deref(), &self.bg)?,
+            finish: sanitize_finish(patch.finish.as_deref(), &self.finish),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +299,10 @@ pub struct Bot {
     pub tagline: String,
     pub description: String,
     pub avatar: String,
+    #[serde(default = "default_model_3d")]
+    pub model_3d: String,
+    #[serde(default)]
+    pub colors: BotColors,
     /// "chad-pa" | "specialist" | "custom"
     pub category: String,
     pub builtin: bool,
@@ -154,6 +358,8 @@ pub struct BotUpsert {
     pub tagline: Option<String>,
     pub description: Option<String>,
     pub avatar: Option<String>,
+    pub model_3d: Option<String>,
+    pub colors: Option<BotColorsPatch>,
     pub category: Option<String>,
     pub pinned: Option<bool>,
     pub harness: Option<String>,
@@ -260,6 +466,8 @@ pub fn builtin_bots() -> Vec<Bot> {
             tagline: "Everyone's Personal Assistant".into(),
             description: "Your flagship Chad Personal Assistant. Runs your computer, joins meetings with a notetaker camera, builds presentations & spreadsheets, schedules recurring routines, remembers your context, and ships code.".into(),
             avatar: "/icon.png".into(),
+            model_3d: "chad".into(),
+            colors: BotColors::new("#E5E7EB", "#C4B5A0", "#F59E0B", "#FFFFFF", "#0A0A0D", "marble"),
             category: "chad-pa".into(),
             builtin: true,
             pinned: true,
@@ -284,6 +492,8 @@ pub fn builtin_bots() -> Vec<Bot> {
             tagline: "Meet Notetaker & Voice Bot".into(),
             description: "Joins free Jitsi rooms (preferred — zero login) or signed-in Google Meets with the Taskmaster Logo camera, stays muted to avoid noise, captures live captions + WAV audio, and writes clean Markdown action items.".into(),
             avatar: "/bots/meet-bot.png".into(),
+            model_3d: "milo".into(),
+            colors: BotColors::new("#2A9D8F", "#F1E3D3", "#7AE582", "#A5F3FC", "#0F1517", "clay"),
             category: "specialist".into(),
             builtin: true,
             pinned: true,
@@ -307,6 +517,8 @@ pub fn builtin_bots() -> Vec<Bot> {
             tagline: "Deck, Doc & Sheet Studio".into(),
             description: "Crafts themed multi-slide PowerPoints, polished executive Word reports, formula-driven Excel workbooks, and merged/split PDFs with live LibreOffice slide previews.".into(),
             avatar: "/bots/studio-bot.png".into(),
+            model_3d: "pip".into(),
+            colors: BotColors::new("#F27A66", "#F6B96D", "#9D4E7B", "#FDE68A", "#151014", "clay"),
             category: "specialist".into(),
             builtin: true,
             pinned: true,
@@ -330,6 +542,8 @@ pub fn builtin_bots() -> Vec<Bot> {
             tagline: "Autopilot & Routines Bot".into(),
             description: "Turns one-off chores into recurring background schedules (`morning`, `weekdays`, `hourly`, cron) and timed follow-up wakeups in Virtual Computer with desktop notifications.".into(),
             avatar: "/bots/routine-bot.png".into(),
+            model_3d: "bolt".into(),
+            colors: BotColors::new("#60C5F1", "#7C3AED", "#38BDF8", "#67E8F9", "#0E121B", "glossy"),
             category: "specialist".into(),
             builtin: true,
             pinned: false,
@@ -353,6 +567,8 @@ pub fn builtin_bots() -> Vec<Bot> {
             tagline: "Web Research & Intel Scout".into(),
             description: "Searches live docs, compares sources, extracts tables & structured Markdown via headless Chrome CDP, and turns findings into crisp cited briefs.".into(),
             avatar: "/bots/scout-bot.png".into(),
+            model_3d: "nova".into(),
+            colors: BotColors::new("#C4B5FD", "#67E8F9", "#F59E0B", "#FEF08A", "#12101A", "clay"),
             category: "specialist".into(),
             builtin: true,
             pinned: false,
@@ -376,6 +592,8 @@ pub fn builtin_bots() -> Vec<Bot> {
             tagline: "Code & Repo Architect".into(),
             description: "Explores your active project repository, runs checks, inspects diffs & PR status, and coordinates with Taskmaster's coding run engine.".into(),
             avatar: "/bots/coder-bot.png".into(),
+            model_3d: "hex".into(),
+            colors: BotColors::new("#86EFAC", "#334155", "#92400E", "#5EEAD4", "#0D1512", "clay"),
             category: "specialist".into(),
             builtin: true,
             pinned: false,
@@ -424,9 +642,31 @@ impl BotStore {
             .map(|f| f.bots)
             .unwrap_or_default();
 
-        // Seed any missing built-in bots cleanly while keeping existing customizations intact.
+        // Seed any missing built-in bots and backfill 3D/color fields on older saved files.
         let mut changed = false;
-        for seed in builtin_bots() {
+        let seeds = builtin_bots();
+        for existing in &mut loaded {
+            if let Some(seed) = seeds.iter().find(|s| s.id == existing.id) {
+                if existing.model_3d.trim().is_empty() {
+                    existing.model_3d = seed.model_3d.clone();
+                    changed = true;
+                }
+                if existing.colors.is_empty() {
+                    existing.colors = seed.colors.clone();
+                    changed = true;
+                }
+            } else {
+                if existing.model_3d.trim().is_empty() {
+                    existing.model_3d = normalize_model_3d(None, &existing.avatar);
+                    changed = true;
+                }
+                if existing.colors.is_empty() {
+                    existing.colors = BotColors::default();
+                    changed = true;
+                }
+            }
+        }
+        for seed in seeds {
             if !loaded.iter().any(|b| b.id == seed.id) {
                 loaded.push(seed);
                 changed = true;
@@ -520,6 +760,12 @@ impl BotStore {
             if let Some(ref av) = patch.avatar {
                 b.avatar = sanitize_avatar(Some(av), &b.avatar)?;
             }
+            if let Some(ref m3d) = patch.model_3d {
+                b.model_3d = normalize_model_3d(Some(m3d), &b.avatar);
+            }
+            if let Some(ref cpatch) = patch.colors {
+                b.colors = b.colors.apply_patch(cpatch)?;
+            }
             if !b.builtin
                 && let Some(ref cat) = patch.category
             {
@@ -578,6 +824,16 @@ impl BotStore {
                 }
             };
             let avatar = sanitize_avatar(patch.avatar.as_deref(), "/bots/spark-bot.png")?;
+            let model_3d = normalize_model_3d(patch.model_3d.as_deref(), &avatar);
+            let default_palette = avatar_presets()
+                .into_iter()
+                .find(|p| p.model_3d == model_3d)
+                .map(|p| p.default_colors)
+                .unwrap_or_default();
+            let colors = match patch.colors {
+                Some(ref cp) => default_palette.apply_patch(cp)?,
+                None => default_palette,
+            };
             let caps = match patch.capabilities {
                 Some(ref raw) => normalize_capabilities(raw),
                 None => vec!["web".into(), "memory".into(), "docs".into()],
@@ -603,6 +859,8 @@ impl BotStore {
                     .take(500)
                     .collect(),
                 avatar,
+                model_3d,
+                colors,
                 category: "custom".into(),
                 builtin: false,
                 pinned: patch.pinned.unwrap_or(true),
@@ -656,6 +914,15 @@ impl BotStore {
             tagline: Some(src.tagline),
             description: Some(src.description),
             avatar: Some(src.avatar),
+            model_3d: Some(src.model_3d),
+            colors: Some(BotColorsPatch {
+                primary: Some(src.colors.primary),
+                secondary: Some(src.colors.secondary),
+                accent: Some(src.colors.accent),
+                eyes: Some(src.colors.eyes),
+                bg: Some(src.colors.bg),
+                finish: Some(src.colors.finish),
+            }),
             pinned: Some(true),
             harness: Some(src.harness),
             model: Some(src.model),
@@ -764,6 +1031,47 @@ mod tests {
         assert!(reopened.get(&created.id).is_some());
         reopened.delete(&created.id).unwrap();
         assert!(reopened.get(&created.id).is_none());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn custom_bot_colors_and_3d_models_sanitize_and_persist() {
+        let tmp = std::env::temp_dir().join(format!("tm-bots-colors-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let store = BotStore::for_test(tmp.clone());
+
+        let created = store
+            .upsert(BotUpsert {
+                name: Some("Neon Chad".into()),
+                model_3d: Some("chad".into()),
+                colors: Some(BotColorsPatch {
+                    primary: Some("#abc".into()),
+                    secondary: Some("#112233".into()),
+                    accent: Some("#ff00aa".into()),
+                    eyes: Some("#00ffff".into()),
+                    bg: Some("#050508".into()),
+                    finish: Some("metallic".into()),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(created.model_3d, "chad");
+        assert_eq!(created.colors.primary, "#AABBCC");
+        assert_eq!(created.colors.finish, "metallic");
+
+        assert!(
+            store
+                .upsert(BotUpsert {
+                    name: Some("Bad Color".into()),
+                    colors: Some(BotColorsPatch {
+                        primary: Some("not-a-color".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }

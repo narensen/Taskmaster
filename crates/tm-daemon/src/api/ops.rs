@@ -1559,6 +1559,7 @@ pub(crate) async fn list_bots() -> Reply {
     let store = crate::bots::BotStore::global();
     let bots = store.list();
     let avatars = crate::bots::avatar_presets();
+    let color_presets = crate::bots::color_presets();
     let capabilities = vec![
         json!({ "id": "computer", "label": "Computer Control", "desc": "Mouse, keyboard, local files, apps & screen capture" }),
         json!({ "id": "browser", "label": "Browser CDP", "desc": "Fast DOM web automation, tabs, uploads & downloads" }),
@@ -1573,6 +1574,7 @@ pub(crate) async fn list_bots() -> Reply {
     ok(json!({
         "bots": bots,
         "avatars": avatars,
+        "color_presets": color_presets,
         "capabilities": capabilities,
         "default_bot_id": crate::bots::DEFAULT_BOT_ID,
     }))

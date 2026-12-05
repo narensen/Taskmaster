@@ -5,26 +5,47 @@ import {
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
+  type BotColors,
+  type ColorThemePreset,
 } from "../api";
 import { toast } from "../overlay";
 import { useProviders } from "../query";
 import { BotAvatar } from "./BotAvatar";
 
+const DEFAULT_COLORS: BotColors = {
+  primary: "#F9A8D4",
+  secondary: "#FDE68A",
+  accent: "#FACC15",
+  eyes: "#FFFBEB",
+  bg: "#161016",
+  finish: "glossy",
+};
+
 const DEFAULT_AVATARS: AvatarPreset[] = [
-  { id: "chad-pa", label: "Taskmaster (Chad)", path: "/icon.png", style: "Hero PA bust" },
-  { id: "spark-bot", label: "Lumi", path: "/bots/spark-bot.png", style: "Star & gold" },
-  { id: "meet-bot", label: "Milo", path: "/bots/meet-bot.png", style: "Headphones" },
-  { id: "studio-bot", label: "Pip", path: "/bots/studio-bot.png", style: "Stylus & slides" },
-  { id: "routine-bot", label: "Bolt", path: "/bots/routine-bot.png", style: "Clock & spark" },
-  { id: "scout-bot", label: "Nova", path: "/bots/scout-bot.png", style: "Compass" },
-  { id: "coder-bot", label: "Hex", path: "/bots/coder-bot.png", style: "Glasses" },
-  { id: "ops-bot", label: "Rex", path: "/bots/ops-bot.png", style: "Desktop cursor" },
+  { id: "chad-pa", model_3d: "chad", label: "Taskmaster Bust", path: "/icon.png", style: "3D hero bust" },
+  { id: "meet-bot", model_3d: "milo", label: "Milo", path: "/bots/meet-bot.png", style: "Headphones" },
+  { id: "studio-bot", model_3d: "pip", label: "Pip", path: "/bots/studio-bot.png", style: "Stylus & slides" },
+  { id: "routine-bot", model_3d: "bolt", label: "Bolt", path: "/bots/routine-bot.png", style: "Clock & spark" },
+  { id: "scout-bot", model_3d: "nova", label: "Nova", path: "/bots/scout-bot.png", style: "Goggles" },
+  { id: "coder-bot", model_3d: "hex", label: "Hex", path: "/bots/coder-bot.png", style: "Glasses" },
+  { id: "ops-bot", model_3d: "rex", label: "Rex", path: "/bots/ops-bot.png", style: "Cursor" },
+  { id: "spark-bot", model_3d: "lumi", label: "Lumi", path: "/bots/spark-bot.png", style: "Star halo" },
+];
+
+const FALLBACK_COLOR_PRESETS: ColorThemePreset[] = [
+  { id: "chad-marble", label: "Marble & Gold", colors: { primary: "#E5E7EB", secondary: "#C4B5A0", accent: "#F59E0B", eyes: "#FFFFFF", bg: "#0A0A0D", finish: "marble" } },
+  { id: "chad-obsidian", label: "Obsidian Gold", colors: { primary: "#27272A", secondary: "#18181B", accent: "#FACC15", eyes: "#67E8F9", bg: "#09090C", finish: "metallic" } },
+  { id: "teal-mint", label: "Teal Mint", colors: { primary: "#2A9D8F", secondary: "#F1E3D3", accent: "#7AE582", eyes: "#A5F3FC", bg: "#0F1517", finish: "clay" } },
+  { id: "coral-amber", label: "Coral Studio", colors: { primary: "#F27A66", secondary: "#F6B96D", accent: "#9D4E7B", eyes: "#FDE68A", bg: "#151014", finish: "clay" } },
+  { id: "electric-sky", label: "Electric Sky", colors: { primary: "#60C5F1", secondary: "#7C3AED", accent: "#38BDF8", eyes: "#67E8F9", bg: "#0E121B", finish: "glossy" } },
+  { id: "rose-spark", label: "Rose Gold", colors: { primary: "#F9A8D4", secondary: "#FDE68A", accent: "#FACC15", eyes: "#FFFBEB", bg: "#161016", finish: "glossy" } },
 ];
 
 export function BotEditorModal({
   open,
   bot,
   avatars,
+  colorPresets = [],
   capabilities,
   onClose,
   onSaved,
@@ -33,6 +54,7 @@ export function BotEditorModal({
   open: boolean;
   bot: Bot | null;
   avatars: AvatarPreset[];
+  colorPresets?: ColorThemePreset[];
   capabilities: BotCapabilityMeta[];
   onClose: () => void;
   onSaved: (bot: Bot) => void;
@@ -45,11 +67,14 @@ export function BotEditorModal({
   );
 
   const presetList = avatars.length > 0 ? avatars : DEFAULT_AVATARS;
+  const paletteList = colorPresets.length > 0 ? colorPresets : FALLBACK_COLOR_PRESETS;
 
   const [name, setName] = useState("");
   const [tagline, setTagline] = useState("");
   const [description, setDescription] = useState("");
   const [avatar, setAvatar] = useState("/bots/spark-bot.png");
+  const [model3d, setModel3d] = useState("lumi");
+  const [colors, setColors] = useState<BotColors>(DEFAULT_COLORS);
   const [greeting, setGreeting] = useState("How can I help?");
   const [instructions, setInstructions] = useState("");
   const [harness, setHarness] = useState("");
@@ -67,6 +92,8 @@ export function BotEditorModal({
       setTagline(bot.tagline);
       setDescription(bot.description);
       setAvatar(bot.avatar || "/bots/spark-bot.png");
+      setModel3d(bot.model_3d || (bot.id === "taskmaster-pa" ? "chad" : "lumi"));
+      setColors(bot.colors ?? DEFAULT_COLORS);
       setGreeting(bot.greeting || "How can I help?");
       setInstructions(bot.instructions || "");
       setHarness(bot.harness || "");
@@ -76,10 +103,13 @@ export function BotEditorModal({
       setCaps(bot.capabilities ?? []);
       setStartersText((bot.starters ?? []).join("\n"));
     } else {
+      const lumi = presetList.find((p) => p.model_3d === "lumi");
       setName("");
       setTagline("");
       setDescription("");
-      setAvatar("/bots/spark-bot.png");
+      setAvatar(lumi?.path || "/bots/spark-bot.png");
+      setModel3d("lumi");
+      setColors(lumi?.default_colors ?? DEFAULT_COLORS);
       setGreeting("How can I help?");
       setInstructions("");
       setHarness("");
@@ -108,6 +138,16 @@ export function BotEditorModal({
     setCaps((prev) => (prev.includes(id) ? prev.filter((c) => c !== id) : [...prev, id]));
   };
 
+  const pickModelPreset = (preset: AvatarPreset) => {
+    const m = preset.model_3d || "lumi";
+    setModel3d(m);
+    setAvatar(preset.path);
+  };
+
+  const setChannel = (key: keyof BotColors, value: string) => {
+    setColors((prev) => ({ ...prev, [key]: value }));
+  };
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
@@ -125,6 +165,8 @@ export function BotEditorModal({
         tagline: tagline.trim(),
         description: description.trim(),
         avatar: avatar.trim(),
+        model_3d: model3d,
+        colors,
         greeting: greeting.trim(),
         instructions: instructions.trim(),
         harness,
@@ -194,16 +236,16 @@ export function BotEditorModal({
           <div className="row gap">
             <BotAvatar
               avatar={avatar}
+              model3d={model3d}
+              colors={colors}
               name={name || "New Bot"}
-              size={38}
-              isMainPa={bot?.id === "taskmaster-pa"}
+              size={64}
+              isMainPa={bot?.id === "taskmaster-pa" || model3d === "chad"}
             />
             <div>
-              <div className="strong">{bot ? `Configure ${bot.name}` : "Create a Custom Bot"}</div>
+              <div className="strong">{bot ? `Configure ${bot.name}` : "Create a Custom 3D Bot"}</div>
               <div className="small muted">
-                {bot?.id === "taskmaster-pa"
-                  ? "Everyone's Personal Assistant · Backed by full Taskmaster execution engine"
-                  : "Powered by Taskmaster's computer, meetings, docs, routines & code backend"}
+                Move cursor to preview 3D tracking · click mascot to poke
               </div>
             </div>
           </div>
@@ -214,38 +256,93 @@ export function BotEditorModal({
 
         <form className="bot-modal-body" onSubmit={(e) => void submit(e)}>
           <div className="bot-field">
-            <span className="small strong">Choose cute bot logo (or Taskmaster bust)</span>
-            <div className="bot-avatar-picker" role="radiogroup" aria-label="Bot avatar presets">
+            <span className="small strong">1. Pick 3D Character Model</span>
+            <div className="bot-avatar-picker" role="radiogroup" aria-label="3D bot character models">
               {presetList.map((preset) => {
-                const active = avatar === preset.path;
+                const m = preset.model_3d || "lumi";
+                const active = model3d === m;
                 return (
                   <button
                     key={preset.id}
                     type="button"
                     className={`bot-avatar-opt ${active ? "is-picked" : ""}`}
-                    onClick={() => setAvatar(preset.path)}
+                    onClick={() => pickModelPreset(preset)}
                     title={`${preset.label} · ${preset.style}`}
                     aria-checked={active}
                     role="radio"
                   >
                     <BotAvatar
                       avatar={preset.path}
+                      model3d={m}
+                      colors={active ? colors : preset.default_colors}
                       name={preset.label}
-                      size={44}
-                      isMainPa={preset.id === "chad-pa"}
+                      size={48}
+                      isMainPa={m === "chad"}
                     />
                     <span className="bot-avatar-opt-lbl clip">{preset.label.split(" ")[0]}</span>
                   </button>
                 );
               })}
             </div>
-            <input
-              type="text"
-              value={avatar}
-              onChange={(e) => setAvatar(e.target.value)}
-              placeholder="/bots/spark-bot.png or https://..."
-              aria-label="Custom avatar path or URL"
-            />
+          </div>
+
+          <div className="bot-field">
+            <div className="row between gap">
+              <span className="small strong">2. Customize 3D Colors &amp; Material Finish</span>
+              <select
+                value={colors.finish}
+                onChange={(e) => setChannel("finish", e.target.value)}
+                aria-label="Material finish"
+                style={{ maxWidth: 160 }}
+              >
+                <option value="clay">Matte Clay</option>
+                <option value="glossy">Glossy Toy</option>
+                <option value="metallic">Anodized Metal</option>
+                <option value="marble">Sculpted Marble</option>
+              </select>
+            </div>
+
+            <div className="bot-palette-strip" aria-label="Color presets">
+              {paletteList.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="bot-swatch-pill"
+                  onClick={() => setColors(p.colors)}
+                  title={p.label}
+                >
+                  <span className="bot-swatch-dots" aria-hidden>
+                    <i style={{ background: p.colors.primary }} />
+                    <i style={{ background: p.colors.secondary }} />
+                    <i style={{ background: p.colors.accent }} />
+                  </span>
+                  <span>{p.label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="bot-color-pickers">
+              {(
+                [
+                  ["primary", "Body"],
+                  ["secondary", "Trim"],
+                  ["accent", "Accent"],
+                  ["eyes", "Eyes Glow"],
+                  ["bg", "Backdrop"],
+                ] as const
+              ).map(([channel, label]) => (
+                <label key={channel} className="bot-color-cell">
+                  <input
+                    type="color"
+                    value={colors[channel]}
+                    onChange={(e) => setChannel(channel, e.target.value.toUpperCase())}
+                    aria-label={`${label} color`}
+                    data-testid={`bot-color-${channel}`}
+                  />
+                  <span className="small">{label}</span>
+                </label>
+              ))}
+            </div>
           </div>
 
           <div className="bot-form-grid">

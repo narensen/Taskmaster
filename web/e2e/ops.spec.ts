@@ -176,34 +176,45 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
   const botsPage = page.getByTestId("bots-page");
   await expect(botsPage).toBeVisible();
 
-  // 1. Chad Taskmaster PA hero card and cute 3D mascot avatars load cleanly
+  // 1. Chad Taskmaster PA hero card and interactive 3D mascot canvases render with real WebGL/2D pixels
   const hero = page.getByTestId("chad-pa-hero");
   await expect(hero).toContainText("Taskmaster");
   await expect(hero).toContainText("Main Personal Assistant");
+  await expect(hero.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "chad");
   await expect(page.getByTestId("bots-grid")).toContainText("Milo");
 
-  const imgStats = await page.evaluate(async () => {
-    const imgs = [...document.querySelectorAll<HTMLImageElement>(".bot-avatar img")];
-    await Promise.all(
-      imgs.map((img) =>
-        img.complete
-          ? Promise.resolve()
-          : new Promise<void>((res) => {
-              img.addEventListener("load", () => res(), { once: true });
-              img.addEventListener("error", () => res(), { once: true });
-            }),
-      ),
-    );
-    return imgs.map((img) => ({ src: img.getAttribute("src"), ok: img.complete && img.naturalWidth > 0 }));
+  await page.waitForTimeout(350);
+  const canvasStats = await page.evaluate(() => {
+    const canvases = [...document.querySelectorAll<HTMLCanvasElement>(".bot-avatar canvas")];
+    return canvases.map((c) => {
+      const ctx = c.getContext("2d");
+      const px = ctx?.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data;
+      return {
+        model: c.closest(".bot-avatar")?.getAttribute("data-model-3d"),
+        w: c.width,
+        hasPixels: Boolean(px && (px[0]! > 0 || px[1]! > 0 || px[2]! > 0 || px[3]! > 0)),
+      };
+    });
   });
-  expect(imgStats.length).toBeGreaterThanOrEqual(6);
-  for (const s of imgStats) {
-    expect(s.ok, `avatar failed to load: ${s.src}`).toBeTruthy();
+  expect(canvasStats.length).toBeGreaterThanOrEqual(6);
+  for (const s of canvasStats) {
+    expect(s.w).toBeGreaterThan(0);
+    expect(s.hasPixels, `canvas for ${s.model} had no painted pixels`).toBeTruthy();
   }
 
-  // 2. Create a custom bot, chat with it on /computer, switch back to Chad PA, then clean up
+  // Sweep pointer across Chad PA 3D canvas to verify cursor reactivity throws no errors
+  const heroBox = await hero.locator(".bot-avatar").boundingBox();
+  if (heroBox) {
+    await page.mouse.move(heroBox.x + heroBox.width * 0.2, heroBox.y + heroBox.height * 0.25);
+    await page.mouse.move(heroBox.x + heroBox.width * 0.85, heroBox.y + heroBox.height * 0.75);
+  }
+
+  // 2. Create a custom 3D bot with customized model + colors + finish, chat with it on /computer, switch back to Chad PA, then clean up
   await page.getByTestId("create-bot-btn").click();
   await expect(page.getByTestId("bot-editor-modal")).toBeVisible();
+  await page.getByRole("radio", { name: /Milo/i }).click();
+  await page.getByTestId("bot-color-primary").fill("#ff3366");
+  await page.getByLabel("Material finish").selectOption("metallic");
   await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
   await page.getByTestId("bot-tagline-input").fill("Test automation mascot");
   await page.getByTestId("bot-instructions-input").fill("Reply concisely.");
@@ -211,10 +222,12 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
 
   const customCard = page.locator(".bot-card", { hasText: "E2E Ops Bot" });
   await expect(customCard).toBeVisible();
+  await expect(customCard.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "milo");
   await customCard.getByRole("button", { name: "Chat" }).click();
 
   await expect(page).toHaveURL(/\/computer\?bot=/);
   await expect(page.getByTestId("computer-bot-switcher")).toContainText("E2E Ops Bot");
+  await expect(page.locator(".comp-hero-identity .bot-avatar")).toHaveAttribute("data-model-3d", "milo");
   await expect(page.locator(".comp-hero-title")).toHaveText("E2E Ops Bot");
 
   // Switch back to Chad Taskmaster PA via quick bot dot

@@ -22,6 +22,7 @@
     "@radix-ui/react-tooltip": "^1.4.1",
     "@tanstack/react-query": "^5.108.0",
     "@tanstack/react-virtual": "^3.14.26",
+    "@types/three": "^0.187.0",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "cmdk": "^1.1.1",
@@ -30,7 +31,8 @@
     "react-dom": "^19.3.1",
     "react-resizable-panels": "^4.24.0",
     "shiki": "^4.6.0",
-    "sonner": "^2.0.8"
+    "sonner": "^2.0.8",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

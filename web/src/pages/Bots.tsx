@@ -16,6 +16,7 @@ import {
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
+  type ColorThemePreset,
 } from "../api";
 import { BotAvatar } from "../components/BotAvatar";
 import { BotEditorModal } from "../components/BotEditorModal";
@@ -27,6 +28,7 @@ type FilterTab = "all" | "pinned" | "builtin" | "custom";
 export function Bots() {
   const [bots, setBots] = useState<Bot[]>([]);
   const [avatars, setAvatars] = useState<AvatarPreset[]>([]);
+  const [colorPresets, setColorPresets] = useState<ColorThemePreset[]>([]);
   const [capabilities, setCapabilities] = useState<BotCapabilityMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
@@ -39,6 +41,7 @@ export function Bots() {
       const res = await api.bots();
       setBots(res.bots);
       setAvatars(res.avatars);
+      setColorPresets(res.color_presets ?? []);
       setCapabilities(res.capabilities);
     } catch (err) {
       toast("Could not load Bots", err instanceof Error ? err.message : String(err));
@@ -148,8 +151,10 @@ export function Bots() {
           <div className="bot-hero-main">
             <BotAvatar
               avatar={chadPa.avatar}
+              model3d={chadPa.model_3d}
+              colors={chadPa.colors}
               name={chadPa.name}
-              size={84}
+              size={96}
               isMainPa
             />
             <div className="bot-hero-copy">
@@ -282,8 +287,10 @@ export function Bots() {
               <div className="bot-card-head">
                 <BotAvatar
                   avatar={bot.avatar}
+                  model3d={bot.model_3d}
+                  colors={bot.colors}
                   name={bot.name}
-                  size={56}
+                  size={64}
                   isMainPa={bot.id === "taskmaster-pa"}
                 />
                 <div className="bot-card-meta grow">
@@ -381,6 +388,7 @@ export function Bots() {
         open={editorOpen}
         bot={editingBot}
         avatars={avatars}
+        colorPresets={colorPresets}
         capabilities={capabilities}
         onClose={() => setEditorOpen(false)}
         onSaved={() => void load()}

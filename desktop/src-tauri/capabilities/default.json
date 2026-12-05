@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "The app window: the daemon's own page on this machine may check for and install updates, move, minimize, maximize and close its window (it draws its own title bar), and send notifications.",
-  "windows": ["main"],
+  "windows": ["main", "orb"],
   "remote": {
     "urls": ["http://127.0.0.1:*"]
   },
@@ -14,6 +14,10 @@
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-set-always-on-top",
     "core:window:allow-start-dragging",
     "core:window:allow-is-maximized"
   ]

@@ -9,7 +9,7 @@ description = "Taskmaster for the desktop: the app and tm-daemon in one window."
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2.12", features = [] }
+tauri = { version = "2.12", features = ["tray-icon"] }
 tauri-plugin-updater = "2.14"
 tauri-plugin-process = "2.4"
 tauri-plugin-notification = "2"

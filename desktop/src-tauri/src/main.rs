@@ -16,6 +16,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use serde::Serialize;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
@@ -27,6 +29,8 @@ const PREFERRED_PORT: u16 = 47737;
 struct AppState {
     daemon: Mutex<Option<tm_launcher::Daemon>>,
     update: Mutex<Option<Update>>,
+    daemon_url: Mutex<String>,
+    init_script: Mutex<String>,
 }
 
 #[derive(Serialize)]
@@ -65,6 +69,65 @@ async fn install_update(app: tauri::AppHandle, state: tauri::State<'_, AppState>
 }
 
 #[tauri::command]
+fn toggle_orb_window(app: tauri::AppHandle) -> Result<bool, String> {
+    toggle_orb_inner(&app)
+}
+
+#[tauri::command]
+fn open_main_route(app: tauri::AppHandle, route: String) -> Result<(), String> {
+    open_route_in_main(&app, &route)
+}
+
+fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("orb") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            win.hide().map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
+        win.show().map_err(|e| e.to_string())?;
+        let _ = win.set_focus();
+        return Ok(true);
+    }
+    let state = app.state::<AppState>();
+    let base = state.daemon_url.lock().unwrap().clone();
+    let script = state.init_script.lock().unwrap().clone();
+    if base.is_empty() {
+        return Err("daemon URL not ready".into());
+    }
+    let url: tauri::Url = format!("{}/orb", base.trim_end_matches('/'))
+        .parse()
+        .map_err(|e: tauri::url::ParseError| e.to_string())?;
+    let builder = WebviewWindowBuilder::new(app, "orb", WebviewUrl::External(url))
+        .title("Taskmaster Orb")
+        .inner_size(240.0, 300.0)
+        .resizable(false)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .zoom_hotkeys_enabled(false)
+        .initialization_script(&script);
+    let win = builder.build().map_err(|e| e.to_string())?;
+    let _ = win.set_focus();
+    Ok(true)
+}
+
+fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let target = if route.starts_with('/') { route.to_string() } else { format!("/{route}") };
+        let route_json = serde_json::to_string(&target).map_err(|e| e.to_string())?;
+        let _ = win.eval(&format!(
+            "window.history.pushState(null,'',{route_json});window.dispatchEvent(new PopStateEvent('popstate'));"
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
@@ -96,7 +159,13 @@ fn main() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::default())
-        .invoke_handler(tauri::generate_handler![check_update, install_update, app_version])
+        .invoke_handler(tauri::generate_handler![
+            check_update,
+            install_update,
+            app_version,
+            toggle_orb_window,
+            open_main_route
+        ])
         .setup(|app| {
             let program = sidecar()?;
             let web = app.path().resource_dir()?.join("web");
@@ -156,7 +225,54 @@ fn main() {
                     }
                 });
             }
-            *app.state::<AppState>().daemon.lock().unwrap() = Some(daemon);
+            {
+                let st = app.state::<AppState>();
+                *st.daemon_url.lock().unwrap() = daemon.url.clone();
+                *st.init_script.lock().unwrap() = script.clone();
+                *st.daemon.lock().unwrap() = Some(daemon);
+            }
+
+            if let (Ok(orb_item), Ok(comp_item), Ok(show_item), Ok(quit_item)) = (
+                MenuItemBuilder::with_id("orb", "Toggle Floating Bot Orb").build(app),
+                MenuItemBuilder::with_id("computer", "Open Bot Studio (/computer)").build(app),
+                MenuItemBuilder::with_id("show", "Show Main Window").build(app),
+                MenuItemBuilder::with_id("quit", "Quit Taskmaster").build(app),
+            ) && let Ok(menu) = MenuBuilder::new(app)
+                .items(&[&orb_item, &comp_item, &show_item, &quit_item])
+                .build()
+            {
+                let mut tray = TrayIconBuilder::new()
+                    .menu(&menu)
+                    .tooltip("Taskmaster")
+                    .on_menu_event(|app, ev| match ev.id().as_ref() {
+                        "orb" => {
+                            let _ = toggle_orb_inner(app);
+                        }
+                        "computer" => {
+                            let _ = open_route_in_main(app, "/computer");
+                        }
+                        "show" => {
+                            let _ = open_route_in_main(app, "/");
+                        }
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, ev| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = ev
+                        {
+                            let _ = toggle_orb_inner(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray = tray.icon(icon);
+                }
+                let _ = tray.build(app);
+            }
+
             Ok(())
         })
         .build(tauri::generate_context!())

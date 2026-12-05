@@ -4,7 +4,7 @@ import type { BotModel3D, BotMood } from "./BotScene3D";
 
 type BotModel = BotModel3D;
 
-const DEFAULT_MODEL_COLORS: Record<BotModel, BotColors> = {
+export const DEFAULT_MODEL_COLORS: Record<BotModel, BotColors> = {
   chad: {
     primary: "#E5E7EB",
     secondary: "#C4B5A0",

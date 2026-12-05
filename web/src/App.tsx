@@ -31,6 +31,7 @@ import {
   Puzzle,
   Search,
   Settings,
+  Sparkles,
   Square,
   Trash2,
   X,
@@ -43,11 +44,13 @@ import { SignIn } from "./pages/SignIn";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import { UsageButton } from "./components/UsageControl";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "./components/BotAvatar";
+import type { BotMood } from "./components/BotScene3D";
 import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
 import { isRunUnread, markRunSeen, prefs, setPrefs, useMotion, usePrefs } from "./prefs";
 import { MachineRuns } from "./shell/Machines";
-import { RunsContext, flagsOf, migrateLocalFlags, ordered, setRunsReloader, toggleFlag, type Group } from "./runs";
+import { RunsContext, StudioContext, flagsOf, groupOf, migrateLocalFlags, ordered, setRunsReloader, toggleFlag, useStudio, type Group, type StudioState } from "./runs";
 import { phaseLabel, shortSpan, usd } from "./format";
 import { readFile } from "./composer";
 import { typing } from "./keys";
@@ -58,7 +61,7 @@ import { QuickTerminal } from "./lazy";
 import { Tip, TipProvider } from "./components/Tip";
 import { prefetchRun, prefetchSettings, useSettings } from "./query";
 import { watchComputerHandoff, watchRuns } from "./notify";
-import { MOD, isDesktop, isMac } from "./desktop";
+import { MOD, isDesktop, isMac, toggleOrbWindow } from "./desktop";
 
 const PaletteLazy = lazy(() => import("./palette").then((m) => ({ default: m.Palette })));
 const ShortcutsLazy = lazy(() => import("./shell/Shortcuts").then((m) => ({ default: m.Shortcuts })));
@@ -68,24 +71,80 @@ export { typing };
 
 type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean };
 
-const PRIMARY_NAV: NavItem[] = [
-  { to: "/", label: "Gallery", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
-  { to: "/bots", label: "Bots", icon: Bot },
+const STUDIO_NAV: NavItem[] = [
+  { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
   { to: "/computer", label: "Computer", icon: Monitor },
+  { to: "/bots", label: "Bots", icon: Bot },
   { to: "/routines", label: "Routines", icon: Clock },
-  { to: "/runs/new", label: "New run", icon: Plus },
+];
+
+const WORK_NAV: NavItem[] = [
+  { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/files", label: "Files", icon: FolderTree },
 ];
 
-const WORKSPACE_NAV: NavItem[] = [
-  { to: "/reviews", label: "Reviews", icon: GitPullRequest },
+const KNOWLEDGE_NAV: NavItem[] = [
   { to: "/knowledge", label: "Knowledge", icon: Compass },
   { to: "/dictionary", label: "Dictionary", icon: BookOpen },
   { to: "/errorography", label: "Errorography", icon: Bug },
   { to: "/skills", label: "Skills", icon: Puzzle },
+];
+
+const SYSTEM_NAV: NavItem[] = [
   { to: "/providers", label: "Providers", icon: Cpu },
   { to: "/connect", label: "Connect", icon: Plug },
+  { to: "/settings", label: "Settings", icon: Settings },
 ];
+
+function SidebarGroup({
+  label,
+  items,
+  open,
+  onToggle,
+  path,
+  onPick,
+  hasAlert,
+}: {
+  label: string;
+  items: NavItem[];
+  open: boolean;
+  onToggle: () => void;
+  path: string;
+  onPick: () => void;
+  hasAlert?: boolean;
+}) {
+  return (
+    <div className="side-nav-group">
+      <button type="button" className="nav-section-toggle" aria-expanded={open} onClick={onToggle}>
+        {open ? <ChevronDown size={11} strokeWidth={1.8} /> : <ChevronRight size={11} strokeWidth={1.8} />}
+        <span>{label}</span>
+      </button>
+      {open && (
+        <div className="nav-sub">
+          {items.map((item) => {
+            const on = item.active ? item.active(path) : path === item.to || path.startsWith(item.to + "/");
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={on ? "on" : ""}
+                aria-current={on ? "page" : undefined}
+                onClick={onPick}
+              >
+                <Icon size={13.5} strokeWidth={1.6} />
+                <span>{item.label}</span>
+                {hasAlert && item.to === "/computer" && (
+                  <span className="nav-alert-dot" aria-label="Needs your input" />
+                )}
+              </Link>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** Files dropped on a run card wait here for that run's composer. */
 const waiting = new Map<string, Chip[]>();
@@ -672,10 +731,48 @@ function useRuns(signedIn: boolean) {
 }
 
 function SideFooter({ path, onPick }: { path: string; onPick: () => void }) {
+  const studio = useStudio();
+  const chadColors = useMemo(() => ({ ...DEFAULT_MODEL_COLORS.chad, bg: "transparent" }), []);
   return (
     <div className="side-foot">
+      <Link
+        to="/computer"
+        className={`side-bot-status mood-${studio.mood}`}
+        style={{ "--bot-glow": DEFAULT_MODEL_COLORS.chad.primary } as React.CSSProperties}
+        onClick={onPick}
+        title={`Taskmaster PA — ${studio.statusLabel}`}
+      >
+        <span className="side-bot-avatar-wrap">
+          <BotAvatar
+            model3d="chad"
+            colors={chadColors}
+            name="Taskmaster PA"
+            size={40}
+            isMainPa
+            mood={studio.mood}
+          />
+        </span>
+        <span className="side-bot-copy">
+          <span className="side-bot-name">Taskmaster</span>
+          <span className={`side-bot-mood mood-${studio.mood}`}>{studio.statusLabel}</span>
+        </span>
+      </Link>
       <div className="side-foot-icons">
         <div className="side-foot-icon-group">
+          <Tip label="Floating orb" keys="">
+            <button
+              type="button"
+              className={`side-foot-ico-btn ${path === "/orb" ? "on" : ""}`}
+              aria-label="Toggle floating orb"
+              onClick={() => {
+                onPick();
+                if (isDesktop()) void toggleOrbWindow();
+                else navigate("/orb");
+              }}
+            >
+              <Sparkles size={15} strokeWidth={1.6} />
+            </button>
+          </Tip>
           <Tip label="Settings" keys={`${MOD} ,`}>
             <Link
               to="/settings"
@@ -744,7 +841,7 @@ function useWaitingComputerSession(signedIn: boolean): {
         })
         .catch(() => {});
     };
-    const initial = window.setTimeout(poll, 1800);
+    const initial = window.setTimeout(poll, 600);
     const interval = window.setInterval(poll, 3500);
     const onVis = () => {
       if (document.visibilityState === "visible") poll();
@@ -906,11 +1003,16 @@ export function App() {
   const [palette, setPalette] = useState<PaletteState | null>(null);
   const [drawer, setDrawer] = useState(false);
   const closeDrawer = useCallback(() => setDrawer(false), []);
-  const onWorkspaceRoute = WORKSPACE_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
-  const [workspaceOpen, setWorkspaceOpen] = useState(onWorkspaceRoute);
+  const onKnowledgeRoute = KNOWLEDGE_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
+  const onSystemRoute = SYSTEM_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
+  const [studioOpen, setStudioOpen] = useState(true);
+  const [workOpen, setWorkOpen] = useState(true);
+  const [knowledgeOpen, setKnowledgeOpen] = useState(onKnowledgeRoute);
+  const [systemOpen, setSystemOpen] = useState(onSystemRoute);
   useEffect(() => {
-    if (onWorkspaceRoute) setWorkspaceOpen(true);
-  }, [onWorkspaceRoute]);
+    if (onKnowledgeRoute) setKnowledgeOpen(true);
+    if (onSystemRoute) setSystemOpen(true);
+  }, [onKnowledgeRoute, onSystemRoute]);
   const [term, setTerm] = useState(false);
   const [termMounted, setTermMounted] = useState(false);
   const [keys, setKeys] = useState(false);
@@ -1048,6 +1150,29 @@ export function App() {
   }, [runs.data, path, toggleTerm]);
 
   const runsState = useMemo(() => ({ runs: runs.data ?? [], reload: () => void runs.reload() }), [runs.data, runs.reload]);
+  const studioState = useMemo<StudioState>(() => {
+    const list = runs.data ?? [];
+    const needsYouCount = list.filter((r) => groupOf(r) === "Needs you").length;
+    const workingCount = list.filter((r) => groupOf(r) === "Working").length;
+    const latestUnread = ordered(list, prefs().showArchived).find((x) => isRunUnread(x.run, p.seenRuns))?.run;
+
+    let mood: BotMood = "idle";
+    let statusLabel = "Ready";
+    if (waitingComputer?.handoff || needsYouCount > 0) {
+      mood = "listening";
+      statusLabel = "Needs you";
+    } else if (workingCount > 0) {
+      mood = "thinking";
+      statusLabel = `${workingCount} working`;
+    } else if (latestUnread?.phase === "failed") {
+      mood = "error";
+      statusLabel = "Check error";
+    } else if (latestUnread?.phase === "done") {
+      mood = "done";
+      statusLabel = "Done";
+    }
+    return { mood, statusLabel, waitingComputer, clearWaitingComputer };
+  }, [runs.data, p.seenRuns, waitingComputer, clearWaitingComputer]);
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
   const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer";
@@ -1063,98 +1188,150 @@ export function App() {
 
   return (
     <TipProvider>
-      <RunsContext.Provider value={runsState}>
-        <div className={`shell theme-${p.theme} density-${p.density} ${motionOn ? "" : "no-motion"} ${term ? "term-open" : ""} ${isDesktop() && isMac ? "desktop-mac" : ""}`}>
-          <TitleBar
-            crumbs={crumbs}
-            onPalette={() => setPalette({ open: true, mode: "all" })}
-            onTerminal={toggleTerm}
-            onMenu={() => setDrawer(!drawer)}
-            terminalOpen={term}
-            showGit={showGit}
-            extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
-          />
-          <aside className={`side ${drawer ? "open" : ""}`} aria-label="Main">
-            <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
-              <img className="side-brand-mark" src="/icon.png" alt="" width={18} height={18} />
-              <span>Taskmaster</span>
-            </Link>
-            <div className="side-search">
-              <button className="palette-hint" onClick={() => setPalette({ open: true, mode: "all" })}>
-                <Search size={13} strokeWidth={1.7} />
-                <span>Search</span>
-                <kbd>{MOD} K</kbd>
-              </button>
-            </div>
-            <nav className="nav">
-              {PRIMARY_NAV.map((item) => {
-                const on = item.active ? item.active(path) : path === item.to || path.startsWith(item.to + "/");
-                const Icon = item.icon;
-                return (
-                  <Link key={item.to} to={item.to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={() => setDrawer(false)}>
-                    <Icon size={14} strokeWidth={1.65} />
-                    <span>{item.label}</span>
-                    {item.to === "/computer" && waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
+      <StudioContext.Provider value={studioState}>
+        <RunsContext.Provider value={runsState}>
+          <div className={`shell theme-${p.theme} density-${p.density} ${motionOn ? "" : "no-motion"} ${term ? "term-open" : ""} ${isDesktop() && isMac ? "desktop-mac" : ""}`}>
+            <TitleBar
+              crumbs={crumbs}
+              onPalette={() => setPalette({ open: true, mode: "all" })}
+              onTerminal={toggleTerm}
+              onMenu={() => setDrawer(!drawer)}
+              terminalOpen={term}
+              showGit={showGit}
+              extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
+            />
+            <aside className={`side ${drawer ? "open" : ""}`} aria-label="Main">
+              <div className="side-brand-row">
+                <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
+                  <img className="side-brand-mark" src="/icon.png" alt="" width={18} height={18} />
+                  <span>Taskmaster</span>
+                </Link>
+                <Tip label="New run" keys="N">
+                  <Link
+                    to="/runs/new"
+                    className={`side-new-run-btn ${path === "/runs/new" ? "on" : ""}`}
+                    aria-label="New run"
+                    onClick={() => setDrawer(false)}
+                  >
+                    <Plus size={14} strokeWidth={2} aria-hidden />
                   </Link>
-                );
-              })}
+                </Tip>
+              </div>
+              <div className="side-search">
+                <button className="palette-hint" onClick={() => setPalette({ open: true, mode: "all" })}>
+                  <Search size={13} strokeWidth={1.7} />
+                  <span>Search</span>
+                  <kbd>{MOD} K</kbd>
+                </button>
+              </div>
+              <nav className="nav">
+                <SidebarGroup
+                  label="Studio"
+                  items={STUDIO_NAV}
+                  open={studioOpen}
+                  onToggle={() => setStudioOpen((v) => !v)}
+                  path={path}
+                  onPick={closeDrawer}
+                  hasAlert={!!waitingComputer?.handoff}
+                />
+                <SidebarGroup
+                  label="Work"
+                  items={WORK_NAV}
+                  open={workOpen}
+                  onToggle={() => setWorkOpen((v) => !v)}
+                  path={path}
+                  onPick={closeDrawer}
+                />
+                <SidebarGroup
+                  label="Knowledge"
+                  items={KNOWLEDGE_NAV}
+                  open={knowledgeOpen}
+                  onToggle={() => setKnowledgeOpen((v) => !v)}
+                  path={path}
+                  onPick={closeDrawer}
+                />
+                <SidebarGroup
+                  label="System"
+                  items={SYSTEM_NAV}
+                  open={systemOpen}
+                  onToggle={() => setSystemOpen((v) => !v)}
+                  path={path}
+                  onPick={closeDrawer}
+                />
+              </nav>
+              <RunList runs={runs.data} path={path} onPick={closeDrawer} />
+              <SideFooter path={path} onPick={closeDrawer} />
+            </aside>
+            {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
+            <main className="main">
+              <ConnectionBanner />
+              <div key={path} className="route">
+                <Page path={path} />
+              </div>
+            </main>
+            <nav className="mobile-bottom-bar" aria-label="Quick navigation">
+              <Link
+                to="/"
+                className={`mbar-item ${path === "/" || path === "/runs" ? "on" : ""}`}
+                onClick={closeDrawer}
+              >
+                <LayoutGrid size={16} strokeWidth={1.7} />
+                <span>Home</span>
+              </Link>
               <button
                 type="button"
-                className="nav-section-toggle"
-                aria-expanded={workspaceOpen}
-                onClick={() => setWorkspaceOpen((v) => !v)}
+                className={`mbar-item ${drawer ? "on" : ""}`}
+                aria-expanded={drawer}
+                onClick={() => setDrawer((v) => !v)}
               >
-                {workspaceOpen ? <ChevronDown size={11} strokeWidth={1.8} /> : <ChevronRight size={11} strokeWidth={1.8} />}
-                <span>Workspace</span>
+                <GitBranch size={16} strokeWidth={1.7} />
+                <span>Runs</span>
               </button>
-              {workspaceOpen && (
-                <div className="nav-sub">
-                  {WORKSPACE_NAV.map((item) => {
-                    const on = path === item.to || path.startsWith(item.to + "/");
-                    const Icon = item.icon;
-                    return (
-                      <Link key={item.to} to={item.to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={() => setDrawer(false)}>
-                        <Icon size={13.5} strokeWidth={1.6} />
-                        <span>{item.label}</span>
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
+              <Link
+                to="/computer"
+                className={`mbar-item ${path.startsWith("/computer") ? "on" : ""}`}
+                onClick={closeDrawer}
+              >
+                <Monitor size={16} strokeWidth={1.7} />
+                <span>Computer</span>
+                {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
+              </Link>
+              <button
+                type="button"
+                className="mbar-item"
+                onClick={() => {
+                  closeDrawer();
+                  setPalette({ open: true, mode: "all" });
+                }}
+              >
+                <Search size={16} strokeWidth={1.7} />
+                <span>Palette</span>
+              </button>
             </nav>
-            <RunList runs={runs.data} path={path} onPick={closeDrawer} />
-            <SideFooter path={path} onPick={closeDrawer} />
-          </aside>
-          {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
-          <main className="main">
-            <ConnectionBanner />
-            <div key={path} className="route">
-              <Page path={path} />
-            </div>
-          </main>
-          {termMounted && <QuickTerminal open={term} onClose={() => setTerm(false)} />}
-          {palette && (
-            <Suspense fallback={null}>
-              <PaletteLazy state={palette} onClose={() => setPalette(null)} />
-            </Suspense>
-          )}
-          {keys && (
-            <Suspense fallback={null}>
-              <ShortcutsLazy open={keys} onOpenChange={setKeys} />
-            </Suspense>
-          )}
-          <ContextMenu />
-          <ConfirmDialog />
-          {waitingComputer?.handoff && path !== "/computer" && dismissedHandoffId !== waitingComputer.handoff.id && (
-            <ComputerInterventionPopup
-              session={waitingComputer}
-              onResolved={clearWaitingComputer}
-              onDismiss={setDismissedHandoffId}
-            />
-          )}
-          <Toasts theme={p.theme} />
-        </div>
-      </RunsContext.Provider>
+            {termMounted && <QuickTerminal open={term} onClose={() => setTerm(false)} />}
+            {palette && (
+              <Suspense fallback={null}>
+                <PaletteLazy state={palette} onClose={() => setPalette(null)} />
+              </Suspense>
+            )}
+            {keys && (
+              <Suspense fallback={null}>
+                <ShortcutsLazy open={keys} onOpenChange={setKeys} />
+              </Suspense>
+            )}
+            <ContextMenu />
+            <ConfirmDialog />
+            {waitingComputer?.handoff && path !== "/computer" && dismissedHandoffId !== waitingComputer.handoff.id && (
+              <ComputerInterventionPopup
+                session={waitingComputer}
+                onResolved={clearWaitingComputer}
+                onDismiss={setDismissedHandoffId}
+              />
+            )}
+            <Toasts theme={p.theme} />
+          </div>
+        </RunsContext.Provider>
+      </StudioContext.Provider>
     </TipProvider>
   );
 }

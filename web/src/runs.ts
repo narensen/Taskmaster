@@ -2,7 +2,8 @@
 // way in the sidebar, the gallery, the palette and Command-1 to Command-9.
 
 import { createContext, useContext } from "react";
-import { api, type RunSummary, type ServerRunFlags } from "./api";
+import { api, type ComputerSession, type RunSummary, type ServerRunFlags } from "./api";
+import type { BotMood } from "./components/BotScene3D";
 import { toast, undoable } from "./overlay";
 import { prefs, setPrefs, type RunFlags } from "./prefs";
 
@@ -104,4 +105,22 @@ export const RunsContext = createContext<RunsState>({ runs: [], reload: () => {}
 
 export function useRuns(): RunsState {
   return useContext(RunsContext);
+}
+
+export interface StudioState {
+  mood: BotMood;
+  statusLabel: string;
+  waitingComputer: ComputerSession | null;
+  clearWaitingComputer: () => void;
+}
+
+export const StudioContext = createContext<StudioState>({
+  mood: "idle",
+  statusLabel: "Ready",
+  waitingComputer: null,
+  clearWaitingComputer: () => {},
+});
+
+export function useStudio(): StudioState {
+  return useContext(StudioContext);
 }

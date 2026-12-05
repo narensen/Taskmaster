@@ -206,3 +206,136 @@ test("the sidebar lists another machine's runs with its own Needs you, and an un
     localStorage.setItem("taskmaster.prefs", JSON.stringify(prefs));
   });
 });
+
+test("Studio Step 1: collapsible 5-group sidebar, footer PA mood, Home hero + Ask-a-bot composer, Needs You rail, and mobile bottom bar", async ({ open, page }) => {
+  await page.setViewportSize({ width: 1280, height: 768 });
+  let startedBotTask: string | null = null;
+  const handoffSession = {
+    id: "comp-need-home-1",
+    bot_id: "taskmaster-pa",
+    bot_name: "Taskmaster",
+    bot_avatar: "/icon.png",
+    task: "Sign into Vercel",
+    harness: "claude",
+    model: null,
+    status: "needs_human",
+    created_at: 1_760_000_000,
+    parent_session_id: null,
+    agents: [{ id: "main", name: "Taskmaster", role: "PA", task: "", harness: "claude", model: null, status: "needs_human", activity: [], report: "" }],
+    steps: [],
+    handoff: {
+      id: "ho-home-1",
+      agent_name: "Taskmaster",
+      category: "login",
+      reason: "Needs 2FA confirmation",
+      instructions: "Approve the login prompt.",
+    },
+    latest_screen: null,
+    final_reply: "",
+    error: null,
+  };
+
+  await page.route("**/api/bots", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        default_bot_id: "taskmaster-pa",
+        bots: [
+          {
+            id: "taskmaster-pa",
+            name: "Taskmaster",
+            tagline: "Everyone's PA",
+            description: "",
+            avatar: "/icon.png",
+            model_3d: "chad",
+            colors: { primary: "#E5E7EB", secondary: "#C4B5A0", accent: "#F59E0B", eyes: "#FFFFFF", bg: "#0A0A0D", finish: "marble" },
+            category: "chad-pa",
+            builtin: true,
+            pinned: true,
+            harness: "",
+            model: "",
+            desktop_mode: "",
+            greeting: "Ready",
+            instructions: "",
+            capabilities: ["web"],
+            starters: [],
+            created_at: "2026-12-05T00:00:00Z",
+            updated_at: "2026-12-05T00:00:00Z",
+          },
+        ],
+        avatars: [],
+        capabilities: [],
+      }),
+    });
+  });
+
+  await page.route("**/api/computer/sessions**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.pathname === "/api/computer/sessions" && req.method() === "GET") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ sessions: [handoffSession] }),
+      });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions" && req.method() === "POST") {
+      const body = JSON.parse(req.postData() || "{}");
+      startedBotTask = String(body.task ?? "");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ...handoffSession, id: "comp-started-home-2", status: "done", handoff: null, task: startedBotTask }),
+      });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(handoffSession) });
+  });
+
+  await open("/");
+
+  // 1. Monochrome dark default + collapsible groups + RunList >= 50% laptop sidebar budget + no Races link
+  await expect(page.locator(".shell")).toHaveClass(/theme-dark/);
+  const side = page.getByRole("complementary", { name: "Main" });
+  await expect(side.getByRole("button", { name: "Studio" })).toHaveAttribute("aria-expanded", "true");
+  await expect(side.getByRole("button", { name: "Work" })).toHaveAttribute("aria-expanded", "true");
+  await expect(side.getByRole("button", { name: "Knowledge" })).toHaveAttribute("aria-expanded", "false");
+  await expect(side.getByRole("button", { name: "System" })).toHaveAttribute("aria-expanded", "false");
+  await expect(side.getByRole("link", { name: "Races" })).toHaveCount(0);
+  await expect(side.getByRole("link", { name: "New run" })).toBeVisible();
+  await side.getByRole("button", { name: "Knowledge" }).click();
+  await expect(side.getByRole("link", { name: "Dictionary" })).toBeVisible();
+
+  const ratio = await page.evaluate(() => {
+    const sideBox = document.querySelector(".side")!.getBoundingClientRect();
+    const listBox = document.querySelector(".runlist")!.getBoundingClientRect();
+    return listBox.height / sideBox.height;
+  });
+  expect(ratio).toBeGreaterThanOrEqual(0.48);
+
+  // 2. Unified Needs you rail picks up needs_human session & Footer bot reflects Needs you mood + orb button
+  const needsRail = page.getByTestId("home-needs-rail");
+  await expect(needsRail).toBeVisible({ timeout: 5000 });
+  await expect(needsRail).toContainText("Needs 2FA confirmation");
+  await expect(side.locator(".side-bot-mood")).toHaveText("Needs you");
+  await expect(side.getByRole("button", { name: "Toggle floating orb" })).toBeVisible();
+
+  // 3. Home Hero bot + Ask a bot dual-mode composer
+  await expect(page.locator(".studio-hero [data-model-3d='chad']")).toBeVisible();
+  await page.getByTestId("home-mode-bot").click();
+  await expect(page.getByTestId("home-heading")).toHaveText("Ask Taskmaster");
+  await page.locator(".composer-input").click();
+  await page.keyboard.type("Summarize my morning triage");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => startedBotTask).toBe("Summarize my morning triage");
+
+  // 4. Mobile 390x844 bottom bar opens Runs drawer cleanly
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open("/");
+  const bottomBar = page.getByRole("navigation", { name: "Quick navigation" });
+  await expect(bottomBar).toBeVisible();
+  await bottomBar.getByRole("button", { name: "Runs" }).click();
+  await expect(page.locator(".side.open")).toBeVisible();
+});

@@ -2,9 +2,11 @@
 // cards in a strip, and a Show all popup for the rest. A new run in the open project starts
 // from inside it (/runs/new), not here. Nothing here scans the disk.
 
-import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUp, ChevronRight, CircleAlert, Paperclip, Pin, PinOff, Shield, X } from "lucide-react";
-import { api, callAt, type PermissionMode, type RunSummary } from "../api";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUp, Bot as BotIcon, ChevronRight, CircleAlert, Paperclip, Pin, PinOff, Shield, X } from "lucide-react";
+import { api, callAt, type Bot, type PermissionMode, type RunSummary } from "../api";
+import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
+import type { BotModel3D } from "../components/BotScene3D";
 import { RoleDeck } from "../components/RoleDeck";
 import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
@@ -17,7 +19,7 @@ import { Link, navigate } from "../router";
 import { ExternalLink } from "../paths";
 import { approvalLabel, isUnpriced, phaseLabel, tokens, usd } from "../format";
 import { isRunUnread, markRunSeen, motionOn, prefs, setPrefs, usePrefs } from "../prefs";
-import { byRecent, flagsOf, ordered, toggleFlag, useRuns } from "../runs";
+import { byRecent, flagsOf, ordered, toggleFlag, useRuns, useStudio } from "../runs";
 import { dropOnRun } from "../App";
 import { consumeCloneRequest } from "../commands";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
@@ -328,10 +330,12 @@ function ShowAll({
 
 export function Gallery() {
   const { runs } = useRuns();
+  const studio = useStudio();
   const p = usePrefs();
   const settings = useSettings();
   const providers = useProviders();
   const list = byRecent(ordered(runs, p.showArchived));
+  const needsRuns = useMemo(() => list.filter((x) => x.group === "Needs you"), [list]);
   const archived = ordered(runs, true).filter((x) => x.group === "Archived").length;
   const daemons = [...p.daemons].sort((a, b) => Number(b.pinned) - Number(a.pinned));
   const project = settings.data?.project;
@@ -358,7 +362,9 @@ export function Gallery() {
   const composer = useRef<ComposerHandle>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [allOpen, setAllOpen] = useState(false);
-  const [mode, setMode] = useState<"new" | "clone">("new");
+  const [mode, setMode] = useState<"new" | "bot" | "clone">("new");
+  const [botList, setBotList] = useState<Bot[] | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string>("taskmaster-pa");
   const [runMode, setRunMode] = useRunMode();
   const [permission, setPermission] = useState<PermissionMode | null>(null);
   const [goal, setGoal] = useState<GoalChoice | null>(null);
@@ -369,11 +375,43 @@ export function Gallery() {
       setComputerAccess(Boolean(settings.data.computer_use));
     }
   }, [settings.data?.computer_use]);
+  useEffect(() => {
+    if (mode !== "bot" || botList !== null) return;
+    let alive = true;
+    api
+      .bots()
+      .then((res) => {
+        if (!alive) return;
+        setBotList(res.bots);
+        if (res.default_bot_id && !res.bots.some((b) => b.id === selectedBotId)) {
+          setSelectedBotId(res.default_bot_id);
+        }
+      })
+      .catch(() => {
+        if (alive) setBotList([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [mode, botList, selectedBotId]);
   const [newName, setNewName] = useState("");
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneName, setCloneName] = useState("");
   const action = useAction();
   const cloneAction = useAction();
+  const activeBot = useMemo(() => {
+    const hit = botList?.find((b) => b.id === selectedBotId);
+    const model = (hit?.model_3d || "chad") as BotModel3D;
+    const baseColors = hit?.colors ?? DEFAULT_MODEL_COLORS[model] ?? DEFAULT_MODEL_COLORS.chad;
+    return {
+      id: hit?.id ?? "taskmaster-pa",
+      name: hit?.name ?? "Taskmaster",
+      tagline: hit?.tagline ?? "Everyone's Personal Assistant",
+      model,
+      colors: { ...baseColors, bg: "transparent" },
+      glow: baseColors.primary || DEFAULT_MODEL_COLORS.chad.primary,
+    };
+  }, [botList, selectedBotId]);
 
   useEffect(() => {
     composer.current?.focus();
@@ -399,6 +437,18 @@ export function Gallery() {
     const m = message ?? composer.current?.read();
     if (!m) return;
     const prompt = messageText(m);
+    if (mode === "bot") {
+      void action.run("bot", async () => {
+        if (!prompt) throw new Error("Write what to ask the bot first.");
+        const session = await api.startComputerSession({
+          task: prompt,
+          bot_id: activeBot.id,
+        });
+        composer.current?.clear();
+        navigate(`/computer?bot=${encodeURIComponent(activeBot.id)}&session=${encodeURIComponent(session.id)}`);
+      });
+      return;
+    }
     void action.run("create", async () => {
       if (!prompt) throw new Error("Write what to build first.");
       if (missing.length) {
@@ -455,7 +505,28 @@ export function Gallery() {
   return (
     <div className="page wide gallery-page">
       <div className="home-above">
-        <div className="home-mode" role="tablist" aria-label="New project or clone">
+        <div
+          className={`studio-hero mood-${studio.mood}`}
+          style={{ "--bot-glow": activeBot.glow } as React.CSSProperties}
+        >
+          <div className="studio-hero-bot">
+            <BotAvatar
+              model3d={activeBot.model}
+              colors={activeBot.colors}
+              name={activeBot.name}
+              size={76}
+              isMainPa={activeBot.id === "taskmaster-pa"}
+              mood={studio.mood}
+            />
+          </div>
+          <div className="studio-hero-status">
+            <span className={`studio-hero-dot mood-${studio.mood}`} aria-hidden />
+            <span className="small muted">
+              {activeBot.name} · {studio.statusLabel}
+            </span>
+          </div>
+        </div>
+        <div className="home-mode" role="tablist" aria-label="Choose workspace action">
           <button
             type="button"
             role="tab"
@@ -465,6 +536,16 @@ export function Gallery() {
             onClick={() => setMode("new")}
           >
             New project
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="home-mode-bot"
+            className={mode === "bot" ? "on" : ""}
+            aria-selected={mode === "bot"}
+            onClick={() => setMode("bot")}
+          >
+            Ask a bot
           </button>
           <button
             type="button"
@@ -483,7 +564,9 @@ export function Gallery() {
             </Link>
           )}
         </div>
-        <h1 data-testid="home-heading">{mode === "clone" ? "Clone a repository" : "Start a new project"}</h1>
+        <h1 data-testid="home-heading">
+          {mode === "clone" ? "Clone a repository" : mode === "bot" ? `Ask ${activeBot.name}` : "Start a new project"}
+        </h1>
         {mode === "clone" && (
           <form
             className="home-clone"
@@ -520,82 +603,122 @@ export function Gallery() {
         <Composer
           ref={composer}
           bus
-          placeholder="Describe a new project… (@ files, $ skills, / commands)"
+          placeholder={
+            mode === "bot"
+              ? `Ask ${activeBot.name} anything…`
+              : "Describe a new project… (@ files, $ skills, / commands)"
+          }
           onSend={(m) => submit(m)}
           footer={
-            <div className="composer-foot-unified">
-              <div className="composer-group composer-models">
-                <input
-                  ref={fileRef}
-                  type="file"
-                  multiple
-                  className="sr-only"
-                  aria-hidden
-                  tabIndex={-1}
-                  onChange={(e) => {
-                    if (e.target.files?.length) void composer.current?.addFiles(e.target.files);
-                    e.target.value = "";
-                  }}
-                />
-                <ModePicker value={runMode} onChange={setRunMode} />
-                <span className="composer-pill-sep" aria-hidden />
-                <ProviderPicker
-                  label="Quick master model"
-                  variant="pill"
-                  prefix="Master"
-                  side="bottom"
-                  providers={providerList}
-                  loading={providers.isLoading}
-                  value={masterPick}
-                  onChange={(pick) => setSeat("master", pick)}
-                  onMoreRoles={() => setRolesOpen((v) => !v)}
-                  testId="gallery-master-picker"
-                />
-                <WorkersPicker
-                  providers={providerList}
-                  loading={providers.isLoading}
-                  value={workerPick}
-                  onChange={(pick) => setSeat("worker", pick)}
-                  pages={pages}
-                  onPages={setPages}
-                  max={max}
-                  side="bottom"
-                  onMoreRoles={() => setRolesOpen((v) => !v)}
-                />
-                <ComputerAccessButton
-                  value={computerAccess}
-                  onChange={(next) => {
-                    computerTouched.current = true;
-                    setComputerAccess(next);
-                  }}
-                />
-                <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
-                <GoalButton value={goal} onChange={setGoal} side="bottom" />
+            mode === "bot" ? (
+              <div className="composer-foot-unified">
+                <div className="composer-group composer-models">
+                  <span className="home-bot-picker" aria-label="Select bot">
+                    <BotIcon size={13} aria-hidden />
+                    <select
+                      aria-label="Bot"
+                      value={activeBot.id}
+                      onChange={(e) => setSelectedBotId(e.target.value)}
+                    >
+                      {(botList && botList.length > 0
+                        ? botList
+                        : [{ id: "taskmaster-pa", name: "Taskmaster" }]
+                      ).map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name}
+                        </option>
+                      ))}
+                    </select>
+                  </span>
+                  {name && <span className="home-bot-proj-tag mono small muted">in {name}</span>}
+                </div>
+                <div className="composer-group composer-end-actions">
+                  <button
+                    type="button"
+                    className="send-btn"
+                    aria-label="Ask bot"
+                    disabled={action.busy !== null}
+                    onClick={() => submit()}
+                  >
+                    {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={15} />}
+                  </button>
+                </div>
               </div>
-              <div className="composer-group composer-end-actions">
-                <button
-                  type="button"
-                  className="comp-icon-btn attach-btn"
-                  aria-label="Attach files"
-                  title="Attach files"
-                  onClick={() => fileRef.current?.click()}
-                >
-                  <Paperclip size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="send-btn"
-                  aria-label="Create the project"
-                  disabled={action.busy !== null}
-                  onClick={() => submit()}
-                >
-                  {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={15} />}
-                </button>
+            ) : (
+              <div className="composer-foot-unified">
+                <div className="composer-group composer-models">
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    multiple
+                    className="sr-only"
+                    aria-hidden
+                    tabIndex={-1}
+                    onChange={(e) => {
+                      if (e.target.files?.length) void composer.current?.addFiles(e.target.files);
+                      e.target.value = "";
+                    }}
+                  />
+                  <ModePicker value={runMode} onChange={setRunMode} />
+                  <span className="composer-pill-sep" aria-hidden />
+                  <ProviderPicker
+                    label="Quick master model"
+                    variant="pill"
+                    prefix="Master"
+                    side="bottom"
+                    providers={providerList}
+                    loading={providers.isLoading}
+                    value={masterPick}
+                    onChange={(pick) => setSeat("master", pick)}
+                    onMoreRoles={() => setRolesOpen((v) => !v)}
+                    testId="gallery-master-picker"
+                  />
+                  <WorkersPicker
+                    providers={providerList}
+                    loading={providers.isLoading}
+                    value={workerPick}
+                    onChange={(pick) => setSeat("worker", pick)}
+                    pages={pages}
+                    onPages={setPages}
+                    max={max}
+                    side="bottom"
+                    onMoreRoles={() => setRolesOpen((v) => !v)}
+                  />
+                  <ComputerAccessButton
+                    value={computerAccess}
+                    onChange={(next) => {
+                      computerTouched.current = true;
+                      setComputerAccess(next);
+                    }}
+                  />
+                  <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
+                  <GoalButton value={goal} onChange={setGoal} side="bottom" />
+                </div>
+                <div className="composer-group composer-end-actions">
+                  <button
+                    type="button"
+                    className="comp-icon-btn attach-btn"
+                    aria-label="Attach files"
+                    title="Attach files"
+                    onClick={() => fileRef.current?.click()}
+                  >
+                    <Paperclip size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="send-btn"
+                    aria-label="Create the project"
+                    disabled={action.busy !== null}
+                    onClick={() => submit()}
+                  >
+                    {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={15} />}
+                  </button>
+                </div>
               </div>
-            </div>
+            )
           }
         />
-        {mode !== "clone" && (
+        {mode === "new" && (
           <div className="home-meta">
             <label className="home-meta-left home-inline-folder">
               <span className="mono muted" title={workspace ?? undefined} data-testid="new-project-folder">
@@ -620,7 +743,7 @@ export function Gallery() {
           </div>
         )}
         <Problem error={action.error} />
-        {!firstRun && !rolesOpen && (missing.length > 0 || pages == null) && (
+        {mode === "new" && !firstRun && !rolesOpen && (missing.length > 0 || pages == null) && (
           <p className="home-choose">
             <button type="button" className="link" onClick={() => setRolesOpen(true)}>
               {missing.length ? "Choose providers" : "Choose pages at once"}
@@ -656,6 +779,60 @@ export function Gallery() {
             )}
           </div>
         </div>
+      {(needsRuns.length > 0 || studio.waitingComputer?.handoff) && (
+        <section className="home-needs-rail" aria-label="Needs you" data-testid="home-needs-rail">
+          <div className="home-needs-head">
+            <h2>
+              <CircleAlert size={15} aria-hidden />
+              Needs you
+            </h2>
+            <span className="needs-pill">
+              {needsRuns.length + (studio.waitingComputer?.handoff ? 1 : 0)}
+            </span>
+          </div>
+          <div className="home-needs-strip">
+            {studio.waitingComputer?.handoff && (
+              <article className="card gallery-card needs-you home-needs-bot-card">
+                <Link
+                  to={`/computer?bot=${encodeURIComponent(studio.waitingComputer.bot_id || "taskmaster-pa")}&session=${encodeURIComponent(studio.waitingComputer.id)}`}
+                  className="frame-link"
+                >
+                  {studio.waitingComputer.latest_screen ? (
+                    <img
+                      className="frame shot"
+                      src={`data:${studio.waitingComputer.latest_screen.mime};base64,${studio.waitingComputer.latest_screen.data}`}
+                      alt={`${studio.waitingComputer.bot_name} screen`}
+                    />
+                  ) : (
+                    <div className="frame typed">
+                      <div className="typed-line">{studio.waitingComputer.bot_name}</div>
+                      <div className="typed-sub clip">{studio.waitingComputer.handoff.reason}</div>
+                      <div className="typed-phase">Needs you</div>
+                    </div>
+                  )}
+                </Link>
+                <div className="card-foot">
+                  <div className="grow">
+                    <Link
+                      to={`/computer?bot=${encodeURIComponent(studio.waitingComputer.bot_id || "taskmaster-pa")}&session=${encodeURIComponent(studio.waitingComputer.id)}`}
+                      className="card-title clip"
+                    >
+                      {studio.waitingComputer.bot_name}
+                      <span className="needs-pill" style={{ marginLeft: 6 }}>
+                        Needs you
+                      </span>
+                    </Link>
+                    <div className="card-meta clip">{studio.waitingComputer.handoff.reason}</div>
+                  </div>
+                </div>
+              </article>
+            )}
+            {needsRuns.map(({ run, group }, i) => (
+              <RunCard key={`need:${run.id}`} run={run} group={group} index={i} folder={name} />
+            ))}
+          </div>
+        </section>
+      )}
       {!settings.data && runs.length === 0 && <Loading rows={2} tall label="Loading the gallery" />}
       {settings.data && list.length === 0 && (
         <section className="home-empty" aria-label="No runs yet">

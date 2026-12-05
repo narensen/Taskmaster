@@ -40,6 +40,7 @@ interface BotSlot {
   audioLevel: number;
   blinkScale: number;
   nextBlinkAt: number;
+  lastRenderAt: number;
   lastKey: string;
 }
 
@@ -895,7 +896,7 @@ class SharedBotStage {
               const slot = this.slots.get(id);
               if (slot) {
                 slot.visible = ent.isIntersecting;
-                if (slot.visible) this.renderSlotOnce(slot, performance.now());
+                if (slot.visible) this.renderSlotOnce(slot, performance.now(), true);
               }
             }
             this.ensureTick();
@@ -939,7 +940,7 @@ class SharedBotStage {
     if (this.reducedMotion) {
       const now = performance.now();
       for (const slot of this.slots.values()) {
-        if (slot.visible) this.renderSlotOnce(slot, now);
+        if (slot.visible) this.renderSlotOnce(slot, now, true);
       }
     }
   };
@@ -970,11 +971,12 @@ class SharedBotStage {
       audioLevel: 0,
       blinkScale: 1,
       nextBlinkAt: performance.now() + 1800 + (id % 5) * 700,
+      lastRenderAt: 0,
       lastKey: configKey(config),
     };
     this.slots.set(id, slot);
     this.io?.observe(canvas);
-    this.renderSlotOnce(slot, performance.now());
+    this.renderSlotOnce(slot, performance.now(), true);
     this.ensureTick();
 
     return {
@@ -988,12 +990,12 @@ class SharedBotStage {
         const k = configKey(next);
         if (k !== slot.lastKey || this.reducedMotion) {
           slot.lastKey = k;
-          this.renderSlotOnce(slot, performance.now());
+          this.renderSlotOnce(slot, performance.now(), true);
         }
       },
       setHovered: (h: boolean) => {
         slot.hovered = h;
-        if (this.reducedMotion) this.renderSlotOnce(slot, performance.now());
+        if (this.reducedMotion) this.renderSlotOnce(slot, performance.now(), true);
         else this.ensureTick();
       },
       poke: () => {
@@ -1036,10 +1038,12 @@ class SharedBotStage {
 
   private drawBackdrop(ctx: CanvasRenderingContext2D, w: number, h: number, slot: BotSlot) {
     const bgHex = slot.config.colors.bg || "#121118";
-    const glowHex = slot.config.colors.accent || "#38BDF8";
+    const glowHex = slot.config.colors.accent || slot.config.colors.primary || "#38BDF8";
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = bgHex;
-    ctx.fillRect(0, 0, w, h);
+    if (bgHex !== "transparent") {
+      ctx.fillStyle = bgHex;
+      ctx.fillRect(0, 0, w, h);
+    }
 
     // Soft reactive glow halo following cursor gently behind the 3D bot
     const cx = w * (0.5 + slot.eyeX * 1.4);
@@ -1099,8 +1103,18 @@ class SharedBotStage {
     ctx.fill();
   }
 
-  private renderSlotOnce(slot: BotSlot, now: number) {
+  private renderSlotOnce(slot: BotSlot, now: number, force = false) {
     const { canvas, config } = slot;
+    const mood = config.mood ?? "idle";
+    const isTinyIdle = config.size <= 56 && mood === "idle" && !slot.hovered && slot.pokeImpulse <= 0 && slot.errorImpulse <= 0;
+    const minIntervalMs = force ? 0 : isTinyIdle ? 80 : mood === "idle" && !slot.hovered && slot.pokeImpulse <= 0 ? 40 : 0;
+    if (minIntervalMs > 0 && slot.lastRenderAt > 0 && now - slot.lastRenderAt < minIntervalMs) {
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0) return;
+    slot.lastRenderAt = now;
+
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const px = Math.min(Math.max(Math.round(config.size * dpr), 48), 720);
     if (canvas.width !== px || canvas.height !== px) {
@@ -1119,7 +1133,6 @@ class SharedBotStage {
     }
 
     const rig = this.getOrBuildRig(config);
-    const mood = config.mood ?? "idle";
     const phase = now * 0.001 + slot.id * 0.7;
     const reduced = this.reducedMotion;
     const speechAmp =

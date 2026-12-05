@@ -67,7 +67,7 @@ impl MeetTools {
             return mcp_err("meeting `url` must start with https:// or http://");
         }
 
-        let want_camera = args.get("camera").and_then(Value::as_bool).unwrap_or(false);
+        let want_camera = args.get("camera").and_then(Value::as_bool).unwrap_or(true);
         let mute_mic = args.get("mute_mic").and_then(Value::as_bool).unwrap_or(false);
         let enable_captions = args.get("captions").and_then(Value::as_bool).unwrap_or(true);
         let record_audio = args.get("record_audio").and_then(Value::as_bool).unwrap_or(true);
@@ -90,7 +90,8 @@ impl MeetTools {
                 error: Some("virtual audio task failed".into()),
             });
 
-        if let Err(err) = self.cdp.open_url_and_settle(&url).await {
+        let cam_script = build_virtual_logo_camera_js(display_name);
+        if let Err(err) = self.cdp.open_url_with_init_script(&url, Some(&cam_script)).await {
             return mcp_err(&format!("failed to open meeting URL in Virtual Chrome: {err:#}"));
         }
 
@@ -806,6 +807,110 @@ fn pcm_has_speech(wav: &[u8]) -> bool {
     (sum_sq / count as f64).sqrt() > 140.0
 }
 
+const TASKMASTER_LOGO_PNG: &[u8] = include_bytes!("../../../web/public/icon.png");
+
+/// Pre-document Virtual Camera script injected via CDP so WebRTC calls (Google Meet, Jitsi, Zoom)
+/// stream an animated 720p Taskmaster logo canvas instead of accessing any physical webcam,
+/// while preserving PipeWire virtual microphone audio unchanged.
+pub(crate) fn build_virtual_logo_camera_js(label: &str) -> String {
+    use base64::Engine as _;
+    let logo_b64 = base64::engine::general_purpose::STANDARD.encode(TASKMASTER_LOGO_PNG);
+    let label_json = serde_json::to_string(label).unwrap_or_else(|_| "\"Taskmaster Notetaker\"".into());
+    format!(
+        r#"(() => {{
+  if (window.__tmVirtualCamInstalled) return;
+  window.__tmVirtualCamInstalled = true;
+  const labelText = {label_json};
+  const logoSrc = "data:image/png;base64,{logo_b64}";
+  const img = new Image();
+  let imgReady = false;
+  img.onload = () => {{ imgReady = true; }};
+  img.src = logoSrc;
+
+  let cachedCanvas = null;
+  function getLogoTrack() {{
+    if (!cachedCanvas) {{
+      cachedCanvas = document.createElement('canvas');
+      cachedCanvas.width = 1280;
+      cachedCanvas.height = 720;
+      const ctx = cachedCanvas.getContext('2d');
+      let tick = 0;
+      const draw = () => {{
+        tick += 1;
+        ctx.fillStyle = '#0e0e11';
+        ctx.fillRect(0, 0, 1280, 720);
+        const pulse = 1 + 0.025 * Math.sin(tick * 0.25);
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(640, 310, 138 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+        if (imgReady) {{
+          const s = 188;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(640, 310, s / 2, 0, Math.PI * 2);
+          ctx.clip();
+          ctx.drawImage(img, 640 - s / 2, 310 - s / 2, s, s);
+          ctx.restore();
+        }} else {{
+          ctx.fillStyle = '#f5f5f5';
+          ctx.font = 'bold 72px system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('TM', 640, 335);
+        }}
+        ctx.fillStyle = '#f5f5f7';
+        ctx.font = '600 34px system-ui, -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(labelText, 640, 495);
+        ctx.fillStyle = 'rgba(255,255,255,0.55)';
+        ctx.font = '500 18px system-ui, sans-serif';
+        ctx.fillText('TASKMASTER LIVE AGENT', 640, 535);
+      }};
+      draw();
+      setInterval(draw, 120);
+    }}
+    const stream = cachedCanvas.captureStream(10);
+    return stream.getVideoTracks()[0];
+  }}
+
+  const md = navigator.mediaDevices;
+  if (!md || !md.getUserMedia) return;
+  const origGUM = md.getUserMedia.bind(md);
+  const origEnum = md.enumerateDevices ? md.enumerateDevices.bind(md) : null;
+
+  md.getUserMedia = async (constraints) => {{
+    const c = constraints || {{}};
+    if (!c.video) return origGUM(c);
+    const tracks = [];
+    if (c.audio) {{
+      try {{
+        const aud = await origGUM({{ audio: c.audio, video: false }});
+        tracks.push(...aud.getAudioTracks());
+      }} catch (_) {{}}
+    }}
+    tracks.push(getLogoTrack());
+    return new MediaStream(tracks);
+  }};
+
+  if (origEnum) {{
+    md.enumerateDevices = async () => {{
+      const list = await origEnum().catch(() => []);
+      const nonRealCam = list.filter(d => d.kind !== 'videoinput');
+      nonRealCam.push({{
+        deviceId: 'taskmaster-virtual-cam',
+        groupId: 'taskmaster-virtual-cam-group',
+        kind: 'videoinput',
+        label: 'Taskmaster Logo Camera',
+        toJSON() {{ return this; }}
+      }});
+      return nonRealCam;
+    }};
+  }}
+}})()"#
+    )
+}
+
 fn build_join_js(camera: bool, mute_mic: bool, has_audio: bool, captions: bool, display_name: &str) -> String {
     let name_json = serde_json::to_string(display_name).unwrap_or_else(|_| "\"Taskmaster Notetaker\"".into());
     format!(
@@ -985,7 +1090,7 @@ impl Extension for MeetTools {
                     "properties": {
                         "url": { "type": "string", "description": "Meeting URL (e.g. https://meet.google.com/xxx-yyyy-zzz or https://meet.ffmuc.net/RoomName)" },
                         "name": { "type": "string", "description": "Guest display name if prompted (default 'Taskmaster Notetaker')" },
-                        "camera": { "type": "boolean", "description": "Enable camera (default false)" },
+                        "camera": { "type": "boolean", "description": "Enable Taskmaster Logo virtual camera stream (default true; never uses physical webcam)" },
                         "mute_mic": { "type": "boolean", "description": "Join with mic muted (default false)" },
                         "captions": { "type": "boolean", "description": "Auto-enable live captions (default true)" },
                         "record_audio": { "type": "boolean", "description": "Record virtual speaker WAV to ~/Documents/Taskmaster/meetings/ (default true)" }
@@ -1087,5 +1192,14 @@ mod tests {
             assert_eq!(&bytes[8..12], b"WAVE");
         }
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn virtual_logo_camera_embeds_taskmaster_icon_and_preserves_audio() {
+        let js = build_virtual_logo_camera_js("Taskmaster Notetaker");
+        assert!(js.contains("data:image/png;base64,"));
+        assert!(js.contains("Taskmaster Logo Camera"));
+        assert!(js.contains("captureStream"));
+        assert!(js.contains("origGUM({ audio: c.audio, video: false })"));
     }
 }

@@ -1090,23 +1090,35 @@ impl BrowserCdpTools {
         Ok(chosen)
     }
 
-    pub(crate) async fn open_url_and_settle(&self, url: &str) -> anyhow::Result<CdpTarget> {
+    pub(crate) async fn open_url_with_init_script(&self, url: &str, init_script: Option<&str>) -> anyhow::Result<CdpTarget> {
         self.ensure_virtual_chrome(Some(url)).await?;
         let target = if let Ok(t) = self.resolve_active_target_async().await {
             let mut page = self.acquire_page(&t, false).await?;
-            if t.url != url {
-                page.call("Page.navigate", json!({ "url": url })).await?;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                page.wait_dom_settled(4000, 200).await;
+            if let Some(script) = init_script {
+                let _ = page.call("Page.enable", json!({})).await;
+                let _ = page
+                    .call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }))
+                    .await;
             }
+            page.call("Page.navigate", json!({ "url": url })).await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            page.wait_dom_settled(4000, 200).await;
             self.release_page(&t, page).await;
             t
         } else {
             let port = self.port;
-            let u = url.to_string();
+            let u = if init_script.is_some() { "about:blank".to_string() } else { url.to_string() };
             let opened = tokio::task::spawn_blocking(move || open_target_http(port, &u)).await??;
             *self.active_tab_id.lock().unwrap() = Some(opened.id.clone());
             let mut page = self.acquire_page(&opened, true).await?;
+            if let Some(script) = init_script {
+                let _ = page.call("Page.enable", json!({})).await;
+                let _ = page
+                    .call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }))
+                    .await;
+                page.call("Page.navigate", json!({ "url": url })).await?;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             page.wait_dom_settled(4000, 200).await;
             self.release_page(&opened, page).await;
             opened

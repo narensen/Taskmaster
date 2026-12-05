@@ -44,6 +44,15 @@ fn computer_settings_path() -> Option<PathBuf> {
 fn default_true() -> bool {
     true
 }
+fn default_bot_id() -> String {
+    crate::bots::DEFAULT_BOT_ID.into()
+}
+fn default_bot_name() -> String {
+    "Taskmaster".into()
+}
+fn default_bot_avatar() -> String {
+    "/icon.png".into()
+}
 fn default_virtual() -> String {
     "virtual".into()
 }
@@ -296,6 +305,12 @@ pub struct ComputerVerification {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerSession {
     pub id: String,
+    #[serde(default = "default_bot_id")]
+    pub bot_id: String,
+    #[serde(default = "default_bot_name")]
+    pub bot_name: String,
+    #[serde(default = "default_bot_avatar")]
+    pub bot_avatar: String,
     pub task: String,
     pub harness: String,
     pub model: Option<String>,
@@ -337,6 +352,9 @@ pub struct ComputerSession {
 #[derive(Debug, Clone, Serialize)]
 pub struct ComputerSessionSummary {
     pub id: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_avatar: String,
     pub task: String,
     pub harness: String,
     pub model: Option<String>,
@@ -487,6 +505,9 @@ impl ComputerTeamManager {
             .filter_map(|id| {
                 sessions.get(&id).map(|s| ComputerSessionSummary {
                     id: s.id.clone(),
+                    bot_id: s.bot_id.clone(),
+                    bot_name: s.bot_name.clone(),
+                    bot_avatar: s.bot_avatar.clone(),
                     task: s.task.clone(),
                     harness: s.harness.clone(),
                     model: s.model.clone(),
@@ -849,6 +870,35 @@ impl ComputerTeamManager {
         records: Records,
         chain_depth: u32,
     ) -> Result<ComputerSession> {
+        self.start_for_bot(
+            task,
+            harness_id,
+            model,
+            parent_session_id,
+            attachment_ids,
+            project,
+            live,
+            records,
+            chain_depth,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_bot(
+        self: &Arc<Self>,
+        task: String,
+        harness_id: String,
+        model: Option<String>,
+        parent_session_id: Option<String>,
+        attachment_ids: Vec<String>,
+        project: PathBuf,
+        live: Arc<Live>,
+        records: Records,
+        chain_depth: u32,
+        bot_id: Option<String>,
+    ) -> Result<ComputerSession> {
+        let bot = crate::bots::BotStore::global().resolve_or_default(bot_id.as_deref());
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
         let attachments: Vec<DocArtifact> = attachment_ids
@@ -859,6 +909,9 @@ impl ComputerTeamManager {
         let now = unix_now();
         let session = ComputerSession {
             id: id.clone(),
+            bot_id: bot.id.clone(),
+            bot_name: bot.name.clone(),
+            bot_avatar: bot.avatar.clone(),
             task: task.clone(),
             harness: harness.id().to_string(),
             model: model.clone(),
@@ -932,7 +985,7 @@ impl ComputerTeamManager {
         }
         let join = tokio::spawn(async move {
             if let Err(err) = mgr
-                .drive_session(&run_id, task, history_ctx, attachments, harness, model, project, live, records, chain_depth)
+                .drive_session(&run_id, bot, task, history_ctx, attachments, harness, model, project, live, records, chain_depth)
                 .await
             {
                 let msg = format!("{err:#}");
@@ -961,6 +1014,7 @@ impl ComputerTeamManager {
     async fn drive_session(
         self: &Arc<Self>,
         session_id: &str,
+        bot: crate::bots::Bot,
         task: String,
         history_ctx: String,
         attachments: Vec<DocArtifact>,
@@ -1069,19 +1123,37 @@ impl ComputerTeamManager {
             session_id.to_string(),
             chain_depth,
         );
-        let mut extensions: Vec<Arc<dyn Extension>> = vec![
-            web_tools,
-            computer_tools,
-            browser_cdp_tools,
-            meet_tools,
-            crate::user_memory::UserMemoryTools::global(),
-            computer_access_tools,
-            doc_tools,
-            schedule_tools,
-            team_tools,
-        ];
-        if project.join(".flow").is_dir() || project.join(".git").is_dir() {
+        let mut extensions: Vec<Arc<dyn Extension>> = Vec::new();
+        if bot.has_capability("web") {
+            extensions.push(web_tools);
+        }
+        if bot.has_capability("computer") {
+            extensions.push(computer_tools);
+            extensions.push(computer_access_tools);
+        }
+        if bot.has_capability("browser") || bot.has_capability("meet") {
+            extensions.push(browser_cdp_tools);
+        }
+        if bot.has_capability("meet") {
+            extensions.push(meet_tools);
+        }
+        if bot.has_capability("memory") {
+            extensions.push(crate::user_memory::UserMemoryTools::global());
+        }
+        if bot.has_capability("docs") {
+            extensions.push(doc_tools);
+        }
+        if bot.has_capability("routines") {
+            extensions.push(schedule_tools);
+        }
+        if bot.has_capability("team") {
+            extensions.push(team_tools);
+        }
+        if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
+        }
+        if extensions.is_empty() {
+            extensions.push(crate::user_memory::UserMemoryTools::global());
         }
         mcp.extend(Arc::new(crate::code::Extensions(extensions)));
 
@@ -1177,22 +1249,36 @@ impl ComputerTeamManager {
             "autonomous" => "",
             _ => "\n             8. SENSITIVE ACTION SAFETY: Always call `request_human_intervention(category='confirmation', ...)` before financial payments, account/security changes, bulk file moves/deletes, or irreversible public posts unless the user's request explicitly authorized sending that exact content.",
         };
-        let sched_tool_doc = if comp_settings.allow_self_scheduling {
+        let sched_tool_doc = if comp_settings.allow_self_scheduling && bot.has_capability("routines") {
             "               • `computer_schedule(action='schedule_once'|'create_routine'|'list'|'toggle'|'delete'|'run_now', name?, prompt?, when?, delay_secs?, schedule?, mode?, macro_name?, notify?, new_thread?, id?, enabled?)`: **SELF-SCHEDULING & RECURRING ROUTINES!** Schedule yourself for a future one-shot follow-up task (`when='20m'`, `'2h'`, `'tomorrow 09:00'`, `'17:30'`, or ISO datetime — wakes up automatically in the same thread!) OR create recurring routines (`schedule='morning'`, `'weekdays'`, `'hourly'`, `'every_15m'`, `'nightly'`, `'weekly'`, or 5-field cron).\n"
         } else {
             ""
         };
-        let sched_rule = if comp_settings.allow_self_scheduling {
+        let sched_rule = if comp_settings.allow_self_scheduling && bot.has_capability("routines") {
             "\n             7. SELF-SCHEDULING, FUTURE FOLLOW-UPS & RECURRING ROUTINES: Whenever the user asks to perform, check, remind, follow up, or send something later in the future OR on a recurring schedule, use `computer_schedule` immediately (defaulting `mode='virtual'` for background reliability unless the user asks for their real screen `'host'`). ALSO, if an external process (deploy, download, email reply, render) will take >2 minutes to finish, NEVER block a live session polling `wait` — schedule yourself via `computer_schedule(action='schedule_once', when='5m'|'15m', name=..., prompt=...)` so you wake up automatically in the same thread to finish and notify the user!"
         } else {
             ""
         };
         let max_specs = comp_settings.max_specialists;
         let skills_catalog = crate::skills::prompt_catalog(&project);
-        let user_memory_block = crate::user_memory::UserMemoryStore::global().render_prompt_block(16);
+        let user_memory_block = if bot.has_capability("memory") {
+            crate::user_memory::UserMemoryStore::global().render_prompt_block(16)
+        } else {
+            String::new()
+        };
+        let bot_persona_block = bot.prompt_persona_block();
+        let workspace_rule = if bot.has_capability("code") {
+            format!("Active project directory: `{}`. Repository/flow tools are enabled when asked about code.", project.display())
+        } else {
+            "This is NOT a software repository or code-generation task. Never create or edit project files.".to_string()
+        };
+        let bot_header = format!(
+            "You are {} — a Taskmaster AI Bot operating via Taskmaster's execution backend.\n\
+             {workspace_rule}{bot_persona_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}{user_memory_block}\n\n",
+            bot.name
+        );
         let brief = format!(
-            "You are Taskmaster's Main Computer Agent coordinating a team of specialist agents on the user's local computer.\n\
-             This is NOT a software repository or code-generation task. Never create or edit project files.{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}{user_memory_block}\n\n\
+            "{bot_header}\
              Available tools:\n\
              - **Document & Presentation Studio (USE THESE FOR ALL PPTX / DOCX / XLSX / PDF WORK — NEVER click LibreOffice GUI to make decks/docs/sheets!):**\n\
                • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: **PREFERRED FOR ORIGINAL, HIGH-CRAFT DECKS & DOCS!** Runs your custom Python script in Taskmaster's pre-installed `doc-venv` (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`; shared helper `from tm_theme import THEMES, resolve_theme, blend_hex`; fonts installed: `Lato`, `Liberation Serif`, `DejaVu Sans`) writing to `os.environ['OUTPUT_PATH']` (and reading optional `os.environ['SOURCE_PATH']` for uploaded templates) using ONE unified theme & color palette across EVERY slide! Automatically renders every slide/page via LibreOffice, displays an interactive slide/page preview + download card inline to the user, and returns a visual contact sheet so you can critique & polish your design!\n\

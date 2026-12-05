@@ -4,6 +4,7 @@ import {
   Archive,
   ArchiveRestore,
   BookOpen,
+  Bot,
   Bug,
   ChevronDown,
   ChevronRight,
@@ -68,9 +69,10 @@ type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: strin
 
 const PRIMARY_NAV: NavItem[] = [
   { to: "/", label: "Gallery", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
-  { to: "/runs/new", label: "New run", icon: Plus },
+  { to: "/bots", label: "Bots", icon: Bot },
   { to: "/computer", label: "Computer", icon: Monitor },
   { to: "/routines", label: "Routines", icon: Clock },
+  { to: "/runs/new", label: "New run", icon: Plus },
   { to: "/files", label: "Files", icon: FolderTree },
 ];
 
@@ -128,6 +130,7 @@ const loaders = {
   knowledge: () => import("./pages/Knowledge"),
   newRun: () => import("./pages/NewRun"),
   computer: () => import("./pages/Computer"),
+  bots: () => import("./pages/Bots"),
   routines: () => import("./pages/Routines"),
   reviews: () => import("./pages/Reviews"),
   run: () => import("./pages/RunView"),
@@ -143,6 +146,7 @@ const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
 const NewRun = lazy(() => loaders.newRun().then((m) => ({ default: m.NewRun })));
 const ComputerPage = lazy(() => loaders.computer().then((m) => ({ default: m.Computer })));
+const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
 const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Routines })));
 const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
 const ReviewView = lazy(() => loaders.reviews().then((m) => ({ default: m.ReviewView })));
@@ -189,6 +193,7 @@ function Screen({ path }: { path: string }) {
   let params: Record<string, string> | null;
   if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
   if (path === "/runs/new") return <NewRun />;
+  if (path === "/bots") return <BotsPage />;
   if (path === "/computer") return <ComputerPage />;
   if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
@@ -221,6 +226,7 @@ function projectName(project: string | undefined): string {
 
 const PAGE_NAMES: Record<string, string> = {
   "/runs/new": "New run",
+  "/bots": "Bots",
   "/computer": "Computer",
   "/routines": "Routines",
   "/files": "Files",
@@ -1062,6 +1068,7 @@ export function App() {
           />
           <aside className={`side ${drawer ? "open" : ""}`} aria-label="Main">
             <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
+              <img className="side-brand-mark" src="/icon.png" alt="" width={18} height={18} />
               <span>Taskmaster</span>
             </Link>
             <div className="side-search">

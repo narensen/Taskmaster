@@ -139,7 +139,7 @@ for (const theme of ["dark", "light"] as const) {
       const p = JSON.parse(localStorage.getItem("taskmaster.prefs") ?? "{}");
       localStorage.setItem("taskmaster.prefs", JSON.stringify({ ...p, theme: t, motion: false }));
     }, theme);
-    for (const path of ["/", "/runs/new", "/settings", "/files?path=README.md"]) {
+    for (const path of ["/", "/bots", "/computer", "/runs/new", "/settings", "/files?path=README.md"]) {
       await open(path);
       await page.waitForTimeout(600);
       expect(await lowContrast(page), path).toEqual([]);

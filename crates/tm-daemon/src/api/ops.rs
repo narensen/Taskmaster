@@ -371,6 +371,7 @@ pub(super) async fn computer_act(
 #[derive(Deserialize)]
 pub(crate) struct StartComputerSessionBody {
     task: String,
+    bot_id: Option<String>,
     harness: Option<String>,
     model: Option<String>,
     parent_session_id: Option<String>,
@@ -395,8 +396,31 @@ pub(crate) async fn start_computer_session(
     if task.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "`task` is required"));
     }
-    let harness = crate::computer_team::resolve_default_harness(&app.project(), body.harness.as_deref());
-    let model = crate::computer_team::resolve_default_model(body.model.as_deref());
+    let bot = crate::bots::BotStore::global().resolve_or_default(body.bot_id.as_deref());
+    let explicit_harness = body
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_harness = explicit_harness
+        .clone()
+        .or_else(|| (!bot.harness.is_empty()).then_some(bot.harness.clone()));
+    let req_model = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if !bot.model.is_empty() && explicit_harness.is_none() {
+                Some(bot.model.clone())
+            } else {
+                None
+            }
+        });
+    let harness = crate::computer_team::resolve_default_harness(&app.project(), req_harness.as_deref());
+    let model = crate::computer_team::resolve_default_model(req_model.as_deref());
     let parent_session_id = body
         .parent_session_id
         .as_deref()
@@ -405,7 +429,7 @@ pub(crate) async fn start_computer_session(
         .map(str::to_string);
     let session = app
         .computer_team
-        .start(
+        .start_for_bot(
             task,
             harness,
             model,
@@ -414,6 +438,8 @@ pub(crate) async fn start_computer_session(
             app.project(),
             app.live.clone(),
             app.records(),
+            0,
+            Some(bot.id),
         )
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     ok(json!(session))
@@ -1526,5 +1552,101 @@ pub(crate) async fn delete_user_memory(
     } else {
         Err(fail(StatusCode::NOT_FOUND, format!("unknown memory `{id}`")))
     }
+}
+
+/// `GET /api/bots` — list all bots (Taskmaster Chad PA first, plus specialist & custom bots) and cute avatar presets.
+pub(crate) async fn list_bots() -> Reply {
+    let store = crate::bots::BotStore::global();
+    let bots = store.list();
+    let avatars = crate::bots::avatar_presets();
+    let capabilities = vec![
+        json!({ "id": "computer", "label": "Computer Control", "desc": "Mouse, keyboard, local files, apps & screen capture" }),
+        json!({ "id": "browser", "label": "Browser CDP", "desc": "Fast DOM web automation, tabs, uploads & downloads" }),
+        json!({ "id": "meet", "label": "Live Meetings", "desc": "Join Jitsi/Meet calls muted with Taskmaster Logo camera, captions & TTS" }),
+        json!({ "id": "docs", "label": "Docs & Decks Studio", "desc": "Generate PowerPoint, Word, Excel workbooks & PDFs with preview" }),
+        json!({ "id": "memory", "label": "Personal Memory", "desc": "Remember preferences, contacts & workflow facts across chats" }),
+        json!({ "id": "routines", "label": "Autopilot Routines", "desc": "Schedule one-shot follow-ups & recurring cron tasks" }),
+        json!({ "id": "web", "label": "Web Research", "desc": "Live search & page extraction with source citations" }),
+        json!({ "id": "code", "label": "Code & Repo", "desc": "Explore active repository, checks & Taskmaster coding runs" }),
+        json!({ "id": "team", "label": "Subagent Team", "desc": "Spawn parallel specialist workers for big multi-part requests" }),
+    ];
+    ok(json!({
+        "bots": bots,
+        "avatars": avatars,
+        "capabilities": capabilities,
+        "default_bot_id": crate::bots::DEFAULT_BOT_ID,
+    }))
+}
+
+/// `POST /api/bots` — create a new custom bot or update an existing bot.
+pub(crate) async fn upsert_bot(Json(body): Json<crate::bots::BotUpsert>) -> Reply {
+    let saved = crate::bots::BotStore::global()
+        .upsert(body)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "bot": saved }))
+}
+
+/// `POST /api/bots/{id}` — update a bot by id.
+pub(crate) async fn update_bot(
+    UrlPath(id): UrlPath<String>,
+    Json(mut body): Json<crate::bots::BotUpsert>,
+) -> Reply {
+    body.id = Some(id);
+    let saved = crate::bots::BotStore::global()
+        .upsert(body)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "bot": saved }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct CloneBotBody {
+    name: Option<String>,
+}
+
+/// `POST /api/bots/{id}/clone` — clone any built-in or custom bot into a new custom bot.
+pub(crate) async fn clone_bot(
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<CloneBotBody>>,
+) -> Reply {
+    let name = body.and_then(|Json(b)| b.name);
+    let cloned = crate::bots::BotStore::global()
+        .clone_bot(&id, name.as_deref())
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "bot": cloned }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct PinBotBody {
+    pinned: Option<bool>,
+}
+
+/// `POST /api/bots/{id}/pin` — toggle or set pinned state on a bot.
+pub(crate) async fn pin_bot(
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<PinBotBody>>,
+) -> Reply {
+    let pinned = body.and_then(|Json(b)| b.pinned);
+    let bot = crate::bots::BotStore::global()
+        .toggle_pin(&id, pinned)
+        .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "bot": bot }))
+}
+
+/// `POST /api/bots/{id}/reset` — restore a built-in bot to its factory defaults.
+pub(crate) async fn reset_bot(UrlPath(id): UrlPath<String>) -> Reply {
+    let bot = crate::bots::BotStore::global()
+        .reset_builtin(&id)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "bot": bot }))
+}
+
+/// `POST /api/bots/{id}/delete` — delete a custom bot.
+pub(crate) async fn delete_bot(UrlPath(id): UrlPath<String>) -> Reply {
+    crate::bots::BotStore::global()
+        .delete(&id)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "id": id }))
 }
 

@@ -12,12 +12,14 @@ import {
   AlertCircle,
   AppWindow,
   ArrowUp,
+  Bot as BotIcon,
   Camera,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   Copy,
+  Edit3,
   ExternalLink,
   FileText,
   Hand,
@@ -32,17 +34,22 @@ import {
   PanelRight,
   Paperclip,
   Play,
+  Plus,
   Power,
   RefreshCw,
   RotateCcw,
   Settings as SettingsIcon,
   ShieldAlert,
+  Sparkles,
   Square,
   Trash2,
   X,
 } from "lucide-react";
 import {
   api,
+  type AvatarPreset,
+  type Bot,
+  type BotCapabilityMeta,
   type ComputerSession,
   type ComputerSessionSummary,
   type ComputerSettings,
@@ -50,6 +57,8 @@ import {
   type ProviderStatus,
 } from "../api";
 import { SelectMenu } from "../components/SelectMenu";
+import { BotAvatar } from "../components/BotAvatar";
+import { BotEditorModal } from "../components/BotEditorModal";
 import { BotMarkdown } from "../components/BotMarkdown";
 import { ComputerLogsPanel } from "../components/ComputerLogsPanel";
 import { ComputerRoutinesPanel } from "../components/ComputerRoutinesPanel";
@@ -79,6 +88,9 @@ const QUICK_TASKS = [
 interface ConversationThread {
   rootId: string;
   latestId: string;
+  botId: string;
+  botName: string;
+  botAvatar: string;
   title: string;
   status: string;
   harness: string;
@@ -121,6 +133,9 @@ function groupThreads(sessions: ComputerSessionSummary[]): ConversationThread[] 
     threads.push({
       rootId,
       latestId: last.id,
+      botId: last.bot_id || first.bot_id || "taskmaster-pa",
+      botName: last.bot_name || first.bot_name || "Taskmaster",
+      botAvatar: last.bot_avatar || first.bot_avatar || "/icon.png",
       title: first.task,
       status: last.status,
       harness: last.harness,
@@ -179,6 +194,15 @@ export function Computer() {
   const [fullscreen, setFullscreen] = useState(false);
   const [attachedDocs, setAttachedDocs] = useState<DocArtifact[]>([]);
   const [uploadingFile, setUploadingFile] = useState(false);
+  const [bots, setBots] = useState<Bot[]>([]);
+  const [botAvatars, setBotAvatars] = useState<AvatarPreset[]>([]);
+  const [botCaps, setBotCaps] = useState<BotCapabilityMeta[]>([]);
+  const [selectedBotId, setSelectedBotId] = useState<string>(
+    () => new URLSearchParams(window.location.search).get("bot")?.trim() || "taskmaster-pa",
+  );
+  const [botMenuOpen, setBotMenuOpen] = useState(false);
+  const [botEditorOpen, setBotEditorOpen] = useState(false);
+  const [editingBot, setEditingBot] = useState<Bot | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const initialLoaded = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -243,6 +267,38 @@ export function Computer() {
     [installedProviders, selectedProvider],
   );
 
+  const activeBot = useMemo(
+    () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.id === "taskmaster-pa") ?? null,
+    [bots, selectedBotId],
+  );
+
+  const loadBots = () => {
+    void api.bots().then((res) => {
+      setBots(res.bots);
+      setBotAvatars(res.avatars);
+      setBotCaps(res.capabilities);
+    }, () => {});
+  };
+
+  const selectBot = (bot: Bot) => {
+    setSelectedBotId(bot.id);
+    setBotMenuOpen(false);
+    if (turns.length > 0 && !inSandbox) {
+      setActiveRootId(null);
+      setTurns([]);
+    }
+    if (bot.harness && installedProviders.some((p) => p.id === bot.harness)) {
+      userPicked.current = true;
+      setSelectedProvider(bot.harness);
+      const p = installedProviders.find((x) => x.id === bot.harness);
+      const modelId = bot.model || p?.models.find((m) => m.default)?.id || p?.models[0]?.id || "";
+      setSelectedModel(modelId);
+    }
+    const q = new URLSearchParams(window.location.search);
+    q.set("bot", bot.id);
+    window.history.replaceState(null, "", `/computer?${q.toString()}`);
+  };
+
   const onProviderChange = (nextId: string) => {
     userPicked.current = true;
     setSelectedProvider(nextId);
@@ -259,6 +315,7 @@ export function Computer() {
 
   const openThread = async (thread: ConversationThread) => {
     setActiveRootId(thread.rootId);
+    if (thread.botId) setSelectedBotId(thread.botId);
     setError(null);
     const ids = thread.turnIds.slice(-12);
     const loaded = await Promise.all(
@@ -309,15 +366,21 @@ export function Computer() {
   useEffect(() => {
     loadStatus();
     loadSessions();
+    loadBots();
     void api.setup().then((res) => setProviderStatuses(res.providers), () => {});
     void api.computerSettings().then(setCompSettings, () => {});
     void api.computerRoutines().then(
       (res) => setActiveRoutineCount(res.routines.filter((r) => r.enabled).length),
       () => {},
     );
-    const targetSid = new URLSearchParams(window.location.search).get("session");
+    const sp = new URLSearchParams(window.location.search);
+    const targetSid = sp.get("session");
     if (targetSid) {
       void openSessionById(targetSid);
+    }
+    const initPrompt = sp.get("prompt");
+    if (initPrompt) {
+      setDraft(initPrompt);
     }
   }, []);
 
@@ -666,8 +729,18 @@ export function Computer() {
       const parentId =
         parentOverride !== undefined ? (parentOverride ?? undefined) : activeSession?.id;
       const attachmentIds = attachedDocs.map((d) => d.id);
+      if (
+        !parentId &&
+        activeBot?.desktop_mode &&
+        (activeBot.desktop_mode === "virtual" || activeBot.desktop_mode === "host") &&
+        caps?.mode !== activeBot.desktop_mode
+      ) {
+        const updated = await api.setComputerMode(activeBot.desktop_mode);
+        setCaps(updated);
+      }
       const started = await api.startComputerSession({
         task: prompt,
+        bot_id: activeBot?.id || selectedBotId || "taskmaster-pa",
         harness,
         model,
         parent_session_id: parentId,
@@ -823,8 +896,10 @@ export function Computer() {
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
             : turns.length > 0
-              ? "Reply to continue, refine a slide/doc, or upload a template…"
-              : "Ask Taskmaster to create a presentation, edit a doc, or control your computer…"
+              ? `Reply to ${activeBot?.name || "Taskmaster"}…`
+              : activeBot && activeBot.id !== "taskmaster-pa"
+                ? `Message ${activeBot.name} — ${activeBot.tagline}…`
+                : "Ask Taskmaster (your PA) to handle docs, meetings, computer tasks, or code…"
         }
         aria-label="Computer message"
         disabled={launching}
@@ -980,6 +1055,12 @@ export function Computer() {
                                   }}
                                 >
                                   <div className="comp-thread-head">
+                                    <BotAvatar
+                                      avatar={t.botAvatar}
+                                      name={t.botName}
+                                      size={16}
+                                      isMainPa={t.botId === "taskmaster-pa"}
+                                    />
                                     <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
                                     <span className="comp-thread-title clip">{t.title}</span>
                                   </div>
@@ -1037,10 +1118,111 @@ export function Computer() {
             >
               <MessageSquarePlus size={14} />
             </button>
-            <div className="comp-head-brand">
-              <Monitor size={15} strokeWidth={1.8} aria-hidden />
-              <span className="strong">Computer</span>
-            </div>
+            <Popover.Root open={botMenuOpen} onOpenChange={setBotMenuOpen} modal={false}>
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  className={`comp-head-pill comp-bot-pill ${botMenuOpen ? "is-open" : ""}`}
+                  data-testid="computer-bot-switcher"
+                  title="Switch active bot or customize persona & powers"
+                >
+                  <BotAvatar
+                    avatar={activeBot?.avatar || "/icon.png"}
+                    name={activeBot?.name || "Taskmaster"}
+                    size={18}
+                    isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
+                  />
+                  <span>{activeBot?.name || "Taskmaster"}</span>
+                  <ChevronDown size={11} aria-hidden />
+                </button>
+              </Popover.Trigger>
+              {botMenuOpen && (
+                <Popover.Portal>
+                  <Popover.Content asChild side="bottom" align="start" sideOffset={8} collisionPadding={12} sticky="always">
+                    <div className="pop comp-bot-pop" role="dialog" aria-label="Choose a bot" data-testid="bot-switcher-pop">
+                      <div className="comp-chats-pop-head">
+                        <span className="small strong">Bots &amp; Personal Assistant</span>
+                        <button
+                          type="button"
+                          className="comp-head-pill"
+                          onClick={() => {
+                            setBotMenuOpen(false);
+                            setEditingBot(null);
+                            setBotEditorOpen(true);
+                          }}
+                        >
+                          <Plus size={12} aria-hidden />
+                          <span>New bot</span>
+                        </button>
+                      </div>
+                      <div className="comp-bot-pop-list">
+                        {bots.map((b) => {
+                          const picked = b.id === (activeBot?.id || "taskmaster-pa");
+                          return (
+                            <div key={b.id} className={`comp-bot-pop-row ${picked ? "is-active" : ""}`}>
+                              <button
+                                type="button"
+                                className="comp-bot-pop-item"
+                                onClick={() => selectBot(b)}
+                              >
+                                <BotAvatar
+                                  avatar={b.avatar}
+                                  name={b.name}
+                                  size={28}
+                                  isMainPa={b.id === "taskmaster-pa"}
+                                />
+                                <span className="comp-bot-pop-copy">
+                                  <span className="small strong">{b.name}</span>
+                                  <span className="small muted clip">{b.tagline}</span>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="icon"
+                                title={`Edit ${b.name}`}
+                                aria-label={`Edit ${b.name}`}
+                                onClick={() => {
+                                  setBotMenuOpen(false);
+                                  setEditingBot(b);
+                                  setBotEditorOpen(true);
+                                }}
+                              >
+                                <Edit3 size={12} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="comp-chats-pop-foot row between">
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={() => {
+                            setBotMenuOpen(false);
+                            navigate("/bots");
+                          }}
+                        >
+                          <Sparkles size={12} /> Browse Bot Store
+                        </button>
+                        {activeBot && (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => {
+                              setBotMenuOpen(false);
+                              setEditingBot(activeBot);
+                              setBotEditorOpen(true);
+                            }}
+                          >
+                            <Edit3 size={12} /> Customize
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </Popover.Content>
+                </Popover.Portal>
+              )}
+            </Popover.Root>
             <div className="comp-mode-seg" role="group" aria-label="Computer desktop mode">
               <button
                 type="button"
@@ -1204,15 +1386,68 @@ export function Computer() {
         )}
 
         {turns.length === 0 ? (
-          /* Minimal Centered Empty Landing State */
+          /* Bot-Centered Empty Landing State */
           <div className="comp-hero-wrap">
             <div className="comp-hero">
-              <h1 className="comp-hero-title">What should I do on your computer?</h1>
+              <div className="comp-hero-identity">
+                <BotAvatar
+                  avatar={activeBot?.avatar || "/icon.png"}
+                  name={activeBot?.name || "Taskmaster"}
+                  size={84}
+                  isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
+                />
+                <div className="row gap small">
+                  <h1 className="comp-hero-title">
+                    {activeBot && activeBot.id !== "taskmaster-pa"
+                      ? activeBot.name
+                      : "Taskmaster · Your PA"}
+                  </h1>
+                  {(activeBot?.id || "taskmaster-pa") === "taskmaster-pa" && (
+                    <span className="bot-badge-pa">
+                      <Sparkles size={11} aria-hidden /> Chad PA
+                    </span>
+                  )}
+                </div>
+                <p className="comp-hero-sub small muted">
+                  {activeBot ? `${activeBot.tagline} — ${activeBot.greeting}` : "Everyone's Personal Assistant. Ask anything."}
+                </p>
+              </div>
+
+              {bots.length > 0 && (
+                <div className="comp-bot-dots" aria-label="Quick bot switcher">
+                  {bots.filter((b) => b.pinned || b.id === activeBot?.id).map((b) => {
+                    const on = b.id === (activeBot?.id || "taskmaster-pa");
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`comp-bot-dot-chip ${on ? "is-on" : ""}`}
+                        onClick={() => selectBot(b)}
+                        title={b.tagline}
+                        data-testid={`bot-dot-${b.id}`}
+                      >
+                        <BotAvatar avatar={b.avatar} name={b.name} size={22} isMainPa={b.id === "taskmaster-pa"} />
+                        <span>{b.name}</span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    className="comp-bot-dot-chip"
+                    onClick={() => navigate("/bots")}
+                    title="Browse all specialist & custom bots"
+                    data-testid="browse-bots-chip"
+                  >
+                    <BotIcon size={14} aria-hidden />
+                    <span>All Bots</span>
+                  </button>
+                </div>
+              )}
 
               <div className="comp-hero-composer">{composerElement}</div>
 
-              <div className="comp-suggestions" aria-label="Suggested computer tasks">
-                {QUICK_TASKS.map((t) => (
+              <div className="comp-suggestions" aria-label="Suggested tasks">
+                {(activeBot?.starters?.length ? activeBot.starters : QUICK_TASKS).map((t) => (
                   <button
                     key={t}
                     type="button"
@@ -1265,7 +1500,13 @@ export function Computer() {
                       <div className="comp-msg-bot-row">
                         <div className="comp-msg-bot">
                           <div className="comp-bot-meta">
-                            <span className="strong">Taskmaster</span>
+                            <BotAvatar
+                              avatar={turn.bot_avatar || activeBot?.avatar || "/icon.png"}
+                              name={turn.bot_name || "Taskmaster"}
+                              size={22}
+                              isMainPa={(turn.bot_id || "taskmaster-pa") === "taskmaster-pa"}
+                            />
+                            <span className="strong">{turn.bot_name || "Taskmaster"}</span>
                             <span className="comp-model-tag mono">
                               <ProviderLogo id={turn.harness} size={11} />
                               <span>{turn.model || turn.harness}</span>
@@ -1981,6 +2222,22 @@ export function Computer() {
           )}
         </div>
       )}
+
+      <BotEditorModal
+        open={botEditorOpen}
+        bot={editingBot}
+        avatars={botAvatars}
+        capabilities={botCaps}
+        onClose={() => setBotEditorOpen(false)}
+        onSaved={(saved) => {
+          loadBots();
+          setSelectedBotId(saved.id);
+        }}
+        onDeleted={(id) => {
+          loadBots();
+          if (selectedBotId === id) setSelectedBotId("taskmaster-pa");
+        }}
+      />
     </div>
   );
 }

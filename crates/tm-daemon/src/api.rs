@@ -98,6 +98,16 @@
 //! POST /api/computer/macros/{name}/run    replay a saved macro
 //! POST /api/computer/macros/{name}/remove delete a saved macro
 //! POST /api/computer/open-file  open a local file:// path in the host's default application
+//! GET  /api/memories            list or search personal user memories
+//! POST /api/memories            create or update a personal user memory
+//! POST /api/memories/{id}/delete delete a personal user memory
+//! GET  /api/bots                list Taskmaster PA, specialist, and custom bots + cute avatar presets
+//! POST /api/bots                create or update a custom bot
+//! POST /api/bots/{id}           update a bot by id
+//! POST /api/bots/{id}/clone     clone any bot into a new custom bot
+//! POST /api/bots/{id}/pin       pin or unpin a bot
+//! POST /api/bots/{id}/reset     restore a built-in bot to factory defaults
+//! POST /api/bots/{id}/delete    delete a custom bot
 //! GET  /api/web-access            Phase 1 web access settings, vault status, and cache stats
 //! POST /api/web-access            update web access settings and vault provider API key
 //! POST /api/web-access/cache/clear clear cached web fetches
@@ -706,6 +716,12 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/issues/parse", post(ops::parse_issue))
         .route("/api/memories", get(ops::list_user_memories).post(ops::upsert_user_memory))
         .route("/api/memories/{id}/delete", post(ops::delete_user_memory))
+        .route("/api/bots", get(ops::list_bots).post(ops::upsert_bot))
+        .route("/api/bots/{id}", post(ops::update_bot))
+        .route("/api/bots/{id}/clone", post(ops::clone_bot))
+        .route("/api/bots/{id}/pin", post(ops::pin_bot))
+        .route("/api/bots/{id}/reset", post(ops::reset_bot))
+        .route("/api/bots/{id}/delete", post(ops::delete_bot))
         .route("/api/runs/{id}/attachments", get(ops::list_attachments).post(ops::add_attachment))
         .route("/api/runs/{id}/pr/status", get(ops::pr_status))
         .route("/api/runs/{id}/pr/sync", post(ops::pr_sync))

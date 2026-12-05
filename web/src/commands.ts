@@ -60,6 +60,8 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
   const go = (id: string, label: string, to: string): Command => ({ id, label, group: "Go", run: () => navigate(to) });
   const list: Command[] = [
     go("new-run", "New run", "/runs/new"),
+    go("bots", "Bot Store (Taskmaster PA & Custom Bots)", "/bots"),
+    go("computer", "Chat with Taskmaster PA", "/computer"),
     go("gallery", "Gallery", "/"),
     { id: "clone", label: "Clone a repository", group: "Go", hint: "GitHub, GitLab, or any git address", run: requestClone },
     go("dictionary", "Dictionary", "/dictionary"),

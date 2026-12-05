@@ -170,3 +170,62 @@ test("Composer slash commands, Swarm board API, and queued note promotion work e
     await expect(page.getByTestId("draft")).toContainText("Promote me immediately");
   }
 });
+
+test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom bots switch & persist across /bots and /computer", async ({ open, page }) => {
+  await open("/bots");
+  const botsPage = page.getByTestId("bots-page");
+  await expect(botsPage).toBeVisible();
+
+  // 1. Chad Taskmaster PA hero card and cute 3D mascot avatars load cleanly
+  const hero = page.getByTestId("chad-pa-hero");
+  await expect(hero).toContainText("Taskmaster");
+  await expect(hero).toContainText("Main Personal Assistant");
+  await expect(page.getByTestId("bots-grid")).toContainText("Milo");
+
+  const imgStats = await page.evaluate(async () => {
+    const imgs = [...document.querySelectorAll<HTMLImageElement>(".bot-avatar img")];
+    await Promise.all(
+      imgs.map((img) =>
+        img.complete
+          ? Promise.resolve()
+          : new Promise<void>((res) => {
+              img.addEventListener("load", () => res(), { once: true });
+              img.addEventListener("error", () => res(), { once: true });
+            }),
+      ),
+    );
+    return imgs.map((img) => ({ src: img.getAttribute("src"), ok: img.complete && img.naturalWidth > 0 }));
+  });
+  expect(imgStats.length).toBeGreaterThanOrEqual(6);
+  for (const s of imgStats) {
+    expect(s.ok, `avatar failed to load: ${s.src}`).toBeTruthy();
+  }
+
+  // 2. Create a custom bot, chat with it on /computer, switch back to Chad PA, then clean up
+  await page.getByTestId("create-bot-btn").click();
+  await expect(page.getByTestId("bot-editor-modal")).toBeVisible();
+  await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
+  await page.getByTestId("bot-tagline-input").fill("Test automation mascot");
+  await page.getByTestId("bot-instructions-input").fill("Reply concisely.");
+  await page.getByTestId("bot-save-btn").click();
+
+  const customCard = page.locator(".bot-card", { hasText: "E2E Ops Bot" });
+  await expect(customCard).toBeVisible();
+  await customCard.getByRole("button", { name: "Chat" }).click();
+
+  await expect(page).toHaveURL(/\/computer\?bot=/);
+  await expect(page.getByTestId("computer-bot-switcher")).toContainText("E2E Ops Bot");
+  await expect(page.locator(".comp-hero-title")).toHaveText("E2E Ops Bot");
+
+  // Switch back to Chad Taskmaster PA via quick bot dot
+  await page.getByTestId("bot-dot-taskmaster-pa").click();
+  await expect(page.getByTestId("computer-bot-switcher")).toContainText("Taskmaster");
+  await expect(page.locator(".comp-hero-title")).toContainText("Taskmaster");
+
+  // Delete the temporary custom bot so ~/.taskmaster/bots.json stays clean
+  await open("/bots");
+  const cardAgain = page.locator(".bot-card", { hasText: "E2E Ops Bot" });
+  await expect(cardAgain).toBeVisible();
+  await cardAgain.getByRole("button", { name: "Delete E2E Ops Bot" }).click();
+  await expect(page.locator(".bot-card", { hasText: "E2E Ops Bot" })).toHaveCount(0);
+});

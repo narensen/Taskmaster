@@ -1770,11 +1770,25 @@ export const api = {
     call<{ ok: boolean; deleted: number }>("DELETE", `/api/computer/sessions/${enc(id)}`),
   startComputerSession: (body: {
     task: string;
+    bot_id?: string;
     harness?: string;
     model?: string;
     parent_session_id?: string;
     attachments?: string[];
   }) => call<ComputerSession>("POST", "/api/computer/sessions", body),
+  bots: () => call<BotsListResponse>("GET", "/api/bots"),
+  saveBot: (body: BotUpsertPayload) =>
+    call<{ ok: boolean; bot: Bot }>("POST", "/api/bots", body),
+  updateBot: (id: string, body: BotUpsertPayload) =>
+    call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}`, body),
+  cloneBot: (id: string, name?: string) =>
+    call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/clone`, name ? { name } : {}),
+  pinBot: (id: string, pinned?: boolean) =>
+    call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/pin`, pinned === undefined ? {} : { pinned }),
+  resetBot: (id: string) =>
+    call<{ ok: boolean; bot: Bot }>("POST", `/api/bots/${enc(id)}/reset`, {}),
+  deleteBot: (id: string) =>
+    call<{ ok: boolean; id: string }>("POST", `/api/bots/${enc(id)}/delete`, {}),
   uploadComputerFile: (body: { name: string; data_base64: string }) =>
     call<DocArtifact>("POST", "/api/computer/files", body),
   computerDocs: () => call<{ docs: DocArtifact[] }>("GET", "/api/computer/docs"),
@@ -2318,6 +2332,9 @@ export interface ComputerLimit {
 
 export interface ComputerSessionSummary {
   id: string;
+  bot_id?: string;
+  bot_name?: string;
+  bot_avatar?: string;
   task: string;
   harness: string;
   model: string | null;
@@ -2340,6 +2357,9 @@ export interface ComputerVerification {
 
 export interface ComputerSession {
   id: string;
+  bot_id?: string;
+  bot_name?: string;
+  bot_avatar?: string;
   task: string;
   harness: string;
   model: string | null;
@@ -2462,4 +2482,61 @@ export interface ComputerLogsReport {
   path: string | null;
   stats: ComputerLogStats;
   sessions: ComputerSessionLog[];
+}
+
+export interface Bot {
+  id: string;
+  name: string;
+  tagline: string;
+  description: string;
+  avatar: string;
+  category: "chad-pa" | "specialist" | "custom" | string;
+  builtin: boolean;
+  pinned: boolean;
+  harness: string;
+  model: string;
+  desktop_mode: "" | "virtual" | "host" | string;
+  greeting: string;
+  instructions: string;
+  capabilities: string[];
+  starters: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AvatarPreset {
+  id: string;
+  label: string;
+  path: string;
+  style: string;
+}
+
+export interface BotCapabilityMeta {
+  id: string;
+  label: string;
+  desc: string;
+}
+
+export interface BotsListResponse {
+  bots: Bot[];
+  avatars: AvatarPreset[];
+  capabilities: BotCapabilityMeta[];
+  default_bot_id: string;
+}
+
+export interface BotUpsertPayload {
+  id?: string;
+  name?: string;
+  tagline?: string;
+  description?: string;
+  avatar?: string;
+  category?: string;
+  pinned?: boolean;
+  harness?: string;
+  model?: string;
+  desktop_mode?: string;
+  greeting?: string;
+  instructions?: string;
+  capabilities?: string[];
+  starters?: string[];
 }

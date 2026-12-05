@@ -745,6 +745,83 @@ with wave.open(os.environ['TM_TTS_WAV'], 'wb') as wf:
     }
 }
 
+/// Transcribe raw audio bytes (`wav`, `webm`, `ogg`, `mp3`, `m4a`) via OpenAI Whisper
+/// or Gemini 2.5 Flash when API keys exist in the environment or OS Keychain vault.
+pub(crate) fn transcribe_audio_bytes(
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+) -> anyhow::Result<Option<String>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if !cfg!(test)
+        && let Some(api_key) = lookup_api_key(&["OPENAI_API_KEY"])
+    {
+        let boundary = format!(
+            "tm-voice-{}",
+            crate::secret::random_hex(6).unwrap_or_else(|_| "boundary".into())
+        );
+        let safe_name: String = filename
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        let safe_name = if safe_name.is_empty() { "speech.webm" } else { &safe_name };
+        let safe_mime = if mime.trim().is_empty() { "audio/webm" } else { mime.trim() };
+
+        let mut body: Vec<u8> = Vec::with_capacity(bytes.len() + 512);
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\n\
+             Content-Type: {safe_mime}\r\n\r\n"
+        );
+        body.extend_from_slice(head.as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
+        if let Ok(resp) = agent
+            .post("https://api.openai.com/v1/audio/transcriptions")
+            .set("Authorization", &format!("Bearer {api_key}"))
+            .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .send_bytes(&body)
+            && let Ok(val) = resp.into_json::<Value>()
+            && let Some(txt) = val["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Ok(Some(txt.to_string()));
+        }
+    }
+
+    if !cfg!(test)
+        && let Some(api_key) = lookup_api_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+    {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let safe_mime = if mime.trim().is_empty() { "audio/webm" } else { mime.trim() };
+        let endpoint = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+        );
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
+        if let Ok(resp) = agent.post(&endpoint).send_json(json!({
+            "contents": [{
+                "parts": [
+                    { "text": "Transcribe only the spoken dialogue concisely. Return empty string if no speech." },
+                    { "inline_data": { "mime_type": safe_mime, "data": b64 } }
+                ]
+            }]
+        })) && let Ok(val) = resp.into_json::<Value>()
+            && let Some(txt) = val["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Ok(Some(txt.to_string()));
+        }
+    }
+
+    Ok(None)
+}
+
 async fn capture_and_transcribe_audio(secs: u64) -> anyhow::Result<Option<String>> {
     let pw_rec = tm_harness::sandbox::resolve_binary("pw-record")?;
     let wav = std::env::temp_dir().join(format!(
@@ -768,35 +845,13 @@ async fn capture_and_transcribe_audio(secs: u64) -> anyhow::Result<Option<String
         return Ok(None);
     }
 
-    if let Some(api_key) = lookup_api_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY"]) {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let endpoint = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-        );
-        let res = tokio::task::spawn_blocking(move || {
-            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
-            let resp = agent.post(&endpoint).send_json(json!({
-                "contents": [{
-                    "parts": [
-                        { "text": "Transcribe only the spoken dialogue concisely. Return empty string if no speech." },
-                        { "inline_data": { "mime_type": "audio/wav", "data": b64 } }
-                    ]
-                }]
-            }));
-            resp.ok().and_then(|r| r.into_json::<Value>().ok())
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(val) = res
-            && let Some(txt) = val["candidates"][0]["content"]["parts"][0]["text"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            return Ok(Some(txt.to_string()));
-        }
+    if let Ok(Some(txt)) = tokio::task::spawn_blocking(move || {
+        transcribe_audio_bytes(&bytes, "audio/wav", "monitor.wav")
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    {
+        return Ok(Some(txt));
     }
 
     Ok(Some("[speech audio detected on virtual speaker monitor]".to_string()))

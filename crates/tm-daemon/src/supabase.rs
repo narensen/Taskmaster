@@ -1436,6 +1436,8 @@ async fn collect_snapshot(
             })
             .collect::<std::collections::BTreeMap<String, crate::swarm::SwarmBoard>>()
     );
+    let bots_data = serde_json::to_value(crate::bots::BotStore::global().list())
+        .unwrap_or_else(|_| json!([]));
 
     let now_ts = rfc3339_now();
     let cloud_state_rows = vec![
@@ -1491,6 +1493,12 @@ async fn collect_snapshot(
             "machine_id": cfg.machine_id,
             "namespace": "swarms",
             "state_json": swarm_boards,
+            "updated_at": now_ts,
+        }),
+        json!({
+            "machine_id": cfg.machine_id,
+            "namespace": "bots",
+            "state_json": { "bots": bots_data },
             "updated_at": now_ts,
         }),
     ];
@@ -1747,6 +1755,42 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
             let body: crate::api::desk::SwarmActionBody = serde_json::from_value(payload.clone())
                 .map_err(|e| format!("invalid swarm.post payload: {e}"))?;
             body_of(crate::api::desk::post_swarm(State(app.clone()), UrlPath(run_id), Json(body)).await).await
+        }
+        "bot.upsert" => {
+            let up: crate::bots::BotUpsert = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid bot.upsert payload: {e}"))?;
+            let saved = crate::bots::BotStore::global()
+                .upsert(up)
+                .map_err(|e| format!("{e:#}"))?;
+            app.supabase.wake_sync();
+            Ok(json!({ "ok": true, "bot": saved }))
+        }
+        "bot.delete" => {
+            let id = payload["bot_id"]
+                .as_str()
+                .or_else(|| payload["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("bot_id is required")?;
+            crate::bots::BotStore::global()
+                .delete(id)
+                .map_err(|e| format!("{e:#}"))?;
+            app.supabase.wake_sync();
+            Ok(json!({ "ok": true, "id": id }))
+        }
+        "bot.pin" => {
+            let id = payload["bot_id"]
+                .as_str()
+                .or_else(|| payload["id"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("bot_id is required")?;
+            let pinned = payload["pinned"].as_bool();
+            let bot = crate::bots::BotStore::global()
+                .toggle_pin(id, pinned)
+                .map_err(|e| format!("{e:#}"))?;
+            app.supabase.wake_sync();
+            Ok(json!({ "ok": true, "bot": bot }))
         }
         other => Err(format!("unknown remote command `{other}`")),
     }

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant, LocalStore, McpState};
 use tm_harness::{DictionaryAccess, Harness, HarnessEvent, PermissionGate, WorkerTask, WorktreeGate};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 
 use crate::browser_cdp::BrowserCdpTools;
@@ -303,6 +303,63 @@ pub struct ComputerVerification {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPreviewCard {
+    pub id: String,
+    pub title: String,
+    pub html: String,
+    pub height: u64,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerStreamEvent {
+    pub session_id: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thought: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<UiPreviewCard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<DocArtifact>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<HumanHandoff>,
+}
+
+impl ComputerStreamEvent {
+    fn of(session_id: &str, kind: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            kind: kind.to_string(),
+            text: None,
+            thought: None,
+            agent: None,
+            tool: None,
+            summary: None,
+            seq: None,
+            ok: None,
+            status: None,
+            preview: None,
+            artifact: None,
+            handoff: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputerSession {
     pub id: String,
     #[serde(default = "default_bot_id")]
@@ -335,6 +392,12 @@ pub struct ComputerSession {
     pub attachments: Vec<DocArtifact>,
     #[serde(default)]
     pub artifacts: Vec<DocArtifact>,
+    #[serde(default)]
+    pub ui_previews: Vec<UiPreviewCard>,
+    #[serde(default)]
+    pub stream_text: String,
+    #[serde(default)]
+    pub stream_thought: String,
     #[serde(default)]
     pub chain_depth: u32,
     #[serde(default)]
@@ -374,6 +437,7 @@ pub struct ComputerTeamManager {
     order: Mutex<Vec<String>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
+    stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
 }
 
 impl Default for ComputerTeamManager {
@@ -401,24 +465,36 @@ impl ComputerTeamManager {
                 sessions.insert(s.id.clone(), s);
             }
         }
+        let (stream_tx, _) = broadcast::channel(512);
         Self {
             history_path,
             sessions: Mutex::new(sessions),
             order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            stream_tx,
         }
     }
 
     #[cfg(test)]
     fn new_ephemeral() -> Self {
+        let (stream_tx, _) = broadcast::channel(64);
         Self {
             history_path: None,
             sessions: Mutex::new(HashMap::new()),
             order: Mutex::new(Vec::new()),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            stream_tx,
         }
+    }
+
+    pub fn subscribe_stream(&self) -> broadcast::Receiver<(String, ComputerStreamEvent)> {
+        self.stream_tx.subscribe()
+    }
+
+    fn emit_stream(&self, ev: ComputerStreamEvent) {
+        let _ = self.stream_tx.send((ev.session_id.clone(), ev));
     }
 
     fn persist_history(&self) {
@@ -642,8 +718,13 @@ impl ComputerTeamManager {
                 }
                 cancelled_any = true;
             }
+            drop(sessions);
         }
-        if let Some(snap) = cancelled_snapshot {
+        if let Some(mut snap) = cancelled_snapshot {
+            snap.stream_text.clear();
+            let mut ev = ComputerStreamEvent::of(id, "done");
+            ev.status = Some("cancelled".into());
+            self.emit_stream(ev);
             let elapsed_ms = unix_now().saturating_sub(snap.created_at).saturating_mul(1000);
             let mode = if crate::virtual_desktop::active_virtual_display().is_some() {
                 "virtual"
@@ -728,21 +809,34 @@ impl ComputerTeamManager {
         crate::desktop_overlay::set_state("needs_human", &prompt.reason);
         let category = prompt.category;
         let reason = prompt.reason;
+        let mut emitted_handoff: Option<HumanHandoff> = None;
         self.update_session(session_id, |s| {
-            s.status = "needs_human".into();
-            s.handoff = Some(HumanHandoff {
+            let ho = HumanHandoff {
                 id: handoff_id,
                 agent_name: prompt.agent_name,
                 category: category.clone(),
                 reason: reason.clone(),
                 instructions: prompt.instructions,
                 options: prompt.options,
-            });
+            };
+            emitted_handoff = Some(ho.clone());
+            s.status = "needs_human".into();
+            s.handoff = Some(ho);
             if let Some(a) = s.agents.iter_mut().find(|a| a.id == agent_id) {
                 a.status = "waiting_for_human".into();
                 a.activity.push(format!("Paused for human ({category}): {reason}"));
             }
         });
+        if let Some(ho) = emitted_handoff {
+            let mut ev = ComputerStreamEvent::of(session_id, "handoff");
+            ev.status = Some("needs_human".into());
+            ev.handoff = Some(ho);
+            self.emit_stream(ev);
+        }
+        crate::notify::send_desktop(
+            "Taskmaster needs your input",
+            &format!("({category}) {reason}"),
+        );
         match tokio::time::timeout(Duration::from_secs(15 * 60), rx).await {
             Ok(Ok(decision)) => decision,
             _ => {
@@ -767,14 +861,76 @@ impl ComputerTeamManager {
                 if agent.activity.len() >= MAX_ACTIVITY_PER_AGENT {
                     agent.activity.remove(0);
                 }
-                agent.activity.push(line);
+                agent.activity.push(line.clone());
             }
         });
+        let mut ev = ComputerStreamEvent::of(session_id, "activity");
+        ev.agent = Some(agent_id.to_string());
+        ev.summary = Some(line);
+        self.emit_stream(ev);
+    }
+
+    fn append_stream_text(&self, session_id: &str, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.update_session(session_id, |s| {
+            if s.stream_text.len() < 48 * 1024 {
+                s.stream_text.push_str(chunk);
+            }
+        });
+        let mut ev = ComputerStreamEvent::of(session_id, "text_delta");
+        ev.text = Some(chunk.to_string());
+        self.emit_stream(ev);
+    }
+
+    fn reset_stream_text(&self, session_id: &str) {
+        self.update_session(session_id, |s| {
+            s.stream_text.clear();
+        });
+        self.emit_stream(ComputerStreamEvent::of(session_id, "text_reset"));
+    }
+
+    fn append_stream_thought(&self, session_id: &str, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.update_session(session_id, |s| {
+            if s.stream_thought.len() < 8 * 1024 {
+                s.stream_thought.push_str(chunk);
+            }
+        });
+        let mut ev = ComputerStreamEvent::of(session_id, "thought_delta");
+        ev.thought = Some(chunk.to_string());
+        self.emit_stream(ev);
+    }
+
+    fn attach_ui_preview(&self, session_id: &str, title: String, html: String, height: u64) -> UiPreviewCard {
+        let card = UiPreviewCard {
+            id: format!("ui-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into())),
+            title,
+            html,
+            height,
+            created_at: unix_now(),
+        };
+        self.update_session(session_id, |s| {
+            if s.ui_previews.len() >= 12 {
+                s.ui_previews.remove(0);
+            }
+            s.ui_previews.push(card.clone());
+        });
+        self.persist_history();
+        let mut ev = ComputerStreamEvent::of(session_id, "ui_preview");
+        ev.preview = Some(card.clone());
+        self.emit_stream(ev);
+        card
     }
 
     fn record_step(&self, session_id: &str, agent: &str, tool: &str, summary: String, ok: bool) {
+        let mut recorded_seq = 0usize;
         self.update_session(session_id, |s| {
             let seq = s.steps.len() + 1;
+            recorded_seq = seq;
             if s.steps.len() >= MAX_STEPS_PER_SESSION {
                 s.steps.remove(0);
             }
@@ -783,10 +939,17 @@ impl ComputerTeamManager {
                 ts: unix_now(),
                 agent: agent.to_string(),
                 tool: tool.to_string(),
-                summary,
+                summary: summary.clone(),
                 ok,
             });
         });
+        let mut ev = ComputerStreamEvent::of(session_id, "step");
+        ev.agent = Some(agent.to_string());
+        ev.tool = Some(tool.to_string());
+        ev.summary = Some(summary);
+        ev.seq = Some(recorded_seq);
+        ev.ok = Some(ok);
+        self.emit_stream(ev);
         self.persist_history();
     }
 
@@ -796,13 +959,21 @@ impl ComputerTeamManager {
                 st.ok = false;
             }
         });
+        let mut ev = ComputerStreamEvent::of(session_id, "step_failed");
+        ev.seq = Some(seq);
+        ev.ok = Some(false);
+        self.emit_stream(ev);
     }
 
     fn attach_artifact(&self, session_id: &str, art: DocArtifact) {
+        let emitted = art.clone();
         self.update_session(session_id, |s| {
             s.artifacts.retain(|existing| existing.id != art.id);
             s.artifacts.push(art);
         });
+        let mut ev = ComputerStreamEvent::of(session_id, "artifact");
+        ev.artifact = Some(emitted);
+        self.emit_stream(ev);
         self.persist_history();
     }
 
@@ -1004,6 +1175,9 @@ impl ComputerTeamManager {
             verification: None,
             attachments: attachments.clone(),
             artifacts: Vec::new(),
+            ui_previews: Vec::new(),
+            stream_text: String::new(),
+            stream_thought: String::new(),
             chain_depth,
             input_tokens: 0,
             output_tokens: 0,
@@ -1166,7 +1340,64 @@ impl ComputerTeamManager {
             max_specialists: comp_settings.max_specialists,
             timeout_secs: comp_settings.timeout_secs,
             stall_secs: comp_settings.stall_secs,
+            allow_team: bot.has_capability("team"),
+            project: project.clone(),
         });
+
+        // Server-side enforcement of bot.desktop_mode when the bot uses desktop/browser/meet.
+        if (bot.has_capability("computer") || bot.has_capability("browser") || bot.has_capability("meet"))
+            && history_ctx.trim().is_empty()
+        {
+            if bot.desktop_mode == "virtual" && crate::virtual_desktop::active_virtual_display().is_none() {
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Virtual)
+                })
+                .await;
+            } else if bot.desktop_mode == "host" && crate::virtual_desktop::active_virtual_display().is_some() {
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Host)
+                })
+                .await;
+            }
+        }
+
+        // Resolve and deliver pinned Bot skills + `$skill` + auto-matched skills into scratch.
+        let mut active_skill_names: Vec<String> = bot.skills.clone();
+        for s in crate::skills::asked_for(&task) {
+            if !active_skill_names.contains(&s) {
+                active_skill_names.push(s);
+            }
+        }
+        for s in crate::skills::auto_match_prompt(&project, &task) {
+            if !active_skill_names.contains(&s) {
+                active_skill_names.push(s);
+            }
+        }
+        let skill_store = crate::skills::Store::new(crate::skills::default_root(), Arc::new(crate::skills::Web));
+        let delivered_skills = if active_skill_names.is_empty() {
+            Vec::new()
+        } else {
+            skill_store.deliver(&active_skill_names, &scratch)
+        };
+        let mut skills_catalog = crate::skills::prompt_catalog(&project);
+        if !delivered_skills.is_empty() {
+            skills_catalog.push_str("\n\nDELIVERED BOT SKILLS (copied into `.taskmaster/skills/` — read their `SKILL.md` cleanly if applicable):\n");
+            for (sname, sdesc) in &delivered_skills {
+                skills_catalog.push_str(&format!("- `{sname}`: {sdesc} (`{}/.taskmaster/skills/{sname}/SKILL.md`)\n", scratch.display()));
+            }
+        }
+
+        // Resolve custom user MCP servers configured in `.taskmaster/mcp_servers.json` filtered by `bot.custom_mcps`.
+        let vault = crate::secrets::OsKeychain::new(crate::secrets::OsKeychain::default_path());
+        let user_mcp_servers: Vec<tm_harness::UserMcpSpec> = if bot.custom_mcps.is_empty() {
+            Vec::new()
+        } else {
+            let allow_all = bot.custom_mcps.iter().any(|s| s == "*");
+            crate::mcp_user::resolved_servers_for_role(&project, &vault, "worker")
+                .into_iter()
+                .filter(|srv| allow_all || bot.custom_mcps.iter().any(|s| s.eq_ignore_ascii_case(&srv.name)))
+                .collect()
+        };
 
         let schedule_tools = crate::scheduler::ScheduleTools::for_computer(
             Arc::clone(self),
@@ -1201,14 +1432,11 @@ impl ComputerTeamManager {
         if bot.has_capability("routines") {
             extensions.push(schedule_tools);
         }
-        if bot.has_capability("team") {
-            extensions.push(team_tools);
-        }
+        // Always include team_tools (`render_ui_preview`, `request_secret`, `request_human_intervention` work on every bot;
+        // `spawn_agent`/`spawn_agents`/`handoff_to_bot`/`compare_models` expose only when `allow_team` is true).
+        extensions.push(team_tools);
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
-        }
-        if extensions.is_empty() {
-            extensions.push(crate::user_memory::UserMemoryTools::global());
         }
         mcp.extend(Arc::new(crate::code::Extensions(extensions)));
 
@@ -1337,7 +1565,7 @@ impl ComputerTeamManager {
             ""
         };
         let max_specs = comp_settings.max_specialists;
-        let skills_catalog = crate::skills::prompt_catalog(&project);
+        let skills_catalog = skills_catalog;
         let user_memory_block = if bot.has_capability("memory") {
             crate::user_memory::UserMemoryStore::global().render_prompt_block(16)
         } else {
@@ -1389,9 +1617,16 @@ impl ComputerTeamManager {
             ""
         };
         let team_tool_doc = if bot.has_capability("team") {
-            format!("             - **Delegation (`spawn_agent`, `spawn_agents`)**: parallel independent subtasks (up to {max_specs}).\n")
+            format!("             - **Bot Crew & Comparison (`spawn_agent`, `spawn_agents`, `handoff_to_bot`, `compare_models`)**: delegate subtasks (up to {max_specs}), ask another saved custom bot for specialist input, or compare models side-by-side.\n")
         } else {
             String::new()
+        };
+        let canvas_secret_doc = "             - **Muse Canvas & Safe Secrets (`render_ui_preview`, `request_secret`, `request_human_intervention`)**: use `render_ui_preview(title, html, height?)` to render interactive HTML/SVG/chart/UI previews live in the side **Muse Canvas** drawer; use `request_secret(name, label, reason)` if an API key/credential is missing so it saves straight to OS Keychain.\n";
+        let custom_mcp_doc = if user_mcp_servers.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<&str> = user_mcp_servers.iter().map(|s| s.name.as_str()).collect();
+            format!("             - **Custom User MCP Servers Enabled**: [{}]\n", names.join(", "))
         };
         let desktop_gui_doc = if computer_desktop_enabled {
             "             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
@@ -1419,7 +1654,7 @@ impl ComputerTeamManager {
         let brief = format!(
             "{bot_header}\
              Available tools:\n\
-             {docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{desktop_gui_doc}\n\
+             {docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
              Cross-harness & response rules:\n\
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly (`computer_act`, `doc_create_pptx`, `browser_batch`) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` for `taskmaster` (or the tool family) and pass parameters directly in `tool_input`.\n\
              2. ZERO LEAKED MONOLOGUE OR THINKING: Never emit scratchpad planning, `<think>`/`<thought>` tags, or narration like \"I will check...\" in text chunks before or between tool calls. Output ONLY the clean final response to the user.\n\
@@ -1432,6 +1667,18 @@ impl ComputerTeamManager {
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
+        let custom_mcp_prefixes: Vec<String> = user_mcp_servers
+            .iter()
+            .flat_map(|srv| {
+                let n = &srv.name;
+                [
+                    format!("{n}__"),
+                    format!("{n}_"),
+                    format!("mcp__{n}__"),
+                    format!("mcp_{n}_"),
+                ]
+            })
+            .collect();
         let run_once = |chosen_model: Option<String>| {
             let brief_c = brief.clone();
             let scratch_c = scratch.clone();
@@ -1445,6 +1692,8 @@ impl ComputerTeamManager {
             let live_stream = Arc::clone(&live);
             let harness_id_stream = harness_c.id().to_string();
             let host_overlay_ctx = allow_host_overlay.then(|| (Arc::clone(self), session_id.to_string()));
+            let user_mcp_c = user_mcp_servers.clone();
+            let custom_prefixes_c = custom_mcp_prefixes.clone();
             async move {
                 let worker_task = WorkerTask {
                     brief: brief_c,
@@ -1465,10 +1714,12 @@ impl ComputerTeamManager {
                     native_search: has_web_cap && harness_c.has_native_search(),
                     hold: None,
                     output_schema: None,
-                    user_mcp_servers: Vec::new(),
+                    user_mcp_servers: user_mcp_c,
                 };
 
-                let mut wgate = WorktreeGate::new(&scratch_c, computer_gate_prefixes())
+                let mut prefixes = computer_gate_prefixes();
+                prefixes.extend(custom_prefixes_c);
+                let mut wgate = WorktreeGate::new(&scratch_c, prefixes)
                     .read_only()
                     .with_computer_browser();
                 if has_web_cap && harness_c.has_native_search() {
@@ -1673,6 +1924,13 @@ impl ComputerTeamManager {
         if let Some((ptask, pver, psteps)) = learned {
             crate::computer_logs::learn_playbook_from_session(&ptask, pver, &psteps);
         }
+        // Broadcast final completion status & clear stream_text cursor cleanly.
+        if let Some(snap) = self.get(session_id) {
+            let mut ev = ComputerStreamEvent::of(session_id, "done");
+            ev.status = Some(snap.status.clone());
+            ev.text = Some(snap.final_reply.clone());
+            self.emit_stream(ev);
+        }
         // Emit structured session log summary to the Computer Use logs collector.
         if let Some(snap) = self.get(session_id) {
             let tr = log_tracker.lock().unwrap();
@@ -1719,6 +1977,8 @@ struct TeamTools {
     max_specialists: usize,
     timeout_secs: u64,
     stall_secs: u64,
+    allow_team: bool,
+    project: PathBuf,
 }
 
 impl TeamTools {
@@ -1789,6 +2049,18 @@ impl TeamTools {
              Assigned task:\n{task_brief}"
         );
 
+        let vault = crate::secrets::OsKeychain::new(crate::secrets::OsKeychain::default_path());
+        let worker_user_mcp = crate::mcp_user::resolved_servers_for_role(&self.project, &vault, "worker");
+        let mut prefixes = computer_gate_prefixes();
+        for srv in &worker_user_mcp {
+            let n = &srv.name;
+            prefixes.extend([
+                format!("{n}__"),
+                format!("{n}_"),
+                format!("mcp__{n}__"),
+                format!("mcp_{n}_"),
+            ]);
+        }
         let worker_task = WorkerTask {
             brief,
             cwd: self.cwd.clone(),
@@ -1808,10 +2080,10 @@ impl TeamTools {
             native_search: harness.has_native_search(),
             hold: None,
             output_schema: None,
-            user_mcp_servers: Vec::new(),
+            user_mcp_servers: worker_user_mcp,
         };
 
-        let mut wgate = WorktreeGate::new(&self.cwd, computer_gate_prefixes())
+        let mut wgate = WorktreeGate::new(&self.cwd, prefixes)
             .read_only()
             .with_computer_browser();
         if harness.has_native_search() {
@@ -1942,45 +2214,109 @@ impl Extension for TeamTools {
         }
         out.extend([
             json!({
-                "name": "spawn_agent",
-                "description": "Spawn one specialist agent to perform a focused task on the user's computer or the web and report back to the Main Agent.",
+                "name": "render_ui_preview",
+                "description": "Render an interactive HTML/SVG/chart preview live in the user's Muse Canvas drawer (great for interactive charts, diagrams, dashboards, or live UI prototypes).",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["name", "role", "task"],
+                    "required": ["title", "html"],
                     "properties": {
-                        "name": { "type": "string", "description": "Short display name, e.g. 'Browser Agent' or 'Desktop Agent'" },
-                        "role": { "type": "string", "description": "Specialist role, e.g. 'browser', 'desktop', 'research', 'verifier'" },
-                        "task": { "type": "string", "description": "Self-contained instructions for this specialist" },
-                        "harness": { "type": "string", "description": "Optional provider id" },
-                        "model": { "type": "string", "description": "Optional model id" }
+                        "title": { "type": "string", "description": "Short title for the Muse Canvas card" },
+                        "html": { "type": "string", "description": "Self-contained HTML fragment or document (scripts allowed inside sandboxed iframe, <= 256KB)" },
+                        "height": { "type": "integer", "description": "Preferred frame height in px (160-1400, default 480)" }
                     }
                 }
             }),
             json!({
-                "name": "spawn_agents",
-                "description": "Spawn multiple specialist agents in parallel — each doing one focused job and reporting back to the Main Agent.",
+                "name": "request_secret",
+                "description": "Request a sensitive API key or password cleanly from the user via OS Keychain prompt so the raw secret never leaks into chat logs.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["agents"],
+                    "required": ["name", "label", "reason"],
                     "properties": {
-                        "agents": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "required": ["name", "role", "task"],
-                                "properties": {
-                                    "name": { "type": "string" },
-                                    "role": { "type": "string" },
-                                    "task": { "type": "string" },
-                                    "harness": { "type": "string" },
-                                    "model": { "type": "string" }
-                                }
-                            }
-                        }
+                        "name": { "type": "string", "description": "Keychain secret identifier, e.g. OPENAI_API_KEY or GITHUB_TOKEN" },
+                        "label": { "type": "string", "description": "Human-friendly field label" },
+                        "reason": { "type": "string", "description": "Short explanation of why the secret is needed" }
                     }
                 }
             }),
         ]);
+        if self.allow_team {
+            out.extend([
+                json!({
+                    "name": "spawn_agent",
+                    "description": "Spawn one specialist agent to perform a focused task on the user's computer or the web and report back to the Main Agent.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["name", "role", "task"],
+                        "properties": {
+                            "name": { "type": "string", "description": "Short display name, e.g. 'Browser Agent' or 'Desktop Agent'" },
+                            "role": { "type": "string", "description": "Specialist role, e.g. 'browser', 'desktop', 'research', 'verifier'" },
+                            "task": { "type": "string", "description": "Self-contained instructions for this specialist" },
+                            "harness": { "type": "string", "description": "Optional provider id" },
+                            "model": { "type": "string", "description": "Optional model id" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "spawn_agents",
+                    "description": "Spawn multiple specialist agents in parallel — each doing one focused job and reporting back to the Main Agent.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["agents"],
+                        "properties": {
+                            "agents": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["name", "role", "task"],
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "role": { "type": "string" },
+                                        "task": { "type": "string" },
+                                        "harness": { "type": "string" },
+                                        "model": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "handoff_to_bot",
+                    "description": "Ask another saved custom Bot from the Bot Store to answer or perform a focused subtask using its persona & specialty.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["bot", "task"],
+                        "properties": {
+                            "bot": { "type": "string", "description": "Bot id or exact display name" },
+                            "task": { "type": "string", "description": "Focused task or question for that bot" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "compare_models",
+                    "description": "Run the same prompt across 2-3 harnesses/models in parallel (Best-of-N) and compare their answers & cost side-by-side.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["task", "entrants"],
+                        "properties": {
+                            "task": { "type": "string", "description": "Prompt to compare" },
+                            "entrants": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["harness"],
+                                    "properties": {
+                                        "harness": { "type": "string" },
+                                        "model": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }),
+            ]);
+        }
         out
     }
 
@@ -2054,7 +2390,55 @@ impl Extension for TeamTools {
             return None;
         }
         match stripped {
-            "spawn_agent" => {
+            "render_ui_preview" => {
+                let Some(html) = args.get("html").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`html` is required"));
+                };
+                if html.len() > 256 * 1024 {
+                    return Some(mcp_err("`html` exceeds 256 KB limit"));
+                }
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Muse Canvas");
+                let height = args.get("height").and_then(Value::as_u64).unwrap_or(480).clamp(160, 1400);
+                let card = self
+                    .manager
+                    .attach_ui_preview(&self.session_id, title.to_string(), html.to_string(), height);
+                Some(mcp_ok(
+                    &json!({ "rendered": true, "id": card.id, "title": card.title, "height": card.height })
+                        .to_string(),
+                ))
+            }
+            "request_secret" => {
+                let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`name` is required (e.g. STRIPE_API_KEY)"));
+                };
+                let label = args.get("label").and_then(Value::as_str).unwrap_or(name).trim();
+                let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Required by bot").trim();
+                let decision = self
+                    .manager
+                    .wait_for_human(
+                        &self.session_id,
+                        "main",
+                        HumanHandoffPrompt {
+                            agent_name: "Keychain Vault".into(),
+                            category: "secret".into(),
+                            reason: name.to_string(),
+                            instructions: format!("{label}: {reason} (Saved safely to OS Keychain, never logged.)"),
+                            options: Vec::new(),
+                        },
+                    )
+                    .await;
+                if decision.resume {
+                    Some(mcp_ok(&json!({ "stored": true, "secret_name": name }).to_string()))
+                } else {
+                    Some(mcp_err("User cancelled secret entry."))
+                }
+            }
+            "spawn_agent" if self.allow_team => {
                 let agent_name = args.get("name").and_then(Value::as_str).unwrap_or("Specialist").trim().to_string();
                 let role = args.get("role").and_then(Value::as_str).unwrap_or("specialist").trim().to_string();
                 let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2077,7 +2461,7 @@ impl Extension for TeamTools {
                     .to_string(),
                 ))
             }
-            "spawn_agents" => {
+            "spawn_agents" if self.allow_team => {
                 let Some(items) = args.get("agents").and_then(Value::as_array) else {
                     return Some(mcp_err("`agents` array is required"));
                 };
@@ -2111,6 +2495,59 @@ impl Extension for TeamTools {
                     })
                     .to_string(),
                 ))
+            }
+            "handoff_to_bot" if self.allow_team => {
+                let Some(target) = args.get("bot").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`bot` id or name is required"));
+                };
+                let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`task` is required"));
+                };
+                let all = crate::bots::BotStore::global().list();
+                let Some(picked) = all
+                    .into_iter()
+                    .find(|b| b.id.eq_ignore_ascii_case(target) || b.name.eq_ignore_ascii_case(target))
+                else {
+                    return Some(mcp_err(&format!("No saved bot matched `{target}`")));
+                };
+                let h_opt = (!picked.harness.is_empty()).then_some(picked.harness.as_str());
+                let m_opt = (!picked.model.is_empty()).then_some(picked.model.as_str());
+                let persona_task = format!("{}\n\nAssigned request:\n{task_brief}", picked.prompt_persona_block());
+                let res = self
+                    .run_one_specialist(picked.name, picked.tagline, persona_task, h_opt, m_opt)
+                    .await;
+                Some(mcp_ok(&json!({ "handoff_report": res }).to_string()))
+            }
+            "compare_models" if self.allow_team => {
+                let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`task` is required"));
+                };
+                let Some(entrants) = args.get("entrants").and_then(Value::as_array) else {
+                    return Some(mcp_err("`entrants` array is required"));
+                };
+                let mut set = tokio::task::JoinSet::new();
+                for (i, item) in entrants.iter().take(3).enumerate() {
+                    let Some(h) = item.get("harness").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let m = item.get("model").and_then(Value::as_str).map(str::to_string);
+                    let tools = self.clone();
+                    let label = format!("Candidate {} ({h})", i + 1);
+                    let h_owned = h.to_string();
+                    let t_owned = task_brief.to_string();
+                    set.spawn(async move {
+                        tools
+                            .run_one_specialist(label, "compare".into(), t_owned, Some(&h_owned), m.as_deref())
+                            .await
+                    });
+                }
+                let mut results = Vec::new();
+                while let Some(res) = set.join_next().await {
+                    if let Ok(val) = res {
+                        results.push(val);
+                    }
+                }
+                Some(mcp_ok(&json!({ "comparisons": results }).to_string()))
             }
             _ => None,
         }
@@ -3233,9 +3670,14 @@ fn spawn_agent_event_collector(
                     if saw_tool_since_text {
                         // Drop pre-tool internal monologue / scratchpad chatter once post-tool reply starts.
                         text.clear();
+                        mgr_stream.reset_stream_text(&sid_stream);
                         saw_tool_since_text = false;
                     }
                     text.push_str(&chunk);
+                    mgr_stream.append_stream_text(&sid_stream, &chunk);
+                }
+                HarnessEvent::Thought { text: chunk } => {
+                    mgr_stream.append_stream_thought(&sid_stream, &chunk);
                 }
                 HarnessEvent::ToolCall { id, name, input } => {
                     if !text.is_empty() {
@@ -3331,12 +3773,20 @@ fn result_looks_failed(out: &str) -> bool {
 }
 
 /// Resolve the default Computer Team harness from dedicated Computer Settings first,
-/// falling back to coding role settings when unset.
+/// supporting `"auto"` scorecard routing and falling back to coding role settings when unset.
 pub fn resolve_default_harness(project: &std::path::Path, preferred: Option<&str>) -> String {
-    if let Some(p) = preferred.map(str::trim).filter(|s| !s.is_empty())
-        && tm_harness::harness(p).is_ok()
-    {
-        return p.to_string();
+    if let Some(p) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if p.eq_ignore_ascii_case("auto") {
+            let rec = Records::files(project);
+            if let Ok(Some(picked)) =
+                rec.auto_route_excluding(crate::store::SCORECARD_RUNS, None, None, &Default::default())
+                && tm_harness::harness(&picked.harness).is_ok()
+            {
+                return picked.harness;
+            }
+        } else if tm_harness::harness(p).is_ok() {
+            return p.to_string();
+        }
     }
     let comp = load_computer_settings();
     if !comp.default_harness.is_empty() && tm_harness::harness(&comp.default_harness).is_ok() {
@@ -3354,13 +3804,13 @@ pub fn resolve_default_harness(project: &std::path::Path, preferred: Option<&str
     }
 }
 
-/// Resolve the preferred model for Computer Team (used when request omits `model`).
+/// Resolve the preferred model for Computer Team (used when request omits `model`, or picks top scored when `"auto"`).
 pub fn resolve_default_model(preferred: Option<&str>) -> Option<String> {
-    if let Some(m) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(m) = preferred.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) {
         return Some(m.to_string());
     }
     let comp = load_computer_settings();
-    (!comp.default_model.is_empty()).then_some(comp.default_model)
+    (!comp.default_model.is_empty() && !comp.default_model.eq_ignore_ascii_case("auto")).then_some(comp.default_model)
 }
 
 #[cfg(test)]
@@ -3653,6 +4103,8 @@ mod tests {
             max_specialists: 4,
             timeout_secs: 600,
             stall_secs: 75,
+            allow_team: true,
+            project: dir.clone(),
         });
         let exts: Vec<Arc<dyn Extension>> = vec![
             WebTools::new(dir.clone(), Default::default(), "", live.clone(), records.clone()),
@@ -3808,6 +4260,9 @@ mod tests {
                 verification: None,
                 attachments: Vec::new(),
                 artifacts: Vec::new(),
+                ui_previews: Vec::new(),
+                stream_text: String::new(),
+                stream_thought: String::new(),
                 chain_depth: 0,
                 input_tokens: 0,
                 output_tokens: 0,
@@ -3827,5 +4282,64 @@ mod tests {
         assert_eq!(cleared, 1);
         assert!(mgr.build_history_context("bot-alpha", None, "s3").is_empty());
         assert!(mgr.build_history_context("bot-beta", None, "s4").contains("Join call"));
+    }
+
+    #[test]
+    fn ui_preview_and_stream_events_broadcast_live() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        {
+            let mut sessions = mgr.sessions.lock().unwrap();
+            sessions.insert(
+                "s-live".into(),
+                ComputerSession {
+                    id: "s-live".into(),
+                    bot_id: "taskmaster-pa".into(),
+                    bot_name: "Taskmaster".into(),
+                    bot_avatar: "/icon.png".into(),
+                    task: "Show chart".into(),
+                    harness: "grok-build".into(),
+                    model: None,
+                    status: "running".into(),
+                    created_at: 100,
+                    parent_session_id: None,
+                    agents: Vec::new(),
+                    steps: Vec::new(),
+                    handoff: None,
+                    latest_screen: None,
+                    final_reply: String::new(),
+                    error: None,
+                    limit: None,
+                    verification: None,
+                    attachments: Vec::new(),
+                    artifacts: Vec::new(),
+                    ui_previews: Vec::new(),
+                    stream_text: String::new(),
+                    stream_thought: String::new(),
+                    chain_depth: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    cost_usd: None,
+                },
+            );
+        }
+        let mut rx = mgr.subscribe_stream();
+        mgr.append_stream_text("s-live", "Hello ");
+        mgr.attach_ui_preview("s-live", "KPI Card".into(), "<div>42</div>".into(), 320);
+
+        let (sid1, ev1) = rx.try_recv().unwrap();
+        assert_eq!(sid1, "s-live");
+        assert_eq!(ev1.kind, "text_delta");
+        assert_eq!(ev1.text.as_deref(), Some("Hello "));
+
+        let (sid2, ev2) = rx.try_recv().unwrap();
+        assert_eq!(sid2, "s-live");
+        assert_eq!(ev2.kind, "ui_preview");
+        assert_eq!(ev2.preview.as_ref().map(|p| p.title.as_str()), Some("KPI Card"));
+
+        let snap = mgr.get("s-live").unwrap();
+        assert_eq!(snap.stream_text, "Hello ");
+        assert_eq!(snap.ui_previews.len(), 1);
     }
 }

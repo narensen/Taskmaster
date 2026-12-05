@@ -33,12 +33,14 @@ const MAX_URL_BODY_CHARS: usize = 3_200;
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct RsiDraftRequest {
-    /// Error category: `"run"`, `"review"`, `"cli"`, or `"manual"`.
+    /// Error category: `"run"`, `"review"`, `"computer"`, `"cli"`, or `"manual"`.
     pub kind: Option<String>,
     /// Failing run ID, if any.
     pub run: Option<String>,
     /// Failing review job ID, if any.
     pub review: Option<String>,
+    /// Failing Computer / bot session ID, if any.
+    pub session: Option<String>,
     /// Optional suggested title override.
     pub title: Option<String>,
     /// Error text from the UI, CLI, or daemon.
@@ -315,6 +317,40 @@ pub fn build_draft(project: Option<&Path>, req: &RsiDraftRequest) -> RsiDraft {
                 }
             }
         }
+        let target_session = req.session.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if target_session.is_some() || req.kind.as_deref() == Some("computer") {
+            let report = crate::computer_logs::query(3, target_session, target_session.is_none(), None);
+            if let Some(trace) = report.sessions.first() {
+                let s = &trace.session;
+                context_lines.push(format!("- **Computer Session:** `{}` (`{}`)", s.session_id, s.status));
+                context_lines.push(format!("- **Mode / Harness:** `{}` / `{}`", s.mode, s.harness));
+                providers_summary.get_or_insert_with(|| match s.model.as_deref() {
+                    Some(m) => format!("computer={}:{m}", s.harness),
+                    None => format!("computer={}", s.harness),
+                });
+                if summary_error.is_none()
+                    && let Some(err) = s.error.as_deref().filter(|e| !e.trim().is_empty())
+                {
+                    summary_error = Some(err.to_string());
+                }
+                if !s.issues.is_empty() {
+                    context_lines.push(format!("- **Session Issues:** {}", s.issues.join(", ")));
+                }
+                let err_steps: Vec<String> = trace
+                    .steps
+                    .iter()
+                    .filter(|st| !st.ok || st.issue_tag.is_some())
+                    .take(5)
+                    .map(|st| {
+                        let tag = st.issue_tag.as_deref().unwrap_or("err");
+                        format!("{}({}) [{}]: {}", st.tool, st.action, tag, sanitize(&st.result_preview, &extra_refs))
+                    })
+                    .collect();
+                if !err_steps.is_empty() {
+                    context_lines.push(format!("- **Recent Step Diagnostics:**\n  - {}", err_steps.join("\n  - ")));
+                }
+            }
+        }
     }
 
     if providers_summary.is_none() {
@@ -332,9 +368,11 @@ pub fn build_draft(project: Option<&Path>, req: &RsiDraftRequest) -> RsiDraft {
 
     let kind_label = match req.kind.as_deref() {
         Some("review") => "Code review error",
+        Some("computer") => "Computer bot session error",
         Some("cli") => "CLI error",
         Some("manual") => "Bug report",
         _ if req.review.is_some() => "Code review error",
+        _ if req.session.is_some() => "Computer bot session error",
         _ => "Agent / run error",
     };
 

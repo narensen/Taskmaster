@@ -209,6 +209,14 @@ pub fn avatar_presets() -> Vec<AvatarPreset> {
             style: "3D star halo".into(),
             default_colors: BotColors::new("#F9A8D4", "#FDE68A", "#FACC15", "#FFFBEB", "#161016", "glossy"),
         },
+        AvatarPreset {
+            id: "dots-orb".into(),
+            model_3d: "orb".into(),
+            label: "Dots Orb".into(),
+            path: "/bots/spark-bot.png".into(),
+            style: "3D voice orb & kinetic dots".into(),
+            default_colors: BotColors::new("#60A5FA", "#A78BFA", "#38BDF8", "#FFFFFF", "#0A0C12", "glossy"),
+        },
     ]
 }
 
@@ -219,7 +227,8 @@ fn default_model_3d() -> String {
 pub fn normalize_model_3d(raw: Option<&str>, avatar_hint: &str) -> String {
     if let Some(m) = raw.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         return match m.as_str() {
-            "chad" | "milo" | "pip" | "bolt" | "nova" | "hex" | "rex" | "lumi" => m,
+            "chad" | "milo" | "pip" | "bolt" | "nova" | "hex" | "rex" | "lumi" | "orb" => m,
+            "dots" | "voice" => "orb".into(),
             _ => "lumi".into(),
         };
     }
@@ -238,6 +247,8 @@ pub fn normalize_model_3d(raw: Option<&str>, avatar_hint: &str) -> String {
         "hex".into()
     } else if low.contains("ops") {
         "rex".into()
+    } else if low.contains("orb") || low.contains("dots") {
+        "orb".into()
     } else {
         "lumi".into()
     }
@@ -323,6 +334,14 @@ pub struct Bot {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub starters: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub custom_mcps: Vec<String>,
+    #[serde(default)]
+    pub voice: String,
+    #[serde(default)]
+    pub auto_speak: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -368,6 +387,10 @@ pub struct BotUpsert {
     pub instructions: Option<String>,
     pub capabilities: Option<Vec<String>>,
     pub starters: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
+    pub custom_mcps: Option<Vec<String>>,
+    pub voice: Option<String>,
+    pub auto_speak: Option<bool>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -438,6 +461,24 @@ fn clean_starters(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn clean_tag_list(items: &[String], max_items: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: String = trimmed.chars().take(64).collect();
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&val)) {
+            out.push(val);
+        }
+        if out.len() >= max_items {
+            break;
+        }
+    }
+    out
+}
+
 fn slugify(name: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -474,7 +515,7 @@ pub fn builtin_bots() -> Vec<Bot> {
             model: String::new(),
             desktop_mode: String::new(),
             greeting: "What should I handle for you today?".into(),
-            instructions: "You are Taskmaster — the user's calm, high-agency Personal Assistant (PA). Speak concisely, anticipate follow-ups without bloat, save important user preferences with `memory_remember` when asked or clearly helpful, and execute tasks end-to-end across desktop apps, meetings, presentations, schedules, web research, and repositories.".into(),
+            instructions: "You are Taskmaster — the user's calm, high-agency Personal Assistant (PA). Speak concisely, anticipate follow-ups without bloat, save important user preferences with `user_memory_save` when asked or clearly helpful, and execute tasks end-to-end across desktop apps, meetings, presentations, interactive Muse canvases, schedules, web research, and repositories.".into(),
             capabilities: ALL_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
             starters: vec![
                 "Create a 6-slide executive deck on Q4 priorities and export as PPTX".into(),
@@ -482,6 +523,10 @@ pub fn builtin_bots() -> Vec<Bot> {
                 "Remember my communication style and daily morning briefing schedule".into(),
                 "Check active windows & automate my Chrome workflow cleanly".into(),
             ],
+            skills: Vec::new(),
+            custom_mcps: vec!["*".into()],
+            voice: "alloy".into(),
+            auto_speak: false,
             created_at: ts.clone(),
             updated_at: ts,
         },
@@ -678,6 +723,18 @@ impl BotStore {
             if let Some(ref starters) = patch.starters {
                 b.starters = clean_starters(starters);
             }
+            if let Some(ref skills) = patch.skills {
+                b.skills = clean_tag_list(skills, 24);
+            }
+            if let Some(ref mcps) = patch.custom_mcps {
+                b.custom_mcps = clean_tag_list(mcps, 24);
+            }
+            if let Some(ref voice) = patch.voice {
+                b.voice = voice.trim().chars().take(48).collect();
+            }
+            if let Some(auto_speak) = patch.auto_speak {
+                b.auto_speak = auto_speak;
+            }
             b.updated_at = now;
             b.clone()
         } else {
@@ -770,6 +827,25 @@ impl BotStore {
                     .as_deref()
                     .map(clean_starters)
                     .unwrap_or_default(),
+                skills: patch
+                    .skills
+                    .as_deref()
+                    .map(|s| clean_tag_list(s, 24))
+                    .unwrap_or_default(),
+                custom_mcps: patch
+                    .custom_mcps
+                    .as_deref()
+                    .map(|s| clean_tag_list(s, 24))
+                    .unwrap_or_default(),
+                voice: patch
+                    .voice
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .chars()
+                    .take(48)
+                    .collect(),
+                auto_speak: patch.auto_speak.unwrap_or(false),
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -811,6 +887,10 @@ impl BotStore {
             instructions: Some(src.instructions),
             capabilities: Some(src.capabilities),
             starters: Some(src.starters),
+            skills: Some(src.skills),
+            custom_mcps: Some(src.custom_mcps),
+            voice: Some(src.voice),
+            auto_speak: Some(src.auto_speak),
             ..Default::default()
         })
     }

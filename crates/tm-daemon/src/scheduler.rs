@@ -237,10 +237,10 @@ impl Default for ScheduledRun {
 pub struct ComputerRoutine {
     pub id: String,
     pub name: String,
-    /// `"cron"` (recurring routine) or `"once"` (future one-shot task).
+    /// `"cron"` (recurring routine), `"once"` (future one-shot task), `"webhook"` (HTTP POST trigger), or `"watch"` (filesystem mtime change).
     #[serde(default = "default_cron_kind")]
     pub kind: String,
-    /// Preset / 5-field cron for `"cron"`, or human/local schedule label for `"once"`.
+    /// Preset / 5-field cron for `"cron"`, human/local schedule label for `"once"`, or watch/webhook label.
     pub schedule: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_at_unix: Option<u64>,
@@ -250,6 +250,17 @@ pub struct ComputerRoutine {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macro_name: Option<String>,
+    /// Optional bot id to handle runs from this routine (defaults to Chad).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    /// File or directory path watched for updates when `kind == "watch"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_watch_mtime: Option<u64>,
+    /// Capability token for webhook triggers (`POST /api/computer/triggers/{token}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_token: Option<String>,
     /// `"virtual"` (isolated Xvfb), `"host"` (real laptop desktop), or `"keep"`.
     #[serde(default = "default_routine_mode")]
     pub mode: String,
@@ -299,6 +310,10 @@ impl Default for ComputerRoutine {
             run_at: None,
             prompt: String::new(),
             macro_name: None,
+            bot_id: None,
+            watch_path: None,
+            last_watch_mtime: None,
+            webhook_token: None,
             mode: default_routine_mode(),
             harness: None,
             model: None,
@@ -705,6 +720,30 @@ fn refresh_sched_next_run(item: &mut ScheduledRun, now: &WallClock) {
     }
 }
 
+fn path_mtime_secs(target: &str) -> Option<u64> {
+    let p = Path::new(target);
+    let meta = std::fs::metadata(p).ok()?;
+    let to_secs = |m: std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    };
+    let mut best = to_secs(meta);
+    if p.is_dir()
+        && let Ok(entries) = std::fs::read_dir(p)
+    {
+        for entry in entries.flatten().take(64) {
+            if let Ok(em) = entry.metadata()
+                && let Some(ts) = to_secs(em)
+            {
+                best = Some(best.map_or(ts, |b| b.max(ts)));
+            }
+        }
+    }
+    best
+}
+
 fn refresh_routine_next_run(r: &mut ComputerRoutine, now: &WallClock) {
     if !r.enabled {
         r.next_run_at = None;
@@ -712,6 +751,15 @@ fn refresh_routine_next_run(r: &mut ComputerRoutine, now: &WallClock) {
     }
     if r.kind == "once" {
         r.next_run_at = r.run_at.clone();
+    } else if r.kind == "webhook" {
+        r.next_run_at = Some("On webhook POST".into());
+    } else if r.kind == "watch" {
+        r.next_run_at = Some(
+            r.watch_path
+                .as_deref()
+                .map(|p| format!("Watching {p}"))
+                .unwrap_or_else(|| "On file change".into()),
+        );
     } else {
         r.next_run_at = next_cron_unix(&r.schedule, now).map(crate::time::rfc3339);
     }
@@ -984,8 +1032,47 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         item.schedule = norm;
         item.run_at_unix = None;
         item.run_at = None;
+    } else if item.kind == "webhook" {
+        if item
+            .webhook_token
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty())
+        {
+            item.webhook_token = Some(format!("wh-{}", crate::secret::random_hex(12)?));
+        }
+        if item.schedule.trim().is_empty() {
+            item.schedule = "webhook".into();
+        }
+        item.run_at_unix = None;
+        item.run_at = None;
+    } else if item.kind == "watch" {
+        let wp = item
+            .watch_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let s = item.schedule.trim();
+                (!s.is_empty()).then_some(s)
+            })
+            .context("watch routine requires `watch_path`")?
+            .to_string();
+        let expanded = if let Some(rest) = wp.strip_prefix("~/")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            PathBuf::from(home).join(rest).display().to_string()
+        } else {
+            wp
+        };
+        if item.last_watch_mtime.is_none() {
+            item.last_watch_mtime = path_mtime_secs(&expanded);
+        }
+        item.schedule = expanded.clone();
+        item.watch_path = Some(expanded);
+        item.run_at_unix = None;
+        item.run_at = None;
     } else {
-        bail!("routine `kind` must be `once` or `cron`");
+        bail!("routine `kind` must be `once`, `cron`, `webhook`, or `watch`");
     }
     if item.created_at.trim().is_empty() {
         item.created_at = crate::time::rfc3339(now.unix_secs);
@@ -1011,6 +1098,12 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         }
         if item.run_count == 0 {
             item.run_count = existing.run_count;
+        }
+        if item.webhook_token.is_none() {
+            item.webhook_token = existing.webhook_token.clone();
+        }
+        if item.last_watch_mtime.is_none() && item.watch_path == existing.watch_path {
+            item.last_watch_mtime = existing.last_watch_mtime;
         }
         *existing = item.clone();
     } else {
@@ -1152,6 +1245,22 @@ pub fn claim_due_routines_at(
         }
         let is_due = if r.kind == "once" {
             r.run_at_unix.is_some_and(|ts| now.unix_secs >= ts)
+        } else if r.kind == "webhook" {
+            false
+        } else if r.kind == "watch" {
+            if let Some(ref wp) = r.watch_path
+                && let Some(cur_mtime) = path_mtime_secs(wp)
+            {
+                let prev = r.last_watch_mtime.unwrap_or(0);
+                if cur_mtime > prev {
+                    r.last_watch_mtime = Some(cur_mtime);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         } else {
             r.last_slot_minute != Some(slot_min)
                 && matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow)
@@ -1185,6 +1294,17 @@ async fn execute_claimed_routine(
     live: Arc<Live>,
     records: Records,
     routine: ComputerRoutine,
+) -> Result<Option<String>> {
+    execute_claimed_routine_with_payload(team, project, live, records, routine, None).await
+}
+
+async fn execute_claimed_routine_with_payload(
+    team: Arc<ComputerTeamManager>,
+    project: PathBuf,
+    live: Arc<Live>,
+    records: Records,
+    routine: ComputerRoutine,
+    webhook_payload: Option<String>,
 ) -> Result<Option<String>> {
     match routine.mode.as_str() {
         "virtual" => {
@@ -1241,19 +1361,30 @@ async fn execute_claimed_routine(
         .as_deref()
         .map(|m| format!("\n- Attached macro available: call `computer_macro(action='run', name='{m}')` when helpful."))
         .unwrap_or_default();
+    let extra_note = webhook_payload
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| format!("\n- Trigger payload:\n```json\n{p}\n```"))
+        .unwrap_or_default();
     let full_prompt = format!(
         "[SCHEDULED {} · \"{}\"{}]\n\
-         - Scheduled trigger: {}{macro_note}\n\
+         - Scheduled trigger: {}{macro_note}{extra_note}\n\
          - If you are following up on an earlier session, read its prior actions and report clearly.\n\n\
          {}",
-        if routine.kind == "once" { "TASK" } else { "ROUTINE" },
+        match routine.kind.as_str() {
+            "once" => "TASK",
+            "webhook" => "WEBHOOK",
+            "watch" => "FILE WATCH",
+            _ => "ROUTINE",
+        },
         routine.name,
         if routine.created_by == "agent" { " · self-scheduled" } else { "" },
         routine.schedule,
         routine.prompt,
     );
 
-    let session = team.start_with_options(
+    let session = team.start_for_bot(
         full_prompt,
         harness_id,
         routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
@@ -1263,6 +1394,7 @@ async fn execute_claimed_routine(
         live,
         records,
         routine.chain_depth,
+        routine.bot_id.clone(),
     )?;
     let sid = session.id.clone();
     record_routine_status(&routine.id, Some(&sid), "running");
@@ -1335,6 +1467,30 @@ pub async fn trigger_computer_routine(
     records: &Records,
     id: &str,
 ) -> Result<(ComputerRoutine, Option<String>)> {
+    trigger_routine_inner(team, project, live, records, Some(id), None, None).await
+}
+
+/// Trigger an enabled `webhook` Computer routine by its capability token (`POST /api/computer/triggers/{token}`).
+pub async fn trigger_webhook_routine(
+    team: &Arc<ComputerTeamManager>,
+    project: &Path,
+    live: &Arc<Live>,
+    records: &Records,
+    token: &str,
+    payload: Option<String>,
+) -> Result<(ComputerRoutine, Option<String>)> {
+    trigger_routine_inner(team, project, live, records, None, Some(token), payload).await
+}
+
+async fn trigger_routine_inner(
+    team: &Arc<ComputerTeamManager>,
+    project: &Path,
+    live: &Arc<Live>,
+    records: &Records,
+    by_id: Option<&str>,
+    by_token: Option<&str>,
+    webhook_payload: Option<String>,
+) -> Result<(ComputerRoutine, Option<String>)> {
     let path = routines_path()?;
     let now = local_clock_now();
     let active_statuses = team.session_statuses();
@@ -1344,8 +1500,20 @@ pub async fn trigger_computer_routine(
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let Some(r) = list.iter_mut().find(|r| r.id == id) else {
-            bail!("computer routine `{id}` not found");
+        let r = if let Some(id) = by_id {
+            list.iter_mut()
+                .find(|r| r.id == id)
+                .with_context(|| format!("computer routine `{id}` not found"))?
+        } else if let Some(tok) = by_token.filter(|t| !t.trim().is_empty()) {
+            list.iter_mut()
+                .find(|r| {
+                    r.enabled
+                        && r.kind == "webhook"
+                        && r.webhook_token.as_deref() == Some(tok.trim())
+                })
+                .context("webhook trigger token not found or routine disabled")?
+        } else {
+            bail!("missing routine identifier");
         };
         if let Some(ref prev_id) = r.last_run_id
             && let Some(st) = active_statuses.get(prev_id)
@@ -1363,12 +1531,13 @@ pub async fn trigger_computer_routine(
         write_json_atomic(&path, &list)?;
         cloned
     };
-    let sid = execute_claimed_routine(
+    let sid = execute_claimed_routine_with_payload(
         Arc::clone(team),
         project.to_path_buf(),
         Arc::clone(live),
         records.clone(),
         routine.clone(),
+        webhook_payload,
     )
     .await?;
     let fresh = get_routine(&routine.id).unwrap_or(routine);
@@ -2164,6 +2333,55 @@ mod tests {
         assert_eq!(comp.tools(&main).len(), 1);
         assert_eq!(comp.tools(&main)[0]["name"], "computer_schedule");
         assert!(comp.tools(&worker).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webhook_and_watch_routines_upsert_and_detect_changes() {
+        let dir = std::env::temp_dir().join(format!("tm-sched-triggers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("computer-routines.json");
+        let watched = dir.join("inbox.txt");
+        std::fs::write(&watched, b"v1").unwrap();
+        let now = WallClock::from_unix_offset(1_760_000_000, 0, "UTC");
+
+        let wh = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Webhook Trigger".into(),
+                kind: "webhook".into(),
+                prompt: "Process webhook".into(),
+                bot_id: Some("chad".into()),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+        assert!(wh.webhook_token.as_deref().is_some_and(|t| t.starts_with("wh-")));
+
+        let watch = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Inbox Watch".into(),
+                kind: "watch".into(),
+                watch_path: Some(watched.display().to_string()),
+                prompt: "Read new inbox item".into(),
+                last_watch_mtime: Some(0),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+        assert_eq!(watch.watch_path.as_deref(), Some(watched.to_string_lossy().as_ref()));
+
+        let active = HashMap::new();
+        let due = claim_due_routines_at(&rpath, &now, &active, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, watch.id);
+        // Second poll with unchanged mtime does not refire.
+        assert!(claim_due_routines_at(&rpath, &now, &active, false).is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

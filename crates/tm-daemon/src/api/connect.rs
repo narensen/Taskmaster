@@ -459,6 +459,17 @@ fn tools() -> Value {
         { "name": "taskmaster_preview",
           "description": "Start a run's live preview (its dev server, or the project's files) and return its address.",
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run } } },
+        { "name": "taskmaster_list_bots",
+          "description": "List Taskmaster's configured AI bots (built-in Chad and custom bots) with id, name, role, harness, model, and skills.",
+          "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "taskmaster_ask_bot",
+          "description": "Send a message to one Taskmaster bot (by bot_id, defaults to 'chad'), optionally continuing session_id, and optionally wait for its reply.",
+          "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
+              "bot_id": { "type": "string", "description": "Bot id (default 'chad')" },
+              "prompt": { "type": "string" },
+              "session_id": { "type": "string", "description": "Optional prior comp-* session id to continue" },
+              "wait": { "type": "boolean", "description": "Wait until the turn completes (default true)" },
+              "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 } } } },
     ])
 }
 
@@ -675,6 +686,53 @@ async fn call_tool(app: &Arc<App>, name: &str, args: &Value) -> Result<Value, St
             let id = arg(args, "run")?.to_string();
             let view = body_of(super::desk::start_preview(State(app.clone()), UrlPath(id)).await).await?;
             Ok(json!({ "state": view["state"], "url": view["url"], "note": view["reason"] }))
+        }
+        "taskmaster_list_bots" => {
+            let bots = crate::bots::BotStore::global().list();
+            Ok(json!({ "bots": bots }))
+        }
+        "taskmaster_ask_bot" => {
+            let prompt = arg(args, "prompt")?.to_string();
+            let body_val = json!({
+                "task": prompt,
+                "bot_id": args["bot_id"].as_str(),
+                "parent_session_id": args["session_id"].as_str(),
+            });
+            let body: super::ops::StartComputerSessionBody =
+                serde_json::from_value(body_val).map_err(|err| err.to_string())?;
+            let started = body_of(super::ops::start_computer_session(State(app.clone()), Json(body)).await).await?;
+            let sid = started["session"]["id"].as_str().unwrap_or_default().to_string();
+            let wait = args["wait"].as_bool().unwrap_or(true);
+            if wait && !sid.is_empty() {
+                let limit = Duration::from_secs(args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 120));
+                let started_at = Instant::now();
+                loop {
+                    if let Some(cur) = app.computer_team.get(&sid)
+                        && cur.status != "running"
+                    {
+                        return Ok(json!({
+                            "session_id": sid,
+                            "bot_id": cur.bot_id,
+                            "bot_name": cur.bot_name,
+                            "status": cur.status,
+                            "reply": cur.final_reply,
+                            "error": cur.error,
+                            "artifacts": cur.artifacts,
+                            "ui_previews": cur.ui_previews,
+                        }));
+                    }
+                    if started_at.elapsed() >= limit {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+            Ok(json!({
+                "session_id": sid,
+                "status": started["session"]["status"],
+                "bot_id": started["session"]["bot_id"],
+                "timed_out": wait,
+            }))
         }
         other => Err(format!("no tool `{other}`")),
     }

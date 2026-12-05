@@ -32,6 +32,8 @@ Use only the `taskmaster_*` tools from the `taskmaster` MCP server.
 | `taskmaster_approve` | Approve a run's plan. Only when the person asked you to. |
 | `taskmaster_cancel` | Stop a run now. Only when the person asked you to. |
 | `taskmaster_preview` | Start a run's live preview and return its address. |
+| `taskmaster_list_bots` | List configured Taskmaster AI bots (`chad` PA and custom assistants). |
+| `taskmaster_ask_bot` | Send a prompt to a Taskmaster bot (`bot_id`), optionally continuing `session_id`, and wait for its reply. |
 
 ## How to use them
 

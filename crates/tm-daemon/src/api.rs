@@ -713,6 +713,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/macros/{name}/run", post(ops::run_computer_macro))
         .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
         .route("/api/computer/open-file", post(ops::open_computer_file))
+        .route("/api/computer/voice/speak", post(ops::computer_voice_speak))
+        .route("/api/computer/voice/transcribe", post(ops::computer_voice_transcribe))
         .route("/api/issues/parse", post(ops::parse_issue))
         .route("/api/memories", get(ops::list_user_memories).post(ops::upsert_user_memory))
         .route("/api/memories/{id}/delete", post(ops::delete_user_memory))
@@ -758,6 +760,7 @@ fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/metrics", get(ops::prometheus_metrics))
         .route("/api/runs/{id}/stream", get(run_stream))
+        .route("/api/computer/sessions/{id}/stream", get(computer_session_stream))
         .route("/api/runs/{id}/preview/proxy", get(desk::preview_proxy_root))
         .route("/api/runs/{id}/preview/proxy/", get(desk::preview_proxy_root))
         .route("/api/runs/{id}/preview/proxy/{*path}", get(desk::preview_proxy_path))
@@ -765,6 +768,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/terminals/{id}/stream", get(terms::stream))
         .route("/api/computer/docs/{id}/pages/{page}", get(ops::computer_doc_page))
         .route("/api/computer/docs/{id}/download", get(ops::download_computer_doc))
+        .route("/api/computer/triggers/{token}", post(ops::fire_computer_webhook))
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
         .route("/skill.md", get(connect::skill))
@@ -2056,6 +2060,82 @@ async fn run_stream(
         }
     });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+async fn computer_session_stream(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
+    let token = bearer(&headers).or(query.get("token").map(String::as_str));
+    if token.and_then(|token| app.auth.identify(token)).is_none() {
+        return Err(fail(StatusCode::UNAUTHORIZED, "a token is required"));
+    }
+    let initial = app
+        .computer_team
+        .get(&id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
+    let rx = app.computer_team.subscribe_stream();
+    let stream = stream::unfold(
+        (app, id, rx, Some(initial), false),
+        |(app, id, mut rx, mut initial, mut done)| async move {
+            loop {
+                if done {
+                    return None;
+                }
+                if let Some(snap) = initial.take() {
+                    let is_terminal = !matches!(snap.status.as_str(), "running" | "needs_human");
+                    let data = serde_json::to_string(&snap).unwrap_or_default();
+                    if is_terminal {
+                        done = true;
+                    }
+                    return Some((
+                        Ok(SseEvent::default().event("snapshot").data(data)),
+                        (app, id, rx, None, done),
+                    ));
+                }
+                match rx.recv().await {
+                    Ok((sid, ev)) => {
+                        if sid != id {
+                            continue;
+                        }
+                        let kind = ev.kind.clone();
+                        let data = serde_json::to_string(&ev).unwrap_or_default();
+                        if kind == "done" {
+                            if let Some(snap) = app.computer_team.get(&id) {
+                                return Some((
+                                    Ok(SseEvent::default()
+                                        .event("snapshot")
+                                        .data(serde_json::to_string(&snap).unwrap_or_default())),
+                                    (app, id, rx, None, true),
+                                ));
+                            }
+                            done = true;
+                        }
+                        return Some((
+                            Ok(SseEvent::default().event(kind).data(data)),
+                            (app, id, rx, None, done),
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(snap) = app.computer_team.get(&id) {
+                            let is_terminal = !matches!(snap.status.as_str(), "running" | "needs_human");
+                            let data = serde_json::to_string(&snap).unwrap_or_default();
+                            return Some((
+                                Ok(SseEvent::default().event("snapshot").data(data)),
+                                (app, id, rx, None, is_terminal),
+                            ));
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 #[derive(Deserialize, Default)]

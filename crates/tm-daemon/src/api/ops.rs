@@ -454,6 +454,7 @@ pub(crate) async fn start_computer_session(
             Some(bot.id),
         )
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!(session))
 }
 
@@ -541,13 +542,28 @@ pub(crate) async fn resume_computer_session(
     UrlPath(id): UrlPath<String>,
     Json(body): Json<ResumeComputerSessionBody>,
 ) -> Reply {
-    let note = body.note.and_then(|s| {
+    let raw_note = body.note.and_then(|s| {
         let t = s.trim().to_string();
         (!t.is_empty()).then_some(t)
     });
-    if !app.computer_team.resume_handoff(&id, note) {
+    let mut forwarded_note = raw_note.clone();
+    if let Some(current) = app.computer_team.get(&id)
+        && let Some(ref ho) = current.handoff
+        && ho.category == "secret"
+        && let Some(ref secret_val) = raw_note
+    {
+        use crate::secrets::SecretVault as _;
+        let vault = crate::secrets::OsKeychain::new(crate::secrets::OsKeychain::default_path());
+        vault
+            .set("taskmaster-secrets", &ho.reason, secret_val)
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot store secret: {err:#}")))?;
+        crate::secrets::register_secret(secret_val);
+        forwarded_note = Some(format!("Secret `{}` saved securely in OS Keychain.", ho.reason));
+    }
+    if !app.computer_team.resume_handoff(&id, forwarded_note) {
         return Err(fail(StatusCode::CONFLICT, "This computer session is not waiting for human intervention."));
     }
+    app.supabase.wake_sync();
     let session = app
         .computer_team
         .get(&id)
@@ -908,6 +924,9 @@ pub(super) struct ComputerRoutineBody {
     #[serde(default)]
     prompt: String,
     macro_name: Option<String>,
+    bot_id: Option<String>,
+    watch_path: Option<String>,
+    webhook_token: Option<String>,
     #[serde(default)]
     mode: String,
     harness: Option<String>,
@@ -967,6 +986,9 @@ pub(super) async fn upsert_computer_routine(
         run_at,
         prompt: body.prompt,
         macro_name: body.macro_name,
+        bot_id: body.bot_id.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
+        watch_path: body.watch_path.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
+        webhook_token: body.webhook_token.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
         mode: if body.mode.trim().is_empty() { "virtual".into() } else { body.mode },
         harness,
         model: body.model.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
@@ -1593,15 +1615,20 @@ pub(crate) async fn list_bots() -> Reply {
 }
 
 /// `POST /api/bots` — create a new custom bot or update an existing bot.
-pub(crate) async fn upsert_bot(Json(body): Json<crate::bots::BotUpsert>) -> Reply {
+pub(crate) async fn upsert_bot(
+    State(app): State<Arc<App>>,
+    Json(body): Json<crate::bots::BotUpsert>,
+) -> Reply {
     let saved = crate::bots::BotStore::global()
         .upsert(body)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": saved }))
 }
 
 /// `POST /api/bots/{id}` — update a bot by id.
 pub(crate) async fn update_bot(
+    State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Json(mut body): Json<crate::bots::BotUpsert>,
 ) -> Reply {
@@ -1609,6 +1636,7 @@ pub(crate) async fn update_bot(
     let saved = crate::bots::BotStore::global()
         .upsert(body)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": saved }))
 }
 
@@ -1620,6 +1648,7 @@ pub(crate) struct CloneBotBody {
 
 /// `POST /api/bots/{id}/clone` — clone any built-in or custom bot into a new custom bot.
 pub(crate) async fn clone_bot(
+    State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     body: Option<Json<CloneBotBody>>,
 ) -> Reply {
@@ -1627,6 +1656,7 @@ pub(crate) async fn clone_bot(
     let cloned = crate::bots::BotStore::global()
         .clone_bot(&id, name.as_deref())
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": cloned }))
 }
 
@@ -1638,6 +1668,7 @@ pub(crate) struct PinBotBody {
 
 /// `POST /api/bots/{id}/pin` — toggle or set pinned state on a bot.
 pub(crate) async fn pin_bot(
+    State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     body: Option<Json<PinBotBody>>,
 ) -> Reply {
@@ -1645,22 +1676,152 @@ pub(crate) async fn pin_bot(
     let bot = crate::bots::BotStore::global()
         .toggle_pin(&id, pinned)
         .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": bot }))
 }
 
 /// `POST /api/bots/{id}/reset` — restore a built-in bot to its factory defaults.
-pub(crate) async fn reset_bot(UrlPath(id): UrlPath<String>) -> Reply {
+pub(crate) async fn reset_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let bot = crate::bots::BotStore::global()
         .reset_builtin(&id)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!({ "ok": true, "bot": bot }))
 }
 
 /// `POST /api/bots/{id}/delete` — delete a custom bot.
-pub(crate) async fn delete_bot(UrlPath(id): UrlPath<String>) -> Reply {
+pub(crate) async fn delete_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     crate::bots::BotStore::global()
         .delete(&id)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    app.supabase.wake_sync();
     ok(json!({ "ok": true, "id": id }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct VoiceSpeakBody {
+    text: String,
+    voice: Option<String>,
+    bot_id: Option<String>,
+}
+
+/// `POST /api/computer/voice/speak` — synthesize spoken audio WAV (OpenAI TTS or espeak-ng).
+pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Response {
+    let text: String = body.text.trim().chars().take(2000).collect();
+    if text.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "`text` is required").into_response();
+    }
+    let bot_voice = body
+        .bot_id
+        .as_deref()
+        .and_then(|id| crate::bots::BotStore::global().get(id))
+        .map(|b| b.voice)
+        .filter(|v| !v.trim().is_empty());
+    let voice = body
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .or(bot_voice);
+
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, &'static str)> {
+        let wav = std::env::temp_dir().join(format!(
+            "tm-voice-{}.wav",
+            crate::secret::random_hex(4).unwrap_or_else(|_| "tts".into())
+        ));
+        let engine = crate::meet::synthesize_speech_wav(&text, voice.as_deref(), &wav)?;
+        let bytes = std::fs::read(&wav)?;
+        let _ = std::fs::remove_file(&wav);
+        Ok((bytes, engine))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((bytes, engine))) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "audio/wav".to_string()),
+                (header::HeaderName::from_static("x-tm-tts-engine"), engine.to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => fail(StatusCode::NOT_IMPLEMENTED, format!("{err:#}")).into_response(),
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")).into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct VoiceTranscribeBody {
+    audio_base64: String,
+    mime: Option<String>,
+    filename: Option<String>,
+}
+
+/// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via OpenAI Whisper or Gemini Flash.
+pub(crate) async fn computer_voice_transcribe(Json(body): Json<VoiceTranscribeBody>) -> Reply {
+    use base64::Engine as _;
+    let b64 = body.audio_base64.trim();
+    if b64.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`audio_base64` is required"));
+    }
+    let b64_clean = b64.split_once(',').map(|(_, rest)| rest).unwrap_or(b64);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_clean)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("invalid audio base64: {err}")))?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "audio exceeds 16 MiB limit"));
+    }
+    let mime = body.mime.unwrap_or_else(|| "audio/webm".into());
+    let filename = body.filename.unwrap_or_else(|| "speech.webm".into());
+
+    let text = tokio::task::spawn_blocking(move || {
+        crate::meet::transcribe_audio_bytes(&bytes, &mime, &filename)
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+
+    ok(json!({
+        "ok": true,
+        "text": text.clone().unwrap_or_default(),
+        "fallback": if text.is_some() { Value::Null } else { json!("browser") },
+    }))
+}
+
+/// `POST /api/computer/triggers/{token}` — capability-token webhook that launches a saved webhook routine.
+pub(super) async fn fire_computer_webhook(
+    State(app): State<Arc<App>>,
+    UrlPath(token): UrlPath<String>,
+    body: axum::body::Bytes,
+) -> Reply {
+    if body.len() > 64 * 1024 {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "webhook payload exceeds 64 KiB"));
+    }
+    let payload_text = String::from_utf8_lossy(&body).trim().chars().take(16_000).collect::<String>();
+    let payload_opt = (!payload_text.is_empty()).then_some(payload_text);
+    let project = app.project();
+    let records = app.records();
+    let (routine, session_id) = crate::scheduler::trigger_webhook_routine(
+        &app.computer_team,
+        &project,
+        &app.live,
+        &records,
+        &token,
+        payload_opt,
+    )
+    .await
+    .map_err(|err| {
+        let msg = format!("{err:#}");
+        if msg.contains("not found") {
+            fail(StatusCode::NOT_FOUND, msg)
+        } else {
+            fail(StatusCode::CONFLICT, msg)
+        }
+    })?;
+    ok(json!({ "ok": true, "routine": routine, "session_id": session_id }))
 }
 

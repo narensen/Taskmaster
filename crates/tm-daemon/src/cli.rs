@@ -2751,6 +2751,7 @@ fn run_issue(args: IssueArgs) -> anyhow::Result<()> {
             .into()),
             run: args.run,
             review: args.review,
+            session: None,
             title: args.title,
             error: args.error,
             notes: args.notes,

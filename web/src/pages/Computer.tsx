@@ -28,7 +28,6 @@ import {
   Laptop,
   Layout,
   Maximize2,
-  MessageSquare,
   Mic,
   MicOff,
   Minimize2,
@@ -76,13 +75,13 @@ import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { DocPreviewCard } from "../components/DocPreviewCard";
 import { MuseCanvasPanel } from "../components/MuseCanvasPanel";
 import { UserMemoryPanel } from "../components/UserMemoryPanel";
-import { isDesktop, toggleOrbWindow } from "../desktop";
+import { isDesktop, toggleOrbWindow, windowControls } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
-import { useProviders, useSettings } from "../query";
-import { startingChoice, suggestLineup } from "../rolechoice";
+import { refreshProvider, useProviders, useSettings } from "../query";
+import { offeredModel, startingChoice, suggestLineup } from "../rolechoice";
 import { navigate } from "../router";
 import { Switch } from "../ui";
 
@@ -173,6 +172,8 @@ export function Computer() {
   const settings = useSettings();
   const providers = useProviders();
   const [caps, setCaps] = useState<Awaited<ReturnType<typeof api.computerStatus>> | null>(null);
+  // Computer bots drive the desktop until the person pauses it. Coding runs still use `enabled`.
+  const desktopOn = caps?.bot_desktop ?? Boolean(caps && caps.enabled);
   const [toggling, setToggling] = useState(false);
   const [switchingMode, setSwitchingMode] = useState(false);
   const [openingVirtualLogin, setOpeningVirtualLogin] = useState(false);
@@ -196,7 +197,6 @@ export function Computer() {
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
   const [handoffNote, setHandoffNote] = useState("");
   const [resuming, setResuming] = useState(false);
-  const [chatsOpen, setChatsOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<
     "screen" | "canvas" | "memory" | "routines" | "settings" | "logs"
@@ -227,6 +227,7 @@ export function Computer() {
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenSessionRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const autoMinimizedSessionRef = useRef<string | null>(null);
   const initialLoaded = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -258,12 +259,7 @@ export function Computer() {
       const dedicated = installedProviders.find((p) => p.id === compSettings.default_harness);
       if (dedicated) {
         setSelectedProvider(dedicated.id);
-        setSelectedModel(
-          compSettings.default_model ||
-            dedicated.models.find((m) => m.default)?.id ||
-            dedicated.models[0]?.id ||
-            "",
-        );
+        setSelectedModel(offeredModel(dedicated, compSettings.default_model));
         return;
       }
     }
@@ -281,12 +277,8 @@ export function Computer() {
       installedProviders[0];
     if (picked) {
       setSelectedProvider(picked.id);
-      const defModel =
-        (initial?.harness === picked.id && initial.model) ||
-        picked.models.find((m) => m.default)?.id ||
-        picked.models[0]?.id ||
-        "";
-      setSelectedModel(defModel);
+      const savedModel = initial?.harness === picked.id ? initial.model : "";
+      setSelectedModel(offeredModel(picked, savedModel));
     }
   }, [installedProviders, settings.data, selectedProvider, statusById, compSettings]);
 
@@ -294,6 +286,12 @@ export function Computer() {
     () => installedProviders.find((p) => p.id === selectedProvider) ?? null,
     [installedProviders, selectedProvider],
   );
+
+  useEffect(() => {
+    if (!activeProvider || activeProvider.models.length === 0 || !selectedModel) return;
+    if (activeProvider.models.some((model) => model.id === selectedModel)) return;
+    setSelectedModel(offeredModel(activeProvider, ""));
+  }, [activeProvider, selectedModel]);
 
   const botById = useMemo(() => {
     const map = new Map<string, Bot>();
@@ -305,6 +303,31 @@ export function Computer() {
     () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.id === "taskmaster-pa") ?? null,
     [bots, selectedBotId],
   );
+  const refreshedModels = useRef(new Set<string>());
+  useEffect(() => {
+    const pairs: [string, string][] = [];
+    if (compSettings?.default_harness && compSettings.default_model) {
+      pairs.push([compSettings.default_harness, compSettings.default_model]);
+    }
+    if (compSettings?.specialist_harness && compSettings.specialist_model) {
+      pairs.push([compSettings.specialist_harness, compSettings.specialist_model]);
+    }
+    if (activeBot?.harness && activeBot.model) pairs.push([activeBot.harness, activeBot.model]);
+    for (const [harness, model] of pairs) {
+      const key = `${harness}:${model}`;
+      if (refreshedModels.current.has(key)) continue;
+      refreshedModels.current.add(key);
+      void refreshProvider(harness).catch(() => undefined);
+    }
+  }, [
+    compSettings?.default_harness,
+    compSettings?.default_model,
+    compSettings?.specialist_harness,
+    compSettings?.specialist_model,
+    activeBot?.harness,
+    activeBot?.model,
+  ]);
+
   const activeBotHasComputer = activeBot ? activeBot.capabilities.includes("computer") : true;
   const activeBotHasBrowserOrMeet = activeBot
     ? activeBot.capabilities.includes("computer") ||
@@ -342,8 +365,7 @@ export function Computer() {
       userPicked.current = true;
       setSelectedProvider(bot.harness);
       const p = installedProviders.find((x) => x.id === bot.harness);
-      const modelId = bot.model || p?.models.find((m) => m.default)?.id || p?.models[0]?.id || "";
-      setSelectedModel(modelId);
+      setSelectedModel(offeredModel(p, bot.model));
     }
     const q = new URLSearchParams(window.location.search);
     q.set("bot", bot.id);
@@ -570,7 +592,7 @@ export function Computer() {
   // compact downscaled JPEG with md5 frame-hash skip avoids redundant redraws & glitches).
   useEffect(() => {
     const viewingScreen = fullscreen || (drawerOpen && drawerTab === "screen");
-    if (!isVirtual || !viewingScreen || !liveFeed || !caps?.enabled) return;
+    if (!isVirtual || !viewingScreen || !liveFeed || !desktopOn) return;
     let busy = false;
     const intervalMs = inSandbox ? 900 : 2000;
     const tick = () => {
@@ -593,7 +615,34 @@ export function Computer() {
     tick();
     const timer = window.setInterval(tick, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, caps?.enabled, inSandbox]);
+  }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, desktopOn, inSandbox]);
+
+  // Auto-minimize the Tauri window during Host ("My Screen") runs so Taskmaster's chat never
+  // covers desktop apps in Wayland captures, and restore it when the turn finishes or pauses.
+  useEffect(() => {
+    if (!isDesktop()) return;
+    if (
+      activeSession?.status === "running" &&
+      !isVirtual &&
+      activeBotHasComputer &&
+      desktopOn
+    ) {
+      if (autoMinimizedSessionRef.current !== activeSession.id) {
+        autoMinimizedSessionRef.current = activeSession.id;
+        void windowControls.minimize();
+      }
+      return;
+    }
+    if (
+      autoMinimizedSessionRef.current &&
+      (!activeSession ||
+        (activeSession.id === autoMinimizedSessionRef.current &&
+          activeSession.status !== "running"))
+    ) {
+      autoMinimizedSessionRef.current = null;
+      void windowControls.restore();
+    }
+  }, [activeSession?.id, activeSession?.status, isVirtual, activeBotHasComputer, desktopOn]);
 
   // Smooth auto-scroll when visible turns or latest steps grow.
   const latestStepCount = activeSession?.steps?.length ?? 0;
@@ -637,7 +686,7 @@ export function Computer() {
     setSwitchingMode(true);
     setError(null);
     try {
-      if (next === "virtual" && !caps?.enabled) {
+      if (next === "virtual" && !desktopOn) {
         await api.setComputerUse(true);
       }
       const updated = await api.setComputerMode(next);
@@ -862,6 +911,13 @@ export function Computer() {
           ? (parentOverride ?? undefined)
           : (activeSession?.id ?? existingThread?.latestId);
       const attachmentIds = attachedDocs.map((d) => d.id);
+      const targetMode =
+        !parentId &&
+        activeBotHasComputer &&
+        activeBot?.desktop_mode &&
+        (activeBot.desktop_mode === "virtual" || activeBot.desktop_mode === "host")
+          ? activeBot.desktop_mode
+          : (caps?.mode ?? "host");
       if (
         !parentId &&
         activeBotHasComputer &&
@@ -872,18 +928,34 @@ export function Computer() {
         const updated = await api.setComputerMode(activeBot.desktop_mode);
         setCaps(updated);
       }
-      const started = await api.startComputerSession({
-        task: prompt,
-        bot_id: currentBotId,
-        harness,
-        model,
-        parent_session_id: parentId,
-        attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
-      });
-      setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
-      setDraft("");
-      setAttachedDocs([]);
-      loadSessions();
+      let minimizedForHost = false;
+      if (isDesktop() && desktopOn && activeBotHasComputer && targetMode !== "virtual") {
+        minimizedForHost = true;
+        await windowControls.minimizeAsync();
+        await new Promise((r) => window.setTimeout(r, 120));
+      }
+      try {
+        const started = await api.startComputerSession({
+          task: prompt,
+          bot_id: currentBotId,
+          harness,
+          model,
+          parent_session_id: parentId,
+          attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
+        });
+        if (minimizedForHost) {
+          autoMinimizedSessionRef.current = started.id;
+        }
+        setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
+        setDraft("");
+        setAttachedDocs([]);
+        loadSessions();
+      } catch (startErr) {
+        if (minimizedForHost) {
+          void windowControls.restore();
+        }
+        throw startErr;
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1149,15 +1221,6 @@ export function Computer() {
     }
   };
 
-  const clearHistory = async () => {
-    await api.clearComputerSessions();
-    if (!inSandbox) {
-      setTurns([]);
-    }
-    loadSessions();
-    toast("Computer history cleared");
-  };
-
   const resumeHandoff = async (e?: FormEvent, replyOverride?: string) => {
     e?.preventDefault();
     if (!activeSession) return;
@@ -1165,10 +1228,19 @@ export function Computer() {
     setResuming(true);
     setError(null);
     try {
+      let minimizedForHost = false;
+      if (isDesktop() && desktopOn && activeBotHasComputer && !isVirtual) {
+        minimizedForHost = true;
+        await windowControls.minimizeAsync();
+        await new Promise((r) => window.setTimeout(r, 120));
+      }
       const next = await api.resumeComputerSession(
         activeSession.id,
         noteText || undefined,
       );
+      if (minimizedForHost) {
+        autoMinimizedSessionRef.current = next.id;
+      }
       setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
       if (replyOverride === undefined) setHandoffNote("");
       toast("Reply sent to Computer");
@@ -1392,7 +1464,7 @@ export function Computer() {
             <button
               type="button"
               className="comp-icon-btn"
-              disabled={!caps?.enabled || capturing}
+              disabled={!desktopOn || capturing}
               onClick={() => void capture(true)}
               title="Capture live desktop screen"
               aria-label="Capture live desktop screen"
@@ -1449,114 +1521,10 @@ export function Computer() {
       data-testid="computer-page"
       style={{ "--bot-glow": activeBotGlow } as React.CSSProperties}
     >
-      {/* Center Messaging Canvas (chat history opens as a header popup instead of a permanent sidebar) */}
+      {/* One chat per bot. Switch bots with the bot menu; this transcript is that bot's only conversation. */}
       <div className="comp-chat-main">
         <header className="comp-chat-head">
           <div className="row gap">
-            <Popover.Root open={chatsOpen} onOpenChange={setChatsOpen} modal={false}>
-              <Popover.Trigger asChild>
-                <button
-                  type="button"
-                  className={`comp-head-pill ${chatsOpen ? "is-open" : ""}`}
-                  aria-label="Chats"
-                  title="Conversations"
-                  data-testid="computer-chats-btn"
-                >
-                  <MessageSquare size={13} aria-hidden />
-                  <span>Chats{threads.length > 0 ? ` (${threads.length})` : ""}</span>
-                  <ChevronDown size={11} aria-hidden />
-                </button>
-              </Popover.Trigger>
-              {chatsOpen && (
-                <Popover.Portal>
-                  <Popover.Content asChild side="bottom" align="start" sideOffset={8} collisionPadding={12} sticky="always">
-                    <div className="pop comp-chats-pop" role="dialog" aria-label="Computer conversations">
-                      <div className="comp-chats-pop-head">
-                        <span className="small strong">Bot Chats (1 per bot)</span>
-                      </div>
-
-                      <div className="comp-rail-list">
-                        {threads.length === 0 ? (
-                          <div className="comp-rail-empty small muted">
-                            No bot conversations yet. Each bot keeps one continuous chat here.
-                          </div>
-                        ) : (
-                          threads.map((t) => {
-                            const isSelected = currentBotId === t.botId;
-                            return (
-                              <div
-                                key={t.rootId}
-                                className={`comp-thread-row ${isSelected ? "is-active" : ""}`}
-                              >
-                                <button
-                                  type="button"
-                                  className={`comp-thread-item ${isSelected ? "is-active" : ""}`}
-                                  onClick={() => {
-                                    setChatsOpen(false);
-                                    const b = botById.get(t.botId);
-                                    if (b) selectBot(b);
-                                    else void openThread(t);
-                                  }}
-                                >
-                                  <div className="comp-thread-head">
-                                    <BotAvatar
-                                      avatar={t.botAvatar}
-                                      model3d={botById.get(t.botId)?.model_3d}
-                                      colors={botById.get(t.botId)?.colors}
-                                      name={t.botName}
-                                      size={18}
-                                      interactive={false}
-                                      isMainPa={t.botId === "taskmaster-pa"}
-                                    />
-                                    <span className={`comp-dot comp-dot-${t.status}`} aria-hidden />
-                                    <span className="strong">{t.botName}</span>
-                                    <span className="comp-thread-title clip muted">· {t.title}</span>
-                                  </div>
-                                  <div className="comp-thread-meta">
-                                    <span className="mono">{t.harness}</span>
-                                    <span>· {t.turnIds.length} {t.turnIds.length === 1 ? "turn" : "turns"}</span>
-                                    {t.totalSteps > 0 && <span>· {t.totalSteps} steps</span>}
-                                    <span className="comp-thread-time">{formatRelativeTime(t.updatedAt)}</span>
-                                  </div>
-                                </button>
-                                <button
-                                  type="button"
-                                  className="comp-thread-del"
-                                  title={`Clear ${t.botName} chat`}
-                                  aria-label={`Clear ${t.botName} chat`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void deleteThread(t);
-                                  }}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-
-                      {sessions.length > 0 && (
-                        <div className="comp-chats-pop-foot">
-                          <button
-                            type="button"
-                            className="ghost small"
-                            onClick={() => {
-                              void clearHistory();
-                              setChatsOpen(false);
-                            }}
-                            title="Clear all bot conversations"
-                          >
-                            <Trash2 size={12} /> Clear all chats
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </Popover.Content>
-                </Popover.Portal>
-              )}
-            </Popover.Root>
             {visibleTurns.length > 0 && (
               <button
                 type="button"
@@ -1709,7 +1677,7 @@ export function Computer() {
                 </button>
               </div>
             )}
-            {activeBotHasBrowserOrMeet && (
+            {isVirtual && activeBotHasBrowserOrMeet && (
               <button
                 type="button"
                 className="comp-head-pill"
@@ -1837,12 +1805,12 @@ export function Computer() {
                 </button>
                 <div className="comp-enable-switch" title="Enable or pause Computer control">
                   <Switch
-                    on={Boolean(caps?.enabled)}
+                    on={Boolean(desktopOn)}
                     disabled={toggling || !caps}
-                    label={caps?.enabled ? "Disable computer control" : "Enable computer control"}
+                    label={desktopOn ? "Disable computer control" : "Enable computer control"}
                     onChange={(next) => void toggle(next)}
                   />
-                  <span className="comp-enable-state small">{caps?.enabled ? "On" : "Off"}</span>
+                  <span className="comp-enable-state small">{desktopOn ? "On" : "Off"}</span>
                 </div>
               </>
             ) : (
@@ -2389,7 +2357,7 @@ export function Computer() {
                   <button
                     type="button"
                     className="ghost small"
-                    disabled={!caps?.enabled || capturing}
+                    disabled={!desktopOn || capturing}
                     onClick={() => void capture(true)}
                   >
                     <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
@@ -2397,9 +2365,9 @@ export function Computer() {
                   <button
                     type="button"
                     className="ghost small"
-                    disabled={!screen && !isVirtual && !caps?.enabled}
+                    disabled={!screen && !isVirtual && !desktopOn}
                     onClick={() => {
-                      if (!screen && caps?.enabled) void capture(false);
+                      if (!screen && desktopOn) void capture(false);
                       setFullscreen(true);
                     }}
                     title="View Virtual Desktop in full screen"
@@ -2449,7 +2417,8 @@ export function Computer() {
                   if (saved.default_harness) {
                     userPicked.current = false;
                     setSelectedProvider(saved.default_harness);
-                    if (saved.default_model) setSelectedModel(saved.default_model);
+                    const provider = installedProviders.find((item) => item.id === saved.default_harness);
+                    setSelectedModel(offeredModel(provider, saved.default_model));
                   }
                 }}
               />
@@ -2487,7 +2456,7 @@ export function Computer() {
               <div className="comp-drawer-placeholder small muted">
                 {isVirtual
                   ? "Virtual computer is booted. Open Chrome below or send a message to start."
-                  : caps?.enabled
+                  : desktopOn
                     ? "Click Capture to preview your live desktop and click directly on it."
                     : "Turn Computer On above to capture the screen or send controls."}
               </div>
@@ -2502,19 +2471,19 @@ export function Computer() {
                     value={virtualTypeText}
                     onChange={(e) => setVirtualTypeText(e.target.value)}
                     placeholder="Click a field above, then type here…"
-                    disabled={!caps?.enabled}
+                    disabled={!desktopOn}
                   />
                   <button
                     type="submit"
                     className="small"
-                    disabled={!caps?.enabled || !virtualTypeText}
+                    disabled={!desktopOn || !virtualTypeText}
                   >
                     Type
                   </button>
                   <button
                     type="button"
                     className="ghost small"
-                    disabled={!caps?.enabled}
+                    disabled={!desktopOn}
                     onClick={() =>
                       void act({ action: "press", key: "Return", wait_after: 0.4, capture_after: true })
                     }
@@ -2534,7 +2503,7 @@ export function Computer() {
                     key={app.id}
                     type="button"
                     className="ghost small"
-                    disabled={!caps?.enabled}
+                    disabled={!desktopOn}
                     onClick={() =>
                       void act(
                         {
@@ -2570,7 +2539,7 @@ export function Computer() {
                     key={k.key}
                     type="button"
                     className="ghost small"
-                    disabled={!caps?.enabled}
+                    disabled={!desktopOn}
                     onClick={() =>
                       void act(
                         { action: "press", key: k.key, wait_after: 0.4, capture_after: true },
@@ -2592,9 +2561,9 @@ export function Computer() {
                   value={ytQuery}
                   onChange={(e) => setYtQuery(e.target.value)}
                   placeholder="Search YouTube…"
-                  disabled={!caps?.enabled}
+                  disabled={!desktopOn}
                 />
-                <button type="submit" className="small" disabled={!caps?.enabled || !ytQuery.trim()}>
+                <button type="submit" className="small" disabled={!desktopOn || !ytQuery.trim()}>
                   <ExternalLink size={12} />
                 </button>
               </form>
@@ -2604,9 +2573,9 @@ export function Computer() {
                   value={urlInput}
                   onChange={(e) => setUrlInput(e.target.value)}
                   placeholder="https://…"
-                  disabled={!caps?.enabled}
+                  disabled={!desktopOn}
                 />
-                <button type="submit" className="small" disabled={!caps?.enabled || !urlInput.trim()}>
+                <button type="submit" className="small" disabled={!desktopOn || !urlInput.trim()}>
                   Open
                 </button>
               </form>
@@ -2621,7 +2590,7 @@ export function Computer() {
                 <button
                   type="button"
                   className="ghost small"
-                  disabled={!caps?.enabled}
+                  disabled={!desktopOn}
                   onClick={() => void refreshWindows()}
                 >
                   <RefreshCw size={11} /> Refresh
@@ -2701,7 +2670,7 @@ export function Computer() {
               <button
                 type="button"
                 className="ghost small"
-                disabled={!caps?.enabled || capturing}
+                disabled={!desktopOn || capturing}
                 onClick={() => void capture(false)}
               >
                 <Camera size={12} /> {capturing ? "Capturing…" : "Capture"}
@@ -2771,15 +2740,15 @@ export function Computer() {
                     value={virtualTypeText}
                     onChange={(e) => setVirtualTypeText(e.target.value)}
                     placeholder="Click a field above, then type here and press Enter…"
-                    disabled={!caps?.enabled}
+                    disabled={!desktopOn}
                   />
-                  <button type="submit" className="small" disabled={!caps?.enabled || !virtualTypeText}>
+                  <button type="submit" className="small" disabled={!desktopOn || !virtualTypeText}>
                     Type
                   </button>
                   <button
                     type="button"
                     className="ghost small"
-                    disabled={!caps?.enabled}
+                    disabled={!desktopOn}
                     onClick={() => void act({ action: "press", key: "Return", wait_after: 0.4, capture_after: !liveFeed })}
                   >
                     ↵ Return

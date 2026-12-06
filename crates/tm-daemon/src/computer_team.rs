@@ -977,6 +977,21 @@ impl ComputerTeamManager {
         self.persist_history();
     }
 
+    /// Newest session for this bot. A bot has one chat, so a start with no parent continues it.
+    fn latest_session_id_for_bot(&self, bot_id: &str) -> Option<String> {
+        let target = if bot_id.trim().is_empty() {
+            crate::bots::DEFAULT_BOT_ID
+        } else {
+            bot_id.trim()
+        };
+        let order = self.order.lock().unwrap().clone();
+        let sessions = self.sessions.lock().unwrap();
+        order.iter().find_map(|id| {
+            let session = sessions.get(id)?;
+            (session.bot_id == target).then(|| id.clone())
+        })
+    }
+
     fn build_history_context(&self, bot_id: &str, parent_session_id: Option<&str>, current_id: &str) -> String {
         let order = self.order.lock().unwrap().clone();
         let sessions = self.sessions.lock().unwrap();
@@ -1136,6 +1151,9 @@ impl ComputerTeamManager {
         bot_id: Option<String>,
     ) -> Result<ComputerSession> {
         let bot = crate::bots::BotStore::global().resolve_or_default(bot_id.as_deref());
+        // One bot, one chat. Callers that omit a parent continue this bot's latest turn
+        // instead of opening another conversation beside it.
+        let parent_session_id = parent_session_id.or_else(|| self.latest_session_id_for_bot(&bot.id));
         let harness = tm_harness::harness(&harness_id)
             .with_context(|| format!("unknown provider `{harness_id}`"))?;
         let attachments: Vec<DocArtifact> = attachment_ids
@@ -1302,7 +1320,10 @@ impl ComputerTeamManager {
             live.clone(),
             records.clone(),
         );
-        let computer_desktop_enabled = bot.has_capability("computer") && settings.computer_use;
+        // A computer bot drives the desktop until the person saves computer_use: false.
+        // Coding runs still require the opt-in flag. An unset settings file must not pause the bot.
+        let computer_desktop_enabled =
+            bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
         let computer_tools = ComputerTools::new(computer_desktop_enabled, live.clone());
         let browser_cdp_tools = BrowserCdpTools::new();
         let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
@@ -1321,10 +1342,12 @@ impl ComputerTeamManager {
         } else {
             Arc::clone(&harness)
         };
-        let spec_model = if !comp_settings.specialist_model.is_empty() {
-            Some(comp_settings.specialist_model.clone())
-        } else {
+        let spec_model = if comp_settings.specialist_model.is_empty() {
             model.clone()
+        } else {
+            model_if_still_offered(None, spec_harness.id(), Some(comp_settings.specialist_model.clone()))
+                .await
+                .or_else(|| model.clone())
         };
         let team_tools = Arc::new(TeamTools {
             manager: Arc::clone(self),
@@ -1341,6 +1364,7 @@ impl ComputerTeamManager {
             timeout_secs: comp_settings.timeout_secs,
             stall_secs: comp_settings.stall_secs,
             allow_team: bot.has_capability("team"),
+            desktop: computer_desktop_enabled,
             project: project.clone(),
         });
 
@@ -1413,7 +1437,7 @@ impl ComputerTeamManager {
         if bot.has_capability("web") {
             extensions.push(web_tools);
         }
-        if bot.has_capability("computer") && settings.computer_use {
+        if computer_desktop_enabled {
             extensions.push(computer_tools);
             extensions.push(computer_access_tools);
         }
@@ -1445,7 +1469,7 @@ impl ComputerTeamManager {
             let _ = axum::serve(listener, tm_dictionary::router(served)).await;
         });
 
-        let wants_desktop_ctx = (bot.has_capability("computer") && settings.computer_use)
+        let wants_desktop_ctx = computer_desktop_enabled
             || ((bot.has_capability("browser") || bot.has_capability("meet"))
                 && crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT));
         let live_desktop_ctx = tokio::task::spawn_blocking(move || -> String {
@@ -1494,7 +1518,7 @@ impl ComputerTeamManager {
         };
         let has_virtual = crate::virtual_desktop::active_virtual_display().is_some();
         let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT);
-        let has_browser_tools = bot.has_capability("browser") || bot.has_capability("meet");
+        let has_browser_tools = (bot.has_capability("browser") || bot.has_capability("meet")) && (has_virtual || cdp_up);
         let cdp_tools_note = if has_browser_tools {
             "\
                  **NATIVE CHROME CDP DOM TOOLS ENABLED (`browser_batch`, `browser_dom`, `browser_click`, `browser_fill`, `browser_eval`, `browser_tabs`, `browser_upload`, `browser_download`, `browser_extract`)**: \
@@ -1505,7 +1529,7 @@ impl ComputerTeamManager {
         let mode_block = if computer_desktop_enabled {
             if let Some(vdisp) = crate::virtual_desktop::active_virtual_display() {
                 format!(
-                    "\n\nENVIRONMENT: Virtual Computer ({vdisp}), isolated from the user's real laptop screen. `open_url` and `switch_app` run inside this virtual display.\n{cdp_tools_note}"
+                    "\n\nENVIRONMENT: Virtual Computer ({vdisp}), an isolated 1920×1080 Linux X11 desktop separate from the user's real laptop screen. It supports BOTH Virtual Chrome AND any installed Linux desktop GUI app (`t3code` / `T3 Code`, `code` / `VS Code`, `cursor`, `ai.opencode`, `terminal`, `files`, etc. — call `computer_act(action='list_apps')` to list all installed apps, and `open_app` / `switch_app` to launch and focus them inside {vdisp}).\n{cdp_tools_note}"
                 )
             } else if cdp_up {
                 format!(
@@ -1513,9 +1537,9 @@ impl ComputerTeamManager {
                     crate::virtual_desktop::VIRTUAL_CDP_PORT
                 )
             } else {
-                "\n\nENVIRONMENT: Host Desktop mode (`computer_screen`/`computer_act` available only when desktop GUI control is explicitly needed).".to_string()
+                "\n\nENVIRONMENT: Host Desktop (My Screen) mode — use the user's ALREADY-SIGNED-IN desktop browser & apps directly via `open_url`, `switch_app`, `computer_screen`, and `computer_act`. Do NOT search for Virtual Chrome, `browser_*` CDP tools, or `open_chrome_cdp` (which launches a separate unsigned-in Chrome profile); work directly in the user's real open Chrome.".to_string()
             }
-        } else if has_browser_tools {
+        } else if bot.has_capability("browser") || bot.has_capability("meet") {
             let _ = has_virtual;
             if cdp_up {
                 format!(
@@ -1523,7 +1547,7 @@ impl ComputerTeamManager {
                     crate::virtual_desktop::VIRTUAL_CDP_PORT
                 )
             } else {
-                format!("\n\nENVIRONMENT: MCP & Browser mode. Desktop OS screen/mouse control is disabled.\n{cdp_tools_note}")
+                "\n\nENVIRONMENT: MCP mode (Desktop OS screen/mouse control is disabled; Virtual Chrome CDP is not booted).".to_string()
             }
         } else {
             String::new()
@@ -1629,14 +1653,17 @@ impl ComputerTeamManager {
             format!("             - **Custom User MCP Servers Enabled**: [{}]\n", names.join(", "))
         };
         let desktop_gui_doc = if computer_desktop_enabled {
-            "             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
+            let cdp_act = if has_virtual || cdp_up { "`open_chrome_cdp`, " } else { "" };
+            format!(
+                "             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
                • `computer_screen(region?)`: capture desktop with normalized `0–1000` grid + `Visible UI elements` coordinates.\n\
-               • `computer_act(action, ...)`: `ui_tree`, `windows`, `focus_window`, `open_chrome_cdp`, `switch_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
+               • `computer_act(action, ...)`: `list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
                • `request_human_intervention(category, reason, instructions, options?)`: pause and ask the user for clarification/confirmation/login.\n"
+            )
         } else if bot.has_capability("computer") {
-            "             - **Desktop GUI Status**: Host Computer control is currently paused (`Computer: Off` in header). Do NOT try to call `computer_screen`/`computer_act`; answer using your enabled MCP tools, and only if the user explicitly asks you to click/capture their desktop screen, tell them to toggle **Computer On** in the top bar.\n"
+            "             - **Desktop GUI Status**: Host Computer control is currently paused (`Computer: Off` in header). Do NOT try to call `computer_screen`/`computer_act`; answer using your enabled MCP tools, and only if the user explicitly asks you to click/capture their desktop screen, tell them to toggle **Computer On** in the top bar.\n".to_string()
         } else {
-            ""
+            String::new()
         };
         let docx_pptx_rule = if bot.has_capability("docs") {
             format!(
@@ -1645,18 +1672,32 @@ impl ComputerTeamManager {
         } else {
             String::new()
         };
-        let computer_rules = if computer_desktop_enabled {
-            "\n             4. GUI EXECUTION HYGIENE: Never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`; chain predictable steps into one `batch` or `browser_batch`; use `press_enter: true` or `Esc` when faster; confirm final state via trailing `dom_after: true` or `capture_after: true` before claiming completion.\n\
-             5. CLARIFY AMBIGUITIES: Call `request_human_intervention` immediately if contacts/targets are ambiguous or login/2FA/CAPTCHA blocks progress."
+        let browser_tools_live = cdp_up || has_virtual;
+        let named_tools = if browser_tools_live {
+            "`computer_act`, `doc_create_pptx`, `browser_batch`"
         } else {
-            ""
+            "`computer_act`, `doc_create_pptx`"
+        };
+        let computer_rules = if computer_desktop_enabled {
+            let chain = if browser_tools_live { "`batch` or `browser_batch`" } else { "`batch`" };
+            let own_chat = if has_virtual {
+                ""
+            } else {
+                " Taskmaster's own window is minimized during Host desktop actions. Do not click it. In Chrome/web apps without CDP, use `open_url`, `click_text`, `/` (in-page search in Gmail/apps), or `Ctrl+l` in the address bar; call `switch_app` for the target app if it is behind another window."
+            };
+            format!(
+                "\n             4. GUI EXECUTION HYGIENE: Never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`; chain predictable steps into one {chain}; use `press_enter: true` or `Esc` when faster; confirm final state via trailing `dom_after: true` or `capture_after: true` before claiming completion.{own_chat}\n\
+             5. CLARIFY AMBIGUITIES: Call `request_human_intervention` immediately if contacts/targets are ambiguous or login/2FA/CAPTCHA blocks progress."
+            )
+        } else {
+            String::new()
         };
         let brief = format!(
             "{bot_header}\
              Available tools:\n\
              {docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
              Cross-harness & response rules:\n\
-             1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly (`computer_act`, `doc_create_pptx`, `browser_batch`) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` for `taskmaster` (or the tool family) and pass parameters directly in `tool_input`.\n\
+             1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
              2. ZERO LEAKED MONOLOGUE OR THINKING: Never emit scratchpad planning, `<think>`/`<thought>` tags, or narration like \"I will check...\" in text chunks before or between tool calls. Output ONLY the clean final response to the user.\n\
              3. BE TRUTHFUL: Only report tool outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{history_block}\n\n\
              User request:\n{task}"
@@ -1665,6 +1706,20 @@ impl ComputerTeamManager {
         let turn_timeout = comp_settings.timeout_secs;
         let turn_stall = comp_settings.stall_secs;
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
+        if allow_host_overlay {
+            let mgr_cb = Arc::clone(self);
+            let id_cb = session_id.to_string();
+            crate::desktop_overlay::start(move |ev| match ev {
+                "stop" => {
+                    mgr_cb.cancel(&id_cb);
+                }
+                "done" => {
+                    mgr_cb.resume_handoff(&id_cb, Some("Completed by user".into()));
+                }
+                _ => {}
+            });
+            crate::desktop_overlay::set_next_act("Live", "Starting");
+        }
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
         let custom_mcp_prefixes: Vec<String> = user_mcp_servers
@@ -1695,7 +1750,7 @@ impl ComputerTeamManager {
             let user_mcp_c = user_mcp_servers.clone();
             let custom_prefixes_c = custom_mcp_prefixes.clone();
             async move {
-                let worker_task = WorkerTask {
+                let mut worker_task = WorkerTask {
                     brief: brief_c,
                     cwd: scratch_c.clone(),
                     model: chosen_model,
@@ -1716,6 +1771,11 @@ impl ComputerTeamManager {
                     output_schema: None,
                     user_mcp_servers: user_mcp_c,
                 };
+                // read_only keeps the scratch folder and the shell closed. The opening rules
+                // must still allow the desktop, or the model only lists that folder.
+                if computer_desktop_enabled {
+                    worker_task.allow_desktop_tools();
+                }
 
                 let mut prefixes = computer_gate_prefixes();
                 prefixes.extend(custom_prefixes_c);
@@ -1771,6 +1831,7 @@ impl ComputerTeamManager {
                     main.model = None;
                 }
             });
+            forget_saved_model(harness.id(), stale);
             let retry = run_once(None).await;
             run_res = retry.0;
             reply_text = retry.1;
@@ -1978,6 +2039,8 @@ struct TeamTools {
     timeout_secs: u64,
     stall_secs: u64,
     allow_team: bool,
+    /// When set, specialist prompts may call the desktop. The scratch folder stays read-only.
+    desktop: bool,
     project: PathBuf,
 }
 
@@ -2061,7 +2124,7 @@ impl TeamTools {
                 format!("mcp_{n}_"),
             ]);
         }
-        let worker_task = WorkerTask {
+        let mut worker_task = WorkerTask {
             brief,
             cwd: self.cwd.clone(),
             model: model.clone(),
@@ -2082,6 +2145,9 @@ impl TeamTools {
             output_schema: None,
             user_mcp_servers: worker_user_mcp,
         };
+        if self.desktop {
+            worker_task.allow_desktop_tools();
+        }
 
         let mut wgate = WorktreeGate::new(&self.cwd, prefixes)
             .read_only()
@@ -2614,7 +2680,7 @@ fn is_host_desktop_tool(name: &str, input: &Value) -> bool {
     if stripped == "computer_act" {
         let unwrapped = unwrap_tool_input(input);
         let act = unwrapped.get("action").and_then(Value::as_str).unwrap_or("");
-        return !matches!(act, "wait" | "windows" | "cursor_pos" | "clipboard_read" | "open_chrome_cdp");
+        return !matches!(act, "wait" | "windows" | "list_apps" | "cursor_pos" | "clipboard_read" | "open_chrome_cdp");
     }
     if stripped == "computer_macro" {
         let unwrapped = unwrap_tool_input(input);
@@ -2738,6 +2804,7 @@ fn format_next_act(name: &str, raw_input: &Value) -> String {
                 let app = input.get("app").and_then(Value::as_str).unwrap_or("app");
                 format!("Switch to {app}")
             }
+            "list_apps" => "List installed apps".into(),
             "open_app" => {
                 let app = input.get("app").and_then(Value::as_str).unwrap_or("app");
                 format!("Open {app}")
@@ -3662,7 +3729,7 @@ fn spawn_agent_event_collector(
     tokio::spawn(async move {
         let mut text = String::new();
         let mut saw_tool_since_text = false;
-        let mut overlay_started = false;
+        let mut overlay_started = host_overlay_ctx.is_some() && crate::desktop_overlay::is_running();
         let mut denied_tools = Vec::new();
         while let Some(ev) = rx.recv().await {
             match ev {
@@ -3671,10 +3738,17 @@ fn spawn_agent_event_collector(
                         // Drop pre-tool internal monologue / scratchpad chatter once post-tool reply starts.
                         text.clear();
                         mgr_stream.reset_stream_text(&sid_stream);
+                        if overlay_started {
+                            crate::desktop_overlay::set_stream_text("");
+                        }
                         saw_tool_since_text = false;
                     }
                     text.push_str(&chunk);
                     mgr_stream.append_stream_text(&sid_stream, &chunk);
+                    if overlay_started {
+                        let tail: String = text.chars().rev().take(360).collect::<String>().chars().rev().collect();
+                        crate::desktop_overlay::set_stream_text(&tail);
+                    }
                 }
                 HarnessEvent::Thought { text: chunk } => {
                     mgr_stream.append_stream_thought(&sid_stream, &chunk);
@@ -3801,6 +3875,113 @@ pub fn resolve_default_harness(project: &std::path::Path, preferred: Option<&str
         m.to_string()
     } else {
         "claude".to_string()
+    }
+}
+
+/// What to do with a previously chosen model id once a provider list is in hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChosenModel {
+    /// The harness still lists it, or the list could not be read.
+    Keep(String),
+    /// A non-empty list does not include it.
+    Drop(String),
+    /// Nothing was chosen. Use the provider default.
+    Unset,
+}
+
+pub(crate) fn classify_chosen_model(report: &tm_harness::ProviderReport, model: &str) -> ChosenModel {
+    let model = model.trim();
+    if model.is_empty() || model.eq_ignore_ascii_case("auto") {
+        return ChosenModel::Unset;
+    }
+    if report.models.is_empty() {
+        return ChosenModel::Keep(model.to_string());
+    }
+    if report.models.iter().any(|choice| choice.id == model) {
+        ChosenModel::Keep(model.to_string())
+    } else {
+        ChosenModel::Drop(model.to_string())
+    }
+}
+
+fn harness_matches(saved: &str, harness: &str) -> bool {
+    saved.is_empty() || saved == harness || crate::provider_cache::same_provider(saved, harness)
+}
+
+/// Clear one saved model id on the computer settings value. Returns whether a field changed.
+pub(crate) fn clear_saved_model_fields(cfg: &mut ComputerSettings, harness: &str, model: &str) -> bool {
+    let model = model.trim();
+    if model.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    if cfg.default_model == model && harness_matches(&cfg.default_harness, harness) {
+        cfg.default_model.clear();
+        changed = true;
+    }
+    if cfg.specialist_model == model && harness_matches(&cfg.specialist_harness, harness) {
+        cfg.specialist_model.clear();
+        changed = true;
+    }
+    changed
+}
+
+/// Stop reusing a model the provider rejected or no longer lists.
+/// Clears the matching computer-settings fields and any bot pinned to that id.
+pub fn forget_saved_model(harness: &str, model: &str) {
+    let mut cfg = load_computer_settings();
+    if clear_saved_model_fields(&mut cfg, harness, model) {
+        let _ = save_computer_settings(cfg);
+    }
+    crate::bots::BotStore::global().clear_model(harness, model);
+}
+
+/// Keep `model` only when this harness still lists it.
+/// `cache` reuses a list younger than a minute. Without one, the harness is asked now.
+/// A non-empty list that omits the id clears the saved copy and returns `None`.
+pub async fn model_if_still_offered(
+    cache: Option<&crate::provider_cache::ProviderCache>,
+    harness: &str,
+    model: Option<String>,
+) -> Option<String> {
+    let model = model.filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("auto"))?;
+    let list_id = crate::provider_cache::provider_id_for(harness);
+    let report = match cache {
+        Some(cache) => cache.report_for_chosen(list_id).await,
+        None => tm_harness::provider_report(list_id).await,
+    };
+    match classify_chosen_model(&report, &model) {
+        ChosenModel::Keep(id) => Some(id),
+        ChosenModel::Unset => None,
+        ChosenModel::Drop(id) => {
+            crate::log::note(&format!(
+                "computer: `{list_id}` no longer offers `{id}` — using the provider default"
+            ));
+            forget_saved_model(harness, &id);
+            None
+        }
+    }
+}
+
+/// Drop saved computer and bot models for `harness` that a current list does not contain.
+pub async fn drop_saved_if_unlisted(cache: &crate::provider_cache::ProviderCache, harness: &str) {
+    let cfg = load_computer_settings();
+    let mut ids = Vec::new();
+    if !cfg.default_model.is_empty() && harness_matches(&cfg.default_harness, harness) {
+        ids.push(cfg.default_model);
+    }
+    if !cfg.specialist_model.is_empty() && harness_matches(&cfg.specialist_harness, harness) {
+        ids.push(cfg.specialist_model);
+    }
+    for bot in crate::bots::BotStore::global().list() {
+        if !bot.model.is_empty() && harness_matches(&bot.harness, harness) {
+            ids.push(bot.model);
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    for id in ids {
+        let _ = model_if_still_offered(Some(cache), harness, Some(id)).await;
     }
 }
 
@@ -4157,6 +4338,7 @@ mod tests {
             timeout_secs: 600,
             stall_secs: 75,
             allow_team: true,
+            desktop: true,
             project: dir.clone(),
         });
         let exts: Vec<Arc<dyn Extension>> = vec![
@@ -4249,6 +4431,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn listed(models: &[&str]) -> tm_harness::ProviderReport {
+        tm_harness::ProviderReport {
+            id: "grok".into(),
+            name: "Grok".into(),
+            installed: true,
+            install: String::new(),
+            login: String::new(),
+            models: models
+                .iter()
+                .map(|id| tm_harness::ModelChoice { id: (*id).into(), name: (*id).into(), default: false })
+                .collect(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_previously_chosen_model_is_dropped_when_the_live_list_omits_it() {
+        assert_eq!(
+            classify_chosen_model(&listed(&["grok-4.7"]), "grok-4.7"),
+            ChosenModel::Keep("grok-4.7".into())
+        );
+        assert_eq!(
+            classify_chosen_model(&listed(&["grok-4.7"]), "grok-4.5"),
+            ChosenModel::Drop("grok-4.5".into())
+        );
+        assert_eq!(
+            classify_chosen_model(&listed(&[]), "grok-4.5"),
+            ChosenModel::Keep("grok-4.5".into()),
+            "an empty list is not proof the model was removed"
+        );
+        assert_eq!(classify_chosen_model(&listed(&["grok-4.7"]), "  "), ChosenModel::Unset);
+        assert_eq!(classify_chosen_model(&listed(&["grok-4.7"]), "auto"), ChosenModel::Unset);
+
+        let mut cfg = ComputerSettings {
+            default_harness: "grok".into(),
+            default_model: "grok-4.5".into(),
+            specialist_harness: "agy".into(),
+            specialist_model: "gemini-old".into(),
+            ..Default::default()
+        };
+        assert!(clear_saved_model_fields(&mut cfg, "grok-build", "grok-4.5"));
+        assert!(cfg.default_model.is_empty());
+        assert_eq!(cfg.specialist_model, "gemini-old");
+        assert!(!clear_saved_model_fields(&mut cfg, "grok", "gemini-old"));
+        assert!(clear_saved_model_fields(&mut cfg, "antigravity", "gemini-old"));
+        assert!(cfg.specialist_model.is_empty());
+    }
+
     #[test]
     fn grok_wrappers_cross_harness_names_and_next_act_labels_resolve_cleanly() {
         let wrapped = json!({
@@ -4335,6 +4565,57 @@ mod tests {
         assert_eq!(cleared, 1);
         assert!(mgr.build_history_context("bot-alpha", None, "s3").is_empty());
         assert!(mgr.build_history_context("bot-beta", None, "s4").contains("Join call"));
+    }
+
+    #[test]
+    fn one_bot_continues_its_newest_chat_and_ignores_other_bots() {
+        let mgr = ComputerTeamManager::new_ephemeral();
+        {
+            let mut sessions = mgr.sessions.lock().unwrap();
+            let mut order = mgr.order.lock().unwrap();
+            let make = |id: &str, bot_id: &str| ComputerSession {
+                id: id.into(),
+                bot_id: bot_id.into(),
+                bot_name: bot_id.into(),
+                bot_avatar: "/icon.png".into(),
+                task: id.into(),
+                harness: "grok-build".into(),
+                model: None,
+                status: "done".into(),
+                created_at: 100,
+                parent_session_id: None,
+                agents: Vec::new(),
+                steps: Vec::new(),
+                handoff: None,
+                latest_screen: None,
+                final_reply: String::new(),
+                error: None,
+                limit: None,
+                verification: None,
+                attachments: Vec::new(),
+                artifacts: Vec::new(),
+                ui_previews: Vec::new(),
+                stream_text: String::new(),
+                stream_thought: String::new(),
+                chain_depth: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                cost_usd: None,
+            };
+            sessions.insert("old".into(), make("old", "taskmaster-pa"));
+            sessions.insert("writer".into(), make("writer", "writer"));
+            sessions.insert("new".into(), make("new", "taskmaster-pa"));
+            // Newest first, matching start_for_bot's insert(0).
+            order.extend(["new".to_string(), "writer".into(), "old".into()]);
+        }
+        assert_eq!(
+            mgr.latest_session_id_for_bot("taskmaster-pa").as_deref(),
+            Some("new")
+        );
+        assert_eq!(mgr.latest_session_id_for_bot("writer").as_deref(), Some("writer"));
+        assert_eq!(mgr.latest_session_id_for_bot("missing"), None);
     }
 
     #[test]

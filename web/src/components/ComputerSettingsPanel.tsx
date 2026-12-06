@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, RefreshCw, Save } from "lucide-react";
-import { api, type ComputerSettings } from "../api";
+import { api, type ComputerSettings, type Provider } from "../api";
 import { toast } from "../overlay";
-import { useProviders } from "../query";
+import { refreshProvider, useProviders } from "../query";
 import { Switch } from "../ui";
 
 const DEFAULT_COMPUTER_SETTINGS: ComputerSettings = {
@@ -69,6 +69,30 @@ export function ComputerSettingsPanel({
 
   const mainProvider = installed.find((p) => p.id === form.default_harness) ?? null;
   const specProvider = installed.find((p) => p.id === form.specialist_harness) ?? null;
+  const refreshed = useRef(new Set<string>());
+
+  useEffect(() => {
+    const pairs: [string, string][] = [];
+    if (form.default_harness && form.default_model) pairs.push([form.default_harness, form.default_model]);
+    if (form.specialist_harness && form.specialist_model) pairs.push([form.specialist_harness, form.specialist_model]);
+    for (const [harness, model] of pairs) {
+      const key = `${harness}:${model}`;
+      if (refreshed.current.has(key)) continue;
+      refreshed.current.add(key);
+      void refreshProvider(harness).catch(() => undefined);
+    }
+  }, [form.default_harness, form.default_model, form.specialist_harness, form.specialist_model]);
+
+  useEffect(() => {
+    const drop = (provider: Provider | null, id: string) =>
+      Boolean(id && provider && provider.models.length > 0 && !provider.models.some((model) => model.id === id));
+    if (!drop(mainProvider, form.default_model) && !drop(specProvider, form.specialist_model)) return;
+    setForm((current) => ({
+      ...current,
+      default_model: drop(mainProvider, current.default_model) ? "" : current.default_model,
+      specialist_model: drop(specProvider, current.specialist_model) ? "" : current.specialist_model,
+    }));
+  }, [mainProvider, specProvider, form.default_model, form.specialist_model]);
 
   const save = async () => {
     setSaving(true);

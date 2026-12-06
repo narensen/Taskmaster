@@ -83,7 +83,7 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
   await expect(page.getByTestId("run-computer-panel")).toBeVisible();
 });
 
-test("New Run and Gallery are centered, and Computer uses a Chats popup", async ({ open, page }) => {
+test("New Run and Gallery are centered, and Computer is one chat for the open bot", async ({ open, page }) => {
   await open("/");
 
   await expect(page.getByTestId("project-switcher")).toHaveCount(0);
@@ -119,12 +119,13 @@ test("New Run and Gallery are centered, and Computer uses a Chats popup", async 
   expect(Math.abs(newRunCenters.h1MidX - newRunCenters.mainMidX)).toBeLessThan(8);
   expect(Math.abs(newRunCenters.heroMidY - newRunCenters.mainMidY)).toBeLessThan(60);
 
-  // Computer has no permanent chat rail sidebar and opens conversations in a header popup
+  // Computer is the open bot's single chat: no chat inbox and no project gallery beside it.
   await page.goto(new URL("/computer", page.url()).href);
   await expect(page.getByTestId("computer-page")).toBeVisible();
   await expect(page.locator(".comp-rail")).toHaveCount(0);
-  await page.getByTestId("computer-chats-btn").click();
-  await expect(page.getByRole("dialog", { name: "Computer conversations" })).toBeVisible();
+  await expect(page.getByTestId("computer-chats-btn")).toHaveCount(0);
+  await expect(page.getByTestId("computer-bot-switcher")).toBeVisible();
+  await expect(page.locator(".runlist")).toBeHidden();
 });
 
 test("global popup notifies for Computer clarification questions and Computer preview supports full screen", async ({ open, page }) => {

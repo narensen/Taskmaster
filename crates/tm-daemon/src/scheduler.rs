@@ -1384,10 +1384,16 @@ async fn execute_claimed_routine_with_payload(
         routine.prompt,
     );
 
+    let model = crate::computer_team::model_if_still_offered(
+        None,
+        &harness_id,
+        routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
+    )
+    .await;
     let session = team.start_for_bot(
         full_prompt,
         harness_id,
-        routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
+        model,
         routine.parent_session_id.clone(),
         Vec::new(),
         project.clone(),
@@ -1610,10 +1616,15 @@ pub async fn relay_computer_routine(
     }
 
     let harness_id = crate::computer_team::resolve_default_harness(project, routine.harness.as_deref());
-    let model = routine
-        .model
-        .clone()
-        .or_else(|| crate::computer_team::resolve_default_model(None));
+    let model = crate::computer_team::model_if_still_offered(
+        None,
+        &harness_id,
+        routine
+            .model
+            .clone()
+            .or_else(|| crate::computer_team::resolve_default_model(None)),
+    )
+    .await;
     let parent_sid = routine
         .last_run_id
         .clone()

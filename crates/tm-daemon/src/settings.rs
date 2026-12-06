@@ -524,6 +524,14 @@ pub fn settings_file(project: &Path) -> PathBuf {
         .unwrap_or(project_file)
 }
 
+/// `Some` only when the settings file actually contains `computer_use`.
+/// A missing file or a missing key is `None` (the person has not chosen).
+pub fn computer_use_explicit(project: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(settings_file(project)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("computer_use").and_then(serde_json::Value::as_bool)
+}
+
 /// The global user settings file (`~/.taskmaster/config.json`).
 pub fn global_settings_file() -> anyhow::Result<PathBuf> {
     let home = home_dir().context("HOME is not set; pass a project directory or omit --global")?;

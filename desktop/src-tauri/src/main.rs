@@ -78,6 +78,16 @@ fn open_main_route(app: tauri::AppHandle, route: String) -> Result<(), String> {
     open_route_in_main(&app, &route)
 }
 
+#[tauri::command]
+fn restore_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
 fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window("orb") {
         let visible = win.is_visible().unwrap_or(false);
@@ -140,6 +150,13 @@ fn sidecar() -> Result<PathBuf, String> {
 }
 
 fn main() {
+    // Ubuntu/GNOME often exports NO_AT_BRIDGE=1, which hides WebKitGTK windows from AT-SPI2
+    // so Wayland helpers cannot detect when Taskmaster's own window covers the screen.
+    // SAFETY: called once at startup before any threads or GTK are initialized.
+    unsafe {
+        std::env::remove_var("NO_AT_BRIDGE");
+    }
+
     #[cfg(target_os = "windows")]
     // SAFETY: called once at startup before any threads are spawned.
     unsafe {
@@ -164,7 +181,8 @@ fn main() {
             install_update,
             app_version,
             toggle_orb_window,
-            open_main_route
+            open_main_route,
+            restore_main_window
         ])
         .setup(|app| {
             let program = sidecar()?;

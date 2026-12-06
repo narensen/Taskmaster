@@ -21,15 +21,25 @@ test("gallery and computer omit project crumbs and git chip, while new run keeps
   await expect(crumbs.locator("[aria-current=page]")).toHaveText("Gallery");
   await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
   await expect(page.getByTestId("git-chip")).toHaveCount(0);
+  await expect(page.locator(".runlist")).toBeVisible();
 
   await open("/computer");
   await expect(crumbs.locator("[aria-current=page]")).toHaveText("Computer");
   await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
   await expect(page.getByTestId("git-chip")).toHaveCount(0);
+  await expect(page.locator(".runlist")).toBeHidden();
+  await expect(page.getByTestId("computer-chats-btn")).toHaveCount(0);
+
+  await open("/bots");
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Bots");
+  await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
+  await expect(page.getByTestId("git-chip")).toHaveCount(0);
+  await expect(page.locator(".runlist")).toBeHidden();
 
   await open("/runs/new");
   await expect(crumbs.getByRole("link", { name: "project" })).toBeVisible();
   await expect(crumbs.locator("[aria-current=page]")).toHaveText("New run");
+  await expect(page.locator(".runlist")).toBeVisible();
 });
 
 test("a fresh install chooses no provider and asks for each role", async ({ open, page, daemon }) => {
@@ -207,9 +217,8 @@ test("the sidebar lists another machine's runs with its own Needs you, and an un
   });
 });
 
-test("Studio Step 1: collapsible 5-group sidebar, footer PA mood, Home hero + Ask-a-bot composer, Needs You rail, and mobile bottom bar", async ({ open, page }) => {
+test("Studio Step 1: collapsible sidebar, footer PA mood, project home, and mobile bottom bar", async ({ open, page }) => {
   await page.setViewportSize({ width: 1280, height: 768 });
-  let startedBotTask: string | null = null;
   const handoffSession = {
     id: "comp-need-home-1",
     bot_id: "taskmaster-pa",
@@ -282,12 +291,10 @@ test("Studio Step 1: collapsible 5-group sidebar, footer PA mood, Home hero + As
       return;
     }
     if (url.pathname === "/api/computer/sessions" && req.method() === "POST") {
-      const body = JSON.parse(req.postData() || "{}");
-      startedBotTask = String(body.task ?? "");
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ ...handoffSession, id: "comp-started-home-2", status: "done", handoff: null, task: startedBotTask }),
+        body: JSON.stringify({ ...handoffSession, id: "comp-started-home-2", status: "done", handoff: null }),
       });
       return;
     }
@@ -315,21 +322,12 @@ test("Studio Step 1: collapsible 5-group sidebar, footer PA mood, Home hero + As
   });
   expect(ratio).toBeGreaterThanOrEqual(0.48);
 
-  // 2. Unified Needs you rail picks up needs_human session & Footer bot reflects Needs you mood + orb button
-  const needsRail = page.getByTestId("home-needs-rail");
-  await expect(needsRail).toBeVisible({ timeout: 5000 });
-  await expect(needsRail).toContainText("Needs 2FA confirmation");
+  // 2. Gallery stays a project list. A bot that needs you shows on the footer, not as a gallery card.
+  await expect(page.locator(".home-needs-bot-card")).toHaveCount(0);
+  await expect(page.getByTestId("home-mode-bot")).toHaveCount(0);
+  await expect(page.getByTestId("home-heading")).toHaveText("Start a new project");
   await expect(side.locator(".side-bot-mood")).toHaveText("Needs you");
   await expect(side.getByRole("button", { name: "Toggle floating orb" })).toBeVisible();
-
-  // 3. Home Hero bot + Ask a bot dual-mode composer
-  await expect(page.locator(".studio-hero [data-model-3d='chad']")).toBeVisible();
-  await page.getByTestId("home-mode-bot").click();
-  await expect(page.getByTestId("home-heading")).toHaveText("Ask Taskmaster");
-  await page.locator(".composer-input").click();
-  await page.keyboard.type("Summarize my morning triage");
-  await page.keyboard.press("Enter");
-  await expect.poll(() => startedBotTask).toBe("Summarize my morning triage");
 
   // 4. Mobile 390x844 bottom bar opens Runs drawer cleanly
   await page.setViewportSize({ width: 390, height: 844 });

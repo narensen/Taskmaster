@@ -647,6 +647,29 @@ impl BotStore {
         self.bots.lock().unwrap().iter().find(|b| b.id == target).cloned()
     }
 
+    /// Clear a saved model the provider no longer lists. Other bot fields stay as they are.
+    pub fn clear_model(&self, harness: &str, model: &str) {
+        let model = model.trim();
+        if model.is_empty() {
+            return;
+        }
+        let want = crate::provider_cache::provider_id_for(harness);
+        let mut guard = self.bots.lock().unwrap();
+        let mut changed = false;
+        for bot in guard.iter_mut() {
+            let saved = crate::provider_cache::provider_id_for(&bot.harness);
+            let harness_ok = bot.harness.is_empty() || saved == want;
+            if harness_ok && bot.model == model {
+                bot.model.clear();
+                bot.updated_at = rfc3339_now();
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&guard);
+        }
+    }
+
     pub fn resolve_or_default(&self, id: Option<&str>) -> Bot {
         if let Some(req) = id.map(str::trim).filter(|s| !s.is_empty())
             && let Some(hit) = self.get(req)
@@ -972,6 +995,35 @@ mod tests {
         assert!(list[0].has_capability("meet"));
         assert!(list[0].has_capability("computer"));
         assert!(list[0].has_capability("docs"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn clear_model_drops_only_the_matching_saved_id() {
+        let tmp = std::env::temp_dir().join(format!("tm-bots-model-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let raw = json!({
+            "bots": [{
+                "id": "custom-1",
+                "name": "Custom",
+                "tagline": "",
+                "description": "",
+                "avatar": "/icon.png",
+                "category": "custom",
+                "builtin": false,
+                "pinned": false,
+                "harness": "grok",
+                "model": "grok-old",
+                "created_at": "2026-12-01T00:00:00Z",
+                "updated_at": "2026-12-01T00:00:00Z"
+            }]
+        });
+        std::fs::write(&tmp, raw.to_string()).unwrap();
+        let store = BotStore::for_test(tmp.clone());
+        store.clear_model("grok-build", "grok-4.7");
+        assert_eq!(store.get("custom-1").unwrap().model, "grok-old");
+        store.clear_model("grok-build", "grok-old");
+        assert!(store.get("custom-1").unwrap().model.is_empty());
         let _ = std::fs::remove_file(&tmp);
     }
 

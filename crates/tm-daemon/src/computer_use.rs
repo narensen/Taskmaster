@@ -98,6 +98,9 @@ fn last_capture_raw() -> Option<Vec<u8>> {
 #[derive(Debug, Clone, Serialize)]
 pub struct ComputerCapabilities {
     pub enabled: bool,
+    /// Computer bots may drive the desktop. On until `computer_use` is explicitly saved false.
+    /// Coding runs keep using [`ComputerCapabilities::enabled`].
+    pub bot_desktop: bool,
     pub mode: String,
     pub virtual_desktop: crate::virtual_desktop::VirtualDesktopStatus,
     pub display: Option<String>,
@@ -250,6 +253,7 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
 
     ComputerCapabilities {
         enabled,
+        bot_desktop: enabled,
         mode: mode.as_str().into(),
         virtual_desktop: vstatus,
         display,
@@ -267,6 +271,16 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
 pub fn computer_use_env_enabled() -> bool {
     std::env::var("TASKMASTER_COMPUTER_USE")
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Desktop tools for a bot that has the computer capability.
+/// Coding runs stay opt-in (`Settings.computer_use`, default false).
+/// A Computer bot keeps the screen and the keyboard until the person saves `computer_use: false`.
+pub fn computer_bot_desktop_enabled(project: &std::path::Path) -> bool {
+    if computer_use_env_enabled() {
+        return true;
+    }
+    crate::settings::computer_use_explicit(project).unwrap_or(true)
 }
 
 const MAX_ACTS_PER_SESSION: usize = 40;
@@ -683,14 +697,19 @@ last_words = []
 last_elements = ''
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
 
+def _clamp_region(im_rgb, region):
+    sw, sh = im_rgb.size
+    rx, ry, rw, rh = [int(v) for v in region]
+    rx = max(0, min(sw - 40, rx))
+    ry = max(0, min(sh - 40, ry))
+    rw = max(40, min(sw - rx, rw))
+    rh = max(40, min(sh - ry, rh))
+    return rx, ry, rw, rh
+
 def draw_grid_jpeg(im_rgb, region):
     sw, sh = im_rgb.size
     if region:
-        rx, ry, rw, rh = [int(v) for v in region]
-        rx = max(0, min(sw - 40, rx))
-        ry = max(0, min(sh - 40, ry))
-        rw = max(40, min(sw - rx, rw))
-        rh = max(40, min(sh - ry, rh))
+        rx, ry, rw, rh = _clamp_region(im_rgb, region)
         scale = 1.35 if rw <= 700 and rh <= 500 else 1.0
         out_w, out_h = int(round(rw * scale)), int(round(rh * scale))
         sub = im_rgb.crop((rx, ry, rx + rw, ry + rh))
@@ -803,24 +822,7 @@ def tesseract_words(gray_img, inv_scale):
         words.append({'t': txt, 'n': nt, 'x': left, 'y': top, 'w': w, 'h': h, 'cy': top + h / 2.0})
     return words
 
-def run_fast_ocr(im_rgb, sw, sh, hud_rect=None):
-    global last_hash, last_words, last_elements
-    orig = im_rgb.convert('L')
-    # Frame-hash skip: if screen pixels are unchanged, reuse cached OCR in <1ms.
-    thumb = orig.resize((64, 36), Image.Resampling.BILINEAR)
-    hval = hashlib.md5(thumb.tobytes()).hexdigest()
-    if hval == last_hash and last_words:
-        return last_words, last_elements
-
-    # Downscale to 1280px wide (~2.25x fewer pixels than 1080p) and feed uncompressed PGM
-    # directly to Tesseract (--oem 1 --psm 11), cutting OCR time from ~3.2s to ~0.24s.
-    ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
-    gray = orig.resize((int(round(sw * ocr_scale)), int(round(sh * ocr_scale))), Image.Resampling.BILINEAR) if ocr_scale < 0.99 else orig
-    if ocr_scale >= 0.99:
-        ocr_scale = 1.0
-    is_dark = ImageStat.Stat(gray).mean[0] < 128
-    ocr_im = ImageOps.invert(gray) if is_dark else gray
-    words = tesseract_words(ocr_im, 1.0 / ocr_scale)
+def _build_ocr_elements(words, sw, sh, hud_rect=None, limit=55):
     elements = []
     if words:
         words_sorted = sorted(words, key=lambda item: (round(item['cy'] / 12.0), item['x']))
@@ -860,7 +862,7 @@ def run_fast_ocr(im_rgb, sw, sh, hud_rect=None):
             y2 = max(w['y'] + w['h'] for w in ph)
             cx = int(round((x1 + x2) / 2.0))
             cy = int(round((y1 + y2) / 2.0)) + 2
-            if cx <= 10 or cx >= sw - 10 or cy <= 10 or cy >= sh - 10:
+            if cx <= 26 or cx >= sw - 26 or cy <= 26 or cy >= sh - 26:
                 continue
             if pill_t <= cy <= pill_b and pill_l <= cx <= pill_r:
                 continue
@@ -873,13 +875,49 @@ def run_fast_ocr(im_rgb, sw, sh, hud_rect=None):
             ny = max(0, min(999, int(round((cy / float(sh)) * 1000.0))))
             elements.append((y1, x1, f'"{label}" ({nx},{ny})'))
         elements.sort(key=lambda item: (item[0] // 24, item[1]))
-        elements = [e[2] for e in elements[:55]]
+        elements = [e[2] for e in elements[:limit]]
+    return ' | '.join(elements)
 
-    elements_str = ' | '.join(elements)
+def _ocr_words_from_gray(gray_img, scale=1.0):
+    target = gray_img.resize(
+        (int(round(gray_img.width * scale)), int(round(gray_img.height * scale))),
+        Image.Resampling.BILINEAR,
+    ) if abs(scale - 1.0) > 0.01 else gray_img
+    eff_scale = 1.0 if abs(scale - 1.0) <= 0.01 else scale
+    is_dark = ImageStat.Stat(target).mean[0] < 128
+    ocr_im = ImageOps.invert(target) if is_dark else target
+    return tesseract_words(ocr_im, 1.0 / eff_scale)
+
+def run_fast_ocr(im_rgb, sw, sh, hud_rect=None):
+    global last_hash, last_words, last_elements
+    orig = im_rgb.convert('L')
+    # Frame-hash skip: if screen pixels are unchanged, reuse cached OCR in <1ms.
+    thumb = orig.resize((64, 36), Image.Resampling.BILINEAR)
+    hval = hashlib.md5(thumb.tobytes()).hexdigest()
+    if hval == last_hash and last_words:
+        return last_words, last_elements
+
+    # Downscale to 1280px wide (~2.25x fewer pixels than 1080p) and feed uncompressed PGM
+    # directly to Tesseract (--oem 1 --psm 11), cutting OCR time from ~3.2s to ~0.24s.
+    ocr_scale = min(1.0, 1280.0 / float(max(1, sw)))
+    words = _ocr_words_from_gray(orig, ocr_scale)
+    elements_str = _build_ocr_elements(words, sw, sh, hud_rect, limit=55)
     if words:
         last_hash = hval
         last_words = words
         last_elements = elements_str
+    return words, elements_str
+
+def run_region_ocr(im_rgb, region, sw_hdr, sh_hdr, hud_rect=None):
+    rx, ry, rw, rh = _clamp_region(im_rgb, region)
+    sub = im_rgb.crop((rx, ry, rx + rw, ry + rh)).convert('L')
+    ocr_scale = min(1.0, 1280.0 / float(max(1, rw))) if rw > 1280 else (1.35 if rw <= 700 and rh <= 500 else 1.0)
+    words = _ocr_words_from_gray(sub, ocr_scale)
+    for wd in words:
+        wd['x'] += rx
+        wd['y'] += ry
+        wd['cy'] += ry
+    elements_str = _build_ocr_elements(words, sw_hdr, sh_hdr, hud_rect, limit=65)
     return words, elements_str
 
 def find_text_fast(img, query):
@@ -1022,8 +1060,10 @@ for line in sys.stdin:
             sw_hdr, sh_hdr = im_rgb.size
             fut_clean = _pool.submit(encode_clean_jpeg_b64, im_rgb) if want_clean else None
             if region:
-                jpeg_b64, jpeg_len, sw, sh = draw_grid_jpeg(im_rgb, region)
-                words, elements_text = [], ''
+                fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, region)
+                fut_ocr = _pool.submit(run_region_ocr, im_rgb, region, sw_hdr, sh_hdr, hud_rect)
+                jpeg_b64, jpeg_len, sw, sh = fut_grid.result()
+                words, elements_text = fut_ocr.result()
             else:
                 fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, None)
                 fut_ocr = _pool.submit(run_fast_ocr, im_rgb, sw_hdr, sh_hdr, hud_rect)
@@ -1401,7 +1441,13 @@ fn capture_screen_for_agent(
         String::new()
     };
     let grid_note = if let Some((x, y, w, h)) = region {
-        format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.{win_ctx}")
+        if elements_text.is_empty() {
+            format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.{win_ctx}")
+        } else {
+            format!(
+                "Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.{win_ctx}\nVisible UI elements (exact 0–1000 full-screen coordinates):\n{elements_text}"
+            )
+        }
     } else if !elements_text.is_empty() {
         format!(
             "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).{win_ctx}\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
@@ -1887,7 +1933,7 @@ fn is_in_top_hud(x: i64, y: i64, sw: u32) -> bool {
     y <= 66 && x >= hud_left && x <= sw_i
 }
 
-/// Filter out OCR matches that fall inside Taskmaster's own top-right status bar or 8px black frame.
+/// Filter out OCR matches that fall inside Taskmaster's thick status card or 22px frame.
 fn filter_non_overlay_matches(matches: Vec<OcrMatch>) -> Vec<OcrMatch> {
     let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
     let sw_i = sw as i64;
@@ -1895,7 +1941,7 @@ fn filter_non_overlay_matches(matches: Vec<OcrMatch>) -> Vec<OcrMatch> {
     matches
         .into_iter()
         .filter(|m| {
-            let in_border = m.cx <= 10 || m.cx >= sw_i - 10 || m.cy <= 10 || m.cy >= sh_i - 10;
+            let in_border = m.cx <= 26 || m.cx >= sw_i - 26 || m.cy <= 26 || m.cy >= sh_i - 26;
             !in_border && !is_in_top_hud(m.cx, m.cy, sw)
         })
         .collect()
@@ -1994,7 +2040,7 @@ fn closest_visible_ocr_hints(query: &str, sw: u32, sh: u32) -> String {
             let y2 = g.iter().map(|w| w.y + w.h).max().unwrap_or(0);
             let cx = (x1 + x2) / 2;
             let cy = (y1 + y2) / 2;
-            if cx <= 10 || cx >= sw_i - 10 || cy <= 10 || cy >= sh_i - 10 {
+            if cx <= 26 || cx >= sw_i - 26 || cy <= 26 || cy >= sh_i - 26 {
                 continue;
             }
             if is_in_top_hud(cx, cy, sw) {
@@ -2183,12 +2229,25 @@ fn validate_coords(x: i64, y: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_safe_key_part(part: &str) -> bool {
+    if part.is_empty() || part.len() > 24 {
+        return false;
+    }
+    if part.len() == 1 {
+        let ch = part.chars().next().unwrap();
+        return ch.is_ascii_alphanumeric()
+            || matches!(ch, '/' | '?' | '.' | ',' | ';' | '\'' | '[' | ']' | '\\' | '`' | '-' | '=');
+    }
+    part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
 fn validate_key_chord(key: &str) -> anyhow::Result<&str> {
     let trimmed = key.trim();
-    if trimmed.is_empty() || trimmed.len() > 64 {
-        bail!("key chord must be 1..=64 characters");
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_whitespace) {
+        bail!("key chord must be 1..=64 non-whitespace characters");
     }
-    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '_' | '-')) {
+    let parts: Vec<&str> = trimmed.split('+').collect();
+    if !(1..=4).contains(&parts.len()) || !parts.iter().all(|p| is_safe_key_part(p)) {
         bail!("invalid key chord `{trimmed}`");
     }
     Ok(trimmed)
@@ -2280,6 +2339,67 @@ fn norm_xy(px: i64, py: i64, sw: u32, sh: u32) -> (i64, i64) {
     let nx = ((px as f64 / sw) * 1000.0).round() as i64;
     let ny = ((py as f64 / sh) * 1000.0).round() as i64;
     (nx.clamp(0, 999), ny.clamp(0, 999))
+}
+
+/// Match an open window on the active X11/Virtual display by any title/WMClass fragment,
+/// focus it by window ID (`wmctrl -i -a`), and optionally maximize it idempotently.
+fn activate_virtual_window_matching(terms: &[String], maximize: bool) -> Option<String> {
+    if has_bin("wmctrl")
+        && let Ok(list) = run_cmd_checked("wmctrl", &["-l".into()])
+    {
+        let lowered: Vec<String> = terms.iter().map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
+        for line in list.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(win_id) = parts.next() else { continue };
+            let _desktop = parts.next();
+            let _host = parts.next();
+            let title = parts.collect::<Vec<_>>().join(" ");
+            let title_low = title.to_ascii_lowercase();
+            if lowered.iter().any(|t| title_low.contains(t)) {
+                let _ = run_cmd_checked("wmctrl", &["-i".into(), "-a".into(), win_id.into()]);
+                if maximize {
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    let _ = run_cmd_checked(
+                        "wmctrl",
+                        &["-i".into(), "-r".into(), win_id.into(), "-b".into(), "add,maximized_vert,maximized_horz".into()],
+                    );
+                }
+                return Some(title);
+            }
+        }
+    }
+    if has_bin("xdotool") {
+        for term in terms {
+            if !term.trim().is_empty()
+                && run_cmd_checked(
+                    "xdotool",
+                    &["search".into(), "--onlyvisible".into(), "--name".into(), term.trim().into(), "windowactivate".into()],
+                )
+                .is_ok()
+            {
+                if maximize && has_bin("wmctrl") {
+                    std::thread::sleep(std::time::Duration::from_millis(90));
+                    let _ = run_cmd_checked(
+                        "wmctrl",
+                        &["-r".into(), ":ACTIVE:".into(), "-b".into(), "add,maximized_vert,maximized_horz".into()],
+                    );
+                }
+                return Some(term.clone());
+            }
+        }
+    }
+    None
+}
+
+fn wait_and_activate_virtual_window(terms: &[String], maximize: bool, timeout_ms: u64) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        if let Some(title) = activate_virtual_window_matching(terms, maximize) {
+            return Some(title);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(160));
+    }
+    None
 }
 
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
@@ -2512,30 +2632,15 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         let maximize = args.get("maximize").and_then(Value::as_bool).unwrap_or(true);
         mark_capture_stale();
         if let Some(ref vdisp) = virtual_display {
-            let found_existing = (has_bin("wmctrl")
-                && run_cmd_checked("wmctrl", &["-a".into(), app.into()]).is_ok())
-                || (has_bin("xdotool")
-                    && run_cmd_checked(
-                        "xdotool",
-                        &["search".into(), "--name".into(), app.into(), "windowactivate".into()],
-                    )
-                    .is_ok());
-            let msg = if found_existing {
-                format!("switched to `{app}` in virtual desktop {vdisp}")
-            } else {
-                let launched = crate::virtual_desktop::launch_app_in_virtual(vdisp, app)?;
-                std::thread::sleep(std::time::Duration::from_millis(450));
-                launched
-            };
-            if maximize && has_bin("wmctrl") {
-                // Idempotent `add` guarantees full-screen maximization without ever toggling down.
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                let _ = run_cmd_checked(
-                    "wmctrl",
-                    &["-r".into(), ":ACTIVE:".into(), "-b".into(), "add,maximized_vert,maximized_horz".into()],
-                );
+            let terms = crate::virtual_desktop::virtual_window_terms(app);
+            if let Some(title) = activate_virtual_window_matching(&terms, maximize) {
+                return Ok(format!("switched to `{title}` in virtual desktop {vdisp}"));
             }
-            return Ok(msg);
+            let launched = crate::virtual_desktop::launch_app_in_virtual_detailed(vdisp, app)?;
+            if let Some(title) = wait_and_activate_virtual_window(&launched.window_terms, maximize, 5_500) {
+                return Ok(format!("{} (focused window `{title}`)", launched.message));
+            }
+            return Ok(launched.message);
         }
         if crate::wayland_input::is_wayland() {
             return crate::wayland_input::execute("switch_app", args);
@@ -2805,23 +2910,24 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             }
             bail!("focus_window requires wmctrl or xdotool")
         }
+        "list_apps" => Ok(crate::virtual_desktop::format_installed_apps_summary()),
         "open_app" => {
             let app = args.get("app").and_then(Value::as_str).map(str::trim).context("`app` is required")?;
-            if !app.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) || app.is_empty() {
+            if app.is_empty()
+                || app.len() > 64
+                || app.starts_with('-')
+                || !app.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+            {
                 bail!("invalid app name `{app}`");
             }
             if let Some(ref vdisp) = virtual_display {
-                return crate::virtual_desktop::launch_app_in_virtual(vdisp, app);
+                let launched = crate::virtual_desktop::launch_app_in_virtual_detailed(vdisp, app)?;
+                if let Some(title) = wait_and_activate_virtual_window(&launched.window_terms, false, 4_500) {
+                    return Ok(format!("{} (window `{title}` ready)", launched.message));
+                }
+                return Ok(launched.message);
             }
-            let bin = tm_harness::sandbox::resolve_binary(app)
-                .with_context(|| format!("application `{app}` is not installed on PATH"))?;
-            Command::new(bin)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("failed to launch `{app}`"))?;
-            Ok(format!("launched `{app}`"))
+            crate::virtual_desktop::launch_host_desktop_app(app)
         }
         "open_url" => {
             let raw_url = args.get("url").and_then(Value::as_str).context("`url` is required")?;
@@ -2847,6 +2953,22 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 .stderr(Stdio::null())
                 .spawn()
                 .with_context(|| format!("failed to open `{url}` with `{opener}`"))?;
+            if crate::wayland_input::is_wayland() {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                if let Some(summary) = crate::wayland_input::active_window_summary() {
+                    let low = summary.to_ascii_lowercase();
+                    let active_is_browser = low.starts_with("active window: google chrome")
+                        || low.starts_with("active window: chromium")
+                        || low.starts_with("active window: firefox");
+                    if !active_is_browser {
+                        let target_app = if low.contains("firefox") { "firefox" } else { "chrome" };
+                        let _ = crate::wayland_input::execute(
+                            "switch_app",
+                            &json!({ "app": target_app, "maximize": true }),
+                        );
+                    }
+                }
+            }
             Ok(format!("opened {url} via {opener}"))
         }
         "open_chrome_cdp" => {
@@ -2860,11 +2982,18 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             if let Some(ref vdisp) = virtual_display {
                 return crate::virtual_desktop::launch_browser_in_virtual(vdisp, url);
             }
+            if !crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT) {
+                bail!(
+                    "`open_chrome_cdp` is disabled in My Screen (Host) mode because it launches a separate unsigned-in Chrome profile that covers your signed-in browser. Use the user's open Chrome directly via `switch_app` ('chrome'), `open_url`, `computer_screen`, and `click_text`, or switch to Virtual mode."
+                );
+            }
             crate::virtual_desktop::launch_cdp_chrome_host(url)
         }
         "clipboard_read" => {
             if !in_virtual && has_bin("wl-paste") {
-                return run_cmd_checked("wl-paste", &["--no-newline".into()]);
+                return run_cmd_checked("wl-paste", &["--no-newline".into()]).or_else(|_| {
+                    run_cmd_checked("wl-paste", &["--no-newline".into(), "--type".into(), "text/plain".into()])
+                });
             }
             if has_bin("xclip") {
                 return run_cmd_checked("xclip", &["-o".into(), "-selection".into(), "clipboard".into()]);
@@ -2915,6 +3044,16 @@ impl Extension for ComputerTools {
         if !matches!(role, WebRole::Planner | WebRole::Worker) {
             return Vec::new();
         }
+        let mut act_enum = vec![
+            "switch_app", "click_text", "find_text", "ui_tree", "batch", "move", "click", "drag",
+            "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "list_apps", "open_url",
+        ];
+        if crate::virtual_desktop::active_virtual_display().is_some()
+            || crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+        {
+            act_enum.push("open_chrome_cdp");
+        }
+        act_enum.extend(["cursor_pos", "clipboard_read", "clipboard_write"]);
         vec![
             json!({
                 "name": "computer_screen",
@@ -2945,7 +3084,7 @@ impl Extension for ComputerTools {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["switch_app", "click_text", "find_text", "ui_tree", "batch", "move", "click", "drag", "type", "press", "scroll", "wait", "windows", "focus_window", "open_app", "open_url", "open_chrome_cdp", "cursor_pos", "clipboard_read", "clipboard_write"]
+                            "enum": act_enum
                         },
                         "maximize": { "type": "boolean", "description": "For switch_app: whether to maximize the focused window via Super+Up (default true) so buttons are unclipped and full-screen" },
                         "steps": {
@@ -3030,6 +3169,35 @@ mod tests {
     }
 
     #[test]
+    fn computer_bots_keep_the_desktop_until_the_person_pauses_it() {
+        if computer_use_env_enabled() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tm-bot-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".taskmaster")).unwrap();
+        std::fs::write(dir.join(".taskmaster/config.json"), "{}\n").unwrap();
+        assert!(computer_bot_desktop_enabled(&dir), "an unset flag still lets a computer bot drive the desktop");
+        crate::settings::write_setting_at(
+            &dir.join(".taskmaster/config.json"),
+            "computer_use",
+            serde_json::json!(false),
+            false,
+        )
+        .unwrap();
+        assert!(!computer_bot_desktop_enabled(&dir), "an explicit pause stays off");
+        crate::settings::write_setting_at(
+            &dir.join(".taskmaster/config.json"),
+            "computer_use",
+            serde_json::json!(true),
+            false,
+        )
+        .unwrap();
+        assert!(computer_bot_desktop_enabled(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn validates_coords_keys_and_urls_strictly() {
         assert!(validate_coords(0, 0).is_ok());
         assert!(validate_coords(1920, 1080).is_ok());
@@ -3038,8 +3206,14 @@ mod tests {
 
         assert!(validate_key_chord("ctrl+s").is_ok());
         assert!(validate_key_chord("Return").is_ok());
+        assert!(validate_key_chord("/").is_ok());
+        assert!(validate_key_chord("slash").is_ok());
+        assert!(validate_key_chord("Ctrl+/").is_ok());
+        assert!(validate_key_chord("?").is_ok());
+        assert!(validate_key_chord(".").is_ok());
         assert!(validate_key_chord("").is_err());
         assert!(validate_key_chord("ctrl+c; rm -rf /").is_err());
+        assert!(validate_key_chord("ctrl+c;rm").is_err());
 
         assert!(validate_open_url("https://www.youtube.com/results?search_query=rust").is_ok());
         assert!(validate_open_url("file:///etc/passwd").is_err());
@@ -3122,5 +3296,64 @@ mod tests {
         let actions = act_tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
         assert!(actions.iter().any(|v| v == "ui_tree"));
         assert!(act_tool["inputSchema"]["properties"]["delta_x"].is_object());
+    }
+
+    #[test]
+    fn region_ocr_and_host_open_chrome_cdp_guard() {
+        assert!(VISION_WORKER_SCRIPT.contains("def run_region_ocr"));
+        assert!(VISION_WORKER_SCRIPT.contains("def _build_ocr_elements"));
+
+        if crate::virtual_desktop::active_virtual_display().is_none()
+            && !crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT)
+        {
+            let dir = std::env::temp_dir().join(format!("tm-comp-nocdp-{}", std::process::id()));
+            let store = Arc::new(FileStore::in_project(&dir));
+            let live = Arc::new(Live::new(store));
+            let on = ComputerTools::new(true, live);
+            let master = Grant { run: "r-nocdp".into(), page: "main".into(), unit: String::new() };
+            let tools = on.tools(&master);
+            let act_tool = tools.iter().find(|t| t["name"] == "computer_act").unwrap();
+            let actions = act_tool["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+            assert!(!actions.iter().any(|v| v == "open_chrome_cdp"));
+
+            let err = run_computer_action("open_chrome_cdp", &json!({})).unwrap_err();
+            assert!(err.to_string().contains("My Screen (Host) mode"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn vision_worker_region_ocr_returns_global_coords() {
+        if !has_bin("python3") || !has_bin("tesseract") {
+            return;
+        }
+        // Build a 1000x1000 white PNG with dark text placed cleanly at region ~(720, 420)
+        // via Python Pillow so we exercise VISION_WORKER_SCRIPT end-to-end when PIL & cairo exist.
+        let rendered = Command::new("python3")
+            .args([
+                "-c",
+                "import base64, io; from PIL import Image, ImageDraw, ImageFont; import cairo; \
+                 im = Image.new('RGB', (1000, 1000), (255, 255, 255)); d = ImageDraw.Draw(im); \
+                 f = ImageFont.load_default(size=36); \
+                 d.text((660, 420), 'UMass Admit', fill=(10, 10, 10), font=f); \
+                 buf = io.BytesIO(); im.save(buf, format='PNG'); print(base64.b64encode(buf.getvalue()).decode())",
+            ])
+            .output();
+        let Ok(out) = rendered else { return };
+        if !out.status.success() {
+            return;
+        }
+        let b64 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let Ok(png) = base64::engine::general_purpose::STANDARD.decode(&b64) else { return };
+        let res = annotate_grid_and_ocr(&png, Some((600, 350, 380, 220)), false)
+            .expect("vision worker region OCR result");
+        assert!(
+            res.elements_text.contains("UMass") || res.elements_text.contains("Admit"),
+            "expected region OCR text, got: {}",
+            res.elements_text
+        );
+        assert!(!res.words.is_empty(), "expected word boxes mapped into full screen");
+        let w = &res.words[0];
+        assert!(w.x >= 600 && w.x < 980, "expected global X inside region, got {}", w.x);
+        assert!(w.y >= 350 && w.y < 570, "expected global Y inside region, got {}", w.y);
     }
 }

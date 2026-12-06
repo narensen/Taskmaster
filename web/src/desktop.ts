@@ -41,6 +41,9 @@ export async function installUpdate(): Promise<void> {
 
 interface TauriWindow {
   minimize: () => Promise<void>;
+  unminimize?: () => Promise<void>;
+  show?: () => Promise<void>;
+  setFocus?: () => Promise<void>;
   toggleMaximize: () => Promise<void>;
   close: () => Promise<void>;
   isMaximized: () => Promise<boolean>;
@@ -61,6 +64,30 @@ export function ownTitleBar(): boolean {
 
 export const windowControls = {
   minimize: () => void currentWindow()?.minimize(),
+  minimizeAsync: () => currentWindow()?.minimize() ?? Promise.resolve(),
+  restore: async () => {
+    const t = tauri();
+    if (!t) return;
+    try {
+      await t.core.invoke("restore_main_window");
+      return;
+    } catch {
+      // Older desktop shells lack `restore_main_window`; fall back to window API or `open_main_route`.
+    }
+    const w = currentWindow();
+    if (w) {
+      try {
+        await w.unminimize?.();
+        await w.show?.();
+        await w.setFocus?.();
+        return;
+      } catch {
+        // `core:window:allow-unminimize` may be absent on older builds.
+      }
+    }
+    const curRoute = `${window.location.pathname}${window.location.search}`;
+    await t.core.invoke("open_main_route", { route: curRoute }).catch(() => {});
+  },
   toggleMaximize: () => void currentWindow()?.toggleMaximize(),
   close: () => void currentWindow()?.close(),
   isMaximized: async () => (await currentWindow()?.isMaximized()) ?? false,

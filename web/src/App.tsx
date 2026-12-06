@@ -305,6 +305,7 @@ function crumbsFor(path: string, project: string): Crumb[] {
   const home: Crumb = { label: project, to: "/" };
   if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Gallery" }];
   if (path === "/computer") return [{ label: "Computer" }];
+  if (path === "/bots") return [{ label: "Bots" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
   if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
   if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: decodeURIComponent(path.slice("/reviews/".length)) }];
@@ -1175,7 +1176,8 @@ export function App() {
   }, [runs.data, p.seenRuns, waitingComputer, clearWaitingComputer]);
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
-  const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer";
+  const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer" && path !== "/bots";
+  const botSurface = path === "/computer" || path === "/bots";
 
   if (!signedIn) return <SignIn />;
   if (path === "/orb") {
@@ -1200,7 +1202,7 @@ export function App() {
               showGit={showGit}
               extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
             />
-            <aside className={`side ${drawer ? "open" : ""}`} aria-label="Main">
+            <aside className={`side ${drawer ? "open" : ""} ${botSurface ? "side-no-gallery" : ""}`} aria-label="Main">
               <div className="side-brand-row">
                 <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
                   <img className="side-brand-mark" src="/icon.png" alt="" width={18} height={18} />

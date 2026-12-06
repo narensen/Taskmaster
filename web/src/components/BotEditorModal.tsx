@@ -11,7 +11,7 @@ import {
   type UserMcpServer,
 } from "../api";
 import { toast } from "../overlay";
-import { useProviders } from "../query";
+import { refreshProvider, useProviders } from "../query";
 import { BotAvatar } from "./BotAvatar";
 
 const DEFAULT_COLORS: BotColors = {
@@ -149,6 +149,18 @@ export function BotEditorModal({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open || !bot?.harness || !bot.model) return;
+    void refreshProvider(bot.harness).catch(() => undefined);
+  }, [open, bot?.id, bot?.harness, bot?.model]);
+
+  useEffect(() => {
+    if (!harness || !model) return;
+    const provider = installedProviders.find((item) => item.id === harness);
+    if (!provider || provider.models.length === 0) return;
+    if (!provider.models.some((item) => item.id === model)) setModel("");
+  }, [installedProviders, harness, model]);
 
   if (!open) return null;
 

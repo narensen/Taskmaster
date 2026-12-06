@@ -16766,6 +16766,11 @@ html.theme-dark {
   padding-top: 6px;
 }
 
+/* Bots and Computer are their own chats. The project gallery stays on Home. */
+.shell .side.side-no-gallery .runlist {
+  display: none;
+}
+
 /* Studio Sidebar Footer (Bot mood + Orb toggle + Usage) */
 .shell .side-foot {
   border-top: 1px solid var(--line);

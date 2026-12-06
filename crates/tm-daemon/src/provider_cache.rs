@@ -5,6 +5,9 @@
 //! that. A report younger than [`FRESH`] is used as is. An older one, up to [`KEEP`], is
 //! used at once and refreshed behind the answer. An install, update or sign-in forgets the
 //! provider's report, and `fresh` asks again whatever the age.
+//!
+//! A previously chosen model is not accepted from a list older than [`FRESH`]. That list can
+//! still name a model the CLI has dropped. [`ProviderCache::report_for_chosen`] asks again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +22,21 @@ pub const FRESH: Duration = Duration::from_secs(60);
 pub const FAIL_FRESH: Duration = Duration::from_secs(20);
 /// A report this old is not used at all.
 pub const KEEP: Duration = Duration::from_secs(30 * 60);
+
+/// Provider-list id for a harness. Grok's adapter calls itself `grok-build` and Antigravity
+/// `antigravity`; the model list is asked under `grok` and `agy`.
+pub fn provider_id_for(harness: &str) -> &str {
+    match harness {
+        "grok-build" => "grok",
+        "antigravity" => "agy",
+        other => other,
+    }
+}
+
+/// Same provider, including the adapter id and the list id.
+pub fn same_provider(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && provider_id_for(a) == provider_id_for(b)
+}
 
 struct Slot {
     at: Instant,
@@ -59,6 +77,26 @@ impl ProviderCache {
                 report
             }
             None => self.fetch(id).await,
+        }
+    }
+
+    /// True when this harness has a non-empty list younger than [`FRESH`].
+    /// A failed or empty listing is not fresh: it must not be used to accept a chosen model.
+    pub fn is_fresh(&self, id: &str) -> bool {
+        let slots = self.slots.lock().unwrap();
+        matches!(
+            slots.get(id),
+            Some(slot) if !slot.failed && !slot.report.models.is_empty() && slot.at.elapsed() < FRESH
+        )
+    }
+
+    /// The list to check a previously chosen model against.
+    /// A slot younger than [`FRESH`] is used as is. Anything older is asked again.
+    pub async fn report_for_chosen(&self, id: &str) -> ProviderReport {
+        if self.is_fresh(id) {
+            self.report(id).await
+        } else {
+            self.fetch(id).await
         }
     }
 
@@ -116,5 +154,32 @@ mod tests {
         cache.forget("nope-harness");
         let asked = cache.report("nope-harness").await;
         assert!(asked.error.is_some(), "a forgotten report is asked for again: {asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_chosen_model_is_not_taken_from_a_stale_list() {
+        let cache = ProviderCache::default();
+        cache.put(fake("nope-harness", "old-model"), FRESH + Duration::from_secs(5));
+        assert!(!cache.is_fresh("nope-harness"), "a list older than a minute is not fresh");
+        let asked = cache.report_for_chosen("nope-harness").await;
+        assert!(
+            asked.models.is_empty(),
+            "a stale list must not be used to accept a previously chosen model: {asked:?}"
+        );
+        assert!(asked.error.is_some());
+
+        cache.put(fake("nope-harness", "still-here"), Duration::from_secs(1));
+        assert!(cache.is_fresh("nope-harness"));
+        let young = cache.report_for_chosen("nope-harness").await;
+        assert_eq!(young.models.len(), 1);
+        assert_eq!(young.models[0].id, "still-here");
+    }
+
+    #[test]
+    fn adapter_ids_share_a_provider_list() {
+        assert_eq!(provider_id_for("grok-build"), "grok");
+        assert_eq!(provider_id_for("antigravity"), "agy");
+        assert!(same_provider("grok-build", "grok"));
+        assert!(!same_provider("grok", "agy"));
     }
 }

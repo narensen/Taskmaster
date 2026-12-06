@@ -240,8 +240,11 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
         else:
             return {
                 'ok': False,
-                'error': 'Refusing to screenshot: the GNOME portal flashes the screen and plays a shutter. Grant Wayland cursor access once; later frames are silent.',
+                'error': 'Wayland screen capture requires one-time user approval (the GNOME portal flashes and plays a shutter without it). STOP retrying desktop tools (`computer_screen`, `click_text`, `find_text`) and immediately call `request_human_intervention(category="blocked", ...)` telling the user to approve Wayland permission once on /computer.',
             }
+    # The monitor stream includes whatever is in front. Taskmaster's own chat
+    # must not be that window, or the agent clicks its own transcript.
+    lower_own_chat()
     tmp_dir = '/dev/shm' if os.path.isdir('/dev/shm') else '/tmp'
     use_ppm = fmt == 'ppm'
     ext = 'ppm' if use_ppm else 'png'
@@ -283,6 +286,87 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
 _SKIP_ATSPI_APPS = frozenset((
     'gnome-shell', 'taskmaster-desktop', 'update-notifier', 'ibus-extension-gtk3', 'gjs',
 ))
+_OWN_APP_NAMES = frozenset(('taskmaster-desktop', 'taskmaster'))
+_capture_note = ''
+
+_BROWSER_OR_IDE_APPS = (
+    'google-chrome', 'google chrome', 'chromium', 'chromium-browser',
+    'firefox', 'brave', 'microsoft edge', 't3code', 'code', 'cursor',
+)
+
+def _is_own_window(aname, title):
+    an = (aname or '').strip().lower()
+    tn = (title or '').strip().lower()
+    if an in _OWN_APP_NAMES or an.startswith('taskmaster'):
+        return True
+    # Never minimize the user's browser or editor just because a tab/workspace title starts with "Taskmaster".
+    if any(b in an for b in _BROWSER_OR_IDE_APPS):
+        return False
+    return tn == 'taskmaster' or tn.startswith('taskmaster ')
+
+def own_window_nodes():
+    """Taskmaster's own top-level windows, including ones the agent window list skips."""
+    try:
+        Atspi, desk = _atspi_desktop()
+    except Exception:
+        return []
+    found = []
+    n_apps = desk.get_child_count()
+    for i in range(n_apps):
+        app = desk.get_child_at_index(i)
+        if not app:
+            continue
+        aname = (app.get_name() or '').strip()
+        n_wins = min(6, app.get_child_count())
+        for j in range(n_wins):
+            win = app.get_child_at_index(j)
+            if not win:
+                continue
+            title = (win.get_name() or '').strip()
+            if not _is_own_window(aname, title):
+                continue
+            try:
+                states = [s.value_nick for s in win.get_state_set().get_states()]
+            except Exception:
+                states = []
+            found.append({
+                'app': aname,
+                'title': title,
+                'active': ('active' in states) or ('focused' in states),
+                '_node': win,
+            })
+    return found
+
+def _grab_focus(node):
+    try:
+        comp = node.get_component_iface()
+        if comp is not None and comp.grab_focus():
+            return True
+    except Exception:
+        return False
+    return False
+
+def lower_own_chat():
+    """Minimize Taskmaster when it is the focused window.
+
+    GNOME's default minimize chord is Super+h (`org.gnome.desktop.wm.keybindings minimize`).
+    It is sent only when Taskmaster itself is focused, so another app is never minimized.
+    """
+    global _capture_note
+    _capture_note = ''
+    if session_handle is None:
+        return
+    focused = [w for w in own_window_nodes() if w['active']]
+    if not focused:
+        return
+    if not press_evdev_chord(['super', 'h']):
+        _capture_note = "Taskmaster's own chat is the focused window. This frame may be that chat, not the desktop."
+        return
+    time.sleep(0.16)
+    if any(w['active'] for w in own_window_nodes()):
+        _capture_note = "Taskmaster's own chat is still the focused window. This frame is that chat, not the desktop. Switch to the target app before clicking."
+    else:
+        _capture_note = "Taskmaster's own chat was minimized so this frame is the desktop."
 _TERMINAL_APPS = frozenset((
     'gnome-terminal', 'gnome-terminal-server', 'kgx', 'kitty', 'alacritty', 'wezterm', 'tilix', 'konsole',
 ))
@@ -408,6 +492,8 @@ def active_window_summary():
     ][:5]
     if others:
         parts.append('Open windows: ' + ', '.join(others))
+    if _capture_note:
+        parts.append(_capture_note)
     return ' | '.join(parts)
 
 _INTERACTIVE_ROLES = frozenset((
@@ -768,13 +854,17 @@ def drag_glide(sx, sy, tx, ty):
 EVDEV_KEYCODES = {
     'esc': 1, 'escape': 1,
     '1': 2, '2': 3, '3': 4, '4': 5, '5': 6, '6': 7, '7': 8, '8': 9, '9': 10, '0': 11,
-    'minus': 12, 'equal': 13, 'backspace': 14, 'tab': 15,
+    'minus': 12, '-': 12, 'equal': 13, '=': 13, 'backspace': 14, 'tab': 15,
     'q': 16, 'w': 17, 'e': 18, 'r': 19, 't': 20, 'y': 21, 'u': 22, 'i': 23, 'o': 24, 'p': 25,
+    'bracketleft': 26, '[': 26, 'bracketright': 27, ']': 27,
     'return': 28, 'enter': 28,
     'ctrl': 29, 'control': 29, 'control_l': 29,
     'a': 30, 's': 31, 'd': 32, 'f': 33, 'g': 34, 'h': 35, 'j': 36, 'k': 37, 'l': 38,
+    'semicolon': 39, ';': 39, 'apostrophe': 40, "'": 40, 'grave': 41, '`': 41,
     'shift': 42, 'shift_l': 42,
+    'backslash': 43, '\\': 43,
     'z': 44, 'x': 45, 'c': 46, 'v': 47, 'b': 48, 'n': 49, 'm': 50,
+    'comma': 51, ',': 51, 'period': 52, '.': 52, 'slash': 53, '/': 53,
     'alt': 56, 'alt_l': 56,
     'space': 57,
     'f1': 59, 'f2': 60, 'f3': 61, 'f4': 62, 'f5': 63, 'f6': 64,
@@ -786,9 +876,18 @@ EVDEV_KEYCODES = {
 }
 
 def press_evdev_chord(parts):
-    codes = []
+    expanded = []
     for p in parts:
-        c = EVDEV_KEYCODES.get(p.lower())
+        low = p.lower()
+        if low in ('?', 'question'):
+            if 'shift' not in [e for e in expanded]:
+                expanded.append('shift')
+            expanded.append('slash')
+        else:
+            expanded.append(low)
+    codes = []
+    for low in expanded:
+        c = EVDEV_KEYCODES.get(low)
         if c is None:
             return False
         codes.append(c)
@@ -820,6 +919,10 @@ KEYSYMS = {
     'shift': 0xffe1, 'shift_l': 0xffe1,
     'alt': 0xffe9, 'alt_l': 0xffe9,
     'super': 0xffeb, 'win': 0xffeb, 'windows': 0xffeb, 'meta': 0xffeb, 'super_l': 0xffeb,
+    'slash': 0x002f, 'question': 0x003f, 'period': 0x002e, 'comma': 0x002c,
+    'semicolon': 0x003b, 'apostrophe': 0x0027, 'grave': 0x0060,
+    'backslash': 0x005c, 'bracketleft': 0x005b, 'bracketright': 0x005d,
+    'minus': 0x002d, 'equal': 0x003d,
 }
 for i in range(1, 13):
     KEYSYMS[f'f{i}'] = 0xffbd + i
@@ -912,7 +1015,7 @@ def handle(req):
             if not res.get('ok'):
                 return res
         else:
-            return {'ok': False, 'error': 'Wayland Remote Desktop is not connected yet. Click "Grant Wayland cursor" on the Computer page once to approve system cursor control.'}
+            return {'ok': False, 'error': 'Wayland Remote Desktop is not connected yet. STOP retrying desktop actions and call `request_human_intervention(category="blocked", ...)` so the user can approve "Grant Wayland cursor" on the /computer page once.'}
 
     sw = req.get('screen_w') or 0
     sh = req.get('screen_h') or 0
@@ -1000,25 +1103,82 @@ def handle(req):
         maximize = bool(req.get('maximize', True))
         full_w = sw or stream_w or 1920
         full_h = sh or stream_h or 1080
+        query_map = {
+            'google chrome': 'chrome',
+            'google-chrome': 'chrome',
+            'chromium-browser': 'chromium',
+            'vscode': 'code',
+            'vs code': 'code',
+            'visual studio code': 'code',
+            'nautilus': 'files',
+            'gnome-terminal-server': 'terminal',
+        }
+        def app_search_query(name):
+            return query_map.get((name or '').strip().lower(), name)
 
-        # Fast-path: if the target app/window is already active, skip Super launcher (~30ms vs 2s!).
         wins = list_atspi_windows()
         already_active = next((w for w in wins if w['active'] and _app_matches(target, w['app'], w['title'])), None)
         if already_active is not None:
+            lower_own_chat()
+            _grab_focus(already_active['_node'])
             max_note = ensure_maximized(target, full_w, full_h) if maximize else 'skipped'
             return {
                 'ok': True,
                 'result': f"`{target}` is already active ({already_active['title'][:50]}; {max_note})",
             }
 
-        query_map = {
-            'google-chrome': 'chrome',
-            'chromium-browser': 'chromium',
-            'vscode': 'code',
-            'vs code': 'code',
-            'nautilus': 'files',
-        }
-        search_q = query_map.get(target.lower(), target)
+        match = next((w for w in wins if _app_matches(target, w['app'], w['title'])), None)
+        if match is not None:
+            lower_own_chat()
+            if _grab_focus(match['_node']):
+                time.sleep(0.12)
+                wins = list_atspi_windows()
+                now_active = next((w for w in wins if w['active'] and _app_matches(target, w['app'], w['title'])), None)
+                if now_active is not None:
+                    max_note = ensure_maximized(target, full_w, full_h) if maximize else 'skipped'
+                    return {
+                        'ok': True,
+                        'result': f"focused `{target}` ({now_active['title'][:50]}; {max_note})",
+                    }
+            # AT-SPI grab_focus alone is often ignored by GNOME Mutter on Wayland: activate
+            # the window's application via Super launcher using the canonical app name (NEVER the
+            # window title, which turns into a GNOME Google Search tab), then cycle same-app windows.
+            search_app = app_search_query(match['app'] or target)
+            press_evdev_chord(['super'])
+            time.sleep(0.24)
+            for ch in search_app:
+                press_keysym(char_to_keysym(ch))
+                time.sleep(0.004)
+            time.sleep(0.18)
+            press_evdev_chord(['return'])
+            deadline = time.time() + 1.4
+            time.sleep(0.22)
+            while time.time() < deadline:
+                cur_wins = list_atspi_windows()
+                if any(w['active'] and _app_matches(match['app'], w['app'], w['title']) for w in cur_wins):
+                    break
+                time.sleep(0.07)
+            if cmd == 'focus_window':
+                for _ in range(4):
+                    cur_wins = list_atspi_windows()
+                    if any(w['active'] and _app_matches(target, w['app'], w['title']) for w in cur_wins):
+                        break
+                    press_evdev_chord(['alt', 'grave'])
+                    time.sleep(0.18)
+            max_note = ensure_maximized(match['app'] or target, full_w, full_h) if maximize else 'skipped'
+            return {'ok': True, 'result': f"focused `{target}` via `{search_app}` ({max_note})"}
+
+        # Never type an arbitrary window title into GNOME's Super launcher (that opens a web search!).
+        if cmd == 'focus_window':
+            open_summary = ', '.join(f"{w['app']} ({w['title'][:32]})" for w in wins[:5]) or 'none'
+            return {
+                'ok': False,
+                'error': f"no open window matching `{target}` (open windows: {open_summary}). Use `switch_app` with an application name or `open_url`.",
+            }
+
+        search_q = app_search_query(target)
+        # The shell search must not run while the chat window is in front.
+        lower_own_chat()
         press_evdev_chord(['super'])
         time.sleep(0.24)
         for ch in search_q:
@@ -1309,6 +1469,13 @@ mod tests {
         assert!(!HELPER_SCRIPT.contains("iface.Screenshot"));
         assert!(!HELPER_SCRIPT.contains("dbus.Interface(portal, 'org.freedesktop.portal.Screenshot')"));
         assert!(HELPER_SCRIPT.contains("collect_atspi_ui_tree"));
+        assert!(HELPER_SCRIPT.contains("def lower_own_chat"));
+        assert!(HELPER_SCRIPT.contains("press_evdev_chord(['super', 'h'])"));
+        assert!(HELPER_SCRIPT.contains("Taskmaster's own chat was minimized"));
+        assert!(HELPER_SCRIPT.contains("_BROWSER_OR_IDE_APPS"));
+        assert!(HELPER_SCRIPT.contains("'slash': 53, '/': 53"));
+        assert!(HELPER_SCRIPT.contains("no open window matching"));
+        assert!(HELPER_SCRIPT.contains("['alt', 'grave']"));
         assert!(HELPER_SCRIPT.contains("compression-level"));
         assert!(HELPER_SCRIPT.contains("PipeWireGrabber"));
         assert!(HELPER_SCRIPT.contains("appsink"));

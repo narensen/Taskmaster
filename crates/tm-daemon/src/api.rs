@@ -2542,13 +2542,14 @@ async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
 }
 
 impl App {
-    /// [`check_models`] from the cached lists, asking the CLIs again only when a model is not
-    /// in them (it may be newer than the list).
+    /// [`check_models`] from a fresh list. A report older than [`crate::provider_cache::FRESH`]
+    /// is asked again before a previously chosen model is accepted. A model missing from that
+    /// fresh list is asked once more, in case the CLI added it after the list was read.
     async fn check_models_cached(&self, roles: &Roles, models: &Models) -> anyhow::Result<()> {
         let cache = self.providers.clone();
         let cached = crate::check_models_with(roles, models, |id: &str| {
             let (cache, id) = (cache.clone(), id.to_string());
-            async move { cache.report(&id).await }
+            async move { cache.report_for_chosen(&id).await }
         })
         .await;
         if cached.is_ok() {

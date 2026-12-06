@@ -148,6 +148,19 @@ export function toRequest(choice: Choice): { roles: Roles; models: Models } {
   return { roles, models };
 }
 
+/**
+ * A saved model id when this provider still lists it, otherwise that provider's default.
+ * An empty list is left alone: a failed listing is not proof the model was removed.
+ */
+export function offeredModel(provider: Provider | null | undefined, saved: string | null | undefined): string {
+  const id = (saved ?? "").trim();
+  if (!provider) return id;
+  const models = provider.models ?? [];
+  if (!id) return models.find((model) => model.default)?.id || models[0]?.id || "";
+  if (!models.length || models.some((model) => model.id === id)) return id;
+  return models.find((model) => model.default)?.id || models[0]?.id || "";
+}
+
 /** Why a choice cannot be used, from what the providers list returned, or null. */
 export function problemWith(providers: Provider[], pick: RoleDefault | null): string | null {
   if (!pick) return "Choose a provider";

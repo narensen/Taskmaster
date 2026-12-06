@@ -2339,6 +2339,8 @@ export interface VirtualDesktopStatus {
 
 export interface ComputerCapabilities {
   enabled: boolean;
+  /** Computer bots may use the desktop until computer_use is explicitly saved false. */
+  bot_desktop?: boolean;
   mode: "host" | "virtual" | string;
   virtual_desktop: VirtualDesktopStatus;
   display: string | null;

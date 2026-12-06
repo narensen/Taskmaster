@@ -273,11 +273,16 @@ pub(crate) struct ComputerToggleBody {
     enabled: bool,
 }
 
+fn computer_caps(project: &std::path::Path, enabled: bool) -> crate::computer_use::ComputerCapabilities {
+    let mut caps = crate::computer_use::detect_capabilities(enabled);
+    caps.bot_desktop = crate::computer_use::computer_bot_desktop_enabled(project);
+    caps
+}
+
 pub(crate) async fn computer_status(State(app): State<Arc<App>>) -> Reply {
     let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
     let enabled = settings.computer_use || crate::computer_use::computer_use_env_enabled();
-    let caps = crate::computer_use::detect_capabilities(enabled);
-    ok(json!(caps))
+    ok(json!(computer_caps(&app.project(), enabled)))
 }
 
 pub(crate) async fn computer_toggle(
@@ -287,15 +292,15 @@ pub(crate) async fn computer_toggle(
     let file = crate::settings::settings_file(&app.project());
     crate::settings::write_setting_at(&file, "computer_use", json!(body.enabled), false)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-    let caps = crate::computer_use::detect_capabilities(
+    let caps = computer_caps(
+        &app.project(),
         body.enabled || crate::computer_use::computer_use_env_enabled(),
     );
     ok(json!(caps))
 }
 
 fn require_computer_use_enabled(app: &App) -> Result<(), super::ApiError> {
-    let settings = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    if settings.computer_use || crate::computer_use::computer_use_env_enabled() {
+    if crate::computer_use::computer_bot_desktop_enabled(&app.project()) {
         Ok(())
     } else {
         Err(fail(
@@ -433,6 +438,8 @@ pub(crate) async fn start_computer_session(
         });
     let harness = crate::computer_team::resolve_default_harness(&app.project(), req_harness.as_deref());
     let model = crate::computer_team::resolve_default_model(req_model.as_deref());
+    let model = crate::computer_team::model_if_still_offered(Some(&app.providers), &harness, model).await;
+    crate::computer_team::drop_saved_if_unlisted(&app.providers, &harness).await;
     let parent_session_id = body
         .parent_session_id
         .as_deref()
@@ -504,7 +511,7 @@ pub(crate) async fn computer_mode(
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    ok(json!(crate::computer_use::detect_capabilities(enabled)))
+    ok(json!(computer_caps(&app.project(), enabled)))
 }
 
 pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply {
@@ -513,7 +520,7 @@ pub(super) async fn computer_virtual_stop(State(app): State<Arc<App>>) -> Reply 
     tokio::task::spawn_blocking(crate::virtual_desktop::stop)
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
-    ok(json!(crate::computer_use::detect_capabilities(enabled)))
+    ok(json!(computer_caps(&app.project(), enabled)))
 }
 
 #[derive(Deserialize, Default)]

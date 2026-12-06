@@ -2,7 +2,7 @@
 // refreshes behind it. Hovering a run or a file asks for it early.
 
 import { QueryClient, useQuery } from "@tanstack/react-query";
-import { api } from "./api";
+import { api, type Provider } from "./api";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -54,9 +54,37 @@ export function useCachedLoad<T>(key: readonly unknown[], fn: () => Promise<T>, 
   };
 }
 
+/** A harness list just read from the CLI. It wins over an older cached list for that id. */
+const freshReports = new Map<string, Provider>();
+
+function overlayProviders(list: Provider[]): Provider[] {
+  if (freshReports.size === 0) return list;
+  return list.map((provider) => freshReports.get(provider.id) ?? provider);
+}
+
+async function loadProviders(): Promise<Provider[]> {
+  return overlayProviders(await api.providers());
+}
+
+/** Ask one harness for its models now and fold that report into the shared list. */
+export async function refreshProvider(harness: string): Promise<void> {
+  const fresh = await api.providers(harness, true);
+  for (const provider of fresh) freshReports.set(provider.id, provider);
+  queryClient.setQueryData<Provider[]>(keys.providers, (prev) => {
+    if (!prev) return prev;
+    const list = [...prev];
+    for (const provider of fresh) {
+      const at = list.findIndex((item) => item.id === provider.id);
+      if (at >= 0) list[at] = provider;
+      else list.push(provider);
+    }
+    return list;
+  });
+}
+
 /** Prefetch core Settings endpoints silently before the user clicks Settings. */
 export function prefetchSettings() {
-  void queryClient.prefetchQuery({ queryKey: keys.providers, queryFn: () => api.providers(), staleTime: 5 * 60_000 });
+  void queryClient.prefetchQuery({ queryKey: keys.providers, queryFn: loadProviders, staleTime: 5 * 60_000 });
   void queryClient.prefetchQuery({ queryKey: keys.computerStatus, queryFn: api.computerStatus, staleTime: 30_000 });
   void queryClient.prefetchQuery({ queryKey: keys.webAccess, queryFn: api.webAccess, staleTime: 30_000 });
 }
@@ -72,7 +100,7 @@ export function useSettings() {
 
 /** Asking every harness for its models is slow, so the answer is kept for a few minutes. */
 export function useProviders() {
-  return useQuery({ queryKey: keys.providers, queryFn: () => api.providers(), staleTime: 5 * 60_000 });
+  return useQuery({ queryKey: keys.providers, queryFn: loadProviders, staleTime: 5 * 60_000 });
 }
 
 export function useProjectFiles() {

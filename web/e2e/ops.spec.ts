@@ -389,16 +389,17 @@ test("each bot keeps one isolated continuous chat and non-computer MCP bots neve
   });
 
   await open("/computer");
-  // Chad PA shows only its own isolated conversation initially
+  // Chad PA shows only its own isolated conversation initially. There is no chat inbox.
   await expect(page.locator(".comp-messages")).toContainText("All caught up.");
   await expect(page.locator(".comp-messages")).not.toContainText("Notes drafted via docs MCP.");
+  await expect(page.getByTestId("computer-chats-btn")).toHaveCount(0);
+  await expect(page.getByTestId("virtual-chrome-signin-btn")).toHaveCount(0);
 
-  // Switch to MCP-only Writer Bot via Chats popup (lists 1 conversation per bot)
-  await page.getByTestId("computer-chats-btn").click();
-  const dialog = page.getByRole("dialog", { name: "Computer conversations" });
+  // Switch to MCP-only Writer Bot. Each bot is its one chat.
+  await page.getByTestId("computer-bot-switcher").click();
+  const dialog = page.getByRole("dialog", { name: "Choose a bot" });
   await expect(dialog).toBeVisible();
-  await expect(dialog.locator(".comp-thread-row")).toHaveCount(2);
-  await dialog.locator(".comp-thread-item", { hasText: "Writer Bot" }).click();
+  await dialog.locator(".comp-bot-pop-item", { hasText: "Writer Bot" }).click();
 
   // Writer Bot loads ONLY its own isolated conversation, shows MCP Mode badge, and hides Computer controls
   await expect(page.locator(".comp-messages")).toContainText("Notes drafted via docs MCP.");
@@ -1010,6 +1011,71 @@ test("stress-tests live SSE streaming, queueing, slide revision, secret masking,
 
   expect(pageErrors, `Uncaught page errors: ${pageErrors.join("; ")}`).toEqual([]);
   expect(consoleErrors, `Console errors: ${consoleErrors.join("; ")}`).toEqual([]);
+});
+
+test("hides Virtual Chrome Sign-In button in My Screen (host) mode and shows it in Virtual mode", async ({ open, page }) => {
+  let currentMode: "host" | "virtual" = "host";
+  await page.route("**/api/computer/status", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        enabled: true,
+        bot_desktop: true,
+        mode: currentMode,
+        os: "linux",
+        wayland: false,
+        wayland_remote_connected: false,
+        virtual_desktop: {
+          supported: true,
+          xvfb_installed: true,
+          running: currentMode === "virtual",
+          display: currentMode === "virtual" ? ":99" : null,
+          resolution: "1920x1080",
+        },
+        screen_tool: currentMode === "virtual" ? "scrot" : "xdg-desktop-portal",
+        input_tool: currentMode === "virtual" ? "xdotool" : "wayland-portal",
+        ocr_tool: "tesseract",
+        cdp_ready: currentMode === "virtual",
+        notes: [],
+      }),
+    });
+  });
+  await page.route("**/api/computer/mode", async (route) => {
+    const body = JSON.parse(route.request().postData() || "{}") as { mode?: string };
+    currentMode = body.mode === "virtual" ? "virtual" : "host";
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        enabled: true,
+        bot_desktop: true,
+        mode: currentMode,
+        os: "linux",
+        wayland: false,
+        wayland_remote_connected: false,
+        virtual_desktop: {
+          supported: true,
+          xvfb_installed: true,
+          running: currentMode === "virtual",
+          display: currentMode === "virtual" ? ":99" : null,
+          resolution: "1920x1080",
+        },
+        screen_tool: currentMode === "virtual" ? "scrot" : "xdg-desktop-portal",
+        input_tool: currentMode === "virtual" ? "xdotool" : "wayland-portal",
+        ocr_tool: "tesseract",
+        cdp_ready: currentMode === "virtual",
+        notes: [],
+      }),
+    });
+  });
+
+  await open("/computer");
+  await expect(page.getByRole("button", { name: "My Screen" })).toHaveClass(/is-on/);
+  await expect(page.getByTestId("virtual-chrome-signin-btn")).toHaveCount(0);
+
+  await page.getByRole("button", { name: /^Virtual$/ }).click();
+  await expect(page.getByTestId("virtual-chrome-signin-btn")).toBeVisible();
 });
 
 

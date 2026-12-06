@@ -1,12 +1,12 @@
-//! Native desktop sandbox border & top-right AI status bar overlay.
+//! Native desktop sandbox frame and thick streaming overlay.
 //!
-//! Renders 4 crisp 8px matte-black edge borders with a subtle inner hairline, a floating
-//! top-right status bar (`TASKMASTER · NEXT ACT` / `<next act>` | `Stop`, or
-//! `HUMAN NEEDED` / `<reason>` | `Done`), and a dedicated monochrome `Taskmaster` Agent
-//! Cursor offset +12px from the click hotspot `(x, y)`.
+//! Renders a 22px matte-black edge frame (click-through, so the desktop still receives
+//! clicks), a thick top-right card with the live reply and the current act, and a
+//! monochrome Taskmaster cursor offset +12px from the click hotspot `(x, y)`.
 //!
-//! There is NO full-screen window over the center of the display, so Wayland RemoteDesktop
-//! clicks and human login/2FA inputs always hit underlying apps directly.
+//! There is no full-screen window over the center of the display, so Wayland RemoteDesktop
+//! clicks and human login/2FA inputs hit the apps underneath. Only the card and its Stop
+//! button take clicks.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -20,7 +20,9 @@ import gi
 gi.require_version('Gtk', '3.0')
 from gi.repository import Gtk, Gdk, GLib
 
-BORDER = 8
+BORDER = 22
+CARD_H = 118
+CARD_W = 640
 
 def rounded_rect(cr, x, y, w, h, r):
     r = min(r, w / 2.0, h / 2.0)
@@ -55,12 +57,19 @@ class EdgeBorder(Gtk.Window):
         self.resize(w, h)
         self.move(x, y)
         self.connect('draw', self.on_draw)
+        self.connect('realize', self.on_realize)
         self.show_all()
         self.move(x, y)
 
+    def on_realize(self, *_):
+        # The frame is paint only. Clicks fall through to the desktop.
+        win = self.get_window()
+        if win is not None:
+            win.input_shape_combine_region(cairo.Region(), 0, 0)
+
     def on_draw(self, _, cr):
         cr.set_operator(cairo.OPERATOR_SOURCE)
-        cr.set_source_rgba(0.03, 0.03, 0.035, 0.96)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.96)
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
 
@@ -92,8 +101,9 @@ class TopPill(Gtk.Window):
         self.sw = sw
         self.mode = 'running'
         self.reason = ''
-        self.phase = 'Starting'
-        self.act_text = 'Preparing next step…'
+        self.phase = 'Live'
+        self.act_text = 'Starting'
+        self.stream_text = ''
         self.step = None
         self.dock = 'right'
         self.custom_x = None
@@ -105,9 +115,9 @@ class TopPill(Gtk.Window):
         self._last_emitted_rect = None
         self.pulse = 0.0
         self.btn_hover = False
-        self.pad = 10
-        self.pw = 290
-        self.ph = 44
+        self.pad = 16
+        self.pw = CARD_W
+        self.ph = CARD_H
         self.win_w = self.pw + self.pad * 2
         self.win_h = self.ph + self.pad * 2
         self.btn_rect = (0, 0, 58, 26)
@@ -139,9 +149,12 @@ class TopPill(Gtk.Window):
         self.relayout()
         self.show_all()
 
+    def _face(self, cr, size, weight):
+        cr.select_font_face('Ubuntu Mono', cairo.FONT_SLANT_NORMAL, weight)
+        cr.set_font_size(size)
+
     def _measure(self, size, weight, text):
-        self._measure_cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, weight)
-        self._measure_cr.set_font_size(size)
+        self._face(self._measure_cr, size, weight)
         return self._measure_cr.text_extents(text).x_advance
 
     def _ellipsize(self, size, weight, text, max_w):
@@ -159,37 +172,76 @@ class TopPill(Gtk.Window):
                 hi = mid - 1
         return best
 
-    def _kicker_and_headline(self):
+    def _kicker(self):
         if self.mode == 'needs_human':
-            return 'HUMAN NEEDED', (self.reason or 'Action required').strip()
-        step_part = f" · STEP {self.step}" if self.step else ""
-        kicker = f"TASKMASTER{step_part} · {(self.phase or 'Running').strip().upper()}"
-        headline = (self.act_text or 'Taskmaster Running').strip()
-        return kicker, headline
+            return 'HUMAN NEEDED'
+        step_part = f"  ·  STEP {self.step}" if self.step else ""
+        phase = (self.phase or 'Live').strip().upper()
+        act = ' '.join((self.act_text or '').split())
+        stream = ' '.join((self.stream_text or '').split())
+        if stream and act and act.lower() not in stream.lower():
+            return f"TASKMASTER  ·  {phase}{step_part}  ·  {act}"
+        return f"TASKMASTER  ·  {phase}{step_part}"
+
+    def _body(self):
+        if self.mode == 'needs_human':
+            return ' '.join((self.reason or 'Waiting for you').split())
+        stream = ' '.join((self.stream_text or '').split())
+        if stream:
+            return stream
+        return ' '.join((self.act_text or 'Starting').split()) or 'Starting'
+
+    def _two_lines(self, text, size, weight, max_w):
+        text = text or ''
+        if self._measure(size, weight, text) <= max_w:
+            return text, ''
+        budget = max_w * 1.9
+        lo, hi = 0, len(text)
+        start = len(text)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = text[mid:].lstrip()
+            if mid > 0:
+                cand = '…' + cand
+            if self._measure(size, weight, cand) <= budget:
+                start = mid
+                hi = mid - 1
+            else:
+                lo = mid + 1
+        shown = text[start:].lstrip()
+        if start > 0:
+            shown = '…' + shown
+        lo, hi = 0, len(shown)
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if self._measure(size, weight, shown[:mid]) <= max_w:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best >= len(shown):
+            return shown, ''
+        sp = shown.rfind(' ', 0, best)
+        cut = sp if sp >= 8 else best
+        line2 = shown[cut:].strip()
+        return shown[:cut].rstrip(), self._ellipsize(size, weight, line2, max_w)
 
     def relayout(self):
-        kicker, headline = self._kicker_and_headline()
-        min_pw = 248
-        max_pw = min(460, max(min_pw, self.sw - 2 * BORDER - 36))
-        left_pad = 30
-        right_block = 84
-        kw = self._measure(9.5, cairo.FONT_WEIGHT_BOLD, kicker)
-        hw = self._measure(12.0, cairo.FONT_WEIGHT_BOLD, headline)
-        needed = left_pad + max(kw, hw) + right_block
-        self.pw = int(max(min_pw, min(max_pw, math.ceil(needed))))
-        self.ph = 44
+        self.pw = int(min(CARD_W, max(460, self.sw - 2 * BORDER - 48)))
+        self.ph = CARD_H
         self.win_w = self.pw + self.pad * 2
         self.win_h = self.ph + self.pad * 2
-        btn_w = 58
-        btn_h = 26
+        btn_w = 108
+        btn_h = 40
         self.btn_rect = (
-            self.pad + self.pw - btn_w - 8,
+            self.pad + self.pw - btn_w - 18,
             self.pad + int((self.ph - btn_h) / 2),
             btn_w,
             btn_h,
         )
-        left_px = max(0, BORDER + 10 - self.pad)
-        right_px = max(0, self.sw - BORDER - 10 - self.pw - self.pad)
+        left_px = max(0, BORDER + 16 - self.pad)
+        right_px = max(0, self.sw - BORDER - 16 - self.pw - self.pad)
         if self.dock == 'left':
             px = left_px
         elif self.dock == 'custom' and self.custom_x is not None:
@@ -241,8 +293,8 @@ class TopPill(Gtk.Window):
     def on_motion(self, _, ev):
         if self.dragging:
             dx = ev.x_root - self.drag_origin_root_x
-            left_px = max(0, BORDER + 10 - self.pad)
-            right_px = max(0, self.sw - BORDER - 10 - self.pw - self.pad)
+            left_px = max(0, BORDER + 16 - self.pad)
+            right_px = max(0, self.sw - BORDER - 16 - self.pw - self.pad)
             new_px = max(left_px, min(right_px, int(round(self.drag_origin_px + dx))))
             self.dock = 'custom'
             self.custom_x = new_px
@@ -277,8 +329,8 @@ class TopPill(Gtk.Window):
     def on_release(self, _, ev):
         if ev.button == 1 and self.dragging:
             self.dragging = False
-            left_px = max(0, BORDER + 10 - self.pad)
-            right_px = max(0, self.sw - BORDER - 10 - self.pw - self.pad)
+            left_px = max(0, BORDER + 16 - self.pad)
+            right_px = max(0, self.sw - BORDER - 16 - self.pw - self.pad)
             if abs(self.px - left_px) <= 60:
                 self.dock = 'left'
                 self.custom_x = None
@@ -296,89 +348,91 @@ class TopPill(Gtk.Window):
         cr.set_operator(cairo.OPERATOR_OVER)
 
         ox, oy, pw, ph = self.pad, self.pad, self.pw, self.ph
-        r = 12.0
+        r = 16.0
 
-        # Soft layered shadow under the floating status bar
-        for spread, alpha in [(5, 0.14), (3, 0.22), (1.5, 0.30)]:
-            rounded_rect(cr, ox - spread * 0.4, oy + spread * 0.55, pw + spread * 0.8, ph + spread * 0.4, r + spread * 0.4)
+        for spread, alpha in [(10, 0.18), (5, 0.28), (2, 0.36)]:
+            rounded_rect(cr, ox - spread * 0.35, oy + spread * 0.7, pw + spread * 0.7, ph + spread * 0.45, r + spread * 0.3)
             cr.set_source_rgba(0.0, 0.0, 0.0, alpha)
             cr.fill()
 
-        # Bar body (deep obsidian matte)
         rounded_rect(cr, ox, oy, pw, ph, r)
-        cr.set_source_rgba(0.04, 0.04, 0.045, 0.96)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.94)
         cr.fill_preserve()
         if self.mode == 'needs_human':
-            cr.set_source_rgba(0.96, 0.72, 0.24, 0.55)
+            cr.set_source_rgba(0.85, 0.48, 0.02, 0.85)
         else:
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.18)
-        cr.set_line_width(1.0)
+            cr.set_source_rgba(0.16, 0.16, 0.16, 1.0)
+        cr.set_line_width(1.5)
         cr.stroke()
 
-        # Breathing status dot + subtle halo
         wave = 0.5 + 0.5 * math.sin(self.pulse)
-        dot_x = ox + 16.5
-        dot_y = oy + ph / 2.0
+        dot_x = ox + 26.0
+        dot_y = oy + 28.0
         if self.mode == 'needs_human':
-            cr.set_source_rgba(0.96, 0.72, 0.24, 0.18 + 0.16 * wave)
-            cr.arc(dot_x, dot_y, 7.0, 0, 2.0 * math.pi)
+            cr.set_source_rgba(0.85, 0.48, 0.02, 0.22 + 0.16 * wave)
+            cr.arc(dot_x, dot_y, 9.0, 0, 2.0 * math.pi)
             cr.fill()
-            cr.set_source_rgba(0.98, 0.76, 0.28, 0.82 + 0.18 * wave)
+            cr.set_source_rgba(0.98, 0.62, 0.16, 0.95)
         else:
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 + 0.12 * wave)
-            cr.arc(dot_x, dot_y, 7.0, 0, 2.0 * math.pi)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 + 0.10 * wave)
+            cr.arc(dot_x, dot_y, 9.0, 0, 2.0 * math.pi)
             cr.fill()
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.65 + 0.35 * wave)
-        cr.arc(dot_x, dot_y, 3.5, 0, 2.0 * math.pi)
+            cr.set_source_rgba(0.90, 0.90, 0.90, 0.92)
+        cr.arc(dot_x, dot_y, 4.0, 0, 2.0 * math.pi)
         cr.fill()
 
         bx, by, bw, bh = self.btn_rect
-        max_text_w = max(80.0, (bx - 12.0) - (ox + 29.0))
-        kicker, headline = self._kicker_and_headline()
-        kicker_clip = self._ellipsize(9.5, cairo.FONT_WEIGHT_BOLD, kicker, max_text_w)
-        head_clip = self._ellipsize(12.0, cairo.FONT_WEIGHT_BOLD, headline, max_text_w)
+        text_x = ox + 44.0
+        max_text_w = max(120.0, (bx - 22.0) - text_x)
+        kicker = self._ellipsize(12.0, cairo.FONT_WEIGHT_BOLD, self._kicker(), max_text_w)
+        line1, line2 = self._two_lines(self._body(), 18.0, cairo.FONT_WEIGHT_BOLD, max_text_w)
 
-        # Two-line status readout: kicker (NEXT ACT / THINKING / HUMAN NEEDED) + actual act
-        cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(9.5)
+        self._face(cr, 12.0, cairo.FONT_WEIGHT_BOLD)
         if self.mode == 'needs_human':
-            cr.set_source_rgba(0.98, 0.76, 0.28, 0.96)
+            cr.set_source_rgba(0.98, 0.72, 0.28, 0.96)
         else:
-            cr.set_source_rgba(0.62, 0.62, 0.68, 0.95)
-        cr.move_to(ox + 29.0, oy + 16.0)
-        cr.show_text(kicker_clip)
+            cr.set_source_rgba(0.48, 0.48, 0.48, 1.0)
+        cr.move_to(text_x, oy + 32.0)
+        cr.show_text(kicker)
 
-        cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(12.0)
-        cr.set_source_rgba(0.97, 0.97, 0.98, 0.98)
-        cr.move_to(ox + 29.0, oy + 32.5)
-        cr.show_text(head_clip)
+        self._face(cr, 18.0, cairo.FONT_WEIGHT_BOLD)
+        cr.set_source_rgba(0.93, 0.93, 0.93, 1.0)
+        cr.move_to(text_x, oy + 62.0)
+        cr.show_text(line1)
+        caret_x = text_x + self._measure(18.0, cairo.FONT_WEIGHT_BOLD, line1)
+        caret_y = oy + 48.0
+        if line2:
+            cr.move_to(text_x, oy + 88.0)
+            cr.show_text(line2)
+            caret_x = text_x + self._measure(18.0, cairo.FONT_WEIGHT_BOLD, line2)
+            caret_y = oy + 74.0
+        if self.mode != 'needs_human' and wave > 0.45:
+            cr.set_source_rgba(0.90, 0.90, 0.90, 0.9)
+            cr.rectangle(caret_x + 3.0, caret_y, 9.0, 16.0)
+            cr.fill()
 
-        # Subtle vertical divider before action button
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12)
+        cr.set_source_rgba(0.16, 0.16, 0.16, 1.0)
         cr.set_line_width(1.0)
-        cr.move_to(bx - 8.5, oy + 9)
-        cr.line_to(bx - 8.5, oy + ph - 9)
+        cr.move_to(bx - 16.0, oy + 22)
+        cr.line_to(bx - 16.0, oy + ph - 22)
         cr.stroke()
 
-        # Single pill action button: Stop (running) or Done (needs_human)
         rounded_rect(cr, bx, by, bw, bh, 8.0)
         if self.mode == 'needs_human':
-            cr.set_source_rgba(1.0, 1.0, 1.0, 1.0 if self.btn_hover else 0.90)
+            cr.set_source_rgba(0.93, 0.93, 0.93, 1.0 if self.btn_hover else 0.92)
             cr.fill()
-            cr.set_source_rgba(0.04, 0.04, 0.05, 1.0)
+            cr.set_source_rgba(0.0, 0.0, 0.0, 1.0)
             btn_text = 'Done'
         else:
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.22 if self.btn_hover else 0.11)
+            cr.set_source_rgba(0.10, 0.10, 0.10, 1.0 if self.btn_hover else 0.0)
             cr.fill_preserve()
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.28 if self.btn_hover else 0.18)
-            cr.set_line_width(1.0)
+            cr.set_source_rgba(0.23, 0.23, 0.23, 1.0)
+            cr.set_line_width(1.5)
             cr.stroke()
-            cr.set_source_rgba(0.96, 0.96, 0.97, 0.98)
+            cr.set_source_rgba(0.93, 0.93, 0.93, 1.0)
             btn_text = 'Stop'
 
-        cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(11.0)
+        self._face(cr, 14.0, cairo.FONT_WEIGHT_BOLD)
         ext = cr.text_extents(btn_text)
         cr.move_to(bx + (bw - ext.width) / 2.0 - ext.x_bearing, by + (bh - ext.height) / 2.0 - ext.y_bearing)
         cr.show_text(btn_text)
@@ -506,9 +560,9 @@ class AgentCursor(Gtk.Window):
         cr.set_line_width(1.0)
         cr.stroke()
 
-        cr.select_font_face('Inter', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(9.5)
-        cr.set_source_rgba(0.96, 0.96, 0.97, 0.98)
+        cr.select_font_face('Ubuntu Mono', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(11.0)
+        cr.set_source_rgba(0.93, 0.93, 0.93, 1.0)
         ext = cr.text_extents('Taskmaster')
         cr.move_to(bx + (bw - ext.width) / 2.0 - ext.x_bearing, by + (bh - ext.height) / 2.0 - ext.y_bearing)
         cr.show_text('Taskmaster')
@@ -565,6 +619,9 @@ def apply_cmd(msg):
             s = msg.get('step')
             pill.step = int(s) if s is not None and int(s) > 0 else None
         pill.relayout()
+    elif cmd == 'stream':
+        pill.stream_text = str(msg.get('text') or '')
+        pill.queue_draw()
     elif cmd == 'dodge':
         x = msg.get('x')
         y = msg.get('y')
@@ -740,6 +797,15 @@ pub fn set_state(mode: &str, reason: &str) {
     send_json(json!({ "cmd": "state", "mode": mode, "reason": reason }));
 }
 
+pub fn is_running() -> bool {
+    slot().lock().unwrap().is_some()
+}
+
+/// Replace the live reply shown in the thick card. The card keeps the tail.
+pub fn set_stream_text(text: &str) {
+    send_json(json!({ "cmd": "stream", "text": text }));
+}
+
 pub fn set_next_act(phase: &str, text: &str) {
     set_next_act_step(phase, text, None);
 }
@@ -785,14 +851,20 @@ mod tests {
 
     #[test]
     fn status_bar_anchors_top_right_and_renders_next_act() {
-        assert!(OVERLAY_SCRIPT.contains("self.sw - BORDER - 10 - self.pw - self.pad"));
+        assert!(OVERLAY_SCRIPT.contains("BORDER = 22"));
+        assert!(OVERLAY_SCRIPT.contains("CARD_H = 118"));
+        assert!(OVERLAY_SCRIPT.contains("self.sw - BORDER - 16 - self.pw - self.pad"));
         assert!(!OVERLAY_SCRIPT.contains("int((self.sw - self.win_w) / 2)"));
         assert!(OVERLAY_SCRIPT.contains("elif cmd == 'act':"));
+        assert!(OVERLAY_SCRIPT.contains("elif cmd == 'stream':"));
+        assert!(OVERLAY_SCRIPT.contains("self.stream_text"));
+        assert!(OVERLAY_SCRIPT.contains("Ubuntu Mono"));
         assert!(OVERLAY_SCRIPT.contains("self.act_text"));
         assert!(OVERLAY_SCRIPT.contains("self.phase"));
         assert!(OVERLAY_SCRIPT.contains("STEP {self.step}"));
         assert!(OVERLAY_SCRIPT.contains("msg.get('src_w')"));
         assert!(OVERLAY_SCRIPT.contains("def dodge_from"));
         assert!(OVERLAY_SCRIPT.contains("'event': 'hud_rect'"));
+        assert!(OVERLAY_SCRIPT.contains("input_shape_combine_region(cairo.Region(), 0, 0)"));
     }
 }

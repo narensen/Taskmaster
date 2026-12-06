@@ -1,10 +1,11 @@
 // The four seats of a run, each with its provider and model, changed in place before the
 // run starts. A quiet switch keeps the choice for the project.
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Sparkles } from "lucide-react";
 import { api, type Provider, type ProviderStatus } from "../api";
 import { RoleMark } from "../marks";
+import { refreshProvider } from "../query";
 import { SEATS, problemWith, seatChoice, suggestLineup, type Choice, type Seat } from "../rolechoice";
 import type { RoleDefault } from "../prefs";
 import { ProviderPicker } from "./ProviderPicker";
@@ -66,6 +67,29 @@ export function RoleDeck({
       gone = true;
     };
   }, [fresh]);
+  const refreshed = useRef(new Set<string>());
+  useEffect(() => {
+    const seen = new Set<string>();
+    for (const seat of SEATS) {
+      const pick = seatChoice(choice, seat.id);
+      if (!pick?.harness || !pick.model || seen.has(pick.harness)) continue;
+      seen.add(pick.harness);
+      const key = `${pick.harness}:${pick.model}`;
+      if (refreshed.current.has(key)) continue;
+      refreshed.current.add(key);
+      void refreshProvider(pick.harness).catch(() => undefined);
+    }
+  }, [choice]);
+  useEffect(() => {
+    for (const seat of SEATS) {
+      const pick = seatChoice(choice, seat.id);
+      if (!pick?.model) continue;
+      const provider = providers.find((item) => item.id === pick.harness);
+      if (!provider || provider.models.length === 0) continue;
+      if (provider.models.some((model) => model.id === pick.model)) continue;
+      onSeat(seat.id, { harness: pick.harness, model: null });
+    }
+  }, [choice, providers, onSeat]);
   return (
     <section className="role-deck" aria-label="Who plays each role">
       {fresh && missing.length > 0 && (

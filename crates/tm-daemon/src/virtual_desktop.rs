@@ -324,11 +324,23 @@ pub fn host_cdp_chrome_profile_dir() -> PathBuf {
     base.join(".taskmaster").join("host-cdp-chrome")
 }
 
+/// Directory where isolated per-app Virtual Computer profiles live (`~/.taskmaster/virtual-apps`).
+pub fn virtual_apps_profile_root() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".taskmaster").join("virtual-apps")
+}
+
 /// Configure a child command so X11/GTK/Qt/Electron/Chrome apps render strictly inside
 /// the isolated virtual Xvfb display and never leak onto the user's host Wayland screen.
 pub fn apply_virtual_env(cmd: &mut Command, display: &str) {
     cmd.env("DISPLAY", display)
         .env_remove("WAYLAND_DISPLAY")
+        .env_remove("ELECTRON_RUN_AS_NODE")
+        .env_remove("EGL_PLATFORM")
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("XAUTHORITY")
         .env("XDG_SESSION_TYPE", "x11")
         .env("GDK_BACKEND", "x11")
         .env("QT_QPA_PLATFORM", "xcb")
@@ -807,31 +819,485 @@ pub fn launch_cdp_chrome_host(url: Option<&str>) -> anyhow::Result<String> {
     bail!("no Chrome/Chromium binary installed on PATH")
 }
 
-/// Launch any requested app strictly inside the isolated virtual display.
-pub fn launch_app_in_virtual(display: &str, app: &str) -> anyhow::Result<String> {
-    let low = app.trim().to_ascii_lowercase();
+#[derive(Debug, Clone)]
+pub struct DesktopAppEntry {
+    pub id: String,
+    pub name: String,
+    pub exec_prog: String,
+    pub exec_args: Vec<String>,
+    pub wm_class: String,
+    pub terminal: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct VirtualAppLaunch {
+    pub message: String,
+    pub window_terms: Vec<String>,
+}
+
+fn desktop_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/snapd/desktop/applications"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.insert(0, home.join(".local/share/applications"));
+        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+    dirs
+}
+
+/// Split an XDG `Exec=` line handling double/single quotes and stripping `%u`/`%f`/etc. field codes.
+fn parse_desktop_exec(raw: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in raw.trim().chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '\\' => escape = true,
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let filtered: Vec<String> = tokens
+        .into_iter()
+        .filter(|t| !matches!(t.as_str(), "%f" | "%F" | "%u" | "%U" | "%d" | "%D" | "%n" | "%N" | "%i" | "%c" | "%k" | "%v" | "%m"))
+        .collect();
+    let prog = filtered.first()?.clone();
+    if prog == "true" || prog.is_empty() {
+        return None;
+    }
+    Some((prog, filtered[1..].to_vec()))
+}
+
+fn parse_desktop_file(path: &Path) -> Option<DesktopAppEntry> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut in_main = false;
+    let mut app_type = String::new();
+    let mut name = String::new();
+    let mut exec_raw = String::new();
+    let mut wm_class = String::new();
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut terminal = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_main = trimmed == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "Type" => app_type = v.to_string(),
+            "Name" => name = v.to_string(),
+            "Exec" => exec_raw = v.to_string(),
+            "StartupWMClass" => wm_class = v.to_string(),
+            "NoDisplay" => no_display = v.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = v.eq_ignore_ascii_case("true"),
+            "Terminal" => terminal = v.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    if app_type != "Application" || no_display || hidden || name.is_empty() {
+        return None;
+    }
+    let (exec_prog, exec_args) = parse_desktop_exec(&exec_raw)?;
+    let id = path.file_stem()?.to_string_lossy().to_string();
+    Some(DesktopAppEntry { id, name, exec_prog, exec_args, wm_class, terminal })
+}
+
+/// Discover installed Linux desktop GUI applications via standard `.desktop` entries.
+pub fn scan_desktop_apps() -> Vec<DesktopAppEntry> {
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for dir in desktop_app_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                continue;
+            }
+            if let Some(app) = parse_desktop_file(&p)
+                && seen_ids.insert(app.id.to_ascii_lowercase())
+            {
+                out.push(app);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+fn canonical_app_aliases(query: &str) -> (Vec<&'static str>, Vec<String>) {
+    let low = query.trim().to_ascii_lowercase();
+    let mut bins = Vec::new();
+    let mut terms = Vec::new();
+    match low.as_str() {
+        "t3" | "t3code" | "t3 code" | "t3-code" | "t3 code (beta)" | "com.t3tools.t3code" => {
+            bins.extend(["t3code", "com.t3tools.T3Code"]);
+            terms.extend(["T3 Code".to_string(), "t3code".to_string()]);
+        }
+        "vscode" | "vs code" | "visual studio code" | "code" => {
+            bins.push("code");
+            terms.extend(["Visual Studio Code".to_string(), "Code".to_string()]);
+        }
+        "cursor" => {
+            bins.push("cursor");
+            terms.push("Cursor".to_string());
+        }
+        "opencode" | "open code" | "opencode desktop" | "ai.opencode" | "ai.opencode.desktop" | "opencode-desktop" => {
+            bins.extend(["ai.opencode", "opencode-desktop", "ai.opencode.desktop"]);
+            terms.push("OpenCode".to_string());
+        }
+        "antigravity" | "agy" => {
+            bins.extend(["antigravity", "agy"]);
+            terms.push("Antigravity".to_string());
+        }
+        "claude" | "claude desktop" | "claude-desktop" | "com.anthropic.claude" => {
+            bins.extend(["claude-desktop", "com.anthropic.Claude"]);
+            terms.push("Claude".to_string());
+        }
+        "files" | "file manager" | "nautilus" | "org.gnome.nautilus" => {
+            bins.extend(["nautilus", "thunar", "pcmanfm", "nemo"]);
+            terms.extend(["Files".to_string(), "Home".to_string(), "nautilus".to_string()]);
+        }
+        "terminal" | "gnome-terminal" | "org.gnome.terminal" | "shell" => {
+            bins.extend(["gnome-terminal", "kitty", "alacritty", "xfce4-terminal", "konsole", "xterm"]);
+            terms.extend(["Terminal".to_string(), "bash".to_string()]);
+        }
+        _ => {
+            terms.push(query.trim().to_string());
+        }
+    }
+    (bins, terms)
+}
+
+/// Candidate window title / WMClass fragments for `switch_app` / `focus_window` matching on X11.
+pub fn virtual_window_terms(query: &str) -> Vec<String> {
+    let low = query.trim().to_ascii_lowercase();
     if matches!(low.as_str(), "chrome" | "google-chrome" | "chromium" | "browser") {
-        return launch_browser_in_virtual(display, None);
+        return vec!["Google Chrome".into(), "Chromium".into(), "Chrome".into()];
     }
     if low == "firefox" {
-        return launch_browser_in_virtual(display, None);
+        return vec!["Firefox".into()];
     }
-    let resolved_name = match low.as_str() {
-        "vscode" | "vs code" => "code",
-        "files" | "file manager" => "nautilus",
-        "terminal" => "gnome-terminal",
-        other => other,
+    let (bins, mut terms) = canonical_app_aliases(query);
+    if let Some(entry) = find_matching_desktop_app(query, &bins) {
+        if !entry.name.is_empty() {
+            terms.push(entry.name);
+        }
+        if !entry.wm_class.is_empty() {
+            terms.push(entry.wm_class);
+        }
+    }
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+fn find_matching_desktop_app(query: &str, alias_bins: &[&str]) -> Option<DesktopAppEntry> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let apps = scan_desktop_apps();
+    let score = |app: &DesktopAppEntry| -> Option<u8> {
+        let id = app.id.to_ascii_lowercase();
+        let name = app.name.to_ascii_lowercase();
+        let base = Path::new(&app.exec_prog)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let wm = app.wm_class.to_ascii_lowercase();
+        if id == q || name == q || base == q || wm == q {
+            return Some(0);
+        }
+        if alias_bins.iter().any(|b| {
+            let bl = b.to_ascii_lowercase();
+            id == bl || base == bl || wm == bl
+        }) {
+            return Some(1);
+        }
+        if name.starts_with(&q) || id.contains(&q) || base.contains(&q) {
+            return Some(2);
+        }
+        None
     };
-    let bin = tm_harness::sandbox::resolve_binary(resolved_name)
-        .with_context(|| format!("application `{resolved_name}` is not installed on PATH"))?;
-    let mut cmd = Command::new(bin);
+    apps.into_iter()
+        .filter_map(|app| score(&app).map(|s| (s, app)))
+        .min_by_key(|(s, _)| *s)
+        .map(|(_, app)| app)
+}
+
+fn resolve_executable(prog: &str) -> Option<PathBuf> {
+    let p = Path::new(prog);
+    if p.is_absolute() && p.is_file() {
+        return Some(p.to_path_buf());
+    }
+    tm_harness::sandbox::resolve_binary(prog).ok()
+}
+
+fn is_electron_single_instance(prog: &str, id: &str, wm_class: &str) -> bool {
+    let joined = format!("{prog} {id} {wm_class}").to_ascii_lowercase();
+    [
+        "t3code", "t3tools", "/code", "vscode", "cursor", "opencode", "antigravity",
+        "claude-desktop", "anthropic.claude", "obsidian", "slack", "discord", "spotify", "postman",
+    ]
+    .iter()
+    .any(|kw| joined.contains(kw))
+}
+
+fn app_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() { "app".into() } else { trimmed.to_string() }
+}
+
+/// Format installed desktop GUI applications for the `computer_act(action='list_apps')` tool.
+pub fn format_installed_apps_summary() -> String {
+    let apps = scan_desktop_apps();
+    if apps.is_empty() {
+        return "No desktop .desktop applications found; pass a binary name on PATH to open_app/switch_app.".into();
+    }
+    let lines: Vec<String> = apps
+        .into_iter()
+        .take(65)
+        .map(|a| {
+            let cmd_name = Path::new(&a.exec_prog)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&a.id);
+            format!("- {} (app=`{}`)", a.name, cmd_name)
+        })
+        .collect();
+    format!("Installed desktop applications ({} shown — launch with `switch_app` or `open_app`):\n{}", lines.len(), lines.join("\n"))
+}
+
+/// Launch a resolved desktop app cleanly inside Host mode without forcing an isolated Virtual profile.
+pub fn launch_host_desktop_app(query: &str) -> anyhow::Result<String> {
+    let (bins, _) = canonical_app_aliases(query);
+    if let Some(entry) = find_matching_desktop_app(query, &bins)
+        && let Some(bin) = resolve_executable(&entry.exec_prog)
+    {
+        let mut cmd = Command::new(&bin);
+        cmd.args(&entry.exec_args);
+        cmd.env_remove("ELECTRON_RUN_AS_NODE");
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.spawn().with_context(|| format!("failed to launch `{}`", entry.name))?;
+        return Ok(format!("launched `{}`", entry.name));
+    }
+    for cand in bins.iter().copied().chain(std::iter::once(query.trim())) {
+        if let Ok(bin) = tm_harness::sandbox::resolve_binary(cand) {
+            let mut cmd = Command::new(bin);
+            cmd.env_remove("ELECTRON_RUN_AS_NODE");
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            cmd.spawn().with_context(|| format!("failed to launch `{query}`"))?;
+            return Ok(format!("launched `{query}`"));
+        }
+    }
+    bail!("application `{query}` is not installed (run `computer_act(action='list_apps')` to inspect installed apps)")
+}
+
+/// Launch any requested app strictly inside the isolated virtual display (`Xvfb :99`), isolating
+/// Electron user-data directories and D-Bus desktop apps so they never forward to the Host session.
+pub fn launch_app_in_virtual_detailed(display: &str, app: &str) -> anyhow::Result<VirtualAppLaunch> {
+    let trimmed = app.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(low.as_str(), "chrome" | "google-chrome" | "chromium" | "browser") {
+        let msg = launch_browser_in_virtual(display, None)?;
+        return Ok(VirtualAppLaunch {
+            message: msg,
+            window_terms: vec!["Google Chrome".into(), "Chromium".into(), "Chrome".into()],
+        });
+    }
+    if low == "firefox" {
+        let msg = launch_browser_in_virtual(display, None)?;
+        return Ok(VirtualAppLaunch {
+            message: msg,
+            window_terms: vec!["Firefox".into()],
+        });
+    }
+
+    let (alias_bins, mut terms) = canonical_app_aliases(trimmed);
+    let desktop_match = find_matching_desktop_app(trimmed, &alias_bins);
+    let (display_label, bin_path, mut extra_args, app_id, wm_class, is_terminal_app) =
+        if let Some(ref entry) = desktop_match
+            && let Some(resolved) = resolve_executable(&entry.exec_prog)
+        {
+            if !entry.name.is_empty() {
+                terms.push(entry.name.clone());
+            }
+            if !entry.wm_class.is_empty() {
+                terms.push(entry.wm_class.clone());
+            }
+            (
+                entry.name.clone(),
+                resolved,
+                entry.exec_args.clone(),
+                entry.id.clone(),
+                entry.wm_class.clone(),
+                entry.terminal,
+            )
+        } else {
+            let mut found = None;
+            for cand in alias_bins.iter().copied().chain(std::iter::once(trimmed)) {
+                if let Ok(resolved) = tm_harness::sandbox::resolve_binary(cand) {
+                    found = Some((cand.to_string(), resolved));
+                    break;
+                }
+            }
+            let Some((matched_name, resolved)) = found else {
+                bail!("application `{trimmed}` is not installed (call `computer_act(action='list_apps')` to see installed apps)");
+            };
+            terms.push(matched_name.clone());
+            (matched_name.clone(), resolved, Vec::new(), matched_name, String::new(), false)
+        };
+
+    let base_name = bin_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&app_id)
+        .to_ascii_lowercase();
+    terms.sort();
+    terms.dedup();
+
+    // Terminal=true CLI apps run inside an isolated virtual terminal window.
+    if is_terminal_app {
+        let term_bin = tm_harness::sandbox::resolve_binary("gnome-terminal")
+            .or_else(|_| tm_harness::sandbox::resolve_binary("xterm"))
+            .context("terminal app requires gnome-terminal or xterm")?;
+        let use_dbus = term_bin.file_name().and_then(|s| s.to_str()) == Some("gnome-terminal")
+            && tm_harness::sandbox::resolve_binary("dbus-run-session").is_ok();
+        let mut cmd = if use_dbus {
+            let mut c = Command::new(tm_harness::sandbox::resolve_binary("dbus-run-session")?);
+            c.args(["--", term_bin.to_str().unwrap_or("gnome-terminal"), "--wait", "--"]);
+            c.arg(&bin_path);
+            c
+        } else {
+            let mut c = Command::new(&term_bin);
+            c.args(["-e", bin_path.to_str().unwrap_or(trimmed)]);
+            c
+        };
+        cmd.args(&extra_args);
+        apply_virtual_env(&mut cmd, display);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.spawn().with_context(|| format!("failed to launch `{display_label}` inside virtual {display}"))?;
+        terms.push("Terminal".into());
+        return Ok(VirtualAppLaunch {
+            message: format!("launched `{display_label}` in virtual terminal ({display})"),
+            window_terms: terms,
+        });
+    }
+
+    // D-Bus single-instance GNOME apps (gnome-terminal, nautilus) forward to Host unless
+    // given an isolated session bus via `dbus-run-session`.
+    let needs_isolated_dbus = matches!(base_name.as_str(), "gnome-terminal" | "gnome-terminal.wrapper" | "nautilus" | "kgx");
+    if needs_isolated_dbus && let Ok(dbus_sess) = tm_harness::sandbox::resolve_binary("dbus-run-session") {
+        let mut cmd = Command::new(dbus_sess);
+        cmd.arg("--").arg(&bin_path);
+        if base_name.starts_with("gnome-terminal") {
+            cmd.arg("--wait");
+        } else if base_name == "nautilus" {
+            cmd.arg("--new-window");
+        }
+        cmd.args(&extra_args);
+        apply_virtual_env(&mut cmd, display);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.spawn().with_context(|| format!("failed to launch `{display_label}` inside virtual {display}"))?;
+        return Ok(VirtualAppLaunch {
+            message: format!("launched `{display_label}` inside virtual desktop {display}"),
+            window_terms: terms,
+        });
+    }
+
+    let mut cmd = Command::new(&bin_path);
     apply_virtual_env(&mut cmd, display);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("failed to launch `{resolved_name}` inside virtual {display}"))?;
-    Ok(format!("launched `{resolved_name}` inside virtual desktop {display}"))
+
+    // Electron / Chromium single-instance apps exit or focus the Host window unless given an
+    // isolated X11 profile + `--ozone-platform=x11 --disable-gpu` (and T3CODE_HOME for t3code).
+    if is_electron_single_instance(&bin_path.display().to_string(), &app_id, &wm_class) {
+        let slug = app_slug(&base_name);
+        let root = virtual_apps_profile_root().join(&slug);
+        let user_data = root.join("user-data");
+        let _ = std::fs::create_dir_all(&user_data);
+        if !extra_args.iter().any(|a| a.starts_with("--ozone-platform")) {
+            cmd.arg("--ozone-platform=x11");
+        }
+        if !extra_args.iter().any(|a| a == "--disable-gpu") {
+            cmd.arg("--disable-gpu");
+        }
+        if !extra_args.iter().any(|a| a.starts_with("--user-data-dir")) {
+            cmd.arg(format!("--user-data-dir={}", user_data.display()));
+        }
+        if matches!(base_name.as_str(), "code" | "cursor" | "antigravity")
+            && !extra_args.iter().any(|a| a == "--new-window")
+        {
+            cmd.arg("--new-window");
+        }
+        if base_name == "t3code" || app_id.to_ascii_lowercase().contains("t3code") {
+            let t3_home = root.join("t3");
+            let cfg_home = root.join("cfg");
+            let data_home = root.join("data");
+            let _ = std::fs::create_dir_all(&t3_home);
+            let _ = std::fs::create_dir_all(&cfg_home);
+            let _ = std::fs::create_dir_all(&data_home);
+            cmd.env("T3CODE_HOME", &t3_home)
+                .env("XDG_CONFIG_HOME", &cfg_home)
+                .env("XDG_DATA_HOME", &data_home);
+        }
+    }
+
+    cmd.args(extra_args.drain(..));
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.spawn()
+        .with_context(|| format!("failed to launch `{display_label}` inside virtual {display}"))?;
+    Ok(VirtualAppLaunch {
+        message: format!("launched `{display_label}` inside virtual desktop {display}"),
+        window_terms: terms,
+    })
+}
+
+/// Launch any requested app strictly inside the isolated virtual display.
+pub fn launch_app_in_virtual(display: &str, app: &str) -> anyhow::Result<String> {
+    launch_app_in_virtual_detailed(display, app).map(|l| l.message)
 }
 
 /// Normalize key chord names (e.g. `Super+Up`, `Ctrl+l`, `Enter`, `Esc`) to `xdotool key` syntax.
@@ -859,6 +1325,18 @@ pub fn normalize_xdotool_key(chord: &str) -> String {
             "end" => "End".to_string(),
             "page_down" | "pagedown" | "next" => "Page_Down".to_string(),
             "page_up" | "pageup" | "prior" => "Page_Up".to_string(),
+            "/" | "slash" => "slash".to_string(),
+            "?" | "question" => "question".to_string(),
+            "." | "period" => "period".to_string(),
+            "," | "comma" => "comma".to_string(),
+            ";" | "semicolon" => "semicolon".to_string(),
+            "'" | "apostrophe" => "apostrophe".to_string(),
+            "[" | "bracketleft" => "bracketleft".to_string(),
+            "]" | "bracketright" => "bracketright".to_string(),
+            "\\" | "backslash" => "backslash".to_string(),
+            "`" | "grave" => "grave".to_string(),
+            "-" | "minus" => "minus".to_string(),
+            "=" | "equal" => "equal".to_string(),
             _ => part.to_string(),
         })
         .collect::<Vec<_>>()
@@ -878,6 +1356,28 @@ mod tests {
         assert_eq!(normalize_xdotool_key("Enter"), "Return");
         assert_eq!(normalize_xdotool_key("Esc"), "Escape");
         assert_eq!(normalize_xdotool_key("Page_Down"), "Page_Down");
+        assert_eq!(normalize_xdotool_key("/"), "slash");
+        assert_eq!(normalize_xdotool_key("slash"), "slash");
+        assert_eq!(normalize_xdotool_key("?"), "question");
+        assert_eq!(normalize_xdotool_key("Ctrl+/"), "ctrl+slash");
+    }
+
+    #[test]
+    fn parses_desktop_exec_and_identifies_electron_isolation() {
+        let (prog, args) = parse_desktop_exec(r#""/opt/T3 Code (Beta)/t3code" %U"#).unwrap();
+        assert_eq!(prog, "/opt/T3 Code (Beta)/t3code");
+        assert!(args.is_empty());
+
+        let (c_prog, c_args) = parse_desktop_exec("/usr/share/cursor/cursor --new-window %F").unwrap();
+        assert_eq!(c_prog, "/usr/share/cursor/cursor");
+        assert_eq!(c_args, vec!["--new-window"]);
+
+        assert!(is_electron_single_instance("/opt/T3 Code (Beta)/t3code", "t3code", "com.t3tools.T3Code"));
+        assert!(is_electron_single_instance("/opt/OpenCode/ai.opencode", "ai.opencode.desktop", "ai.opencode.desktop"));
+        assert!(!is_electron_single_instance("/usr/bin/gnome-terminal", "org.gnome.Terminal", "Gnome-terminal"));
+
+        let terms = virtual_window_terms("T3 Code");
+        assert!(terms.iter().any(|t| t.eq_ignore_ascii_case("T3 Code")));
     }
 
     #[test]

@@ -188,6 +188,19 @@ pub const REVIEWER_RULES: &str = "Rules: you can only read files in the current 
 no shell and cannot edit, create or delete anything; do not try. Answer from what you read.\n\n\
 Task: ";
 
+/// Hidden prefix [`WorkerTask::allow_desktop_tools`] writes. [`WorkerTask::framed_brief_for`]
+/// strips it and swaps in [`COMPUTER_SESSION_RULES`]. Reviewers never carry it.
+const COMPUTER_SESSION_MARK: &str = "[[taskmaster-desktop-tools]]\n";
+
+/// Opening rules for a Computer bot. The worktree stays read-only, so the session must not
+/// use reviewer rules: those say "only read files", and the model then never calls the desktop.
+pub const COMPUTER_SESSION_RULES: &str = "Rules: this is a Computer session on the person's desktop. \
+You have no shell and you cannot edit, create, or delete files. Carry out the request with the \
+desktop tools named in the task: `computer_screen`, `computer_act`, and the browser, docs, memory, \
+and web tools. When those tools are not already in your tool list, call `search_tool` for \
+`taskmaster` (and for `computer_act` / `computer_screen`) and then `use_tool`, passing the \
+parameters in `tool_input`. Reading the scratch folder does not finish the task.\n\nTask: ";
+
 /// The Dictionary MCP server a worker may read from, with its run-scoped token.
 #[derive(Debug, Clone)]
 pub struct DictionaryAccess {
@@ -393,10 +406,23 @@ impl WorkerTask {
         self.framed_brief_for("run_code")
     }
 
+    /// Let a read-only Computer session call desktop and dictionary tools.
+    /// File edits and the shell stay off (`read_only` is unchanged). Without this, the
+    /// opening rules tell the model it can only read files, and it never calls the screen.
+    pub fn allow_desktop_tools(&mut self) {
+        if !self.brief.starts_with(COMPUTER_SESSION_MARK) {
+            self.brief.insert_str(0, COMPUTER_SESSION_MARK);
+        }
+    }
+
     /// The brief with the standing rules in front of it, naming `run_code_tool` (e.g.
     /// `mcp_dictionary_run_code` for Antigravity) when Code Mode is active.
     pub fn framed_brief_for(&self, run_code_tool: &str) -> String {
-        let rules = if self.read_only {
+        let desktop = self.read_only && self.brief.starts_with(COMPUTER_SESSION_MARK);
+        let brief = self.brief.strip_prefix(COMPUTER_SESSION_MARK).unwrap_or(self.brief.as_str());
+        let rules = if desktop {
+            COMPUTER_SESSION_RULES
+        } else if self.read_only {
             REVIEWER_RULES
         } else if self.shell.is_some() {
             SHELL_WORKER_RULES
@@ -406,8 +432,8 @@ impl WorkerTask {
         if self.code_mode {
             // Avoid duplicating Code Mode write rules when the daemon's `shared_prefix` already
             // embedded `CODE_MODE_GUIDE` with the harness-exact tool name.
-            if !self.read_only && self.brief.contains("Code Mode is on") {
-                return format!("{rules}{}", self.brief);
+            if !self.read_only && brief.contains("Code Mode is on") {
+                return format!("{rules}{brief}");
             }
             let template = if self.read_only { CODE_MODE_READ_RULES } else { CODE_MODE_WRITE_RULES };
             let code = if run_code_tool == "run_code" || run_code_tool.is_empty() {
@@ -415,9 +441,9 @@ impl WorkerTask {
             } else {
                 template.replace("`run_code`", &format!("`{run_code_tool}`"))
             };
-            format!("{code}{rules}{}", self.brief)
+            format!("{code}{rules}{brief}")
         } else {
-            format!("{rules}{}", self.brief)
+            format!("{rules}{brief}")
         }
     }
 }
@@ -930,5 +956,57 @@ mod code_mode_fallback_tests {
         assert_eq!(summary.denied, 0);
         assert!(summary.freed.is_none());
         assert!(summary.requests.is_none());
+    }
+}
+
+#[cfg(test)]
+mod computer_session_rules_tests {
+    use super::*;
+
+    fn task(brief: &str, read_only: bool) -> WorkerTask {
+        WorkerTask {
+            brief: brief.into(),
+            read_only,
+            ..WorkerTask::default()
+        }
+    }
+
+    #[test]
+    fn a_computer_session_may_use_the_desktop_and_still_cannot_edit_files() {
+        let mut task = task("Open Gmail and locate the letter.", true);
+        task.allow_desktop_tools();
+        task.allow_desktop_tools();
+        let framed = task.framed_brief();
+        assert!(task.read_only, "the worktree gate stays read-only");
+        assert!(!framed.contains("you can only read files"), "{framed}");
+        assert!(!framed.contains("Answer from what you read"), "{framed}");
+        assert!(!framed.contains("[[taskmaster-desktop-tools]]"), "{framed}");
+        assert!(framed.contains("no shell"), "{framed}");
+        assert!(framed.contains("cannot edit, create, or delete files"), "{framed}");
+        assert!(framed.contains("`computer_screen`"), "{framed}");
+        assert!(framed.contains("`computer_act`"), "{framed}");
+        assert!(framed.contains("`search_tool`"), "{framed}");
+        assert!(framed.contains("`use_tool`"), "{framed}");
+        assert!(framed.contains("Open Gmail and locate the letter."), "{framed}");
+        assert_eq!(task.brief.matches("[[taskmaster-desktop-tools]]").count(), 1);
+    }
+
+    #[test]
+    fn a_reviewer_is_still_told_to_only_read_files() {
+        let framed = task("Review the diff.", true).framed_brief();
+        assert!(framed.starts_with(REVIEWER_RULES), "{framed}");
+        assert!(framed.contains("you can only read files"), "{framed}");
+        assert!(framed.contains("Answer from what you read"), "{framed}");
+    }
+
+    #[test]
+    fn desktop_mark_does_not_replace_shell_worker_rules() {
+        let mut task = task("Build the page.", false);
+        task.shell = Some(ShellScope::default());
+        task.allow_desktop_tools();
+        let framed = task.framed_brief();
+        assert!(framed.contains("you have a shell"), "{framed}");
+        assert!(!framed.contains("this is a Computer session"), "{framed}");
+        assert!(!framed.contains("[[taskmaster-desktop-tools]]"), "{framed}");
     }
 }

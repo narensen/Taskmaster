@@ -119,12 +119,18 @@ test("New Run and Gallery are centered, and Computer is one chat for the open bo
   expect(Math.abs(newRunCenters.h1MidX - newRunCenters.mainMidX)).toBeLessThan(8);
   expect(Math.abs(newRunCenters.heroMidY - newRunCenters.mainMidY)).toBeLessThan(60);
 
-  // Computer is the open bot's single chat: no chat inbox and no project gallery beside it.
+  // Computer has NO bot switcher in its header and no project gallery beside it.
   await page.goto(new URL("/computer", page.url()).href);
   await expect(page.getByTestId("computer-page")).toBeVisible();
   await expect(page.locator(".comp-rail")).toHaveCount(0);
   await expect(page.getByTestId("computer-chats-btn")).toHaveCount(0);
-  await expect(page.getByTestId("computer-bot-switcher")).toBeVisible();
+  await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
+  await expect(page.locator(".runlist")).toBeHidden();
+
+  // Bots chat keeps bot switching in its dedicated Left Bot Roster Rail, without the project gallery.
+  await page.goto(new URL("/bots?bot=taskmaster-pa", page.url()).href);
+  await expect(page.getByTestId("bot-roster-rail")).toBeVisible();
+  await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
   await expect(page.locator(".runlist")).toBeHidden();
 });
 
@@ -229,7 +235,7 @@ test("global popup notifies for Computer clarification questions and Computer pr
     }),
   );
   await page.goto(new URL("/computer", page.url()).href);
-  await page.getByRole("button", { name: /Screen & tools/i }).click();
+  await page.getByTestId("computer-screen-btn").click();
   await page.getByTestId("computer-fullscreen-btn").click();
   const fsDialog = page.getByTestId("computer-fullscreen-dialog");
   await expect(fsDialog).toBeVisible();

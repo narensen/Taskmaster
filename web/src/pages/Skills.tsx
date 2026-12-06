@@ -156,8 +156,10 @@ export function Skills() {
 
   useEffect(() => {
     setVisibleHits(HITS_PAGE_SIZE);
-    const url = searched ? `/skills?q=${encodeURIComponent(searched)}` : "/skills";
-    window.history.replaceState(null, "", url);
+    if (window.location.pathname === "/skills") {
+      const url = searched ? `/skills?q=${encodeURIComponent(searched)}` : "/skills";
+      window.history.replaceState(null, "", url);
+    }
   }, [searched]);
 
   const handleSearch = useCallback((q: string) => setSearched(q), []);

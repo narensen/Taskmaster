@@ -84,8 +84,8 @@ pub fn upsert_node(
         anyhow::bail!("node name cannot be empty");
     }
     let url = node.url.trim();
-    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")) {
-        anyhow::bail!("remote URL must use https:// (or localhost for testing)");
+    if !is_allowed_node_url(url) {
+        anyhow::bail!("remote URL must use https://, Tailscale (100.64.0.0/10 or *.ts.net), or localhost");
     }
     node.url = url.trim_end_matches('/').to_string();
     if node.id.trim().is_empty() {
@@ -168,9 +168,52 @@ pub fn default_vault() -> OsKeychain {
     OsKeychain::new(OsKeychain::default_path())
 }
 
+/// Allow HTTPS URLs, loopback URLs for local dev/testing, and private Tailscale URLs
+/// (`100.64.0.0/10` or `*.ts.net`, already WireGuard-encrypted at L3).
+pub fn is_allowed_node_url(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1" {
+        return true;
+    }
+    if host.to_ascii_lowercase().ends_with(".ts.net") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip.octets();
+        return a == 100 && (64..=127).contains(&b);
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_https_localhost_and_tailscale_node_urls_only() {
+        assert!(is_allowed_node_url("https://oracle.example.com:8737"));
+        assert!(is_allowed_node_url("http://127.0.0.1:8737"));
+        assert!(is_allowed_node_url("http://localhost:8737"));
+        assert!(is_allowed_node_url("http://100.64.0.1:47737"));
+        assert!(is_allowed_node_url("http://100.127.255.254:47737"));
+        assert!(is_allowed_node_url("http://oracle-arm.tailnet-abc.ts.net:47737"));
+        assert!(!is_allowed_node_url("http://100.63.0.1:47737"));
+        assert!(!is_allowed_node_url("http://100.128.0.1:47737"));
+        assert!(!is_allowed_node_url("http://192.168.1.50:47737"));
+        assert!(!is_allowed_node_url("http://evil.example.com"));
+        assert!(!is_allowed_node_url("ftp://100.64.0.1"));
+    }
 
     #[test]
     fn node_upsert_stores_token_in_vault_and_never_serializes_it() {

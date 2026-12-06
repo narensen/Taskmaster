@@ -27,6 +27,8 @@ pub struct NewRace {
     timeout_secs: Option<u64>,
     template: Option<String>,
     max_cost_usd: Option<f64>,
+    permission_mode: Option<String>,
+    computer_use: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -58,6 +60,7 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
         return Err(fail(StatusCode::CONFLICT, "a race needs a commit to branch from: commit the project first"));
     }
     let mode = mode_of(body.mode.as_deref())?;
+    let permission_mode = super::permission_mode_of(body.permission_mode.as_deref())?;
     let id = format!("race-{}", crate::secret::random_hex(3).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?);
     let mut entrants = Vec::new();
     let mut requests = Vec::new();
@@ -89,11 +92,13 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
                 template: body.template.clone(),
                 max_cost_usd: body.max_cost_usd,
                 mode,
-                permission_mode: None,
+                permission_mode,
                 goal: None,
                 hold: true,
                 race: Some(id.clone()),
-                computer_use: None,
+                computer_use: body.computer_use,
+                workspace: None,
+                base_ref: None,
             },
         ));
     }
@@ -102,7 +107,8 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
     records.save_race(&race).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     for (run, request) in requests {
         records.save_request(&run, &request).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-        let decision = if body.yes { Decision::Approve } else { Decision::Continue };
+        let yes = body.yes || (request.mode == crate::RunMode::Agent && request.plan.is_none());
+        let decision = if yes { Decision::Approve } else { Decision::Continue };
         app.start(&run, request, decision)?;
     }
     accepted(json!({ "id": id, "runs": race.runs }))
@@ -152,7 +158,7 @@ pub(super) async fn pick_winner(State(app): State<Arc<App>>, UrlPath(id): UrlPat
         return Err(fail(StatusCode::CONFLICT, "pick a run that finished: this one did not pass"));
     }
     let project = app.project();
-    let (live, run) = (app.live.clone(), body.run.clone());
+    let (live, run) = (app.live(), body.run.clone());
     let merged = {
         let (project, records) = (project.clone(), records.clone());
         tokio::task::spawn_blocking(move || crate::race::merge_winner(&project, &records, &live, &run))
@@ -161,7 +167,7 @@ pub(super) async fn pick_winner(State(app): State<Arc<App>>, UrlPath(id): UrlPat
     };
     let commit = merged.map_err(|err| fail(StatusCode::CONFLICT, format!("{err:#}")))?;
     for entrant in race.runs.iter().filter(|e| e.run != body.run) {
-        app.previews.stop(&entrant.run);
+        app.ctx().previews.stop(&entrant.run);
         crate::race::clear_loser(&project, &records, &entrant.run);
     }
     race.winner = Some(body.run.clone());
@@ -169,7 +175,7 @@ pub(super) async fn pick_winner(State(app): State<Arc<App>>, UrlPath(id): UrlPat
     records.save_race(&race).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     for entrant in &race.runs {
         app.summary_cache.lock().unwrap().remove(&(project.clone(), entrant.run.clone()));
-        app.live.notify_events(&entrant.run);
+        app.live().notify_events(&entrant.run);
     }
     crate::log::note(&format!("race {id}: merged {} ({commit})", body.run));
     let app2 = app.clone();

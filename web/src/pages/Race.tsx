@@ -5,7 +5,7 @@ import { Check, ExternalLink, Loader2, Play, Trophy, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, type RaceRow, type RaceView } from "../api";
 import { usd } from "../format";
-import { toast } from "../overlay";
+import { confirmDialog, toast } from "../overlay";
 import { ProviderLogo } from "../providers/logos";
 import { Link } from "../router";
 import { Problem } from "../ui";
@@ -76,7 +76,12 @@ export function Race({ id }: { id: string }) {
   }, [id, working]);
 
   const pick = async (run: string) => {
-    if (!window.confirm(`Merge ${run} into the project? The other runs' branches are removed.`)) return;
+    const ok = await confirmDialog({
+      title: `Merge ${run}?`,
+      body: "The other runs' branches will be removed once this winner is merged.",
+      confirmLabel: "Merge winner",
+    });
+    if (!ok) return;
     setBusy(run);
     try {
       setView(await api.pickRace(id, run));

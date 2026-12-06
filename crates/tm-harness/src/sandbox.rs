@@ -155,6 +155,62 @@ impl Sandbox {
         out.extend(args.iter().map(OsString::from));
         out
     }
+
+    /// Seatbelt (macOS `sandbox-exec`) profile confining writes to the worktree, state dirs,
+    /// scratch directories, and `/tmp`, while keeping `.flow/` read-only.
+    pub fn seatbelt_profile(
+        &self,
+        worktree: &Path,
+        read_only: bool,
+        shell: Option<&crate::ShellScope>,
+    ) -> String {
+        let mut lines = vec![
+            "(version 1)".to_string(),
+            "(allow default)".to_string(),
+            "(deny file-write*)".to_string(),
+            "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))".to_string(),
+            "(allow file-write* (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))".to_string(),
+        ];
+        for dir in &self.state_dirs {
+            lines.push(format!("(allow file-write* (subpath \"{}\"))", escape_sbpl(dir)));
+        }
+        if let Some(shell) = shell.filter(|_| !read_only) {
+            for dir in &shell.writable {
+                let _ = std::fs::create_dir_all(dir);
+                lines.push(format!("(allow file-write* (subpath \"{}\"))", escape_sbpl(dir)));
+            }
+        }
+        if !read_only {
+            lines.push(format!("(allow file-write* (subpath \"{}\"))", escape_sbpl(worktree)));
+            let flow_dir = worktree.join(".flow");
+            lines.push(format!("(deny file-write* (subpath \"{}\"))", escape_sbpl(&flow_dir)));
+        }
+        lines.join("\n")
+    }
+
+    /// Arguments for macOS `sandbox-exec` running `binary args...` under [`Self::seatbelt_profile`].
+    pub fn seatbelt_args_with(
+        &self,
+        binary: &Path,
+        args: &[String],
+        worktree: &Path,
+        read_only: bool,
+        shell: Option<&crate::ShellScope>,
+    ) -> Vec<OsString> {
+        let mut out = vec![
+            OsString::from("-p"),
+            OsString::from(self.seatbelt_profile(worktree, read_only, shell)),
+            binary.as_os_str().to_os_string(),
+        ];
+        out.extend(args.iter().map(OsString::from));
+        out
+    }
+}
+
+fn escape_sbpl(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 /// Toolchain directories under the home directory a shell may run programs from. They are
@@ -209,6 +265,27 @@ pub fn bwrap_usable() -> bool {
             .status()
             .is_ok_and(|s| s.success())
     })
+}
+
+/// Whether macOS Seatbelt (`sandbox-exec`) can confine a subprocess here. Checked once.
+pub fn seatbelt_usable() -> bool {
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        if cfg!(not(target_os = "macos")) {
+            return false;
+        }
+        std::process::Command::new("sandbox-exec")
+            .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+/// Whether any native OS sandbox (`bwrap` on Linux, Seatbelt on macOS) is usable on this host.
+pub fn sandbox_usable() -> bool {
+    bwrap_usable() || seatbelt_usable()
 }
 
 /// Find `name` on `PATH` and resolve symlinks, so the real file can be mounted in the sandbox.
@@ -403,7 +480,7 @@ mod tests {
         std::fs::create_dir_all(&scratch).unwrap();
 
         let mk = std::process::Command::new("python3")
-            .args(["-m", "venv", "--system-site-packages", &venv.display().to_string()])
+            .args(["-m", "venv", "--without-pip", "--system-site-packages", &venv.display().to_string()])
             .status()
             .unwrap();
         assert!(mk.success(), "failed to create test venv");
@@ -439,5 +516,26 @@ mod tests {
         assert!(!venv.join("tamper").exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seatbelt_profile_confines_writes_and_protects_flow() {
+        let sandbox = Sandbox {
+            home: "/Users/dev".into(),
+            state_dirs: vec!["/Users/dev/.gemini".into()],
+        };
+        let work = Path::new("/Users/dev/project/wt-1");
+        let rw = sandbox.seatbelt_profile(work, false, None);
+        assert!(rw.contains("(deny file-write*)"));
+        assert!(rw.contains("(allow file-write* (subpath \"/Users/dev/project/wt-1\"))"));
+        assert!(rw.contains("(deny file-write* (subpath \"/Users/dev/project/wt-1/.flow\"))"));
+        assert!(rw.contains("(allow file-write* (subpath \"/Users/dev/.gemini\"))"));
+        // .flow deny must appear after the worktree allow in SBPL (last-match semantics).
+        let allow_pos = rw.find("(allow file-write* (subpath \"/Users/dev/project/wt-1\"))").unwrap();
+        let deny_pos = rw.find("(deny file-write* (subpath \"/Users/dev/project/wt-1/.flow\"))").unwrap();
+        assert!(deny_pos > allow_pos);
+
+        let ro = sandbox.seatbelt_profile(work, true, None);
+        assert!(!ro.contains("(allow file-write* (subpath \"/Users/dev/project/wt-1\"))"));
     }
 }

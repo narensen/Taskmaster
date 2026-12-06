@@ -32,7 +32,7 @@ fn label(roles: &Roles, models: &Models, seat: &str) -> String {
 
 /// `POST /api/runs/{id}/roles`: give some seats to another provider (or model). The run must
 /// not be working. The next turn's first agent gets a handoff instead of a session.
-pub(super) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<SwitchBody>) -> Reply {
+pub(crate) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<SwitchBody>) -> Reply {
     let run = app.known(&id)?;
     if app.is_active(&id) {
         return Err(fail(StatusCode::CONFLICT, "the run is working: stop it, or wait for this turn to end, then switch"));
@@ -100,8 +100,9 @@ pub(super) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPa
     })
     .await
     .unwrap_or_default();
-    let (total, _) = app.live.read(&id, usize::MAX);
-    let (_, tail) = app.live.read(&id, total.saturating_sub(300));
+    let live = app.live();
+    let (total, _) = live.read(&id, usize::MAX);
+    let (_, tail) = live.read(&id, total.saturating_sub(300));
     let text = crate::handoff::compile(
         &Facts {
             plan: run.plan.as_ref(),
@@ -120,13 +121,13 @@ pub(super) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPa
     records.save_handoff(&id, &handoff).map_err(internal)?;
     // A switch is a decision in the run's history: the stream shows it as a daemon line.
     let switched: Vec<String> = handoff.to.iter().map(|(seat, now)| format!("{seat} → {now}")).collect();
-    app.live.push(
+    live.push(
         &id,
         &json!({ "id": "runtime", "role": "runtime" }),
         "switch",
         json!({ "text": format!("providers switched: {}; the next agent gets a handoff", switched.join(", ")), "ok": true, "to": handoff.to }),
     );
     app.summary_cache.lock().unwrap().remove(&(project, id.clone()));
-    app.live.notify_events(&id);
+    live.notify_events(&id);
     ok(json!({ "roles": roles, "models": models, "handoff": handoff }))
 }

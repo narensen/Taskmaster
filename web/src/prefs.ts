@@ -7,6 +7,8 @@ import type { RoleName } from "./api";
 
 export type Density = "comfortable" | "compact";
 export type ThemeName = "dark" | "light";
+export type DiffStylePref = "unified" | "split";
+export type FontScalePref = 13 | 14 | 15 | 16;
 
 export interface RoleDefault {
   harness: string;
@@ -64,6 +66,12 @@ export interface Prefs {
   chatSendMode: "queue" | "steer";
   /** Last seen terminal state fingerprint per run id, so runs finishing elsewhere stay bold until opened (H1). */
   seenRuns: Record<string, string>;
+  /** Unified vs Split side-by-side layout across FilesPanel, DiffTab, and ReviewLens. */
+  diffStyle: DiffStylePref;
+  /** Root UI font size in pixels (13–16, default 14). */
+  fontScale: FontScalePref;
+  /** Show Personal Assistant, Bots, Routines, and Floating Orb controls in the shell. */
+  showBots: boolean;
 }
 
 const KEY = "taskmaster.prefs";
@@ -94,6 +102,9 @@ const DEFAULTS: Prefs = {
   runMode: "auto",
   chatSendMode: "queue",
   seenRuns: {},
+  diffStyle: "unified",
+  fontScale: 14,
+  showBots: true,
 };
 
 /** Stable key representing a run's latest finished state, or null while still running/idle (H1). */

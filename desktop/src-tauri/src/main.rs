@@ -194,15 +194,9 @@ fn main() {
                 web: web.join("index.html").is_file().then_some(web.as_path()),
                 port: Some(PREFERRED_PORT),
             })?;
-            // The window opens signed in: the token goes where the app keeps it, and zoom
-            // triggers are blocked before any page script runs.
+            // The window opens signed in: the token goes where the app keeps it.
             let script = format!(
-                concat!(
-                    "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n",
-                    "document.addEventListener('wheel', function(e) {{ if (e.ctrlKey || e.metaKey) e.preventDefault(); }}, {{ passive: false, capture: true }});\n",
-                    "document.addEventListener('keydown', function(e) {{ if ((e.ctrlKey || e.metaKey) && ['+', '-', '=', '_', '0'].includes(e.key)) e.preventDefault(); }}, {{ capture: true }});\n",
-                    "['gesturestart','gesturechange','gestureend'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ e.preventDefault(); }}, {{ passive: false, capture: true }}); }});"
-                ),
+                "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}",
                 serde_json::to_string(&daemon.token)?
             );
             let url = format!("{}/", daemon.url).parse()?;
@@ -210,7 +204,6 @@ fn main() {
                 .title("Taskmaster")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(880.0, 600.0)
-                .zoom_hotkeys_enabled(false)
                 .initialization_script(&script);
             // The app draws its own title bar on the same surface as everything else. macOS
             // keeps its traffic lights, over the app; elsewhere the app draws the controls.
@@ -218,31 +211,7 @@ fn main() {
             let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
             #[cfg(not(target_os = "macos"))]
             let window = window.decorations(false);
-            let built = window.build()?;
-            // Native WebView-level zoom lock so trackpad pinch / GTK / WKWebView magnification
-            // cannot bypass frontend listeners.
-            #[cfg(target_os = "linux")]
-            {
-                let _ = built.with_webview(|wv| {
-                    use webkit2gtk::WebViewExt;
-                    let inner = wv.inner();
-                    inner.set_zoom_level(1.0);
-                    inner.connect_zoom_level_notify(|view| {
-                        if (view.zoom_level() - 1.0).abs() > 0.001 {
-                            view.set_zoom_level(1.0);
-                        }
-                    });
-                });
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let _ = built.with_webview(|wv| {
-                    unsafe {
-                        let wk_webview: *mut objc2::runtime::AnyObject = wv.inner().cast();
-                        let _: () = objc2::msg_send![wk_webview, setAllowsMagnification: false];
-                    }
-                });
-            }
+            let _built = window.build()?;
             {
                 let st = app.state::<AppState>();
                 *st.daemon_url.lock().unwrap() = daemon.url.clone();
@@ -250,27 +219,27 @@ fn main() {
                 *st.daemon.lock().unwrap() = Some(daemon);
             }
 
-            if let (Ok(orb_item), Ok(comp_item), Ok(show_item), Ok(quit_item)) = (
-                MenuItemBuilder::with_id("orb", "Toggle Floating Bot Orb").build(app),
-                MenuItemBuilder::with_id("computer", "Open Bot Studio (/computer)").build(app),
+            if let (Ok(show_item), Ok(comp_item), Ok(orb_item), Ok(quit_item)) = (
                 MenuItemBuilder::with_id("show", "Show Main Window").build(app),
+                MenuItemBuilder::with_id("computer", "Open Computer (/computer)").build(app),
+                MenuItemBuilder::with_id("orb", "Toggle Floating Bot Orb").build(app),
                 MenuItemBuilder::with_id("quit", "Quit Taskmaster").build(app),
             ) && let Ok(menu) = MenuBuilder::new(app)
-                .items(&[&orb_item, &comp_item, &show_item, &quit_item])
+                .items(&[&show_item, &comp_item, &orb_item, &quit_item])
                 .build()
             {
                 let mut tray = TrayIconBuilder::new()
                     .menu(&menu)
                     .tooltip("Taskmaster")
                     .on_menu_event(|app, ev| match ev.id().as_ref() {
-                        "orb" => {
-                            let _ = toggle_orb_inner(app);
+                        "show" => {
+                            let _ = open_route_in_main(app, "/");
                         }
                         "computer" => {
                             let _ = open_route_in_main(app, "/computer");
                         }
-                        "show" => {
-                            let _ = open_route_in_main(app, "/");
+                        "orb" => {
+                            let _ = toggle_orb_inner(app);
                         }
                         "quit" => app.exit(0),
                         _ => {}
@@ -282,7 +251,7 @@ fn main() {
                             ..
                         } = ev
                         {
-                            let _ = toggle_orb_inner(tray.app_handle());
+                            let _ = open_route_in_main(tray.app_handle(), "/");
                         }
                     });
                 if let Some(icon) = app.default_window_icon().cloned() {

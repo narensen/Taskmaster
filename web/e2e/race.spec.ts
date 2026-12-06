@@ -29,8 +29,8 @@ test("a race runs the request per provider, holds both, and merges only the one 
   await expect(cols.nth(1).getByTestId("race-state")).toHaveText(/Passed|Failed/, { timeout: 60_000 });
   const label = await cols.filter({ has: page.getByTestId("race-state").filter({ hasText: "Passed" }) }).first().getAttribute("aria-label");
   const picked = page.getByRole("region", { name: label! });
-  page.once("dialog", (d) => void d.accept());
   await picked.getByTestId("race-pick").click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Merge winner" }).click();
   await expect(picked.getByTestId("race-state")).toHaveText("Merged");
   await expect(page.getByTestId("race-state").filter({ hasText: "Archived" })).toHaveCount(1);
   await expect(page.getByText(/Decided: .* was merged/)).toBeVisible();

@@ -12,14 +12,24 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import { api, type DoctorReport, type PermissionMode } from "../api";
+import { api, type DoctorReport, type PermissionMode, type WorkspaceMode } from "../api";
 import { navigate } from "../router";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
 import { Field, Problem, useAction, useLoad } from "../ui";
 import { toast } from "../overlay";
 import { RoleDeck } from "../components/RoleDeck";
 import { ModePicker, useRunMode } from "../components/ModePicker";
-import { ComputerAccessButton, GoalButton, PermissionPicker, RaceButton, type GoalChoice } from "../components/RunOptions";
+import {
+  AttachmentStrip,
+  ComputerAccessButton,
+  GoalButton,
+  PermissionPicker,
+  RaceButton,
+  WorkspacePicker,
+  readStagedAttachments,
+  type GoalChoice,
+  type StagedAttachment,
+} from "../components/RunOptions";
 import { promptLink, readPromptLink } from "../promptLink";
 import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
@@ -53,6 +63,8 @@ export function NewRun() {
   };
   const [yes, setYes] = useState(false);
   const [runMode, setRunMode] = useRunMode();
+  const [workspace, setWorkspace] = useState<WorkspaceMode>("worktree");
+  const [holdBranch, setHoldBranch] = useState(false);
   const [permission, setPermission] = useState<PermissionMode | null>(null);
   const [goal, setGoal] = useState<GoalChoice | null>(null);
   const [race, setRace] = useState<string[]>([]);
@@ -68,12 +80,25 @@ export function NewRun() {
   const [issueOpen, setIssueOpen] = useState(false);
   const [issueUrl, setIssueUrl] = useState("");
   const [importingIssue, setImportingIssue] = useState(false);
-  const [stagedFiles, setStagedFiles] = useState<{ name: string; mime: string; data_base64: string; bytes: number }[]>([]);
+  const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
   const { choice, setSeat, missing, fresh } = useChoice(settings.data);
   const composer = useRef<ComposerHandle>(null);
   const action = useAction();
   const [advanced, setAdvanced] = useState(false);
+  const rolesPopRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!advanced) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !document.querySelector(".prov-pop, .select-pop")) {
+        setAdvanced(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [advanced]);
   const list = providers.data ?? [];
   const master = seatChoice(choice, "master");
   const worker = seatChoice(choice, "worker");
@@ -150,24 +175,7 @@ export function NewRun() {
   };
 
   const onAttachFiles = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const next: { name: string; mime: string; data_base64: string; bytes: number }[] = [];
-    for (const file of Array.from(files)) {
-      if (file.size > 4 * 1024 * 1024) {
-        toast("Attachment too large", `${file.name} exceeds 4 MB`);
-        continue;
-      }
-      const buf = await file.arrayBuffer();
-      let binary = "";
-      const bytes = new Uint8Array(buf);
-      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i] ?? 0);
-      next.push({
-        name: file.name,
-        mime: file.type || "application/octet-stream",
-        data_base64: btoa(binary),
-        bytes: file.size,
-      });
-    }
+    const next = await readStagedAttachments(files, (title, detail) => toast(title, detail));
     if (next.length > 0) setStagedFiles((prev) => [...prev, ...next]);
   };
 
@@ -184,35 +192,64 @@ export function NewRun() {
           prompt,
           providers: race,
           mode: runMode,
-          yes,
+          yes: runMode === "agent" ? true : yes,
           parallel: pages == null ? undefined : resolvePages(pages, max ?? 32),
           max_cost_usd: parsed && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined,
+          permission_mode: permission ?? undefined,
+          computer_use: computerAccess,
         });
+        for (const run of made.runs) {
+          for (const att of stagedFiles) {
+            await api.addAttachment(run.run, { name: att.name, mime: att.mime, data_base64: att.data_base64 }).catch(() => {});
+          }
+        }
         composer.current?.clear();
+        setStagedFiles([]);
         setRace([]);
         navigate(`/races/${encodeURIComponent(made.id)}`);
         return;
       }
-      if (missing.length) {
-        setAdvanced(true);
-        throw new Error(`Choose a provider for ${missing.map((s) => SEATS.find((x) => x.id === s)!.label.toLowerCase()).join(", ")}.`);
-      }
-      for (const seat of SEATS) {
-        const problem = problemWith(list, seatChoice(choice, seat.id));
-        if (problem) throw new Error(`${seat.label}: ${problem}`);
-      }
-      if (pages == null) {
-        setAdvanced(true);
-        throw new Error("Choose how many pages to run at once.");
+      if (runMode === "agent") {
+        const workerProblem = problemWith(list, worker);
+        if (!worker || workerProblem) {
+          setAdvanced(true);
+          throw new Error(worker ? `Agent: ${workerProblem}` : "Choose a provider for the agent.");
+        }
+      } else {
+        if (missing.length) {
+          setAdvanced(true);
+          throw new Error(`Choose a provider for ${missing.map((s) => SEATS.find((x) => x.id === s)!.label.toLowerCase()).join(", ")}.`);
+        }
+        for (const seat of SEATS) {
+          const problem = problemWith(list, seatChoice(choice, seat.id));
+          if (problem) throw new Error(`${seat.label}: ${problem}`);
+        }
+        if (pages == null) {
+          setAdvanced(true);
+          throw new Error("Choose how many pages to run at once.");
+        }
       }
       const { roles, models } = toRequest(choice);
-      const parallel = resolvePages(pages, max ?? 32);
+      const parallel = runMode === "agent" ? 1 : resolvePages(pages!, max ?? 32);
       const parsedCap = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
       const max_cost_usd = parsedCap && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : undefined;
-      const { id } = await api.createRun({ prompt, template: template || undefined, parallel, yes, roles, models, max_cost_usd, mode: runMode, permission_mode: permission ?? undefined, goal: goal?.condition, goal_max_turns: goal?.maxTurns, computer_use: computerAccess });
-      for (const att of stagedFiles) {
-        await api.addAttachment(id, { name: att.name, mime: att.mime, data_base64: att.data_base64 }).catch(() => {});
-      }
+      const { id } = await api.createRun({
+        prompt,
+        template: template || undefined,
+        parallel,
+        yes: runMode === "agent" ? true : yes,
+        roles,
+        models,
+        max_cost_usd,
+        mode: runMode,
+        permission_mode: permission ?? undefined,
+        goal: goal?.condition,
+        goal_max_turns: goal?.maxTurns,
+        computer_use: computerAccess,
+        workspace,
+        hold: workspace === "worktree" ? holdBranch : false,
+        attachments: stagedFiles.map((f) => ({ name: f.name, mime: f.mime, data_base64: f.data_base64 })),
+      });
       setStagedFiles([]);
       void afterStart(choice, settings.data, remember);
       runStarted(id);
@@ -288,28 +325,52 @@ export function NewRun() {
               <div className="composer-group composer-models">
                 <ModePicker value={runMode} onChange={setRunMode} />
                 <span className="composer-pill-sep" aria-hidden />
-                <ProviderPicker
-                  label="Quick master model"
-                  variant="pill"
-                  prefix="Master"
+                {runMode === "agent" ? (
+                  <ProviderPicker
+                    label="Direct agent provider"
+                    variant="pill"
+                    prefix="Agent"
+                    side="bottom"
+                    providers={list}
+                    loading={providers.isLoading}
+                    value={worker}
+                    onChange={(pick) => setSeat("worker", pick)}
+                    onMoreRoles={() => setAdvanced(true)}
+                    testId="agent-model-picker"
+                  />
+                ) : (
+                  <>
+                    <ProviderPicker
+                      label="Quick master model"
+                      variant="pill"
+                      prefix="Master"
+                      side="bottom"
+                      providers={list}
+                      loading={providers.isLoading}
+                      value={master}
+                      onChange={(pick) => setSeat("master", pick)}
+                      onMoreRoles={() => setAdvanced(true)}
+                      testId="master-model-picker"
+                    />
+                    <WorkersPicker
+                      providers={list}
+                      loading={providers.isLoading}
+                      value={worker}
+                      onChange={(pick) => setSeat("worker", pick)}
+                      pages={pages}
+                      onPages={setPages}
+                      max={max}
+                      side="bottom"
+                      onMoreRoles={() => setAdvanced(true)}
+                    />
+                  </>
+                )}
+                <WorkspacePicker
+                  value={workspace}
+                  onChange={setWorkspace}
+                  hold={holdBranch}
+                  onHold={setHoldBranch}
                   side="bottom"
-                  providers={list}
-                  loading={providers.isLoading}
-                  value={master}
-                  onChange={(pick) => setSeat("master", pick)}
-                  onMoreRoles={() => setAdvanced(true)}
-                  testId="master-model-picker"
-                />
-                <WorkersPicker
-                  providers={list}
-                  loading={providers.isLoading}
-                  value={worker}
-                  onChange={(pick) => setSeat("worker", pick)}
-                  pages={pages}
-                  onPages={setPages}
-                  max={max}
-                  side="bottom"
-                  onMoreRoles={() => setAdvanced(true)}
                 />
                 <ComputerAccessButton
                   value={computerAccess}
@@ -395,24 +456,7 @@ export function NewRun() {
             e.target.value = "";
           }}
         />
-        {stagedFiles.length > 0 && (
-          <div className="ask-attachments" data-testid="staged-attachments">
-            {stagedFiles.map((f, idx) => (
-              <span key={`${f.name}-${idx}`} className="ops-chip">
-                <Paperclip size={11} aria-hidden />
-                <span className="mono">{f.name}</span>
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label={`Remove ${f.name}`}
-                  onClick={() => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))}
-                >
-                  <X size={11} />
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
+        <AttachmentStrip files={stagedFiles} onRemove={(idx) => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))} />
         {issueOpen && (
           <form
             className="ask-issue-bar"
@@ -438,22 +482,28 @@ export function NewRun() {
           </form>
         )}
         <div className="ask-options">
-          <label
-            className={`auto-approve-switch ${yes ? "on" : ""}`}
-            title="Build without asking me to approve the plan"
-          >
-            <input
-              type="checkbox"
-              className="auto-approve-input"
-              aria-label="Build without asking me to approve the plan"
-              checked={yes}
-              onChange={(e) => setYes(e.target.checked)}
-            />
-            <span className="auto-approve-track" aria-hidden>
-              <span className="auto-approve-thumb" />
+          {runMode === "agent" ? (
+            <span className="muted small" data-testid="direct-mode-note">
+              Direct thread · starts right away in {workspace === "local" ? "local checkout" : holdBranch ? "worktree branch (held for PR)" : "isolated worktree"}
             </span>
-            <span className="auto-approve-label">Auto-approve plan</span>
-          </label>
+          ) : (
+            <label
+              className={`auto-approve-switch ${yes ? "on" : ""}`}
+              title="Build without asking me to approve the plan"
+            >
+              <input
+                type="checkbox"
+                className="auto-approve-input"
+                aria-label="Build without asking me to approve the plan"
+                checked={yes}
+                onChange={(e) => setYes(e.target.checked)}
+              />
+              <span className="auto-approve-track" aria-hidden>
+                <span className="auto-approve-thumb" />
+              </span>
+              <span className="auto-approve-label">Auto-approve plan</span>
+            </label>
+          )}
           <div className="ask-options-end">
             <button
               type="button"
@@ -469,57 +519,55 @@ export function NewRun() {
         </div>
         <Problem error={action.error} />
         {noneInstalled(providers.data) && <ProviderSetup providers={list} checking={providers.isFetching} />}
-        <div className={`options-slide ${advanced ? "open" : ""}`} aria-hidden={!advanced}>
-          <div className="options-slide-inner">
-            {advanced && (
-              <section className="ask-advanced" aria-label="Roles and pages">
-                <div className="row between">
-                  <h2 className="section-title">Roles and pages</h2>
-                  <button type="button" className="icon" aria-label="Close options" onClick={() => setAdvanced(false)}>
-                    <X size={15} />
-                  </button>
-                </div>
-                <Problem error={providers.error} onRetry={() => void providers.refetch()} />
-                <RoleDeck
-                  choice={choice}
-                  providers={list}
-                  loading={providers.isLoading}
-                  onSeat={setSeat}
-                  remember={remember}
-                  onRemember={setRemember}
-                  fresh={fresh}
-                  missing={missing}
-                />
-                <PagesPicker value={pages} onChange={setPages} max={max} />
-                <div className="grid two">
-                  <Field label="Start from" hint="Template or folder for a new project.">
-                    <input list="templates" value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="current project" spellCheck={false} />
-                    <datalist id="templates">
-                      {(templates.data ?? []).map((name) => (
-                        <option key={name} value={name} />
-                      ))}
-                    </datalist>
-                  </Field>
-                  <Field label="Custom budget cap (USD)" hint="Stops the run gracefully at this ceiling.">
-                    <input
-                      type="number"
-                      min="0.1"
-                      step="0.5"
-                      className="mono"
-                      value={budgetCap}
-                      onChange={(e) => setBudgetCap(e.target.value)}
-                      placeholder="unlimited"
-                    />
-                  </Field>
-                </div>
-                <div>
-                  <button className="primary" disabled={action.busy !== null} onClick={() => submit()}>
-                    {action.busy ? "Starting…" : "Start planning"}
-                  </button>
-                </div>
-              </section>
-            )}
-          </div>
+        <div className="roles-pop-anchor">
+          {advanced && (
+            <section ref={rolesPopRef} className="ask-advanced roles-popup" role="dialog" aria-label="Roles and pages">
+              <div className="row between">
+                <h2 className="section-title">Roles and pages</h2>
+                <button type="button" className="icon" aria-label="Close options" onClick={() => setAdvanced(false)}>
+                  <X size={15} />
+                </button>
+              </div>
+              <Problem error={providers.error} onRetry={() => void providers.refetch()} />
+              <RoleDeck
+                choice={choice}
+                providers={list}
+                loading={providers.isLoading}
+                onSeat={setSeat}
+                remember={remember}
+                onRemember={setRemember}
+                fresh={fresh}
+                missing={missing}
+              />
+              <PagesPicker value={pages} onChange={setPages} max={max} />
+              <div className="grid two">
+                <Field label="Start from" hint="Template or folder for a new project.">
+                  <input list="templates" value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="current project" spellCheck={false} />
+                  <datalist id="templates">
+                    {(templates.data ?? []).map((name) => (
+                      <option key={name} value={name} />
+                    ))}
+                  </datalist>
+                </Field>
+                <Field label="Custom budget cap (USD)" hint="Stops the run gracefully at this ceiling.">
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="0.5"
+                    className="mono"
+                    value={budgetCap}
+                    onChange={(e) => setBudgetCap(e.target.value)}
+                    placeholder="unlimited"
+                  />
+                </Field>
+              </div>
+              <div className="roles-popup-foot">
+                <button className="primary small" disabled={action.busy !== null} onClick={() => submit()}>
+                  {action.busy ? "Starting…" : runMode === "agent" ? "Start the agent" : "Start planning"}
+                </button>
+              </div>
+            </section>
+          )}
         </div>
       </div>
     </div>

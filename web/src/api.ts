@@ -271,6 +271,7 @@ export interface RunLimit {
 }
 
 export type CancelMode = "graceful" | "force";
+export type WorkspaceMode = "worktree" | "local";
 
 export interface RunDetail extends RunSummary {
   plan: Plan | null;
@@ -280,6 +281,12 @@ export interface RunDetail extends RunSummary {
   prompt: string | null;
   /** How the run was asked for. Runs from before modes are `auto`. */
   mode?: RunMode;
+  /** Whether the run executes in an isolated git branch worktree or in-place on the local checkout. */
+  workspace_mode?: WorkspaceMode;
+  /** Whether the finished branch stays held open instead of auto-merging. */
+  hold?: boolean;
+  /** Open PR URL attached to this run, when created. */
+  pr_url?: string | null;
   roles: Roles;
   models: Models;
   /** Active cancellation mode while the run is stopping. */
@@ -552,6 +559,12 @@ export interface Health {
 /** Who does the work: the master and its workers, one agent, or the daemon's choice. */
 export type RunMode = "auto" | "code" | "agent";
 
+export interface StagedAttachmentInput {
+  name: string;
+  mime?: string;
+  data_base64: string;
+}
+
 export interface NewRun {
   mode?: RunMode;
   permission_mode?: PermissionMode;
@@ -567,6 +580,10 @@ export interface NewRun {
   template?: string;
   max_cost_usd?: number;
   computer_use?: boolean;
+  hold?: boolean;
+  workspace?: WorkspaceMode;
+  base_ref?: string;
+  attachments?: StagedAttachmentInput[];
 }
 
 export interface NewProject {
@@ -585,6 +602,9 @@ export interface NewProject {
   max_cost_usd?: number;
   switch?: boolean;
   computer_use?: boolean;
+  hold?: boolean;
+  workspace?: WorkspaceMode;
+  attachments?: StagedAttachmentInput[];
 }
 
 export interface NewReview {
@@ -643,6 +663,8 @@ export interface AgentEntry {
     | "docs"
     | "html_render"
     | "interaction_requested"
+    | "interaction_resolved"
+    | "switch"
     | "advisories"
     | "swarm_post"
     | "swarm_worker_start"
@@ -1271,6 +1293,63 @@ export interface ForkRunBody {
   parallel?: number;
   max_cost_usd?: number;
   note?: string;
+  checkpoint_sha?: string;
+  from_turn?: number;
+  mode?: RunMode;
+  workspace?: WorkspaceMode;
+  hold?: boolean;
+}
+
+export interface PendingInteraction {
+  id: string;
+  run: string;
+  kind: "question" | "secret" | string;
+  prompt: string;
+  options: string[];
+  secret_name?: string | null;
+}
+
+export interface SwarmWorker {
+  name: string;
+  role: string;
+  harness: string;
+  model?: string;
+  workspace: string;
+  worktree_path?: string;
+  branch?: string;
+  merged?: boolean;
+  diff_stat?: string;
+  state: "working" | "waiting" | "done" | "failed" | "killed" | string;
+  tokens: number;
+  cost_usd?: number;
+  summary?: string;
+  started_at?: string;
+  updated_at: string;
+}
+
+export interface SwarmBoard {
+  title?: string;
+  workers: Record<string, SwarmWorker>;
+  posts: { seq: number; author: string; message: string; at: string }[];
+}
+
+export interface PrInfo {
+  number?: number;
+  title?: string;
+  url?: string;
+  state?: string;
+  isDraft?: boolean;
+  mergeable?: string;
+  reviewDecision?: string;
+  headRefName?: string;
+  baseRefName?: string;
+}
+
+export interface PrStatusReport {
+  pr_url?: string | null;
+  branch?: string | null;
+  pr?: PrInfo | null;
+  checks: CiCheck[];
 }
 
 export interface RunBundle {
@@ -1476,6 +1555,7 @@ export interface ComputerSettings {
   stall_secs: number;
   capture_settle_ms: number;
   strict_verification: boolean;
+  allow_terminal?: boolean;
 }
 
 export interface SavedMacro {
@@ -1882,7 +1962,17 @@ export const api = {
   switchRoles: (id: string, body: { roles?: Partial<Roles>; models?: Partial<Record<RoleName, string>> }) =>
     call<{ roles: Roles; models: Models; handoff: { to: Record<string, string> } | null }>("POST", `/api/runs/${enc(id)}/roles`, body),
   /** O5: the same request once per provider (2 or 3), each held on its branch. */
-  createRace: (body: { prompt: string; providers: string[]; models?: Record<string, string>; mode?: RunMode; yes?: boolean; parallel?: number; max_cost_usd?: number }) =>
+  createRace: (body: {
+    prompt: string;
+    providers: string[];
+    models?: Record<string, string>;
+    mode?: RunMode;
+    yes?: boolean;
+    parallel?: number;
+    max_cost_usd?: number;
+    permission_mode?: PermissionMode;
+    computer_use?: boolean;
+  }) =>
     call<{ id: string; runs: { run: string; provider: string }[] }>("POST", "/api/races", body),
   race: (id: string) => call<RaceView>("GET", `/api/races/${enc(id)}`),
   pickRace: (id: string, run: string) => call<RaceView>("POST", `/api/races/${enc(id)}/pick`, { run }),
@@ -1921,13 +2011,30 @@ export const api = {
   promoteNote: (id: string, note: string) =>
     call<{ ok: boolean; notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/${enc(note)}/promote`, {}),
   swarm: (id: string) =>
-    call<{
+    call<SwarmBoard>("GET", `/api/runs/${enc(id)}/swarm`),
+  postSwarm: (
+    id: string,
+    body: {
+      action: "title" | "post" | "add" | "merge" | "kill";
       title?: string;
-      workers: Record<string, { name: string; role: string; harness: string; model?: string; workspace: string; worktree_path?: string; state: string; tokens: number; cost_usd?: number; summary?: string; updated_at: string }>;
-      posts: { seq: number; author: string; message: string; at: string }[];
-    }>("GET", `/api/runs/${enc(id)}/swarm`),
-  postSwarm: (id: string, body: { action: "title" | "post" | "kill"; title?: string; author?: string; message?: string; worker?: string }) =>
-    call<{ ok?: boolean }>("POST", `/api/runs/${enc(id)}/swarm`, body),
+      author?: string;
+      message?: string;
+      worker?: string;
+      name?: string;
+      brief?: string;
+      harness?: string;
+      model?: string;
+      workspace?: "inherit" | "worktree";
+      n?: number;
+      tasks?: string[];
+    },
+  ) => call<SwarmBoard>("POST", `/api/runs/${enc(id)}/swarm`, body),
+  interactions: (run?: string) =>
+    call<{ interactions: PendingInteraction[] }>("GET", run ? `/api/interactions?run=${enc(run)}` : "/api/interactions").then(
+      (r) => r.interactions,
+    ),
+  respondInteraction: (id: string, value: string) =>
+    call<{ ok: boolean; id: string; kind: string; run?: string }>("POST", `/api/interactions/${enc(id)}`, { value }),
   turnCheckpoints: (id: string) =>
     call<{ turn_checkpoints: { turn: number; commit: string }[] }>("GET", `/api/runs/${enc(id)}/checkpoints`).then(
       (r) => r.turn_checkpoints,
@@ -1946,7 +2053,14 @@ export const api = {
       `/api/runs/${enc(id)}/diff?scope=${scope}${page ? `&page=${enc(page)}` : ""}`,
     ),
   diffStats: (id: string) => call<DiffStats>("GET", `/api/runs/${enc(id)}/diff-stats`),
-  draftPr: (id: string) => call<{ url: string }>("POST", `/api/runs/${enc(id)}/pr`, {}),
+  draftPr: (id: string, body?: { title?: string; body?: string; draft?: boolean }) =>
+    call<{ url: string }>("POST", `/api/runs/${enc(id)}/pr`, body ?? {}),
+  proposeContract: (id: string, path: string, proposed_content: string) =>
+    call<{ proposal: { compatible: boolean; breaking_changes?: string[]; summary?: string } }>(
+      "POST",
+      `/api/runs/${enc(id)}/contracts/propose`,
+      { path, proposed_content },
+    ),
   approvals: (run: string) =>
     call<{ approvals: ToolApproval[]; mode: ApprovalMode; timeout_secs: number }>("GET", `/api/approvals?run=${enc(run)}`),
   approveTool: (id: string) => call<{ id: string; allowed: boolean }>("POST", `/api/approvals/${enc(id)}/approve`, {}),
@@ -2125,7 +2239,7 @@ export const api = {
   addAttachment: (id: string, body: { name: string; mime?: string; data_base64: string }) =>
     call<{ attachment: AttachmentMeta }>("POST", `/api/runs/${enc(id)}/attachments`, body).then((r) => r.attachment),
   prStatus: (id: string, pr?: string) =>
-    call<{ checks: CiCheck[] }>("GET", `/api/runs/${enc(id)}/pr/status${pr ? `?pr=${enc(pr)}` : ""}`).then((r) => r.checks),
+    call<PrStatusReport>("GET", `/api/runs/${enc(id)}/pr/status${pr ? `?pr=${enc(pr)}` : ""}`),
   prSync: (id: string, body?: { pr?: string; checks?: CiCheck[]; comments?: { path: string; line?: number; author: string; body: string }[] }) =>
     call<{ sync: PrSyncReport }>("POST", `/api/runs/${enc(id)}/pr/sync`, body ?? {}).then((r) => r.sync),
   stratifiedScorecard: (difficulty?: string, language?: string) => {

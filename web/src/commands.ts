@@ -60,8 +60,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
   const go = (id: string, label: string, to: string): Command => ({ id, label, group: "Go", run: () => navigate(to) });
   const list: Command[] = [
     go("new-run", "New run", "/runs/new"),
-    go("bots", "Bot Store (Taskmaster PA & Custom Bots)", "/bots"),
-    go("computer", "Chat with Taskmaster PA", "/computer"),
+    go("bots", "Bots", "/bots"),
     go("gallery", "Gallery", "/"),
     { id: "clone", label: "Clone a repository", group: "Go", hint: "GitHub, GitLab, or any git address", run: requestClone },
     go("dictionary", "Dictionary", "/dictionary"),
@@ -140,8 +139,8 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
       id: "browser",
       label: "/browser",
       group: "Mode",
-      hint: "Computer desktop & browser automation",
-      run: () => (ctx ? ctx.openTab("preview") : navigate("/computer")),
+      hint: "Desktop & browser automation",
+      run: () => (ctx ? ctx.openTab("preview") : navigate("/bots?bot=taskmaster-pa")),
     },
     {
       id: "meet",
@@ -149,7 +148,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
       group: "Mode",
       hint: "Join a Google Meet / Jitsi / Zoom call with virtual mic & captions",
       insertText: "Join this meeting using `meet_join`, turn on captions, listen via `meet_listen`, participate cleanly with `meet_speak` / `meet_chat`, and summarize with `meet_leave`.\n\nMeeting URL: ",
-      run: () => navigate("/computer"),
+      run: () => navigate("/bots?bot=taskmaster-pa"),
     },
     {
       id: "review",

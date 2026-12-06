@@ -184,9 +184,9 @@ pub(crate) mod ops;
 mod race;
 mod settle;
 mod setup;
-mod switch;
+pub(crate) mod switch;
 pub(crate) mod skills;
-mod studio;
+pub(crate) mod studio;
 mod terms;
 
 pub(crate) use desk::redact;
@@ -1210,6 +1210,14 @@ impl App {
         } else {
             ("idle", false, "idle".to_string())
         };
+        let meta = self.records().meta(id).ok().flatten();
+        let meta_branch = meta.as_ref().and_then(|m| m.branch.clone());
+        let workspace_mode = if meta_branch.is_some() { "worktree" } else { "local" };
+        let flags = self.run_flags(id);
+        let branch_val = match status.get("branch") {
+            Some(v) if !v.is_null() => v.clone(),
+            _ => meta_branch.map(Value::String).unwrap_or(Value::Null),
+        };
         Ok(json!({
             "id": id,
             "phase": run.phase,
@@ -1220,9 +1228,12 @@ impl App {
             "parallel": self.parallel(id),
             "prompt_head": prompt_head,
             "mode": request.as_ref().map(|r| r.mode),
+            "workspace_mode": workspace_mode,
+            "hold": request.as_ref().is_some_and(|r| r.hold),
+            "pr_url": flags.pr_url.clone(),
             "permission_mode": request.as_ref().and_then(|r| r.permission_mode),
             "goal": self.records().goal(id).ok().flatten(),
-            "flags": self.run_flags(id),
+            "flags": flags,
             "started_at": started_at,
             "last_at": last_at,
             "cancelled": cancelled,
@@ -1232,9 +1243,9 @@ impl App {
             "pending_approvals": pending_approvals,
             "error": status.get("error"),
             "limit": status.get("limit"),
-            "branch": status.get("branch"),
+            "branch": branch_val,
             "merged": status.get("merged"),
-            "base": status.get("base"),
+            "base": status.get("base").filter(|v| !v.is_null()).cloned().or_else(|| meta.and_then(|m| m.base).map(Value::String)),
             "merge_commit": status.get("merge_commit"),
             "undone": status.get("undone"),
             "pages": pages,
@@ -1253,10 +1264,11 @@ impl App {
         if active.contains_key(id) {
             return Err(fail(StatusCode::CONFLICT, format!("run `{id}` is in progress")));
         }
-        let in_place = match self.records().meta(id)? {
+        let workspace_local = match self.records().meta(id)? {
             Some(meta) => meta.branch.is_none(),
-            None => !crate::git::has_head(&self.project()),
+            None => request.workspace.as_deref() == Some("local") || !crate::git::has_head(&self.project()),
         };
+        let in_place = workspace_local;
         if !active.is_empty() && (in_place || active.values().any(|other| other.in_place)) {
             return Err(fail(
                 StatusCode::CONFLICT,
@@ -1313,6 +1325,10 @@ impl App {
         config.models = request.models;
         config.template = request.template;
         config.mode = request.mode;
+        config.workspace_local = workspace_local;
+        if let Some(ref base_ref) = request.base_ref {
+            config.base = Some(base_ref.clone());
+        }
         if request.hold {
             config.merge = false;
         }
@@ -1735,6 +1751,14 @@ async fn restart_worker(
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+pub(crate) struct StagedAttachment {
+    name: String,
+    mime: String,
+    data_base64: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct NewRun {
     id: Option<String>,
     prompt: Option<String>,
@@ -1758,6 +1782,24 @@ pub(crate) struct NewRun {
     goal_max_turns: Option<u32>,
     /// Allow coding agents in this run to access Computer & Virtual Chrome CDP tools.
     computer_use: Option<bool>,
+    /// Keep changes on the run's branch instead of auto-merging when done.
+    hold: bool,
+    /// Workspace mode: `"worktree"` (default) or `"local"` (run directly in project root).
+    workspace: Option<String>,
+    /// Optional git ref/commit SHA to branch the worktree from.
+    base_ref: Option<String>,
+    /// Optional staged attachments written before the agent starts.
+    attachments: Vec<StagedAttachment>,
+}
+
+fn workspace_of(text: Option<&str>) -> Result<Option<String>, ApiError> {
+    match text.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "worktree" | "local" => Ok(Some(raw.to_ascii_lowercase())),
+            _ => Err(fail(StatusCode::BAD_REQUEST, format!("unknown workspace `{raw}`: use `worktree` or `local`"))),
+        },
+    }
 }
 
 /// The run mode a request names. A missing one is `auto`.
@@ -1845,6 +1887,10 @@ pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<New
         crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     }
     let permission_mode = permission_mode_of(body.permission_mode.as_deref())?;
+    let mode = mode_of(body.mode.as_deref())?;
+    let workspace = workspace_of(body.workspace.as_deref())?;
+    let base_ref = body.base_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let has_custom_plan = body.plan.is_some();
     let request = RunRequest {
         prompt,
         plan: body.plan,
@@ -1854,15 +1900,24 @@ pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<New
         timeout_secs: body.timeout_secs,
         template: body.template,
         max_cost_usd: body.max_cost_usd,
-        mode: mode_of(body.mode.as_deref())?,
+        mode,
         permission_mode,
         goal: goal.clone(),
-        hold: false,
+        hold: body.hold,
         race: None,
         computer_use: body.computer_use,
+        workspace,
+        base_ref,
     };
-    let decision = if body.yes { Decision::Approve } else { Decision::Continue };
+    let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
+    let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
     app.records().save_request(&id, &request)?;
+    for att in &body.attachments {
+        if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
+            let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
+            let _ = crate::attachments::save(&app.project(), &id, &att.name, mime, &bytes);
+        }
+    }
     if let Some(spec) = &goal {
         app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
     }
@@ -1893,6 +1948,10 @@ impl App {
             goal: None,
             goal_max_turns: None,
             computer_use: None,
+            hold: false,
+            workspace: None,
+            base_ref: None,
+            attachments: Vec::new(),
         };
         let _ = create_run(State(Arc::clone(self)), Json(body)).await?;
         Ok(id)
@@ -2213,13 +2272,13 @@ fn waiting(run: &Run) -> Result<(), ApiError> {
 }
 
 #[derive(Deserialize)]
-struct RewindBody {
-    turn: usize,
+pub(crate) struct RewindBody {
+    pub turn: usize,
     #[serde(default)]
-    revert_files: bool,
+    pub revert_files: bool,
 }
 
-async fn rewind_run(
+pub(crate) async fn rewind_run(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<RewindBody>,
@@ -2320,7 +2379,30 @@ async fn rewind_run(
     }
     app.records().save_events(&id, &events)?;
 
+    let cutoff_at = entries
+        .get(keep_entries)
+        .and_then(|e| e["at"].as_str())
+        .map(str::to_string);
+
     let dropped_entries = app.live.truncate_transcript(&id, keep_entries)?;
+    if body.turn == 1 {
+        let _ = app.records().save_changes(&id, &[]);
+        let _ = app.records().save_ledger(&id, &[]);
+    } else if let Some(ref cutoff) = cutoff_at {
+        let cutoff_ts = crate::time::parse_rfc3339(cutoff);
+        let before_cutoff = |at: &str| match (crate::time::parse_rfc3339(at), cutoff_ts) {
+            (Some(a), Some(b)) => a < b,
+            _ => at < cutoff.as_str(),
+        };
+        if let Ok(mut changes) = app.records().changes(&id) {
+            changes.retain(|c| before_cutoff(&c.at));
+            let _ = app.records().save_changes(&id, &changes);
+        }
+        if let Ok(mut ledger) = app.records().ledger(&id) {
+            ledger.retain(|l| before_cutoff(&l.at));
+            let _ = app.records().save_ledger(&id, &ledger);
+        }
+    }
     let _ = app.live.remove_notes(&id, &drop_note_ids);
     crate::checkpoints::prune_from(&app.project(), &id, body.turn + 1);
     app.summary_cache.lock().unwrap().remove(&(app.project(), id.clone()));
@@ -2396,7 +2478,7 @@ pub(crate) async fn resume_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath
 
 /// One commit on the branch the run was merged into that puts back every file it changed.
 /// Refused, with the reason, while the run is going, or when those files were edited since.
-async fn undo_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+pub(crate) async fn undo_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     app.known(&id)?;
     if app.is_active(&id) {
         return Err(fail(StatusCode::CONFLICT, format!("run `{id}` is in progress; undo it once it finishes")));
@@ -2593,6 +2675,9 @@ struct NewProject {
     switch: Option<bool>,
     /// Allow coding agents in this run to access Computer & Virtual Chrome CDP tools.
     computer_use: Option<bool>,
+    hold: bool,
+    workspace: Option<String>,
+    attachments: Vec<StagedAttachment>,
 }
 
 fn workspace_child(workspace: &std::path::Path, name: &str) -> Result<PathBuf, ApiError> {
@@ -2610,7 +2695,7 @@ fn workspace_child(workspace: &std::path::Path, name: &str) -> Result<PathBuf, A
 }
 
 /// The projects in the workspace: its folders that are git repositories, the open one first.
-async fn list_projects(State(app): State<Arc<App>>) -> Reply {
+pub(crate) async fn list_projects(State(app): State<Arc<App>>) -> Reply {
     let current = app.project();
     let mut list: Vec<Value> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&app.workspace) {
@@ -2636,12 +2721,12 @@ async fn list_projects(State(app): State<Arc<App>>) -> Reply {
 }
 
 #[derive(Deserialize)]
-struct OpenProject {
-    path: String,
+pub(crate) struct OpenProject {
+    pub path: String,
 }
 
 /// Open another project of the workspace, or the one open already.
-async fn open_project(State(app): State<Arc<App>>, Json(body): Json<OpenProject>) -> Reply {
+pub(crate) async fn open_project(State(app): State<Arc<App>>, Json(body): Json<OpenProject>) -> Reply {
     let path = PathBuf::from(body.path.trim())
         .canonicalize()
         .map_err(|_| fail(StatusCode::NOT_FOUND, format!("`{}` is not a folder on this machine", body.path)))?;
@@ -2694,6 +2779,9 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
     if let Some(name) = &body.template {
         crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     }
+    let mode = mode_of(body.mode.as_deref())?;
+    let workspace = workspace_of(body.workspace.as_deref())?;
+    let has_custom_plan = body.plan.is_some();
     let request = RunRequest {
         prompt,
         plan: body.plan,
@@ -2703,15 +2791,24 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
         timeout_secs: body.timeout_secs,
         template: body.template,
         max_cost_usd: body.max_cost_usd,
-        mode: mode_of(body.mode.as_deref())?,
+        mode,
         permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
         goal: goal.clone(),
-        hold: false,
+        hold: body.hold,
         race: None,
         computer_use: body.computer_use,
+        workspace,
+        base_ref: None,
     };
-    let decision = if body.yes { Decision::Approve } else { Decision::Continue };
+    let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
+    let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
     app.records().save_request(&id, &request)?;
+    for att in &body.attachments {
+        if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
+            let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
+            let _ = crate::attachments::save(&path, &id, &att.name, mime, &bytes);
+        }
+    }
     if let Some(spec) = &goal {
         app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
     }

@@ -315,6 +315,10 @@ async fn run() -> anyhow::Result<MainResult> {
             serve(args).await?;
             return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
+        Invocation::Acp(opts) => {
+            tm_daemon::acp_server::serve_stdio(opts).await?;
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
+        }
         Invocation::Preview(args) => {
             run_preview_cli(args).await?;
             return Ok(MainResult::Done(ExitCode::SUCCESS));
@@ -716,6 +720,7 @@ enum Invocation {
     Preview(PreviewArgs),
     Eval(EvalMode),
     Serve(ServeArgs),
+    Acp(tm_daemon::acp_server::AcpServerOptions),
     Drive(Box<Args>),
 }
 
@@ -759,6 +764,9 @@ fn invocation_from(argv: impl IntoIterator<Item = String>) -> anyhow::Result<Inv
     }
     if argv.first().is_some_and(|arg| arg == "serve") {
         return Ok(Invocation::Serve(serve_args(&argv[1..])?));
+    }
+    if argv.first().is_some_and(|arg| arg == "acp") {
+        return Ok(Invocation::Acp(tm_daemon::acp_server::parse_acp_args(&argv[1..])?));
     }
     Ok(Invocation::Drive(Box::new(args_from(argv)?)))
 }
@@ -1200,6 +1208,7 @@ mod args_tests {
             Invocation::Cli(_)
             | Invocation::Drive(_)
             | Invocation::Serve(_)
+            | Invocation::Acp(_)
             | Invocation::Preview(_)
             | Invocation::Report { .. }
             | Invocation::Eval(_)

@@ -1713,7 +1713,7 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                 for routine in claimed {
                     let team = Arc::clone(&app.computer_team);
                     let project = app.project();
-                    let live = Arc::clone(&app.live);
+                    let live = app.live();
                     let records = app.records();
                     crate::log::note(&format!(
                         "scheduler: firing computer {} `{}` ({})",
@@ -1731,30 +1731,33 @@ pub(crate) fn spawn_runner(app: Weak<crate::api::App>) {
                 }
             }
 
-            // 2. Due project coding schedules (`.taskmaster/schedules.json`).
-            let project = app.project();
-            let due_code = claim_due_schedules(&project, &now);
-            for sched in due_code {
-                let app_c = Arc::clone(&app);
-                let proj_c = project.clone();
-                crate::log::note(&format!(
-                    "scheduler: launching project schedule `{}` ({})",
-                    sched.name, sched.id
-                ));
-                tokio::spawn(async move {
-                    let sid = sched.id.clone();
-                    match app_c.launch_scheduled_run(sched).await {
-                        Ok(run_id) => {
-                            let _ = mark_ran(&proj_c, &sid, &run_id);
+            // 2. Due project coding schedules (`.taskmaster/schedules.json`) across all open projects.
+            for ctx in app.all_ctxs() {
+                let project = ctx.path.clone();
+                let due_code = claim_due_schedules(&project, &now);
+                for sched in due_code {
+                    let app_c = Arc::clone(&app);
+                    let proj_c = project.clone();
+                    let sched_ctx = Arc::clone(&ctx);
+                    crate::log::note(&format!(
+                        "scheduler: launching project schedule `{}` ({})",
+                        sched.name, sched.id
+                    ));
+                    tokio::spawn(crate::api::SCOPED_PROJECT.scope(sched_ctx, async move {
+                        let sid = sched.id.clone();
+                        match app_c.launch_scheduled_run(sched).await {
+                            Ok(run_id) => {
+                                let _ = mark_ran(&proj_c, &sid, &run_id);
+                            }
+                            Err(err) => {
+                                crate::log::note(&format!(
+                                    "scheduler: project schedule `{sid}` could not start: {}",
+                                    err.1
+                                ));
+                            }
                         }
-                        Err(err) => {
-                            crate::log::note(&format!(
-                                "scheduler: project schedule `{sid}` could not start: {}",
-                                err.1
-                            ));
-                        }
-                    }
-                });
+                    }));
+                }
             }
 
             drop(app);

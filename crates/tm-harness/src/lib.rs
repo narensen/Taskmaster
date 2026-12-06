@@ -6,11 +6,13 @@
 //! is confined by an OS sandbox, because it does not ask before reading or writing files.
 
 pub mod acp;
+pub mod acp_registry;
 pub mod child;
 pub mod claude;
 pub mod codex;
 pub mod gate;
 pub mod hold;
+pub mod native_agent;
 pub mod openrouter;
 pub mod providers;
 pub mod pty;
@@ -93,15 +95,26 @@ pub fn group_members(pgid: u32) -> usize {
         .count()
 }
 
-/// Send SIGKILL to every process in the group led by `pgid`. Windows has no process
-/// groups here: the direct child is ended by `kill_on_drop`, and a tree kill by id could
-/// reach a process that reused the id after the child exited.
+/// Send SIGKILL to every process in the group led by `pgid` (Unix), or terminate the
+/// process tree rooted at `pgid` via `taskkill /T /F /PID` (Windows).
 pub fn kill_group(pgid: u32) {
     if pgid > 1 {
         // SAFETY: killpg only sends a signal; a stale group id fails with ESRCH.
         #[cfg(unix)]
         unsafe {
             libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pgid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
         }
     }
 }
@@ -112,7 +125,12 @@ pub fn spawn_grouped(cmd: &mut tokio::process::Command) -> std::io::Result<(toki
     #[cfg(unix)]
     cmd.process_group(0).kill_on_drop(true);
     #[cfg(windows)]
-    cmd.kill_on_drop(true);
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+    }
     for name in parent_session_vars() {
         cmd.env_remove(name);
     }
@@ -136,7 +154,8 @@ pub fn parent_session_vars() -> Vec<String> {
 /// Every harness Taskmaster can drive, by the name used on the command line.
 pub const HARNESSES: [&str; 6] = ["claude", "agy", "grok", "codex", "opencode", "openrouter"];
 
-/// Build the adapter for a harness named in [`HARNESSES`].
+/// Build the adapter for a built-in harness in [`HARNESSES`], or an enabled custom/preset
+/// ACP agent from [`acp_registry`].
 pub fn harness(name: &str) -> anyhow::Result<Arc<dyn Harness>> {
     Ok(match name {
         "claude" => Arc::new(claude::ClaudeCode::default()),
@@ -145,7 +164,15 @@ pub fn harness(name: &str) -> anyhow::Result<Arc<dyn Harness>> {
         "opencode" => Arc::new(acp::AcpHarness::opencode()?),
         "codex" => Arc::new(codex::Codex::default()),
         "openrouter" => Arc::new(openrouter::OpenRouter::default()),
-        other => anyhow::bail!("unknown harness `{other}`: use one of {}", HARNESSES.join(", ")),
+        other => {
+            if let Some(custom) = acp_registry::resolve_harness(other) {
+                return Ok(Arc::new(custom?));
+            }
+            if let Some(native) = native_agent::resolve_harness(other) {
+                return Ok(Arc::new(native));
+            }
+            anyhow::bail!("unknown harness `{other}`: use one of {}", HARNESSES.join(", "))
+        }
     })
 }
 

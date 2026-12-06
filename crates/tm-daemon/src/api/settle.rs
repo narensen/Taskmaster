@@ -56,7 +56,7 @@ impl App {
         if self.is_active(id) {
             return;
         }
-        self.previews.stop(id);
+        self.ctx().previews.stop(id);
         let removed = crate::settling::remove_leftover_worktrees(&self.project(), id);
         if removed > 0 {
             crate::log::note(&format!("run {id}: removed {removed} leftover worktree(s)"));
@@ -78,7 +78,7 @@ impl App {
     /// Settle `id` if the rules say so. `ask_gh` also asks `gh` whether its pull request
     /// merged; the sweep does, the end of a run does not.
     pub(super) fn auto_settle(&self, id: &str, ask_gh: bool) -> Option<String> {
-        if self.is_active(id) || !self.live.approvals.list(Some(id)).is_empty() {
+        if self.is_active(id) || !self.live().approvals.list(Some(id)).is_empty() {
             return None;
         }
         let run = self.replay(id).ok().flatten()?;
@@ -99,7 +99,7 @@ impl App {
         let now = crate::time::parse_rfc3339(&crate::time::rfc3339_now()).unwrap_or(0);
         let reason = crate::settling::auto_reason(&flags, &seen, now, rules)?;
         self.settle(id, flags, "taskmaster", Some(reason.clone())).ok()?;
-        self.live.notify_events(id);
+        self.live().notify_events(id);
         Some(reason)
     }
 
@@ -118,10 +118,15 @@ pub(super) fn spawn_sweeper(app: Weak<App>) {
             tokio::time::sleep(SWEEP_EVERY).await;
             let Some(app) = app.upgrade() else { return };
             let _ = tokio::task::spawn_blocking(move || {
-                for id in app.records().run_ids().unwrap_or_default() {
-                    if let Some(reason) = app.auto_settle(&id, true) {
-                        crate::log::note(&format!("run {id} settled: {reason}"));
-                    }
+                for ctx in app.all_ctxs() {
+                    let app_ref = app.clone();
+                    super::SCOPED_PROJECT.sync_scope(ctx, || {
+                        for id in app_ref.records().run_ids().unwrap_or_default() {
+                            if let Some(reason) = app_ref.auto_settle(&id, true) {
+                                crate::log::note(&format!("run {id} settled: {reason}"));
+                            }
+                        }
+                    });
                 }
             })
             .await;
@@ -159,6 +164,6 @@ pub(super) async fn set_flags(State(app): State<Arc<App>>, UrlPath(id): UrlPath<
     if body.archived == Some(true) {
         app.tidy(&id);
     }
-    app.live.notify_events(&id);
+    app.live().notify_events(&id);
     ok(json!({ "flags": flags }))
 }

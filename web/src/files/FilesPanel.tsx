@@ -3,7 +3,7 @@
 // file as a diff (D). Open tabs, the active one and the split are remembered.
 
 import { ChevronDown, ChevronUp, FileDiff as DiffIcon, ExternalLink, Search, X } from "lucide-react";
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { api, type GrepHit } from "../api";
 import { typing } from "../keys";
@@ -11,11 +11,10 @@ import { MOD } from "../desktop";
 import { openPathMenu } from "../paths";
 import { setPrefs, prefs, usePrefs } from "../prefs";
 import { useFile, useProjectFiles, useRunDiff, useSettings, prefetchFile } from "../query";
+import { DiffStyleToggle, SingleFileDiff } from "../components/CodeDiff";
 import { Tip } from "../components/Tip";
 import { CodeView, findMatches } from "./CodeView";
 import { FileTree } from "./FileTree";
-
-const PatchDiffLazy = lazy(() => import("@pierre/diffs/react").then((m) => ({ default: m.PatchDiff })));
 
 interface Target {
   n: number;
@@ -232,6 +231,9 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
                   })}
                 </nav>
                 <div className="fbar-actions">
+                  {run && showDiff && (
+                    <DiffStyleToggle value={p.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
+                  )}
                   {run && (
                     <Tip label={showDiff ? "Show the file" : "Show this run's change"} keys="D">
                       <button
@@ -329,20 +331,7 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
                     <CodeSkeleton />
                   ) : patch ? (
                     <div className="fdiff">
-                      <Suspense fallback={<CodeSkeleton />}>
-                        <PatchDiffLazy
-                          patch={patch}
-                          disableWorkerPool
-                          options={{
-                            theme: { dark: "min-dark", light: "min-dark" },
-                            themeType: "dark",
-                            diffStyle: "unified",
-                            disableFileHeader: true,
-                            overflow: "scroll",
-                            unsafeCSS: DIFF_CSS,
-                          }}
-                        />
-                      </Suspense>
+                      <SingleFileDiff path={active} patch={patch} style={p.diffStyle} find={find.open ? find.q : ""} />
                     </div>
                   ) : (
                     <div className="tab-empty">This run did not change {active.split("/").pop()}.</div>
@@ -367,12 +356,6 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
     </div>
   );
 }
-
-const DIFF_CSS = `
-  :host, pre, [data-diffs] { background: var(--bg) !important; font-family: var(--mono) !important; font-size: 12px !important; }
-  [data-line-type='change-addition'] { background: color-mix(in srgb, var(--good) 10%, transparent) !important; }
-  [data-line-type='change-deletion'] { background: color-mix(in srgb, var(--bad) 10%, transparent) !important; }
-`;
 
 function CodeSkeleton() {
   return (

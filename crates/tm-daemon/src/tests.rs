@@ -4740,6 +4740,170 @@ mod http {
         assert!(suite["tasks"].is_array());
     }
 
+    #[tokio::test]
+    async fn direct_agent_mode_skips_approval_and_supports_local_or_held_worktree() {
+        let tmp = seeded("api-agent-direct");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        // Local checkout mode + Direct Agent (`yes: false` must NOT pause in awaiting_approval).
+        let (st, made) = client
+            .post(
+                "/api/runs",
+                json!({
+                    "id": "agent-local",
+                    "prompt": "Add a greeting helper in src/greet.ts",
+                    "mode": "agent",
+                    "workspace": "local",
+                    "yes": false,
+                    "attachments": [{ "name": "spec.txt", "mime": "text/plain", "data_base64": "aGVsbG8=" }]
+                }),
+            )
+            .await;
+        assert_eq!(st, 202, "{made}");
+        let done = client.settled("agent-local", "done").await;
+        assert_eq!(done["workspace_mode"], "local", "{done}");
+        assert!(done["branch"].is_null(), "{done}");
+        let (_, atts) = client.get("/api/runs/agent-local/attachments").await;
+        assert_eq!(atts["attachments"].as_array().unwrap().len(), 1, "{atts}");
+
+        // Held Worktree mode keeps branch open for PR without auto-merging.
+        let (st2, made2) = client
+            .post(
+                "/api/runs",
+                json!({
+                    "id": "agent-pr",
+                    "prompt": "Update footer copy",
+                    "mode": "agent",
+                    "workspace": "worktree",
+                    "hold": true,
+                    "yes": false
+                }),
+            )
+            .await;
+        assert_eq!(st2, 202, "{made2}");
+        let done2 = client.settled("agent-pr", "done").await;
+        assert_eq!(done2["workspace_mode"], "worktree", "{done2}");
+        assert_eq!(done2["hold"], true, "{done2}");
+        assert_eq!(done2["merged"], false, "{done2}");
+        assert_eq!(done2["branch"], "taskmaster/agent-pr", "{done2}");
+    }
+
+    #[tokio::test]
+    async fn fork_run_branches_from_checkpoint_sha_and_swarm_board_tracks_workers() {
+        let tmp = seeded("api-fork-swarm");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        let (st, _) = client
+            .post("/api/runs", json!({ "id": "src-run", "prompt": "Build header module", "mode": "agent" }))
+            .await;
+        assert_eq!(st, 202);
+        client.settled("src-run", "done").await;
+
+        let (_, ckpts) = client.get("/api/runs/src-run/checkpoints").await;
+        let head_sha = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+
+        // Invalid checkpoint SHA is rejected cleanly.
+        let (bad_st, _) = client
+            .post("/api/runs/src-run/fork", json!({ "checkpoint_sha": "deadbeefdeadbeefdeadbeef" }))
+            .await;
+        assert_eq!(bad_st, 400);
+
+        // Valid checkpoint SHA propagates into base_ref on forked run.
+        let sha_to_use = ckpts["checkpoints"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|c| c["sha"].as_str())
+            .map(str::to_string)
+            .unwrap_or(head_sha);
+        let (fk_st, forked) = client
+            .post(
+                "/api/runs/src-run/fork",
+                json!({
+                    "id": "forked-run",
+                    "checkpoint_sha": sha_to_use,
+                    "mode": "agent",
+                    "hold": true,
+                    "note": "Try an alternative implementation"
+                }),
+            )
+            .await;
+        assert_eq!(fk_st, 202, "{forked}");
+        assert_eq!(forked["base_ref"], sha_to_use, "{forked}");
+        let f_done = client.settled("forked-run", "done").await;
+        assert_eq!(f_done["hold"], true);
+
+        // Swarm board supports title, post, add worker, and kill cleanly.
+        let (t_st, t_board) = client
+            .post("/api/runs/src-run/swarm", json!({ "action": "title", "title": "API Cleanup" }))
+            .await;
+        assert_eq!(t_st, 200, "{t_board}");
+        assert_eq!(t_board["title"], "API Cleanup");
+
+        let (p_st, p_board) = client
+            .post("/api/runs/src-run/swarm", json!({ "action": "post", "message": "Check exports" }))
+            .await;
+        assert_eq!(p_st, 200, "{p_board}");
+        assert_eq!(p_board["posts"].as_array().unwrap().len(), 1);
+
+        let (a_st, a_board) = client
+            .post(
+                "/api/runs/src-run/swarm",
+                json!({ "action": "add", "name": "audit-helper", "brief": "Inspect exports", "workspace": "inherit" }),
+            )
+            .await;
+        assert_eq!(a_st, 200, "{a_board}");
+        assert!(a_board["workers"]["audit-helper"].is_object(), "{a_board}");
+
+        let (k_st, k_board) = client
+            .post("/api/runs/src-run/swarm", json!({ "action": "kill", "worker": "audit-helper" }))
+            .await;
+        assert_eq!(k_st, 200, "{k_board}");
+        assert_eq!(k_board["workers"]["audit-helper"]["state"], "killed");
+    }
+
+    #[tokio::test]
+    async fn interactions_filter_by_run_and_resolve_with_value() {
+        let tmp = repo("api-interact");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        let (i1, rx1) = crate::agent_tools::InteractionBroker::global().open(
+            "run-a",
+            "question",
+            "Pick framework?".into(),
+            vec!["Vite".into(), "Next".into()],
+            None,
+        );
+        let (i2, _rx2) = crate::agent_tools::InteractionBroker::global().open(
+            "run-b",
+            "question",
+            "Other run?".into(),
+            vec![],
+            None,
+        );
+
+        let (st, list_a) = client.get("/api/interactions?run=run-a").await;
+        assert_eq!(st, 200, "{list_a}");
+        let items_a = list_a["interactions"].as_array().unwrap();
+        assert!(items_a.iter().any(|x| x["id"] == i1.id), "{list_a}");
+        assert!(!items_a.iter().any(|x| x["id"] == i2.id), "{list_a}");
+
+        let (rst, res) = client
+            .post(&format!("/api/interactions/{}", i1.id), json!({ "value": "Vite" }))
+            .await;
+        assert_eq!(rst, 200, "{res}");
+        assert_eq!(rx1.await.unwrap(), "Vite");
+        crate::agent_tools::InteractionBroker::global().cancel(&i2.id);
+    }
+
 }
 
 mod commons_service {

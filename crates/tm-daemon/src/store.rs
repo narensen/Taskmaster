@@ -585,6 +585,10 @@ impl Records {
         self.store.append(&format!("runs/{run}/ledger.jsonl"), &serde_json::to_string(entry)?)
     }
 
+    pub fn save_ledger(&self, run: &str, entries: &[LedgerEntry]) -> anyhow::Result<()> {
+        self.save_lines(&format!("runs/{run}/ledger.jsonl"), entries)
+    }
+
     pub fn merged(&self, run: &str, page: &str) -> bool {
         matches!(self.store.read(&format!("runs/{run}/merged/{page}")), Ok(Some(_)))
     }

@@ -65,7 +65,8 @@ pub fn merge_winner(project: &Path, records: &Records, live: &crate::live::Live,
     if !crate::git::branch_exists(project, &branch) {
         anyhow::bail!("branch `{branch}` is gone");
     }
-    let _project = crate::engine::PROJECT.lock().unwrap();
+    let lock = crate::engine::project_lock(project);
+    let _project = lock.lock().unwrap();
     let before = crate::git::git(project, &["rev-parse", "--verify", "HEAD"])?.trim().to_string();
     let tip = crate::git::git(project, &["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?.trim().to_string();
     if !crate::git::merge_branch(project, &branch, &[tm_core::docs::ARCHITECTURE_FILE, tm_core::docs::CHANGES_FILE, ".flow/"]) {
@@ -104,7 +105,8 @@ pub fn clear_loser(project: &Path, records: &Records, run: &str) {
         && let Some(branch) = meta.branch
         && crate::git::branch_exists(project, &branch)
     {
-        let _project = crate::engine::PROJECT.lock().unwrap();
+        let lock = crate::engine::project_lock(project);
+        let _project = lock.lock().unwrap();
         let _ = crate::git::git(project, &["branch", "-D", &branch]);
     }
     let mut flags = records.flags(run).ok().flatten().unwrap_or_default();

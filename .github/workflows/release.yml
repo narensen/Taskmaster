@@ -111,25 +111,34 @@ jobs:
     needs: [preflight, release]
     # A dry run skips `release`; the tarball is still built.
     if: always() && needs.preflight.result == 'success' && needs.release.result != 'failure' && needs.release.result != 'cancelled'
-    # The oldest supported runner, so the binaries need glibc 2.35 and start on Ubuntu 22.04
-    # and Debian 12, not only on the newest releases.
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported x86_64 runner (glibc 2.35: Ubuntu 22.04 / Debian 12+).
+          - runner: ubuntu-22.04
+            arch: x86_64-linux
+          # Native ARM64 runner for Oracle Always-Free Ampere A1 VMs and Linux ARM servers.
+          - runner: ubuntu-24.04-arm
+            arch: aarch64-linux
+    runs-on: ${{ matrix.runner }}
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       PUBLISH: ${{ needs.preflight.outputs.publish }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.93.1 --profile minimal && rustup default 1.93.1
-      - run: cargo build --release --locked -p tm-daemon -p tm-review -p tm-commons
+      - run: cargo build --release --locked -p tm-daemon -p tm-review -p tm-commons -p tm-flow
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - run: cd web && npm ci && npm run build
       - name: Package
         run: |
-          name="taskmaster-v${VERSION}-x86_64-linux"
+          name="taskmaster-v${VERSION}-${ARCH}"
           mkdir "$name"
-          cp target/release/tm-daemon target/release/tm-review target/release/tm-commons README.md config.example.json "$name/"
+          cp target/release/tm-daemon target/release/tm-review target/release/tm-commons target/release/tm-flow README.md config.example.json "$name/"
           cp -R deploy "$name/deploy"
           # install.sh copies web/ to ~/.local/share/taskmaster/web, so serve finds it without --web.
           cp scripts/install-release.sh "$name/install.sh"
@@ -141,10 +150,10 @@ jobs:
       - name: Install, serve, and uninstall from the tarball
         run: |
           tmp=$(mktemp -d)
-          tar -xzf taskmaster-v*-x86_64-linux.tar.gz -C "$tmp"
+          tar -xzf "taskmaster-v${VERSION}-${ARCH}.tar.gz" -C "$tmp"
           export HOME="$tmp/home" && unset XDG_DATA_HOME && mkdir -p "$HOME"
           "$tmp"/taskmaster-*/install.sh
-          test -x "$HOME/.local/bin/tm-daemon" && test -f "$HOME/.local/share/taskmaster/web/index.html"
+          test -x "$HOME/.local/bin/tm-daemon" && test -x "$HOME/.local/bin/tm-flow" && test -f "$HOME/.local/share/taskmaster/web/index.html"
           "$HOME/.local/bin/taskmaster" --version | grep -qx "tm-daemon $VERSION"
           grep -q 'taskmaster' "$HOME/.profile"
           mkdir "$tmp/project" && git -C "$tmp/project" init -q
@@ -154,7 +163,7 @@ jobs:
           kill "$pid"
           grep -q 'id="root"' "$tmp/index.html" || { cat "$tmp/serve.log"; echo "serve did not find the app" >&2; exit 1; }
           "$HOME/.local/share/taskmaster/uninstall.sh"
-          test ! -e "$HOME/.local/bin/tm-daemon" && test ! -L "$HOME/.local/bin/taskmaster" && test ! -e "$HOME/.local/share/taskmaster"
+          test ! -e "$HOME/.local/bin/tm-daemon" && test ! -e "$HOME/.local/bin/tm-flow" && test ! -L "$HOME/.local/bin/taskmaster" && test ! -e "$HOME/.local/share/taskmaster"
           ! grep -q 'taskmaster' "$HOME/.profile"
       - name: Publish
         if: env.PUBLISH == 'true'
@@ -165,7 +174,7 @@ jobs:
         if: env.PUBLISH != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: linux-tarball
+          name: linux-tarball-${{ matrix.arch }}
           path: taskmaster-*
           retention-days: 5
 

@@ -6,75 +6,75 @@ type BotModel = BotModel3D;
 
 export const DEFAULT_MODEL_COLORS: Record<BotModel, BotColors> = {
   chad: {
-    primary: "#E5E7EB",
-    secondary: "#C4B5A0",
-    accent: "#F59E0B",
+    primary: "#F2F2F6",
+    secondary: "#18181E",
+    accent: "#FFFFFF",
     eyes: "#FFFFFF",
-    bg: "#0A0A0D",
+    bg: "transparent",
     finish: "marble",
   },
   milo: {
-    primary: "#2A9D8F",
-    secondary: "#F1E3D3",
-    accent: "#7AE582",
-    eyes: "#A5F3FC",
-    bg: "#0F1517",
-    finish: "clay",
+    primary: "#F4F4F6",
+    secondary: "#18181E",
+    accent: "#FFFFFF",
+    eyes: "#111116",
+    bg: "transparent",
+    finish: "glossy",
+  },
+  lumi: {
+    primary: "#1A84FF",
+    secondary: "#0F2744",
+    accent: "#60A5FA",
+    eyes: "#111116",
+    bg: "transparent",
+    finish: "glossy",
   },
   pip: {
-    primary: "#F27A66",
-    secondary: "#F6B96D",
-    accent: "#9D4E7B",
-    eyes: "#FDE68A",
-    bg: "#151014",
-    finish: "clay",
-  },
-  bolt: {
-    primary: "#60C5F1",
-    secondary: "#7C3AED",
-    accent: "#38BDF8",
-    eyes: "#67E8F9",
-    bg: "#0E121B",
+    primary: "#F25C19",
+    secondary: "#3B1808",
+    accent: "#FB923C",
+    eyes: "#111116",
+    bg: "transparent",
     finish: "glossy",
   },
   nova: {
-    primary: "#C4B5FD",
-    secondary: "#67E8F9",
-    accent: "#F59E0B",
-    eyes: "#FEF08A",
-    bg: "#12101A",
-    finish: "clay",
+    primary: "#9364FF",
+    secondary: "#241744",
+    accent: "#C4B5FD",
+    eyes: "#111116",
+    bg: "transparent",
+    finish: "glossy",
+  },
+  bolt: {
+    primary: "#F7CE00",
+    secondary: "#3D3204",
+    accent: "#FEF08A",
+    eyes: "#111116",
+    bg: "transparent",
+    finish: "glossy",
   },
   hex: {
-    primary: "#86EFAC",
-    secondary: "#334155",
-    accent: "#92400E",
-    eyes: "#5EEAD4",
-    bg: "#0D1512",
-    finish: "clay",
+    primary: "#1CC86E",
+    secondary: "#0D3520",
+    accent: "#6EE7B7",
+    eyes: "#111116",
+    bg: "transparent",
+    finish: "glossy",
   },
   rex: {
-    primary: "#FB7144",
-    secondary: "#FFF1DB",
-    accent: "#FDBA74",
-    eyes: "#FFE4E6",
-    bg: "#16110E",
-    finish: "clay",
-  },
-  lumi: {
-    primary: "#F9A8D4",
-    secondary: "#FDE68A",
-    accent: "#FACC15",
-    eyes: "#FFFBEB",
-    bg: "#161016",
+    primary: "#EF2E48",
+    secondary: "#3B0E16",
+    accent: "#FDA4AF",
+    eyes: "#111116",
+    bg: "transparent",
     finish: "glossy",
   },
   orb: {
-    primary: "#38BDF8",
-    secondary: "#818CF8",
-    accent: "#22D3EE",
-    eyes: "#F0F9FF",
-    bg: "#090D16",
+    primary: "#12B59A",
+    secondary: "#0B332C",
+    accent: "#5EEAD4",
+    eyes: "#111116",
+    bg: "transparent",
     finish: "glossy",
   },
 };
@@ -107,6 +107,102 @@ function resolveModel(model3d?: string | null, avatar?: string | null, isMainPa?
   return "lumi";
 }
 
+function flatEyeColor(primaryHex: string): string {
+  const clean = (primaryHex || "#F4F4F6").replace("#", "");
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16) / 255;
+    const g = parseInt(clean.slice(2, 4), 16) / 255;
+    const b = parseInt(clean.slice(4, 6), 16) / 255;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (lum < 0.14) return "#F5F5F8";
+  }
+  return "#111116";
+}
+
+function FlatBotSvg({ model, primary, size }: { model: BotModel; primary: string; size: number }) {
+  const eye = flatEyeColor(primary);
+  const fill = primary || "#F4F4F6";
+  let shape: React.ReactNode;
+  let eyeY = 12;
+  let tilt = 0;
+
+  const stroke = "rgba(17, 17, 22, 0.16)";
+  if (model === "lumi") {
+    shape = <circle cx="12" cy="12" r="9.2" fill={fill} stroke={stroke} strokeWidth="0.75" />;
+  } else if (model === "pip") {
+    tilt = -10;
+    shape = <rect x="3.4" y="3.4" width="17.2" height="17.2" rx="5.2" fill={fill} stroke={stroke} strokeWidth="0.75" />;
+  } else if (model === "nova") {
+    shape = (
+      <path
+        d="M12 2.2 C13.8 6.8 17.2 10.2 21.8 12 C17.2 13.8 13.8 17.2 12 21.8 C10.2 17.2 6.8 13.8 2.2 12 C6.8 10.2 10.2 6.8 12 2.2 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="0.75"
+      />
+    );
+  } else if (model === "bolt") {
+    eyeY = 13.4;
+    shape = (
+      <path
+        d="M12 2.6 C15.2 7.2 20.2 11.4 20.2 15.2 C20.2 19.6 16.6 22 12 22 C7.4 22 3.8 19.6 3.8 15.2 C3.8 11.4 8.8 7.2 12 2.6 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="0.75"
+      />
+    );
+  } else if (model === "hex") {
+    shape = (
+      <path
+        d="M8.5 3.6 C10.6 3.6 11.4 4.8 12 4.8 C12.6 4.8 13.4 3.6 15.5 3.6 C18.6 3.6 20.4 5.4 20.4 8.5 C20.4 10.6 19.2 11.4 19.2 12 C19.2 12.6 20.4 13.4 20.4 15.5 C20.4 18.6 18.6 20.4 15.5 20.4 C13.4 20.4 12.6 19.2 12 19.2 C11.4 19.2 10.6 20.4 8.5 20.4 C5.4 20.4 3.6 18.6 3.6 15.5 C3.6 13.4 4.8 12.6 4.8 12 C4.8 11.4 3.6 10.6 3.6 8.5 C3.6 5.4 5.4 3.6 8.5 3.6 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="0.75"
+      />
+    );
+  } else if (model === "rex") {
+    eyeY = 13.6;
+    shape = (
+      <path
+        d="M10.4 4.2 C11.1 2.9 12.9 2.9 13.6 4.2 L20.8 17.5 C21.5 18.8 20.6 20.4 19.1 20.4 L4.9 20.4 C3.4 20.4 2.5 18.8 3.2 17.5 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="0.75"
+      />
+    );
+  } else if (model === "orb") {
+    shape = (
+      <path
+        d="M8.6 5.2 C10.6 3.6 13.8 3.8 15.6 5.6 C18.4 5.8 20.8 7.8 20.8 10.6 C20.8 12.8 19.6 14.4 18.2 15.4 C18.2 18.2 15.8 20.2 13 20.2 C11.6 20.2 10.4 19.6 9.6 18.8 C7.8 19.4 5.4 18.6 4.4 16.8 C3 14.8 3.2 11.8 4.8 10.2 C4.8 7.6 6.4 5.8 8.6 5.2 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="0.75"
+      />
+    );
+  } else {
+    // milo: soft rounded hexagon
+    tilt = -8;
+    shape = (
+      <path
+        d="M12 2.4 C13.2 2.4 18.4 5.4 19.4 6.5 C20.4 7.6 20.4 16.4 19.4 17.5 C18.4 18.6 13.2 21.6 12 21.6 C10.8 21.6 5.6 18.6 4.6 17.5 C3.6 16.4 3.6 7.6 4.6 6.5 C5.6 5.4 10.8 2.4 12 2.4 Z"
+        fill={fill}
+        stroke={stroke}
+        strokeWidth="0.75"
+      />
+    );
+  }
+
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <g transform={tilt ? `rotate(${tilt} 12 12)` : undefined}>
+        {shape}
+        <rect x="8.8" y={eyeY - 2.2} width="2.1" height="4.4" rx="1.05" fill={eye} />
+        <rect x="13.1" y={eyeY - 2.2} width="2.1" height="4.4" rx="1.05" fill={eye} />
+      </g>
+    </svg>
+  );
+}
+
 export function BotAvatar({
   avatar,
   model3d,
@@ -117,6 +213,7 @@ export function BotAvatar({
   interactive = true,
   mood = "idle",
   audioLevel = 0,
+  flat,
   className = "",
 }: {
   avatar?: string | null;
@@ -128,8 +225,11 @@ export function BotAvatar({
   interactive?: boolean;
   mood?: BotMood;
   audioLevel?: number;
+  /** Skip loading Three.js/WebGL and render a crisp zero-GPU badge when explicitly requested. */
+  flat?: boolean;
   className?: string;
 }) {
+  const useFlat = Boolean(flat);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ctrlRef = useRef<{
     update: (next: {
@@ -159,6 +259,7 @@ export function BotAvatar({
   }, [resolvedModel, colors]);
 
   useEffect(() => {
+    if (useFlat) return;
     let alive = true;
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -178,9 +279,10 @@ export function BotAvatar({
       ctrlRef.current?.dispose();
       ctrlRef.current = null;
     };
-  }, []);
+  }, [useFlat]);
 
   useEffect(() => {
+    if (useFlat) return;
     ctrlRef.current?.update({
       model3d: resolvedModel,
       colors: resolvedColors,
@@ -188,17 +290,44 @@ export function BotAvatar({
       interactive,
       mood,
     });
-  }, [resolvedModel, resolvedColors, size, interactive, mood]);
+  }, [useFlat, resolvedModel, resolvedColors, size, interactive, mood]);
 
   useEffect(() => {
+    if (useFlat) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     void import("./BotScene3D").then(({ setBotAudioLevel }) => {
       setBotAudioLevel(canvas, audioLevel);
     });
-  }, [audioLevel]);
+  }, [useFlat, audioLevel]);
 
   const radius = size >= 64 ? 18 : size >= 40 ? 12 : size >= 24 ? 8 : 6;
+
+  if (useFlat) {
+    return (
+      <span
+        className={`bot-avatar bot-avatar-flat ${isMainPa ? "is-chad-pa" : ""} ${className}`}
+        style={{ width: size, height: size, borderRadius: radius }}
+        title={name}
+        data-model={resolvedModel}
+        data-render-mode="2d"
+        aria-label={`${name} avatar`}
+      >
+        {resolvedModel === "chad" ? (
+          <img
+            src="/icon.png"
+            alt=""
+            className="bot-avatar-flat-icon"
+            width={size}
+            height={size}
+            draggable={false}
+          />
+        ) : (
+          <FlatBotSvg model={resolvedModel} primary={resolvedColors.primary} size={size} />
+        )}
+      </span>
+    );
+  }
 
   return (
     <span

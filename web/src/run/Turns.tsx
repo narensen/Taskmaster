@@ -20,6 +20,7 @@ export const PastTurn = memo(function PastTurn({
   detail,
   ledger,
   onEditFromHere,
+  onForkFromHere,
   reveal,
 }: {
   turn: Turn;
@@ -31,6 +32,7 @@ export const PastTurn = memo(function PastTurn({
   detail: RunDetail;
   ledger: LedgerEntry[];
   onEditFromHere?: (turn: number, revertFiles: boolean) => void;
+  onForkFromHere?: (turn: number) => void;
 }) {
   const [open, setOpen] = useState(!!reveal);
   const [blown, setBlown] = useState<Set<string>>(() => new Set(reveal ? [reveal] : []));
@@ -90,6 +92,7 @@ export const PastTurn = memo(function PastTurn({
             onToggleAgent={toggle}
             turn={{ n: turn.n, text: turn.text, mode: turn.mode, past: true }}
             onEditFromHere={detail.active ? undefined : onEditFromHere}
+            onForkFromHere={onForkFromHere}
           />
         </div>
       )}

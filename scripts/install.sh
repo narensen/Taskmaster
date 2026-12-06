@@ -11,11 +11,11 @@ command -v git >/dev/null || { echo "git is not installed" >&2; exit 1; }
 # Antigravity, Grok Build and Opencode are confined with bubblewrap.
 command -v bwrap >/dev/null || echo "warning: bubblewrap (bwrap) is not installed; only the claude harness will run" >&2
 
-cargo build --release --locked -p tm-daemon -p tm-review
+cargo build --release --locked -p tm-daemon -p tm-review -p tm-flow
 mkdir -p "$dir"
-install -m 755 target/release/tm-daemon target/release/taskmaster target/release/tm-review "$dir/"
+install -m 755 target/release/tm-daemon target/release/taskmaster target/release/tm-review target/release/tm-flow "$dir/"
 ln -sf taskmaster "$dir/tm"
-echo "installed taskmaster (tm), tm-daemon and tm-review in $dir"
+echo "installed taskmaster (tm), tm-daemon, tm-review and tm-flow in $dir"
 
 # The app. `tm-daemon serve` finds it here.
 web="${XDG_DATA_HOME:-$HOME/.local/share}/taskmaster/web"

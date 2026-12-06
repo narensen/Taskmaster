@@ -21,7 +21,8 @@ pub enum Undo {
 }
 
 pub fn undo_run(project: &Path, records: &Records, run: &str) -> anyhow::Result<Undo> {
-    let _project = crate::engine::PROJECT.lock().unwrap();
+    let lock = crate::engine::project_lock(project);
+    let _project = lock.lock().unwrap();
     let refuse = |why: &str| Ok(Undo::Refused(why.to_string()));
     let Some(mut status) = records.status(run)? else { return refuse("This run has not finished, so there is nothing to undo.") };
     if let Some(commit) = status["undone"]["commit"].as_str() {

@@ -136,6 +136,7 @@ fn learn_playbook_into(
     let mut combined = String::from(task);
     let mut used_cdp = false;
     let mut used_ui_tree = false;
+    let mut used_terminal = false;
     let mut good_steps = Vec::new();
     let mut bad_steps = Vec::new();
     for (tool, summary, ok) in step_summaries {
@@ -145,11 +146,14 @@ fn learn_playbook_into(
         if tlow.starts_with("browser_") {
             used_cdp = true;
         }
+        if tlow == "use_terminal" && *ok {
+            used_terminal = true;
+        }
         if summary.to_ascii_lowercase().contains("ui_tree") {
             used_ui_tree = true;
         }
         let clean = truncate_scrubbed(summary, 90);
-        if *ok && (tlow.starts_with("browser_") || tlow == "computer_act") {
+        if *ok && (tlow.starts_with("browser_") || tlow == "computer_act" || tlow == "use_terminal") {
             if good_steps.len() < 3 && !clean.is_empty() && clean != "wait" {
                 good_steps.push(clean);
             }
@@ -161,7 +165,9 @@ fn learn_playbook_into(
     if keys.is_empty() || (good_steps.is_empty() && bad_steps.is_empty()) {
         return;
     }
-    let pref = if used_cdp {
+    let pref = if used_terminal && !used_cdp {
+        "use_terminal"
+    } else if used_cdp {
         "browser_cdp"
     } else if used_ui_tree {
         "desktop_ui_tree"
@@ -436,7 +442,8 @@ pub fn classify_step_issue(
     {
         return Some("offload_read".into());
     }
-    if duration_ms >= 5000 && !matches!(tool, "request_human_intervention" | "spawn_agent" | "spawn_agents") {
+    let slow_threshold_ms = if tool == "use_terminal" { 30_000 } else { 5_000 };
+    if duration_ms >= slow_threshold_ms && !matches!(tool, "request_human_intervention" | "spawn_agent" | "spawn_agents") {
         return Some("slow_step".into());
     }
     None

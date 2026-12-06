@@ -5,10 +5,10 @@
 //! - `run_workflow`: execute Python orchestration scripts using a lightweight local `tm_workflow` SDK
 //!   (`agent`, `parallel`, `pipeline`, `phase`) backed by Taskmaster's MCP & recursive delegate runtime.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use axum::{Json, Router, extract::State, routing::post};
@@ -31,6 +31,12 @@ pub struct SwarmWorker {
     pub workspace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub merged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
     /// `"working" | "waiting" | "done" | "failed" | "killed"`
     pub state: String,
     #[serde(default)]
@@ -39,6 +45,8 @@ pub struct SwarmWorker {
     pub cost_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub updated_at: String,
 }
 
@@ -60,11 +68,25 @@ pub struct SwarmBoard {
     pub posts: Vec<SwarmPost>,
 }
 
+fn live_handles() -> &'static Mutex<HashMap<(String, String), tokio::task::AbortHandle>> {
+    static HANDLES: OnceLock<Mutex<HashMap<(String, String), tokio::task::AbortHandle>>> = OnceLock::new();
+    HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn board_cache() -> &'static Mutex<HashMap<(PathBuf, String), SwarmBoard>> {
+    static BOARDS: OnceLock<Mutex<HashMap<(PathBuf, String), SwarmBoard>>> = OnceLock::new();
+    BOARDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn board_path(project: &Path, run: &str) -> PathBuf {
     project.join(".taskmaster").join("runs").join(run).join("swarm.json")
 }
 
 pub fn load_board(project: &Path, run: &str) -> SwarmBoard {
+    let key = (project.to_path_buf(), run.to_string());
+    if let Some(cached) = board_cache().lock().unwrap().get(&key).cloned() {
+        return cached;
+    }
     std::fs::read(board_path(project, run))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -72,6 +94,8 @@ pub fn load_board(project: &Path, run: &str) -> SwarmBoard {
 }
 
 pub fn save_board(project: &Path, run: &str, board: &SwarmBoard) {
+    let key = (project.to_path_buf(), run.to_string());
+    board_cache().lock().unwrap().insert(key, board.clone());
     if cfg!(test) {
         return;
     }
@@ -87,6 +111,63 @@ pub fn save_board(project: &Path, run: &str, board: &SwarmBoard) {
     }
 }
 
+pub fn abort_worker_task(run: &str, name: &str) -> bool {
+    if let Some(handle) = live_handles().lock().unwrap().remove(&(run.to_string(), name.to_string())) {
+        handle.abort();
+        true
+    } else {
+        false
+    }
+}
+
+/// Merge an isolated swarm worker's branch back into `target_root` (usually the run tree or project root).
+pub fn merge_worker_branch(
+    project: &Path,
+    target_root: &Path,
+    live: &Live,
+    run: &str,
+    name: &str,
+) -> anyhow::Result<SwarmBoard> {
+    let mut board = load_board(project, run);
+    let branch = board
+        .workers
+        .get(name)
+        .and_then(|w| w.branch.clone())
+        .ok_or_else(|| anyhow::anyhow!("swarm worker `{name}` has no isolated branch to merge"))?;
+    let wt_path = board
+        .workers
+        .get(name)
+        .and_then(|w| w.worktree_path.clone());
+    let ok = crate::git::merge_branch(target_root, &branch, &[".taskmaster/", "ARCHITECTURE.md", "CHANGES.md"]);
+    if !ok {
+        anyhow::bail!("merge conflict merging swarm branch `{branch}` for @{name}");
+    }
+    if let Some(wt) = wt_path {
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(project)
+            .args(["worktree", "remove", "--force", &wt])
+            .status();
+    }
+    let now = crate::time::rfc3339_now();
+    if let Some(w) = board.workers.get_mut(name) {
+        w.merged = true;
+        w.updated_at = now.clone();
+    }
+    let seq = board.posts.len() + 1;
+    let msg = format!("Merged @{name} branch `{branch}`.");
+    board.posts.push(SwarmPost {
+        seq,
+        author: "runtime".into(),
+        message: msg.clone(),
+        at: now,
+    });
+    save_board(project, run, &board);
+    live.push(run, &json!({ "id": "runtime", "role": "runtime" }), "swarm_post", json!({ "seq": seq, "author": "runtime", "message": msg }));
+    live.notify_events(run);
+    Ok(board)
+}
+
 pub struct SwarmTools {
     project: PathBuf,
     root: RwLock<PathBuf>,
@@ -94,7 +175,6 @@ pub struct SwarmTools {
     default_harness: Arc<dyn Harness>,
     default_model: Option<String>,
     mcp_ctx: RwLock<Option<(Arc<McpState>, String)>>,
-    boards: Mutex<BTreeMap<String, SwarmBoard>>,
     self_arc: RwLock<std::sync::Weak<Self>>,
 }
 
@@ -112,7 +192,6 @@ impl SwarmTools {
             default_harness,
             default_model,
             mcp_ctx: RwLock::new(None),
-            boards: Mutex::new(BTreeMap::new()),
             self_arc: RwLock::new(std::sync::Weak::new()),
         });
         *arc.self_arc.write().unwrap() = Arc::downgrade(&arc);
@@ -137,12 +216,9 @@ impl SwarmTools {
     where
         F: FnOnce(&mut SwarmBoard) -> R,
     {
-        let mut map = self.boards.lock().unwrap();
-        let board = map
-            .entry(run.to_string())
-            .or_insert_with(|| load_board(&self.project, run));
-        let res = f(board);
-        save_board(&self.project, run, board);
+        let mut board = load_board(&self.project, run);
+        let res = f(&mut board);
+        save_board(&self.project, run, &board);
         res
     }
 
@@ -168,7 +244,7 @@ impl SwarmTools {
         });
         self.live.push(
             run,
-            &json!(author),
+            &json!({ "id": author, "role": "swarm" }),
             "swarm_post",
             json!({
                 "seq": post.seq,
@@ -189,26 +265,49 @@ impl SwarmTools {
         use_worktree: bool,
     ) {
         let root = self.effective_root();
-        let wt_path = if use_worktree && root.join(".git").exists() {
-            let path = root.join(".taskmaster").join("swarm").join(&name);
+        let safe_run: String = grant.run.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let safe_name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let branch_name = format!("tm-swarm/{safe_run}/{safe_name}");
+        let (wt_path, created_branch) = if use_worktree && crate::git::has_head(&root) {
+            let path = root.join(".taskmaster").join("swarm").join(&safe_name);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             if !path.exists() {
-                let ok = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["worktree", "add", "--detach"])
-                    .arg(&path)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                ok.then_some(path)
+                let _ = crate::git::git(&root, &["worktree", "prune"]);
+                if crate::git::branch_exists(&root, &branch_name) {
+                    let ok = crate::git::open_branch(&root, &path, &branch_name, "HEAD").is_ok();
+                    (ok.then_some(path), ok.then(|| branch_name.clone()))
+                } else {
+                    let ok = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&root)
+                        .args(["worktree", "add", "--quiet", "-b", &branch_name])
+                        .arg(&path)
+                        .arg("HEAD")
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    (ok.then_some(path), ok.then(|| branch_name.clone()))
+                }
             } else {
-                Some(path)
+                (Some(path), crate::git::current_branch(&root.join(".taskmaster").join("swarm").join(&safe_name)))
             }
         } else {
-            None
+            (None, None)
         };
+        self.with_board(&grant.run, |b| {
+            if let Some(w) = b.workers.get_mut(&name) {
+                w.worktree_path = wt_path.as_ref().map(|p| p.display().to_string());
+                w.branch = created_branch.clone();
+            }
+        });
+        self.live.push(
+            &grant.run,
+            &json!({ "id": format!("swarm/{name}"), "role": "swarm", "harness": harness.id(), "model": model }),
+            "swarm_worker_start",
+            json!({ "worker": name, "harness": harness.id(), "model": model, "workspace": if wt_path.is_some() { "worktree" } else { "inherit" }, "branch": created_branch }),
+        );
+        self.live.notify_events(&grant.run);
 
         let cwd = wt_path.clone().unwrap_or_else(|| root.clone());
         let child_dict = self.mcp_ctx.read().unwrap().as_ref().map(|(mcp, url)| {
@@ -255,15 +354,24 @@ impl SwarmTools {
             output_schema: None,
             user_mcp_servers: Vec::new(),
         };
-        let gate: Arc<dyn PermissionGate> = if wt_path.is_some() {
-            Arc::new(WorktreeGate::new(&cwd, Vec::new()))
-        } else {
-            Arc::new(WorktreeGate::new(&cwd, Vec::new()).read_only())
-        };
+        let dict_prefixes = vec![
+            "dictionary__".into(),
+            "mcp__dictionary__".into(),
+            "mcp_dictionary_".into(),
+            "dictionary_".into(),
+        ];
+        let mut wgate = WorktreeGate::new(&cwd, dict_prefixes).with_public_https_fetch();
+        if wt_path.is_none() {
+            wgate = wgate.read_only();
+        }
+        if harness.has_native_search() {
+            wgate = wgate.with_native_search();
+        }
+        let gate: Arc<dyn PermissionGate> = Arc::new(wgate);
         let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
         let live_stream = self.live.clone();
         let run_id = grant.run.clone();
-        let tag_val = json!(format!("swarm/{name}"));
+        let tag_val = json!({ "id": format!("swarm/{name}"), "role": "swarm" });
         let harness_id = harness.id().to_string();
         let collector = tokio::spawn(async move {
             let mut text = String::new();
@@ -283,8 +391,37 @@ impl SwarmTools {
         });
 
         let res = harness.run(worker_task, gate, tx).await;
+        live_handles().lock().unwrap().remove(&(grant.run.clone(), name.clone()));
         let reply = collector.await.unwrap_or_default();
         let summary_text: String = reply.trim().chars().take(600).collect();
+
+        // Commit isolated worktree edits onto the worker's named branch so diffs & 1-click merge work cleanly.
+        let mut diff_stat: Option<String> = None;
+        if let Some(ref wt) = wt_path {
+            let dirty = std::process::Command::new("git")
+                .arg("-C")
+                .arg(wt)
+                .args(["status", "--porcelain"])
+                .output()
+                .ok()
+                .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+            if dirty {
+                let _ = std::process::Command::new("git").arg("-C").arg(wt).args(["add", "-A", "--", "."]).status();
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(wt)
+                    .args(["commit", "--quiet", "--no-verify", "-m", &format!("swarm: @{name}")])
+                    .status();
+            }
+            if let Some(ref br) = created_branch
+                && let Ok(stat) = crate::git::git(&root, &["diff", "--shortstat", &format!("HEAD..{br}")])
+            {
+                let trimmed = stat.trim().to_string();
+                if !trimmed.is_empty() {
+                    diff_stat = Some(trimmed);
+                }
+            }
+        }
 
         match res {
             Ok(summary) => {
@@ -295,9 +432,19 @@ impl SwarmTools {
                         w.tokens = summary.usage.total();
                         w.cost_usd = summary.cost_usd;
                         w.summary = Some(summary_text.clone());
+                        if diff_stat.is_some() {
+                            w.diff_stat = diff_stat.clone();
+                        }
                         w.updated_at = crate::time::rfc3339_now();
                     }
                 });
+                self.live.push(
+                    &grant.run,
+                    &json!({ "id": format!("swarm/{name}"), "role": "swarm" }),
+                    "swarm_worker_done",
+                    json!({ "worker": name, "state": state, "diff_stat": diff_stat }),
+                );
+                self.live.notify_events(&grant.run);
                 let msg = if summary_text.is_empty() {
                     format!("Finished ({state}).")
                 } else {
@@ -314,17 +461,120 @@ impl SwarmTools {
                         w.updated_at = crate::time::rfc3339_now();
                     }
                 });
+                self.live.push(
+                    &grant.run,
+                    &json!({ "id": format!("swarm/{name}"), "role": "swarm" }),
+                    "swarm_worker_done",
+                    json!({ "worker": name, "state": "failed" }),
+                );
+                self.live.notify_events(&grant.run);
                 self.post_message(&grant.run, &name, &msg);
             }
         }
     }
 
-    async fn handle_swarm(&self, grant: &Grant, args: &Value) -> Value {
+    pub fn spawn_from_args(&self, grant: &Grant, author: &str, args: &Value) -> Result<Value, String> {
         let Some(this_arc) = self.self_arc.read().unwrap().upgrade() else {
-            return mcp_err("swarm tools unavailable");
+            return Err("swarm tools unavailable".into());
         };
+        let Some(base_name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("`name` is required for swarm action=add".into());
+        };
+        let Some(brief) = args.get("brief").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("`brief` is required for swarm action=add".into());
+        };
+        let workspace = args.get("workspace").and_then(Value::as_str).unwrap_or("worktree");
+        let use_worktree = matches!(workspace, "share" | "branch" | "worktree");
+        let harness = match args.get("harness").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => tm_harness::harness(id).map_err(|err| format!("{err:#}"))?,
+            None => self.default_harness.clone(),
+        };
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.default_model.clone());
+
+        let tasks: Vec<String> = args
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let n = args.get("n").and_then(Value::as_u64).unwrap_or(1).clamp(1, 8) as usize;
+
+        let mut spawned = Vec::new();
+        let targets: Vec<(String, String)> = if !tasks.is_empty() {
+            tasks
+                .into_iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, target)| {
+                    (
+                        format!("{base_name}-{}", i + 1),
+                        format!("Target slice: {target}\n\n{brief}"),
+                    )
+                })
+                .collect()
+        } else if n > 1 {
+            (1..=n)
+                .map(|i| (format!("{base_name}-{i}"), brief.to_string()))
+                .collect()
+        } else {
+            vec![(base_name.to_string(), brief.to_string())]
+        };
+
+        for (wname, wbrief) in targets {
+            let wt_hint = if use_worktree {
+                Some(self.effective_root().join(".taskmaster").join("swarm").join(&wname).display().to_string())
+            } else {
+                None
+            };
+            let now = crate::time::rfc3339_now();
+            self.with_board(&grant.run, |b| {
+                b.workers.insert(
+                    wname.clone(),
+                    SwarmWorker {
+                        name: wname.clone(),
+                        role: "swarm".into(),
+                        harness: harness.id().to_string(),
+                        model: model.clone(),
+                        workspace: if use_worktree { "worktree".into() } else { "inherit".into() },
+                        worktree_path: wt_hint,
+                        branch: None,
+                        merged: false,
+                        diff_stat: None,
+                        state: "working".into(),
+                        tokens: 0,
+                        cost_usd: None,
+                        summary: None,
+                        started_at: Some(now.clone()),
+                        updated_at: now,
+                    },
+                );
+            });
+            self.post_message(&grant.run, author, &format!("Assigned @{wname}: {}", wbrief.lines().next().unwrap_or("")));
+            let this = Arc::clone(&this_arc);
+            let g_clone = grant.clone();
+            let h_clone = harness.clone();
+            let m_clone = model.clone();
+            let wn = wname.clone();
+            let run_key = grant.run.clone();
+            let wn_key = wn.clone();
+            let join = tokio::spawn(async move {
+                this.run_worker_brief(&g_clone, wn, wbrief, h_clone, m_clone, use_worktree).await;
+            });
+            live_handles().lock().unwrap().insert((run_key, wn_key), join.abort_handle());
+            spawned.push(wname);
+        }
+
+        Ok(json!({ "ok": true, "spawned": spawned, "workspace": if use_worktree { "worktree" } else { "inherit" } }))
+    }
+
+    async fn handle_swarm(&self, grant: &Grant, args: &Value) -> Value {
         let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim) else {
-            return mcp_err("`action` is required (title | add | status | post | model | kill)");
+            return mcp_err("`action` is required (title | add | status | post | model | merge | kill)");
         };
         let author = WebRole::agent_tag_str(grant);
 
@@ -351,6 +601,7 @@ impl SwarmTools {
                 let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                     return mcp_err("`name` is required for swarm action=kill");
                 };
+                let _aborted = abort_worker_task(&grant.run, name);
                 let root = self.effective_root();
                 let removed_wt = self.with_board(&grant.run, |b| {
                     if let Some(w) = b.workers.get_mut(name) {
@@ -368,98 +619,29 @@ impl SwarmTools {
                         .args(["worktree", "remove", "--force", &wt])
                         .status();
                 }
+                self.live.push(
+                    &grant.run,
+                    &json!({ "id": format!("swarm/{name}"), "role": "swarm" }),
+                    "swarm_worker_done",
+                    json!({ "worker": name, "state": "killed" }),
+                );
+                self.live.notify_events(&grant.run);
                 mcp_ok(&json!({ "ok": true, "killed": name }).to_string())
             }
-            "add" => {
-                let Some(base_name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-                    return mcp_err("`name` is required for swarm action=add");
+            "merge" => {
+                let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`name` is required for swarm action=merge");
                 };
-                let Some(brief) = args.get("brief").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-                    return mcp_err("`brief` is required for swarm action=add");
-                };
-                let workspace = args.get("workspace").and_then(Value::as_str).unwrap_or("inherit");
-                let use_worktree = matches!(workspace, "share" | "branch" | "worktree");
-                let harness = match args.get("harness").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(id) => match tm_harness::harness(id) {
-                        Ok(h) => h,
-                        Err(err) => return mcp_err(&format!("{err:#}")),
-                    },
-                    None => self.default_harness.clone(),
-                };
-                let model = args
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| self.default_model.clone());
-
-                let tasks: Vec<String> = args
-                    .get("tasks")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                    .unwrap_or_default();
-                let n = args.get("n").and_then(Value::as_u64).unwrap_or(1).clamp(1, 8) as usize;
-
-                let mut spawned = Vec::new();
-                let targets: Vec<(String, String)> = if !tasks.is_empty() {
-                    tasks
-                        .into_iter()
-                        .take(8)
-                        .enumerate()
-                        .map(|(i, target)| {
-                            (
-                                format!("{base_name}-{}", i + 1),
-                                format!("Target slice: {target}\n\n{brief}"),
-                            )
-                        })
-                        .collect()
-                } else if n > 1 {
-                    (1..=n)
-                        .map(|i| (format!("{base_name}-{i}"), brief.to_string()))
-                        .collect()
-                } else {
-                    vec![(base_name.to_string(), brief.to_string())]
-                };
-
-                for (wname, wbrief) in targets {
-                    let wt_hint = if use_worktree {
-                        Some(self.effective_root().join(".taskmaster").join("swarm").join(&wname).display().to_string())
-                    } else {
-                        None
-                    };
-                    self.with_board(&grant.run, |b| {
-                        b.workers.insert(
-                            wname.clone(),
-                            SwarmWorker {
-                                name: wname.clone(),
-                                role: "swarm".into(),
-                                harness: harness.id().to_string(),
-                                model: model.clone(),
-                                workspace: if use_worktree { "worktree".into() } else { "inherit".into() },
-                                worktree_path: wt_hint,
-                                state: "working".into(),
-                                tokens: 0,
-                                cost_usd: None,
-                                summary: None,
-                                updated_at: crate::time::rfc3339_now(),
-                            },
-                        );
-                    });
-                    self.post_message(&grant.run, &author, &format!("Assigned @{wname}: {}", wbrief.lines().next().unwrap_or("")));
-                    let this = Arc::clone(&this_arc);
-                    let g_clone = grant.clone();
-                    let h_clone = harness.clone();
-                    let m_clone = model.clone();
-                    let wn = wname.clone();
-                    tokio::spawn(async move {
-                        this.run_worker_brief(&g_clone, wn, wbrief, h_clone, m_clone, use_worktree).await;
-                    });
-                    spawned.push(wname);
+                let root = self.effective_root();
+                match merge_worker_branch(&self.project, &root, &self.live, &grant.run, name) {
+                    Ok(board) => mcp_ok(&serde_json::to_string(&board).unwrap_or_default()),
+                    Err(err) => mcp_err(&format!("{err:#}")),
                 }
-
-                mcp_ok(&json!({ "ok": true, "spawned": spawned, "workspace": if use_worktree { "worktree" } else { "inherit" } }).to_string())
             }
+            "add" => match self.spawn_from_args(grant, &author, args) {
+                Ok(v) => mcp_ok(&v.to_string()),
+                Err(msg) => mcp_err(&msg),
+            },
             "model" => {
                 let target_name = args.get("name").and_then(Value::as_str).unwrap_or("").trim();
                 let next_model = args.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
@@ -698,12 +880,12 @@ impl Extension for SwarmTools {
         vec![
             json!({
                 "name": "swarm",
-                "description": "Coordinate a multi-agent swarm on a shared message board (title | add | status | post | model | kill) with optional worktree isolation and sharded tasks.",
+                "description": "Coordinate a multi-agent swarm on a shared message board (title | add | status | post | model | merge | kill) with optional worktree isolation and sharded tasks.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "enum": ["title", "add", "status", "post", "model", "kill"] },
+                        "action": { "type": "string", "enum": ["title", "add", "status", "post", "model", "merge", "kill"] },
                         "title": { "type": "string", "description": "Swarm title when action=title" },
                         "name": { "type": "string", "description": "Worker roster name (or base name with n/tasks)" },
                         "brief": { "type": "string", "description": "Assignment brief when action=add" },

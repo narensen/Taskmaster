@@ -470,11 +470,20 @@ impl AgentTools {
             output_schema: None,
             user_mcp_servers: Vec::new(),
         };
-        let gate: Arc<dyn PermissionGate> = if writable {
-            Arc::new(WorktreeGate::new(&cwd, Vec::new()))
-        } else {
-            Arc::new(WorktreeGate::new(&cwd, Vec::new()).read_only())
-        };
+        let dict_prefixes = vec![
+            "dictionary__".into(),
+            "mcp__dictionary__".into(),
+            "mcp_dictionary_".into(),
+            "dictionary_".into(),
+        ];
+        let mut wgate = WorktreeGate::new(&cwd, dict_prefixes).with_public_https_fetch();
+        if !writable {
+            wgate = wgate.read_only();
+        }
+        if harness.has_native_search() {
+            wgate = wgate.with_native_search();
+        }
+        let gate: Arc<dyn PermissionGate> = Arc::new(wgate);
         let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
         let live_stream = self.live.clone();
         let run_stream = grant.run.clone();

@@ -75,6 +75,9 @@ pub struct WorktreeGate {
     native_search_cap: Option<usize>,
     /// Shared counter tracking native search calls allowed through this gate.
     native_search_used: Arc<AtomicUsize>,
+    /// Allow safe public HTTP/HTTPS `web_fetch` calls (blocking loopback/private/metadata SSRF
+    /// targets), including on read-only web-research sessions like Computer PA/Bots.
+    public_https_fetch: bool,
     /// Full-access per-run permission mode: bypass confinement refusals for non-read-only tasks.
     full_access: bool,
 }
@@ -96,6 +99,7 @@ impl WorktreeGate {
             native_search: false,
             native_search_cap: None,
             native_search_used: Arc::new(AtomicUsize::new(0)),
+            public_https_fetch: false,
             full_access: false,
         }
     }
@@ -128,6 +132,13 @@ impl WorktreeGate {
     pub fn with_native_search_cap(mut self, max: usize) -> Self {
         self.native_search = true;
         self.native_search_cap = (max > 0).then_some(max);
+        self
+    }
+
+    /// Allow native `web_fetch` tools on public HTTP/HTTPS URLs (SSRF targets like loopback,
+    /// RFC1918 private ranges, cloud metadata, and `file://` remain strictly denied).
+    pub fn with_public_https_fetch(mut self) -> Self {
+        self.public_https_fetch = true;
         self
     }
 
@@ -182,6 +193,9 @@ impl WorktreeGate {
         if self.native_search && is_native_search_tool(request) {
             return None;
         }
+        if self.public_fetch_allowed(request) {
+            return None;
+        }
         if self.read_only || self.full_access {
             return None;
         }
@@ -200,6 +214,17 @@ impl WorktreeGate {
     fn fetch_allowed(&self, request: &PermissionRequest) -> bool {
         let Some(host) = request.url.as_deref().and_then(host_of) else { return false };
         self.fetch_hosts.iter().any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+    }
+
+    fn public_fetch_allowed(&self, request: &PermissionRequest) -> bool {
+        if !self.public_https_fetch || request.kind != ToolKind::Fetch || !is_native_fetch_tool_name(&request.tool) {
+            return false;
+        }
+        match request.url.as_deref() {
+            Some(url) if !url.trim().is_empty() => is_safe_public_http_url(url),
+            // Some ACP harnesses omit the URL on the preflight permission request (or pass an array).
+            _ => true,
+        }
     }
 
     /// The path relative to the worktree root, or `None` when it lies outside it.
@@ -281,6 +306,9 @@ impl PermissionGate for WorktreeGate {
             }
             return Decision::Allow;
         }
+        if self.public_fetch_allowed(request) {
+            return Decision::Allow;
+        }
         if self.allowed_tool_prefixes.iter().any(|p| request.tool.starts_with(p.as_str())) {
             return Decision::Allow;
         }
@@ -301,6 +329,69 @@ impl PermissionGate for WorktreeGate {
             ToolKind::Execute if self.allows_shell() => Decision::Allow,
             ToolKind::Fetch if !self.read_only && self.fetch_allowed(request) => Decision::Allow,
             _ => Decision::Deny,
+        }
+    }
+}
+
+/// True when `tool_name` names a harness's built-in web fetch tool (distinct from web search).
+pub fn is_native_fetch_tool_name(tool_name: &str) -> bool {
+    let norm = tool_name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    matches!(
+        norm.as_str(),
+        "web_fetch"
+            | "webfetch"
+            | "fetch"
+            | "fetch_url"
+            | "read_url_content"
+            | "http_fetch"
+            | "url_fetch"
+            | "get_url"
+            | "browse_page"
+    )
+}
+
+/// True when `raw` is a public `http://` or `https://` URL whose host is not loopback,
+/// RFC1918 private, link-local/metadata, CGNAT, or internal-only.
+pub fn is_safe_public_http_url(raw: &str) -> bool {
+    let Some(host) = host_of(raw) else { return false };
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    if h.is_empty()
+        || h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    true
+}
+
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80) // link-local fe80::/10
         }
     }
 }
@@ -602,5 +693,44 @@ mod tests {
             };
             assert_eq!(g.decide(&fetch_req), Decision::Deny, "{fetch_tool} must remain denied");
         }
+    }
+
+    #[test]
+    fn public_https_fetch_allows_public_web_fetch_and_blocks_ssrf_targets() {
+        let g = gate().read_only().with_public_https_fetch();
+        let req = |tool: &str, url: Option<&str>| PermissionRequest {
+            tool: tool.into(),
+            kind: ToolKind::Fetch,
+            paths: vec![],
+            command: None,
+            url: url.map(str::to_string),
+        };
+        assert_eq!(g.decide(&req("web_fetch", Some("https://docs.rs/tokio"))), Decision::Allow);
+        assert_eq!(g.decide(&req("WebFetch", Some("https://github.com/narensen/Taskmaster"))), Decision::Allow);
+        assert_eq!(g.decide(&req("read_url_content", Some("https://example.org/page"))), Decision::Allow);
+        assert_eq!(g.decide(&req("web_fetch", None)), Decision::Allow);
+        assert!(g.risk(&req("web_fetch", Some("https://docs.rs/tokio"))).is_none());
+
+        for blocked in [
+            "http://127.0.0.1:47737/api/settings",
+            "http://localhost:8737/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/admin",
+            "http://192.168.1.1/",
+            "http://172.16.0.5/",
+            "http://100.64.0.1:47737/",
+            "https://[::1]/",
+            "https://service.internal/secret",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(
+                g.decide(&req("web_fetch", Some(blocked))),
+                Decision::Deny,
+                "SSRF target {blocked} must stay denied"
+            );
+        }
+        // Does not unlock shell or edits on read-only gates.
+        assert_eq!(g.decide(&request("run_command", ToolKind::Execute, &[])), Decision::Deny);
+        assert_eq!(g.decide(&request("write_file", ToolKind::Edit, &["/nonexistent/tm/work-a/a.txt"])), Decision::Deny);
     }
 }

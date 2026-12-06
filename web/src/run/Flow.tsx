@@ -13,6 +13,7 @@ import {
   CircleX,
   FileCode2,
   FileText,
+  GitFork,
   Globe,
   Layers,
   Pencil,
@@ -21,10 +22,11 @@ import {
   Square,
   SquareTerminal,
 } from "lucide-react";
-import { api, followCommandOutput, type DiffStat, type DiffStats, type Phase, type Plan, type RunDetail, type ToolApproval } from "../api";
+import { api, followCommandOutput, type DiffStat, type DiffStats, type PendingInteraction, type Phase, type Plan, type RunDetail, type ToolApproval } from "../api";
 import { tokens, usd } from "../format";
 import { KnownPath, Rich, looksLikePath } from "../paths";
 import { GlobFiles } from "./GlobFiles";
+import { InteractionCard } from "./InteractionCard";
 import { isAgentUnit, unitPrefix, type Call, type Item, type Surface, type ToolItem } from "./model";
 
 const VERB: [RegExp, string, "read" | "edit" | "run" | "search" | "look"][] = [
@@ -1104,9 +1106,12 @@ export function Flow({
   ask,
   approvals,
   onTool,
+  interactions,
+  onAnswerInteraction,
   onFocusAgent,
   turn,
   onEditFromHere,
+  onForkFromHere,
 }: {
   detail: RunDetail;
   list: Surface[];
@@ -1123,8 +1128,11 @@ export function Flow({
   ask?: ReactNode;
   approvals?: ToolApproval[];
   onTool?: (id: string, allow: boolean) => void;
+  interactions?: PendingInteraction[];
+  onAnswerInteraction?: (id: string, value: string) => Promise<void>;
   onFocusAgent?: (agentId: string) => void;
   onEditFromHere?: (turn: number, revertFiles: boolean) => void;
+  onForkFromHere?: (turn: number) => void;
 }) {
   const [confirmRewind, setConfirmRewind] = useState(false);
   const later = !!turn && turn.n > 1;
@@ -1132,10 +1140,13 @@ export function Flow({
   const prompt = (later ? turn.text : detail.prompt)?.trim();
   const idPrefix = turn?.past ? `t${turn.n}-` : "";
   const pending = approvals ?? [];
+  const pendingInteractions = interactions ?? [];
   const shown = useMemo(
     () =>
       list.filter((s) => {
         if (s.calls.length > 0) return true;
+        // Direct Agent threads skip master planning, so do not render an empty waiting Master card.
+        if (s.id === "master" && detail.mode === "agent") return false;
         // A later turn shows only who took part in it; the first shows the whole plan.
         if (later || turn?.past) return false;
         if (s.id === "master" || s.role === "worker") return true;
@@ -1143,7 +1154,7 @@ export function Flow({
         if (s.id === "verifier" && detail.phase === "verifying") return true;
         return false;
       }),
-    [list, detail.phase, later, turn?.past],
+    [list, detail.mode, detail.phase, later, turn?.past],
   );
 
   const master = shown.find((s) => s.id === "master");
@@ -1208,43 +1219,58 @@ export function Flow({
             ) : (
               <span className="user-prompt-label">Request</span>
             )}
-            {onEditFromHere && !detail.active && (
-              confirmRewind ? (
-                <span className="row gap small" data-testid={`rewind-choices-${turnNum}`}>
+            {(onEditFromHere || onForkFromHere) && !detail.active && (
+              <span className="row gap small">
+                {onEditFromHere && (
+                  confirmRewind ? (
+                    <span className="row gap small" data-testid={`rewind-choices-${turnNum}`}>
+                      <button
+                        type="button"
+                        className="ghost small"
+                        onClick={() => {
+                          setConfirmRewind(false);
+                          onEditFromHere(turnNum, false);
+                        }}
+                      >
+                        Keep changes
+                      </button>
+                      <button
+                        type="button"
+                        className="small"
+                        onClick={() => {
+                          setConfirmRewind(false);
+                          onEditFromHere(turnNum, true);
+                        }}
+                      >
+                        Revert files too
+                      </button>
+                      <button type="button" className="link small" onClick={() => setConfirmRewind(false)}>
+                        Cancel
+                      </button>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="link small muted"
+                      data-testid={`edit-from-here-${turnNum}`}
+                      onClick={() => setConfirmRewind(true)}
+                    >
+                      Edit from here
+                    </button>
+                  )
+                )}
+                {onForkFromHere && (
                   <button
                     type="button"
-                    className="ghost small"
-                    onClick={() => {
-                      setConfirmRewind(false);
-                      onEditFromHere(turnNum, false);
-                    }}
+                    className="link small muted"
+                    title={`Fork a new branched run from turn ${turnNum}'s checkpoint`}
+                    data-testid={`fork-from-turn-${turnNum}`}
+                    onClick={() => onForkFromHere(turnNum)}
                   >
-                    Keep changes
+                    <GitFork size={11} aria-hidden /> Fork
                   </button>
-                  <button
-                    type="button"
-                    className="small"
-                    onClick={() => {
-                      setConfirmRewind(false);
-                      onEditFromHere(turnNum, true);
-                    }}
-                  >
-                    Revert files too
-                  </button>
-                  <button type="button" className="link small" onClick={() => setConfirmRewind(false)}>
-                    Cancel
-                  </button>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="link small muted"
-                  data-testid={`edit-from-here-${turnNum}`}
-                  onClick={() => setConfirmRewind(true)}
-                >
-                  Edit from here
-                </button>
-              )
+                )}
+              </span>
             )}
           </div>
           <div className="user-prompt-body" data-agent-text="you">
@@ -1272,6 +1298,14 @@ export function Flow({
       )}
 
       {others.map(renderAgent)}
+
+      {!turn?.past && pendingInteractions.length > 0 && onAnswerInteraction && (
+        <div className="flow-interactions" data-testid="flow-interactions">
+          {pendingInteractions.map((item) => (
+            <InteractionCard key={item.id} item={item} onAnswer={onAnswerInteraction} />
+          ))}
+        </div>
+      )}
 
       {!later && !prompt && list.every((s) => s.calls.length === 0) && <p className="flow-empty">This run has not started.</p>}
       {later && !turn.past && shown.length === 0 && <p className="flow-empty">Starting…</p>}

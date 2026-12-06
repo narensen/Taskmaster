@@ -136,9 +136,9 @@ export function watchComputerHandoff(
   lastComputerHandoffId = ho.id;
   if (prefs().sound) tick();
   void desktop(
-    ho.reason || "Computer needs your input",
+    ho.reason || "Bot needs your input",
     ho.instructions.slice(0, 180),
     `taskmaster-computer-${ho.id}`,
-    "/computer",
+    "/bots?bot=taskmaster-pa",
   );
 }

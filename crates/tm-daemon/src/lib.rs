@@ -14,6 +14,7 @@
 //! [`tm_dictionary::CommonsRemote`] (another daemon over HTTP). [`settings`] chooses.
 //! [`api`] is the HTTP surface a frontend talks to.
 
+pub mod acp_server;
 pub mod agent_tools;
 pub mod api;
 pub mod approvals;
@@ -362,6 +363,12 @@ pub struct RunRequest {
     /// Optional per-run override allowing coding agents to use Computer & Virtual Chrome CDP tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer_use: Option<bool>,
+    /// Workspace strategy for this run: `"worktree"` (isolated branch, default) or `"local"` (project root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Optional git ref/commit SHA to branch from (used for custom base branches and checkpoint forks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
 }
 
 /// Optional model names passed through to the harness. The harness id is the default.
@@ -483,6 +490,8 @@ pub struct Config {
     /// Optional per-run override allowing coding agents to access Computer & Virtual Chrome CDP tools
     /// (`None` inherits `settings.computer_use`).
     pub computer_use: Option<bool>,
+    /// Run directly in the project working tree instead of opening an isolated git worktree branch.
+    pub workspace_local: bool,
 }
 
 /// How an active run should stop when cancelled.
@@ -571,6 +580,7 @@ impl Config {
             brownfield_scout: true,
             brownfield_scout_min_files: crate::scout::DEFAULT_MIN_FILES,
             computer_use: None,
+            workspace_local: false,
         }
     }
 }

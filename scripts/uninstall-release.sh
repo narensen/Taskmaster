@@ -46,7 +46,7 @@ if [ -f "$manifest" ]; then
   done < "$manifest"
 else
   # No list: an install from before uninstall.sh existed. Look in the usual place.
-  for bin in tm-daemon tm-review tm-commons taskmaster tm; do
+  for bin in tm-daemon tm-review tm-commons tm-flow taskmaster tm; do
     path="$HOME/.local/bin/$bin"
     if [ -e "$path" ] || [ -L "$path" ]; then rm -f "$path"; echo "  removed  $path"; fi
   done

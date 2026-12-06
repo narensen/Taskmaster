@@ -6,9 +6,9 @@
   <string>com.taskmaster.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/tm-daemon</string>
-    <string>serve</string>
-    <string>--auto-resume</string>
+    <string>/bin/sh</string>
+    <string>-lc</string>
+    <string>dir="${TASKMASTER_PROJECT:-$HOME/Taskmaster}"; mkdir -p "$dir"; [ -d "$dir/.git" ] || git -C "$dir" init -q; bin="$HOME/.local/bin/tm-daemon"; [ -x "$bin" ] || bin="/usr/local/bin/tm-daemon"; exec "$bin" serve "$dir" --auto-resume</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

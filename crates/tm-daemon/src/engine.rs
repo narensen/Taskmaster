@@ -419,9 +419,16 @@ enum Step {
     Stop(Outcome),
 }
 
-/// Runs in one process share the project's Errorography, its citation record and its
-/// checked-out branch. Each is read, changed and written back under this lock.
-pub(crate) static PROJECT: Mutex<()> = Mutex::new(());
+/// Per-project locks: runs in one repository share its Errorography, citation record, and
+/// checked-out branch, while runs in distinct repositories never block each other.
+pub(crate) fn project_lock(project: &Path) -> Arc<Mutex<()>> {
+    use std::sync::OnceLock;
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
 
 struct Driver {
     config: Config,
@@ -2714,7 +2721,8 @@ impl Driver {
         let had_branch = self.branch.is_some();
         self.deliver(ok);
         if ok && !had_branch {
-            let _project = PROJECT.lock().unwrap();
+            let lock = project_lock(&self.project);
+            let _project = lock.lock().unwrap();
             self.refresh_flow_and_commit();
         }
         self.write_status(ok)?;
@@ -8696,7 +8704,8 @@ impl Driver {
     }
 
     fn note_mistake_model(&self, model: &str, failure: &str) -> anyhow::Result<()> {
-        let _project = PROJECT.lock().unwrap();
+        let lock = project_lock(&self.project);
+        let _project = lock.lock().unwrap();
         let mut book = self.records.book()?;
         book.record(model, failure);
         self.records.save_book(&book)
@@ -8717,7 +8726,8 @@ impl Driver {
                 break;
             }
         }
-        let _project = PROJECT.lock().unwrap();
+        let lock = project_lock(&self.project);
+        let _project = lock.lock().unwrap();
         let mut book = self.records.book()?;
         for model in &models {
             book.learn_fix(model, failure, text);
@@ -8798,7 +8808,8 @@ impl Driver {
         if !self.config.incremental {
             return Ok(());
         }
-        let _project = PROJECT.lock().unwrap();
+        let lock = project_lock(&self.project);
+        let _project = lock.lock().unwrap();
         let cites = self.page(page)?.cites.clone();
         let catalog = self.catalog()?;
         let mut recorded = Vec::new();
@@ -8886,7 +8897,8 @@ impl Driver {
         if self.staged.is_empty() {
             return Ok(());
         }
-        let _project = PROJECT.lock().unwrap();
+        let lock = project_lock(&self.project);
+        let _project = lock.lock().unwrap();
         let mut citations = self.records.citations()?;
         citations.pages.append(&mut self.staged);
         self.records.save_citations(&citations)
@@ -8927,7 +8939,8 @@ impl Driver {
             }
         }
         let (merged, before) = {
-            let _project = PROJECT.lock().unwrap();
+            let lock = project_lock(&self.project);
+            let _project = lock.lock().unwrap();
             let before = git::git(&self.project, &["rev-parse", "--verify", "HEAD"]).ok().map(|sha| sha.trim().to_string());
             (git::merge_branch(&self.project, &branch, &[ARCHITECTURE_FILE, CHANGES_FILE, ".flow/"]), before)
         };
@@ -8940,7 +8953,8 @@ impl Driver {
                 code.set_flow_root(self.tree.clone());
             }
             {
-                let _project = PROJECT.lock().unwrap();
+                let lock = project_lock(&self.project);
+                let _project = lock.lock().unwrap();
                 self.refresh_flow_and_commit();
             }
             if let Ok(tip) = git::git(&self.project, &["rev-parse", "--verify", &format!("{branch}^{{commit}}")])
@@ -11041,17 +11055,22 @@ fn load_meta(records: &Records, project: &Path, config: &Config, resuming: bool,
         return Ok(meta);
     }
     // A repository with no commit has nothing to branch from, so its first run builds in place.
-    let rooted = git::has_head(project);
+    // A user may also explicitly request local-checkout mode (`workspace_local: true`).
+    let rooted = !config.workspace_local && git::has_head(project);
+    let resolved_base = if rooted {
+        match config.base.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(base_ref) => Some(git::git(project, &["rev-parse", "--verify", base_ref])?.trim().to_string()),
+            None => Some(git::head(project)?),
+        }
+    } else {
+        None
+    };
     let slug: String =
         config.run_id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let meta = Meta {
         parallel: requested,
         branch: rooted.then(|| format!("taskmaster/{slug}")),
-        base: match (&config.base, rooted) {
-            (Some(base), true) => Some(base.clone()),
-            (None, true) => Some(git::head(project)?),
-            (_, false) => None,
-        },
+        base: resolved_base,
         template: config.template.clone(),
         focused,
     };

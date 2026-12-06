@@ -81,54 +81,64 @@ pub struct ColorThemePreset {
 pub fn color_presets() -> Vec<ColorThemePreset> {
     vec![
         ColorThemePreset {
-            id: "chad-marble".into(),
-            label: "Marble & Gold".into(),
-            colors: BotColors::new("#E5E7EB", "#C4B5A0", "#F59E0B", "#FFFFFF", "#0A0A0D", "marble"),
+            id: "white".into(),
+            label: "Pure White".into(),
+            colors: BotColors::new("#F4F4F6", "#18181E", "#FFFFFF", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "chad-obsidian".into(),
-            label: "Obsidian Gold".into(),
-            colors: BotColors::new("#27272A", "#18181B", "#FACC15", "#67E8F9", "#09090C", "metallic"),
+            id: "bronze".into(),
+            label: "Warm Bronze".into(),
+            colors: BotColors::new("#9A6338", "#2B1A0D", "#C48A5A", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "teal-mint".into(),
-            label: "Teal Mint".into(),
-            colors: BotColors::new("#2A9D8F", "#F1E3D3", "#7AE582", "#A5F3FC", "#0F1517", "clay"),
+            id: "crimson".into(),
+            label: "Crimson".into(),
+            colors: BotColors::new("#EF2E48", "#3B0E16", "#FDA4AF", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "coral-amber".into(),
-            label: "Coral Studio".into(),
-            colors: BotColors::new("#F27A66", "#F6B96D", "#9D4E7B", "#FDE68A", "#151014", "clay"),
+            id: "tangerine".into(),
+            label: "Tangerine".into(),
+            colors: BotColors::new("#F25C19", "#3B1808", "#FB923C", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "electric-sky".into(),
-            label: "Electric Sky".into(),
-            colors: BotColors::new("#60C5F1", "#7C3AED", "#38BDF8", "#67E8F9", "#0E121B", "glossy"),
+            id: "amber".into(),
+            label: "Amber".into(),
+            colors: BotColors::new("#F59B0B", "#3A2404", "#FCD34D", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "lavender-star".into(),
-            label: "Lavender Orbit".into(),
-            colors: BotColors::new("#C4B5FD", "#67E8F9", "#F59E0B", "#FEF08A", "#12101A", "clay"),
+            id: "gold".into(),
+            label: "Sun Gold".into(),
+            colors: BotColors::new("#F7CE00", "#3D3204", "#FEF08A", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "emerald-tech".into(),
-            label: "Emerald Tech".into(),
-            colors: BotColors::new("#86EFAC", "#334155", "#92400E", "#5EEAD4", "#0D1512", "clay"),
+            id: "emerald".into(),
+            label: "Emerald".into(),
+            colors: BotColors::new("#1CC86E", "#0D3520", "#6EE7B7", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "sunset-pop".into(),
-            label: "Sunset Pop".into(),
-            colors: BotColors::new("#FB7144", "#FFF1DB", "#FDBA74", "#FFE4E6", "#16110E", "clay"),
+            id: "teal".into(),
+            label: "Lagoon Teal".into(),
+            colors: BotColors::new("#12B59A", "#0B332C", "#5EEAD4", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "rose-spark".into(),
-            label: "Rose Gold".into(),
-            colors: BotColors::new("#F9A8D4", "#FDE68A", "#FACC15", "#FFFBEB", "#161016", "glossy"),
+            id: "blue".into(),
+            label: "Electric Blue".into(),
+            colors: BotColors::new("#1A84FF", "#0F2744", "#60A5FA", "#111116", "transparent", "glossy"),
         },
         ColorThemePreset {
-            id: "cobalt-chrome".into(),
-            label: "Cobalt Chrome".into(),
-            colors: BotColors::new("#3B82F6", "#CBD5E1", "#38BDF8", "#93C5FD", "#0B1018", "metallic"),
+            id: "violet".into(),
+            label: "Vivid Violet".into(),
+            colors: BotColors::new("#9364FF", "#241744", "#C4B5FD", "#111116", "transparent", "glossy"),
+        },
+        ColorThemePreset {
+            id: "pink".into(),
+            label: "Neon Pink".into(),
+            colors: BotColors::new("#FF2E88", "#3D0C24", "#F9A8D4", "#111116", "transparent", "glossy"),
+        },
+        ColorThemePreset {
+            id: "slate".into(),
+            label: "Titanium".into(),
+            colors: BotColors::new("#7E808A", "#1E1E24", "#CBD5E1", "#111116", "transparent", "metallic"),
         },
     ]
 }
@@ -148,74 +158,74 @@ pub fn avatar_presets() -> Vec<AvatarPreset> {
         AvatarPreset {
             id: "chad-pa".into(),
             model_3d: "chad".into(),
-            label: "Taskmaster Bust".into(),
+            label: "Taskmaster".into(),
             path: "/icon.png".into(),
-            style: "3D sculpted hero PA".into(),
-            default_colors: BotColors::new("#E5E7EB", "#C4B5A0", "#F59E0B", "#FFFFFF", "#0A0A0D", "marble"),
+            style: "3D sculpted relief".into(),
+            default_colors: BotColors::new("#F2F2F6", "#18181E", "#FFFFFF", "#FFFFFF", "transparent", "marble"),
         },
         AvatarPreset {
             id: "meet-bot".into(),
             model_3d: "milo".into(),
-            label: "Milo".into(),
+            label: "Hexagon".into(),
             path: "/bots/meet-bot.png".into(),
-            style: "3D headphones & mic".into(),
-            default_colors: BotColors::new("#2A9D8F", "#F1E3D3", "#7AE582", "#A5F3FC", "#0F1517", "clay"),
-        },
-        AvatarPreset {
-            id: "studio-bot".into(),
-            model_3d: "pip".into(),
-            label: "Pip".into(),
-            path: "/bots/studio-bot.png".into(),
-            style: "3D beret & stylus".into(),
-            default_colors: BotColors::new("#F27A66", "#F6B96D", "#9D4E7B", "#FDE68A", "#151014", "clay"),
-        },
-        AvatarPreset {
-            id: "routine-bot".into(),
-            model_3d: "bolt".into(),
-            label: "Bolt".into(),
-            path: "/bots/routine-bot.png".into(),
-            style: "3D lightning & clock".into(),
-            default_colors: BotColors::new("#60C5F1", "#7C3AED", "#38BDF8", "#67E8F9", "#0E121B", "glossy"),
-        },
-        AvatarPreset {
-            id: "scout-bot".into(),
-            model_3d: "nova".into(),
-            label: "Nova".into(),
-            path: "/bots/scout-bot.png".into(),
-            style: "3D goggles & compass".into(),
-            default_colors: BotColors::new("#C4B5FD", "#67E8F9", "#F59E0B", "#FEF08A", "#12101A", "clay"),
-        },
-        AvatarPreset {
-            id: "coder-bot".into(),
-            model_3d: "hex".into(),
-            label: "Hex".into(),
-            path: "/bots/coder-bot.png".into(),
-            style: "3D glasses & hoodie".into(),
-            default_colors: BotColors::new("#86EFAC", "#334155", "#92400E", "#5EEAD4", "#0D1512", "clay"),
-        },
-        AvatarPreset {
-            id: "ops-bot".into(),
-            model_3d: "rex".into(),
-            label: "Rex".into(),
-            path: "/bots/ops-bot.png".into(),
-            style: "3D cursor & heart".into(),
-            default_colors: BotColors::new("#FB7144", "#FFF1DB", "#FDBA74", "#FFE4E6", "#16110E", "clay"),
+            style: "Rounded hexagon".into(),
+            default_colors: BotColors::new("#F4F4F6", "#18181E", "#FFFFFF", "#111116", "transparent", "glossy"),
         },
         AvatarPreset {
             id: "spark-bot".into(),
             model_3d: "lumi".into(),
-            label: "Lumi".into(),
+            label: "Pebble".into(),
             path: "/bots/spark-bot.png".into(),
-            style: "3D star halo".into(),
-            default_colors: BotColors::new("#F9A8D4", "#FDE68A", "#FACC15", "#FFFBEB", "#161016", "glossy"),
+            style: "Smooth sphere".into(),
+            default_colors: BotColors::new("#1A84FF", "#0F2744", "#60A5FA", "#111116", "transparent", "glossy"),
+        },
+        AvatarPreset {
+            id: "studio-bot".into(),
+            model_3d: "pip".into(),
+            label: "Cushion".into(),
+            path: "/bots/studio-bot.png".into(),
+            style: "Tilted squircle".into(),
+            default_colors: BotColors::new("#F25C19", "#3B1808", "#FB923C", "#111116", "transparent", "glossy"),
+        },
+        AvatarPreset {
+            id: "scout-bot".into(),
+            model_3d: "nova".into(),
+            label: "Star".into(),
+            path: "/bots/scout-bot.png".into(),
+            style: "4-point star".into(),
+            default_colors: BotColors::new("#9364FF", "#241744", "#C4B5FD", "#111116", "transparent", "glossy"),
+        },
+        AvatarPreset {
+            id: "routine-bot".into(),
+            model_3d: "bolt".into(),
+            label: "Drop".into(),
+            path: "/bots/routine-bot.png".into(),
+            style: "Sculpted droplet".into(),
+            default_colors: BotColors::new("#F7CE00", "#3D3204", "#FEF08A", "#111116", "transparent", "glossy"),
+        },
+        AvatarPreset {
+            id: "coder-bot".into(),
+            model_3d: "hex".into(),
+            label: "Clover".into(),
+            path: "/bots/coder-bot.png".into(),
+            style: "4-lobe clover".into(),
+            default_colors: BotColors::new("#1CC86E", "#0D3520", "#6EE7B7", "#111116", "transparent", "glossy"),
+        },
+        AvatarPreset {
+            id: "ops-bot".into(),
+            model_3d: "rex".into(),
+            label: "Delta".into(),
+            path: "/bots/ops-bot.png".into(),
+            style: "Rounded triangle".into(),
+            default_colors: BotColors::new("#EF2E48", "#3B0E16", "#FDA4AF", "#111116", "transparent", "glossy"),
         },
         AvatarPreset {
             id: "dots-orb".into(),
             model_3d: "orb".into(),
-            label: "Dots Orb".into(),
+            label: "Cloud".into(),
             path: "/bots/spark-bot.png".into(),
-            style: "3D voice orb & kinetic dots".into(),
-            default_colors: BotColors::new("#60A5FA", "#A78BFA", "#38BDF8", "#FFFFFF", "#0A0C12", "glossy"),
+            style: "Soft cloud".into(),
+            default_colors: BotColors::new("#12B59A", "#0B332C", "#5EEAD4", "#111116", "transparent", "glossy"),
         },
     ]
 }
@@ -269,6 +279,16 @@ fn sanitize_hex(raw: Option<&str>, fallback: &str) -> anyhow::Result<String> {
     anyhow::bail!("invalid hex color `{s}` (expected #RRGGBB)")
 }
 
+fn sanitize_bg(raw: Option<&str>, fallback: &str) -> anyhow::Result<String> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(fallback.to_string());
+    };
+    if s.eq_ignore_ascii_case("transparent") {
+        return Ok("transparent".into());
+    }
+    sanitize_hex(Some(s), fallback)
+}
+
 fn sanitize_finish(raw: Option<&str>, fallback: &str) -> String {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("clay") => "clay".into(),
@@ -296,7 +316,7 @@ impl BotColors {
             secondary: sanitize_hex(patch.secondary.as_deref(), &self.secondary)?,
             accent: sanitize_hex(patch.accent.as_deref(), &self.accent)?,
             eyes: sanitize_hex(patch.eyes.as_deref(), &self.eyes)?,
-            bg: sanitize_hex(patch.bg.as_deref(), &self.bg)?,
+            bg: sanitize_bg(patch.bg.as_deref(), &self.bg)?,
             finish: sanitize_finish(patch.finish.as_deref(), &self.finish),
         })
     }
@@ -507,7 +527,7 @@ pub fn builtin_bots() -> Vec<Bot> {
             description: "Your flagship Chad Personal Assistant. Runs your computer, joins meetings with a notetaker camera, builds presentations & spreadsheets, schedules recurring routines, remembers your context, and ships code.".into(),
             avatar: "/icon.png".into(),
             model_3d: "chad".into(),
-            colors: BotColors::new("#E5E7EB", "#C4B5A0", "#F59E0B", "#FFFFFF", "#0A0A0D", "marble"),
+            colors: BotColors::new("#F2F2F6", "#18181E", "#FFFFFF", "#FFFFFF", "transparent", "marble"),
             category: "chad-pa".into(),
             builtin: true,
             pinned: true,
@@ -796,7 +816,7 @@ impl BotStore {
             };
             let caps = match patch.capabilities {
                 Some(ref raw) => normalize_capabilities(raw),
-                None => vec!["web".into(), "memory".into(), "docs".into()],
+                None => ALL_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
             };
             let bot = Bot {
                 id: new_id,
@@ -805,8 +825,7 @@ impl BotStore {
                     .tagline
                     .as_deref()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Custom AI Bot")
+                    .unwrap_or("")
                     .chars()
                     .take(120)
                     .collect(),
@@ -859,7 +878,7 @@ impl BotStore {
                     .custom_mcps
                     .as_deref()
                     .map(|s| clean_tag_list(s, 24))
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| vec!["*".into()]),
                 voice: patch
                     .voice
                     .as_deref()

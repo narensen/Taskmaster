@@ -560,7 +560,7 @@ fn summary(app: &App, id: &str, detail: &Value, max: usize) -> String {
         out.push_str(&format!("Error: {error}\n"));
     }
     // Each agent's last words and the files it wrote.
-    let (_, entries) = app.live.read(id, 0);
+    let (_, entries) = app.live().read(id, 0);
     let mut agents: Vec<(String, String, Vec<String>)> = Vec::new();
     for entry in &entries {
         let agent = entry["agent"]["id"].as_str().unwrap_or("");
@@ -599,7 +599,7 @@ fn summary(app: &App, id: &str, detail: &Value, max: usize) -> String {
             out.push('\n');
         }
     }
-    let notes = app.live.notes(id);
+    let notes = app.live().notes(id);
     if !notes.is_empty() {
         out.push_str("\nNotes:\n");
         for note in notes.iter().rev().take(10) {

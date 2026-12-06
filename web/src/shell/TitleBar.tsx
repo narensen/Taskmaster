@@ -3,7 +3,7 @@
 // window's drag area in the desktop app.
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
+import { ChevronsUpDown, Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
 import { Link } from "../router";
 import { MOD, isDesktop, isMac, ownTitleBar, windowControls } from "../desktop";
 import { Tip } from "../components/Tip";
@@ -42,6 +42,7 @@ function Controls() {
 
 export function TitleBar({
   crumbs,
+  onPalette,
   onTerminal,
   onMenu,
   terminalOpen,
@@ -89,6 +90,19 @@ export function TitleBar({
         </ol>
       </nav>
       {showGit && <GitChip />}
+      {showGit && onPalette && (
+        <Tip label="Switch project or search" keys={`${MOD} K`}>
+          <button
+            type="button"
+            className="tb-btn tb-switch-proj"
+            aria-label="Switch project"
+            data-testid="switch-project-btn"
+            onClick={onPalette}
+          >
+            <ChevronsUpDown size={13} strokeWidth={1.75} aria-hidden />
+          </button>
+        </Tip>
+      )}
       <div className="tb-fill" {...drag} />
       <div className="tb-actions">
         {extra}

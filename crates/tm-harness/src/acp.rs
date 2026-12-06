@@ -5,20 +5,31 @@
 //! The agent sends `session/request_permission` before shell commands and MCP calls; each
 //! one is answered by the [`PermissionGate`]. File access is confined by the [`Sandbox`].
 
-use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::gate::{Decision, PermissionGate, PermissionRequest, ToolKind};
 use crate::sandbox::{Sandbox, resolve_binary};
 use crate::{Harness, HarnessEvent, RunSummary, Stalled, Usage, WorkerTask};
+
+/// Client-side ACP capabilities Taskmaster can broker on behalf of an ACP agent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcpClientCaps {
+    /// Handle incoming `fs/read_text_file` and `fs/write_text_file` calls through `PermissionGate`.
+    pub fs: bool,
+    /// Handle incoming `terminal/{create,output,wait_for_exit,kill,release}` calls through `PermissionGate`.
+    pub terminal: bool,
+}
 
 pub struct AcpHarness {
     pub id: &'static str,
@@ -31,6 +42,10 @@ pub struct AcpHarness {
     pub mcp_tool_prefix: &'static str,
     /// The flag that sets reasoning effort, inserted after the first argument. `None` ignores effort.
     pub effort_flag: Option<&'static str>,
+    /// Optional client-side ACP capability brokering (`fs/*`, `terminal/*`).
+    pub client_caps: AcpClientCaps,
+    /// Optional extra environment variables passed to the spawned ACP binary.
+    pub env: Vec<(String, String)>,
 }
 
 impl AcpHarness {
@@ -42,6 +57,8 @@ impl AcpHarness {
             sandbox: Some(Sandbox::antigravity()?),
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            client_caps: AcpClientCaps::default(),
+            env: Vec::new(),
         })
     }
 
@@ -55,6 +72,8 @@ impl AcpHarness {
             mcp_tool_prefix: "{server}__",
             // `grok agent --reasoning-effort low stdio`
             effort_flag: Some("--reasoning-effort"),
+            client_caps: AcpClientCaps::default(),
+            env: Vec::new(),
         })
     }
 
@@ -68,7 +87,15 @@ impl AcpHarness {
             sandbox: Some(Sandbox::opencode()?),
             mcp_tool_prefix: "{server}_",
             effort_flag: None,
+            client_caps: AcpClientCaps::default(),
+            env: Vec::new(),
         })
+    }
+
+    /// Enable or disable ACP client `fs/*` and `terminal/*` capability brokering.
+    pub fn with_client_capabilities(mut self, fs: bool, terminal: bool) -> Self {
+        self.client_caps = AcpClientCaps { fs, terminal };
+        self
     }
 
     /// The agent's arguments, with the effort flag after the subcommand when one is asked for.
@@ -83,14 +110,15 @@ impl AcpHarness {
 
     fn command(&self, task: &WorkerTask) -> anyhow::Result<Command> {
         let args = self.args_for(task);
+        let binary = resolve_binary(&self.binary)?;
         let Some(sandbox) = &self.sandbox else {
-            let binary = resolve_binary(&self.binary)?;
             let mut cmd = Command::new(binary);
             cmd.args(&args).current_dir(&task.cwd);
+            for (k, v) in &self.env {
+                cmd.env(k, v);
+            }
             return Ok(cmd);
         };
-        let binary = resolve_binary(&self.binary)?;
-        let mut cmd = Command::new("bwrap");
         // When Code Mode is active with the daemon's MCP server attached, writes and shell
         // commands go through `run_code` (which has its own sandboxed worktree access), so the
         // agent's own sandbox stays read-only even for harnesses that edit without asking.
@@ -98,14 +126,37 @@ impl AcpHarness {
         // Note on tool lists: unlike Claude Code (`--disallowedTools`), ACP servers (`agy acp`,
         // `grok agent stdio`, `opencode acp`) expose no CLI flag to remove built-in native tools
         // from their schema list, and `agy acp` auto-approves in-worktree `read_file`/`edit_file`
-        // without sending `session/request_permission`. Keeping the bwrap mount read-only guarantees
-        // native writes fail with `EROFS` (`read-only file system`), which `Session::incoming`
-        // converts into a `(use run_code)` refusal to redirect the worker back to `run_code`.
+        // without sending `session/request_permission`. Keeping the mount read-only guarantees
+        // native writes fail with `EROFS`/`EPERM`, which `Session::incoming` converts into a
+        // `(use run_code)` refusal to redirect the worker back to `run_code`.
         let enforce_code_mode = task.code_mode && !task.read_only && task.dictionary.is_some();
         let read_only = task.read_only || enforce_code_mode;
         let shell = (!enforce_code_mode).then_some(task.shell.as_ref()).flatten();
-        cmd.args(sandbox.bwrap_args_with(&binary, &args, &task.cwd, read_only, shell));
-        Ok(cmd)
+        if crate::sandbox::bwrap_usable() {
+            let mut cmd = Command::new("bwrap");
+            cmd.args(sandbox.bwrap_args_with(&binary, &args, &task.cwd, read_only, shell));
+            Ok(cmd)
+        } else if crate::sandbox::seatbelt_usable() {
+            let mut cmd = Command::new("sandbox-exec");
+            cmd.args(sandbox.seatbelt_args_with(&binary, &args, &task.cwd, read_only, shell))
+                .current_dir(&task.cwd);
+            if let Some(shell) = shell {
+                for name in crate::sandbox::LEAKY_VARS {
+                    cmd.env_remove(name);
+                }
+                cmd.env("PATH", crate::sandbox::clean_path());
+                for (key, value) in &shell.env {
+                    cmd.env(key, value);
+                }
+            }
+            Ok(cmd)
+        } else {
+            // Host has neither bubblewrap nor macOS Seatbelt (e.g. restricted container or Windows):
+            // launch the binary directly in the worktree instead of hard-failing on missing `bwrap`.
+            let mut cmd = Command::new(binary);
+            cmd.args(&args).current_dir(&task.cwd);
+            Ok(cmd)
+        }
     }
 }
 
@@ -116,7 +167,7 @@ impl Harness for AcpHarness {
     }
 
     fn sandboxed_shell(&self) -> bool {
-        self.sandbox.is_some() && crate::sandbox::bwrap_usable()
+        self.sandbox.is_some() && crate::sandbox::sandbox_usable()
     }
 
     async fn run(
@@ -230,12 +281,17 @@ impl AcpHarness {
             next_id: 0,
             dictionary_prefix: task.dictionary.as_ref().map(|d| self.mcp_tool_prefix.replace("{server}", &d.name)),
             code_mode: task.code_mode && !task.read_only && task.dictionary.is_some(),
+            cwd: task.cwd.clone(),
+            read_only: task.read_only,
+            client_caps: self.client_caps,
+            terminals: HashMap::new(),
+            next_term_id: 0,
             gate,
             events,
             denied: 0,
             stall: task.stall,
             tools: BTreeSet::new(),
-            tool_names: std::collections::HashMap::new(),
+            tool_names: HashMap::new(),
             id: None,
             model_used: None,
             cost: None,
@@ -263,7 +319,10 @@ impl AcpHarness {
             let kept = Kept { session, proc: Some(proc), harness: self.id };
             return (result, Some(Box::new(kept)));
         }
-        // The turn is over, finished or not: free the agent and everything it started.
+        // The turn is over, finished or not: send graceful ACP `session/cancel` before killing.
+        if result.is_err() {
+            session.cancel().await;
+        }
         drop(session);
         (crate::released(result, proc.release().await), None)
     }
@@ -290,7 +349,10 @@ impl crate::Session for Kept {
         let turn = self.session.prompt(text);
         let result = match tokio::time::timeout(timeout, turn).await {
             Ok(result) => result,
-            Err(_) => Err(anyhow!("{} timed out after {timeout:?}", self.harness)),
+            Err(_) => {
+                self.session.cancel().await;
+                Err(anyhow!("{} timed out after {timeout:?}", self.harness))
+            }
         };
         // Let go of this turn's channel, so the caller's reader finishes.
         self.session.events = closed_sender();
@@ -469,6 +531,26 @@ pub fn resolve_antigravity_model(requested: &str, effort: Option<&str>, availabl
     requested.to_string()
 }
 
+struct AcpTerminalBuffer {
+    output: Vec<u8>,
+    truncated: bool,
+    limit: usize,
+    exit_code: Option<i32>,
+    exited: bool,
+}
+
+struct AcpTerminal {
+    pgid: u32,
+    state: Arc<StdMutex<AcpTerminalBuffer>>,
+    done: Arc<tokio::sync::Notify>,
+}
+
+impl AcpTerminal {
+    fn kill(&self) {
+        crate::kill_group(self.pgid);
+    }
+}
+
 struct Session {
     io: crate::child::AgentIo,
     harness_id: &'static str,
@@ -476,6 +558,11 @@ struct Session {
     dictionary_prefix: Option<String>,
     /// When Code Mode (`run_code`) is active on a builder, steer native shell/edit prompts to `run_code`.
     code_mode: bool,
+    cwd: PathBuf,
+    read_only: bool,
+    client_caps: AcpClientCaps,
+    terminals: HashMap<String, AcpTerminal>,
+    next_term_id: u64,
     gate: Arc<dyn PermissionGate>,
     events: mpsc::Sender<HarnessEvent>,
     denied: u32,
@@ -484,7 +571,7 @@ struct Session {
     /// Tool calls started and not yet finished. A running tool may be silent for a long time.
     tools: BTreeSet<String>,
     /// Tool call id -> tool name for the active prompt (used to map Code Mode `EROFS` tool results).
-    tool_names: std::collections::HashMap<String, String>,
+    tool_names: HashMap<String, String>,
     /// The ACP session, once `session/new` answered.
     id: Option<String>,
     /// The actual model id selected for this session (after effort routing / catalog check / fallback).
@@ -499,14 +586,23 @@ struct Session {
     turn_text: String,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        for term in self.terminals.values() {
+            term.kill();
+        }
+    }
+}
+
 impl Session {
     async fn drive(&mut self, task: WorkerTask, resume: Option<(String, String)>) -> anyhow::Result<RunSummary> {
+        let can_write = self.client_caps.fs && !self.read_only && !self.code_mode;
+        let can_term = self.client_caps.terminal && !self.read_only && !self.code_mode;
         let init = json!({
             "protocolVersion": 1,
-            // The agent uses its own file tools; the gate confines them.
             "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false
+                "fs": { "readTextFile": self.client_caps.fs, "writeTextFile": can_write },
+                "terminal": can_term
             },
             "clientInfo": { "name": "taskmaster", "version": env!("CARGO_PKG_VERSION") },
         });
@@ -592,11 +688,8 @@ impl Session {
                     }
                 }
             }
-        } else if self.harness_id == "antigravity"
-            && let Some(effort) = task.effort.as_deref()
-        {
-            // No explicit model passed: prefer an ACP effort configOption if offered, otherwise
-            // step down the session's reported currentModelId when its variant is available.
+        }
+        if let Some(effort) = task.effort.as_deref() {
             if let Some((config_id, values)) = effort_option(&session) {
                 let norm = effort.trim().to_ascii_lowercase();
                 if values.is_empty() || values.iter().any(|v| v.eq_ignore_ascii_case(&norm)) {
@@ -607,7 +700,10 @@ impl Session {
                         )
                         .await;
                 }
-            } else if let Some(current) = session["models"]["currentModelId"].as_str() {
+            } else if task.model.is_none()
+                && self.harness_id == "antigravity"
+                && let Some(current) = session["models"]["currentModelId"].as_str()
+            {
                 let effective = resolve_antigravity_model(current, Some(effort), &avail);
                 if effective != current && self.select_model(&session, &session_id, &effective).await.is_ok() {
                     selected_model = Some(effective);
@@ -727,6 +823,20 @@ impl Session {
         }
     }
 
+    /// Best-effort ACP `session/cancel` notification so the agent can abort cleanly before shutdown.
+    async fn cancel(&mut self) {
+        let Some(session_id) = self.id.clone() else { return };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.send(json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session_id }
+            })),
+        )
+        .await;
+    }
+
     /// Send a request and wait for its response, serving whatever the agent sends meanwhile.
     async fn call(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         self.next_id += 1;
@@ -770,6 +880,19 @@ impl Session {
         let params = &msg["params"];
         match msg["method"].as_str() {
             Some("session/update") => {
+                if params["update"]["sessionUpdate"].as_str() == Some("config_option_update")
+                    && let Some(opts) = params["update"]["configOptions"].as_array()
+                {
+                    for opt in opts {
+                        let is_model = opt["category"].as_str() == Some("model")
+                            || opt["id"].as_str() == Some("model");
+                        if is_model
+                            && let Some(val) = opt["currentValue"].as_str().filter(|s| !s.is_empty())
+                        {
+                            self.model_used = Some(val.to_string());
+                        }
+                    }
+                }
                 observe_turn(&mut self.requests, &mut self.saw_tool_finish, &mut self.tools, &params["update"]);
                 if let Some(cost) = running_cost(&params["update"]) {
                     self.cost = Some(cost);
@@ -864,6 +987,27 @@ impl Session {
                 });
                 self.send(reply).await?;
             }
+            Some("fs/read_text_file") if self.client_caps.fs => {
+                self.handle_fs_read(&msg["id"], params).await?;
+            }
+            Some("fs/write_text_file") if self.client_caps.fs => {
+                self.handle_fs_write(&msg["id"], params).await?;
+            }
+            Some("terminal/create") if self.client_caps.terminal => {
+                self.handle_terminal_create(&msg["id"], params).await?;
+            }
+            Some("terminal/output") if self.client_caps.terminal => {
+                self.handle_terminal_output(&msg["id"], params).await?;
+            }
+            Some("terminal/wait_for_exit") if self.client_caps.terminal => {
+                self.handle_terminal_wait(&msg["id"], params).await?;
+            }
+            Some("terminal/kill") if self.client_caps.terminal => {
+                self.handle_terminal_kill(&msg["id"], params).await?;
+            }
+            Some("terminal/release") if self.client_caps.terminal => {
+                self.handle_terminal_release(&msg["id"], params).await?;
+            }
             _ => {
                 // An unknown request still needs a reply, or the agent waits forever.
                 if msg.get("id").is_some() {
@@ -884,6 +1028,307 @@ impl Session {
         trace(">", &line);
         self.io.write_line(&line).await?;
         Ok(())
+    }
+
+    async fn send_rpc_result(&mut self, id: &Value, result: Value) -> anyhow::Result<()> {
+        self.send(json!({ "jsonrpc": "2.0", "id": id, "result": result })).await
+    }
+
+    async fn send_rpc_error(&mut self, id: &Value, code: i64, message: &str) -> anyhow::Result<()> {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        }))
+        .await
+    }
+
+    fn resolve_acp_path(&self, raw: &str) -> PathBuf {
+        let p = Path::new(raw);
+        if p.is_absolute() { p.to_path_buf() } else { self.cwd.join(p) }
+    }
+
+    async fn handle_fs_read(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        let Some(raw_path) = params["path"].as_str().filter(|s| !s.is_empty()) else {
+            return self.send_rpc_error(id, -32602, "missing `path`").await;
+        };
+        let path = self.resolve_acp_path(raw_path);
+        let req = PermissionRequest {
+            tool: "fs/read_text_file".into(),
+            kind: ToolKind::Read,
+            paths: vec![path.clone()],
+            command: None,
+            url: None,
+        };
+        let allowed = self.gate.decide_async(&req).await == Decision::Allow;
+        let _ = self
+            .events
+            .send(HarnessEvent::PermissionDecided { tool: "fs/read_text_file".into(), allowed })
+            .await;
+        if !allowed {
+            self.denied += 1;
+            return self.send_rpc_error(id, -32000, "permission denied for fs/read_text_file").await;
+        }
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(t) => t,
+            Err(e) => return self.send_rpc_error(id, -32000, &format!("read failed: {e}")).await,
+        };
+        let start = params["line"].as_u64().map(|l| l.saturating_sub(1) as usize).unwrap_or(0);
+        let limit = params["limit"].as_u64().map(|l| l as usize);
+        let content = if start > 0 || limit.is_some() {
+            let lines: Vec<&str> = text.lines().collect();
+            let end = limit.map(|l| (start + l).min(lines.len())).unwrap_or(lines.len());
+            if start >= lines.len() { String::new() } else { lines[start..end].join("\n") }
+        } else {
+            text
+        };
+        self.send_rpc_result(id, json!({ "content": content })).await
+    }
+
+    async fn handle_fs_write(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        if self.read_only || self.code_mode {
+            let tool = if self.code_mode { "fs/write_text_file (use run_code)" } else { "fs/write_text_file" };
+            if !self.code_mode {
+                self.denied += 1;
+            }
+            let _ = self
+                .events
+                .send(HarnessEvent::PermissionDecided { tool: tool.into(), allowed: false })
+                .await;
+            return self.send_rpc_error(id, -32000, "writes are disabled in this session").await;
+        }
+        let Some(raw_path) = params["path"].as_str().filter(|s| !s.is_empty()) else {
+            return self.send_rpc_error(id, -32602, "missing `path`").await;
+        };
+        let Some(content) = params["content"].as_str() else {
+            return self.send_rpc_error(id, -32602, "missing `content`").await;
+        };
+        let path = self.resolve_acp_path(raw_path);
+        let req = PermissionRequest {
+            tool: "fs/write_text_file".into(),
+            kind: ToolKind::Edit,
+            paths: vec![path.clone()],
+            command: None,
+            url: None,
+        };
+        let allowed = self.gate.decide_async(&req).await == Decision::Allow;
+        let _ = self
+            .events
+            .send(HarnessEvent::PermissionDecided { tool: "fs/write_text_file".into(), allowed })
+            .await;
+        if !allowed {
+            self.denied += 1;
+            return self.send_rpc_error(id, -32000, "permission denied for fs/write_text_file").await;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&path, content).await {
+            return self.send_rpc_error(id, -32000, &format!("write failed: {e}")).await;
+        }
+        self.send_rpc_result(id, json!({})).await
+    }
+
+    async fn handle_terminal_create(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        if self.read_only || self.code_mode {
+            let tool = if self.code_mode { "terminal/create (use run_code)" } else { "terminal/create" };
+            if !self.code_mode {
+                self.denied += 1;
+            }
+            let _ = self
+                .events
+                .send(HarnessEvent::PermissionDecided { tool: tool.into(), allowed: false })
+                .await;
+            return self.send_rpc_error(id, -32000, "terminal execution is disabled in this session").await;
+        }
+        let Some(program) = params["command"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return self.send_rpc_error(id, -32602, "missing `command`").await;
+        };
+        let args: Vec<String> = params["args"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let full_cmd = if args.is_empty() {
+            program.to_string()
+        } else {
+            format!("{program} {}", args.join(" "))
+        };
+        let cwd = params["cwd"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| self.resolve_acp_path(s))
+            .unwrap_or_else(|| self.cwd.clone());
+        let req = PermissionRequest {
+            tool: "terminal/create".into(),
+            kind: ToolKind::Execute,
+            paths: vec![cwd.clone()],
+            command: Some(full_cmd),
+            url: None,
+        };
+        let allowed = self.gate.decide_async(&req).await == Decision::Allow;
+        let _ = self
+            .events
+            .send(HarnessEvent::PermissionDecided { tool: "terminal/create".into(), allowed })
+            .await;
+        if !allowed {
+            self.denied += 1;
+            return self.send_rpc_error(id, -32000, "permission denied for terminal/create").await;
+        }
+
+        let mut cmd = Command::new(program);
+        cmd.args(&args)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(envs) = params["env"].as_array() {
+            for item in envs {
+                if let (Some(k), Some(v)) = (item["name"].as_str(), item["value"].as_str()) {
+                    cmd.env(k, v);
+                }
+            }
+        }
+        let (mut child, guard) = match crate::spawn_grouped(&mut cmd) {
+            Ok(pair) => pair,
+            Err(e) => return self.send_rpc_error(id, -32000, &format!("spawn failed: {e}")).await,
+        };
+        let pgid = guard.0;
+        std::mem::forget(guard);
+        let limit = params["outputByteLimit"].as_u64().unwrap_or(128 * 1024).clamp(1024, 1024 * 1024) as usize;
+        let state = Arc::new(StdMutex::new(AcpTerminalBuffer {
+            output: Vec::new(),
+            truncated: false,
+            limit,
+            exit_code: None,
+            exited: false,
+        }));
+        let done = Arc::new(tokio::sync::Notify::new());
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let st_out = Arc::clone(&state);
+        let out_handle = tokio::spawn(async move {
+            if let Some(mut r) = stdout {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut g = st_out.lock().unwrap();
+                    if g.output.len() < g.limit {
+                        let take = (g.limit - g.output.len()).min(n);
+                        g.output.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            g.truncated = true;
+                        }
+                    } else {
+                        g.truncated = true;
+                    }
+                }
+            }
+        });
+        let st_err = Arc::clone(&state);
+        let err_handle = tokio::spawn(async move {
+            if let Some(mut r) = stderr {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut g = st_err.lock().unwrap();
+                    if g.output.len() < g.limit {
+                        let take = (g.limit - g.output.len()).min(n);
+                        g.output.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            g.truncated = true;
+                        }
+                    } else {
+                        g.truncated = true;
+                    }
+                }
+            }
+        });
+        let st_wait = Arc::clone(&state);
+        let done_wait = Arc::clone(&done);
+        tokio::spawn(async move {
+            let status = child.wait().await.ok();
+            let _ = out_handle.await;
+            let _ = err_handle.await;
+            {
+                let mut g = st_wait.lock().unwrap();
+                g.exit_code = status.and_then(|s| s.code());
+                g.exited = true;
+            }
+            done_wait.notify_waiters();
+        });
+
+        self.next_term_id += 1;
+        let term_id = format!("term-{}", self.next_term_id);
+        self.terminals.insert(term_id.clone(), AcpTerminal { pgid, state, done });
+        self.send_rpc_result(id, json!({ "terminalId": term_id })).await
+    }
+
+    async fn handle_terminal_output(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        let Some(tid) = params["terminalId"].as_str() else {
+            return self.send_rpc_error(id, -32602, "missing `terminalId`").await;
+        };
+        let Some(term) = self.terminals.get(tid) else {
+            return self.send_rpc_error(id, -32000, "unknown terminalId").await;
+        };
+        let (text, truncated, exit_status) = {
+            let g = term.state.lock().unwrap();
+            let exit_status = g
+                .exited
+                .then(|| json!({ "exitCode": g.exit_code, "signal": Value::Null }));
+            (String::from_utf8_lossy(&g.output).into_owned(), g.truncated, exit_status)
+        };
+        let mut res = json!({ "output": text, "truncated": truncated });
+        if let Some(es) = exit_status {
+            res["exitStatus"] = es;
+        }
+        self.send_rpc_result(id, res).await
+    }
+
+    async fn handle_terminal_wait(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        let Some(tid) = params["terminalId"].as_str() else {
+            return self.send_rpc_error(id, -32602, "missing `terminalId`").await;
+        };
+        let Some(term) = self.terminals.get(tid) else {
+            return self.send_rpc_error(id, -32000, "unknown terminalId").await;
+        };
+        let state = Arc::clone(&term.state);
+        let done = Arc::clone(&term.done);
+        let exit_code = loop {
+            let notified = done.notified();
+            {
+                let g = state.lock().unwrap();
+                if g.exited {
+                    break g.exit_code;
+                }
+            }
+            notified.await;
+        };
+        self.send_rpc_result(id, json!({ "exitCode": exit_code, "signal": Value::Null })).await
+    }
+
+    async fn handle_terminal_kill(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        let Some(tid) = params["terminalId"].as_str() else {
+            return self.send_rpc_error(id, -32602, "missing `terminalId`").await;
+        };
+        if let Some(term) = self.terminals.get(tid) {
+            term.kill();
+        }
+        self.send_rpc_result(id, json!({})).await
+    }
+
+    async fn handle_terminal_release(&mut self, id: &Value, params: &Value) -> anyhow::Result<()> {
+        let Some(tid) = params["terminalId"].as_str() else {
+            return self.send_rpc_error(id, -32602, "missing `terminalId`").await;
+        };
+        if let Some(term) = self.terminals.remove(tid) {
+            term.kill();
+        }
+        self.send_rpc_result(id, json!({})).await
     }
 }
 
@@ -1321,12 +1766,18 @@ fn permission_request(tool_call: &Value) -> PermissionRequest {
         let keys = ["file_path", "path", "Path", "filePath", "AbsolutePath"];
         paths.extend(keys.iter().find_map(|k| raw[*k].as_str()).map(PathBuf::from));
     }
+    let url = ["url", "Url", "uri", "href", "target_url"]
+        .iter()
+        .find_map(|k| raw[*k].as_str())
+        .or_else(|| raw["urls"].as_array().and_then(|arr| arr.first()).and_then(Value::as_str))
+        .or_else(|| raw["path"].as_str().filter(|p| p.starts_with('/')))
+        .map(str::to_string);
     PermissionRequest {
         tool: tool_name(tool_call),
         kind,
         paths,
         command: raw["CommandLine"].as_str().or_else(|| raw["command"].as_str()).map(str::to_string),
-        url: raw["url"].as_str().or_else(|| raw["path"].as_str().filter(|p| p.starts_with('/'))).map(str::to_string),
+        url,
     }
 }
 
@@ -1366,7 +1817,16 @@ mod tests {
 
     impl AcpHarness {
         fn fake() -> AcpHarness {
-            AcpHarness { id: "fake", binary: "sh".into(), args: Vec::new(), sandbox: None, mcp_tool_prefix: "{server}__", effort_flag: None }
+            AcpHarness {
+                id: "fake",
+                binary: "sh".into(),
+                args: Vec::new(),
+                sandbox: None,
+                mcp_tool_prefix: "{server}__",
+                effort_flag: None,
+                client_caps: AcpClientCaps::default(),
+                env: Vec::new(),
+            }
         }
     }
 
@@ -1379,6 +1839,7 @@ mod tests {
             sandbox: None,
             mcp_tool_prefix: "{server}__",
             effort_flag: Some("--reasoning-effort"),
+            ..AcpHarness::fake()
         };
         let mut task = WorkerTask {
             brief: String::new(),
@@ -1505,6 +1966,7 @@ mod tests {
             sandbox: None,
             mcp_tool_prefix: "{server}__",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "hi".into(),
@@ -1538,7 +2000,7 @@ mod tests {
             say(3, "first"),
             say(4, "second")
         );
-        let harness = AcpHarness { id: "fake", binary: "sh".into(), args: vec!["-c".into(), script], sandbox: None, mcp_tool_prefix: "{server}__", effort_flag: None };
+        let harness = AcpHarness { id: "fake", binary: "sh".into(), args: vec!["-c".into(), script], sandbox: None, mcp_tool_prefix: "{server}__", effort_flag: None, ..AcpHarness::fake() };
         let task = WorkerTask {
             brief: "build".into(),
             cwd: std::env::temp_dir(),
@@ -1620,7 +2082,7 @@ sleep 30"#,
         let dir = std::env::temp_dir().join(format!("tm-acp-reattach-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let holder = crate::hold::in_process(&dir).unwrap();
-        let harness = AcpHarness { id: "fake", binary: "sh".into(), args: vec!["-c".into(), script], sandbox: None, mcp_tool_prefix: "{server}__", effort_flag: None };
+        let harness = AcpHarness { id: "fake", binary: "sh".into(), args: vec!["-c".into(), script], sandbox: None, mcp_tool_prefix: "{server}__", effort_flag: None, ..AcpHarness::fake() };
         let task = WorkerTask {
             brief: "build".into(),
             cwd: std::env::temp_dir(),
@@ -1842,6 +2304,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
             sandbox: None,
             mcp_tool_prefix: "{server}__",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "build".into(),
@@ -1907,6 +2370,7 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "implement parser".into(),
@@ -1971,6 +2435,7 @@ sleep 30
             sandbox: None,
             mcp_tool_prefix: "{server}__",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "build".into(),
@@ -2031,6 +2496,7 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
                     sandbox: None,
                     mcp_tool_prefix: prefix,
                     effort_flag: None,
+                    ..AcpHarness::fake()
                 };
                 let task = WorkerTask {
                     brief: "build".into(),
@@ -2125,6 +2591,7 @@ read l; echo '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "build".into(),
@@ -2191,6 +2658,7 @@ read l; echo '{{"jsonrpc":"2.0","id":5,"result":{{"stopReason":"end_turn"}}}}'
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task2 = WorkerTask {
             brief: "build".into(),
@@ -2258,6 +2726,7 @@ echo '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "unit 1".into(),
@@ -2309,6 +2778,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "fix storage".into(),
@@ -2366,6 +2836,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let task = WorkerTask {
             brief: "plan".into(),
@@ -2412,10 +2883,87 @@ echo '{"jsonrpc":"2.0","id":3,"error":{"code":429,"message":"RESOURCE_EXHAUSTED 
             sandbox: None,
             mcp_tool_prefix: "mcp_{server}_",
             effort_flag: None,
+            ..AcpHarness::fake()
         };
         let (tx2, _rx2) = mpsc::channel(16);
         let err2 = harness2.run(task, gate, tx2).await.unwrap_err();
         let quota2 = err2.downcast_ref::<crate::QuotaError>().expect("QuotaError from JSON-RPC 429");
         assert_eq!(quota2.reset.as_deref(), Some("in 1h1m7s"));
+    }
+
+    #[tokio::test]
+    async fn acp_brokers_fs_and_terminal_capabilities_through_permission_gate() {
+        let dir = std::env::temp_dir().join(format!("tm-acp-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
+
+        let script = r#"
+read l; echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+read l; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-caps","configOptions":[{"id":"effort","category":"reasoning_effort","options":[{"value":"low"},{"value":"high"}]}]}}'
+read l; echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+read l
+echo '{"jsonrpc":"2.0","id":10,"method":"fs/read_text_file","params":{"path":"hello.txt","line":2,"limit":1}}'
+read r10
+echo '{"jsonrpc":"2.0","id":11,"method":"fs/write_text_file","params":{"path":"created.txt","content":"written-via-acp"}}'
+read r11
+echo '{"jsonrpc":"2.0","id":12,"method":"fs/write_text_file","params":{"path":"/etc/tm-should-deny.txt","content":"nope"}}'
+read r12
+echo '{"jsonrpc":"2.0","id":13,"method":"terminal/create","params":{"command":"sh","args":["-c","printf term-ok"]}}'
+read r13
+echo '{"jsonrpc":"2.0","id":14,"method":"terminal/wait_for_exit","params":{"terminalId":"term-1"}}'
+read r14
+echo '{"jsonrpc":"2.0","id":15,"method":"terminal/output","params":{"terminalId":"term-1"}}'
+read r15
+echo '{"jsonrpc":"2.0","id":16,"method":"terminal/release","params":{"terminalId":"term-1"}}'
+read r16
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#;
+        let harness = AcpHarness {
+            id: "gemini",
+            binary: "sh".into(),
+            args: vec!["-c".into(), script.into()],
+            ..AcpHarness::fake()
+        }
+        .with_client_capabilities(true, true);
+
+        let task = WorkerTask {
+            brief: "test caps".into(),
+            cwd: dir.clone(),
+            model: None,
+            effort: Some("high".into()),
+            dictionary: None,
+            timeout: std::time::Duration::from_secs(10),
+            stall: None,
+            read_only: false,
+            code_mode: false,
+            shell: None,
+            permission_mode: None,
+            native_search: false,
+            hold: None,
+            output_schema: None,
+            user_mcp_servers: Vec::new(),
+        };
+        let gate = Arc::new(
+            crate::gate::WorktreeGate::new(dir.clone(), vec![]).with_shell(),
+        );
+        let (tx, mut rx) = mpsc::channel(32);
+        let summary = harness.run(task, gate, tx).await.unwrap();
+        assert!(summary.ok);
+        assert_eq!(summary.denied, 1);
+        assert_eq!(std::fs::read_to_string(dir.join("created.txt")).unwrap(), "written-via-acp");
+
+        let mut decisions = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let HarnessEvent::PermissionDecided { tool, allowed } = ev {
+                decisions.push((tool, allowed));
+            }
+        }
+        assert!(decisions.contains(&("fs/read_text_file".into(), true)));
+        assert!(decisions.contains(&("fs/write_text_file".into(), true)));
+        assert!(decisions.contains(&("fs/write_text_file".into(), false)));
+        assert!(decisions.contains(&("terminal/create".into(), true)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

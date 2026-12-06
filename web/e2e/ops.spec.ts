@@ -176,10 +176,9 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
   const botsPage = page.getByTestId("bots-page");
   await expect(botsPage).toBeVisible();
 
-  // 1. Only Chad Taskmaster PA is built-in (no pre-seeded specialist cards), and interactive 3D canvas renders real pixels
+  // 1. Only Taskmaster is built-in (no pre-seeded specialist cards), and interactive 3D canvas renders real pixels
   const hero = page.getByTestId("chad-pa-hero");
   await expect(hero).toContainText("Taskmaster");
-  await expect(hero).toContainText("Main Personal Assistant");
   await expect(hero.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "chad");
   await expect(page.locator(".bot-card")).toHaveCount(0);
 
@@ -209,14 +208,14 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
     await page.mouse.move(heroBox.x + heroBox.width * 0.85, heroBox.y + heroBox.height * 0.75);
   }
 
-  // 2. Create a custom 3D bot with customized model + colors + finish, chat with it on /computer, switch back to Chad PA, then clean up
+  // 2. Create a custom 3D bot with customized shape + color + finish, chat with it, switch back to Taskmaster, then clean up
   await page.getByTestId("create-bot-btn").click();
   await expect(page.getByTestId("bot-editor-modal")).toBeVisible();
-  await page.getByRole("radio", { name: /Milo/i }).click();
+  await page.getByRole("radio", { name: /Hexagon/i }).click();
+  await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
+  await page.locator(".bot-creator-advanced > summary").click();
   await page.getByTestId("bot-color-primary").fill("#ff3366");
   await page.getByLabel("Material finish").selectOption("metallic");
-  await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
-  await page.getByTestId("bot-tagline-input").fill("Test automation mascot");
   await page.getByTestId("bot-instructions-input").fill("Reply concisely.");
   await page.getByTestId("bot-save-btn").click();
 
@@ -225,14 +224,16 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
   await expect(customCard.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "milo");
   await customCard.getByRole("button", { name: "Chat" }).click();
 
-  await expect(page).toHaveURL(/\/computer\?bot=/);
-  await expect(page.getByTestId("computer-bot-switcher")).toContainText("E2E Ops Bot");
+  await expect(page).toHaveURL(/\/bots\?bot=/);
+  await expect(page.getByTestId("bot-roster-rail")).toBeVisible();
+  await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
+  await expect(page.getByTestId("active-bot-name")).toContainText("E2E Ops Bot");
   await expect(page.locator(".comp-hero-identity .bot-avatar")).toHaveAttribute("data-model-3d", "milo");
   await expect(page.locator(".comp-hero-title")).toHaveText("E2E Ops Bot");
 
-  // Switch back to Chad Taskmaster PA via quick bot dot
-  await page.getByTestId("bot-dot-taskmaster-pa").click();
-  await expect(page.getByTestId("computer-bot-switcher")).toContainText("Taskmaster");
+  // Switch back to Chad Taskmaster PA via the Left Bot Roster rail
+  await page.getByTestId("bot-roster-taskmaster-pa").click();
+  await expect(page.getByTestId("active-bot-name")).toContainText("Taskmaster");
   await expect(page.locator(".comp-hero-title")).toContainText("Taskmaster");
 
   // Delete the temporary custom bot so ~/.taskmaster/bots.json stays clean
@@ -388,27 +389,26 @@ test("each bot keeps one isolated continuous chat and non-computer MCP bots neve
     await route.fallback();
   });
 
-  await open("/computer");
-  // Chad PA shows only its own isolated conversation initially. There is no chat inbox.
+  await open("/bots?bot=taskmaster-pa");
+  // Chad PA shows only its own isolated conversation initially inside Bots workspace (zero Computer clutter).
   await expect(page.locator(".comp-messages")).toContainText("All caught up.");
   await expect(page.locator(".comp-messages")).not.toContainText("Notes drafted via docs MCP.");
   await expect(page.getByTestId("computer-chats-btn")).toHaveCount(0);
+  await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
   await expect(page.getByTestId("virtual-chrome-signin-btn")).toHaveCount(0);
 
-  // Switch to MCP-only Writer Bot. Each bot is its one chat.
-  await page.getByTestId("computer-bot-switcher").click();
-  const dialog = page.getByRole("dialog", { name: "Choose a bot" });
-  await expect(dialog).toBeVisible();
-  await dialog.locator(".comp-bot-pop-item", { hasText: "Writer Bot" }).click();
+  // Switch to MCP-only Writer Bot via Left Bot Roster Rail. Each bot keeps its isolated conversation.
+  await expect(page.getByTestId("bot-roster-rail")).toBeVisible();
+  await page.getByTestId("bot-roster-mcp-writer").click();
 
-  // Writer Bot loads ONLY its own isolated conversation, shows MCP Mode badge, and hides Computer controls
+  // Writer Bot loads ONLY its own isolated conversation and keeps full unified desktop & MCP tools without extra mode badges
   await expect(page.locator(".comp-messages")).toContainText("Notes drafted via docs MCP.");
   await expect(page.locator(".comp-messages")).not.toContainText("All caught up.");
-  await expect(page.getByTestId("computer-mcp-only-badge")).toBeVisible();
-  await expect(page.getByRole("button", { name: "Capture live desktop screen" })).toHaveCount(0);
+  await expect(page.getByTestId("computer-mcp-only-badge")).toHaveCount(0);
+  await expect(page.getByTestId("computer-screen-btn")).toBeVisible();
 
   // Sending a prompt to Writer Bot chains onto Writer Bot's own previous turn and NEVER auto-enables computer access
-  await page.getByLabel("Computer message").fill("Add Q4 summary section");
+  await page.getByLabel("Bot message").fill("Add Q4 summary section");
   await page.getByRole("button", { name: "Send message" }).click();
   await expect(page.locator(".comp-messages")).toContainText("Follow-up complete without computer popup.");
   expect(toggleCalls).toBe(0);
@@ -683,7 +683,8 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
   await page.getByTestId("create-bot-btn").click();
   await page.getByRole("radio", { name: /Dots/i }).click();
   await page.getByTestId("bot-name-input").fill("Orb Assistant");
-  await page.getByLabel("Voice Persona").selectOption("nova");
+  await page.locator(".bot-creator-advanced > summary").click();
+  await page.getByLabel("Voice preset").selectOption("nova");
   await Promise.all([
     page.waitForResponse((r) => r.url().endsWith("/api/bots") && r.request().method() === "POST"),
     page.getByTestId("bot-save-btn").click(),

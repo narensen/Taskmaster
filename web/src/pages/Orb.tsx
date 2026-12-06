@@ -162,7 +162,9 @@ export function OrbCompanion() {
           <button
             type="button"
             className="orb-mini-btn"
-            onClick={() => void openMainRoute(`/computer${bot ? `?bot=${encodeURIComponent(bot.id)}` : ""}`)}
+            onClick={() =>
+              void openMainRoute(bot ? `/bots?bot=${encodeURIComponent(bot.id)}` : "/bots?bot=taskmaster-pa")
+            }
             title="Open full workspace"
             aria-label="Open full workspace"
           >

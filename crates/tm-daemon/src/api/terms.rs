@@ -104,11 +104,23 @@ impl Terminals {
 }
 
 fn shell() -> String {
-    std::env::var("SHELL")
-        .ok()
-        .filter(|path| !path.is_empty() && std::path::Path::new(path).is_file())
-        .or_else(|| ["/bin/bash", "/bin/zsh", "/bin/sh"].iter().find(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()))
-        .unwrap_or_else(|| "/bin/sh".into())
+    #[cfg(windows)]
+    {
+        if let Ok(comspec) = std::env::var("COMSPEC")
+            && !comspec.trim().is_empty()
+        {
+            return comspec;
+        }
+        return "powershell.exe".into();
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|path| !path.is_empty() && std::path::Path::new(path).is_file())
+            .or_else(|| ["/bin/bash", "/bin/zsh", "/bin/sh"].iter().find(|p| std::path::Path::new(p).is_file()).map(|p| p.to_string()))
+            .unwrap_or_else(|| "/bin/sh".into())
+    }
 }
 
 pub async fn list(State(app): State<Arc<App>>) -> Reply {
@@ -138,7 +150,8 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
     let rows = body.rows.unwrap_or(24).clamp(2, 500);
     let cols = body.cols.unwrap_or(80).clamp(10, 1000);
     let env = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TASKMASTER_TERMINAL", "1")];
-    let child = pty::spawn(std::path::Path::new(&shell), &["-l"], &cwd, env, rows, cols)
+    let args: &[&str] = if cfg!(windows) { &[] } else { &["-l"] };
+    let child = pty::spawn(std::path::Path::new(&shell), args, &cwd, env, rows, cols)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     let id = {
         let mut next = app.terms.next.lock().unwrap();

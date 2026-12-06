@@ -48,7 +48,7 @@ impl App {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
-        self.live.set_alerts(tx);
+        self.register_alerts_tx(tx);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some((run_id, question)) = rx.recv().await {

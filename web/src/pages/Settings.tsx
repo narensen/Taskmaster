@@ -126,13 +126,16 @@ const TABS: TabDef[] = [
   {
     id: "appearance",
     label: "Appearance",
-    note: "Chat send behavior, motion, density, and theme.",
+    note: "Chat send behavior, motion, density, theme, text size, diff layout, and workspace modules.",
     icon: Palette,
     items: [
       ["chat", "Chat"],
       ["motion", "Motion"],
       ["density", "Density"],
       ["theme", "Theme"],
+      ["text-size", "Text size"],
+      ["diff-layout", "Diff layout"],
+      ["personal-assistant-bots", "Personal Assistant & Bots"],
     ],
   },
   {
@@ -290,8 +293,9 @@ function DaemonUpdates() {
     >
       <div className="update-box" data-testid="daemon-updates" aria-live="polite">
         <div className="row gap wrap">
-          <span>
-            Taskmaster <span className="mono">{info?.current_version ?? "daemon"}</span>
+          <span className="row gap small">
+            <strong>Taskmaster</strong>
+            <span className="settings-ver-chip mono">{info?.current_version ?? "daemon"}</span>
           </span>
           {state === "checking" && (
             <span className="muted">
@@ -780,7 +784,7 @@ const ConnectionTab = memo(function ConnectionTab({ daemon }: { daemon: DaemonSe
         </form>
       </Section>
 
-      <Section title="Project path" note="To serve another project, start the daemon there: tm-daemon serve <project>. That is a restart.">
+      <Section title="Project path" note="Switch git repositories live via ⌘K (or the TitleBar switcher), or launch directly with tm-daemon serve <project>.">
         <div className="break">{daemon?.project ?? "…"}</div>
         <ProjectYamlCard />
       </Section>
@@ -829,7 +833,7 @@ const ToolsTab = memo(function ToolsTab({ onImported }: { onImported: (next: Dae
     <>
       <EditorSection />
 
-      <Section id="search" title="Search endpoint" note="The Web search tab asks the daemon to search here. Empty = the daemon default (local SearXNG at http://127.0.0.1:8888/search?format=json&q={q}). Use {q} for the query, or it is added as ?q=. Kept in this browser.">
+      <Section id="search" title="Search endpoint" note="Daemon web search calls use this endpoint. Empty = the daemon default (local SearXNG at http://127.0.0.1:8888/search?format=json&q={q}). Use {q} for the query, or it is added as ?q=. Kept in this browser.">
         <form
           className="row gap"
           onSubmit={(e) => {
@@ -917,6 +921,53 @@ const AppearanceTab = memo(function AppearanceTab() {
               {t}
             </button>
           ))}
+        </div>
+      </Section>
+
+      <Section title="Text size" note="Adjust interface scale (or press Ctrl/Cmd + / - / 0).">
+        <div className="seg" role="radiogroup" aria-label="Text size" data-testid="font-scale-picker">
+          {([13, 14, 15, 16] as const).map((sz) => (
+            <button
+              key={sz}
+              role="radio"
+              aria-checked={p.fontScale === sz}
+              className={p.fontScale === sz ? "on" : ""}
+              onClick={() => setPrefs({ fontScale: sz })}
+            >
+              {sz}px
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section title="Diff layout" note="Applies across Files, Run Diff, and Review Studio.">
+        <div className="seg" role="radiogroup" aria-label="Default diff layout">
+          {(["unified", "split"] as const).map((mode) => (
+            <button
+              key={mode}
+              role="radio"
+              aria-checked={p.diffStyle === mode}
+              className={p.diffStyle === mode ? "on" : ""}
+              onClick={() => setPrefs({ diffStyle: mode })}
+            >
+              {mode}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section
+        title="Personal Assistant & Bots"
+        note="Turn off for a focused coding-only workspace. Hides Bots, Routines, and the Floating Orb from the sidebar; direct links still work."
+      >
+        <div className="row between gap">
+          <span>Show Personal Assistant and Bots</span>
+          <Switch
+            on={p.showBots !== false}
+            label="Show Personal Assistant and Bots"
+            testId="toggle-bots-mode"
+            onChange={(on) => setPrefs({ showBots: on })}
+          />
         </div>
       </Section>
     </>
@@ -1571,6 +1622,7 @@ export function Settings() {
           <span ref={indicatorRef} className="settings-bar-indicator" aria-hidden />
         </div>
         <div className="settings-bar-jumps" aria-label={`${activeTabDef.label} sections`}>
+          <span className="settings-jumps-label">On this page</span>
           {activeTabDef.items.map(([id, title]) => (
             <a
               key={id}

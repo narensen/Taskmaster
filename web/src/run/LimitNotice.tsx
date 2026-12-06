@@ -20,6 +20,7 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
   const [raw, setRaw] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
   const providers = useProviders();
   const settings = useSettings();
   const role = ROLES[limit.role.toLowerCase()] ?? "master";
@@ -36,19 +37,27 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
     );
   };
 
-  const save = (pick: RoleDefault) => {
-    rememberChoice({ ...saved, [role]: pick }).then(
-      () => {
-        toast("Saved for this role", `${limit.role}: ${pick.harness}${pick.model ? ` · ${pick.model}` : ""}`);
-        setSwitching(false);
-      },
-      (err) => toast("The choice was not saved", err instanceof Error ? err.message : String(err)),
-    );
+  const save = async (pick: RoleDefault) => {
+    const label = `${pick.harness}${pick.model ? ` · ${pick.model}` : ""}`;
+    try {
+      await api.switchRoles(id, { roles: { [role]: pick.harness }, models: { [role]: pick.model ?? "" } });
+      await rememberChoice({ ...saved, [role]: pick }).catch(() => undefined);
+      setSwitchedLabel(label);
+      setSwitching(false);
+      toast(`Switched ${limit.role} for this run`, `Click Retry to resume with ${label}.`, 3500);
+    } catch (err) {
+      toast("The choice was not applied", err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
     <div className="limit-note" data-testid="limit">
       <p>{message}</p>
+      {switchedLabel && (
+        <p className="small muted">
+          Next retry for <strong>{limit.role}</strong> will use <span className="mono">{switchedLabel}</span>.
+        </p>
+      )}
       <div className="limit-actions">
         <button type="button" className="small" onClick={() => setSwitching((open) => !open)}>
           Switch provider for this role
@@ -67,7 +76,7 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
             providers={providers.data ?? []}
             loading={providers.isLoading && !providers.data}
             value={saved[role] ?? null}
-            onChange={save}
+            onChange={(p) => void save(p)}
           />
         )}
       </div>

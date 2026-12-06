@@ -160,8 +160,8 @@ export function RunComputerPanel({
             <Maximize2 size={12} aria-hidden />
             <span>Full screen</span>
           </button>
-          <Link to="/computer" className="button ghost small">
-            <span>Open</span>
+          <Link to="/bots?bot=taskmaster-pa" className="button ghost small">
+            <span>Open Bot</span>
             <ExternalLink size={11} aria-hidden />
           </Link>
         </div>

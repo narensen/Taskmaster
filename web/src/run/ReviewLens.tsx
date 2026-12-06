@@ -3,7 +3,7 @@
 // routed directly to the owning unit's worker (`page:<id>`), split Live Preview toggle,
 // on-demand AI Review trigger, Draft PR, and Undo Merge controls.
 
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -19,13 +19,24 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
-import { api, type DiffStats, type PreviewCapture, type PrSyncReport, type ReviewJob, type RunDetail } from "../api";
+import { api, type DiffStats, type PreviewCapture, type PreviewView, type PrStatusReport, type PrSyncReport, type ReviewJob, type RunDetail } from "../api";
 import { toast } from "../overlay";
 import { ExternalLink } from "../paths";
+import { setPrefs, usePrefs } from "../prefs";
 import { navigate } from "../router";
 import { parseDiff } from "./Diff";
 import { LivePreview } from "./LivePreview";
-import { useReviewComments } from "./reviewDrafts";
+import { globMatch } from "./model";
+import { useReviewComments, type ReviewComment } from "./reviewDrafts";
+import {
+  DiffCodeText,
+  DiffStyleToggle,
+  buildSplitRows,
+  computeIntralineMap,
+  useDiffTokens,
+  type DiffLine,
+  type DiffStyle,
+} from "../components/CodeDiff";
 
 export function ReviewLens({
   id,
@@ -34,6 +45,9 @@ export function ReviewLens({
   ghReady,
   onReload,
   onCapture,
+  previewRoute,
+  onPreviewRouteChange,
+  onPreviewStatusChange,
 }: {
   id: string;
   detail: RunDetail;
@@ -41,14 +55,18 @@ export function ReviewLens({
   ghReady: boolean;
   onReload: () => void;
   onCapture?: (capture: PreviewCapture) => void;
+  previewRoute?: string;
+  onPreviewRouteChange?: (route: string) => void;
+  onPreviewStatusChange?: (view: PreviewView | null) => void;
 }) {
+  const prefs = usePrefs();
   const pages = detail.plan?.pages ?? [];
   const [scope, setScope] = useState<"run" | string>("run");
   const [rawDiff, setRawDiff] = useState<string>("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [find, setFind] = useState("");
-  const [viewed, setViewed] = useState<Set<string>>(() => new Set());
+  const [showAllFiles, setShowAllFiles] = useState<Set<string>>(() => new Set());
   const [showPreview, setShowPreview] = useState(false);
 
   // Inline comment composer anchored to a clicked diff line (O3 batched drafts)
@@ -57,10 +75,43 @@ export function ReviewLens({
   const { comments, drafts, sending: sendingDrafts, addDraft, removeComment, toggleResolve, sendDrafts } = useReviewComments(id);
 
   // Ship actions
-  const [prUrl, setPrUrl] = useState<string | null>(null);
+  const [prUrl, setPrUrl] = useState<string | null>(() => detail.pr_url ?? detail.flags?.pr_url ?? null);
+  const [prStatus, setPrStatus] = useState<PrStatusReport | null>(null);
   const [prSyncReport, setPrSyncReport] = useState<PrSyncReport | null>(null);
   const [reviewJob, setReviewJob] = useState<ReviewJob | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  useEffect(() => {
+    const knownUrl = detail.pr_url ?? detail.flags?.pr_url;
+    if (knownUrl) setPrUrl(knownUrl);
+  }, [detail.pr_url, detail.flags?.pr_url]);
+
+  useEffect(() => {
+    if (!ghReady || !detail.branch) return;
+    let alive = true;
+    api
+      .prStatus(id)
+      .then((res) => {
+        if (!alive) return;
+        setPrStatus(res);
+        if (res.pr?.url || res.pr_url) setPrUrl(res.pr?.url ?? res.pr_url ?? null);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [id, ghReady, detail.branch, detail.phase]);
+
+  useEffect(() => {
+    if (reviewJob?.status !== "running") return;
+    const t = window.setInterval(() => {
+      void api
+        .review(reviewJob.id)
+        .then(setReviewJob)
+        .catch(() => undefined);
+    }, 1500);
+    return () => window.clearInterval(t);
+  }, [reviewJob?.id, reviewJob?.status]);
 
   useEffect(() => {
     let alive = true;
@@ -97,10 +148,21 @@ export function ReviewLens({
   const ownerForFile = (filePath: string): string => {
     if (scope !== "run") return `page:${scope}`;
     for (const p of pages) {
-      const prefix = p.owned_glob.replace(/\*+.*$/, "").replace(/\/+$/, "");
-      if (prefix && filePath.startsWith(prefix)) return `page:${p.id}`;
+      if (globMatch(p.owned_glob, filePath)) return `page:${p.id}`;
     }
-    return pages[0] ? `page:${pages[0].id}` : "master";
+    return pages[0] && detail.mode !== "agent" ? `page:${pages[0].id}` : "master";
+  };
+
+  const viewedKey = (path: string) => `${id}:${path}`;
+  const isFileViewed = (path: string, hash: string) => prefs.viewed[viewedKey(path)] === hash;
+  const toggleFileViewed = (path: string, hash: string) => {
+    const key = viewedKey(path);
+    setPrefs((prev) => {
+      const next = { ...prev.viewed };
+      if (next[key] === hash) delete next[key];
+      else next[key] = hash;
+      return { viewed: next };
+    });
   };
 
   const saveDraftComment = () => {
@@ -189,7 +251,7 @@ export function ReviewLens({
   const forkRun = async () => {
     setBusyAction("fork");
     try {
-      const res = await api.forkRun(id, { yes: false });
+      const res = await api.forkRun(id, { yes: detail.mode === "agent" });
       toast("Run forked", `Opening ${res.id}`, 2500);
       navigate(`/runs/${encodeURIComponent(res.id)}`);
     } catch (err) {
@@ -200,7 +262,7 @@ export function ReviewLens({
   };
 
   const totalStat = diffStats?.total;
-  const viewedCount = files.filter((f) => viewed.has(f.path)).length;
+  const viewedCount = files.filter((f) => isFileViewed(f.path, f.hash)).length;
 
   return (
     <div className="review-studio" data-testid="review-lens">
@@ -245,6 +307,7 @@ export function ReviewLens({
                 : `Send ${new Set(drafts.map((d) => d.owner)).size} note${new Set(drafts.map((d) => d.owner)).size === 1 ? "" : "s"} (${drafts.length})`}
             </button>
           )}
+          <DiffStyleToggle value={prefs.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
           <button
             type="button"
             className={`ghost small ${showPreview ? "on" : ""}`}
@@ -255,7 +318,7 @@ export function ReviewLens({
           <button type="button" className="small" disabled={busyAction !== null} onClick={() => void runReview()}>
             <ShieldCheck size={13} aria-hidden /> {busyAction === "review" ? "Starting…" : "AI Review"}
           </button>
-          {detail.plan && (
+          {detail.branch && (
             <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void syncPr()}>
               <RefreshCw size={13} aria-hidden /> {busyAction === "pr-sync" ? "Syncing…" : "Sync PR CI"}
             </button>
@@ -268,27 +331,39 @@ export function ReviewLens({
               <RotateCcw size={13} aria-hidden /> Undo Merge
             </button>
           )}
-          {detail.phase === "done" && ghReady && detail.branch && (
+          {detail.phase === "done" && ghReady && detail.branch && !prUrl && (
             <button type="button" className="primary small" disabled={busyAction !== null} onClick={() => void draftPr()}>
               <GitPullRequest size={13} aria-hidden /> {busyAction === "pr" ? "Drafting…" : "Draft PR"}
             </button>
           )}
-          {prUrl && <ExternalLink href={prUrl}>Open PR</ExternalLink>}
+          {prUrl && (
+            <ExternalLink href={prUrl}>
+              PR{prStatus?.pr?.number ? ` #${prStatus.pr.number}` : ""}
+              {prStatus?.pr?.state ? ` (${prStatus.pr.state.toLowerCase()})` : ""}
+            </ExternalLink>
+          )}
         </div>
       </header>
 
-      {prSyncReport && (
+      {(prSyncReport || (prStatus && prStatus.checks.length > 0)) && (
         <div className="review-banner" data-testid="pr-sync-banner">
           <RefreshCw size={14} aria-hidden />
           <span>
-            PR CI: <strong>{prSyncReport.checks.length}</strong> check(s),{" "}
-            <strong>{prSyncReport.failing_checks}</strong> failing
-            {prSyncReport.queued_notes.length > 0 && ` · queued ${prSyncReport.queued_notes.length} repair note(s)`}
+            PR CI:{" "}
+            <strong>{(prSyncReport?.checks ?? prStatus?.checks ?? []).length}</strong> check(s),{" "}
+            <strong>
+              {prSyncReport?.failing_checks ??
+                (prStatus?.checks ?? []).filter((c) => /fail|error/i.test(c.state)).length}
+            </strong>{" "}
+            failing
+            {prSyncReport && prSyncReport.queued_notes.length > 0 && ` · woke run with ${prSyncReport.queued_notes.length} repair note(s)`}
           </span>
           <span className="grow" />
-          <button type="button" className="icon" onClick={() => setPrSyncReport(null)} aria-label="Dismiss PR sync">
-            <X size={13} />
-          </button>
+          {prSyncReport && (
+            <button type="button" className="icon" onClick={() => setPrSyncReport(null)} aria-label="Dismiss PR sync">
+              <X size={13} />
+            </button>
+          )}
         </div>
       )}
 
@@ -347,7 +422,7 @@ export function ReviewLens({
               <div className="review-rail-title">Changed Files</div>
               <div className="review-file-list">
                 {files.map((f) => {
-                  const isViewed = viewed.has(f.path);
+                  const isViewed = isFileViewed(f.path, f.hash);
                   return (
                     <a key={f.path} href={`#rev-file-${f.hash}`} className={`review-file-link ${isViewed ? "viewed" : ""}`}>
                       {isViewed ? <CheckCircle2 size={12} className="diff-add" /> : <FileDiff size={12} />}
@@ -371,7 +446,9 @@ export function ReviewLens({
           )}
 
           {filteredFiles.map((file) => {
-            const isViewed = viewed.has(file.path);
+            const isViewed = isFileViewed(file.path, file.hash);
+            const showAll = showAllFiles.has(file.path);
+            const shownLines = showAll ? file.lines : file.lines.slice(0, 400);
             return (
               <article key={file.path} id={`rev-file-${file.hash}`} className={`review-file-card ${isViewed ? "is-viewed" : ""}`}>
                 <header className="review-file-head">
@@ -383,110 +460,30 @@ export function ReviewLens({
                   <button
                     type="button"
                     className={`ghost small ${isViewed ? "on" : ""}`}
-                    onClick={() =>
-                      setViewed((cur) => {
-                        const next = new Set(cur);
-                        if (next.has(file.path)) next.delete(file.path);
-                        else next.add(file.path);
-                        return next;
-                      })
-                    }
+                    onClick={() => toggleFileViewed(file.path, file.hash)}
                   >
                     <Check size={12} aria-hidden /> {isViewed ? "Viewed" : "Mark viewed"}
                   </button>
                 </header>
 
                 {!isViewed && (
-                  <div className="review-lines mono">
-                    {file.lines.slice(0, 400).map((line, i) => {
-                      const lineNo = line.new ?? line.old;
-                      const isCommenting = commentAt?.file === file.path && commentAt?.line === lineNo && line.kind !== "hunk";
-                      const pinned = lineNo ? comments.filter((c) => c.file === file.path && c.line === lineNo) : [];
-                      return (
-                        <div key={i}>
-                          <div className={`review-line kind-${line.kind}`}>
-                            <button
-                              type="button"
-                              className="review-gutter"
-                              disabled={!lineNo || line.kind === "hunk"}
-                              title={lineNo ? `Comment on ${file.path}:${lineNo}` : undefined}
-                              onClick={() => {
-                                if (!lineNo) return;
-                                setCommentAt({ file: file.path, line: lineNo });
-                                setCommentText("");
-                              }}
-                            >
-                              <span className="review-gutter-num">{lineNo ?? ""}</span>
-                              {lineNo && line.kind !== "hunk" && (
-                                <MessageSquarePlus size={11} className="review-gutter-plus" aria-hidden />
-                              )}
-                            </button>
-                            <span className="review-sign">
-                              {line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "hunk" ? "@@" : " "}
-                            </span>
-                            <span className="review-code">{line.text || " "}</span>
-                          </div>
-                          {pinned.map((q) => (
-                            <div key={q.id} className={`review-inline-comment review-pin is-${q.status}`}>
-                              <div className="row between gap">
-                                <span className="small">
-                                  <strong className="mono">{q.status}</strong> → <span className="mono">{q.owner}</span>: {q.text}
-                                </span>
-                                {q.status === "draft" ? (
-                                  <button type="button" className="ghost small" onClick={() => removeComment(q.id)}>
-                                    Remove
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="ghost small"
-                                    data-testid="resolve-review-comment"
-                                    onClick={() => toggleResolve(q.id)}
-                                  >
-                                    {q.status === "resolved" ? "Reopen" : "Resolve"}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                          {isCommenting && (
-                            <div className="review-inline-comment">
-                              <div className="row between">
-                                <span className="small muted">
-                                  Draft comment for <strong className="mono">{ownerForFile(file.path)}</strong> on{" "}
-                                  <code className="mono">{file.path}:{lineNo}</code>
-                                </span>
-                                <button type="button" className="icon" onClick={() => setCommentAt(null)} aria-label="Close">
-                                  <X size={13} />
-                                </button>
-                              </div>
-                              <div className="row gap">
-                                <input
-                                  type="text"
-                                  autoFocus
-                                  value={commentText}
-                                  onChange={(e) => setCommentText(e.target.value)}
-                                  placeholder="Explain what should change on this line…"
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter") saveDraftComment();
-                                    if (e.key === "Escape") setCommentAt(null);
-                                  }}
-                                />
-                                <button
-                                  type="button"
-                                  className="primary small"
-                                  disabled={!commentText.trim()}
-                                  onClick={saveDraftComment}
-                                >
-                                  <Send size={12} aria-hidden /> Add draft
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <ReviewFileLines
+                    filePath={file.path}
+                    totalLines={file.lines.length}
+                    shownLines={shownLines}
+                    showAll={showAll}
+                    diffStyle={prefs.diffStyle}
+                    comments={comments}
+                    commentAt={commentAt}
+                    commentText={commentText}
+                    ownerForFile={ownerForFile}
+                    setCommentAt={setCommentAt}
+                    setCommentText={setCommentText}
+                    saveDraftComment={saveDraftComment}
+                    removeComment={removeComment}
+                    toggleResolve={toggleResolve}
+                    onShowAll={() => setShowAllFiles((prev) => new Set(prev).add(file.path))}
+                  />
                 )}
               </article>
             );
@@ -496,10 +493,252 @@ export function ReviewLens({
         {/* Optional Split Live Preview */}
         {showPreview && (
           <aside className="review-preview-pane">
-            <LivePreview id={id} detail={detail} onCapture={onCapture} autoStart />
+            <LivePreview
+              id={id}
+              detail={detail}
+              onCapture={onCapture}
+              route={previewRoute}
+              onRouteChange={onPreviewRouteChange}
+              onStatusChange={onPreviewStatusChange}
+              autoStart
+            />
           </aside>
         )}
       </div>
+    </div>
+  );
+}
+
+function ReviewFileLines({
+  filePath,
+  totalLines,
+  shownLines,
+  showAll,
+  diffStyle,
+  comments,
+  commentAt,
+  commentText,
+  ownerForFile,
+  setCommentAt,
+  setCommentText,
+  saveDraftComment,
+  removeComment,
+  toggleResolve,
+  onShowAll,
+}: {
+  filePath: string;
+  totalLines: number;
+  shownLines: DiffLine[];
+  showAll: boolean;
+  diffStyle: DiffStyle;
+  comments: ReviewComment[];
+  commentAt: { file: string; line: number } | null;
+  commentText: string;
+  ownerForFile: (path: string) => string;
+  setCommentAt: (next: { file: string; line: number } | null) => void;
+  setCommentText: (text: string) => void;
+  saveDraftComment: () => void;
+  removeComment: (id: string) => void;
+  toggleResolve: (id: string) => void;
+  onShowAll: () => void;
+}) {
+  const tokens = useDiffTokens(filePath, shownLines);
+  const intra = useMemo(() => computeIntralineMap(shownLines), [shownLines]);
+  const splitRows = useMemo(() => (diffStyle === "split" ? buildSplitRows(shownLines) : []), [shownLines, diffStyle]);
+
+  const renderPinnedAndDraft = (lineNo: number | undefined, isCommenting: boolean) => {
+    const pinned = lineNo ? comments.filter((c) => c.file === filePath && c.line === lineNo) : [];
+    return (
+      <>
+        {pinned.map((q) => (
+          <div key={q.id} className={`review-inline-comment review-pin is-${q.status}`}>
+            <div className="row between gap">
+              <span className="small">
+                <strong className="mono">{q.status}</strong> → <span className="mono">{q.owner}</span>: {q.text}
+              </span>
+              {q.status === "draft" ? (
+                <button type="button" className="ghost small" onClick={() => removeComment(q.id)}>
+                  Remove
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ghost small"
+                  data-testid="resolve-review-comment"
+                  onClick={() => toggleResolve(q.id)}
+                >
+                  {q.status === "resolved" ? "Reopen" : "Resolve"}
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+        {isCommenting && lineNo && (
+          <div className="review-inline-comment">
+            <div className="row between">
+              <span className="small muted">
+                Draft comment for <strong className="mono">{ownerForFile(filePath)}</strong> on{" "}
+                <code className="mono">{filePath}:{lineNo}</code>
+              </span>
+              <button type="button" className="icon" onClick={() => setCommentAt(null)} aria-label="Close">
+                <X size={13} />
+              </button>
+            </div>
+            <div className="row gap">
+              <input
+                type="text"
+                autoFocus
+                value={commentText}
+                onChange={(e) => setCommentText(e.target.value)}
+                placeholder="Explain what should change on this line…"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveDraftComment();
+                  if (e.key === "Escape") setCommentAt(null);
+                }}
+              />
+              <button
+                type="button"
+                className="primary small"
+                disabled={!commentText.trim()}
+                onClick={saveDraftComment}
+              >
+                <Send size={12} aria-hidden /> Add draft
+              </button>
+            </div>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  if (diffStyle === "split") {
+    return (
+      <div className="review-lines review-lines-split mono" data-diff-style="split">
+        <table className="diff-split-table">
+          <tbody>
+            {splitRows.map((row, idx) => {
+              if (row.kind === "hunk") {
+                return (
+                  <tr key={idx} className="dl hunk">
+                    <td colSpan={4} className="hunk">
+                      {row.hunkText}
+                    </td>
+                  </tr>
+                );
+              }
+              const lineNo = row.right?.new ?? row.left?.old;
+              const canComment = !!lineNo && (row.right?.kind === "add" || row.right?.kind === "ctx");
+              const isCommenting = commentAt?.file === filePath && commentAt?.line === lineNo && canComment;
+              const hasExtra = (lineNo ? comments.some((c) => c.file === filePath && c.line === lineNo) : false) || isCommenting;
+              return (
+                <Fragment key={idx}>
+                  <tr className="dl-split-row">
+                    <td className={`gutter ${row.left ? row.left.kind : "empty"}`}>{row.left?.old ?? ""}</td>
+                    <td className={`code-cell split-half ${row.left ? row.left.kind : "empty"}`}>
+                      {row.left && (
+                        <>
+                          <span className="sign">{row.left.kind === "del" ? "−" : " "}</span>
+                          <DiffCodeText
+                            text={row.left.text}
+                            tokens={row.leftIdx !== undefined ? tokens?.get(row.leftIdx) : null}
+                            intra={row.leftIdx !== undefined ? intra.get(row.leftIdx) : null}
+                            kind={row.left.kind === "hunk" ? "ctx" : row.left.kind}
+                          />
+                        </>
+                      )}
+                    </td>
+                    <td
+                      className={`gutter split-mid ${row.right ? row.right.kind : "empty"} ${canComment ? "commentable" : ""}`}
+                      title={canComment ? `Comment on ${filePath}:${lineNo}` : undefined}
+                      onClick={() => {
+                        if (!canComment || !lineNo) return;
+                        setCommentAt({ file: filePath, line: lineNo });
+                        setCommentText("");
+                      }}
+                    >
+                      {row.right?.new ?? ""}
+                    </td>
+                    <td className={`code-cell split-half ${row.right ? row.right.kind : "empty"}`}>
+                      {row.right && (
+                        <>
+                          <span className="sign">{row.right.kind === "add" ? "+" : " "}</span>
+                          <DiffCodeText
+                            text={row.right.text}
+                            tokens={row.rightIdx !== undefined ? tokens?.get(row.rightIdx) : null}
+                            intra={row.rightIdx !== undefined ? intra.get(row.rightIdx) : null}
+                            kind={row.right.kind === "hunk" ? "ctx" : row.right.kind}
+                          />
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                  {hasExtra && (
+                    <tr>
+                      <td colSpan={4}>{renderPinnedAndDraft(lineNo, isCommenting)}</td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+        {totalLines > 400 && !showAll && (
+          <div className="review-more-lines">
+            <button type="button" className="ghost small" onClick={onShowAll}>
+              Show all {totalLines} lines ({totalLines - 400} more)
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="review-lines mono" data-diff-style="unified">
+      {shownLines.map((line, i) => {
+        const lineNo = line.new ?? line.old;
+        const isCommenting = commentAt?.file === filePath && commentAt?.line === lineNo && line.kind !== "hunk";
+        return (
+          <div key={i}>
+            <div className={`review-line kind-${line.kind}`}>
+              <button
+                type="button"
+                className="review-gutter"
+                disabled={!lineNo || line.kind === "hunk"}
+                title={lineNo ? `Comment on ${filePath}:${lineNo}` : undefined}
+                onClick={() => {
+                  if (!lineNo) return;
+                  setCommentAt({ file: filePath, line: lineNo });
+                  setCommentText("");
+                }}
+              >
+                <span className="review-gutter-num">{lineNo ?? ""}</span>
+                {lineNo && line.kind !== "hunk" && (
+                  <MessageSquarePlus size={11} className="review-gutter-plus" aria-hidden />
+                )}
+              </button>
+              <span className="review-sign">
+                {line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "hunk" ? "@@" : " "}
+              </span>
+              <span className="review-code">
+                {line.kind === "hunk" ? (
+                  line.text
+                ) : (
+                  <DiffCodeText text={line.text} tokens={tokens?.get(i)} intra={intra.get(i)} kind={line.kind} />
+                )}
+              </span>
+            </div>
+            {renderPinnedAndDraft(lineNo, isCommenting)}
+          </div>
+        );
+      })}
+      {totalLines > 400 && !showAll && (
+        <div className="review-more-lines">
+          <button type="button" className="ghost small" onClick={onShowAll}>
+            Show all {totalLines} lines ({totalLines - 400} more)
+          </button>
+        </div>
+      )}
     </div>
   );
 }

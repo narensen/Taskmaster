@@ -1,14 +1,14 @@
 //! Random tokens and their hashes.
 
-use std::io::Read;
-
-use anyhow::Context;
+use anyhow::anyhow;
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
 pub fn random_bytes(n: usize) -> anyhow::Result<Vec<u8>> {
     let mut bytes = vec![0u8; n];
-    let mut file = std::fs::File::open("/dev/urandom").context("cannot read /dev/urandom")?;
-    file.read_exact(&mut bytes)?;
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow!("OS random source failed"))?;
     Ok(bytes)
 }
 
@@ -31,6 +31,8 @@ mod tests {
         let (a, b) = (random_hex(24).unwrap(), random_hex(24).unwrap());
         assert_eq!(a.len(), 48);
         assert_ne!(a, b);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(random_bytes(0).unwrap().len(), 0);
         assert_eq!(fingerprint(&a), fingerprint(&a));
         assert_ne!(fingerprint(&a), a);
     }

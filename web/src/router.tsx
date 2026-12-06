@@ -13,6 +13,7 @@ import { flushSync } from "react-dom";
 import { motionOn } from "./prefs";
 
 const PathContext = createContext("/");
+const SearchContext = createContext("");
 
 type Transitioning = Document & { startViewTransition?: (update: () => void) => { finished: Promise<void> } };
 
@@ -53,17 +54,18 @@ export function navigate(to: string, replace = false, morph = false) {
 }
 
 export function Router({ children }: { children: ReactNode }) {
-  const [path, setPath] = useState(window.location.pathname);
+  const [loc, setLoc] = useState(() => ({ pathname: window.location.pathname, search: window.location.search }));
   useEffect(() => {
     let ours = false;
     let shown = window.location.pathname;
     const update = () => {
       const next = window.location.pathname;
+      const nextSearch = window.location.search;
       // Back and forward come from the browser: between the gallery and a run they morph.
       const morph = (isHome(shown) && isRun(next)) || (isRun(shown) && isHome(next));
       shown = next;
-      if (ours) setPath(next);
-      else transition(() => setPath(next), morph);
+      if (ours) setLoc({ pathname: next, search: nextSearch });
+      else transition(() => setLoc({ pathname: next, search: nextSearch }), morph);
     };
     const mark = () => (ours = true);
     const unmark = () => (ours = false);
@@ -76,11 +78,19 @@ export function Router({ children }: { children: ReactNode }) {
       window.removeEventListener("tm-nav-end", unmark);
     };
   }, []);
-  return <PathContext.Provider value={path}>{children}</PathContext.Provider>;
+  return (
+    <PathContext.Provider value={loc.pathname}>
+      <SearchContext.Provider value={loc.search}>{children}</SearchContext.Provider>
+    </PathContext.Provider>
+  );
 }
 
 export function usePath(): string {
   return useContext(PathContext);
+}
+
+export function useSearch(): string {
+  return useContext(SearchContext);
 }
 
 /** Match `pattern` such as `/runs/:id` against the current path. */

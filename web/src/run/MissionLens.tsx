@@ -138,6 +138,10 @@ export function MissionLens({
   const [draft, setDraft] = useState<Plan | null>(null);
   const [savingPlan, setSavingPlan] = useState(false);
   const [approving, setApproving] = useState(false);
+  const [rfcPath, setRfcPath] = useState<string | null>(null);
+  const [rfcContent, setRfcContent] = useState("");
+  const [rfcResult, setRfcResult] = useState<{ compatible: boolean; breaking_changes?: string[]; summary?: string } | null>(null);
+  const [testingRfc, setTestingRfc] = useState(false);
 
   useEffect(() => {
     if (!awaiting) {
@@ -320,16 +324,31 @@ export function MissionLens({
     }
   };
 
+  const testContractRfc = async () => {
+    if (!rfcPath) return;
+    setTestingRfc(true);
+    try {
+      const res = await api.proposeContract(id, rfcPath, rfcContent);
+      setRfcResult(res.proposal);
+    } catch (err) {
+      toast("Contract check failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingRfc(false);
+    }
+  };
+
   if (!activePlan) {
     return (
       <div className="mission-empty" data-testid="mission-lens">
         <div className="mission-empty-card">
           <Sparkles size={22} className="mission-ico-accent" aria-hidden />
-          <h3>Waiting for execution plan</h3>
+          <h3>{detail.mode === "agent" ? "Direct Agent Thread" : "Waiting for execution plan"}</h3>
           <p className="muted">
-            {detail.phase === "planning"
-              ? "The Master is inspecting the repository and drafting parallel work units and shared contracts…"
-              : "This run has no structured DAG plan yet."}
+            {detail.mode === "agent"
+              ? "This run owns the workspace directly without a master planning step. Switch to Stream to follow live edits or Swarm to spawn parallel specialists."
+              : detail.phase === "planning"
+                ? "The Master is inspecting the repository and drafting parallel work units and shared contracts…"
+                : "This run has no structured DAG plan yet."}
           </p>
         </div>
       </div>
@@ -649,6 +668,61 @@ export function MissionLens({
               )}
             </div>
           </div>
+        </section>
+      )}
+
+      {/* Mid-flight Contract RFC compatibility checker */}
+      {!editing && activePlan.contracts.length > 0 && (
+        <section className="studio-card mission-rfc" aria-label="Contract compatibility">
+          <div className="row between gap wrap">
+            <div className="row gap">
+              <FileCode2 size={14} aria-hidden />
+              <strong>Shared Contracts ({activePlan.contracts.length})</strong>
+            </div>
+            <div className="row gap wrap">
+              {activePlan.contracts.map((c) => (
+                <button
+                  key={c.path}
+                  type="button"
+                  className={`small ${rfcPath === c.path ? "primary" : "ghost"}`}
+                  onClick={() => {
+                    if (rfcPath === c.path) {
+                      setRfcPath(null);
+                      setRfcResult(null);
+                    } else {
+                      setRfcPath(c.path);
+                      setRfcContent(c.content);
+                      setRfcResult(null);
+                    }
+                  }}
+                >
+                  <span className="mono">{c.path}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          {rfcPath && (
+            <div className="mission-rfc-body">
+              <textarea
+                rows={4}
+                className="mono"
+                value={rfcContent}
+                onChange={(e) => setRfcContent(e.target.value)}
+                placeholder="Edit contract contents to evaluate consumer impact before changing…"
+              />
+              <div className="row between gap wrap">
+                <button type="button" className="small primary" disabled={testingRfc} onClick={() => void testContractRfc()}>
+                  {testingRfc ? "Checking…" : "Check Contract RFC"}
+                </button>
+                {rfcResult && (
+                  <span className={`studio-pill ${rfcResult.compatible ? "tone-emerald" : "tone-amber"}`}>
+                    {rfcResult.compatible ? "Backwards-compatible" : "Breaking change"}
+                    {rfcResult.summary ? ` · ${rfcResult.summary}` : ""}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
         </section>
       )}
 

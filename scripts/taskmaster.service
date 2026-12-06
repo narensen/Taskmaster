@@ -5,7 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/tm-daemon serve --auto-resume
+Environment=TASKMASTER_LOG_FORMAT=json
+Environment=TASKMASTER_PROJECT=%h/Taskmaster
+ExecStartPre=/bin/sh -c 'dir="${TASKMASTER_PROJECT:-$HOME/Taskmaster}"; mkdir -p "$dir"; [ -d "$dir/.git" ] || git -C "$dir" init -q'
+ExecStart=/bin/sh -c 'exec "$HOME/.local/bin/tm-daemon" serve "${TASKMASTER_PROJECT:-$HOME/Taskmaster}" --auto-resume'
 Restart=on-failure
 RestartSec=3
 # `systemctl --user reload taskmaster` after an update: the daemon hands its running builders
@@ -15,7 +18,6 @@ ExecReload=/bin/kill -USR1 $MAINPID
 RestartForceExitStatus=75
 KillSignal=SIGTERM
 TimeoutStopSec=30
-Environment=TASKMASTER_LOG_FORMAT=json
 
 [Install]
 WantedBy=default.target

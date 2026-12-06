@@ -22,7 +22,6 @@ import {
   GitPullRequest,
   Hand,
   LayoutGrid,
-  Monitor,
   Pin,
   PinOff,
   Play,
@@ -37,15 +36,15 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { api, setToken, token, tokenFromRedirect, type ComputerSession, type RunSummary } from "./api";
-import { Link, match, navigate, usePath } from "./router";
+import { api, setToken, token, tokenFromRedirect, type Bot as BotRecord, type ComputerSession, type RunSummary } from "./api";
+import { Link, match, navigate, usePath, useSearch } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import { UsageButton } from "./components/UsageControl";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./components/BotAvatar";
-import type { BotMood } from "./components/BotScene3D";
+import type { BotModel3D, BotMood } from "./components/BotScene3D";
 import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
 import { isRunUnread, markRunSeen, prefs, setPrefs, useMotion, usePrefs } from "./prefs";
@@ -73,8 +72,7 @@ type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: strin
 
 const STUDIO_NAV: NavItem[] = [
   { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
-  { to: "/computer", label: "Computer", icon: Monitor },
-  { to: "/bots", label: "Bots", icon: Bot },
+  { to: "/bots", label: "Bots", icon: Bot, active: (p) => p === "/bots" || p.startsWith("/bots/") || p === "/computer" },
   { to: "/routines", label: "Routines", icon: Clock },
 ];
 
@@ -134,7 +132,7 @@ function SidebarGroup({
               >
                 <Icon size={13.5} strokeWidth={1.6} />
                 <span>{item.label}</span>
-                {hasAlert && item.to === "/computer" && (
+                {hasAlert && item.to === "/bots" && (
                   <span className="nav-alert-dot" aria-label="Needs your input" />
                 )}
               </Link>
@@ -229,7 +227,6 @@ function usePrefetchScreens() {
       void loaders.run().catch(() => undefined);
       void loaders.newRun().catch(() => undefined);
       void loaders.settings().catch(() => undefined);
-      void loaders.computer().catch(() => undefined);
       prefetchSettings();
     };
     if ("requestIdleCallback" in window) {
@@ -249,9 +246,61 @@ function Page({ path }: { path: string }) {
   );
 }
 
+function PhonePairPage() {
+  const fragment = typeof window !== "undefined" ? window.location.hash : "";
+  const params = new URLSearchParams(fragment.startsWith("#") ? fragment.slice(1) : fragment);
+  const hasPayload = params.has("offer") || params.has("code") || params.has("url");
+  const deepLink = `taskmaster://pair${fragment}`;
+  const [copied, setCopied] = useState(false);
+
+  return (
+    <div className="page phone-pair-page" data-testid="phone-pair-page">
+      <header className="page-head">
+        <div className="grow">
+          <h1>Phone pairing</h1>
+          <p className="page-lede">
+            {hasPayload
+              ? "Open this link in the Taskmaster mobile app to pair with your laptop or Oracle ARM VM."
+              : "Scan a pairing QR code from Connect on your desktop or Oracle VM to link your phone."}
+          </p>
+        </div>
+      </header>
+      <div className="phone-pair-card">
+        <div className="row gap wrap">
+          {hasPayload && (
+            <a className="btn primary" href={deepLink} data-testid="phone-deeplink">
+              Open in Taskmaster Mobile
+            </a>
+          )}
+          {hasPayload && (
+            <button
+              type="button"
+              onClick={() => {
+                void navigator.clipboard?.writeText(window.location.href).then(() => {
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 2000);
+                });
+              }}
+            >
+              {copied ? "Copied link" : "Copy pairing link"}
+            </button>
+          )}
+          <Link to="/connect" className="btn ghost">
+            Manage connections
+          </Link>
+          <Link to="/" className="btn ghost">
+            Continue in browser
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Screen({ path }: { path: string }) {
   let params: Record<string, string> | null;
   if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
+  if (path === "/phone") return <PhonePairPage />;
   if (path === "/runs/new") return <NewRun />;
   if (path === "/bots") return <BotsPage />;
   if (path === "/computer") return <ComputerPage />;
@@ -298,6 +347,7 @@ const PAGE_NAMES: Record<string, string> = {
   "/skills": "Skills",
   "/settings": "Settings",
   "/connect": "Connect",
+  "/phone": "Phone pairing",
 };
 
 /** Project, then the run or page: parents dimmed, the current one in full ink. */
@@ -516,7 +566,17 @@ const RunRow = memo(function RunRow({
   );
 });
 
-const RunList = memo(function RunList({ runs, path, onPick }: { runs: RunSummary[]; path: string; onPick: () => void }) {
+const RunList = memo(function RunList({
+  runs,
+  path,
+  onPick,
+  botsSection,
+}: {
+  runs: RunSummary[];
+  path: string;
+  onPick: () => void;
+  botsSection?: React.ReactNode;
+}) {
   const p = usePrefs();
   const list = useMemo(() => ordered(runs, p.showArchived), [runs, p.showArchived]);
   const clockIds = useMemo(() => {
@@ -588,6 +648,7 @@ const RunList = memo(function RunList({ runs, path, onPick }: { runs: RunSummary
         <input type="checkbox" checked={p.showArchived} onChange={(e) => setPrefs({ showArchived: e.target.checked })} />
         Show archived
       </label>
+      {botsSection}
     </div>
   );
 });
@@ -731,49 +792,156 @@ function useRuns(signedIn: boolean) {
   return { data, reload };
 }
 
-function SideFooter({ path, onPick }: { path: string; onPick: () => void }) {
-  const studio = useStudio();
-  const chadColors = useMemo(() => ({ ...DEFAULT_MODEL_COLORS.chad, bg: "transparent" }), []);
+function SideBots({
+  path,
+  search,
+  signedIn,
+  onPick,
+  embedded = false,
+}: {
+  path: string;
+  search: string;
+  signedIn: boolean;
+  onPick: () => void;
+  embedded?: boolean;
+}) {
+  const [bots, setBots] = useState<BotRecord[]>([]);
+  const [liveByBot, setLiveByBot] = useState<Map<string, string>>(new Map());
+  const activeBotId = useMemo(() => {
+    if (path === "/computer") return "taskmaster-pa";
+    if (path !== "/bots") return null;
+    return new URLSearchParams(search).get("bot")?.trim() || null;
+  }, [path, search]);
+
+  const load = useCallback(() => {
+    if (!signedIn) return;
+    void api.bots().then((res) => setBots(res.bots), () => {});
+    void api.computerSessions().then(
+      (res) => {
+        const next = new Map<string, string>();
+        for (const s of res.sessions) {
+          if (s.status === "needs_human" || s.status === "running") {
+            const bid = s.bot_id || "taskmaster-pa";
+            if (!next.has(bid) || s.status === "needs_human") {
+              next.set(bid, s.status);
+            }
+          }
+        }
+        setLiveByBot(next);
+      },
+      () => {},
+    );
+  }, [signedIn]);
+
+  useEffect(() => {
+    load();
+    const onChanged = () => load();
+    window.addEventListener("taskmaster-bots-changed", onChanged);
+    return () => window.removeEventListener("taskmaster-bots-changed", onChanged);
+  }, [load, path]);
+
   return (
-    <div className="side-foot">
-      <Link
-        to="/computer"
-        className={`side-bot-status mood-${studio.mood}`}
-        style={{ "--bot-glow": DEFAULT_MODEL_COLORS.chad.primary } as React.CSSProperties}
-        onClick={onPick}
-        title={`Taskmaster PA — ${studio.statusLabel}`}
-      >
-        <span className="side-bot-avatar-wrap">
-          <BotAvatar
-            model3d="chad"
-            colors={chadColors}
-            name="Taskmaster PA"
-            size={40}
-            isMainPa
-            mood={studio.mood}
-          />
-        </span>
-        <span className="side-bot-copy">
-          <span className="side-bot-name">Taskmaster</span>
-          <span className={`side-bot-mood mood-${studio.mood}`}>{studio.statusLabel}</span>
-        </span>
-      </Link>
-      <div className="side-foot-icons">
-        <div className="side-foot-icon-group">
-          <Tip label="Floating orb" keys="">
+    <section
+      className={`side-bots ${embedded ? "is-embedded" : ""}`}
+      aria-label="Bots"
+      data-testid="bot-roster-rail"
+    >
+      <div className="side-bots-head">
+        <Link to="/bots" className="side-bots-title" onClick={onPick} title="Open Bot Store">
+          <span>Bots</span>
+          {bots.length > 0 && <span className="side-bots-count">{bots.length}</span>}
+        </Link>
+        <Tip label="New bot" keys="">
+          <button
+            type="button"
+            className="side-bots-add"
+            aria-label="Create new bot"
+            data-testid="roster-new-bot-btn"
+            onClick={() => {
+              onPick();
+              navigate("/bots?new=1");
+            }}
+          >
+            <Plus size={13} strokeWidth={2} aria-hidden />
+          </button>
+        </Tip>
+      </div>
+      <div className="side-bots-list">
+        {bots.map((b) => {
+          const picked = activeBotId === b.id;
+          const bm = (b.model_3d || "lumi") as BotModel3D;
+          const bc = b.colors ?? DEFAULT_MODEL_COLORS[bm] ?? DEFAULT_MODEL_COLORS.lumi;
+          const st = liveByBot.get(b.id);
+          return (
             <button
+              key={b.id}
               type="button"
-              className={`side-foot-ico-btn ${path === "/orb" ? "on" : ""}`}
-              aria-label="Toggle floating orb"
+              className={`side-bot-row ${picked ? "on" : ""}`}
+              data-testid={`bot-roster-${b.id}`}
               onClick={() => {
                 onPick();
-                if (isDesktop()) void toggleOrbWindow();
-                else navigate("/orb");
+                navigate(`/bots?bot=${encodeURIComponent(b.id)}`);
               }}
+              title={b.name}
             >
-              <Sparkles size={15} strokeWidth={1.6} />
+              <BotAvatar
+                avatar={b.avatar}
+                model3d={b.model_3d}
+                colors={{ ...bc, bg: "transparent" }}
+                name={b.name}
+                size={24}
+                isMainPa={b.id === "taskmaster-pa"}
+                flat={embedded}
+              />
+              <span className="side-bot-row-name clip">{b.name}</span>
+              {st && (
+                <span
+                  className={`comp-dot ${st === "needs_human" ? "comp-dot-needs_human" : "comp-dot-running"}`}
+                  aria-label={st === "needs_human" ? "Needs you" : "Working"}
+                />
+              )}
             </button>
-          </Tip>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function SideFooter({ path, onPick, showBots }: { path: string; onPick: () => void; showBots: boolean }) {
+  const studio = useStudio();
+  const targetBot = studio.waitingComputer?.bot_id || "taskmaster-pa";
+  return (
+    <div className="side-foot">
+      {showBots && (
+        <Link
+          to={`/bots?bot=${encodeURIComponent(targetBot)}`}
+          className={`side-bot-status side-foot-status mood-${studio.mood}`}
+          onClick={onPick}
+          title={`Status — ${studio.statusLabel}`}
+        >
+          <span className={`side-status-dot mood-${studio.mood}`} aria-hidden="true" />
+          <span className={`side-bot-mood mood-${studio.mood}`}>{studio.statusLabel}</span>
+        </Link>
+      )}
+      <div className="side-foot-icons">
+        <div className="side-foot-icon-group">
+          {showBots && (
+            <Tip label="Floating orb" keys="">
+              <button
+                type="button"
+                className={`side-foot-ico-btn ${path === "/orb" ? "on" : ""}`}
+                aria-label="Toggle floating orb"
+                onClick={() => {
+                  onPick();
+                  if (isDesktop()) void toggleOrbWindow();
+                  else navigate("/orb");
+                }}
+              >
+                <Sparkles size={15} strokeWidth={1.6} />
+              </button>
+            </Tip>
+          )}
           <Tip label="Settings" keys={`${MOD} ,`}>
             <Link
               to="/settings"
@@ -918,7 +1086,7 @@ function ComputerInterventionPopup({
       <div className="comp-global-popup-head">
         <div className="row gap small">
           <Hand size={14} aria-hidden />
-          <span className="strong small">Computer asks</span>
+          <span className="strong small">{session.bot_name || "Taskmaster"} asks</span>
           <span className="comp-handoff-pill mono">{ho.category.replace(/_/g, " ")}</span>
         </div>
         <button
@@ -938,8 +1106,8 @@ function ComputerInterventionPopup({
           <button
             type="button"
             className="comp-global-popup-shot"
-            onClick={() => navigate("/computer")}
-            title="Open Computer view"
+            onClick={() => navigate(`/bots?bot=${encodeURIComponent(session.bot_id || "taskmaster-pa")}`)}
+            title="Open Bot"
           >
             <img
               src={`data:${session.latest_screen.mime};base64,${session.latest_screen.data}`}
@@ -975,13 +1143,17 @@ function ComputerInterventionPopup({
         <input
           value={reply}
           onChange={(e) => setReply(e.target.value)}
-          placeholder="Reply or tell Computer what to do…"
+          placeholder="Reply or tell your bot what to do…"
           disabled={busy}
         />
         <div className="row between gap wrap">
           <div className="row gap">
-            <button type="button" className="ghost small" onClick={() => navigate("/computer")}>
-              Open Computer
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => navigate(`/bots?bot=${encodeURIComponent(session.bot_id || "taskmaster-pa")}`)}
+            >
+              Open Bot
             </button>
             <button type="button" className="ghost small" disabled={busy} onClick={() => void stop()}>
               <Square size={10} /> Stop
@@ -998,6 +1170,7 @@ function ComputerInterventionPopup({
 
 export function App() {
   const path = usePath();
+  const search = useSearch();
   const signedIn = useSignedIn();
   const p = usePrefs();
   const motionOn = useMotion();
@@ -1026,9 +1199,11 @@ export function App() {
   useEffect(() => {
     const dark = signedIn && p.theme === "dark";
     document.documentElement.classList.toggle("theme-dark", dark);
+    const scale = p.fontScale ?? 14;
+    document.documentElement.style.fontSize = `${scale}px`;
     const color = "#000000";
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", color);
-  }, [p.theme, signedIn]);
+  }, [p.theme, p.fontScale, signedIn]);
 
   useEffect(() => {
     if (signedIn && path === "/signed-in") navigate("/", true);
@@ -1048,26 +1223,31 @@ export function App() {
 
   useLastProject(signedIn ? settings.data?.project : undefined);
 
-  // Keep the app layout locked at 1:1 scale — prevent accidental browser/webview zoom.
+  // Map Ctrl/Cmd + / - / 0 to persisted interface text scale (13–16px) while preserving native zoom accessibility.
   useEffect(() => {
-    const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) e.preventDefault();
-    };
-    const onZoomKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && (e.key === "+" || e.key === "=" || e.key === "-" || e.key === "_" || e.key === "0")) {
+    const SCALES = [13, 14, 15, 16] as const;
+    const onScaleKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (e.key === "+" || e.key === "=") {
         e.preventDefault();
+        setPrefs((cur) => {
+          const idx = SCALES.indexOf(cur.fontScale ?? 14);
+          return { fontScale: SCALES[Math.min(SCALES.length - 1, (idx < 0 ? 1 : idx) + 1)]! };
+        });
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        setPrefs((cur) => {
+          const idx = SCALES.indexOf(cur.fontScale ?? 14);
+          return { fontScale: SCALES[Math.max(0, (idx < 0 ? 1 : idx) - 1)]! };
+        });
+      } else if (e.key === "0") {
+        e.preventDefault();
+        setPrefs({ fontScale: 14 });
       }
     };
-    const onGesture = (e: Event) => e.preventDefault();
-    window.addEventListener("wheel", onWheel, { passive: false, capture: true });
-    window.addEventListener("keydown", onZoomKey, true);
-    window.addEventListener("gesturestart", onGesture, { passive: false });
-    window.addEventListener("gesturechange", onGesture, { passive: false });
+    window.addEventListener("keydown", onScaleKey, true);
     return () => {
-      window.removeEventListener("wheel", onWheel, true);
-      window.removeEventListener("keydown", onZoomKey, true);
-      window.removeEventListener("gesturestart", onGesture);
-      window.removeEventListener("gesturechange", onGesture);
+      window.removeEventListener("keydown", onScaleKey, true);
     };
   }, []);
 
@@ -1178,6 +1358,11 @@ export function App() {
   const crumbs = crumbsFor(path, project);
   const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer" && path !== "/bots";
   const botSurface = path === "/computer" || path === "/bots";
+  const showBots = p.showBots !== false;
+  const studioNav = useMemo(
+    () => (showBots ? STUDIO_NAV : STUDIO_NAV.filter((item) => item.to === "/")),
+    [showBots],
+  );
 
   if (!signedIn) return <SignIn />;
   if (path === "/orb") {
@@ -1229,12 +1414,12 @@ export function App() {
               <nav className="nav">
                 <SidebarGroup
                   label="Studio"
-                  items={STUDIO_NAV}
+                  items={studioNav}
                   open={studioOpen}
                   onToggle={() => setStudioOpen((v) => !v)}
                   path={path}
                   onPick={closeDrawer}
-                  hasAlert={!!waitingComputer?.handoff}
+                  hasAlert={showBots && !!waitingComputer?.handoff}
                 />
                 <SidebarGroup
                   label="Work"
@@ -1261,8 +1446,18 @@ export function App() {
                   onPick={closeDrawer}
                 />
               </nav>
-              <RunList runs={runs.data} path={path} onPick={closeDrawer} />
-              <SideFooter path={path} onPick={closeDrawer} />
+              <RunList
+                runs={runs.data}
+                path={path}
+                onPick={closeDrawer}
+                botsSection={
+                  showBots && !botSurface ? (
+                    <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} embedded />
+                  ) : undefined
+                }
+              />
+              {botSurface && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>
             {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
             <main className="main">
@@ -1289,15 +1484,26 @@ export function App() {
                 <GitBranch size={16} strokeWidth={1.7} />
                 <span>Runs</span>
               </button>
-              <Link
-                to="/computer"
-                className={`mbar-item ${path.startsWith("/computer") ? "on" : ""}`}
-                onClick={closeDrawer}
-              >
-                <Monitor size={16} strokeWidth={1.7} />
-                <span>Computer</span>
-                {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
-              </Link>
+              {showBots ? (
+                <Link
+                  to="/bots"
+                  className={`mbar-item ${path.startsWith("/bots") || path.startsWith("/computer") ? "on" : ""}`}
+                  onClick={closeDrawer}
+                >
+                  <Bot size={16} strokeWidth={1.7} />
+                  <span>Bots</span>
+                  {waitingComputer?.handoff && <span className="nav-alert-dot" aria-label="Needs your input" />}
+                </Link>
+              ) : (
+                <Link
+                  to="/files"
+                  className={`mbar-item ${path.startsWith("/files") ? "on" : ""}`}
+                  onClick={closeDrawer}
+                >
+                  <FolderTree size={16} strokeWidth={1.7} />
+                  <span>Files</span>
+                </Link>
+              )}
               <button
                 type="button"
                 className="mbar-item"
@@ -1323,7 +1529,10 @@ export function App() {
             )}
             <ContextMenu />
             <ConfirmDialog />
-            {waitingComputer?.handoff && path !== "/computer" && dismissedHandoffId !== waitingComputer.handoff.id && (
+            {waitingComputer?.handoff &&
+              path !== "/computer" &&
+              !(path === "/bots" && new URLSearchParams(search).get("bot") === (waitingComputer.bot_id || "taskmaster-pa")) &&
+              dismissedHandoffId !== waitingComputer.handoff.id && (
               <ComputerInterventionPopup
                 session={waitingComputer}
                 onResolved={clearWaitingComputer}

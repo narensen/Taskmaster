@@ -132,12 +132,42 @@ export function unitPrefix(plan: Plan | null | undefined, page: PagePlan | undef
 export function surfaceOf(entry: LedgerEntry): string {
   if (["planner", "master", "arbiter"].includes(entry.role)) return "master";
   if ((entry.role === "worker" || entry.role === "mid") && entry.page) return entry.agent && workerPart(entry.agent) ? entry.agent : `page:${entry.page}`;
+  if (entry.agent && (entry.agent.startsWith("swarm/") || entry.agent.startsWith("delegate:"))) return entry.agent;
   if (entry.role === "security" || entry.role === "reviewer") return "reviewer";
   return entry.role;
 }
 
 /** Entry kinds that belong to an agent call. */
-const CALL_KINDS = new Set<string>(["start", "text", "thought", "tool_call", "command", "output", "tool_diff", "mcp_reply", "preview", "permission", "end", "stalled", "released", "restarted"]);
+const CALL_KINDS = new Set<string>([
+  "start",
+  "text",
+  "thought",
+  "tool_call",
+  "command",
+  "output",
+  "tool_diff",
+  "mcp_reply",
+  "preview",
+  "permission",
+  "end",
+  "stalled",
+  "released",
+  "restarted",
+  "status",
+  "html_render",
+  "swarm_post",
+  "swarm_worker_start",
+  "swarm_worker_done",
+  "structured_output",
+  "worktree_handoff",
+  "thread_forked",
+  "thread_merged",
+  "thread_sent",
+  "watch_pull_request",
+  "interaction_requested",
+  "interaction_resolved",
+  "switch",
+]);
 
 const EDIT_TOOL_RE = /edit|write|patch|strreplace|apply_patch|create_file|replace/i;
 const RUN_TOOL_RE = /bash|shell|command|exec|terminal|run_code/i;
@@ -488,13 +518,20 @@ export class SurfaceBuilder {
     };
     for (let n = this.seen; n < end; n++) {
       const e = entries[n]!;
-      const id = e.agent.id;
-      if (id === "runtime" || id === "person") continue;
+      const rawAgent = e.agent as unknown;
+      const tagObj: AgentTag =
+        typeof rawAgent === "string"
+          ? { id: rawAgent, role: rawAgent.startsWith("swarm/") ? "swarm" : rawAgent }
+          : e.agent ?? { id: "master" };
+      const id = tagObj.id || "master";
+      if (id === "person") continue;
+      if (id === "runtime" && e.kind !== "switch") continue;
+      const surfaceId = id === "runtime" && e.kind === "switch" ? "master" : id;
       // Run-level lines (cancelling, budget, plan review) carry no call: they are not an agent at work.
-      if (e.agent.call == null && !CALL_KINDS.has(e.kind)) continue;
-      const key = `${e.agent.id}#${e.agent.call ?? 0}`;
-      const tag = resolveTag(key, e.agent);
-      const s = surface(id);
+      if (tagObj.call == null && !CALL_KINDS.has(e.kind)) continue;
+      const key = `${surfaceId}#${tagObj.call ?? 0}`;
+      const tag = resolveTag(key, tagObj);
+      const s = surface(surfaceId);
       const call = callOf(s, key, e, tag);
       s.tag = tag;
       const last = call.items[call.items.length - 1];
@@ -572,10 +609,40 @@ export class SurfaceBuilder {
           }
           break;
         case "swarm_worker_start":
-          call.items.push({ t: "life", text: `Swarm spawned worker ${e.worker ?? ""}`, at: e.at });
+          call.items.push({
+            t: "life",
+            text: `Swarm spawned @${e.worker ?? ""}${e.branch ? ` (${e.branch})` : ""}`,
+            at: e.at,
+          });
           break;
         case "swarm_worker_done":
-          call.items.push({ t: "life", text: `Swarm worker ${e.worker ?? ""} ${e.ok === false ? "failed" : "finished"}`, at: e.at });
+          call.items.push({
+            t: "life",
+            text: `Swarm worker @${e.worker ?? ""} ${e.ok === false ? "failed" : typeof (e as { state?: string }).state === "string" ? (e as { state?: string }).state : "finished"}`,
+            at: e.at,
+          });
+          break;
+        case "interaction_requested":
+          call.items.push({
+            t: "life",
+            text: `Asked user: ${(e as { prompt?: string }).prompt ?? "awaiting reply"}`,
+            at: e.at,
+          });
+          break;
+        case "interaction_resolved":
+          call.items.push({ t: "life", text: "User answered the prompt.", at: e.at });
+          break;
+        case "switch":
+          if (e.text) {
+            call.items.push({ t: "life", text: e.text, at: e.at });
+          }
+          break;
+        case "thread_sent":
+          call.items.push({
+            t: "life",
+            text: `Sent follow-up note to ${(e as { to?: string }).to ?? "master"}`,
+            at: e.at,
+          });
           break;
         case "structured_output":
           call.items.push({ t: "life", text: "Submitted schema-validated structured output.", at: e.at });

@@ -3,9 +3,9 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowDown, ArrowUp, Check, Code2, Crosshair, FileDiff, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertCircle, ArrowDown, ArrowUp, Bookmark, Check, Code2, Crosshair, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
-import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
+import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
 import { takeAttachments } from "../App";
 import { setRunContext } from "../commands";
 import { CancelControl, type ActiveWorkerItem } from "../components/CancelControl";
@@ -22,16 +22,18 @@ import { Problem } from "../ui";
 import { ApprovalDock } from "../run/ApprovalDock";
 import { DiffTab, type Scope } from "../run/Diff";
 import { Flow, FlowSkeleton, fileTarget } from "../run/Flow";
+import { useRunInteractions } from "../run/InteractionCard";
 import { LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
 import { MissionLens } from "../run/MissionLens";
 import { ReviewLens } from "../run/ReviewLens";
+import { SwarmLens } from "../run/SwarmLens";
 import { TelemetryLens } from "../run/TelemetryLens";
 import { useRun, useSurfaces, useTurns } from "../run/model";
 import { PastTurn } from "../run/Turns";
 import { SwitchProviders } from "../run/SwitchProviders";
 import { ModePicker, useRunMode, type PickMode } from "../components/ModePicker";
-import { GoalStatus, permissionLabel } from "../components/RunOptions";
+import { AttachmentStrip, GoalStatus, permissionLabel, readStagedAttachments, type StagedAttachment } from "../components/RunOptions";
 import { RsiPrompt } from "../components/RsiPrompt";
 import { BrowserTab, TerminalTab } from "../run/Tabs";
 import { useToolApprovals } from "../run/ToolApprovals";
@@ -40,7 +42,7 @@ import { RunComputerPanel } from "../run/RunComputerPanel";
 import { isComputerOrBrowserTool } from "../run/model";
 import { morphName } from "./Gallery";
 
-type Lens = "mission" | "stream" | "review" | "telemetry";
+type Lens = "mission" | "stream" | "swarm" | "review" | "telemetry";
 type StreamFilter = "all" | "active" | "edits" | "issues";
 
 const PANELS = ["files", "diff", "preview", "computer", "terminal"] as const;
@@ -81,6 +83,9 @@ function noteTarget(chips: Chip[]): string {
       if (["master", "workers", "reviewer", "verifier"].includes(c.value)) return c.value;
     }
     if (c.kind === "page") return `page:${c.value}`;
+  }
+  for (const c of chips) {
+    if (c.kind === "cite" && c.to) return c.to;
   }
   return "master";
 }
@@ -284,19 +289,43 @@ export function RunView({ id }: { id: string }) {
   const [pinned, setPinned] = useState(true);
   const settings = useSettings();
   const toolApprovals = useToolApprovals(id, detail?.pending_approvals, data.entries, () => void data.reload());
+  const interactions = useRunInteractions(id, entries, !!detail?.active, () => void data.reload());
   const gh = useLoadGh();
   const [lens, setLens] = useState<Lens>("stream");
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
   const [focus, setFocus] = useState<string | null>(null);
   const [blown, setBlown] = useState<Set<string>>(() => new Set());
   const [sheet, setSheet] = useState(false);
-  const [cite, setCite] = useState<{ x: number; y: number; text: string } | null>(null);
+  const [cite, setCite] = useState<{ x: number; y: number; text: string; to: string } | null>(null);
   const [citeNote, setCiteNote] = useState("");
   const [designCaptures, setDesignCaptures] = useState<PreviewCapture[]>([]);
+  const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
+  const followUpFileInput = useRef<HTMLInputElement>(null);
+  const [editingNote, setEditingNote] = useState<{ id: string; text: string } | null>(null);
+  const [stashText, setStashText] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(`taskmaster.stash.${id}`);
+    } catch {
+      return null;
+    }
+  });
+  const [swarmBoard, setSwarmBoard] = useState<SwarmBoard | null>(null);
   const [pr, setPr] = useState<string | null>(null);
   useEffect(() => {
     setDesignCaptures([]);
+    setStagedFiles([]);
+    setEditingNote(null);
+    setPr(null);
+    try {
+      setStashText(localStorage.getItem(`taskmaster.stash.${id}`));
+    } catch {
+      setStashText(null);
+    }
   }, [id]);
+  useEffect(() => {
+    const known = detail?.pr_url ?? detail?.flags?.pr_url;
+    if (known) setPr(known);
+  }, [detail?.pr_url, detail?.flags?.pr_url]);
   const handleDesignCapture = useCallback((capture: PreviewCapture) => {
     setDesignCaptures((prev) => {
       const exists = prev.some((c) => c.selector === capture.selector && c.path === capture.path);
@@ -375,6 +404,31 @@ export function RunView({ id }: { id: string }) {
           headline: s.summary.headline || undefined,
         })),
     [list],
+  );
+  const swarmSignal = useMemo(
+    () =>
+      entries.reduce(
+        (n, e) => n + (e.kind === "swarm_post" || e.kind === "swarm_worker_start" || e.kind === "swarm_worker_done" ? 1 : 0),
+        0,
+      ),
+    [entries],
+  );
+  useEffect(() => {
+    let alive = true;
+    api
+      .swarm(id)
+      .then((b) => {
+        if (alive) setSwarmBoard(b);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [id, swarmSignal, detail?.phase]);
+  const swarmWorkers = useMemo(() => Object.values(swarmBoard?.workers ?? {}), [swarmBoard]);
+  const activeSwarmCount = useMemo(
+    () => swarmWorkers.filter((w) => w.state === "working" || w.state === "waiting").length,
+    [swarmWorkers],
   );
   const pages = detail?.plan?.pages.map((p) => p.id) ?? detail?.pages.map((p) => p.id) ?? [];
   const phase = detail?.phase;
@@ -708,10 +762,15 @@ export function RunView({ id }: { id: string }) {
       }
       if (e.key === "3") {
         e.preventDefault();
-        setLens("review");
+        setLens("swarm");
         return;
       }
       if (e.key === "4") {
+        e.preventDefault();
+        setLens("review");
+        return;
+      }
+      if (e.key === "5") {
         e.preventDefault();
         setLens("telemetry");
         return;
@@ -748,17 +807,72 @@ export function RunView({ id }: { id: string }) {
       const node = sel.anchorNode instanceof Element ? sel.anchorNode : sel.anchorNode?.parentElement;
       const box = node?.closest("[data-agent-text]") as HTMLElement | null;
       if (!box) return;
+      const to = box.dataset.agentText || "master";
       const rect = sel.getRangeAt(0).getBoundingClientRect();
-      setCite({ x: rect.left + rect.width / 2, y: rect.top, text });
+      setCite({ x: rect.left + rect.width / 2, y: rect.top, text, to: to === "you" ? "master" : to });
       setCiteNote("");
     };
     document.addEventListener("mouseup", onUp);
     return () => document.removeEventListener("mouseup", onUp);
   }, []);
 
+  const handleEditFromHere = useCallback(
+    (turnNum: number, revertFiles: boolean) => {
+      void api
+        .rewind(id, turnNum, revertFiles)
+        .then((res) => {
+          if (res.message) composer.current?.setText(res.message);
+          composer.current?.focus();
+          data.reloadNotes();
+          void data.reload();
+          toast(revertFiles ? `Rewound to turn ${turnNum} and reverted files` : `Rewound to turn ${turnNum} (kept changes)`);
+        })
+        .catch((err) => toast("Could not rewind", err instanceof Error ? err.message : String(err)));
+    },
+    [id, data],
+  );
+
+  const handleForkFromHere = useCallback(
+    (turnNum: number) => {
+      void api
+        .forkRun(id, { from_turn: turnNum, yes: detail?.mode === "agent" })
+        .then((res) => {
+          toast("Branched run forked", `Opening ${res.id} from turn ${turnNum}`, 2500);
+          navigate(`/runs/${encodeURIComponent(res.id)}`);
+        })
+        .catch((err) => toast("Could not fork turn", err instanceof Error ? err.message : String(err)));
+    },
+    [id, detail?.mode],
+  );
+
+  const stashDraft = () => {
+    const raw = composer.current ? messageText(composer.current.read()) : "";
+    if (!raw.trim()) return;
+    try {
+      localStorage.setItem(`taskmaster.stash.${id}`, raw);
+      setStashText(raw);
+      composer.current?.clear();
+      toast("Draft stashed", "Click Restore draft whenever you want it back.", 2200);
+    } catch {
+      toast("Could not stash draft");
+    }
+  };
+
+  const restoreStash = () => {
+    if (!stashText) return;
+    composer.current?.setText(stashText);
+    composer.current?.focus();
+    try {
+      localStorage.removeItem(`taskmaster.stash.${id}`);
+    } catch {
+      /* ignore */
+    }
+    setStashText(null);
+  };
+
   const send = async (message: { text: string; chips: Chip[]; attachments: Chip[] }, opts?: { alt?: boolean }) => {
     const text = messageText(message);
-    if (!text && designCaptures.length === 0) return;
+    if (!text && designCaptures.length === 0 && stagedFiles.length === 0) return;
     const explicitChipTarget = message.chips.some((c) => c.kind === "agent" || c.kind === "page");
     const explicitTo = noteTarget(message.chips);
     // A note on a finished run starts a new turn below; on an active run Enter uses the
@@ -779,6 +893,19 @@ export function RunView({ id }: { id: string }) {
     const queued = active ? (opts?.alt ? !defaultQueue : defaultQueue) : false;
     const mode = finished || queued ? runMode : undefined;
     try {
+      const uploadedNames: string[] = [];
+      for (const att of stagedFiles) {
+        try {
+          const saved = await api.addAttachment(id, { name: att.name, mime: att.mime, data_base64: att.data_base64 });
+          uploadedNames.push(saved.name);
+        } catch {
+          toast("Attachment failed", att.name);
+        }
+      }
+      const noteText =
+        uploadedNames.length > 0
+          ? `${text}${text ? "\n\n" : ""}Attached files: ${uploadedNames.join(", ")}`
+          : text;
       if (designCaptures.length > 0) {
         const byOwner = new Map<string, PreviewCapture[]>();
         for (const cap of designCaptures) {
@@ -801,7 +928,7 @@ export function RunView({ id }: { id: string }) {
             ].filter(Boolean);
             return lines.join("\n");
           });
-          const body = [text, ...sections].filter(Boolean).join("\n\n");
+          const body = [noteText, ...sections].filter(Boolean).join("\n\n");
           return { to: owner, text: body };
         });
         if (notesBatch.length === 1) {
@@ -810,9 +937,10 @@ export function RunView({ id }: { id: string }) {
           await api.addNotesBatch(id, { notes: notesBatch, mode, queued });
         }
         setDesignCaptures([]);
-      } else {
-        await api.addNote(id, explicitTo, text, mode, queued);
+      } else if (noteText.trim()) {
+        await api.addNote(id, explicitTo, noteText, mode, queued);
       }
+      setStagedFiles([]);
       composer.current?.clear();
       data.reloadNotes();
       if (finished) {
@@ -921,11 +1049,15 @@ export function RunView({ id }: { id: string }) {
               {!detail.active && <UndoMerge id={id} undone={detail.undone} onDone={() => void data.reload()} />}
             </span>
           ) : (
-            detail.branch && (
+            detail.branch ? (
               <span className="flow-top-branch mono clip" title={detail.branch}>
-                <GitBranch size={12} aria-hidden /> {detail.branch}
+                <GitBranch size={12} aria-hidden /> {detail.branch}{detail.hold ? " · PR" : ""}
               </span>
-            )
+            ) : detail.workspace_mode === "local" ? (
+              <span className="flow-top-perm" title="Direct local checkout mode" data-testid="run-workspace-local">
+                <FolderGit2 size={12} aria-hidden /> Local
+              </span>
+            ) : null
           )}
           {detail.budget_usd && detail.budget_usd > 0 && (
             <span
@@ -1081,10 +1213,27 @@ export function RunView({ id }: { id: string }) {
           <button
             type="button"
             role="tab"
+            aria-selected={lens === "swarm"}
+            className={`lens-tab ${lens === "swarm" ? "on" : ""}`}
+            onClick={() => setLens("swarm")}
+            title="Swarm roster & message board (3)"
+            data-testid="lens-swarm"
+          >
+            <Network size={13} aria-hidden />
+            <span>Swarm</span>
+            {swarmWorkers.length > 0 && (
+              <span className={`lens-badge mono ${activeSwarmCount > 0 ? "live" : ""}`}>
+                {activeSwarmCount > 0 ? activeSwarmCount : swarmWorkers.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={lens === "review"}
             className={`lens-tab ${lens === "review" ? "on" : ""}`}
             onClick={() => setLens("review")}
-            title="Code diff & review (3)"
+            title="Code diff & review (4)"
             data-testid="lens-review"
           >
             <FileDiff size={13} aria-hidden />
@@ -1097,7 +1246,7 @@ export function RunView({ id }: { id: string }) {
             aria-selected={lens === "telemetry"}
             className={`lens-tab ${lens === "telemetry" ? "on" : ""}`}
             onClick={() => setLens("telemetry")}
-            title="Telemetry & checkpoints (4)"
+            title="Telemetry & checkpoints (5)"
             data-testid="lens-telemetry"
           >
             <Activity size={13} aria-hidden />
@@ -1160,12 +1309,27 @@ export function RunView({ id }: { id: string }) {
           />
         )}
 
+        {lens === "swarm" && (
+          <SwarmLens
+            id={id}
+            detail={detail}
+            signal={swarmSignal}
+            onReload={() => {
+              void data.reload();
+              api.swarm(id).then(setSwarmBoard).catch(() => undefined);
+            }}
+          />
+        )}
+
         {lens === "review" && (
           <ReviewLens
             id={id}
             detail={detail}
             diffStats={diffStats}
             ghReady={!!gh}
+            previewRoute={previewRoute}
+            onPreviewRouteChange={setPreviewRoute}
+            onPreviewStatusChange={setPreviewView}
             onCapture={handleDesignCapture}
             onReload={() => {
               void data.reload();
@@ -1202,18 +1366,8 @@ export function RunView({ id }: { id: string }) {
                 entries={shown}
                 detail={detail}
                 ledger={ledgerEntries}
-                onEditFromHere={(turnNum, revertFiles) => {
-                  void api
-                    .rewind(id, turnNum, revertFiles)
-                    .then((res) => {
-                      if (res.message) composer.current?.setText(res.message);
-                      composer.current?.focus();
-                      data.reloadNotes();
-                      void data.reload();
-                      toast(revertFiles ? `Rewound to turn ${turnNum} and reverted files` : `Rewound to turn ${turnNum} (kept changes)`);
-                    })
-                    .catch((err) => toast("Could not rewind", err instanceof Error ? err.message : String(err)));
-                }}
+                onEditFromHere={handleEditFromHere}
+                onForkFromHere={handleForkFromHere}
               />
             ))}
             <Flow
@@ -1229,22 +1383,10 @@ export function RunView({ id }: { id: string }) {
               onRestartWorker={(page) => void restartWorker(page)}
               approvals={toolApprovals.list}
               onTool={toolApprovals.answer}
-              onEditFromHere={
-                detail.active
-                  ? undefined
-                  : (turnNum, revertFiles) => {
-                      void api
-                        .rewind(id, turnNum, revertFiles)
-                        .then((res) => {
-                          if (res.message) composer.current?.setText(res.message);
-                          composer.current?.focus();
-                          data.reloadNotes();
-                          void data.reload();
-                          toast(revertFiles ? `Rewound to turn ${turnNum} and reverted files` : `Rewound to turn ${turnNum} (kept changes)`);
-                        })
-                        .catch((err) => toast("Could not rewind", err instanceof Error ? err.message : String(err)));
-                    }
-              }
+              interactions={interactions.list}
+              onAnswerInteraction={interactions.answer}
+              onEditFromHere={detail.active ? undefined : handleEditFromHere}
+              onForkFromHere={detail.active ? undefined : handleForkFromHere}
               ask={
                 phase === "awaiting_approval" ? (
                   <ApprovalAsk
@@ -1309,10 +1451,7 @@ export function RunView({ id }: { id: string }) {
                       <button
                         type="button"
                         className="link small"
-                        onClick={() => {
-                          const text = window.prompt("Edit the note", n.text);
-                          if (text !== null) void api.editNote(id, n.id, text || undefined).then(data.reloadNotes);
-                        }}
+                        onClick={() => setEditingNote({ id: n.id, text: n.text })}
                       >
                         Edit
                       </button>
@@ -1336,7 +1475,36 @@ export function RunView({ id }: { id: string }) {
                       </button>
                     </header>
                     <div className="flow-said">
-                      <Rich text={n.text} />
+                      {editingNote?.id === n.id ? (
+                        <form
+                          className="inline-note-edit"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void api.editNote(id, n.id, editingNote.text.trim() || undefined).then(() => {
+                              setEditingNote(null);
+                              data.reloadNotes();
+                            });
+                          }}
+                        >
+                          <input
+                            type="text"
+                            autoFocus
+                            value={editingNote.text}
+                            onChange={(e) => setEditingNote({ id: n.id, text: e.target.value })}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") setEditingNote(null);
+                            }}
+                          />
+                          <button type="submit" className="small primary">
+                            Save
+                          </button>
+                          <button type="button" className="small ghost" onClick={() => setEditingNote(null)}>
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <Rich text={n.text} />
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1351,8 +1519,15 @@ export function RunView({ id }: { id: string }) {
         )}
       </div>
 
-      {/* Ambient Floating Approval Dock across all 4 lenses */}
-      {lens !== "stream" && <ApprovalDock list={toolApprovals.list} onAnswer={toolApprovals.answer} />}
+      {/* Ambient Floating Approval & Interaction Dock across non-stream lenses */}
+      {lens !== "stream" && (
+        <ApprovalDock
+          list={toolApprovals.list}
+          onAnswer={toolApprovals.answer}
+          interactions={interactions.list}
+          onAnswerInteraction={interactions.answer}
+        />
+      )}
 
       {lens === "stream" && detail.active && !pinned && (
         <button
@@ -1370,6 +1545,54 @@ export function RunView({ id }: { id: string }) {
         </button>
       )}
       <div className="composer-bar">
+        {(activeWorkers.length > 0 || activeSwarmCount > 0) && (
+          <div className="subagent-live-bar" data-testid="subagent-live-bar">
+            {activeWorkers.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                className="subagent-live-chip"
+                title={w.headline ?? w.label}
+                onClick={() => {
+                  setLens("stream");
+                  inspectAgent(w.id);
+                }}
+              >
+                <span className="subagent-live-dot" aria-hidden />
+                <span className="mono">{w.page}</span>
+                {w.headline && <span className="muted clip">{w.headline}</span>}
+              </button>
+            ))}
+            {activeSwarmCount > 0 && (
+              <button
+                type="button"
+                className="subagent-live-chip"
+                onClick={() => setLens("swarm")}
+                title="Open Swarm roster"
+              >
+                <span className="subagent-live-dot" aria-hidden />
+                <span className="mono">swarm: {activeSwarmCount} active</span>
+              </button>
+            )}
+          </div>
+        )}
+        <AttachmentStrip
+          files={stagedFiles}
+          onRemove={(idx) => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))}
+          testId="run-staged-attachments"
+        />
+        <input
+          ref={followUpFileInput}
+          type="file"
+          multiple
+          accept="image/*,.txt,.md,.json,.log,.csv"
+          style={{ display: "none" }}
+          onChange={async (e) => {
+            const next = await readStagedAttachments(e.target.files, (title, msg) => toast(title, msg));
+            if (next.length > 0) setStagedFiles((prev) => [...prev, ...next]);
+            e.target.value = "";
+          }}
+        />
         {designCaptures.length > 0 && (
           <div className="design-capture-chips" data-testid="design-capture-chips">
             {designCaptures.map((cap, idx) => (
@@ -1416,8 +1639,7 @@ export function RunView({ id }: { id: string }) {
           onAltUp={() => {
             const lastQueued = [...pending].reverse().find((n) => n.queued) ?? pending[pending.length - 1];
             if (!lastQueued) return;
-            const next = window.prompt("Edit queued note", lastQueued.text);
-            if (next !== null) void api.editNote(id, lastQueued.id, next || undefined).then(data.reloadNotes);
+            setEditingNote({ id: lastQueued.id, text: lastQueued.text });
           }}
           footer={
             <div className="composer-foot-unified run-composer-foot">
@@ -1431,23 +1653,70 @@ export function RunView({ id }: { id: string }) {
                   review={settled && !!detail.branch}
                   label="Who takes the next turn"
                 />
-                {settled && <SwitchProviders id={id} detail={detail} onSwitched={() => void data.reload()} />}
+                {!detail.active && <SwitchProviders id={id} detail={detail} onSwitched={() => void data.reload()} />}
+                <button
+                  type="button"
+                  className="ghost small"
+                  onClick={() => setLens("swarm")}
+                  title="Spawn or manage parallel swarm workers on this run"
+                  data-testid="composer-swarm-btn"
+                >
+                  <Network size={12} aria-hidden /> Swarm{swarmWorkers.length > 0 ? ` (${swarmWorkers.length})` : ""}
+                </button>
               </div>
               <div className="composer-group composer-end-actions">
                 <span className="muted small run-composer-hint">
-                  {settled
-                    ? "Enter to send"
-                    : p.chatSendMode === "steer"
-                      ? "Enter: Steer · ⌘↵: Queue"
-                      : "Enter: Queue · ⌘↵: Steer"}
+                  {settled ? (
+                    "Enter to send"
+                  ) : p.chatSendMode === "steer" ? (
+                    <>
+                      <kbd>Enter</kbd> Steer · <kbd>⌘↵</kbd> Queue
+                    </>
+                  ) : (
+                    <>
+                      <kbd>Enter</kbd> Queue · <kbd>⌘↵</kbd> Steer
+                    </>
+                  )}
                 </span>
+                {stashText ? (
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={restoreStash}
+                    title="Restore stashed prompt draft"
+                    data-testid="restore-stash-btn"
+                  >
+                    <Bookmark size={12} aria-hidden /> Restore draft
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="comp-icon-btn"
+                    onClick={stashDraft}
+                    title="Stash current composer text for later"
+                    aria-label="Stash draft"
+                    data-testid="stash-draft-btn"
+                  >
+                    <Bookmark size={13} aria-hidden />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="comp-icon-btn"
+                  aria-label="Attach files"
+                  title="Attach screenshots or reference files"
+                  onClick={() => followUpFileInput.current?.click()}
+                  data-testid="run-attach-btn"
+                >
+                  <Paperclip size={13} aria-hidden />
+                </button>
                 <button
                   type="button"
                   className="send-btn"
                   aria-label="Send message"
                   onClick={() => {
                     const msg = composer.current?.read();
-                    if (msg && messageText(msg)) void send(msg);
+                    if (msg && (messageText(msg) || stagedFiles.length > 0 || designCaptures.length > 0)) void send(msg);
                   }}
                 >
                   <ArrowUp size={15} />
@@ -1496,7 +1765,7 @@ export function RunView({ id }: { id: string }) {
                   kind: "cite",
                   label: `“${cite.text.slice(0, 28)}${cite.text.length > 28 ? "…" : ""}”`,
                   value: citeNote ? `${cite.text}\n${citeNote}` : cite.text,
-                  to: "master",
+                  to: cite.to || "master",
                   comment: citeNote || undefined,
                 });
                 setCite(null);

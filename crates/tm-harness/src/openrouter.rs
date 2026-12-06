@@ -612,16 +612,25 @@ fn builtin_file_tools(read_only: bool) -> Vec<Value> {
     tools
 }
 
+pub(crate) async fn discover_mcp_tools_pub(dict: &DictionaryAccess) -> (Vec<Value>, Vec<String>) {
+    let schemas = discover_mcp_tools(dict).await;
+    let names = schemas
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    (schemas, names)
+}
+
+pub(crate) async fn call_mcp_tool_pub(
+    dict: &DictionaryAccess,
+    name: &str,
+    arguments: Value,
+) -> anyhow::Result<String> {
+    call_mcp_tool(dict, name, arguments).await.map(|r| r.text)
+}
+
 fn safe_join(root: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    let trimmed = rel.trim().trim_start_matches("./");
-    let p = Path::new(trimmed);
-    if p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
-    {
-        bail!("path `{rel}` must be relative to the project root");
-    }
-    Ok(root.join(p))
+    crate::native_agent::safe_join_canonical(root, rel)
 }
 
 fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
@@ -700,8 +709,24 @@ async fn run_builtin_file_tool(
                     Err(e) => return Some(format!("error: {e}")),
                 }
             };
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "list_files".into(),
+                    kind: ToolKind::Read,
+                    paths: vec![dir.clone()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "list_files".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut files = Vec::new();
-            walk_files(cwd, &dir, &mut files, 200);
+            walk_files(&canon_cwd, &dir, &mut files, 200);
             files.sort();
             Some(files.join("\n"))
         }
@@ -710,14 +735,30 @@ async fn run_builtin_file_tool(
             if query.is_empty() {
                 return Some("error: empty query".into());
             }
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "grep_files".into(),
+                    kind: ToolKind::Read,
+                    paths: vec![cwd.to_path_buf()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "grep_files".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
             let mut files = Vec::new();
-            walk_files(cwd, cwd, &mut files, 500);
+            walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
             let mut hits = Vec::new();
             for rel in files {
                 if hits.len() >= 100 {
                     break;
                 }
-                let Ok(text) = std::fs::read_to_string(cwd.join(&rel)) else { continue };
+                let Ok(text) = std::fs::read_to_string(canon_cwd.join(&rel)) else { continue };
                 for (i, line) in text.lines().enumerate() {
                     if line.contains(query) {
                         hits.push(format!("{rel}:{}: {}", i + 1, line.trim()));
@@ -995,7 +1036,29 @@ impl OpenRouterSession {
                         .await;
 
                     let output = if self.mcp_tool_names.iter().any(|n| n == &tc.name) {
-                        if let Some(dict) = &self.dictionary {
+                        let kind = if crate::acp::is_browser_tool(&tc.name) {
+                            ToolKind::Browser
+                        } else {
+                            ToolKind::Dictionary
+                        };
+                        let allowed = self
+                            .gate
+                            .decide_async(&PermissionRequest {
+                                tool: tc.name.clone(),
+                                kind,
+                                paths: Vec::new(),
+                                command: None,
+                                url: parsed_args.get("url").and_then(Value::as_str).map(str::to_string),
+                            })
+                            .await
+                            == Decision::Allow;
+                        let _ = events
+                            .send(HarnessEvent::PermissionDecided { tool: tc.name.clone(), allowed })
+                            .await;
+                        if !allowed {
+                            denied += 1;
+                            "permission denied".to_string()
+                        } else if let Some(dict) = &self.dictionary {
                             match call_mcp_tool(dict, &tc.name, parsed_args).await {
                                 Ok(reply) => {
                                     round_images.extend(reply.images);

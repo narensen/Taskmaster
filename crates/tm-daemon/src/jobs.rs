@@ -298,7 +298,7 @@ async fn run(
                     None => open = false,
                 },
                 status = child.process.wait(), if exit.is_none() => {
-                    exit = Some(status.ok().and_then(|s| s.code()));
+                    exit = Some(status.ok().flatten());
                     // Output still in the pipe arrives shortly; then the step is over.
                     let rest = tokio::time::timeout(Duration::from_millis(300), async {
                         while let Some(bytes) = rx.recv().await { screen.lock().unwrap().feed(&bytes); }
@@ -360,17 +360,30 @@ async fn run(
     Ok(())
 }
 
+enum JobProcess {
+    Pty(pty::PtyProcess),
+    Child(tokio::process::Child),
+}
+
+impl JobProcess {
+    async fn wait(&mut self) -> std::io::Result<Option<i32>> {
+        match self {
+            JobProcess::Pty(p) => Ok(p.wait().await?.code()),
+            JobProcess::Child(c) => Ok(c.wait().await?.code()),
+        }
+    }
+}
+
 /// A started step: its process, and the terminal's writer for a terminal step.
 struct Running {
-    process: tokio::process::Child,
+    process: JobProcess,
     writer: Option<PtyWriter>,
     _guard: Option<tm_harness::GroupGuard>,
 }
 
 fn start(step: &Step, tx: mpsc::Sender<Vec<u8>>) -> anyhow::Result<Running> {
     let cwd = home();
-    // Without a terminal (Windows, for now) a terminal step runs on pipes: its output is
-    // shown, and it takes no typing.
+    // Without a terminal, a terminal step falls back to pipes.
     if step.terminal && pty::AVAILABLE {
         let mut child = pty::spawn(std::path::Path::new(&step.program), &step.args.iter().map(String::as_str).collect::<Vec<_>>(), &cwd, env(), ROWS, COLS)?;
         let mut output = std::mem::replace(&mut child.output, mpsc::channel(1).1);
@@ -381,7 +394,7 @@ fn start(step: &Step, tx: mpsc::Sender<Vec<u8>>) -> anyhow::Result<Running> {
                 }
             }
         });
-        return Ok(Running { process: child.child, writer: Some(child.writer), _guard: Some(child.guard) });
+        return Ok(Running { process: JobProcess::Pty(child.child), writer: Some(child.writer), _guard: Some(child.guard) });
     }
     let mut cmd = tokio::process::Command::new(&step.program);
     cmd.args(&step.args).current_dir(&cwd).envs(env()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -401,7 +414,7 @@ fn start(step: &Step, tx: mpsc::Sender<Vec<u8>>) -> anyhow::Result<Running> {
             }
         });
     }
-    Ok(Running { process, writer: None, _guard: Some(guard) })
+    Ok(Running { process: JobProcess::Child(process), writer: None, _guard: Some(guard) })
 }
 
 #[cfg(test)]

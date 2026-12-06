@@ -170,11 +170,12 @@ export function TelemetryLens({
     try {
       const cap = forkBudget.trim() ? Number(forkBudget.trim()) : undefined;
       const res = await api.forkRun(id, {
-        yes: false,
+        yes: detail.mode === "agent",
+        checkpoint_sha: selectedCp?.sha || undefined,
         max_cost_usd: cap && Number.isFinite(cap) && cap > 0 ? cap : undefined,
         note: forkNote.trim() || undefined,
       });
-      toast("Forked run created", `Switched to ${res.id}`, 2500);
+      toast("Forked run created", selectedCp ? `Branched ${res.id} from ${selectedCp.short_sha}` : `Switched to ${res.id}`, 2500);
       navigate(`/runs/${encodeURIComponent(res.id)}`);
     } catch (err) {
       toast("Fork failed", err instanceof Error ? err.message : String(err));
@@ -374,6 +375,16 @@ export function TelemetryLens({
         )}
 
         <div className="fork-panel">
+          {selectedCp && (
+            <div className="fork-selected-bar small" data-testid="fork-selected-checkpoint">
+              <span>
+                Branching from <code className="mono">{selectedCp.short_sha}</code> ({selectedCp.label})
+              </span>
+              <button type="button" className="link small" onClick={() => setSelectedCp(null)}>
+                Clear
+              </button>
+            </div>
+          )}
           <div className="fork-panel-inputs">
             <input
               type="text"

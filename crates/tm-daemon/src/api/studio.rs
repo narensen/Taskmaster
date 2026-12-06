@@ -193,7 +193,7 @@ pub(super) async fn update_plan(
     let mut events = records.events(&id)?;
     events.push(Event::PlanReady(body.plan.clone()));
     records.save_events(&id, &events)?;
-    app.live.notify_events(&id);
+    app.live().notify_events(&id);
     if let Some(mut req) = records.request(&id)?
         && req.plan.is_some()
     {
@@ -368,7 +368,7 @@ pub(super) async fn checkpoints(
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-pub(super) struct ForkRunBody {
+pub(crate) struct ForkRunBody {
     pub id: Option<String>,
     pub prompt: Option<String>,
     pub plan: Option<Plan>,
@@ -376,10 +376,15 @@ pub(super) struct ForkRunBody {
     pub parallel: Option<usize>,
     pub max_cost_usd: Option<f64>,
     pub note: Option<String>,
+    pub checkpoint_sha: Option<String>,
+    pub from_turn: Option<usize>,
+    pub mode: Option<String>,
+    pub workspace: Option<String>,
+    pub hold: Option<bool>,
 }
 
-/// `POST /api/runs/{id}/fork` — fork a run into a fresh run id with optional plan/prompt/budget overrides.
-pub(super) async fn fork_run(
+/// `POST /api/runs/{id}/fork` — fork a run into a fresh run id from a checkpoint SHA or turn with optional plan/prompt/budget overrides.
+pub(crate) async fn fork_run(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<ForkRunBody>,
@@ -398,6 +403,41 @@ pub(super) async fn fork_run(
         return Err(fail(StatusCode::CONFLICT, format!("run `{new_id}` already exists")));
     }
 
+    if let Some(ref raw_mode) = body.mode {
+        req.mode = super::mode_of(Some(raw_mode.as_str()))?;
+    }
+    if let Some(ref raw_ws) = body.workspace {
+        req.workspace = super::workspace_of(Some(raw_ws.as_str()))?;
+    }
+    if let Some(hold) = body.hold {
+        req.hold = hold;
+    }
+
+    // Resolve optional checkpoint SHA or turn checkpoint commit so the fork actually branches from it.
+    let mut base_sha: Option<String> = None;
+    if let Some(raw_sha) = body.checkpoint_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_sha.starts_with('-') || crate::git::git(&app.project(), &["rev-parse", "--verify", "--quiet", &format!("{raw_sha}^{{commit}}")]).is_err() {
+            return Err(fail(StatusCode::BAD_REQUEST, format!("checkpoint commit `{raw_sha}` was not found in repository")));
+        }
+        base_sha = Some(raw_sha.to_string());
+    } else if let Some(turn) = body.from_turn.filter(|&t| t >= 1) {
+        let project = app.project();
+        let b_ref = crate::checkpoints::branch_ref(&id, turn);
+        let t_ref = crate::checkpoints::turn_ref(&id, turn);
+        if let Ok(sha) = crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &b_ref])
+            .or_else(|_| crate::git::git(&project, &["rev-parse", "--verify", "--quiet", &t_ref]))
+        {
+            let trimmed = sha.trim().to_string();
+            if !trimmed.is_empty() {
+                base_sha = Some(trimmed);
+            }
+        }
+    }
+    if let Some(ref sha) = base_sha {
+        req.base_ref = Some(sha.clone());
+    }
+
+    let custom_plan = body.plan.is_some();
     if let Some(plan) = body.plan {
         validate_edited_plan(&plan).map_err(|msg| fail(StatusCode::BAD_REQUEST, msg))?;
         req.plan = Some(plan);
@@ -423,13 +463,19 @@ pub(super) async fn fork_run(
         req.max_cost_usd = Some(cap);
     }
 
-    let decision = if body.yes.unwrap_or(false) { Decision::Approve } else { Decision::Continue };
-    app.start(&new_id, req.clone(), decision)?;
+    let effective_yes = body.yes.unwrap_or(req.mode == crate::RunMode::Agent && !custom_plan);
+    let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
     app.records().save_request(&new_id, &req)?;
     if let Some(note) = body.note.filter(|n| !n.trim().is_empty()) {
-        let _ = app.live.add_note(&new_id, "all", &note);
+        let context_prefix = match (&base_sha, body.from_turn) {
+            (Some(sha), Some(turn)) => format!("[Forked from run `{id}` turn {turn} at `{}`]\n\n", &sha[..sha.len().min(7)]),
+            (Some(sha), None) => format!("[Forked from run `{id}` at checkpoint `{}`]\n\n", &sha[..sha.len().min(7)]),
+            _ => format!("[Forked from run `{id}`]\n\n"),
+        };
+        let _ = app.live().add_note(&new_id, "master", &format!("{context_prefix}{note}"));
     }
-    accepted(json!({ "id": new_id, "forked_from": id }))
+    app.start(&new_id, req, decision)?;
+    accepted(json!({ "id": new_id, "forked_from": id, "base_ref": base_sha }))
 }
 
 /// `GET /api/runs/{id}/bundle` — secret-redacted portable `.tmrun.json` Flight Recorder bundle.

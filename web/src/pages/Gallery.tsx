@@ -3,11 +3,31 @@
 // A new run in the open project starts from inside it (/runs/new), not here. Nothing here scans the disk.
 
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
-import { Archive, ArchiveRestore, ArrowLeft, ArrowRight, ArrowUp, ChevronRight, CircleAlert, Paperclip, Pin, PinOff, Shield, X } from "lucide-react";
-import { api, callAt, type PermissionMode, type RunSummary } from "../api";
+import {
+  AlertTriangle,
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  ChevronRight,
+  CircleAlert,
+  Coins,
+  Link2,
+  Paperclip,
+  Pin,
+  PinOff,
+  Settings2,
+  Shield,
+  ShieldAlert,
+  X,
+} from "lucide-react";
+import { api, callAt, type DoctorReport, type PermissionMode, type RunSummary, type WorkspaceMode } from "../api";
 import { RoleDeck } from "../components/RoleDeck";
 import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
+import { SelectMenu } from "../components/SelectMenu";
 import { afterStart, problemWith, SEATS, seatChoice, toRequest, useChoice } from "../rolechoice";
 import { prefetchRun, useProviders, useSettings } from "../query";
 import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
@@ -22,11 +42,29 @@ import { dropOnRun } from "../App";
 import { consumeCloneRequest } from "../commands";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
 import { ModePicker, useRunMode } from "../components/ModePicker";
-import { ComputerAccessButton, GoalButton, PermissionPicker, type GoalChoice } from "../components/RunOptions";
+import {
+  AttachmentStrip,
+  ComputerAccessButton,
+  GoalButton,
+  PermissionPicker,
+  WorkspacePicker,
+  readStagedAttachments,
+  type GoalChoice,
+  type StagedAttachment,
+} from "../components/RunOptions";
+import { toast } from "../overlay";
 import { openProject } from "../openProject";
 import { Problem, useAction, useLoad } from "../ui";
 
 const FILLER = new Set(["a", "an", "the", "with", "and", "for", "of", "to", "in", "on", "my", "our", "that", "which", "where", "build", "make", "create", "me", "please", "simple", "small", "tiny", "new", "using", "it", "is", "has", "have"]);
+
+const BUDGET_PRESETS = [
+  { label: "Unlimited", value: "" },
+  { label: "$0.50", value: "0.5" },
+  { label: "$2", value: "2" },
+  { label: "$5", value: "5" },
+  { label: "$15", value: "15" },
+];
 
 /** A folder name from a project's description: its first few telling words. */
 export function folderName(prompt: string): string {
@@ -326,6 +364,17 @@ function ShowAll({
   );
 }
 
+function shortWorkspacePrefix(dir: string | null | undefined): string {
+  if (!dir) return "folder/";
+  const clean = dir.replace(/\/+$/, "");
+  const homeMatch = clean.match(/^\/(?:home|Users)\/[^/]+(\/.*)?$/);
+  const display = homeMatch ? `~${homeMatch[1] ?? ""}` : clean;
+  if (display.length <= 28) return `${display}/`;
+  const parts = display.split("/").filter(Boolean);
+  if (parts.length >= 2) return `…/${parts.slice(-2).join("/")}/`;
+  return `${display.slice(-24)}/`;
+}
+
 export function Gallery() {
   const { runs } = useRuns();
   const p = usePrefs();
@@ -342,6 +391,19 @@ export function Gallery() {
   const { choice, setSeat, missing, fresh } = useChoice(settings.data);
   const [remember, setRemember] = useState(false);
   const [rolesOpen, setRolesOpen] = useState(false);
+  const rolesPopRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!rolesOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !document.querySelector(".prov-pop, .select-pop")) {
+        setRolesOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [rolesOpen]);
   const max = settings.data?.machine?.max_parallel ?? null;
   const [pages, setPagesState] = useState<Pages | null>(() => prefs().parallel);
   const setPages = (v: Pages) => {
@@ -361,6 +423,9 @@ export function Gallery() {
   const [allOpen, setAllOpen] = useState(false);
   const [mode, setMode] = useState<"new" | "clone">("new");
   const [runMode, setRunMode] = useRunMode();
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("worktree");
+  const [holdBranch, setHoldBranch] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
   const [permission, setPermission] = useState<PermissionMode | null>(null);
   const [goal, setGoal] = useState<GoalChoice | null>(null);
   const [computerAccess, setComputerAccess] = useState<boolean>(() => Boolean(settings.data?.computer_use));
@@ -373,6 +438,50 @@ export function Gallery() {
   const [newName, setNewName] = useState("");
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneName, setCloneName] = useState("");
+  const [issueOpen, setIssueOpen] = useState(false);
+  const [issueUrl, setIssueUrl] = useState("");
+  const [importingIssue, setImportingIssue] = useState(false);
+  const [budgetCap, setBudgetCap] = useState("");
+  const [autoApprove, setAutoApprove] = useState(false);
+  const doctor = useLoad(api.doctor, []);
+  const doctorReport: DoctorReport | null = doctor.data ?? null;
+  const doctorTone = useMemo(() => {
+    if (!doctorReport) return "muted";
+    if (!doctorReport.ok) return "rose";
+    if (doctorReport.checks.some((c) => c.status === "warn")) return "amber";
+    return "emerald";
+  }, [doctorReport]);
+  const budgetOptions = useMemo(() => {
+    const base = BUDGET_PRESETS.map((b) => ({ value: b.value, label: b.label }));
+    if (budgetCap && !base.some((b) => b.value === budgetCap)) {
+      base.push({ value: budgetCap, label: `$${budgetCap}` });
+    }
+    return base;
+  }, [budgetCap]);
+  const importIssue = async () => {
+    const raw = issueUrl.trim();
+    if (!raw) return;
+    setImportingIssue(true);
+    try {
+      let res;
+      try {
+        res = await api.parseIssue(raw, true);
+      } catch {
+        res = await api.parseIssue(raw, false);
+      }
+      const nextPrompt =
+        res.prompt ??
+        `Resolve issue ${res.closing_link}\n\nAdd a regression test that reproduces the issue before verifying the fix.`;
+      composer.current?.setText(nextPrompt);
+      setIssueOpen(false);
+      setIssueUrl("");
+      toast("Issue imported", res.closing_link, 2500);
+    } catch (err) {
+      toast("Invalid issue URL", err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingIssue(false);
+    }
+  };
   const action = useAction();
   const cloneAction = useAction();
 
@@ -402,23 +511,33 @@ export function Gallery() {
     const prompt = messageText(m);
     void action.run("create", async () => {
       if (!prompt) throw new Error("Write what to build first.");
-      if (missing.length) {
-        setRolesOpen(true);
-        throw new Error(`Choose a provider for ${missing.map((x) => SEATS.find((y) => y.id === x)!.label.toLowerCase()).join(", ")}.`);
-      }
-      for (const seat of SEATS) {
-        const problem = problemWith(providerList, seatChoice(choice, seat.id));
-        if (problem) {
+      if (runMode === "agent") {
+        const wProblem = problemWith(providerList, workerPick);
+        if (!workerPick || wProblem) {
           setRolesOpen(true);
-          throw new Error(`${seat.label}: ${problem}`);
+          throw new Error(workerPick ? `Agent: ${wProblem}` : "Choose a provider for the agent.");
+        }
+      } else {
+        if (missing.length) {
+          setRolesOpen(true);
+          throw new Error(`Choose a provider for ${missing.map((x) => SEATS.find((y) => y.id === x)!.label.toLowerCase()).join(", ")}.`);
+        }
+        for (const seat of SEATS) {
+          const problem = problemWith(providerList, seatChoice(choice, seat.id));
+          if (problem) {
+            setRolesOpen(true);
+            throw new Error(`${seat.label}: ${problem}`);
+          }
+        }
+        if (pages == null) {
+          setRolesOpen(true);
+          throw new Error("Choose how many pages to run at once.");
         }
       }
-      if (pages == null) {
-        setRolesOpen(true);
-        throw new Error("Choose how many pages to run at once.");
-      }
       const { roles, models: chosen } = toRequest(choice);
-      const parallel = resolvePages(pages, max ?? 32);
+      const parallel = runMode === "agent" ? 1 : resolvePages(pages!, max ?? 32);
+      const parsedCap = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
+      const max_cost_usd = parsedCap && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : undefined;
       // The folder is named for the description unless a name was given; a taken name gets a number.
       const typed = newName.trim();
       const base = typed || folderName(prompt);
@@ -426,7 +545,23 @@ export function Gallery() {
       for (let n = 1; n <= 6 && !created; n++) {
         const name = n === 1 ? base : `${base}-${n}`;
         try {
-          created = await api.createProject({ name, prompt, roles, models: chosen, parallel, mode: runMode, permission_mode: permission ?? undefined, goal: goal?.condition, goal_max_turns: goal?.maxTurns, computer_use: computerAccess });
+          created = await api.createProject({
+            name,
+            prompt,
+            roles,
+            models: chosen,
+            parallel,
+            yes: runMode === "agent" ? true : autoApprove,
+            max_cost_usd,
+            mode: runMode,
+            permission_mode: permission ?? undefined,
+            goal: goal?.condition,
+            goal_max_turns: goal?.maxTurns,
+            computer_use: computerAccess,
+            workspace: workspaceMode,
+            hold: workspaceMode === "worktree" ? holdBranch : false,
+            attachments: stagedFiles.map((f) => ({ name: f.name, mime: f.mime, data_base64: f.data_base64 })),
+          });
         } catch (err) {
           const taken = err instanceof Error && /already exists/.test(err.message);
           if (!taken || typed) throw err;
@@ -434,6 +569,7 @@ export function Gallery() {
       }
       if (!created) throw new Error(`Folders named ${base} already exist. Give the project a name.`);
       if (!created.id) throw new Error("The project was created, but the first run did not start.");
+      setStagedFiles([]);
       void afterStart(choice, settings.data, true);
       runStarted(created.id);
       composer.current?.clear();
@@ -456,33 +592,43 @@ export function Gallery() {
   return (
     <div className="page wide gallery-page">
       <div className="home-above">
-        <div className="home-mode" role="tablist" aria-label="Choose workspace action">
-          <button
-            type="button"
-            role="tab"
-            data-testid="project-mode-new"
-            className={mode === "new" ? "on" : ""}
-            aria-selected={mode === "new"}
-            onClick={() => setMode("new")}
-          >
-            New project
-          </button>
-          <button
-            type="button"
-            role="tab"
-            data-testid="project-mode-clone"
-            className={mode === "clone" ? "on" : ""}
-            aria-selected={mode === "clone"}
-            onClick={() => setMode("clone")}
-          >
-            Clone
-          </button>
-          {project && (
-            <Link to="/runs/new" className="home-mode-link" data-testid="project-mode-this" title={`Start a run inside ${name}`}>
-              New run in {name}
-              <ChevronRight size={12} aria-hidden />
-            </Link>
-          )}
+        <div className="home-mode-bar">
+          <div className="home-mode" role="tablist" aria-label="Choose workspace action">
+            <button
+              type="button"
+              role="tab"
+              data-testid="project-mode-new"
+              className={mode === "new" ? "on" : ""}
+              aria-selected={mode === "new"}
+              onClick={() => setMode("new")}
+            >
+              New project
+            </button>
+            <button
+              type="button"
+              role="tab"
+              data-testid="project-mode-clone"
+              className={mode === "clone" ? "on" : ""}
+              aria-selected={mode === "clone"}
+              onClick={() => setMode("clone")}
+            >
+              Clone
+            </button>
+            {project && (
+              <>
+                <span className="home-mode-sep" aria-hidden />
+                <Link
+                  to="/runs/new"
+                  className="home-mode-link"
+                  data-testid="project-mode-this"
+                  title={`Start a run inside ${name}`}
+                >
+                  New run in {name}
+                  <ChevronRight size={12} aria-hidden />
+                </Link>
+              </>
+            )}
+          </div>
         </div>
         <h1 data-testid="home-heading">
           {mode === "clone" ? "Clone a repository" : "Start a new project"}
@@ -535,35 +681,60 @@ export function Gallery() {
                     className="sr-only"
                     aria-hidden
                     tabIndex={-1}
-                    onChange={(e) => {
-                      if (e.target.files?.length) void composer.current?.addFiles(e.target.files);
+                    onChange={async (e) => {
+                      const next = await readStagedAttachments(e.target.files, (title, detail) => toast(title, detail));
+                      if (next.length > 0) setStagedFiles((prev) => [...prev, ...next]);
                       e.target.value = "";
                     }}
                   />
                   <ModePicker value={runMode} onChange={setRunMode} />
                   <span className="composer-pill-sep" aria-hidden />
-                  <ProviderPicker
-                    label="Quick master model"
-                    variant="pill"
-                    prefix="Master"
+                  {runMode === "agent" ? (
+                    <ProviderPicker
+                      label="Direct agent provider"
+                      variant="pill"
+                      prefix="Agent"
+                      side="bottom"
+                      providers={providerList}
+                      loading={providers.isLoading}
+                      value={workerPick}
+                      onChange={(pick) => setSeat("worker", pick)}
+                      onMoreRoles={() => setRolesOpen((v) => !v)}
+                      testId="gallery-agent-picker"
+                    />
+                  ) : (
+                    <>
+                      <ProviderPicker
+                        label="Quick master model"
+                        variant="pill"
+                        prefix="Master"
+                        side="bottom"
+                        providers={providerList}
+                        loading={providers.isLoading}
+                        value={masterPick}
+                        onChange={(pick) => setSeat("master", pick)}
+                        onMoreRoles={() => setRolesOpen((v) => !v)}
+                        testId="gallery-master-picker"
+                      />
+                      <WorkersPicker
+                        providers={providerList}
+                        loading={providers.isLoading}
+                        value={workerPick}
+                        onChange={(pick) => setSeat("worker", pick)}
+                        pages={pages}
+                        onPages={setPages}
+                        max={max}
+                        side="bottom"
+                        onMoreRoles={() => setRolesOpen((v) => !v)}
+                      />
+                    </>
+                  )}
+                  <WorkspacePicker
+                    value={workspaceMode}
+                    onChange={setWorkspaceMode}
+                    hold={holdBranch}
+                    onHold={setHoldBranch}
                     side="bottom"
-                    providers={providerList}
-                    loading={providers.isLoading}
-                    value={masterPick}
-                    onChange={(pick) => setSeat("master", pick)}
-                    onMoreRoles={() => setRolesOpen((v) => !v)}
-                    testId="gallery-master-picker"
-                  />
-                  <WorkersPicker
-                    providers={providerList}
-                    loading={providers.isLoading}
-                    value={workerPick}
-                    onChange={(pick) => setSeat("worker", pick)}
-                    pages={pages}
-                    onPages={setPages}
-                    max={max}
-                    side="bottom"
-                    onMoreRoles={() => setRolesOpen((v) => !v)}
                   />
                   <ComputerAccessButton
                     value={computerAccess}
@@ -587,6 +758,17 @@ export function Gallery() {
                   </button>
                   <button
                     type="button"
+                    className={`comp-icon-btn ${issueOpen ? "is-active" : ""}`}
+                    data-testid="gallery-issue-btn"
+                    aria-label="Import issue URL"
+                    title="Import a GitHub or GitLab issue URL"
+                    aria-expanded={issueOpen}
+                    onClick={() => setIssueOpen((v) => !v)}
+                  >
+                    <Link2 size={14} />
+                  </button>
+                  <button
+                    type="button"
                     className="send-btn"
                     aria-label="Create the project"
                     disabled={action.busy !== null}
@@ -598,11 +780,40 @@ export function Gallery() {
               </div>
           }
         />
+        <AttachmentStrip
+          files={stagedFiles}
+          onRemove={(idx) => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))}
+          testId="gallery-staged-attachments"
+        />
+        {issueOpen && (
+          <form
+            className="ask-issue-bar"
+            data-testid="gallery-issue-bar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void importIssue();
+            }}
+          >
+            <input
+              className="grow mono"
+              placeholder="Paste GitHub or GitLab issue URL (e.g. https://github.com/org/repo/issues/42)"
+              value={issueUrl}
+              onChange={(e) => setIssueUrl(e.target.value)}
+              autoFocus
+            />
+            <button type="submit" className="small primary" disabled={importingIssue || !issueUrl.trim()}>
+              {importingIssue ? "Importing…" : "Import"}
+            </button>
+            <button type="button" className="icon" onClick={() => setIssueOpen(false)} aria-label="Close issue import">
+              <X size={14} />
+            </button>
+          </form>
+        )}
         {mode === "new" && (
           <div className="home-meta">
             <label className="home-meta-left home-inline-folder">
-              <span className="mono muted" title={workspace ?? undefined} data-testid="new-project-folder">
-                {workspace ? `${workspace}/` : "folder/"}
+              <span className="mono muted home-folder-prefix" title={workspace ?? undefined} data-testid="new-project-folder">
+                {shortWorkspacePrefix(workspace)}
                 {newName.trim() ? <span className="sr-only">{newName.trim()}</span> : null}
               </span>
               <input
@@ -616,48 +827,114 @@ export function Gallery() {
                 autoComplete="off"
               />
             </label>
-            <span className="home-meta-access">
-              <Shield size={11} aria-hidden />
-              {access}
-            </span>
+            <div className="home-meta-right">
+              <button
+                type="button"
+                className={`home-options-btn ${rolesOpen ? "on" : ""}`}
+                data-testid="gallery-options-btn"
+                aria-expanded={rolesOpen}
+                onClick={() => setRolesOpen((v) => !v)}
+              >
+                <Settings2 size={11} aria-hidden />
+                <span>
+                  Options
+                  {budgetCap ? ` · $${budgetCap}` : ""}
+                  {autoApprove && runMode !== "agent" ? " · Auto" : ""}
+                </span>
+              </button>
+              <span className="home-meta-access">
+                <Shield size={11} aria-hidden />
+                {access}
+              </span>
+            </div>
           </div>
         )}
         <Problem error={action.error} />
-        {mode === "new" && !firstRun && !rolesOpen && (missing.length > 0 || pages == null) && (
+        {mode === "new" &&
+          !firstRun &&
+          !rolesOpen &&
+          (runMode === "agent" ? missing.includes("worker") : missing.length > 0 || pages == null) && (
           <p className="home-choose">
             <button type="button" className="link" onClick={() => setRolesOpen(true)}>
               {missing.length ? "Choose providers" : "Choose pages at once"}
             </button>
-            {missing.length > 0 && pages == null ? " and how many pages to run at once." : missing.length > 0 ? " for each role, then you only do this once." : "."}
+            {runMode !== "agent" && missing.length > 0 && pages == null
+              ? " and how many pages to run at once."
+              : missing.length > 0
+                ? " for each role, then you only do this once."
+                : "."}
           </p>
         )}
       </div>
       <div className="home-below">
         {firstRun && <ProviderSetup providers={providerList} checking={providers.isFetching} />}
-        <div className={`options-slide ${rolesOpen ? "open" : ""}`} aria-hidden={!rolesOpen}>
-          <div className="options-slide-inner">
-            {rolesOpen && (
-              <div className="home-roles">
-                <div className="row between">
-                  <strong className="small">All roles and pages</strong>
-                  <button type="button" className="icon" aria-label="Close roles" onClick={() => setRolesOpen(false)}>
-                    <X size={14} />
-                  </button>
-                </div>
-                <RoleDeck
-                  choice={choice}
-                  providers={providerList}
-                  loading={providers.isLoading}
-                  onSeat={setSeat}
-                  remember={remember}
-                  onRemember={setRemember}
-                  fresh={fresh}
-                  missing={missing}
-                />
-                <PagesPicker value={pages} onChange={setPages} max={max} />
+        <div className="roles-pop-anchor">
+          {rolesOpen && (
+            <div ref={rolesPopRef} className="home-roles ask-advanced roles-popup" role="dialog" aria-label="Roles and pages">
+              <div className="row between">
+                <h2 className="section-title">Roles and pages</h2>
+                <button type="button" className="icon" aria-label="Close roles" onClick={() => setRolesOpen(false)}>
+                  <X size={14} />
+                </button>
               </div>
-            )}
-          </div>
+              <RoleDeck
+                choice={choice}
+                providers={providerList}
+                loading={providers.isLoading}
+                onSeat={setSeat}
+                remember={remember}
+                onRemember={setRemember}
+                fresh={fresh}
+                missing={missing}
+              />
+              <PagesPicker value={pages} onChange={setPages} max={max} />
+              <div className="home-run-extras">
+                <SelectMenu
+                  ariaLabel="Run budget cap"
+                  title="Maximum USD spend cap for this run"
+                  variant="pill"
+                  side="top"
+                  icon={<Coins size={12} />}
+                  prefix="Cap: "
+                  value={budgetCap}
+                  options={budgetOptions}
+                  onChange={setBudgetCap}
+                  testId="gallery-budget-select"
+                />
+                {runMode !== "agent" && (
+                  <label
+                    className={`auto-approve-switch ${autoApprove ? "on" : ""}`}
+                    title="Build without asking me to approve the plan"
+                  >
+                    <input
+                      type="checkbox"
+                      className="auto-approve-input"
+                      data-testid="gallery-auto-approve"
+                      aria-label="Auto-approve plan"
+                      checked={autoApprove}
+                      onChange={(e) => setAutoApprove(e.target.checked)}
+                    />
+                    <span className="auto-approve-track" aria-hidden>
+                      <span className="auto-approve-thumb" />
+                    </span>
+                    <span className="auto-approve-label">Auto-approve plan</span>
+                  </label>
+                )}
+                {doctorReport && (
+                  <span className={`home-doctor-status tone-${doctorTone}`} data-testid="gallery-doctor-status">
+                    {doctorTone === "emerald" ? (
+                      <CheckCircle2 size={12} aria-hidden />
+                    ) : doctorTone === "rose" ? (
+                      <ShieldAlert size={12} aria-hidden />
+                    ) : (
+                      <AlertTriangle size={12} aria-hidden />
+                    )}
+                    <span>{doctorReport.summary}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       {needsRuns.length > 0 && (
         <section className="home-needs-rail" aria-label="Needs you" data-testid="home-needs-rail">

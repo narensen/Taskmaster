@@ -64,9 +64,9 @@ export function Routines() {
           <button
             type="button"
             className="ghost small"
-            onClick={() => navigate("/computer")}
+            onClick={() => navigate("/bots")}
           >
-            Back to Computer
+            Back to Bots
           </button>
         </div>
       </div>

@@ -1616,6 +1616,8 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
         hold: false,
         race: None,
         computer_use: None,
+        workspace: None,
+        base_ref: None,
     };
     records.save_request(&run_id, &request)?;
 

@@ -1275,23 +1275,25 @@ async fn collect_snapshot(
         }
     }
 
-    // Pending approvals
-    for apr in app.live.approvals.list(None) {
-        let aid = apr["id"].as_str().unwrap_or_default();
-        if aid.is_empty() {
-            continue;
-        }
-        let iid = format!("approval:{aid}");
-        if seen_interactions.insert(iid.clone()) {
-            interactions.push(json!({
-                "machine_id": cfg.machine_id,
-                "interaction_id": iid,
-                "kind": "approval",
-                "title": format!("Approve tool · {}", apr["tool"].as_str().unwrap_or("action")),
-                "message": apr["reason"].as_str().unwrap_or("Approval requested"),
-                "source_id": aid,
-                "payload_json": apr,
-            }));
+    // Pending approvals across all concurrently active projects
+    for ctx in app.all_ctxs() {
+        for apr in ctx.live.approvals.list(None) {
+            let aid = apr["id"].as_str().unwrap_or_default();
+            if aid.is_empty() {
+                continue;
+            }
+            let iid = format!("approval:{aid}");
+            if seen_interactions.insert(iid.clone()) {
+                interactions.push(json!({
+                    "machine_id": cfg.machine_id,
+                    "interaction_id": iid,
+                    "kind": "approval",
+                    "title": format!("Approve tool · {}", apr["tool"].as_str().unwrap_or("action")),
+                    "message": apr["reason"].as_str().unwrap_or("Approval requested"),
+                    "source_id": aid,
+                    "payload_json": apr,
+                }));
+            }
         }
     }
 
@@ -1646,7 +1648,7 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
                 let bid = raw_id.strip_prefix("broker:").unwrap_or(raw_id).to_string();
                 let body: crate::api::ops::InteractionReplyBody =
                     serde_json::from_value(json!({ "value": value })).map_err(|e| format!("{e}"))?;
-                body_of(crate::api::ops::respond_interaction(UrlPath(bid), Json(body)).await).await
+                body_of(crate::api::ops::respond_interaction(State(app.clone()), UrlPath(bid), Json(body)).await).await
             }
         }
         "computer.toggle" => {
@@ -1745,7 +1747,16 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
                 .to_string();
             body_of(crate::api::desk::promote_note(State(app.clone()), UrlPath((run_id, note_id))).await).await
         }
-        "swarm.post" => {
+        "swarm.status" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::desk::get_swarm(State(app.clone()), UrlPath(run_id)).await).await
+        }
+        "swarm.post" | "swarm.action" => {
             let run_id = payload["run_id"]
                 .as_str()
                 .map(str::trim)
@@ -1755,6 +1766,152 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
             let body: crate::api::desk::SwarmActionBody = serde_json::from_value(payload.clone())
                 .map_err(|e| format!("invalid swarm.post payload: {e}"))?;
             body_of(crate::api::desk::post_swarm(State(app.clone()), UrlPath(run_id), Json(body)).await).await
+        }
+        "project.list" => body_of(crate::api::list_projects(State(app.clone())).await).await,
+        "project.open" => {
+            let body: crate::api::OpenProject = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid project.open payload: {e}"))?;
+            let res = body_of(crate::api::open_project(State(app.clone()), Json(body)).await).await?;
+            app.supabase.wake_sync();
+            Ok(res)
+        }
+        "files.tree" => body_of(crate::api::desk::files(State(app.clone())).await).await,
+        "files.read" => {
+            let path = payload["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("path is required")?
+                .to_string();
+            let mut query = std::collections::HashMap::new();
+            query.insert("path".to_string(), path);
+            if let Some(run_id) = payload.get("run_id").or_else(|| payload.get("run")).and_then(Value::as_str)
+                && !run_id.trim().is_empty()
+            {
+                query.insert("run".to_string(), run_id.trim().to_string());
+            }
+            body_of(crate::api::desk::file(State(app.clone()), Query(query)).await).await
+        }
+        "run.diff" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let mut query = std::collections::HashMap::new();
+            for key in ["scope", "page", "file"] {
+                if let Some(val) = payload.get(key).and_then(Value::as_str)
+                    && !val.trim().is_empty()
+                {
+                    query.insert(key.to_string(), val.trim().to_string());
+                }
+            }
+            body_of(crate::api::desk::diff(State(app.clone()), UrlPath(run_id), Query(query)).await).await
+        }
+        "run.diff_stats" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::desk::diff_stats(State(app.clone()), UrlPath(run_id)).await).await
+        }
+        "run.pr" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let body: crate::api::desk::OpenPrBody =
+                serde_json::from_value(payload.clone()).unwrap_or_default();
+            body_of(crate::api::desk::open_pr(State(app.clone()), UrlPath(run_id), Some(Json(body))).await).await
+        }
+        "run.pr_status" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let mut query = std::collections::HashMap::new();
+            if let Some(pr) = payload.get("pr").and_then(Value::as_str)
+                && !pr.trim().is_empty()
+            {
+                query.insert("pr".to_string(), pr.trim().to_string());
+            }
+            body_of(crate::api::ops::pr_status(State(app.clone()), UrlPath(run_id), Query(query)).await).await
+        }
+        "run.undo" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::undo_run(State(app.clone()), UrlPath(run_id)).await).await
+        }
+        "run.rewind" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let body: crate::api::RewindBody = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid run.rewind payload: {e}"))?;
+            body_of(crate::api::rewind_run(State(app.clone()), UrlPath(run_id), Json(body)).await).await
+        }
+        "run.fork" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let body: crate::api::studio::ForkRunBody = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid run.fork payload: {e}"))?;
+            body_of(crate::api::studio::fork_run(State(app.clone()), UrlPath(run_id), Json(body)).await).await
+        }
+        "run.switch_roles" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            let body: crate::api::switch::SwitchBody = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid run.switch_roles payload: {e}"))?;
+            body_of(crate::api::switch::switch_roles(State(app.clone()), UrlPath(run_id), Json(body)).await).await
+        }
+        "preview.status" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::desk::preview(State(app.clone()), UrlPath(run_id)).await).await
+        }
+        "preview.start" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::desk::start_preview(State(app.clone()), UrlPath(run_id)).await).await
+        }
+        "preview.stop" => {
+            let run_id = payload["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("run_id is required")?
+                .to_string();
+            body_of(crate::api::desk::stop_preview(State(app.clone()), UrlPath(run_id)).await).await
         }
         "bot.upsert" => {
             let up: crate::bots::BotUpsert = serde_json::from_value(payload.clone())

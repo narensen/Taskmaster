@@ -8,8 +8,16 @@ import { KnownPath, openPathMenu, resolvedPath } from "../paths";
 import { toast } from "../overlay";
 import { prefs, setPrefs, usePrefs } from "../prefs";
 import { globMatch } from "./model";
-import { useReviewComments } from "./reviewDrafts";
+import { useReviewComments, type ReviewComment } from "./reviewDrafts";
 import { SelectMenu } from "../components/SelectMenu";
+import {
+  DiffCodeText,
+  DiffStyleToggle,
+  buildSplitRows,
+  computeIntralineMap,
+  useDiffTokens,
+  type DiffStyle,
+} from "../components/CodeDiff";
 
 export type Scope = "attempt" | "page" | "run";
 
@@ -90,16 +98,6 @@ export function parseDiff(text: string): FileDiff[] {
   }
   close();
   return files;
-}
-
-function Highlighted({ text, find }: { text: string; find: string }) {
-  if (!find) return <>{text || " "}</>;
-  const parts = text.split(new RegExp(`(${find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi"));
-  return (
-    <>
-      {parts.map((p, i) => (i % 2 ? <mark key={i}>{p}</mark> : p))}
-    </>
-  );
 }
 
 const AUTO_COLLAPSE_FILE_LINES = 300;
@@ -275,6 +273,7 @@ export function DiffTab({
           }}
         />
         {find && <span className="muted small">{hits ? `${(hit % hits) + 1}/${hits}` : "0/0"}</span>}
+        <DiffStyleToggle value={p.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
         {drafts.length > 0 && (
           <button
             type="button"
@@ -345,123 +344,303 @@ export function DiffTab({
                 </label>
               </header>
               {!collapsed && (
-                <table className="diff-lines">
-                  <tbody>
-                    {visibleLines.map((l, i) => {
-                      const target = l.new ?? l.old ?? 0;
-                      const canComment = l.kind === "add" || l.kind === "ctx";
-                      const open = comment && comment.file === f.path && comment.line === target && canComment;
-                      const pinned = comments.filter((q) => q.file === f.path && q.line === target);
-                      return (
-                        <FragmentRow key={i}>
-                          <tr className={`dl ${l.kind}`}>
-                            {l.kind === "hunk" ? (
-                              <td colSpan={3} className="hunk">
-                                {l.text}
-                              </td>
-                            ) : (
-                              <>
-                                <td
-                                  className={`gutter ${canComment ? "commentable" : ""}`}
-                                  title={canComment ? "Comment on this line" : undefined}
-                                  onClick={() => canComment && setComment({ file: f.path, line: target, text: "" })}
-                                >
-                                  {l.old ?? ""}
-                                </td>
-                                <td
-                                  className={`gutter ${canComment ? "commentable" : ""}`}
-                                  onClick={() => canComment && setComment({ file: f.path, line: target, text: "" })}
-                                >
-                                  {l.new ?? ""}
-                                </td>
-                                <td className="code-cell">
-                                  <span className="sign">{l.kind === "add" ? "+" : l.kind === "del" ? "−" : " "}</span>
-                                  <Highlighted text={l.text} find={find} />
-                                </td>
-                              </>
-                            )}
-                          </tr>
-                          {pinned.map((q) => (
-                            <tr key={q.id} className={`dl queued review-pin is-${q.status}`}>
-                              <td colSpan={3}>
-                                <div className="draft small row between gap">
-                                  <span>
-                                    <strong className="mono">{q.status}</strong> → <span className="mono">{q.owner}</span>: {q.text}
-                                  </span>
-                                  <span className="row gap">
-                                    {q.status === "draft" ? (
-                                      <button type="button" className="ghost small" onClick={() => removeComment(q.id)}>
-                                        Remove
-                                      </button>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        className="ghost small"
-                                        data-testid="resolve-review-comment"
-                                        onClick={() => toggleResolve(q.id)}
-                                      >
-                                        {q.status === "resolved" ? "Reopen" : "Resolve"}
-                                      </button>
-                                    )}
-                                  </span>
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
-                          {open && (
-                            <tr className="dl commenting">
-                              <td colSpan={3}>
-                                <div className="comment-box">
-                                  <textarea
-                                    autoFocus
-                                    rows={2}
-                                    placeholder={`Draft comment for ${ownerTarget(f.path)}, about line ${target}`}
-                                    value={comment.text}
-                                    onChange={(e) => setComment({ ...comment, text: e.target.value })}
-                                    onKeyDown={(e) => {
-                                      if (e.key === "Enter" && !e.shiftKey) {
-                                        e.preventDefault();
-                                        submit();
-                                      }
-                                      if (e.key === "Escape") setComment(null);
-                                    }}
-                                  />
-                                  <div className="row gap">
-                                    <button className="primary small" onClick={submit}>
-                                      Add draft
-                                    </button>
-                                    <button className="ghost small" onClick={() => setComment(null)}>
-                                      Cancel
-                                    </button>
-                                  </div>
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </FragmentRow>
-                      );
-                    })}
-                    {!showFull && (
-                      <tr className="dl diff-more-row">
-                        <td colSpan={3}>
-                          <button
-                            type="button"
-                            className="link small diff-more-btn"
-                            onClick={() => setFullFiles((m) => ({ ...m, [f.path]: true }))}
-                          >
-                            Show all {f.lines.length} lines ({f.lines.length - visibleLines.length} more)
-                          </button>
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+                <DiffFileLines
+                  file={f}
+                  visibleLines={visibleLines}
+                  showFull={showFull}
+                  diffStyle={p.diffStyle}
+                  find={find}
+                  comment={comment}
+                  comments={comments}
+                  ownerTarget={ownerTarget}
+                  setComment={setComment}
+                  submit={submit}
+                  removeComment={removeComment}
+                  toggleResolve={toggleResolve}
+                  onShowAll={() => setFullFiles((m) => ({ ...m, [f.path]: true }))}
+                />
               )}
             </section>
           );
         })}
       </div>
     </div>
+  );
+}
+
+function DiffFileLines({
+  file: f,
+  visibleLines,
+  showFull,
+  diffStyle,
+  find,
+  comment,
+  comments,
+  ownerTarget,
+  setComment,
+  submit,
+  removeComment,
+  toggleResolve,
+  onShowAll,
+}: {
+  file: FileDiff;
+  visibleLines: Line[];
+  showFull: boolean;
+  diffStyle: DiffStyle;
+  find: string;
+  comment: { file: string; line: number; text: string } | null;
+  comments: ReviewComment[];
+  ownerTarget: (path: string) => string;
+  setComment: (next: { file: string; line: number; text: string } | null) => void;
+  submit: () => void;
+  removeComment: (id: string) => void;
+  toggleResolve: (id: string) => void;
+  onShowAll: () => void;
+}) {
+  const tokens = useDiffTokens(f.path, visibleLines);
+  const intra = useMemo(() => computeIntralineMap(visibleLines), [visibleLines]);
+  const splitRows = useMemo(() => (diffStyle === "split" ? buildSplitRows(visibleLines) : []), [visibleLines, diffStyle]);
+
+  if (diffStyle === "split") {
+    return (
+      <table className="diff-split-table" data-diff-style="split">
+        <tbody>
+          {splitRows.map((row, idx) => {
+            if (row.kind === "hunk") {
+              return (
+                <tr key={idx} className="dl hunk">
+                  <td colSpan={4} className="hunk">
+                    {row.hunkText}
+                  </td>
+                </tr>
+              );
+            }
+            const target = row.right?.new ?? row.left?.old ?? 0;
+            const canComment = !!row.right && (row.right.kind === "add" || row.right.kind === "ctx");
+            const open = comment && comment.file === f.path && comment.line === target && canComment;
+            const pinned = canComment ? comments.filter((q) => q.file === f.path && q.line === target) : [];
+            return (
+              <FragmentRow key={idx}>
+                <tr className="dl-split-row">
+                  <td className={`gutter ${row.left ? row.left.kind : "empty"}`}>{row.left?.old ?? ""}</td>
+                  <td className={`code-cell split-half ${row.left ? row.left.kind : "empty"}`}>
+                    {row.left && (
+                      <>
+                        <span className="sign">{row.left.kind === "del" ? "−" : " "}</span>
+                        <DiffCodeText
+                          text={row.left.text}
+                          tokens={row.leftIdx !== undefined ? tokens?.get(row.leftIdx) : null}
+                          intra={row.leftIdx !== undefined ? intra.get(row.leftIdx) : null}
+                          kind={row.left.kind === "hunk" ? "ctx" : row.left.kind}
+                          find={find}
+                        />
+                      </>
+                    )}
+                  </td>
+                  <td
+                    className={`gutter split-mid ${row.right ? row.right.kind : "empty"} ${canComment ? "commentable" : ""}`}
+                    title={canComment ? "Comment on this line" : undefined}
+                    onClick={() => canComment && setComment({ file: f.path, line: target, text: "" })}
+                  >
+                    {row.right?.new ?? ""}
+                  </td>
+                  <td className={`code-cell split-half ${row.right ? row.right.kind : "empty"}`}>
+                    {row.right && (
+                      <>
+                        <span className="sign">{row.right.kind === "add" ? "+" : " "}</span>
+                        <DiffCodeText
+                          text={row.right.text}
+                          tokens={row.rightIdx !== undefined ? tokens?.get(row.rightIdx) : null}
+                          intra={row.rightIdx !== undefined ? intra.get(row.rightIdx) : null}
+                          kind={row.right.kind === "hunk" ? "ctx" : row.right.kind}
+                          find={find}
+                        />
+                      </>
+                    )}
+                  </td>
+                </tr>
+                {pinned.map((q) => (
+                  <tr key={q.id} className={`dl queued review-pin is-${q.status}`}>
+                    <td colSpan={4}>
+                      <div className="draft small row between gap">
+                        <span>
+                          <strong className="mono">{q.status}</strong> → <span className="mono">{q.owner}</span>: {q.text}
+                        </span>
+                        <span className="row gap">
+                          {q.status === "draft" ? (
+                            <button type="button" className="ghost small" onClick={() => removeComment(q.id)}>
+                              Remove
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="ghost small"
+                              data-testid="resolve-review-comment"
+                              onClick={() => toggleResolve(q.id)}
+                            >
+                              {q.status === "resolved" ? "Reopen" : "Resolve"}
+                            </button>
+                          )}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {open && (
+                  <tr className="dl commenting">
+                    <td colSpan={4}>
+                      <div className="comment-box">
+                        <textarea
+                          autoFocus
+                          rows={2}
+                          placeholder={`Draft comment for ${ownerTarget(f.path)}, about line ${target}`}
+                          value={comment.text}
+                          onChange={(e) => setComment({ ...comment, text: e.target.value })}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              submit();
+                            }
+                            if (e.key === "Escape") setComment(null);
+                          }}
+                        />
+                        <div className="row gap">
+                          <button className="primary small" onClick={submit}>
+                            Add draft
+                          </button>
+                          <button className="ghost small" onClick={() => setComment(null)}>
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                )}
+              </FragmentRow>
+            );
+          })}
+          {!showFull && (
+            <tr className="dl diff-more-row">
+              <td colSpan={4}>
+                <button type="button" className="link small diff-more-btn" onClick={onShowAll}>
+                  Show all {f.lines.length} lines ({f.lines.length - visibleLines.length} more)
+                </button>
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    );
+  }
+
+  return (
+    <table className="diff-lines" data-diff-style="unified">
+      <tbody>
+        {visibleLines.map((l, i) => {
+          const target = l.new ?? l.old ?? 0;
+          const canComment = l.kind === "add" || l.kind === "ctx";
+          const open = comment && comment.file === f.path && comment.line === target && canComment;
+          const pinned = comments.filter((q) => q.file === f.path && q.line === target);
+          return (
+            <FragmentRow key={i}>
+              <tr className={`dl ${l.kind}`}>
+                {l.kind === "hunk" ? (
+                  <td colSpan={3} className="hunk">
+                    {l.text}
+                  </td>
+                ) : (
+                  <>
+                    <td
+                      className={`gutter ${canComment ? "commentable" : ""}`}
+                      title={canComment ? "Comment on this line" : undefined}
+                      onClick={() => canComment && setComment({ file: f.path, line: target, text: "" })}
+                    >
+                      {l.old ?? ""}
+                    </td>
+                    <td
+                      className={`gutter ${canComment ? "commentable" : ""}`}
+                      onClick={() => canComment && setComment({ file: f.path, line: target, text: "" })}
+                    >
+                      {l.new ?? ""}
+                    </td>
+                    <td className="code-cell">
+                      <span className="sign">{l.kind === "add" ? "+" : l.kind === "del" ? "−" : " "}</span>
+                      <DiffCodeText text={l.text} tokens={tokens?.get(i)} intra={intra.get(i)} kind={l.kind} find={find} />
+                    </td>
+                  </>
+                )}
+              </tr>
+              {pinned.map((q) => (
+                <tr key={q.id} className={`dl queued review-pin is-${q.status}`}>
+                  <td colSpan={3}>
+                    <div className="draft small row between gap">
+                      <span>
+                        <strong className="mono">{q.status}</strong> → <span className="mono">{q.owner}</span>: {q.text}
+                      </span>
+                      <span className="row gap">
+                        {q.status === "draft" ? (
+                          <button type="button" className="ghost small" onClick={() => removeComment(q.id)}>
+                            Remove
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            data-testid="resolve-review-comment"
+                            onClick={() => toggleResolve(q.id)}
+                          >
+                            {q.status === "resolved" ? "Reopen" : "Resolve"}
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+              {open && (
+                <tr className="dl commenting">
+                  <td colSpan={3}>
+                    <div className="comment-box">
+                      <textarea
+                        autoFocus
+                        rows={2}
+                        placeholder={`Draft comment for ${ownerTarget(f.path)}, about line ${target}`}
+                        value={comment.text}
+                        onChange={(e) => setComment({ ...comment, text: e.target.value })}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            submit();
+                          }
+                          if (e.key === "Escape") setComment(null);
+                        }}
+                      />
+                      <div className="row gap">
+                        <button className="primary small" onClick={submit}>
+                          Add draft
+                        </button>
+                        <button className="ghost small" onClick={() => setComment(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              )}
+            </FragmentRow>
+          );
+        })}
+        {!showFull && (
+          <tr className="dl diff-more-row">
+            <td colSpan={3}>
+              <button type="button" className="link small diff-more-btn" onClick={onShowAll}>
+                Show all {f.lines.length} lines ({f.lines.length - visibleLines.length} more)
+              </button>
+            </td>
+          </tr>
+        )}
+      </tbody>
+    </table>
   );
 }
 

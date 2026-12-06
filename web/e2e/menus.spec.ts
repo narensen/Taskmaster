@@ -88,14 +88,21 @@ test("composer model pills align horizontally, hold steady height, and resist di
 
   await openFixture("/runs/new");
   const master = page.getByTestId("master-model-picker");
-  await expect(master).toBeVisible();
+  await expect(master.locator(".prov-pill-name")).toBeVisible();
 
-  const prefixBox = await master.locator(".prov-pill-prefix").boundingBox();
-  const nameBox = await master.locator(".prov-pill-name").boundingBox();
-  expect(prefixBox).not.toBeNull();
-  expect(nameBox).not.toBeNull();
-  expect(Math.abs(prefixBox!.y - nameBox!.y)).toBeLessThan(2);
-  expect(nameBox!.x - (prefixBox!.x + prefixBox!.width)).toBeGreaterThanOrEqual(3);
+  const boxes = await master.evaluate((el) => {
+    const p = el.querySelector(".prov-pill-prefix")?.getBoundingClientRect();
+    const n = el.querySelector(".prov-pill-name")?.getBoundingClientRect();
+    return p && n
+      ? {
+          prefix: { x: p.x, y: p.y, width: p.width, height: p.height },
+          name: { x: n.x, y: n.y, width: n.width, height: n.height },
+        }
+      : null;
+  });
+  expect(boxes).not.toBeNull();
+  expect(Math.abs(boxes!.prefix.y - boxes!.name.y)).toBeLessThan(2);
+  expect(boxes!.name.x - (boxes!.prefix.x + boxes!.prefix.width)).toBeGreaterThanOrEqual(3);
 
   await master.click();
   const pop = page.locator(".prov-pop").last();

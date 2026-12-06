@@ -40,6 +40,34 @@ export function RoleDeck({
 }) {
   const [harness, setHarness] = useState<ProviderStatus[] | null>(null);
   const suggested = useMemo(() => suggestLineup(providers), [providers]);
+  const quickSeed = useMemo<{ pick: RoleDefault; label: string } | null>(() => {
+    for (const s of SEATS) {
+      const cur = seatChoice(choice, s.id);
+      if (cur && (!providers.length || !problemWith(providers, cur))) {
+        const prov = providers.find((p) => p.id === cur.harness);
+        const mod = cur.model ? prov?.models.find((m) => m.id === cur.model)?.name ?? cur.model : null;
+        return { pick: cur, label: prov ? (mod ? `${prov.name} · ${mod}` : prov.name) : cur.harness };
+      }
+    }
+    const ready =
+      providers.find((p) => p.installed && (p.models.length > 0 || !p.error)) ??
+      providers.find((p) => p.installed);
+    if (!ready) return null;
+    const def = ready.models.find((m) => m.default) ?? ready.models[0];
+    const pick: RoleDefault = { harness: ready.id, model: def?.id ?? null };
+    return { pick, label: def ? `${ready.name} · ${def.name}` : ready.name };
+  }, [choice, providers]);
+  const allMatchQuickSeed = useMemo(() => {
+    if (!quickSeed) return false;
+    return SEATS.every((s) => {
+      const cur = seatChoice(choice, s.id);
+      return cur?.harness === quickSeed.pick.harness && (cur?.model ?? null) === (quickSeed.pick.model ?? null);
+    });
+  }, [choice, quickSeed]);
+  const applyQuickEverywhere = () => {
+    if (!quickSeed) return;
+    for (const s of SEATS) onSeat(s.id, quickSeed.pick);
+  };
   const allMatchSuggested = useMemo(() => {
     if (!suggested) return false;
     return SEATS.every((s) => {
@@ -99,25 +127,51 @@ export function RoleDeck({
       )}
       {fresh && harness && harness.length > 0 && (
         <ul className="deck-harness" data-testid="harness-state">
-          {harness.map((provider) => (
-            <li key={provider.id}>{harnessLine(provider)}</li>
-          ))}
+          {harness.map((provider) => {
+            const state = !provider.installed
+              ? "missing"
+              : provider.signed_in === false
+                ? "warn"
+                : "ready";
+            return (
+              <li key={provider.id} className={`deck-harness-pill is-${state}`} title={harnessLine(provider)}>
+                <span className="deck-harness-dot" aria-hidden />
+                <span className="deck-harness-copy">{harnessLine(provider)}</span>
+              </li>
+            );
+          })}
         </ul>
       )}
-      {suggested && (
+      {(quickSeed || suggested) && (
         <div className="deck-suggest-bar">
           <span className="deck-suggest-copy small muted">
-            <Sparkles size={12} aria-hidden /> Suggested lineup for Orchestrator, Mid, Worker &amp; Reviewer
+            <Sparkles size={12} aria-hidden /> Quick setup for Master, Mid, Worker &amp; Reviewer
           </span>
-          <button
-            type="button"
-            className="ghost small"
-            data-testid="apply-suggested-roles"
-            disabled={allMatchSuggested}
-            onClick={applyAllSuggested}
-          >
-            {allMatchSuggested ? "Suggested active" : "Apply all suggested"}
-          </button>
+          <div className="deck-suggest-actions">
+            {quickSeed && (
+              <button
+                type="button"
+                className="ghost small"
+                data-testid="quick-start-use-everywhere"
+                disabled={allMatchQuickSeed}
+                title={`Assign ${quickSeed.label} to all 4 seats in one click`}
+                onClick={applyQuickEverywhere}
+              >
+                {allMatchQuickSeed ? `Using ${quickSeed.label} everywhere` : `Use ${quickSeed.label} everywhere`}
+              </button>
+            )}
+            {suggested && (
+              <button
+                type="button"
+                className="ghost small"
+                data-testid="apply-suggested-roles"
+                disabled={allMatchSuggested}
+                onClick={applyAllSuggested}
+              >
+                {allMatchSuggested ? "Suggested active" : "Apply all suggested"}
+              </button>
+            )}
+          </div>
         </div>
       )}
       <div className="deck-grid">

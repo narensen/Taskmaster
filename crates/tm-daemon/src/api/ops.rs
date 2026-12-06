@@ -20,7 +20,7 @@ use super::{App, Reply, fail, ok};
 /// `GET /metrics` — Prometheus text format observability endpoint (Item 3.8).
 pub(super) async fn prometheus_metrics(State(app): State<Arc<App>>) -> Response {
     let records = app.records();
-    let active_runs = app.active.lock().unwrap().len();
+    let active_runs: usize = app.all_ctxs().iter().map(|c| c.active.lock().unwrap().len()).sum();
     let body = crate::metrics::render_prometheus(&records, active_runs);
     (
         StatusCode::OK,
@@ -76,7 +76,7 @@ pub(super) async fn run_gc(
         max_age_days: req.max_age_days.unwrap_or(defaults.max_age_days),
         prune_worktrees: req.prune_worktrees.unwrap_or(defaults.prune_worktrees),
     };
-    let active: BTreeSet<String> = app.active.lock().unwrap().keys().cloned().collect();
+    let active: BTreeSet<String> = app.ctx().active.lock().unwrap().keys().cloned().collect();
     let project = app.project();
     let report = crate::retention::run_gc(&project, &policy, &active)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
@@ -218,18 +218,34 @@ pub(crate) struct InteractionReplyBody {
     value: String,
 }
 
-pub(super) async fn list_interactions() -> Reply {
-    ok(json!({ "interactions": crate::agent_tools::InteractionBroker::global().pending(None) }))
+#[derive(Deserialize, Default)]
+pub(super) struct InteractionQuery {
+    run: Option<String>,
+}
+
+pub(super) async fn list_interactions(
+    Query(query): Query<InteractionQuery>,
+) -> Reply {
+    let run = query.run.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    ok(json!({ "interactions": crate::agent_tools::InteractionBroker::global().pending(run) }))
 }
 
 pub(crate) async fn respond_interaction(
+    State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Json(body): Json<InteractionReplyBody>,
 ) -> Reply {
     let info = crate::agent_tools::InteractionBroker::global()
         .respond(&id, body.value)
         .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
-    ok(json!({ "ok": true, "id": info.id, "kind": info.kind }))
+    app.live().push(
+        &info.run,
+        &json!({ "id": "person", "role": "person" }),
+        "interaction_resolved",
+        json!({ "interaction_id": info.id, "kind": info.kind }),
+    );
+    app.live().notify_events(&info.run);
+    ok(json!({ "ok": true, "id": info.id, "kind": info.kind, "run": info.run }))
 }
 
 // --- Direct GitHub Release Self-Updater ---
@@ -455,7 +471,7 @@ pub(crate) async fn start_computer_session(
             parent_session_id,
             body.attachments,
             app.project(),
-            app.live.clone(),
+            app.live(),
             app.records(),
             0,
             Some(bot.id),
@@ -1037,7 +1053,7 @@ pub(super) async fn run_computer_routine(
     let (routine, session_id) = crate::scheduler::trigger_computer_routine(
         &app.computer_team,
         &project,
-        &app.live,
+        &app.live(),
         &records,
         &id,
     )
@@ -1065,7 +1081,7 @@ pub(super) async fn relay_computer_routine(
     let (routine, session_id) = crate::scheduler::relay_computer_routine(
         &app.computer_team,
         &project,
-        &app.live,
+        &app.live(),
         &records,
         &id,
         payload.message,
@@ -1229,17 +1245,50 @@ pub(super) struct PrSyncBody {
     comments: Vec<crate::pr_loop::PrReviewComment>,
 }
 
-pub(super) async fn pr_status(
+pub(crate) async fn pr_status(
     State(app): State<Arc<App>>,
-    UrlPath(_id): UrlPath<String>,
+    UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
+    app.known(&id)?;
     let project = app.project();
-    let pr = query.get("pr").cloned();
-    let checks = tokio::task::spawn_blocking(move || crate::pr_loop::fetch_gh_checks(&project, pr.as_deref()))
-        .await
-        .unwrap_or_default();
-    ok(json!({ "checks": checks }))
+    let flags = app.run_flags(&id);
+    let meta = app.records().meta(&id).ok().flatten();
+    let branch = meta.and_then(|m| m.branch);
+    let pr_ref = query
+        .get("pr")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| flags.pr_url.clone())
+        .or_else(|| branch.clone());
+    let (checks, pr_info) = tokio::task::spawn_blocking(move || {
+        let checks = crate::pr_loop::fetch_gh_checks(&project, pr_ref.as_deref());
+        let pr_info = pr_ref
+            .as_deref()
+            .and_then(|target| {
+                crate::api::desk::gh(
+                    &project,
+                    &[
+                        "pr",
+                        "view",
+                        target,
+                        "--json",
+                        "number,title,url,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName",
+                    ],
+                )
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            });
+        (checks, pr_info)
+    })
+    .await
+    .unwrap_or_default();
+    ok(json!({
+        "pr_url": flags.pr_url,
+        "branch": branch,
+        "pr": pr_info,
+        "checks": checks,
+    }))
 }
 
 pub(super) async fn pr_sync(
@@ -1247,6 +1296,7 @@ pub(super) async fn pr_sync(
     UrlPath(id): UrlPath<String>,
     body: Option<Json<PrSyncBody>>,
 ) -> Reply {
+    let run = app.known(&id)?;
     let req = body.map(|b| b.0).unwrap_or_default();
     let records = app.records();
     let events = records
@@ -1259,11 +1309,20 @@ pub(super) async fn pr_sync(
             Event::PlanReady(p) => Some(p),
             _ => None,
         })
-        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("run `{id}` has no plan")))?;
+        .or(run.plan)
+        .unwrap_or_default();
+
+    let flags = app.run_flags(&id);
+    let meta = records.meta(&id).ok().flatten();
+    let default_pr = req
+        .pr
+        .clone()
+        .or_else(|| flags.pr_url.clone())
+        .or_else(|| meta.and_then(|m| m.branch));
 
     let checks = if req.checks.is_empty() {
         let project = app.project();
-        let pr = req.pr.clone();
+        let pr = default_pr.clone();
         tokio::task::spawn_blocking(move || crate::pr_loop::fetch_gh_checks(&project, pr.as_deref()))
             .await
             .unwrap_or_default()
@@ -1273,7 +1332,11 @@ pub(super) async fn pr_sync(
 
     let queued = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &req.comments);
     for note in &queued {
-        let _ = app.live.add_note(&id, &note.target, &note.text);
+        let _ = app.live().add_note(&id, &note.target, &note.text);
+    }
+    if !queued.is_empty() {
+        app.live().notify_events(&id);
+        let _ = app.wake_for_note(&id);
     }
     let failing_checks = checks
         .iter()
@@ -1533,7 +1596,7 @@ pub(super) async fn run_web_activity(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
 ) -> Reply {
-    let (_, entries) = app.live.read(&id, 0);
+    let (_, entries) = app.live().read(&id, 0);
     let items = crate::web_access::summarize_run_web_activity(&entries);
     ok(json!({ "items": items }))
 }
@@ -1815,7 +1878,7 @@ pub(super) async fn fire_computer_webhook(
     let (routine, session_id) = crate::scheduler::trigger_webhook_routine(
         &app.computer_team,
         &project,
-        &app.live,
+        &app.live(),
         &records,
         &token,
         payload_opt,

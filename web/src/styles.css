@@ -17993,3 +17993,3699 @@ html.theme-dark {
 .shell.density-compact .settings-modern .settings-body {
   padding: 10px 12px !important;
 }
+
+
+/* ============================================================================
+   Google-Level Human UI/UX Polish, Typography Hierarchy & Zero-Glitch Pass
+   ============================================================================ */
+
+/* 1. Fonts & Typographic Scale */
+:root,
+html,
+.shell,
+.shell.theme-dark,
+.shell.theme-light,
+html.theme-dark,
+html.theme-light {
+  --sans: "Geist Variable", "Manrope Variable", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --serif: "Geist Variable", "Manrope Variable", system-ui, -apple-system, sans-serif;
+  --mono: "Ubuntu Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.shell {
+  font-family: var(--sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.shell * {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Native inputs, selects & autofill polish (zero white boxes in dark mode) */
+.shell select,
+.shell option,
+.shell optgroup {
+  background-color: var(--bg-elev-2);
+  color: var(--ink);
+}
+
+.shell input:-webkit-autofill,
+.shell input:-webkit-autofill:hover,
+.shell input:-webkit-autofill:focus,
+.shell textarea:-webkit-autofill,
+.shell select:-webkit-autofill {
+  -webkit-text-fill-color: var(--ink);
+  box-shadow: 0 0 0 1000px var(--bg-elev-2) inset;
+  caret-color: var(--ink);
+  transition: background-color 5000s ease-in-out 0s;
+}
+
+/* Sleek thin scrollbars across all panes */
+.shell * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.shell *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.shell *::-webkit-scrollbar-track {
+  background: transparent;
+}
+.shell *::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 999px;
+}
+.shell *::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink) 26%, transparent);
+}
+
+/* 2. Zero White-Box Focus Rings (soft accessible ring on interactive controls only) */
+.shell :focus {
+  outline: none !important;
+}
+
+.shell :focus-visible,
+.shell [tabindex]:focus-visible,
+.shell .page:focus-visible,
+.shell .main:focus-visible,
+.shell .home-strip:focus-visible,
+.shell .tree:focus-visible,
+.shell .job-output:focus-visible,
+.shell .composer-input:focus-visible,
+.shell .comp-composer-input:focus-visible,
+.shell .palette-input:focus-visible,
+.shell .home-folder-input:focus-visible,
+.shell .files-filter input:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+.shell input:focus,
+.shell textarea:focus,
+.shell select:focus {
+  outline: none !important;
+}
+
+.shell input:not(.composer-input):not(.comp-composer-input):not(.palette-input):not(.home-folder-input):focus-visible,
+.shell select:focus-visible,
+.shell textarea:not(.composer-input):not(.comp-composer-input):focus-visible {
+  outline: none !important;
+  border-color: var(--line-strong);
+  box-shadow: 0 0 0 2.5px var(--faint) !important;
+}
+
+.shell button:focus-visible,
+.shell .button:focus-visible,
+.shell a:focus-visible,
+.shell summary:focus-visible,
+.shell input[type="checkbox"]:focus-visible,
+.shell input[type="radio"]:focus-visible,
+.shell [role="tab"]:focus-visible,
+.shell [role="switch"]:focus-visible,
+.shell [role="slider"]:focus-visible {
+  outline: none !important;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--focus-ring) !important;
+}
+
+.shell .bot-roster-btn:focus-visible,
+.shell .comp-head-pill:focus-visible,
+.shell .nav a:focus-visible,
+.shell .side-bot-status:focus-visible,
+.shell .home-mode button:focus-visible,
+.shell .lens-tab:focus-visible,
+.shell .filter-chip:focus-visible,
+.shell .settings-bar-tab:focus-visible,
+.shell .settings-jump-pill:focus-visible,
+.shell .pop-item:focus-visible {
+  outline: none !important;
+  box-shadow: inset 0 0 0 1.5px var(--line-strong) !important;
+}
+
+.shell .gallery-card:focus-visible,
+.shell .bot-card:focus-visible,
+.shell .comp-suggestion-card:focus-visible,
+.shell .ask-ideas .idea:focus-visible {
+  outline: none !important;
+  border-color: var(--line-strong) !important;
+  box-shadow: var(--shadow-2), 0 0 0 2px var(--faint) !important;
+}
+
+.shell .composer:focus-within,
+.shell .home-composer .composer:focus-within,
+.shell .comp-composer:focus-within,
+.shell .ask-hero .composer:focus-within,
+.shell .ask-page .composer:focus-within {
+  outline: none !important;
+  border-color: var(--line-strong) !important;
+  box-shadow: var(--shadow-2), 0 0 0 3px var(--faint) !important;
+}
+
+/* 3. Borderless Ambient 3D Bot Avatars (Zero harsh white/grey square boxes) */
+.shell .bot-avatar,
+.shell .bot-avatar.is-chad-pa,
+.shell .side-bot-avatar-wrap .bot-avatar,
+.shell .bot-card .bot-avatar,
+.shell .bot-roster-row .bot-avatar,
+.shell .bot-chat-identity .bot-avatar,
+.shell .chad-pa-hero .bot-avatar,
+.shell .comp-bot-avatar .bot-avatar,
+.shell .comp-bot-hero .bot-avatar {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.shell .side-bot-status {
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 10px;
+}
+
+.shell .side-bot-status:hover {
+  background: var(--bg-hover);
+}
+
+/* 4. Sidebar Unclipped Navigation When RunList Hidden */
+.shell .side .nav {
+  max-height: 36%;
+  padding: 4px 8px 8px;
+}
+
+.shell .side.side-no-gallery .nav {
+  max-height: none;
+  flex: 1 1 auto;
+  border-bottom: 0;
+  padding-bottom: 12px;
+}
+
+.shell .side .nav a {
+  height: 29px;
+  min-height: 29px;
+  font-size: 13px;
+  border-radius: 8px;
+}
+
+.shell .side .nav-section-toggle {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 600;
+  color: var(--muted);
+  margin-top: 8px;
+  min-height: 24px;
+}
+
+.shell .kbd,
+.shell kbd {
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+
+/* 5. TitleBar Approval Mode Un-truncated & Crisp */
+.shell .tb-mode {
+  min-width: auto !important;
+  max-width: none !important;
+  width: auto !important;
+  white-space: nowrap;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  gap: 5px;
+}
+
+/* 6. Gallery (Home) Precision Centering, Solid Subtle Composer Pills & Readable Strip Cards */
+.shell .home-mode-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  margin: 0 auto 12px;
+}
+
+.shell .home-mode-bar .home-mode {
+  margin: 0;
+}
+
+.shell .home-mode-link {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.shell .home-mode-link:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+
+@media (max-width: 680px) {
+  .shell .home-mode-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .shell .home-mode-spacer {
+    display: none;
+  }
+  .shell .home-mode-link {
+    justify-self: center;
+  }
+}
+
+.shell .composer-foot-unified .model-pill,
+.shell .composer-foot-unified .mode-picker,
+.shell .composer-foot-unified .run-opt,
+.shell .composer-foot-unified .select-pill,
+.shell .composer-foot-unified .access-pill {
+  border-style: solid !important;
+  border-width: 1px !important;
+  border-color: var(--line) !important;
+  background: var(--bg-elev-2) !important;
+  border-radius: 999px !important;
+  font-size: 12.5px;
+  height: 28px;
+  min-height: 28px;
+  transition: border-color 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.shell .composer-foot-unified .model-pill:hover,
+.shell .composer-foot-unified .mode-picker:hover,
+.shell .composer-foot-unified .run-opt:hover,
+.shell .composer-foot-unified .select-pill:hover,
+.shell .composer-foot-unified .access-pill:hover {
+  border-color: var(--line-strong) !important;
+  background: var(--bg-active) !important;
+}
+
+.shell .home-folder-input {
+  font-size: 12.5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.shell .home-folder-input:focus-within,
+.shell .home-folder-input:focus {
+  border-color: var(--line-strong);
+}
+
+.shell .home-meta-access {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.shell .home-strip .gallery-card {
+  flex: 0 0 264px;
+  min-width: 264px;
+  border-radius: 14px;
+}
+
+.shell .home-strip .frame {
+  aspect-ratio: 16 / 6;
+}
+
+.shell .home-strip .frame.typed {
+  padding: 8px 10px;
+}
+
+.shell .home-strip .typed-line {
+  font-size: 12.5px;
+  line-height: 1.38;
+  font-weight: 500;
+}
+
+.shell .home-strip .card-foot {
+  padding: 8px 10px 10px;
+  gap: 3px;
+}
+
+.shell .home-strip .card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.shell .home-strip .card-meta {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+/* 7. New Run (/runs/new) Top-Safe Centering + RoleDeck Status Pills */
+.shell .route > .page.ask-page {
+  justify-content: flex-start !important;
+  padding: 28px 24px 48px !important;
+}
+
+.shell .ask-hero {
+  margin: auto 0 !important;
+}
+
+.shell .ask-head-row h1 {
+  font-size: 24px;
+  letter-spacing: -0.02em;
+  font-weight: 600;
+}
+
+.shell .deck-harness {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.shell .deck-harness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.shell .deck-harness-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+.shell .deck-harness-pill.is-ready .deck-harness-dot {
+  background: var(--good);
+}
+
+.shell .deck-harness-pill.is-warn .deck-harness-dot {
+  background: var(--ask);
+}
+
+.shell .deck-harness-pill.is-missing {
+  opacity: 0.72;
+}
+
+/* 8. Run View (/runs/:id) Unclipped Single-Row Lens Bar & Filter Chips */
+.shell .flow-top {
+  padding: 9px 18px;
+}
+
+.shell .flow-top-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.shell .flow-top-perm {
+  font-size: 12px !important;
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 10px !important;
+}
+
+.shell .lens-bar {
+  min-height: 44px !important;
+  height: auto !important;
+  overflow: visible !important;
+  padding: 7px 18px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between;
+  flex-wrap: wrap !important;
+  gap: 8px 12px !important;
+}
+
+.shell .lens-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: nowrap;
+}
+
+.shell .lens-tab {
+  font-size: 12.5px !important;
+  line-height: 1.25 !important;
+  padding: 5px 11px !important;
+  height: auto !important;
+  min-height: 26px !important;
+  white-space: nowrap !important;
+}
+
+.shell .stream-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.shell .filter-chip {
+  font-size: 12px !important;
+  line-height: 1.25 !important;
+  padding: 3px 10px !important;
+  height: auto !important;
+  min-height: 24px !important;
+  white-space: nowrap !important;
+}
+
+/* 9. Separated Bots Workspace (Left Bot Roster + Clean Bot Header) */
+.shell .bots-chat-shell {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.shell .bot-roster-rail {
+  width: 246px;
+  flex: 0 0 246px;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-side);
+  border-right: 1px solid var(--line);
+  min-height: 0;
+  z-index: 5;
+}
+
+.shell .bot-roster-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--line);
+  min-height: 46px;
+}
+
+.shell .bot-roster-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.shell .bot-roster-back:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+
+.shell .bot-roster-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.shell .bot-roster-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 10px;
+  padding: 2px;
+  transition: background-color 130ms var(--ease), border-color 130ms var(--ease);
+  border: 1px solid transparent;
+}
+
+.shell .bot-roster-row:hover {
+  background: var(--bg-hover);
+}
+
+.shell .bot-roster-row.is-on {
+  background: var(--bg-active);
+  border-color: var(--line);
+}
+
+.shell .bot-roster-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.shell .bot-roster-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 1px;
+}
+
+.shell .bot-roster-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.shell .bot-roster-row.is-on .bot-roster-name {
+  font-weight: 600;
+}
+
+.shell .bot-roster-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.25;
+}
+
+.shell .bot-roster-edit {
+  opacity: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: opacity 120ms var(--ease), background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.shell .bot-roster-row:hover .bot-roster-edit,
+.shell .bot-roster-row.is-on .bot-roster-edit {
+  opacity: 0.72;
+}
+
+.shell .bot-roster-edit:hover {
+  opacity: 1 !important;
+  background: var(--bg-elev-2);
+  color: var(--ink);
+}
+
+.shell .bot-roster-toggle {
+  display: none;
+}
+
+.shell .bot-roster-back-scrim {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .shell .bot-roster-toggle {
+    display: inline-flex;
+  }
+  .shell .bot-roster-rail {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
+    transform: translateX(-100%);
+    transition: transform 200ms var(--ease);
+    box-shadow: var(--shadow-pop);
+  }
+  .shell .bot-roster-rail.is-open {
+    transform: translateX(0);
+  }
+  .shell .bot-roster-back-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    background: rgba(0, 0, 0, 0.45);
+  }
+}
+
+.shell .bot-chat-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.shell .bot-chat-identity-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.shell .bot-chat-tagline {
+  font-size: 11.5px;
+  line-height: 1.25;
+  max-width: 340px;
+}
+
+.shell .bot-badge-pa,
+.shell .bot-kind-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--bg-elev-2);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+/* 10. Dedicated Computer Workspace & Suggestion Cards */
+.shell .comp-chat-head {
+  min-height: 46px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.shell .comp-computer-title {
+  gap: 8px;
+}
+
+.shell .comp-computer-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.shell .comp-head-pill {
+  font-size: 12.5px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 999px !important;
+  gap: 6px;
+}
+
+.shell .comp-display-emblem {
+  width: 68px;
+  height: 68px;
+  border-radius: 20px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+
+.shell .comp-suggestions-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: min(580px, 100%);
+  margin-top: 10px;
+}
+
+@media (max-width: 600px) {
+  .shell .comp-suggestions-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.shell .comp-suggestion-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 140ms var(--ease);
+}
+
+.shell .comp-suggestion-card:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+}
+
+.shell .comp-suggestion-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.shell .comp-suggestion-card-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.38;
+}
+
+/* 11. Settings & Providers Refinement */
+.shell .settings-bar-jumps {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shell .settings-jumps-label {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 2px 10px 4px;
+}
+
+.shell .settings-jump-pill {
+  font-size: 12.5px !important;
+  padding: 5px 10px !important;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.shell .settings-jump-pill:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.shell .settings-ver-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.shell .providers {
+  gap: 14px;
+}
+
+.shell .provider {
+  padding: 16px 18px;
+  border-radius: var(--r-card);
+  transition: border-color 140ms var(--ease);
+}
+
+.shell .provider-head {
+  gap: 10px;
+}
+
+.shell .provider-actions button.primary.small {
+  background: var(--bg-elev-2);
+  color: var(--ink);
+  border: 1px solid var(--line-strong);
+}
+
+.shell .provider-actions button.primary.small:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--ink);
+  border-color: color-mix(in srgb, var(--ink) 28%, transparent);
+}
+
+.shell .provider-status {
+  margin: 10px 0 0;
+  gap: 8px 14px;
+}
+
+.shell .provider-more {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+
+.shell .provider-more > summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.shell .provider-more > summary:hover {
+  color: var(--ink);
+}
+
+/* 12. Radix Popover & Dialog Fade without Transform (web-ui skill rule) */
+[data-radix-popper-content-wrapper] {
+  transition: opacity 120ms var(--ease);
+}
+
+/* 13. Visual Audit Defect Fixes (Suggestion wrap, Aura square edge, Edit button, Sidebar slice, Mobile) */
+.shell .bot-stage-aura,
+.shell .bot-stage-aura.is-hero {
+  border-radius: 999px !important;
+  background: radial-gradient(
+    circle at 50% 48%,
+    color-mix(in srgb, var(--bot-glow, #9A9AA6) 15%, transparent) 0%,
+    transparent 52%
+  ) !important;
+}
+
+.shell.theme-light .bot-stage-aura,
+.shell.theme-light .bot-stage-aura.is-hero {
+  background: radial-gradient(
+    circle at 50% 48%,
+    rgba(17, 17, 19, 0.045) 0%,
+    transparent 50%
+  ) !important;
+}
+
+.shell .comp-bot-page .comp-hero {
+  width: 100%;
+  min-width: 0;
+  max-width: 680px;
+}
+
+.shell .comp-suggestions-grid {
+  width: min(640px, 100%);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.shell .comp-suggestion-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto !important;
+  min-height: 0 !important;
+  white-space: normal !important;
+  overflow: hidden;
+  align-items: flex-start;
+  justify-content: flex-start;
+  box-shadow: none;
+}
+
+.shell .comp-suggestion-text,
+.shell .comp-suggestion-card-title,
+.shell .comp-suggestion-card-desc {
+  white-space: normal !important;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  line-height: 1.4;
+}
+
+.shell .comp-suggestion-text {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.shell .comp-suggestion-card:hover .comp-suggestion-text {
+  color: var(--ink);
+}
+
+.shell .comp-display-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.shell .comp-hero-sub {
+  text-wrap: balance;
+  max-width: 48ch;
+}
+
+.shell .comp-composer-send {
+  margin-left: auto;
+  align-self: flex-end;
+}
+
+.shell .bot-roster-row .bot-roster-edit {
+  width: 24px !important;
+  height: 24px !important;
+  min-height: 24px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted);
+  margin-right: 4px;
+}
+
+.shell .bot-roster-row .bot-roster-edit:hover {
+  background: var(--bg-elev-2) !important;
+  color: var(--ink);
+}
+
+.shell .bot-hero-starters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 680px) {
+  .shell .bot-hero-starters {
+    grid-template-columns: 1fr;
+  }
+}
+
+.shell .bot-starter-chip {
+  max-width: 100%;
+  width: 100%;
+  height: auto !important;
+  min-height: 0 !important;
+  white-space: normal !important;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--bg-elev-2);
+  border-color: var(--line);
+  line-height: 1.38;
+}
+
+.shell .bots-empty {
+  border: 1px solid var(--line) !important;
+  background: var(--bg-elev);
+  border-radius: var(--r-card);
+}
+
+/* Sidebar: fit STUDIO + WORK + KNOWLEDGE/SYSTEM headers cleanly on 900px without slicing Files, while keeping .runlist >= 49% */
+.shell .side .nav {
+  max-height: 38.5%;
+  padding: 2px 8px 6px;
+}
+
+.shell .side .nav a {
+  height: 25px;
+  min-height: 25px;
+  font-size: 12.5px;
+}
+
+.shell .side .nav-section-toggle {
+  min-height: 20px;
+  height: 20px;
+  margin-top: 4px;
+}
+
+.shell .side .nav > .nav-group:first-child .nav-section-toggle,
+.shell .side .nav > div:first-child .nav-section-toggle {
+  margin-top: 0;
+}
+
+.shell .side .runlist {
+  flex: 1 1 51%;
+  min-height: 49%;
+}
+
+/* Mobile 390px TitleBar & Hero breathing room */
+@media (max-width: 640px) {
+  .shell .titlebar {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  .shell .crumbs {
+    min-width: 0;
+    font-size: 13px;
+  }
+  .shell .crumbs li:only-child {
+    max-width: 130px;
+    text-overflow: ellipsis;
+  }
+  .shell .comp-hero-wrap {
+    padding: 18px 14px 32px;
+    align-items: flex-start;
+  }
+  .shell .comp-hero {
+    margin: auto 0;
+  }
+}
+
+/* 14. Cleanly fit collapsed KNOWLEDGE & SYSTEM groups above .runlist at 900px while keeping >=50% runlist share even at 720px */
+.shell .side .nav {
+  max-height: 34%;
+}
+.shell .side .nav a {
+  height: 24px;
+  min-height: 24px;
+}
+.shell .side .nav-section-toggle {
+  min-height: 19px;
+  height: 19px;
+  margin-top: 2px;
+}
+.shell .side .runlist {
+  flex: 1 1 52%;
+  min-height: 50%;
+}
+
+/* ============================================================================
+   Flagship Graphite Studio Dark Palette & De-Wireframed Surfaces
+   (100% Monochrome Dark UI, Verified >=4.5:1 Contrast, Status/Diff Untouched)
+   ============================================================================ */
+
+:root,
+.shell.theme-dark,
+html.theme-dark {
+  --bg: #131316;
+  --bg-side: #0E0E11;
+  --bg-elev: #1B1B20;
+  --bg-elev-2: #24242B;
+  --bg-sunken: #101013;
+  --bg-hover: #212127;
+  --bg-active: #2B2B33;
+  --ink: #F3F3F6;
+  --ink-2: #C8C8D2;
+  --muted: #9D9DA9;
+  --faint: rgba(255, 255, 255, 0.045);
+  --tint: rgba(255, 255, 255, 0.065);
+  --line: rgba(255, 255, 255, 0.065);
+  --line-strong: rgba(255, 255, 255, 0.13);
+  --rule: rgba(255, 255, 255, 0.065);
+  --cta-bg: #F3F3F6;
+  --cta-ink: #111114;
+  --cta-hover: #E1E1E8;
+  --focus-ring: rgba(255, 255, 255, 0.24);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.28), 0 4px 16px rgba(0, 0, 0, 0.18);
+  --shadow-2: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 10px 30px rgba(0, 0, 0, 0.36), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-pop: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 16px 48px rgba(0, 0, 0, 0.54);
+}
+
+/* Tabular precision for numbers, costs & timings */
+.shell .token-counter,
+.shell .runrow-meta,
+.shell .card-meta,
+.shell .flow-top-meta {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Three-Plane Architectural Chrome (Sidebar #0E0E11 | Canvas #131316 | Inspector #101013) */
+.shell.theme-dark .titlebar {
+  background: var(--bg);
+  border-bottom-color: rgba(255, 255, 255, 0.055);
+}
+
+.shell.theme-dark .side {
+  background: var(--bg-side);
+  border-right-color: rgba(255, 255, 255, 0.06);
+}
+
+.shell.theme-dark .panel,
+.shell.theme-dark .files-tree-col {
+  background: var(--bg-sunken);
+}
+
+.shell.theme-dark .side .search,
+.shell.theme-dark .side-search-btn {
+  background: #16161A;
+  border-color: rgba(255, 255, 255, 0.065);
+}
+
+.shell.theme-dark .side .search:hover,
+.shell.theme-dark .side-search-btn:hover {
+  background: #1C1C22;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.shell.theme-dark .side .nav a {
+  border: 1px solid transparent;
+  color: var(--ink-2);
+}
+
+.shell.theme-dark .side .nav a:hover {
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--ink);
+}
+
+.shell.theme-dark .side .nav a.on {
+  background: #1E1E24;
+  border-color: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  color: var(--ink);
+}
+
+/* Subtle Monochrome Ambient Light on Centered Landing Workspaces */
+.shell.theme-dark .gallery-page,
+.shell.theme-dark .route > .page.ask-page,
+.shell.theme-dark .comp-hero-wrap {
+  background: radial-gradient(68% 280px at 50% 0%, rgba(255, 255, 255, 0.03) 0%, transparent 72%);
+}
+
+/* Sculpted Graphite Composers with Soft Elevation (Zero Heavy Wireframe) */
+.shell.theme-dark .composer,
+.shell.theme-dark .home-composer .composer,
+.shell.theme-dark .ask-hero .composer,
+.shell.theme-dark .comp-composer {
+  background: #1B1B20 !important;
+  border-color: rgba(255, 255, 255, 0.085) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--shadow-2) !important;
+}
+
+.shell.theme-dark .composer:focus-within,
+.shell.theme-dark .home-composer .composer:focus-within,
+.shell.theme-dark .ask-hero .composer:focus-within,
+.shell.theme-dark .comp-composer:focus-within {
+  border-color: rgba(255, 255, 255, 0.19) !important;
+  box-shadow: var(--shadow-2), 0 0 0 3px rgba(255, 255, 255, 0.045) !important;
+}
+
+/* De-Wireframe Composer Footer Controls (Ghost Pills Inside Elevated Card — Zero Border Soup) */
+.shell.theme-dark .composer-foot-unified .model-pill,
+.shell.theme-dark .composer-foot-unified .run-opt,
+.shell.theme-dark .composer-foot-unified .select-pill,
+.shell.theme-dark .composer-foot-unified .access-pill {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--ink-2);
+}
+
+.shell.theme-dark .composer-foot-unified .model-pill:hover,
+.shell.theme-dark .composer-foot-unified .run-opt:hover,
+.shell.theme-dark .composer-foot-unified .select-pill:hover,
+.shell.theme-dark .composer-foot-unified .access-pill:hover,
+.shell.theme-dark .composer-foot-unified .run-opt.on,
+.shell.theme-dark .composer-foot-unified .access-pill.on,
+.shell.theme-dark .composer-foot-unified [aria-pressed="true"],
+.shell.theme-dark .composer-foot-unified [data-state="open"] {
+  background: #26262E !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: var(--ink);
+}
+
+.shell.theme-dark .composer-foot-unified .mode-picker {
+  background: #141418 !important;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+.shell.theme-dark .composer-foot-unified .mode-picker button.on {
+  background: #2A2A33 !important;
+  color: var(--ink);
+}
+
+/* Home Mode Track & Clean Ghost Link */
+.shell.theme-dark .home-mode {
+  background: #1B1B20;
+  border-color: rgba(255, 255, 255, 0.065);
+}
+
+.shell.theme-dark .home-mode button.on {
+  background: #2B2B33;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.shell.theme-dark .home-mode-link {
+  background: transparent;
+  border-color: rgba(255, 255, 255, 0.08);
+  color: var(--ink-2);
+}
+
+.shell.theme-dark .home-mode-link:hover {
+  background: #1F1F26;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--ink);
+}
+
+/* Gallery Recent Run Cards: Rich Prompt Preview Surface */
+.shell .home-strip .gallery-card {
+  background: var(--bg-elev);
+  border-color: var(--line);
+}
+
+.shell .home-strip .frame.typed {
+  background: var(--bg-sunken);
+  padding: 10px 12px;
+  gap: 5px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  border-bottom: 1px solid var(--line);
+}
+
+.shell .home-strip .typed-line {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+  -webkit-line-clamp: 1;
+}
+
+.shell .home-strip .typed-sub {
+  display: -webkit-box !important;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  white-space: normal;
+}
+
+/* De-Wireframe Computer & Bots Header Drawer Toggles */
+.shell.theme-dark .comp-chat-head {
+  background: var(--bg);
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+.shell.theme-dark .comp-head-pill {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--ink-2);
+}
+
+.shell.theme-dark .comp-head-pill:hover:not(:disabled),
+.shell.theme-dark .comp-head-pill.is-open,
+.shell.theme-dark .comp-head-pill.is-ready {
+  background: #23232A !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: var(--ink);
+}
+
+.shell.theme-dark .comp-mode-seg {
+  background: #1A1A1F;
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+.shell.theme-dark .comp-mode-btn.is-on {
+  background: #2A2A32 !important;
+  color: var(--ink);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+/* Bot Store & Chat Sculpted Cards + Clean Tonal Chips */
+.shell.theme-dark .bot-hero-card {
+  background: linear-gradient(180deg, #1E1E24 0%, #19191E 100%);
+  border-color: rgba(255, 255, 255, 0.075);
+  box-shadow: var(--shadow-2);
+}
+
+.shell.theme-dark .bot-cap-pill {
+  background: rgba(255, 255, 255, 0.055);
+  border-color: transparent;
+  color: var(--ink-2);
+}
+
+.shell.theme-dark .bot-roster-rail {
+  background: #101013;
+  border-right-color: rgba(255, 255, 255, 0.06);
+}
+
+.shell.theme-dark .bot-roster-row.is-on {
+  background: #202026;
+  border-color: rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+.shell.theme-dark .comp-suggestion-card,
+.shell.theme-dark .bot-starter-chip {
+  background: #1A1A1F;
+  border-color: rgba(255, 255, 255, 0.065);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+.shell.theme-dark .comp-suggestion-card:hover,
+.shell.theme-dark .bot-starter-chip:hover {
+  background: #222229;
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+.shell.theme-dark .comp-display-emblem {
+  background: #1C1C22;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: var(--shadow-2);
+}
+
+.shell.theme-dark .bots-empty {
+  background: #18181D;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+/* RunView Clean Ghost Filters & Sculpted Card-vs-Well Hierarchy */
+.shell.theme-dark .lens-tabs {
+  background: #19191E;
+  border-color: rgba(255, 255, 255, 0.065);
+}
+
+.shell.theme-dark .lens-tab.on {
+  background: #282830;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.shell.theme-dark .filter-chip {
+  border-color: transparent !important;
+  background: transparent;
+}
+
+.shell.theme-dark .filter-chip:hover {
+  background: #222228;
+  border-color: transparent !important;
+}
+
+.shell.theme-dark .filter-chip.on {
+  background: #282830;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+.shell.theme-dark .user-prompt,
+.shell.theme-dark .agent-card,
+.shell.theme-dark .past-turn {
+  background: #1A1A1F !important;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+  box-shadow: var(--shadow-1) !important;
+}
+
+.shell.theme-dark .plan-card {
+  background: #121216 !important;
+  border-color: rgba(255, 255, 255, 0.06) !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark .plan-card .unit {
+  background: #1A1A20;
+  border-color: rgba(255, 255, 255, 0.065);
+}
+
+.shell.theme-dark .plan-card .unit:hover {
+  background: #212128;
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+/* Providers Uniform Grid Cards & Subtle Recessed Callouts */
+.shell .providers {
+  align-items: stretch;
+}
+
+.shell .provider {
+  display: flex;
+  flex-direction: column;
+}
+
+.shell .provider-more {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.shell.theme-dark .provider {
+  background: #1A1A1F;
+  border-color: rgba(255, 255, 255, 0.065);
+  box-shadow: var(--shadow-1);
+}
+
+.shell.theme-dark .provider:hover {
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+.shell.theme-dark .provider .error-line,
+.shell.theme-dark .provider .provider-notes {
+  background: #131317;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+
+/* Settings & Runtimes Tactile Matte Surfaces */
+.shell.theme-dark .settings-modern .settings-body,
+.shell.theme-dark .update-box,
+.shell.theme-dark .runtimes.card,
+.shell.theme-dark .ask-advanced {
+  background: #1A1A1F !important;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+  box-shadow: var(--shadow-1) !important;
+}
+
+.shell.theme-dark .role-deck .seat {
+  background: #222229 !important;
+  border-color: rgba(255, 255, 255, 0.065) !important;
+}
+
+.shell.theme-dark .settings-bar-tab.on {
+  background: #222229;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Direct ADE / Swarm / Interaction Cards / Workspace Options / Inline Note Edit */
+.run-opt-hold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.flow-interactions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.interaction-card {
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--bg-elev);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.interaction-card.is-compact {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.interaction-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.interaction-ico {
+  display: inline-flex;
+  color: var(--ink-2);
+}
+
+.interaction-prompt {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.interaction-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.interaction-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.interaction-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.swarm-lens {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px 0 24px;
+}
+
+.swarm-title {
+  font-size: 15px;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.swarm-spawn-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.swarm-spawn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+
+.swarm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 160px;
+}
+
+.swarm-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.swarm-worker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.swarm-worker-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.swarm-worker-summary {
+  margin: 0;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  line-height: 1.4;
+  max-height: 110px;
+  overflow: auto;
+}
+
+.swarm-posts {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.swarm-post {
+  display: flex;
+  gap: 8px;
+  font-size: 12.5px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+.swarm-post-author {
+  color: var(--ink);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.swarm-post-msg {
+  color: var(--ink-2);
+  word-break: break-word;
+}
+
+.swarm-post-form {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.swarm-post-form input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.subagent-live-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 2px 8px;
+}
+
+.subagent-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 260px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.subagent-live-chip:hover {
+  background: var(--bg-hover);
+}
+
+.subagent-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--good);
+  flex-shrink: 0;
+}
+
+.inline-note-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.inline-note-edit input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.fork-selected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  color: var(--ink);
+}
+
+.mission-rfc {
+  margin-top: 12px;
+}
+
+.mission-rfc-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.review-more-lines {
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+
+.run-composer-hint kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink);
+}
+
+/* ============================================================================
+   Unified 2nd-Half Sidebar Bots Roster & Rebuilt Brand Mark
+   ============================================================================ */
+
+.shell .side-brand-mark {
+  flex-shrink: 0;
+  color: var(--ink);
+}
+
+/* Keep Nav cleanly in the 1st half on /bots & /computer so SideBots takes the 2nd half */
+.shell .side.side-no-gallery .nav {
+  flex: 0 1 auto;
+  max-height: 44%;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+}
+
+.shell .side-bots {
+  flex: 1 1 52%;
+  min-height: 46%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 8px 8px 6px;
+  gap: 6px;
+}
+
+.shell .side-bots.is-embedded {
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow: visible;
+  margin-top: 10px;
+  padding: 10px 0 4px;
+  border-top: 1px solid var(--line);
+}
+
+.shell .side-bots-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 6px;
+  min-height: 24px;
+}
+
+.shell .side-bots-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.shell .side-bots-title:hover {
+  color: var(--ink);
+}
+
+.shell .side-bots-count {
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--muted);
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--faint);
+}
+
+.shell .side-bots-add {
+  width: 22px !important;
+  height: 22px !important;
+  min-height: 22px !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted);
+  border-radius: 6px;
+}
+
+.shell .side-bots-add:hover {
+  background: var(--bg-hover) !important;
+  color: var(--ink);
+}
+
+.shell .side-bots-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shell .side-bot-row {
+  width: 100%;
+  min-height: 36px;
+  height: auto;
+  padding: 5px 7px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  text-align: left;
+  color: var(--ink-2);
+  transition: background-color 130ms var(--ease), border-color 130ms var(--ease), color 130ms var(--ease);
+}
+
+.shell .side-bot-row:hover {
+  background: var(--bg-hover) !important;
+  color: var(--ink);
+}
+
+.shell .side-bot-row.on {
+  background: var(--bg-active) !important;
+  border-color: var(--line) !important;
+  color: var(--ink);
+}
+
+.shell.theme-dark .side-bot-row.on {
+  background: #1F1F26 !important;
+  border-color: rgba(255, 255, 255, 0.075) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05) !important;
+}
+
+.shell .side-bot-row-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 1px;
+}
+
+.shell .side-bot-row-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: inherit;
+}
+
+.shell .side-bot-row.on .side-bot-row-name {
+  font-weight: 600;
+}
+
+.shell .side-bot-row-sub {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--muted);
+}
+
+.shell .bot-conn-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--faint);
+  white-space: nowrap;
+}
+
+/* Keep custom Bot Store card actions calm & balanced (flagship CTA owns pure contrast) */
+.shell.theme-dark .bot-card {
+  background: #1A1A1F;
+  border-color: rgba(255, 255, 255, 0.065);
+  box-shadow: var(--shadow-1);
+}
+
+.shell.theme-dark .bot-card:hover {
+  border-color: rgba(255, 255, 255, 0.13);
+}
+
+.shell.theme-dark .bot-card-foot button.primary {
+  background: #26262E;
+  color: var(--ink);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.shell.theme-dark .bot-card-foot button.primary:hover:not(:disabled) {
+  background: #30303A;
+  color: var(--ink);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+
+/* ==========================================================================
+   Taskmaster Minimal Bot Creator, Clean Bots Gallery & Unified Bot Workspace
+   ========================================================================== */
+
+.shell .side-brand-mark {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  object-fit: cover;
+  display: block;
+  flex-shrink: 0;
+}
+
+.shell.theme-light .side-brand-mark {
+  filter: invert(1);
+}
+
+/* Slim, clean sidebar footer status pill (no redundant second hero avatar) */
+.shell .side-foot {
+  min-height: 44px !important;
+  padding: 6px 10px !important;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shell .side-bot-status.side-foot-status {
+  padding: 5px 9px !important;
+  min-height: 30px !important;
+  height: auto !important;
+  gap: 7px !important;
+  border-radius: 999px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  flex: 0 1 auto;
+}
+
+.shell .side-bot-status.side-foot-status:hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--line) !important;
+}
+
+.shell .side-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+
+.shell .side-status-dot.mood-idle,
+.shell .side-status-dot.mood-done {
+  background: var(--good);
+}
+
+.shell .side-status-dot.mood-thinking {
+  background: var(--ink);
+}
+
+.shell .side-status-dot.mood-listening {
+  background: var(--ask);
+}
+
+.shell .side-status-dot.mood-error {
+  background: var(--bad);
+}
+
+/* Single-line uncluttered sidebar bot rows */
+.shell .side-bot-row {
+  min-height: 32px;
+  padding: 4px 7px !important;
+  gap: 8px;
+}
+
+.shell .side-bot-row .side-bot-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+}
+
+/* Unified Bot Workspace Header */
+.shell .comp-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 18px;
+  min-height: 52px;
+}
+
+.shell .comp-head-left,
+.shell .comp-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.shell .bot-chat-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.shell .bot-chat-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  max-width: 180px;
+}
+
+.shell .comp-hero-identity {
+  gap: 10px;
+}
+
+.shell .comp-hero-title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+}
+
+/* Minimal, Uncluttered Bot Creator Modal */
+.shell .bot-modal.bot-modal-minimal {
+  width: min(440px, calc(100vw - 32px)) !important;
+  max-width: 440px !important;
+  border-radius: 20px !important;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-3);
+}
+
+.shell.theme-dark .bot-modal.bot-modal-minimal {
+  background: #17171B;
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.shell .bot-modal-minimal .bot-modal-head {
+  padding: 14px 18px 8px;
+  border-bottom: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.shell .bot-creator-flow {
+  padding: 4px 24px 20px !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+}
+
+.shell .bot-creator-stage {
+  width: 136px;
+  height: 136px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+}
+
+.shell .bot-creator-name-wrap {
+  width: 100%;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 6px 0;
+}
+
+.shell .bot-creator-name-input {
+  width: 100%;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+  text-align: center;
+  font-size: 16px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  padding: 6px 10px;
+}
+
+.shell .bot-creator-name-input::placeholder {
+  color: var(--muted);
+}
+
+.shell .bot-shape-grid {
+  width: 100%;
+  max-width: 320px;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  justify-items: center;
+}
+
+.shell .bot-shape-tile {
+  width: 60px;
+  height: 60px;
+  padding: 0 !important;
+  border-radius: 16px !important;
+  border: 1.5px solid transparent !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 140ms var(--ease);
+}
+
+.shell .bot-shape-tile:hover {
+  background: var(--bg-hover) !important;
+  transform: translateY(-1px);
+}
+
+.shell .bot-shape-tile.is-picked {
+  background: var(--bg-active) !important;
+  border-color: var(--line-strong) !important;
+}
+
+.shell.theme-dark .bot-shape-tile.is-picked {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
+}
+
+.shell .bot-color-dots {
+  width: 100%;
+  max-width: 300px;
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 12px 10px;
+  justify-items: center;
+  padding: 4px 0;
+}
+
+.shell .bot-color-dot {
+  width: 34px;
+  height: 34px;
+  padding: 3px !important;
+  border-radius: 999px !important;
+  border: 1.5px solid transparent !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 130ms var(--ease), border-color 130ms var(--ease);
+}
+
+.shell .bot-color-dot:hover {
+  transform: scale(1.08);
+}
+
+.shell .bot-color-dot.is-picked {
+  border-color: var(--ink) !important;
+}
+
+.shell .bot-color-dot > span {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: block;
+  box-shadow: inset 0 0 0 1px rgba(128, 128, 138, 0.26);
+}
+
+.shell .bot-creator-advanced {
+  width: 100%;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.shell .bot-creator-advanced > summary {
+  cursor: pointer;
+  list-style: none;
+  text-align: center;
+  user-select: none;
+  padding: 4px 0;
+}
+
+.shell .bot-creator-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.shell .bot-creator-advanced > summary:hover {
+  color: var(--ink);
+}
+
+.shell .bot-creator-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+}
+
+.shell .bot-modal-minimal .bot-modal-foot {
+  width: 100%;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Clean, Uncluttered Bot Store Cards */
+.shell .bot-hero-card.bot-hero-clean {
+  padding: 20px 24px;
+  border-radius: 16px;
+}
+
+.shell .bot-hero-clean .bot-hero-main {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  flex-wrap: wrap;
+}
+
+.shell .bot-hero-clean .bot-hero-copy {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.shell .bot-hero-clean .bot-hero-name {
+  margin: 0 0 4px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.shell .bot-hero-clean .bot-hero-desc {
+  margin: 0;
+  max-width: 520px;
+}
+
+.shell .bots-grid.bots-grid-clean {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: 14px;
+}
+
+.shell .bot-card.bot-card-clean {
+  padding: 12px;
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.shell .bot-card-surface {
+  width: 100%;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 14px 8px 6px !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  color: var(--ink);
+  border-radius: 12px;
+  transition: background-color 140ms var(--ease);
+}
+
+.shell .bot-card-surface:hover {
+  background: var(--bg-hover) !important;
+}
+
+.shell .bot-card-clean .bot-card-name {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  max-width: 100%;
+  text-align: center;
+}
+
+.shell .bot-card-clean .bot-card-foot {
+  padding-top: 0;
+  border-top: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Polish overrides from visual inspection */
+.shell .side-foot {
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+}
+
+.shell .side-foot-icons {
+  width: auto !important;
+  padding-top: 0 !important;
+  border-top: none !important;
+  margin-left: auto;
+}
+
+.shell input.bot-creator-name-input,
+.shell input.bot-creator-name-input:hover,
+.shell input.bot-creator-name-input:focus {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+.shell .bot-shape-tile {
+  width: 64px;
+  height: 64px;
+}
+
+.shell .bot-hero-clean .bot-hero-actions {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  gap: 8px !important;
+}
+
+/* Keep wrapped lens-bar from shrinking vertically under the stream card, and strip focus-visible box from frameless Bot Creator name input */
+.shell .lens-bar {
+  flex: 0 0 auto !important;
+}
+
+.shell .bot-modal.bot-modal-minimal input.bot-creator-name-input,
+.shell .bot-modal.bot-modal-minimal input.bot-creator-name-input:hover,
+.shell .bot-modal.bot-modal-minimal input.bot-creator-name-input:focus,
+.shell .bot-modal.bot-modal-minimal input.bot-creator-name-input:focus-visible {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+/* Keep New Run hero vertically balanced within viewport even when Options panel is expanded */
+.shell .route > .page.ask-page {
+  padding: 12px 24px 24px !important;
+}
+
+.shell .ask-hero {
+  gap: 12px !important;
+}
+
+.shell .ask-opts-panel {
+  padding: 12px 16px !important;
+  gap: 10px !important;
+}
+
+/* Phase 1: Unified highlighted Split/Unified CodeDiff, zero-GPU compact BotAvatar, and /phone pairing */
+.bot-avatar-flat {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+  flex: 0 0 auto;
+  overflow: hidden;
+}
+
+.diff-style-seg {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.diff-style-seg button {
+  padding: 2px 8px;
+  font-size: 11px;
+  min-height: 24px;
+}
+
+.code-diff {
+  width: 100%;
+  overflow-x: auto;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.diff-split-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.diff-split-table td.gutter {
+  width: 44px;
+  padding: 0 8px;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+  vertical-align: top;
+  border-right: 1px solid var(--line);
+}
+
+.diff-split-table td.gutter.split-mid {
+  border-left: 1px solid var(--line);
+}
+
+.diff-split-table td.gutter.commentable {
+  cursor: pointer;
+}
+
+.diff-split-table td.gutter.commentable:hover {
+  color: var(--ink);
+}
+
+.diff-split-table td.code-cell.split-half {
+  width: calc(50% - 44px);
+  padding: 0 10px 0 6px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  vertical-align: top;
+}
+
+.diff-split-table td.add {
+  background: color-mix(in srgb, var(--good) 10%, transparent);
+}
+
+.diff-split-table td.del {
+  background: color-mix(in srgb, var(--bad) 10%, transparent);
+}
+
+.diff-split-table td.empty {
+  background: color-mix(in srgb, var(--line) 28%, transparent);
+}
+
+.diff-split-table td.hunk {
+  padding: 4px 10px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--line) 35%, transparent);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.diff-intra-add {
+  background: color-mix(in srgb, var(--good) 26%, transparent);
+  border-radius: 2px;
+}
+
+.diff-intra-del {
+  background: color-mix(in srgb, var(--bad) 26%, transparent);
+  border-radius: 2px;
+}
+
+.phone-pair-card {
+  margin-top: 16px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.tb-switch-proj {
+  margin-left: -2px;
+  color: var(--muted);
+}
+
+.tb-switch-proj:hover {
+  color: var(--ink);
+}
+
+/* Flat 2D icon fallback used on coding routes so BotScene3D Three.js stays unloaded there */
+.shell .bot-avatar-flat {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.shell .bot-avatar-flat-icon {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 6px;
+  display: block;
+}
+
+.shell.theme-light .bot-avatar-flat-icon {
+  filter: invert(1);
+}
+
+/* ==========================================================================
+   Home Top Bar Precision Centering, Unified Composer Controls & Modal Polish
+   ========================================================================== */
+
+/* 1. Single Centered Top Pill Bar on Start a New Project */
+.shell .home-mode-bar {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  margin: 0 auto 10px !important;
+}
+
+.shell .home-mode-bar .home-mode {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 2px;
+  padding: 3px;
+  margin: 0 auto !important;
+  border-radius: 999px;
+  max-width: 100%;
+}
+
+.shell .home-mode-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 3px;
+  background: var(--line-strong);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.shell .home-mode .home-mode-link {
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  border-radius: 999px !important;
+  padding: 5px 11px !important;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+.shell .home-mode .home-mode-link:hover {
+  background: var(--bg-hover) !important;
+  color: var(--ink) !important;
+}
+
+@media (max-width: 680px) {
+  .shell .home-mode-bar .home-mode {
+    flex-wrap: wrap;
+    border-radius: 16px;
+  }
+  .shell .home-mode-sep {
+    display: none;
+  }
+}
+
+/* 2. Consistent Composer Footer Grammar (Dark AND Light — unified calm ghost pills + crisp send CTA) */
+.shell .composer-foot-unified {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+.shell .composer-foot-unified .composer-models {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.shell .composer-foot-unified .composer-end-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.shell .composer-foot-unified .mode-picker {
+  border: 1px solid var(--line) !important;
+  background: var(--bg-sunken) !important;
+  border-radius: 999px !important;
+  padding: 2px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+}
+
+.shell .composer-foot-unified .mode-picker button {
+  height: 22px !important;
+  min-height: 22px !important;
+  padding: 0 9px !important;
+  border-radius: 999px !important;
+  font-size: 12px !important;
+}
+
+.shell .composer-foot-unified .model-pill,
+.shell .composer-foot-unified .run-opt,
+.shell .composer-foot-unified .select-pill,
+.shell .composer-foot-unified .access-pill,
+.shell .composer-foot-unified .attach-btn {
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+  border-radius: 8px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  font-size: 12.5px !important;
+  color: var(--ink-2);
+  transition: background-color 130ms var(--ease), border-color 130ms var(--ease), color 130ms var(--ease);
+}
+
+.shell .composer-foot-unified .model-pill:hover,
+.shell .composer-foot-unified .run-opt:hover,
+.shell .composer-foot-unified .select-pill:hover,
+.shell .composer-foot-unified .access-pill:hover,
+.shell .composer-foot-unified .attach-btn:hover,
+.shell .composer-foot-unified .run-opt.on,
+.shell .composer-foot-unified .access-pill.on,
+.shell .composer-foot-unified [aria-pressed="true"],
+.shell .composer-foot-unified [data-state="open"] {
+  background: var(--bg-hover) !important;
+  border-color: var(--line) !important;
+  color: var(--ink) !important;
+}
+
+.shell.theme-dark .composer-foot-unified .model-pill:hover,
+.shell.theme-dark .composer-foot-unified .run-opt:hover,
+.shell.theme-dark .composer-foot-unified .select-pill:hover,
+.shell.theme-dark .composer-foot-unified .access-pill:hover,
+.shell.theme-dark .composer-foot-unified .attach-btn:hover,
+.shell.theme-dark .composer-foot-unified .run-opt.on,
+.shell.theme-dark .composer-foot-unified .access-pill.on,
+.shell.theme-dark .composer-foot-unified [aria-pressed="true"],
+.shell.theme-dark .composer-foot-unified [data-state="open"] {
+  background: #25252D !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: var(--ink) !important;
+}
+
+.shell .composer-foot-unified .composer-pill-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--line);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+/* 3. Clean Inline Folder Path & Calm Choose-Providers Hint Under Home Composer */
+.shell .home-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 6px 0;
+  font-size: 12px;
+}
+
+.shell .home-inline-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.shell .home-folder-prefix {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.shell .home-folder-input {
+  height: 24px !important;
+  min-height: 24px !important;
+  padding: 0 6px !important;
+  border: 1px solid transparent !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-size: 12px !important;
+  color: var(--ink-2);
+  max-width: 220px;
+  transition: background-color 130ms var(--ease), border-color 130ms var(--ease);
+}
+
+.shell .home-folder-input:hover,
+.shell .home-folder-input:focus {
+  background: var(--bg-elev) !important;
+  border-color: var(--line) !important;
+  color: var(--ink);
+}
+
+.shell .home-choose {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.shell .home-choose button.link {
+  color: var(--ink-2);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--line-strong);
+}
+
+.shell .home-choose button.link:hover {
+  color: var(--ink);
+  text-decoration-color: var(--ink);
+}
+
+/* 4. Edge-to-Edge Frameless Bot Creator Name Input (beats :not(...) focus-visible specificity) */
+.shell .bot-modal.bot-modal-minimal .bot-creator-name-wrap {
+  width: calc(100% + 48px);
+  margin: 0 -24px;
+  padding: 6px 24px;
+}
+
+.shell .bot-modal.bot-modal-minimal .bot-creator-flow .bot-creator-name-wrap input.bot-creator-name-input,
+.shell .bot-modal.bot-modal-minimal .bot-creator-flow .bot-creator-name-wrap input.bot-creator-name-input:hover,
+.shell .bot-modal.bot-modal-minimal .bot-creator-flow .bot-creator-name-wrap input.bot-creator-name-input:focus,
+.shell .bot-modal.bot-modal-minimal .bot-creator-flow .bot-creator-name-wrap input.bot-creator-name-input:focus-visible {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+/* Unify New Run composer Budget Cap & right-side icon buttons with Home's calm borderless-until-hover grammar */
+.shell .composer-foot-unified .budget-pill,
+.shell .composer-foot-unified .composer-end-actions button:not(.send-btn) {
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+  border-radius: 8px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  color: var(--ink-2);
+}
+
+.shell .composer-foot-unified .budget-pill:hover,
+.shell .composer-foot-unified .composer-end-actions button:not(.send-btn):hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--line) !important;
+  color: var(--ink) !important;
+}
+
+.shell.theme-dark .composer-foot-unified .budget-pill:hover,
+.shell.theme-dark .composer-foot-unified .composer-end-actions button:not(.send-btn):hover {
+  background: #25252D !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  color: var(--ink) !important;
+}
+
+/* 5. RoleDeck Quick Start actions & Home composer parity extras */
+.deck-suggest-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.shell .home-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.shell .home-options-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: color 120ms var(--ease), border-color 120ms var(--ease), background-color 120ms var(--ease);
+}
+
+.shell .home-options-btn:hover,
+.shell .home-options-btn.on {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  background: var(--bg-elev);
+}
+
+.home-run-extras {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.home-doctor-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.home-doctor-status.tone-emerald {
+  color: var(--good);
+}
+
+.home-doctor-status.tone-amber {
+  color: var(--ask);
+}
+
+.home-doctor-status.tone-rose {
+  color: var(--bad);
+}
+
+/* Keep composer-end-actions (Attach + Send) on the same bottom row as wrapped composer controls — zero blank bottom band */
+.shell .composer-foot-unified {
+  flex-wrap: nowrap !important;
+  align-items: flex-end !important;
+  padding: 6px 10px 8px 10px !important;
+}
+
+.shell .composer-foot-unified .composer-models {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  flex-wrap: wrap !important;
+}
+
+.shell .composer-foot-unified .composer-end-actions {
+  flex: 0 0 auto !important;
+  align-self: flex-end !important;
+  margin-left: 0 !important;
+}
+
+/* Prevent folder path & Options/Approvals from colliding on narrow mobile widths */
+.shell .home-meta {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.shell .home-meta .home-folder-input {
+  min-width: 110px;
+}
+
+
+/* ==========================================================================
+   Stealth Matte Obsidian Dark Palette — Ultra-Dark Zero-Gloss Monochrome,
+   Precision Hairline Architecture & Sleek Futuristic Restraint
+   (Dark mode strictly monochrome; status colors & diff panel untouched)
+   ========================================================================== */
+
+.shell.theme-dark {
+  --bg: #070709;
+  --bg-side: #050506;
+  --bg-elev: #0E0E11;
+  --bg-elev-2: #151519;
+  --bg-sunken: #030304;
+  --bg-hover: rgba(255, 255, 255, 0.045);
+  --bg-active: rgba(255, 255, 255, 0.085);
+  --ink: #F5F5F7;
+  --ink-2: #C6C6CE;
+  --muted: #8A8A94;
+  --faint: rgba(255, 255, 255, 0.035);
+  --line: rgba(255, 255, 255, 0.07);
+  --line-strong: rgba(255, 255, 255, 0.14);
+  --glass-bg: #0E0E11;
+  --glass-bg-strong: #121216;
+  --glass-rim: rgba(255, 255, 255, 0.08);
+  --glass-rim-bright: rgba(255, 255, 255, 0.16);
+  --shadow-glass-1: 0 2px 10px rgba(0, 0, 0, 0.42);
+  --shadow-glass-2: 0 12px 32px -12px rgba(0, 0, 0, 0.72);
+  color-scheme: dark;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+/* Themed browser surfaces: selection, caret, tabular numerals */
+.shell.theme-dark ::selection {
+  background: rgba(255, 255, 255, 0.18);
+  color: #FFFFFF;
+}
+
+.shell.theme-dark input,
+.shell.theme-dark textarea,
+.shell.theme-dark [contenteditable="true"] {
+  caret-color: #F5F5F7;
+}
+
+.shell.theme-dark .runrow,
+.shell.theme-dark .side-bots-count,
+.shell.theme-dark .lens-badge,
+.shell.theme-dark .tb-usage-btn {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Pure Matte Obsidian Canvas & Titlebar (Zero Gloss, Zero Grid Noise) */
+.shell.theme-dark .titlebar {
+  background-color: #070709;
+  background-image: none;
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+.shell.theme-dark .main {
+  background-color: #070709;
+  background-image: none;
+}
+
+.shell.theme-dark .gallery-page,
+.shell.theme-dark .comp-bot-page,
+.shell.theme-dark .bots-page {
+  background: transparent;
+}
+
+/* Pitch-Dark Matte Sidebar Rail */
+.shell.theme-dark .side {
+  background-color: #050506;
+  background-image: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.065);
+  box-shadow: none;
+}
+
+.shell.theme-dark .side .palette-hint {
+  background-color: #0D0D10;
+  background-image: none;
+  border-color: rgba(255, 255, 255, 0.07);
+  box-shadow: none;
+}
+
+.shell.theme-dark .side .palette-hint:hover {
+  background-color: #151519;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.shell.theme-dark .side .side-new-run-btn {
+  background-color: #0E0E11;
+  background-image: none;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+
+.shell.theme-dark .side .side-new-run-btn:hover {
+  background-color: #16161B;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+/* Crisp Matte Active Pills in Sidebar */
+.shell.theme-dark .nav a.on,
+.shell.theme-dark .side-bot-row.on,
+.shell.theme-dark .runrow.on {
+  background-color: #141418 !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  color: #F5F5F7 !important;
+  box-shadow: none !important;
+}
+
+/* Clean Titanium-White Headlines */
+.shell.theme-dark .home-above h1,
+.shell.theme-dark .ask-head-row h1,
+.shell.theme-dark .comp-hero-title,
+.shell.theme-dark .bots-title {
+  color: #F5F5F7;
+  text-shadow: none;
+}
+
+/* Sleek Matte Composers (Home, New Run, Bot Chat, Run View) */
+.shell.theme-dark .home-composer .composer,
+.shell.theme-dark .ask-hero .composer,
+.shell.theme-dark .run .composer,
+.shell.theme-dark .comp-bot-page .comp-composer {
+  background-color: #0E0E11 !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.095) !important;
+  box-shadow: 0 12px 36px -14px rgba(0, 0, 0, 0.78) !important;
+}
+
+.shell.theme-dark .home-composer .composer:focus-within,
+.shell.theme-dark .ask-hero .composer:focus-within,
+.shell.theme-dark .run .composer:focus-within,
+.shell.theme-dark .comp-bot-page .comp-composer:focus-within {
+  background-color: #101014 !important;
+  border-color: rgba(255, 255, 255, 0.22) !important;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.06),
+    0 16px 44px -14px rgba(0, 0, 0, 0.85) !important;
+}
+
+/* Precision Recessed Segmented Capsules */
+.shell.theme-dark .home-mode,
+.shell.theme-dark .composer-foot-unified .mode-picker,
+.shell.theme-dark .comp-mode-seg,
+.shell.theme-dark .lens-tabs {
+  background-color: #0A0A0D !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark .home-mode button.on,
+.shell.theme-dark .composer-foot-unified .mode-picker button.on,
+.shell.theme-dark .comp-mode-btn.is-on,
+.shell.theme-dark .lens-tab.on {
+  background-color: #1B1B21 !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #F5F5F7 !important;
+  box-shadow: none !important;
+}
+
+/* Matte Architectural Cards (Zero Specular Sheen) */
+.shell.theme-dark .bot-hero-card.bot-hero-clean {
+  background-color: #0E0E11 !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.085) !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark .bot-card,
+.shell.theme-dark .home-strip .gallery-card,
+.shell.theme-dark .comp-suggestion-card,
+.shell.theme-dark .ask-opts-panel,
+.shell.theme-dark .provider-card,
+.shell.theme-dark .settings-card,
+.shell.theme-dark .bots-empty,
+.shell.theme-dark .role-card {
+  background-color: #0E0E11 !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-color: rgba(255, 255, 255, 0.075) !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark .bot-card:hover,
+.shell.theme-dark .home-strip .gallery-card:hover,
+.shell.theme-dark .comp-suggestion-card:hover,
+.shell.theme-dark .provider-card:hover {
+  background-color: #131318 !important;
+  border-color: rgba(255, 255, 255, 0.15) !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark .home-strip .frame.typed {
+  background-color: #08080A;
+  border-bottom-color: rgba(255, 255, 255, 0.06);
+}
+
+/* Clean Matte Bot Workspace Header Bar */
+.shell.theme-dark .comp-chat-head {
+  background-color: #070709;
+  background-image: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.065);
+}
+
+/* Matte Precision Modals, Command Palette & Popovers (no transform animation on popovers) */
+.shell.theme-dark .bot-modal.bot-modal-minimal,
+.shell.theme-dark .palette,
+.shell.theme-dark .showall-dialog,
+.shell.theme-dark .comp-global-popup,
+.shell.theme-dark .prov-pop,
+.shell.theme-dark .pop-menu,
+.shell.theme-dark .select-pop {
+  background-color: #0C0C0F !important;
+  background-image: none !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid rgba(255, 255, 255, 0.11) !important;
+  box-shadow: 0 24px 64px -16px rgba(0, 0, 0, 0.88) !important;
+}
+
+.shell.theme-dark .bot-modal-backdrop {
+  background: rgba(2, 2, 3, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.shell.theme-dark .bot-shape-tile.is-picked {
+  background-color: #18181E !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.24) !important;
+  box-shadow: none !important;
+}
+
+/* Razor-Crisp Matte White Primary CTAs & Send Buttons (Zero Gloss, Zero Glow) */
+.shell.theme-dark button.primary,
+.shell.theme-dark .button.primary,
+.shell.theme-dark .composer-foot-unified .send-btn,
+.shell.theme-dark .comp-send-btn:not(.is-stop) {
+  background-color: #F4F4F6 !important;
+  background-image: none !important;
+  color: #050506 !important;
+  border: 1px solid #F4F4F6 !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark button.primary:hover:not(:disabled),
+.shell.theme-dark .button.primary:hover,
+.shell.theme-dark .composer-foot-unified .send-btn:hover:not(:disabled),
+.shell.theme-dark .comp-send-btn:not(.is-stop):hover:not(:disabled) {
+  background-color: #FFFFFF !important;
+  border-color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+
+/* Stealth Matte Secondary Chat Buttons on Custom Bot Cards */
+.shell.theme-dark .bot-card-foot button.primary {
+  background-color: #151519 !important;
+  background-image: none !important;
+  color: #F5F5F7 !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  box-shadow: none !important;
+}
+
+.shell.theme-dark .bot-card-foot button.primary:hover:not(:disabled) {
+  background-color: #1E1E24 !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+  color: #FFFFFF !important;
+}
+
+/* Matte Mobile Bottom Bar */
+.shell.theme-dark .mobile-bottom-bar {
+  background-color: #050506;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: none;
+}
+
+/* Clean Minimal Stage Pedestal Behind Hero Bot */
+.shell.theme-dark .bot-stage-aura.is-hero::before {
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.045) 0%, transparent 66%);
+  opacity: 0.7;
+}
+
+/* ==========================================================================
+   Roles & Pages Compact Floating Pop-up + Borderless Editorial Runs UI
+   (Both Light & Dark — Zero Nested Squares, Sleek Architectural Flow)
+   ========================================================================== */
+
+/* ---------- 1. Roles & Pages: Compact Floating Pop-up Style ---------- */
+
+.shell .options-slide.open {
+  overflow: visible;
+}
+
+.shell .options-slide-inner {
+  overflow: visible;
+}
+
+.shell .ask-advanced {
+  max-width: 560px;
+  width: 100%;
+  margin: 10px auto 0;
+  padding: 14px 16px 16px;
+  border-radius: 16px;
+  background-color: var(--bg-elev) !important;
+  border: 1px solid var(--line-strong) !important;
+  box-shadow: 0 18px 44px -16px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.04) !important;
+  gap: 10px;
+}
+
+.shell.theme-dark .ask-advanced {
+  background-color: #0C0C0F !important;
+  border-color: rgba(255, 255, 255, 0.11) !important;
+  box-shadow: 0 24px 60px -16px rgba(0, 0, 0, 0.85) !important;
+}
+
+.shell .ask-advanced > .row.between {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.shell .ask-advanced .section-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  margin: 0;
+}
+
+/* Compact RoleDeck: Zero Bulky 4-Column Square Boxes */
+.shell .ask-advanced .role-deck {
+  gap: 8px;
+}
+
+.shell .ask-advanced .deck-ask {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  margin: 0;
+}
+
+/* Quiet Micro Status Strip Instead of Heavy Pills */
+.shell .ask-advanced .deck-harness {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+}
+
+.shell .ask-advanced .deck-harness-pill {
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  font-size: 11px;
+  color: var(--muted);
+  gap: 5px;
+}
+
+/* Clean Inline Quick-Setup Row */
+.shell .ask-advanced .deck-suggest-bar {
+  background: transparent !important;
+  border: none !important;
+  border-top: 1px solid var(--line) !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  padding: 7px 0 !important;
+  gap: 8px;
+}
+
+.shell .ask-advanced .deck-suggest-copy {
+  font-size: 11.5px;
+}
+
+.shell .ask-advanced .deck-suggest-actions button {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+
+/* Sleek Borderless List Rows for Master / Mid / Worker / Reviewer */
+.shell .ask-advanced .deck-grid {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+}
+
+.shell .ask-advanced .role-deck .seat {
+  display: grid !important;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 6px 8px !important;
+  border-radius: 10px !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  transition: background-color 140ms ease;
+}
+
+.shell .ask-advanced .role-deck .seat:hover {
+  background: var(--bg-hover) !important;
+}
+
+.shell .ask-advanced .role-deck .seat-head {
+  gap: 7px;
+  margin: 0;
+}
+
+.shell .ask-advanced .role-deck .seat-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.shell .ask-advanced .role-deck .seat .prov-btn {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  background-color: var(--bg-sunken);
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.shell.theme-dark .ask-advanced .role-deck .seat .prov-btn {
+  background-color: #141418;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+.shell .ask-advanced .role-deck .seat .prov-btn:hover {
+  border-color: var(--line-strong);
+}
+
+.shell .ask-advanced .role-deck .seat-suggest {
+  margin: 0;
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 999px;
+  background: transparent;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  white-space: nowrap;
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shell .ask-advanced .role-deck .seat-suggest:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+/* Hide Verbose Role Hints Inside Compact Pop-up Unless There Is a Problem */
+.shell .ask-advanced .role-deck .seat .seat-hint {
+  display: none;
+}
+
+.shell .ask-advanced .role-deck .seat.bad .seat-hint {
+  display: block;
+  grid-column: 2 / -1;
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.shell .ask-advanced .quiet-check {
+  padding-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Compact Pages Picker & Bottom Fields */
+.shell .ask-advanced .pages-picker {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  gap: 8px;
+}
+
+.shell .ask-advanced .pages-picker .seg {
+  border-radius: 999px;
+  padding: 2px;
+}
+
+.shell .ask-advanced .pages-picker .seg-item {
+  border-radius: 999px;
+  min-width: 28px;
+  height: 24px;
+  font-size: 12px;
+}
+
+.shell .ask-advanced .grid.two {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  gap: 10px;
+}
+
+.shell .ask-advanced .field-hint {
+  display: none;
+}
+
+.shell .ask-advanced .field input {
+  height: 32px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+
+/* ---------- 2. Runs UI: Editorial Borderless Flow (Light & Dark) ---------- */
+
+/* Top Action Strip — Low-Chrome Borderless Controls */
+.shell .flow-top {
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.shell .flow-top-actions button:not(.primary) {
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  border-radius: 999px !important;
+  color: var(--ink-2);
+  box-shadow: none !important;
+}
+
+.shell .flow-top-actions button:not(.primary):hover {
+  background: var(--bg-hover) !important;
+  border-color: var(--line) !important;
+  color: var(--ink);
+}
+
+/* Lens Tabs — Clean Borderless Underline Strip (No Box Around Tabs) */
+.shell .lens-bar {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0;
+  gap: 12px;
+  align-items: center;
+}
+
+.shell .lens-tabs {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  gap: 4px !important;
+}
+
+.shell .lens-tab {
+  position: relative;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 8px 8px 0 0 !important;
+  box-shadow: none !important;
+  padding: 8px 11px !important;
+  color: var(--muted) !important;
+}
+
+.shell .lens-tab:hover {
+  color: var(--ink) !important;
+  background: transparent !important;
+}
+
+.shell .lens-tab.on {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  color: var(--ink) !important;
+  font-weight: 600;
+}
+
+.shell .lens-tab.on::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--ink);
+}
+
+/* Stream Filter Chips — Clean Borderless Pills */
+.shell .stream-filters {
+  gap: 2px;
+}
+
+.shell .filter-chip {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 999px !important;
+  padding: 4px 10px !important;
+  color: var(--muted);
+  font-size: 12px;
+  box-shadow: none !important;
+}
+
+.shell .filter-chip:hover:not(:disabled) {
+  background: var(--bg-hover) !important;
+  color: var(--ink);
+}
+
+.shell .filter-chip.on {
+  background: var(--bg-active) !important;
+  border: none !important;
+  color: var(--ink) !important;
+  font-weight: 500;
+}
+
+/* Editorial Request Prompt — No Heavy Outer Square Box */
+.shell .user-prompt,
+.shell.theme-dark .user-prompt,
+.shell.theme-light .user-prompt {
+  background: transparent !important;
+  border: none !important;
+  border-left: 2px solid var(--line-strong) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 2px 0 12px 16px !important;
+  margin-bottom: 4px;
+}
+
+.shell .user-prompt-body {
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: -0.01em;
+}
+
+/* Agent Stream Sections — Clean Hairline-Separated Timeline (Zero Outer Boxes) */
+.shell .agent-card,
+.shell .agent-card.is-master,
+.shell .agent-card.is-worker,
+.shell .agent-card.is-open,
+.shell.theme-dark .agent-card,
+.shell.theme-dark .agent-card.is-master,
+.shell.theme-dark .agent-card.is-worker,
+.shell.theme-dark .agent-card.is-open,
+.shell .past-turn,
+.shell.theme-dark .past-turn {
+  background: transparent !important;
+  border: none !important;
+  border-top: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 14px 2px !important;
+}
+
+.shell .agent-card .agent-head {
+  padding: 2px 0;
+  border-radius: 8px;
+}
+
+.shell .agent-card .agent-head:hover {
+  background: transparent;
+}
+
+/* Overall Plan — Clean Left-Rail Architectural Section (No Nested Box) */
+.shell .plan-card,
+.shell .plan-card.plan-drafting,
+.shell.theme-dark .plan-card,
+.shell.theme-dark .plan-card.plan-drafting {
+  background: transparent !important;
+  border: none !important;
+  border-left: 2px solid var(--line-strong) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 4px 0 4px 16px !important;
+  margin: 10px 0 6px 6px !important;
+  gap: 10px;
+}
+
+.shell .plan-card-meta {
+  gap: 10px;
+}
+
+.shell .plan-pill {
+  border: none !important;
+  background: transparent !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+/* Worker Plan Rows — Borderless Hairline List (Zero Stacked Squares) */
+.shell .plan-workers {
+  gap: 0 !important;
+  border-top: 1px solid var(--line);
+}
+
+.shell .plan-worker {
+  background: transparent !important;
+  border: none !important;
+  border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  padding: 9px 6px !important;
+  transition: background-color 140ms ease;
+}
+
+.shell .plan-worker:hover {
+  background: var(--bg-hover) !important;
+  border-radius: 8px !important;
+}
+
+.shell .plan-worker-glob .glob-chip,
+.shell .glob-files .glob-chip {
+  background: var(--faint) !important;
+  border: none !important;
+  border-radius: 6px !important;
+  padding: 2px 7px !important;
+  font-size: 11.5px;
+}
+
+.shell .plan-jump {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 999px !important;
+  padding: 3px 9px !important;
+  color: var(--muted) !important;
+  font-weight: 500;
+}
+
+.shell .plan-jump:hover {
+  background: var(--bg-active) !important;
+  color: var(--ink) !important;
+}
+
+/* Right Side Panel Tabs — Same Clean Borderless Underline Style */
+.shell .run-side-tabs,
+.shell .side-panel-tabs {
+  background: transparent !important;
+  border-bottom: 1px solid var(--line);
+}
+
+@media (max-width: 640px) {
+  .shell .ask-advanced .role-deck .seat {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
+
+/* ---------- 3. Roles & Pages True Floating Pop-up ---------- */
+
+.shell .roles-pop-anchor {
+  position: static;
+  height: 0;
+  width: 0;
+  overflow: visible;
+}
+
+.shell .ask-advanced.roles-popup {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  width: min(440px, calc(100vw - 32px));
+  max-width: 440px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
+  margin: 0 !important;
+  z-index: 60;
+  border-radius: 14px;
+  padding: 13px 15px 14px;
+  gap: 8px;
+  box-shadow: 0 24px 64px -12px rgba(0, 0, 0, 0.24), 0 0 0 1px var(--line-strong) !important;
+  animation: tm-fade-only 140ms ease-out;
+}
+
+.shell.theme-dark .ask-advanced.roles-popup {
+  background-color: #0D0D11 !important;
+  border-color: rgba(255, 255, 255, 0.13) !important;
+  box-shadow: 0 28px 72px -12px rgba(0, 0, 0, 0.92), 0 0 0 1px rgba(255, 255, 255, 0.06) !important;
+}
+
+.shell .ask-advanced.roles-popup .role-deck .seat {
+  grid-template-columns: 82px minmax(0, 1fr) auto;
+  padding: 4px 6px !important;
+}
+
+.shell .ask-advanced.roles-popup .role-deck .seat-suggest {
+  max-width: 118px;
+}
+
+.shell .ask-advanced.roles-popup .roles-popup-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}

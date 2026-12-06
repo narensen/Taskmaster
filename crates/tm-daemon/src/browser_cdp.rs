@@ -1080,6 +1080,9 @@ impl BrowserCdpTools {
 
     async fn resolve_active_target_async(&self) -> anyhow::Result<CdpTarget> {
         let port = self.port;
+        if !is_cdp_reachable(port) && crate::virtual_desktop::active_virtual_display().is_some() {
+            self.ensure_virtual_chrome(None).await?;
+        }
         let preferred = self.active_tab_id.lock().unwrap().clone();
         let chosen = tokio::task::spawn_blocking(move || -> anyhow::Result<CdpTarget> {
             let targets = list_page_targets(port)?;

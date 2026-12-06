@@ -45,6 +45,11 @@ for bin in tm-daemon tm-review tm-commons; do
   echo "bin $bindir/$bin" >> "$manifest.new"
   echo "  added    $bindir/$bin"
 done
+if [ -f "$here/tm-flow" ]; then
+  install -m 755 "$here/tm-flow" "$bindir/tm-flow"
+  echo "bin $bindir/tm-flow" >> "$manifest.new"
+  echo "  added    $bindir/tm-flow"
+fi
 # `taskmaster` (`tm`) is tm-daemon by its product name: `taskmaster run`, `tm serve .`.
 ln -sf tm-daemon "$bindir/taskmaster"
 echo "bin $bindir/taskmaster" >> "$manifest.new"

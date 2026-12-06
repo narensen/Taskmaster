@@ -11,19 +11,19 @@ export const MODES: { id: RunMode; label: string; icon: typeof Bot; title: strin
     id: "auto",
     label: "Auto",
     icon: Wand2,
-    title: "Auto: a fix or a small change goes to one agent, anything bigger to the master and its workers.",
-  },
-  {
-    id: "code",
-    label: "Code",
-    icon: Network,
-    title: "Code: the master plans the work and parallel workers build it.",
+    title: "Auto: focused tasks run in a direct agent thread; multi-module builds escalate to Swarm orchestrator.",
   },
   {
     id: "agent",
     label: "Agent",
     icon: Bot,
-    title: "Agent (Direct ADE): one interactive agent owns the workspace with .flow retrieval, LSP, skills, and recursive subagents. No planning step.",
+    title: "Direct Agent: one interactive agent starts immediately (no plan gate) with Local or Worktree checkout and optional Swarm anytime.",
+  },
+  {
+    id: "code",
+    label: "Swarm",
+    icon: Network,
+    title: "Swarm (Orchestrator): master plans locked contracts and parallel isolated-worktree workers build and verify together.",
   },
 ];
 

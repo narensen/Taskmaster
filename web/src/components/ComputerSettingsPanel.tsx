@@ -22,6 +22,7 @@ const DEFAULT_COMPUTER_SETTINGS: ComputerSettings = {
   stall_secs: 75,
   capture_settle_ms: 120,
   strict_verification: true,
+  allow_terminal: true,
 };
 
 const PPTX_THEME_OPTIONS = [
@@ -250,6 +251,18 @@ export function ComputerSettingsPanel({
       <div className="comp-settings-group">
         <div className="comp-settings-title">Rigour, Self-Scheduling &amp; Limits</div>
         <div className="comp-settings-toggles">
+          <div className="row between gap small">
+            <div>
+              <div className="small strong">Allow direct terminal (<span className="mono">use_terminal</span>)</div>
+              <div className="small muted">Run CLI commands, package installs, and scripts directly instead of typing in GUI terminals (sensitive commands still ask confirmation)</div>
+            </div>
+            <Switch
+              on={form.allow_terminal !== false}
+              label="Allow direct terminal"
+              testId="computer-allow-terminal-switch"
+              onChange={(v) => setForm((f) => ({ ...f, allow_terminal: v }))}
+            />
+          </div>
           <div className="row between gap small">
             <div>
               <div className="small strong">Strict completion verification</div>

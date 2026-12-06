@@ -1,0 +1,22 @@
+#cloud-config
+# Oracle Cloud Always-Free ARM64 (VM.Standard.A1.Flex — 4 OCPUs, 24 GB RAM) cloud-init
+# Paste into OCI Console -> Create Instance -> Show advanced options -> Management -> User data.
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - jq
+  - ripgrep
+  - bubblewrap
+  - ufw
+  - build-essential
+  - pkg-config
+  - libssl-dev
+  - unzip
+  - qrencode
+
+runcmd:
+  - |
+    su - ubuntu -c 'curl -fsSL https://raw.githubusercontent.com/narensen/Taskmaster/main/deploy/oracle-arm/setup-oracle-vm.sh | bash'

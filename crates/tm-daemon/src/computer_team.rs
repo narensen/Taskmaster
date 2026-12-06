@@ -106,6 +106,8 @@ pub struct ComputerSettings {
     pub capture_settle_ms: u64,
     #[serde(default = "default_true")]
     pub strict_verification: bool,
+    #[serde(default = "default_true")]
+    pub allow_terminal: bool,
 }
 
 impl Default for ComputerSettings {
@@ -127,6 +129,7 @@ impl Default for ComputerSettings {
             stall_secs: default_stall_secs(),
             capture_settle_ms: default_settle_ms(),
             strict_verification: true,
+            allow_terminal: true,
         }
     }
 }
@@ -1320,23 +1323,82 @@ impl ComputerTeamManager {
             live.clone(),
             records.clone(),
         );
+        let comp_settings = load_computer_settings();
         // A computer bot drives the desktop until the person saves computer_use: false.
         // Coding runs still require the opt-in flag. An unset settings file must not pause the bot.
         let computer_desktop_enabled =
             bot.has_capability("computer") && crate::computer_use::computer_bot_desktop_enabled(&project);
+        let terminal_enabled =
+            comp_settings.allow_terminal && (computer_desktop_enabled || bot.has_capability("code"));
         let computer_tools = ComputerTools::new(computer_desktop_enabled, live.clone());
         let browser_cdp_tools = BrowserCdpTools::new();
         let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
-        let computer_access_tools = crate::computer_access::ComputerAccessTools::new(
+        let terminal_cfg = if terminal_enabled {
+            let mgr_term = Arc::clone(self);
+            let sid_term = session_id.to_string();
+            let confirmer: crate::computer_access::TerminalConfirmer =
+                Arc::new(move |agent_page, why, cmd_preview, cwd_display| {
+                    let mgr_c = Arc::clone(&mgr_term);
+                    let sid_c = sid_term.clone();
+                    Box::pin(async move {
+                        let (agent_id, agent_name) = if agent_page == "main" {
+                            ("main".to_string(), "Main Agent".to_string())
+                        } else if let Some(sess) = mgr_c.get(&sid_c)
+                            && let Some(active) = sess.agents.iter().rev().find(|a| a.id != "main" && a.status == "working")
+                        {
+                            (active.id.clone(), active.name.clone())
+                        } else {
+                            ("worker".to_string(), "Specialist Agent".to_string())
+                        };
+                        let decision = mgr_c
+                            .wait_for_human(
+                                &sid_c,
+                                &agent_id,
+                                HumanHandoffPrompt {
+                                    agent_name,
+                                    category: "confirmation".into(),
+                                    reason: format!("Approve terminal command? ({why})"),
+                                    instructions: format!(
+                                        "Command:\n`{cmd_preview}`\nDirectory: `{cwd_display}`\n\nChoose Approve & run to execute it, or Deny to stop."
+                                    ),
+                                    options: vec!["Approve & run".into(), "Deny".into()],
+                                },
+                            )
+                            .await;
+                        if !decision.resume {
+                            return Ok(false);
+                        }
+                        let note = decision.note.unwrap_or_default().trim().to_ascii_lowercase();
+                        let declined = note.starts_with("deny")
+                            || note.starts_with("cancel")
+                            || note.starts_with("reject")
+                            || note == "no"
+                            || note == "stop";
+                        Ok(!declined)
+                    })
+                });
+            let default_cwd = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| project.clone());
+            crate::computer_access::TerminalConfig::enabled(
+                default_cwd,
+                comp_settings.approval_mode.clone(),
+                Some(confirmer),
+            )
+        } else {
+            crate::computer_access::TerminalConfig::disabled()
+        };
+        let computer_access_tools = crate::computer_access::ComputerAccessTools::with_terminal(
             computer_desktop_enabled,
             Arc::clone(&browser_cdp_tools),
+            terminal_cfg,
         );
         let doc_mgr = Arc::clone(self);
         let doc_sid = session_id.to_string();
         let doc_tools = DocTools::new(Some(Arc::new(move |art| {
             doc_mgr.attach_artifact(&doc_sid, art);
         })));
-        let comp_settings = load_computer_settings();
         let spec_harness = if !comp_settings.specialist_harness.is_empty() {
             tm_harness::harness(&comp_settings.specialist_harness).unwrap_or_else(|_| Arc::clone(&harness))
         } else {
@@ -1352,6 +1414,7 @@ impl ComputerTeamManager {
         let team_tools = Arc::new(TeamTools {
             manager: Arc::clone(self),
             session_id: session_id.to_string(),
+            current_bot_id: bot.id.clone(),
             default_harness: spec_harness,
             default_model: spec_model,
             cwd: scratch.clone(),
@@ -1439,6 +1502,8 @@ impl ComputerTeamManager {
         }
         if computer_desktop_enabled {
             extensions.push(computer_tools);
+        }
+        if computer_desktop_enabled || terminal_enabled {
             extensions.push(computer_access_tools);
         }
         if bot.has_capability("browser") || bot.has_capability("meet") {
@@ -1598,15 +1663,16 @@ impl ComputerTeamManager {
         let bot_persona_block = bot.prompt_persona_block();
         let workspace_rule = if bot.has_capability("code") {
             format!(
-                "Active project directory: `{}`. Repository/flow tools (`flow_*`) are enabled when asked about code.",
+                "Active project directory: `{}`. Repository/flow tools (`flow_*`) are enabled when asked about code. Never call built-in `read_file` on screenshots, binary images, or nonexistent `/home/workdir` paths.",
                 project.display()
             )
         } else {
-            "This is NOT a code repository task. Your current working directory is an empty temporary scratch folder — NEVER call `list_dir`, `ls`, `glob`, `find_files`, or `read_file` to explore it unless the user explicitly provides a file path. For casual greetings or Q&A, reply directly with ZERO tool calls.".to_string()
+            "This is NOT a code repository task. Your current working directory is an empty temporary scratch folder — NEVER call built-in `list_dir`, `ls`, `glob`, `find_files`, or `read_file` on it, on screenshots, or on nonexistent `/home/workdir` paths. For casual greetings or Q&A, reply directly with ZERO tool calls.".to_string()
         };
+        let peer_bots_block = build_peer_bots_prompt_block(&bot.id, &crate::bots::BotStore::global().list());
         let bot_header = format!(
             "You are {} — a Taskmaster AI Bot operating via Taskmaster's execution backend.\n\
-             {workspace_rule}{bot_persona_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}{user_memory_block}\n\n",
+             {workspace_rule}{bot_persona_block}{peer_bots_block}{mode_block}{live_desktop_ctx}{playbook_block}{attachments_block}{skills_catalog}{user_memory_block}\n\n",
             bot.name
         );
         let docs_tool_doc = if bot.has_capability("docs") {
@@ -1616,9 +1682,18 @@ impl ComputerTeamManager {
         } else {
             ""
         };
+        let use_terminal_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "use_terminal");
+        let terminal_tool_doc = if terminal_enabled {
+            format!(
+                "             - **Direct Local Terminal (`{use_terminal_tool}` — ALWAYS USE THIS FIRST FOR CLI / INSTALL / SCRIPT TASKS!):**\n\
+               • `{use_terminal_tool}(command, cwd?, timeout_secs?, stdin?, env?)`: execute shell commands (`npx`, `npm`, `pip`, `cargo`, `git`, `python3`, `bash`, package/skill installs, process/port checks) directly and receive `stdout`, `stderr`, `exit_code`, and `cwd` (default `~`). NEVER open a GUI terminal/notepad, NEVER paste bash scripts via `clipboard_write`, and NEVER click inside terminal windows when `{use_terminal_tool}` can run the command directly. Pass `--yes`/`-y` for non-interactive installers. Sensitive commands (`sudo`, `rm -rf`, `git push`, `curl -X POST`, pipe-to-shell) automatically ask the user for confirmation.\n"
+            )
+        } else {
+            String::new()
+        };
         let files_sys_doc = if computer_desktop_enabled {
             "             - **Local Files, Point Inspection, Macros, Clipboard & System Tools:**\n\
-               • `computer_files(action='list'|'search'|'read'|'move'|'copy'|'mkdir'|'zip'|'unzip'|'open', path?, dest?, query?)`: instant sandboxed file access inside `~/Downloads`, `~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Videos`, and `/tmp`.\n\
+               • `computer_files(action='list'|'search'|'read'|'write'|'edit'|'move'|'copy'|'mkdir'|'zip'|'unzip'|'open', path?, dest?, query?, content?, old_text?, new_text?)`: instant sandboxed file access inside `~/Downloads`, `~/Documents`, `~/Desktop`, `~/Pictures`, `~/Music`, `~/Videos`, and `/tmp`.\n\
                • `computer_inspect_point(x, y, width?, height?)`, `computer_macro`, `computer_clipboard_history`, `computer_system`.\n"
         } else {
             ""
@@ -1635,15 +1710,19 @@ impl ComputerTeamManager {
         } else {
             ""
         };
+        let web_fetch_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_fetch");
+        let web_search_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_search");
         let web_tool_doc = if bot.has_capability("web") {
-            "             - **Web Research (`web_search`, `web_fetch`)**: search public info and read pages.\n"
-        } else {
-            ""
-        };
-        let team_tool_doc = if bot.has_capability("team") {
-            format!("             - **Bot Crew & Comparison (`spawn_agent`, `spawn_agents`, `handoff_to_bot`, `compare_models`)**: delegate subtasks (up to {max_specs}), ask another saved custom bot for specialist input, or compare models side-by-side.\n")
+            format!(
+                "             - **Web Research (`{web_search_tool}`, `{web_fetch_tool}`)**: search public info and read pages (prefer Taskmaster's `{web_fetch_tool}` over built-in fetch tools).\n"
+            )
         } else {
             String::new()
+        };
+        let team_tool_doc = if bot.has_capability("team") {
+            format!("             - **Bot Connectivity, Crew & Comparison (`list_bots`, `handoff_to_bot`, `spawn_agent`, `spawn_agents`, `compare_models`)**: inspect peer bots, collaborate with any saved bot (or when the user `@mentions` one), delegate subtasks (up to {max_specs}), or compare models side-by-side.\n")
+        } else {
+            "             - **Bot Connectivity (`list_bots`, `handoff_to_bot`)**: inspect connected peer bots in the Bot Store and collaborate with another saved bot whenever the user `@mentions` one or asks to consult them.\n".to_string()
         };
         let canvas_secret_doc = "             - **Muse Canvas & Safe Secrets (`render_ui_preview`, `request_secret`, `request_human_intervention`)**: use `render_ui_preview(title, html, height?)` to render interactive HTML/SVG/chart/UI previews live in the side **Muse Canvas** drawer; use `request_secret(name, label, reason)` if an API key/credential is missing so it saves straight to OS Keychain.\n";
         let custom_mcp_doc = if user_mcp_servers.is_empty() {
@@ -1673,10 +1752,11 @@ impl ComputerTeamManager {
             String::new()
         };
         let browser_tools_live = cdp_up || has_virtual;
-        let named_tools = if browser_tools_live {
-            "`computer_act`, `doc_create_pptx`, `browser_batch`"
-        } else {
-            "`computer_act`, `doc_create_pptx`"
+        let named_tools = match (browser_tools_live, terminal_enabled) {
+            (true, true) => "`use_terminal`, `computer_act`, `doc_create_pptx`, `browser_batch`",
+            (true, false) => "`computer_act`, `doc_create_pptx`, `browser_batch`",
+            (false, true) => "`use_terminal`, `computer_act`, `doc_create_pptx`",
+            (false, false) => "`computer_act`, `doc_create_pptx`",
         };
         let computer_rules = if computer_desktop_enabled {
             let chain = if browser_tools_live { "`batch` or `browser_batch`" } else { "`batch`" };
@@ -1695,7 +1775,7 @@ impl ComputerTeamManager {
         let brief = format!(
             "{bot_header}\
              Available tools:\n\
-             {docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
+             {terminal_tool_doc}{docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
              Cross-harness & response rules:\n\
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
              2. ZERO LEAKED MONOLOGUE OR THINKING: Never emit scratchpad planning, `<think>`/`<thought>` tags, or narration like \"I will check...\" in text chunks before or between tool calls. Output ONLY the clean final response to the user.\n\
@@ -1782,8 +1862,11 @@ impl ComputerTeamManager {
                 let mut wgate = WorktreeGate::new(&scratch_c, prefixes)
                     .read_only()
                     .with_computer_browser();
-                if has_web_cap && harness_c.has_native_search() {
-                    wgate = wgate.with_native_search();
+                if has_web_cap {
+                    wgate = wgate.with_public_https_fetch();
+                    if harness_c.has_native_search() {
+                        wgate = wgate.with_native_search();
+                    }
                 }
                 if has_code_cap {
                     wgate = wgate.with_readable(&project_c);
@@ -2027,6 +2110,7 @@ impl ComputerTeamManager {
 struct TeamTools {
     manager: Arc<ComputerTeamManager>,
     session_id: String,
+    current_bot_id: String,
     default_harness: Arc<dyn Harness>,
     default_model: Option<String>,
     cwd: PathBuf,
@@ -2103,9 +2187,12 @@ impl TeamTools {
         } else {
             ""
         };
+        let spec_web_search = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_search");
+        let spec_web_fetch = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "web_fetch");
+        let spec_use_terminal = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "use_terminal");
         let brief = format!(
             "You are `{name}` (role: {role}), a specialist agent on Taskmaster's Computer Team.\n\
-             Complete ONLY your assigned task using `computer_screen`, `computer_act` (`ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `web_search`, or `web_fetch`.{cdp_hint}\n\
+             Complete ONLY your assigned task using `{spec_use_terminal}` (ALWAYS use this directly for shell commands, package/skill installs, scripts, and CLI checks instead of GUI terminals/notepads), `computer_screen`, `computer_act` (`ui_tree`, `move`, `click`, `type`, `press`, `scroll`, `open_url`, `open_app`, `focus_window`, `windows`, `batch`), `computer_files`, `computer_inspect_point`, `computer_macro`, `computer_clipboard_history`, `computer_system`, `doc_create_xlsx`, `computer_pdf`, `request_human_intervention`, `{spec_web_search}`, or `{spec_web_fetch}`.{cdp_hint}\n\
              ASK THE HUMAN WHENEVER UNCERTAIN OR BLOCKED: Never guess when multiple contacts, chats, accounts, videos, links, or files match (e.g. unsure who to message, whether the video/person on screen is the right one), or when encountering login/2FA/CAPTCHA/payment. Call `request_human_intervention(category='clarification'|'confirm_target'|'login', reason=..., instructions=..., options=[...])` immediately and wait for the human's answer.\n\
              When desktop interaction is part of your task, never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`, use `ui_tree` for fast zero-screenshot native UI inspection, use the `0–1000` normalized coordinates from `Visible UI elements` or `computer_act(action='click_text', text='<exact button label>')` (with optional `prefer='right'` or `near_x`/`near_y`). Prefer `type(..., press_enter=true)` / `press('Enter')` to submit/send, `press('Esc')` to dismiss popups/modals, and chain intermediate steps in a single `batch` (up to 12) with `capture_after: true` only at the end.\n\
              STOP immediately once your single task is done (target 1–4 tool calls, never loop) and return a short, factual report to the Main Agent.\n\n\
@@ -2151,7 +2238,8 @@ impl TeamTools {
 
         let mut wgate = WorktreeGate::new(&self.cwd, prefixes)
             .read_only()
-            .with_computer_browser();
+            .with_computer_browser()
+            .with_public_https_fetch();
         if harness.has_native_search() {
             wgate = wgate.with_native_search();
         }
@@ -2306,6 +2394,28 @@ impl Extension for TeamTools {
                 }
             }),
         ]);
+        out.extend([
+            json!({
+                "name": "list_bots",
+                "description": "List all connected bots saved in Taskmaster's Bot Store (id, name, tagline, capabilities, custom MCPs) so you know which peer bot to collaborate with via `handoff_to_bot`.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }),
+            json!({
+                "name": "handoff_to_bot",
+                "description": "Collaborate with or delegate a focused task to another connected bot in Taskmaster using its persona, specialty, model override, and own recent conversation context.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["bot", "task"],
+                    "properties": {
+                        "bot": { "type": "string", "description": "Peer bot id (without @) or exact display name" },
+                        "task": { "type": "string", "description": "Focused task, question, or context to share with that peer bot" }
+                    }
+                }
+            }),
+        ]);
         if self.allow_team {
             out.extend([
                 json!({
@@ -2344,18 +2454,6 @@ impl Extension for TeamTools {
                                     }
                                 }
                             }
-                        }
-                    }
-                }),
-                json!({
-                    "name": "handoff_to_bot",
-                    "description": "Ask another saved custom Bot from the Bot Store to answer or perform a focused subtask using its persona & specialty.",
-                    "inputSchema": {
-                        "type": "object",
-                        "required": ["bot", "task"],
-                        "properties": {
-                            "bot": { "type": "string", "description": "Bot id or exact display name" },
-                            "task": { "type": "string", "description": "Focused task or question for that bot" }
                         }
                     }
                 }),
@@ -2562,10 +2660,35 @@ impl Extension for TeamTools {
                     .to_string(),
                 ))
             }
-            "handoff_to_bot" if self.allow_team => {
-                let Some(target) = args.get("bot").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            "list_bots" => {
+                let peers: Vec<Value> = crate::bots::BotStore::global()
+                    .list()
+                    .into_iter()
+                    .filter(|b| b.id != self.current_bot_id)
+                    .map(|b| {
+                        json!({
+                            "id": b.id,
+                            "name": b.name,
+                            "tagline": b.tagline,
+                            "description": b.description,
+                            "capabilities": b.capabilities,
+                            "custom_mcps": b.custom_mcps,
+                        })
+                    })
+                    .collect();
+                Some(mcp_ok(
+                    &json!({
+                        "current_bot_id": self.current_bot_id,
+                        "peer_bots": peers,
+                    })
+                    .to_string(),
+                ))
+            }
+            "handoff_to_bot" => {
+                let Some(raw_target) = args.get("bot").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                     return Some(mcp_err("`bot` id or name is required"));
                 };
+                let target = raw_target.trim_start_matches('@');
                 let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                     return Some(mcp_err("`task` is required"));
                 };
@@ -2576,9 +2699,25 @@ impl Extension for TeamTools {
                 else {
                     return Some(mcp_err(&format!("No saved bot matched `{target}`")));
                 };
+                if picked.id == self.current_bot_id {
+                    return Some(mcp_err("Cannot hand off to yourself; pick another connected peer bot."));
+                }
                 let h_opt = (!picked.harness.is_empty()).then_some(picked.harness.as_str());
                 let m_opt = (!picked.model.is_empty()).then_some(picked.model.as_str());
-                let persona_task = format!("{}\n\nAssigned request:\n{task_brief}", picked.prompt_persona_block());
+                let peer_history = self
+                    .manager
+                    .build_history_context(&picked.id, None, &self.session_id);
+                let history_section = if peer_history.trim().is_empty() {
+                    String::new()
+                } else {
+                    let trimmed: String = peer_history.chars().take(1600).collect();
+                    format!("\n\nRecent context from your own conversation:\n{trimmed}")
+                };
+                let persona_task = format!(
+                    "{}{history_section}\n\nCollaboration request from peer bot `{}`:\n{task_brief}",
+                    picked.prompt_persona_block(),
+                    self.current_bot_id
+                );
                 let res = self
                     .run_one_specialist(picked.name, picked.tagline, persona_task, h_opt, m_opt)
                     .await;
@@ -2618,6 +2757,34 @@ impl Extension for TeamTools {
             _ => None,
         }
     }
+}
+
+fn build_peer_bots_prompt_block(current_bot_id: &str, all_bots: &[crate::bots::Bot]) -> String {
+    let peers: Vec<&crate::bots::Bot> = all_bots
+        .iter()
+        .filter(|b| b.id != current_bot_id)
+        .take(24)
+        .collect();
+    if peers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\nCONNECTED PEER BOTS (call `list_bots` or `handoff_to_bot(bot, task)` whenever the user @mentions a bot or asks to collaborate across bots):",
+    );
+    for peer in peers {
+        let tag = if peer.tagline.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", peer.tagline.trim())
+        };
+        let caps = if peer.capabilities.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", peer.capabilities.join(", "))
+        };
+        out.push_str(&format!("\n- @{} (\"{}\"){tag}{caps}", peer.id, peer.name));
+    }
+    out
 }
 
 fn normalize_tool_name(name: &str) -> &str {
@@ -3001,6 +3168,14 @@ fn format_next_act(name: &str, raw_input: &Value) -> String {
             _ => format!("PDF {act}"),
         };
     }
+    if stripped == "use_terminal" {
+        let cmd = input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("command");
+        return format!("Terminal: {}", clip_act_label(cmd, 36));
+    }
     if stripped == "computer_files" {
         let act = input.get("action").and_then(Value::as_str).unwrap_or("list");
         let target = input
@@ -3255,6 +3430,18 @@ fn summarize_tool_call(name: &str, raw_input: &Value) -> String {
         };
         return format!("{stripped}{detail}{dom_tag}");
     }
+    if stripped == "use_terminal" {
+        let cmd = input
+            .get("command")
+            .and_then(Value::as_str)
+            .and_then(|s| s.lines().map(str::trim).find(|l| !l.is_empty()))
+            .unwrap_or("");
+        if cmd.is_empty() {
+            return "use_terminal".into();
+        }
+        let clip: String = cmd.chars().take(64).collect();
+        return format!("use_terminal `{clip}`");
+    }
     if matches!(
         stripped,
         "computer_files" | "computer_macro" | "computer_clipboard_history" | "computer_system" | "computer_schedule"
@@ -3377,9 +3564,20 @@ fn compute_verification(task: &str, steps: &[ComputerStep]) -> ComputerVerificat
             }
             continue;
         }
+        if tool == "use_terminal" {
+            action_count += 1;
+            if st.ok {
+                mutating_actions += 1;
+                last_mut_idx = Some(idx);
+                last_screen_idx = Some(idx);
+            }
+            continue;
+        }
         if matches!(tool, "computer_files" | "computer_macro") {
             let mutating_file = tool == "computer_files"
                 && [
+                    "computer_files write",
+                    "computer_files edit",
                     "computer_files move",
                     "computer_files copy",
                     "computer_files mkdir",
@@ -4205,6 +4403,30 @@ mod tests {
             format_next_act("computer_schedule", &json!({ "action": "create_routine", "name": "Morning inbox" })),
             "Create routine \"Morning inbox\""
         );
+        assert_eq!(
+            format_next_act("use_terminal", &json!({ "command": "npx --yes skills add deslop" })),
+            "Terminal: npx --yes skills add deslop"
+        );
+        assert_eq!(
+            summarize_tool_call("use_terminal", &json!({ "command": "npm install\necho done" })),
+            "use_terminal `npm install`"
+        );
+    }
+
+    #[test]
+    fn verification_accepts_use_terminal_without_requiring_screenshot() {
+        let steps = vec![ComputerStep {
+            seq: 1,
+            ts: 0,
+            agent: "Main Agent".into(),
+            tool: "use_terminal".into(),
+            summary: summarize_tool_call("use_terminal", &json!({ "command": "npx --yes skills add deslop" })),
+            ok: true,
+        }];
+        let ver = compute_verification("Install deslop locally", &steps);
+        assert!(ver.verified, "expected verified terminal install: {}", ver.note);
+        assert_eq!(ver.action_count, 1);
+        assert!(ver.post_action_screen);
     }
 
     #[test]
@@ -4326,6 +4548,7 @@ mod tests {
         let team_tools: Arc<dyn Extension> = Arc::new(TeamTools {
             manager: Arc::clone(&mgr),
             session_id: "comp-test".into(),
+            current_bot_id: "taskmaster-pa".into(),
             default_harness: tm_harness::harness("claude").unwrap(),
             default_model: None,
             cwd: dir.clone(),
@@ -4639,5 +4862,24 @@ mod tests {
         let snap = mgr.get("s-live").unwrap();
         assert_eq!(snap.stream_text, "Hello ");
         assert_eq!(snap.ui_previews.len(), 1);
+    }
+
+    #[test]
+    fn peer_bots_prompt_block_lists_connected_peers_and_excludes_self() {
+        let mut pa = crate::bots::builtin_bots().into_iter().next().unwrap();
+        pa.id = "taskmaster-pa".into();
+        let mut writer = pa.clone();
+        writer.id = "writer-bot".into();
+        writer.name = "Writer Bot".into();
+        writer.tagline = "Editorial & Docs".into();
+        writer.capabilities = vec!["docs".into(), "memory".into()];
+
+        let block = build_peer_bots_prompt_block("taskmaster-pa", &[pa.clone(), writer.clone()]);
+        assert!(block.contains("CONNECTED PEER BOTS"));
+        assert!(block.contains("@writer-bot (\"Writer Bot\") — Editorial & Docs [docs, memory]"));
+        assert!(!block.contains("@taskmaster-pa"));
+
+        let empty = build_peer_bots_prompt_block("taskmaster-pa", &[pa]);
+        assert!(empty.is_empty());
     }
 }

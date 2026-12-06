@@ -358,7 +358,7 @@ pub async fn agents(
     let before = query.get("before").and_then(|n| n.parse::<usize>().ok());
 
     if window == Some("recent") || before.is_some() {
-        let (next, all) = app.live.read(&id, 0);
+        let (next, all) = app.live().read(&id, 0);
         let end = before.map(|b| b.min(all.len())).unwrap_or(all.len());
         let budget = query
             .get("bytes")
@@ -390,7 +390,7 @@ pub async fn agents(
 
     let after = query.get("after").and_then(|n| n.parse().ok()).unwrap_or(0);
     let stub = query.get("stub").map(String::as_str) == Some("1");
-    let (next, entries) = app.live.read(&id, after);
+    let (next, entries) = app.live().read(&id, after);
     let entries = if stub {
         entries
             .iter()
@@ -409,7 +409,7 @@ pub async fn agent_entry(
     UrlPath((id, index)): UrlPath<(String, usize)>,
 ) -> Reply {
     app.known(&id)?;
-    let Some(entry) = app.live.read_at(&id, index) else {
+    let Some(entry) = app.live().read_at(&id, index) else {
         return Err(fail(StatusCode::NOT_FOUND, "transcript entry not found"));
     };
     ok(json!({
@@ -433,9 +433,10 @@ pub async fn command_output_stream(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing tool_id"))?;
-    let rx = app.live.subscribe_command_output(&id, &tool_id);
+    let ctx = app.ctx();
+    let rx = ctx.live.subscribe_command_output(&id, &tool_id);
     struct StateFeed {
-        app: Arc<App>,
+        ctx: Arc<crate::api::ProjectCtx>,
         run: String,
         tool_id: String,
         rx: tokio::sync::watch::Receiver<u64>,
@@ -444,7 +445,7 @@ pub async fn command_output_stream(
         done: bool,
     }
     let state = StateFeed {
-        app,
+        ctx,
         run: id,
         tool_id,
         rx,
@@ -457,7 +458,7 @@ pub async fn command_output_stream(
             if st.done {
                 return None;
             }
-            if let Some((seq, frame)) = st.app.live.command_output_frame(&st.run, &st.tool_id, st.sent_offset, st.sent_seq) {
+            if let Some((seq, frame)) = st.ctx.live.command_output_frame(&st.run, &st.tool_id, st.sent_offset, st.sent_seq) {
                 st.sent_seq = seq;
                 st.sent_offset = match &frame {
                     crate::live::CommandOutputFrame::Append { next_offset, .. }
@@ -467,7 +468,7 @@ pub async fn command_output_stream(
                 tokio::time::sleep(CMD_OUTPUT_THROTTLE).await;
                 return Some((Ok(SseEvent::default().event("output").data(data)), st));
             }
-            if !st.app.is_active(&st.run) {
+            if !st.ctx.active.lock().unwrap().contains_key(&st.run) {
                 st.done = true;
                 return Some((Ok(SseEvent::default().event("done").data("{}")), st));
             }
@@ -487,7 +488,7 @@ pub async fn command_output_stream(
 
 pub async fn notes(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     app.known(&id)?;
-    ok(json!({ "notes": app.live.notes(&id) }))
+    ok(json!({ "notes": app.live().notes(&id) }))
 }
 
 #[derive(Deserialize)]
@@ -520,7 +521,7 @@ pub async fn add_note(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>,
     {
         return Err(fail(StatusCode::BAD_REQUEST, format!("unknown mode `{mode}`: use `auto`, `code` or `agent`")));
     }
-    let note = app.live.add_note_full(&id, &body.to, body.text.trim(), mode, body.queued)?;
+    let note = app.live().add_note_full(&id, &body.to, body.text.trim(), mode, body.queued)?;
     app.live.notify_events(&id);
     app.wake_for_note(&id)?;
     ok(json!(note))
@@ -615,7 +616,7 @@ pub async fn add_notes_batch(
 
     let mut created = Vec::with_capacity(to_send.len());
     for (to, text) in to_send {
-        let note = app.live.add_note_full(&id, &to, &text, mode, body.queued)?;
+        let note = app.live().add_note_full(&id, &to, &text, mode, body.queued)?;
         created.push(note);
     }
     app.live.notify_events(&id);
@@ -659,12 +660,12 @@ pub async fn edit_note(
         Some(Json(b)) => (b.text.filter(|t| !t.trim().is_empty()), b.queued),
         None => (None, None),
     };
-    if app.live.edit_note_full(&id, &note, text.as_deref(), queued)? {
+    if app.live().edit_note_full(&id, &note, text.as_deref(), queued)? {
         app.live.notify_events(&id);
         if queued == Some(false) {
             app.wake_for_note(&id)?;
         }
-        ok(json!({ "notes": app.live.notes(&id) }))
+        ok(json!({ "notes": app.live().notes(&id) }))
     } else {
         Err(fail(StatusCode::CONFLICT, "that note was delivered or does not exist"))
     }
@@ -676,10 +677,10 @@ pub async fn promote_note(
     UrlPath((id, note)): UrlPath<(String, String)>,
 ) -> Reply {
     app.known(&id)?;
-    if app.live.edit_note_full(&id, &note, None, Some(false))? {
+    if app.live().edit_note_full(&id, &note, None, Some(false))? {
         app.live.notify_events(&id);
         app.wake_for_note(&id)?;
-        ok(json!({ "ok": true, "notes": app.live.notes(&id) }))
+        ok(json!({ "ok": true, "notes": app.live().notes(&id) }))
     } else {
         Err(fail(StatusCode::CONFLICT, "that note was delivered or does not exist"))
     }
@@ -698,6 +699,13 @@ pub(crate) struct SwarmActionBody {
     author: Option<String>,
     message: Option<String>,
     worker: Option<String>,
+    name: Option<String>,
+    brief: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    workspace: Option<String>,
+    n: Option<usize>,
+    tasks: Vec<String>,
 }
 
 pub async fn post_swarm(
@@ -706,14 +714,18 @@ pub async fn post_swarm(
     Json(body): Json<SwarmActionBody>,
 ) -> Reply {
     app.known(&id)?;
-    let mut board = crate::swarm::load_board(&app.project(), &id);
     let action = body.action.trim().to_ascii_lowercase();
+    let project = app.project();
     match action.as_str() {
         "title" => {
             let Some(title) = body.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return Err(fail(StatusCode::BAD_REQUEST, "`title` is required"));
             };
+            let mut board = crate::swarm::load_board(&project, &id);
             board.title = Some(title.to_string());
+            crate::swarm::save_board(&project, &id, &board);
+            app.live.notify_events(&id);
+            ok(json!(board))
         }
         "post" => {
             let Some(msg) = body.message.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -726,6 +738,7 @@ pub async fn post_swarm(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(PERSON)
                 .to_string();
+            let mut board = crate::swarm::load_board(&project, &id);
             let seq = board.posts.len() + 1;
             board.posts.push(crate::swarm::SwarmPost {
                 seq,
@@ -733,34 +746,112 @@ pub async fn post_swarm(
                 message: msg.to_string(),
                 at: crate::time::rfc3339_now(),
             });
-            app.live.push(
+            crate::swarm::save_board(&project, &id, &board);
+            app.live().push(
                 &id,
-                &json!(author),
+                &json!({ "id": author, "role": "swarm" }),
                 "swarm_post",
-                json!({ "seq": seq, "message": msg }),
+                json!({ "seq": seq, "author": author, "message": msg }),
             );
+            app.live.notify_events(&id);
+            ok(json!(board))
+        }
+        "add" => {
+            let name = body
+                .name
+                .as_deref()
+                .or(body.worker.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`name` is required"))?;
+            let brief = body
+                .brief
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`brief` is required"))?;
+            let req = app.request_for(&id).ok();
+            let chosen_harness_id = body
+                .harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| req.as_ref().map(|r| r.roles.worker.as_str()))
+                .unwrap_or("claude");
+            let resolved_harness = (app.harness)(chosen_harness_id)
+                .or_else(|_| tm_harness::harness(chosen_harness_id))
+                .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+            let default_model = req.and_then(|r| r.models.worker);
+            let tools = crate::swarm::SwarmTools::new(project.clone(), app.live(), resolved_harness, default_model);
+            let grant = tm_dictionary::Grant {
+                run: id.clone(),
+                page: "master".into(),
+                unit: String::new(),
+            };
+            let args = json!({
+                "name": name,
+                "brief": brief,
+                "workspace": body.workspace.as_deref().unwrap_or("worktree"),
+                "model": body.model,
+                "n": body.n,
+                "tasks": body.tasks,
+            });
+            let author = body.author.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(PERSON);
+            tools.spawn_from_args(&grant, author, &args).map_err(|msg| fail(StatusCode::BAD_REQUEST, msg))?;
+            app.live.notify_events(&id);
+            ok(json!(crate::swarm::load_board(&project, &id)))
+        }
+        "merge" => {
+            let worker = body
+                .worker
+                .as_deref()
+                .or(body.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`worker` is required"))?;
+            let board = crate::swarm::merge_worker_branch(&project, &project, &app.live(), &id, worker)
+                .map_err(|err| fail(StatusCode::CONFLICT, format!("{err:#}")))?;
+            ok(json!(board))
         }
         "kill" => {
-            let Some(worker) = body.worker.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(fail(StatusCode::BAD_REQUEST, "`worker` is required"));
-            };
-            if let Some(entry) = board.workers.get_mut(worker) {
+            let worker = body
+                .worker
+                .as_deref()
+                .or(body.name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "`worker` is required"))?;
+            let mut board = crate::swarm::load_board(&project, &id);
+            let wt_path = if let Some(entry) = board.workers.get_mut(worker) {
                 entry.state = "killed".into();
                 entry.updated_at = crate::time::rfc3339_now();
+                entry.worktree_path.clone()
             } else {
                 return Err(fail(StatusCode::NOT_FOUND, format!("unknown swarm worker `{worker}`")));
+            };
+            let _ = crate::swarm::abort_worker_task(&id, worker);
+            if let Some(wt) = wt_path {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&project)
+                    .args(["worktree", "remove", "--force", &wt])
+                    .status();
             }
+            crate::swarm::save_board(&project, &id, &board);
+            app.live().push(
+                &id,
+                &json!({ "id": format!("swarm/{worker}"), "role": "swarm" }),
+                "swarm_worker_done",
+                json!({ "worker": worker, "state": "killed" }),
+            );
+            app.live.notify_events(&id);
+            ok(json!(board))
         }
-        other => {
-            return Err(fail(
-                StatusCode::BAD_REQUEST,
-                format!("unsupported swarm action `{other}` (expected 'title', 'post', or 'kill')"),
-            ));
-        }
+        other => Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported swarm action `{other}` (expected 'title', 'post', 'add', 'merge', or 'kill')"),
+        )),
     }
-    crate::swarm::save_board(&app.project(), &id, &board);
-    app.live.notify_events(&id);
-    ok(json!(board))
 }
 
 // The terminal.
@@ -796,7 +887,7 @@ pub async fn terminal(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>,
     }
     let agent = json!({ "id": PERSON, "role": PERSON });
     let cwd = app.project().display().to_string();
-    app.live.push(&id, &agent, "command", json!({ "command": command, "cwd": cwd, "typed": true }));
+    app.live().push(&id, &agent, "command", json!({ "command": command, "cwd": cwd, "typed": true }));
     let child = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(&command)
@@ -815,7 +906,7 @@ pub async fn terminal(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>,
         Err(_) => (None, format!("stopped after {} seconds", TERMINAL_TIMEOUT.as_secs())),
     };
     let ok_ = code == Some(0);
-    app.live.push(&id, &agent, "output", json!({ "ok": ok_, "code": code, "text": text, "typed": true }));
+    app.live().push(&id, &agent, "output", json!({ "ok": ok_, "code": code, "text": text, "typed": true }));
     ok(json!({ "ok": ok_, "code": code, "output": text }))
 }
 
@@ -950,7 +1041,7 @@ pub fn resolve_head(project: &Path, live: &crate::live::Live, id: &str, branch: 
 
 /// What to compare against: the run branch while it exists, else the commit it ended on.
 pub fn run_head(app: &App, id: &str, branch: &str) -> Option<String> {
-    resolve_head(&app.project(), &app.live, id, branch)
+    resolve_head(&app.project(), &app.live(), id, branch)
 }
 
 // The GitHub CLI. `TASKMASTER_GH` names another program, for tests.
@@ -1032,16 +1123,32 @@ pub fn pr_text(id: &str, prompt: Option<&str>, plan: &tm_core::Plan) -> (String,
     (title, body)
 }
 
-pub async fn open_pr(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct OpenPrBody {
+    title: Option<String>,
+    body: Option<String>,
+    draft: Option<bool>,
+}
+
+pub async fn open_pr(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<OpenPrBody>>,
+) -> Reply {
     let run = app.known(&id)?;
     if run.phase != RunPhase::Done {
         return Err(fail(StatusCode::CONFLICT, "a pull request is drafted once the run is done"));
     }
-    let plan = run.plan.clone().ok_or_else(|| fail(StatusCode::CONFLICT, "this run has no plan"))?;
+    let plan = run.plan.clone().unwrap_or_default();
     let meta = app.records().meta(&id)?;
     let branch = meta.and_then(|meta| meta.branch).ok_or_else(|| fail(StatusCode::CONFLICT, "this run has no branch"))?;
     let prompt = app.request_for(&id)?.prompt;
-    let (title, body) = pr_text(&id, prompt.as_deref(), &plan);
+    let (default_title, default_body) = pr_text(&id, prompt.as_deref(), &plan);
+    let custom = body.map(|b| b.0).unwrap_or_default();
+    let title = custom.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_title).to_string();
+    let body_text = custom.body.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_body).to_string();
+    let draft = custom.draft.unwrap_or(true);
     let head = run_head(&app, &id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
     let project = app.project().clone();
     let made = tokio::task::spawn_blocking(move || -> Result<String, String> {
@@ -1051,7 +1158,12 @@ pub async fn open_pr(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) 
         // A merged run's branch was deleted locally; push the commit it ended on under its name.
         let refspec = if head == branch { branch.clone() } else { format!("{head}:refs/heads/{branch}") };
         git(&project, &["push", "-u", "origin", &refspec])?;
-        let out = gh(&project, &["pr", "create", "--draft", "--head", &branch, "--title", &title, "--body", &body])?;
+        let mut args = vec!["pr", "create"];
+        if draft {
+            args.push("--draft");
+        }
+        args.extend(["--head", &branch, "--title", &title, "--body", &body_text]);
+        let out = gh(&project, &args)?;
         Ok(out.lines().map(str::trim).rfind(|line| line.starts_with("http")).unwrap_or(out.trim()).to_string())
     })
     .await
@@ -1466,15 +1578,15 @@ pub async fn grep(State(app): State<Arc<App>>, Query(query): Query<HashMap<Strin
 // The live preview.
 
 fn preview_view(app: &App, id: &str) -> Value {
-    let status = app.previews.status(id);
+    let status = app.ctx().previews.status(id);
     json!({
-        "available": app.previews.available(),
+        "available": app.ctx().previews.available(),
         "state": status.as_ref().map(|s| s.state).unwrap_or("none"),
         "url": status.as_ref().filter(|s| matches!(s.state, "starting" | "running")).map(|s| s.url.clone()),
         "port": status.as_ref().map(|s| s.port),
         "command": status.as_ref().map(|s| s.command.clone()),
         "reason": status.as_ref().and_then(|s| s.reason.clone()),
-        "output": status.as_ref().filter(|s| s.state == "failed").map(|_| app.previews.output(id)),
+        "output": status.as_ref().filter(|s| s.state == "failed").map(|_| app.ctx().previews.output(id)),
         "started": status.as_ref().map(|s| s.started.clone()),
     })
 }
@@ -1509,7 +1621,7 @@ pub async fn start_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Str
     // works while the run builds: it shows what has passed so far); a merged one from the
     // project.
     let branch = preview_branch_for_run(&app, &id, meta);
-    match app.previews.start(&id, branch.as_deref()).await {
+    match app.ctx().previews.start(&id, branch.as_deref()).await {
         Ok(_) => accepted(preview_view(&app, &id)),
         Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
     }
@@ -1522,7 +1634,7 @@ pub async fn restart_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
         return Err(fail(StatusCode::CONFLICT, "there is nothing to preview until the run has started building"));
     }
     let branch = preview_branch_for_run(&app, &id, meta);
-    match app.previews.restart(&id, branch.as_deref()).await {
+    match app.ctx().previews.restart(&id, branch.as_deref()).await {
         Ok(_) => accepted(preview_view(&app, &id)),
         Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
     }
@@ -1530,7 +1642,7 @@ pub async fn restart_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
 
 pub async fn stop_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     app.known(&id)?;
-    app.previews.stop(&id);
+    app.ctx().previews.stop(&id);
     ok(preview_view(&app, &id))
 }
 
@@ -1579,7 +1691,7 @@ async fn preview_proxy_inner(
     if app.known(&id).is_err() {
         return fail(StatusCode::NOT_FOUND, "run not found").into_response();
     }
-    let Some(status) = app.previews.status(&id).filter(|s| s.state == "running") else {
+    let Some(status) = app.ctx().previews.status(&id).filter(|s| s.state == "running") else {
         return fail(StatusCode::CONFLICT, "the preview is not running").into_response();
     };
     let port = status.port;
@@ -1860,8 +1972,9 @@ pub async fn approvals(State(app): State<Arc<App>>, Query(query): Query<HashMap<
     {
         return Err(fail(StatusCode::BAD_REQUEST, "run is not a run id"));
     }
-    let policy = app.live.approvals.policy();
-    ok(json!({ "approvals": app.live.approvals.list(run), "mode": policy.mode.id(), "timeout_secs": policy.timeout.as_secs() }))
+    let live = app.live();
+    let policy = live.approvals.policy();
+    ok(json!({ "approvals": live.approvals.list(run), "mode": policy.mode.id(), "timeout_secs": policy.timeout.as_secs() }))
 }
 
 pub async fn decide(State(app): State<Arc<App>>, UrlPath((id, decision)): UrlPath<(String, String)>) -> Reply {
@@ -1870,15 +1983,22 @@ pub async fn decide(State(app): State<Arc<App>>, UrlPath((id, decision)): UrlPat
         "deny" => false,
         _ => return Err(fail(StatusCode::NOT_FOUND, "answer with approve or deny")),
     };
-    match app.live.approvals.answer(&id, allow, "person") {
-        Some(view) => {
-            if let Some(run) = view["run"].as_str() {
-                app.live.notify_events(run);
-            }
-            ok(json!({ "id": id, "allowed": allow, "approval": view }))
+    let cur = app.live();
+    if let Some(view) = cur.approvals.answer(&id, allow, "person") {
+        if let Some(run) = view["run"].as_str() {
+            cur.notify_events(run);
         }
-        None => Err(fail(StatusCode::CONFLICT, "that question was already answered, timed out, or its run ended")),
+        return ok(json!({ "id": id, "allowed": allow, "approval": view }));
     }
+    for ctx in app.all_ctxs() {
+        if let Some(view) = ctx.live.approvals.answer(&id, allow, "person") {
+            if let Some(run) = view["run"].as_str() {
+                ctx.live.notify_events(run);
+            }
+            return ok(json!({ "id": id, "allowed": allow, "approval": view }));
+        }
+    }
+    Err(fail(StatusCode::CONFLICT, "that question was already answered, timed out, or its run ended"))
 }
 
 // Project worktree config (`taskmaster.yaml`, O1).
@@ -2030,7 +2150,7 @@ pub struct SandboxBody {
 /// Change the approval policy now and keep it in the settings file that is in use (or
 /// the project's, when there is none), leaving every other part of that file alone.
 pub async fn update_settings(State(app): State<Arc<App>>, Json(body): Json<SettingsBody>) -> Reply {
-    let mut policy = app.live.approvals.policy();
+    let mut policy = app.live().approvals.policy();
     let mut changes = serde_json::Map::new();
     if let Some(mode) = &body.approvals {
         policy.mode = crate::approvals::Mode::parse(mode)
@@ -2172,7 +2292,7 @@ pub async fn update_settings(State(app): State<Arc<App>>, Json(body): Json<Setti
     }
     if !changes.is_empty() {
         save_setting(&app.project(), "approvals", Value::Object(changes)).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-        app.live.approvals.set_policy(policy);
+        app.set_approvals_policy_all(policy);
     }
     settings(State(app)).await
 }
@@ -2250,8 +2370,8 @@ pub async fn settings(State(app): State<Arc<App>>) -> Reply {
         },
         "editor": *app.editor.lock().unwrap(),
         "approvals": {
-            "mode": app.live.approvals.policy().mode.id(),
-            "timeout_secs": app.live.approvals.policy().timeout.as_secs(),
+            "mode": app.live().approvals.policy().mode.id(),
+            "timeout_secs": app.live().approvals.policy().timeout.as_secs(),
             "master_answers": role_defaults.approvals.master_answers,
         },
         "machine": machine(),
@@ -2346,7 +2466,7 @@ pub async fn reset_settings(State(app): State<Arc<App>>) -> Reply {
 fn apply_live_settings(app: &App) -> Result<(), ApiError> {
     let loaded = crate::settings::Settings::load(&app.project()).unwrap_or_default();
     let policy = loaded.approval_policy().map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    app.live.approvals.set_policy(policy);
+    app.set_approvals_policy_all(policy);
     *app.editor.lock().unwrap() = loaded.editor;
     Ok(())
 }

@@ -1,0 +1,2212 @@
+//! Provider-agnostic Native Rust Agent (`tm-agent`), `models.dev` catalog, and Local LLM registry.
+//!
+//! Runs directly against native HTTP streaming APIs without any external coding CLI:
+//! - **OpenAI-compatible** (`OpenAI`, `OpenRouter`, `Ollama`, `vLLM`, `LM Studio`, `Azure OpenAI`,
+//!   `DeepSeek`, `Groq`, `xAI`, `Bedrock`/`Vertex` OpenAI gateways, and custom endpoints)
+//! - **Anthropic Messages API** (`POST /v1/messages` SSE)
+//! - **Google Gemini API** (`POST /v1beta/models/{model}:streamGenerateContent?alt=sse`)
+//!
+//! Features:
+//! - Resumable JSONL session transcripts (`SessionStarted`, `Session::session_id`, `Harness::resume_kept`)
+//! - Built-in worktree tools (`read_file`, `list_files`, `grep_files`, `write_file`, `edit_file`, `run_shell`)
+//! - Full MCP tool bridge (`task.dictionary`)
+//! - Strict [`PermissionGate`] enforcement on **every** built-in and MCP tool call
+//! - Cached `models.dev` model capability & pricing catalog with offline fallback
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
+use tokio::sync::mpsc;
+
+use crate::acp_registry::intern_static;
+use crate::providers::ModelChoice;
+use crate::{
+    Decision, DictionaryAccess, Freed, Harness, HarnessEvent, PermissionGate, PermissionRequest,
+    RunSummary, Session, ToolKind, Usage, WorkerTask, clip_result,
+};
+
+const MAX_ROUNDS: usize = 48;
+const MAX_READ_BYTES: usize = 256 * 1024;
+const MAX_SHELL_CAPTURE_BYTES: usize = 128 * 1024;
+const DEFAULT_MAX_TOKENS: u64 = 16384;
+const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+const MODELS_DEV_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Wire protocol spoken by a native LLM provider endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeProviderKind {
+    OpenAiCompat,
+    Anthropic,
+    Gemini,
+}
+
+/// Configuration profile for one direct-HTTP LLM provider (cloud or local).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeProviderProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: NativeProviderKind,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub local: bool,
+    pub enabled: bool,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl Default for NativeProviderProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: String::new(),
+            api_key_env: String::new(),
+            default_model: String::new(),
+            models: Vec::new(),
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        }
+    }
+}
+
+impl NativeProviderProfile {
+    pub fn validate(&self) -> Result<()> {
+        let id = self.id.trim();
+        if id.is_empty()
+            || id.len() > 32
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+            || !id.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        {
+            bail!("provider `id` must be 1..=32 lowercase chars (a-z, 0-9, -, _) starting with a letter");
+        }
+        if crate::HARNESSES.contains(&id) {
+            bail!("`{id}` is a built-in harness; choose a distinct native provider id");
+        }
+        let url = self.base_url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            bail!("provider `{id}` requires an http:// or https:// `base_url`");
+        }
+        Ok(())
+    }
+
+    pub fn sanitized(mut self) -> Result<Self> {
+        self.id = self.id.trim().to_ascii_lowercase();
+        self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        self.api_key_env = self.api_key_env.trim().to_string();
+        self.default_model = self.default_model.trim().to_string();
+        if self.name.trim().is_empty() {
+            self.name = self.id.clone();
+        } else {
+            self.name = self.name.trim().to_string();
+        }
+        self.validate()?;
+        Ok(self)
+    }
+}
+
+/// Curated presets for direct cloud & local LLM providers.
+pub fn preset_profiles() -> Vec<NativeProviderProfile> {
+    vec![
+        NativeProviderProfile {
+            id: "anthropic".into(),
+            name: "Anthropic (Direct)".into(),
+            kind: NativeProviderKind::Anthropic,
+            base_url: "https://api.anthropic.com/v1".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            default_model: "claude-sonnet-4-5".into(),
+            models: vec!["claude-opus-4-5".into(), "claude-sonnet-4-5".into(), "claude-haiku-4-5".into()],
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "openai".into(),
+            name: "OpenAI (Direct)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            default_model: "gpt-5".into(),
+            models: vec!["gpt-5".into(), "gpt-5-mini".into(), "o3".into(), "gpt-4.1".into()],
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "gemini-api".into(),
+            name: "Google Gemini (Direct)".into(),
+            kind: NativeProviderKind::Gemini,
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            api_key_env: "GEMINI_API_KEY".into(),
+            default_model: "gemini-2.5-pro".into(),
+            models: vec!["gemini-2.5-pro".into(), "gemini-2.5-flash".into()],
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "ollama".into(),
+            name: "Ollama (Local)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key_env: String::new(),
+            default_model: "qwen2.5-coder:32b".into(),
+            models: Vec::new(),
+            local: true,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "lmstudio".into(),
+            name: "LM Studio (Local)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            api_key_env: String::new(),
+            default_model: "local-model".into(),
+            models: Vec::new(),
+            local: true,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "vllm".into(),
+            name: "vLLM (Local)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            api_key_env: "VLLM_API_KEY".into(),
+            default_model: "default".into(),
+            models: Vec::new(),
+            local: true,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "deepseek".into(),
+            name: "DeepSeek (Direct)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key_env: "DEEPSEEK_API_KEY".into(),
+            default_model: "deepseek-reasoner".into(),
+            models: vec!["deepseek-reasoner".into(), "deepseek-chat".into()],
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "groq".into(),
+            name: "Groq (Direct)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://api.groq.com/openai/v1".into(),
+            api_key_env: "GROQ_API_KEY".into(),
+            default_model: "llama-3.3-70b-versatile".into(),
+            models: vec!["llama-3.3-70b-versatile".into()],
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "xai".into(),
+            name: "xAI (Direct)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://api.x.ai/v1".into(),
+            api_key_env: "XAI_API_KEY".into(),
+            default_model: "grok-4".into(),
+            models: vec!["grok-4".into()],
+            local: false,
+            enabled: true,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "azure-openai".into(),
+            name: "Azure OpenAI".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://replace-me.openai.azure.com/openai/v1".into(),
+            api_key_env: "AZURE_OPENAI_API_KEY".into(),
+            default_model: "gpt-4.1".into(),
+            models: Vec::new(),
+            local: false,
+            enabled: false,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "bedrock".into(),
+            name: "AWS Bedrock (OpenAI Gateway)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1".into(),
+            api_key_env: "AWS_BEARER_TOKEN_BEDROCK".into(),
+            default_model: "anthropic.claude-sonnet-4-5-20250929-v1:0".into(),
+            models: Vec::new(),
+            local: false,
+            enabled: false,
+            extra_headers: Vec::new(),
+        },
+        NativeProviderProfile {
+            id: "vertex".into(),
+            name: "Google Vertex AI (OpenAI Gateway)".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/replace-me/locations/us-central1/endpoints/openapi".into(),
+            api_key_env: "VERTEX_ACCESS_TOKEN".into(),
+            default_model: "google/gemini-2.5-pro".into(),
+            models: Vec::new(),
+            local: false,
+            enabled: false,
+            extra_headers: Vec::new(),
+        },
+    ]
+}
+
+fn config_root() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("taskmaster"));
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".taskmaster"))
+}
+
+pub fn profiles_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| PathBuf::from(h).join(".taskmaster").join("native-providers.json"))
+}
+
+pub fn provider_key_path(id: &str) -> Option<PathBuf> {
+    let safe: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(config_root()?.join("keys").join(format!("{safe}.key")))
+}
+
+pub fn save_provider_key(id: &str, key: &str) -> Result<PathBuf> {
+    let path = provider_key_path(id).context("cannot locate config directory for provider key")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(path);
+    }
+    std::fs::write(&path, format!("{trimmed}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+pub fn load_provider_key(profile: &NativeProviderProfile) -> Option<String> {
+    if !profile.api_key_env.is_empty()
+        && let Ok(val) = std::env::var(&profile.api_key_env)
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(path) = provider_key_path(&profile.id)
+        && let Ok(text) = std::fs::read_to_string(&path)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+pub fn load_profiles_at(path: &Path) -> Vec<NativeProviderProfile> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<NativeProviderProfile>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.sanitized().ok())
+        .collect()
+}
+
+pub fn save_profiles_at(path: &Path, profiles: &[NativeProviderProfile]) -> Result<()> {
+    let mut clean = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        clean.push(p.clone().sanitized()?);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(&clean)?)?;
+    Ok(())
+}
+
+pub fn upsert_profile_at(path: &Path, profile: NativeProviderProfile) -> Result<Vec<NativeProviderProfile>> {
+    let clean = profile.sanitized()?;
+    let mut list = load_profiles_at(path);
+    if let Some(existing) = list.iter_mut().find(|p| p.id == clean.id) {
+        *existing = clean;
+    } else {
+        list.push(clean);
+    }
+    save_profiles_at(path, &list)?;
+    Ok(list)
+}
+
+pub fn delete_profile_at(path: &Path, id: &str) -> Result<Vec<NativeProviderProfile>> {
+    let target = id.trim().to_ascii_lowercase();
+    let mut list = load_profiles_at(path);
+    list.retain(|p| p.id != target);
+    save_profiles_at(path, &list)?;
+    Ok(list)
+}
+
+pub fn load_profiles() -> Vec<NativeProviderProfile> {
+    profiles_path().map(|p| load_profiles_at(&p)).unwrap_or_default()
+}
+
+pub fn upsert_profile(profile: NativeProviderProfile) -> Result<Vec<NativeProviderProfile>> {
+    let path = profiles_path().context("HOME is not set")?;
+    upsert_profile_at(&path, profile)
+}
+
+pub fn delete_profile(id: &str) -> Result<Vec<NativeProviderProfile>> {
+    let path = profiles_path().context("HOME is not set")?;
+    delete_profile_at(&path, id)
+}
+
+/// Merged list of saved native profiles plus built-in presets.
+pub fn all_profiles() -> Vec<NativeProviderProfile> {
+    let mut out = load_profiles();
+    for preset in preset_profiles() {
+        if !out.iter().any(|p| p.id == preset.id) {
+            out.push(preset);
+        }
+    }
+    out
+}
+
+/// Probe a local LLM server (Ollama `/api/tags` or OpenAI-compatible `/models`) with a fast timeout.
+pub fn probe_local_models(profile: &NativeProviderProfile) -> Vec<ModelChoice> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(700))
+        .timeout(Duration::from_millis(1500))
+        .build();
+    let models_url = format!("{}/models", profile.base_url.trim_end_matches('/'));
+    if let Ok(resp) = agent.get(&models_url).call()
+        && let Ok(val) = resp.into_json::<Value>()
+        && let Some(arr) = val["data"].as_array()
+    {
+        let mut out: Vec<ModelChoice> = arr
+            .iter()
+            .filter_map(|item| {
+                let id = item["id"].as_str()?.trim();
+                if id.is_empty() {
+                    return None;
+                }
+                Some(ModelChoice {
+                    id: id.to_string(),
+                    name: item["name"].as_str().unwrap_or(id).to_string(),
+                    default: id == profile.default_model,
+                })
+            })
+            .collect();
+        if !out.is_empty() {
+            if !out.iter().any(|m| m.default) {
+                out[0].default = true;
+            }
+            return out;
+        }
+    }
+    // Fallback for Ollama native `/api/tags` endpoint.
+    if let Some(root) = profile.base_url.strip_suffix("/v1") {
+        let tags_url = format!("{root}/api/tags");
+        if let Ok(resp) = agent.get(&tags_url).call()
+            && let Ok(val) = resp.into_json::<Value>()
+            && let Some(arr) = val["models"].as_array()
+        {
+            let mut out: Vec<ModelChoice> = arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item["name"].as_str()?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    Some(ModelChoice {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        default: id == profile.default_model,
+                    })
+                })
+                .collect();
+            if !out.is_empty() {
+                if !out.iter().any(|m| m.default) {
+                    out[0].default = true;
+                }
+                return out;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Resolve an enabled native LLM profile into a runnable [`NativeAgent`] harness.
+pub fn resolve_harness(id: &str) -> Option<NativeAgent> {
+    let target = id.trim().to_ascii_lowercase();
+    let profile = all_profiles().into_iter().find(|p| p.id == target && p.enabled)?;
+    // Require either a local endpoint or a configured key (or explicitly saved custom profile).
+    let is_saved = load_profiles().iter().any(|p| p.id == target);
+    if !is_saved && !profile.local && load_provider_key(&profile).is_none() {
+        return None;
+    }
+    Some(NativeAgent::new(profile))
+}
+
+// ---------------------------------------------------------------------------
+// `models.dev` Capability & Pricing Catalog (24h local cache + offline fallback)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelCatalogEntry {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub context_limit: Option<u64>,
+    pub output_limit: Option<u64>,
+    pub input_cost_per_m: Option<f64>,
+    pub output_cost_per_m: Option<f64>,
+    pub cache_read_per_m: Option<f64>,
+    pub cache_write_per_m: Option<f64>,
+    pub reasoning: bool,
+    pub tool_call: bool,
+}
+
+/// Parse the `models.dev/api.json` payload into normalized [`ModelCatalogEntry`] rows.
+pub fn parse_models_dev_json(raw: &str) -> Result<Vec<ModelCatalogEntry>> {
+    let val: Value = serde_json::from_str(raw).context("invalid models.dev JSON")?;
+    let Some(providers) = val.as_object() else {
+        bail!("models.dev root must be an object");
+    };
+    let mut out = Vec::new();
+    for (prov_id, prov_val) in providers {
+        let Some(models) = prov_val.get("models").and_then(Value::as_object) else {
+            continue;
+        };
+        for (model_id, m) in models {
+            let cost = m.get("cost");
+            let limit = m.get("limit");
+            out.push(ModelCatalogEntry {
+                provider: prov_id.clone(),
+                id: model_id.clone(),
+                name: m.get("name").and_then(Value::as_str).unwrap_or(model_id).to_string(),
+                context_limit: limit.and_then(|l| l.get("context")).and_then(Value::as_u64),
+                output_limit: limit.and_then(|l| l.get("output")).and_then(Value::as_u64),
+                input_cost_per_m: cost.and_then(|c| c.get("input")).and_then(Value::as_f64),
+                output_cost_per_m: cost.and_then(|c| c.get("output")).and_then(Value::as_f64),
+                cache_read_per_m: cost.and_then(|c| c.get("cache_read")).and_then(Value::as_f64),
+                cache_write_per_m: cost.and_then(|c| c.get("cache_write")).and_then(Value::as_f64),
+                reasoning: m.get("reasoning").and_then(Value::as_bool).unwrap_or(false),
+                tool_call: m.get("tool_call").and_then(Value::as_bool).unwrap_or(true),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+pub fn builtin_catalog_fallback() -> Vec<ModelCatalogEntry> {
+    vec![
+        ModelCatalogEntry {
+            provider: "anthropic".into(),
+            id: "claude-opus-4-5".into(),
+            name: "Claude Opus 4.5".into(),
+            context_limit: Some(200_000),
+            output_limit: Some(32_000),
+            input_cost_per_m: Some(15.0),
+            output_cost_per_m: Some(75.0),
+            cache_read_per_m: Some(1.5),
+            cache_write_per_m: Some(18.75),
+            reasoning: true,
+            tool_call: true,
+        },
+        ModelCatalogEntry {
+            provider: "anthropic".into(),
+            id: "claude-sonnet-4-5".into(),
+            name: "Claude Sonnet 4.5".into(),
+            context_limit: Some(200_000),
+            output_limit: Some(64_000),
+            input_cost_per_m: Some(3.0),
+            output_cost_per_m: Some(15.0),
+            cache_read_per_m: Some(0.3),
+            cache_write_per_m: Some(3.75),
+            reasoning: true,
+            tool_call: true,
+        },
+        ModelCatalogEntry {
+            provider: "openai".into(),
+            id: "gpt-5".into(),
+            name: "GPT-5".into(),
+            context_limit: Some(400_000),
+            output_limit: Some(128_000),
+            input_cost_per_m: Some(1.25),
+            output_cost_per_m: Some(10.0),
+            cache_read_per_m: Some(0.125),
+            cache_write_per_m: None,
+            reasoning: true,
+            tool_call: true,
+        },
+        ModelCatalogEntry {
+            provider: "google".into(),
+            id: "gemini-2.5-pro".into(),
+            name: "Gemini 2.5 Pro".into(),
+            context_limit: Some(1_048_576),
+            output_limit: Some(65_536),
+            input_cost_per_m: Some(1.25),
+            output_cost_per_m: Some(10.0),
+            cache_read_per_m: Some(0.31),
+            cache_write_per_m: None,
+            reasoning: true,
+            tool_call: true,
+        },
+        ModelCatalogEntry {
+            provider: "xai".into(),
+            id: "grok-4".into(),
+            name: "Grok 4".into(),
+            context_limit: Some(256_000),
+            output_limit: Some(32_000),
+            input_cost_per_m: Some(3.0),
+            output_cost_per_m: Some(15.0),
+            cache_read_per_m: Some(0.75),
+            cache_write_per_m: None,
+            reasoning: true,
+            tool_call: true,
+        },
+        ModelCatalogEntry {
+            provider: "deepseek".into(),
+            id: "deepseek-reasoner".into(),
+            name: "DeepSeek Reasoner".into(),
+            context_limit: Some(128_000),
+            output_limit: Some(32_000),
+            input_cost_per_m: Some(0.55),
+            output_cost_per_m: Some(2.19),
+            cache_read_per_m: Some(0.14),
+            cache_write_per_m: None,
+            reasoning: true,
+            tool_call: true,
+        },
+    ]
+}
+
+fn catalog_cache_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("taskmaster").join("models-dev.json"))
+}
+
+/// Load `models.dev` catalog from 24h local cache, optionally refreshing online when `allow_network` is true.
+pub fn load_models_dev_catalog(allow_network: bool) -> (Vec<ModelCatalogEntry>, &'static str) {
+    if let Some(cache) = catalog_cache_path() {
+        let fresh = std::fs::metadata(&cache)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age.as_secs() < MODELS_DEV_TTL_SECS);
+        if fresh
+            && let Ok(raw) = std::fs::read_to_string(&cache)
+            && let Ok(parsed) = parse_models_dev_json(&raw)
+            && !parsed.is_empty()
+        {
+            return (parsed, "cache");
+        }
+        if allow_network {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(3))
+                .timeout(Duration::from_secs(8))
+                .build();
+            if let Ok(resp) = agent.get(MODELS_DEV_URL).call()
+                && let Ok(raw) = resp.into_string()
+                && let Ok(parsed) = parse_models_dev_json(&raw)
+                && !parsed.is_empty()
+            {
+                if let Some(parent) = cache.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&cache, raw);
+                return (parsed, "models.dev");
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(&cache)
+            && let Ok(parsed) = parse_models_dev_json(&raw)
+            && !parsed.is_empty()
+        {
+            return (parsed, "stale-cache");
+        }
+    }
+    (builtin_catalog_fallback(), "builtin")
+}
+
+// ---------------------------------------------------------------------------
+// Resumable JSONL Session Persistence
+// ---------------------------------------------------------------------------
+
+pub fn native_sessions_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("taskmaster")
+        .join("native-sessions")
+}
+
+fn session_jsonl_path(dir: &Path, session_id: &str) -> PathBuf {
+    let safe: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    dir.join(format!("{}.jsonl", if safe.is_empty() { "session" } else { &safe }))
+}
+
+pub fn append_session_message(dir: &Path, session_id: &str, msg: &Value) {
+    let path = session_jsonl_path(dir, session_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(line) = serde_json::to_string(msg)
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn load_session_messages(dir: &Path, session_id: &str) -> Vec<Value> {
+    let path = session_jsonl_path(dir, session_id);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Symlink-Safe Worktree File & Shell Tools (100% PermissionGate Enforced)
+// ---------------------------------------------------------------------------
+
+/// Resolve `rel` safely inside `root`, rejecting `..`, absolute paths, and symlink escapes.
+pub(crate) fn safe_join_canonical(root: &Path, rel: &str) -> Result<PathBuf> {
+    let trimmed = rel.trim().trim_start_matches("./");
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        bail!("path `{rel}` must be relative to the worktree root");
+    }
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let joined = canon_root.join(p);
+    // Walk up until an existing ancestor is found, canonicalize it, and verify containment.
+    let mut probe = joined.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => break,
+        }
+    }
+    if probe.exists() {
+        let canon_probe = std::fs::canonicalize(probe)?;
+        if !canon_probe.starts_with(&canon_root) {
+            bail!("path `{rel}` escapes the worktree via symlink");
+        }
+    }
+    Ok(joined)
+}
+
+fn native_tool_schemas(read_only: bool, code_mode: bool) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a UTF-8 file inside the worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_files",
+                "description": "List files inside the worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "dir": { "type": "string" } }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "grep_files",
+                "description": "Search for a substring across files inside the worktree.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }
+            }
+        }),
+    ];
+    if !read_only && !code_mode {
+        tools.extend([
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": "Write or replace a file inside the worktree.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": ["path", "content"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": "Replace one unique occurrence of `old_string` with `new_string` inside a worktree file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "old_string": { "type": "string" },
+                            "new_string": { "type": "string" }
+                        },
+                        "required": ["path", "old_string", "new_string"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "run_shell",
+                    "description": "Execute a shell command inside the worktree (timeout default 60s).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "timeout_secs": { "type": "integer" }
+                        },
+                        "required": ["command"]
+                    }
+                }
+            }),
+        ]);
+    }
+    tools
+}
+
+fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), ".git" | "node_modules" | "target" | ".next" | ".flow") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            walk_files(root, &path, out, limit);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+async fn run_native_builtin_tool(
+    name: &str,
+    args: &Value,
+    cwd: &Path,
+    read_only: bool,
+    code_mode: bool,
+    gate: &Arc<dyn PermissionGate>,
+    events: &mpsc::Sender<HarnessEvent>,
+    denied: &mut u32,
+) -> Option<String> {
+    match name {
+        "read_file" => {
+            let rel = args["path"].as_str().unwrap_or("");
+            let path = match safe_join_canonical(cwd, rel) {
+                Ok(p) => p,
+                Err(e) => return Some(format!("error: {e}")),
+            };
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "read_file".into(),
+                    kind: ToolKind::Read,
+                    paths: vec![path.clone()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "read_file".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
+                    Some(String::from_utf8_lossy(slice).into_owned())
+                }
+                Err(e) => Some(format!("error reading `{rel}`: {e}")),
+            }
+        }
+        "list_files" => {
+            let sub = args["dir"].as_str().unwrap_or("");
+            let dir = if sub.trim().is_empty() {
+                cwd.to_path_buf()
+            } else {
+                match safe_join_canonical(cwd, sub) {
+                    Ok(p) => p,
+                    Err(e) => return Some(format!("error: {e}")),
+                }
+            };
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "list_files".into(),
+                    kind: ToolKind::Read,
+                    paths: vec![dir.clone()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "list_files".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let mut files = Vec::new();
+            walk_files(&canon_cwd, &dir, &mut files, 200);
+            files.sort();
+            Some(files.join("\n"))
+        }
+        "grep_files" => {
+            let query = args["query"].as_str().unwrap_or("");
+            if query.is_empty() {
+                return Some("error: empty query".into());
+            }
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "grep_files".into(),
+                    kind: ToolKind::Read,
+                    paths: vec![cwd.to_path_buf()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "grep_files".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let mut files = Vec::new();
+            walk_files(&canon_cwd, &canon_cwd, &mut files, 500);
+            let mut hits = Vec::new();
+            for rel in files {
+                if hits.len() >= 100 {
+                    break;
+                }
+                let Ok(text) = std::fs::read_to_string(canon_cwd.join(&rel)) else { continue };
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(query) {
+                        hits.push(format!("{rel}:{}: {line}", i + 1));
+                        if hits.len() >= 100 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(if hits.is_empty() { "no matches".into() } else { hits.join("\n") })
+        }
+        "write_file" => {
+            if read_only || code_mode {
+                let tool = if code_mode { "write_file (use run_code)" } else { "write_file" };
+                if !code_mode {
+                    *denied += 1;
+                }
+                let _ = events.send(HarnessEvent::PermissionDecided { tool: tool.into(), allowed: false }).await;
+                return Some("error: write_file disabled in this mode".into());
+            }
+            let rel = args["path"].as_str().unwrap_or("");
+            let content = args["content"].as_str().unwrap_or("");
+            let path = match safe_join_canonical(cwd, rel) {
+                Ok(p) => p,
+                Err(e) => return Some(format!("error: {e}")),
+            };
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "write_file".into(),
+                    kind: ToolKind::Edit,
+                    paths: vec![path.clone()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "write_file".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::write(&path, content) {
+                Ok(()) => Some(format!("wrote {} bytes to {rel}", content.len())),
+                Err(e) => Some(format!("error writing `{rel}`: {e}")),
+            }
+        }
+        "edit_file" => {
+            if read_only || code_mode {
+                let tool = if code_mode { "edit_file (use run_code)" } else { "edit_file" };
+                if !code_mode {
+                    *denied += 1;
+                }
+                let _ = events.send(HarnessEvent::PermissionDecided { tool: tool.into(), allowed: false }).await;
+                return Some("error: edit_file disabled in this mode".into());
+            }
+            let rel = args["path"].as_str().unwrap_or("");
+            let old = args["old_string"].as_str().unwrap_or("");
+            let new = args["new_string"].as_str().unwrap_or("");
+            if old.is_empty() {
+                return Some("error: old_string must not be empty".into());
+            }
+            let path = match safe_join_canonical(cwd, rel) {
+                Ok(p) => p,
+                Err(e) => return Some(format!("error: {e}")),
+            };
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "edit_file".into(),
+                    kind: ToolKind::Edit,
+                    paths: vec![path.clone()],
+                    command: None,
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "edit_file".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            let current = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => return Some(format!("error reading `{rel}`: {e}")),
+            };
+            let matches = current.match_indices(old).count();
+            if matches != 1 {
+                return Some(format!("error: old_string matched {matches} times (must match exactly once)"));
+            }
+            let updated = current.replacen(old, new, 1);
+            match std::fs::write(&path, updated) {
+                Ok(()) => Some(format!("edited {rel}")),
+                Err(e) => Some(format!("error writing `{rel}`: {e}")),
+            }
+        }
+        "run_shell" => {
+            if read_only || code_mode {
+                let tool = if code_mode { "run_shell (use run_code)" } else { "run_shell" };
+                if !code_mode {
+                    *denied += 1;
+                }
+                let _ = events.send(HarnessEvent::PermissionDecided { tool: tool.into(), allowed: false }).await;
+                return Some("error: run_shell disabled in this mode".into());
+            }
+            let command = args["command"].as_str().unwrap_or("").trim();
+            if command.is_empty() {
+                return Some("error: command is required".into());
+            }
+            let allowed = gate
+                .decide_async(&PermissionRequest {
+                    tool: "run_shell".into(),
+                    kind: ToolKind::Execute,
+                    paths: vec![cwd.to_path_buf()],
+                    command: Some(command.to_string()),
+                    url: None,
+                })
+                .await
+                == Decision::Allow;
+            let _ = events.send(HarnessEvent::PermissionDecided { tool: "run_shell".into(), allowed }).await;
+            if !allowed {
+                *denied += 1;
+                return Some("permission denied".into());
+            }
+            let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 300);
+            #[cfg(unix)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("/bin/sh");
+                c.args(["-c", command]);
+                c
+            };
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = tokio::process::Command::new("cmd");
+                c.args(["/C", command]);
+                c
+            };
+            cmd.current_dir(cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .env("NO_COLOR", "1");
+            let (mut child, guard) = match crate::spawn_grouped(&mut cmd) {
+                Ok(pair) => pair,
+                Err(e) => return Some(format!("error spawning shell: {e}")),
+            };
+            let out_t = child.stdout.take().map(|mut s| {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut tmp).await {
+                        if n == 0 { break; }
+                        if buf.len() < MAX_SHELL_CAPTURE_BYTES {
+                            let take = (MAX_SHELL_CAPTURE_BYTES - buf.len()).min(n);
+                            buf.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                    buf
+                })
+            });
+            let err_t = child.stderr.take().map(|mut s| {
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut tmp).await {
+                        if n == 0 { break; }
+                        if buf.len() < MAX_SHELL_CAPTURE_BYTES {
+                            let take = (MAX_SHELL_CAPTURE_BYTES - buf.len()).min(n);
+                            buf.extend_from_slice(&tmp[..take]);
+                        }
+                    }
+                    buf
+                })
+            });
+            let waited = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+            let (code, timed_out) = match waited {
+                Ok(Ok(st)) => {
+                    let c = st.code().unwrap_or(-1);
+                    let _ = guard.release(&mut child).await;
+                    (c, false)
+                }
+                Ok(Err(e)) => {
+                    let _ = guard.release(&mut child).await;
+                    return Some(format!("shell wait error: {e}"));
+                }
+                Err(_) => {
+                    let _ = guard.release(&mut child).await;
+                    (-1, true)
+                }
+            };
+            let stdout = match out_t {
+                Some(t) => String::from_utf8_lossy(&t.await.unwrap_or_default()).into_owned(),
+                None => String::new(),
+            };
+            let stderr = match err_t {
+                Some(t) => String::from_utf8_lossy(&t.await.unwrap_or_default()).into_owned(),
+                None => String::new(),
+            };
+            Some(json!({
+                "exit_code": code,
+                "timed_out": timed_out,
+                "stdout": stdout,
+                "stderr": stderr,
+            }).to_string())
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Protocol Streaming Turn Client (OpenAI-compat, Anthropic, Gemini)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Default)]
+struct StreamTurn {
+    text: String,
+    tool_calls: Vec<PendingCall>,
+    usage: Usage,
+    cost_usd: Option<f64>,
+    model: Option<String>,
+}
+
+/// Parse one Anthropic Messages API SSE event into [`StreamTurn`] + emit events.
+fn apply_anthropic_sse_event(
+    event_type: &str,
+    data: &Value,
+    turn: &mut StreamTurn,
+    pending_by_idx: &mut BTreeMap<usize, PendingCall>,
+    events: &mpsc::Sender<HarnessEvent>,
+) {
+    match event_type {
+        "message_start" => {
+            if let Some(m) = data["message"]["model"].as_str() {
+                turn.model = Some(m.to_string());
+            }
+            if let Some(u) = data["message"]["usage"].as_object() {
+                turn.usage.input = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                turn.usage.cache_read = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                turn.usage.cache_write = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            }
+        }
+        "content_block_start" => {
+            let idx = data["index"].as_u64().unwrap_or(0) as usize;
+            let block = &data["content_block"];
+            if block["type"].as_str() == Some("tool_use") {
+                pending_by_idx.insert(
+                    idx,
+                    PendingCall {
+                        id: block["id"].as_str().unwrap_or("").to_string(),
+                        name: block["name"].as_str().unwrap_or("").to_string(),
+                        arguments: String::new(),
+                    },
+                );
+            }
+        }
+        "content_block_delta" => {
+            let idx = data["index"].as_u64().unwrap_or(0) as usize;
+            let delta = &data["delta"];
+            match delta["type"].as_str() {
+                Some("text_delta") => {
+                    if let Some(t) = delta["text"].as_str()
+                        && !t.is_empty()
+                    {
+                        turn.text.push_str(t);
+                        let _ = events.blocking_send(HarnessEvent::Text { text: t.to_string() });
+                    }
+                }
+                Some("thinking_delta") => {
+                    if let Some(t) = delta["thinking"].as_str()
+                        && !t.is_empty()
+                    {
+                        let _ = events.blocking_send(HarnessEvent::Thought { text: t.to_string() });
+                    }
+                }
+                Some("input_json_delta") => {
+                    if let Some(part) = delta["partial_json"].as_str()
+                        && let Some(call) = pending_by_idx.get_mut(&idx)
+                    {
+                        call.arguments.push_str(part);
+                    }
+                }
+                _ => {}
+            }
+        }
+        "message_delta" => {
+            if let Some(out) = data["usage"]["output_tokens"].as_u64() {
+                turn.usage.output = out;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Parse one Google Gemini SSE `data` chunk into [`StreamTurn`] + emit events.
+fn apply_gemini_sse_chunk(
+    data: &Value,
+    turn: &mut StreamTurn,
+    call_seq: &mut usize,
+    events: &mpsc::Sender<HarnessEvent>,
+) {
+    if let Some(u) = data["usageMetadata"].as_object() {
+        let prompt = u.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
+        let cached = u.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0);
+        let out = u.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0);
+        turn.usage.input = prompt.saturating_sub(cached);
+        turn.usage.cache_read = cached;
+        turn.usage.output = out;
+    }
+    let Some(parts) = data["candidates"][0]["content"]["parts"].as_array() else {
+        return;
+    };
+    for part in parts {
+        if let Some(text) = part["text"].as_str()
+            && !text.is_empty()
+        {
+            if part["thought"].as_bool() == Some(true) {
+                let _ = events.blocking_send(HarnessEvent::Thought { text: text.to_string() });
+            } else {
+                turn.text.push_str(text);
+                let _ = events.blocking_send(HarnessEvent::Text { text: text.to_string() });
+            }
+        }
+        if let Some(fc) = part.get("functionCall").filter(|v| v.is_object()) {
+            *call_seq += 1;
+            let name = fc["name"].as_str().unwrap_or("").to_string();
+            let args = fc.get("args").cloned().unwrap_or_else(|| json!({})).to_string();
+            turn.tool_calls.push(PendingCall {
+                id: format!("gem_call_{}", *call_seq),
+                name,
+                arguments: args,
+            });
+        }
+    }
+}
+
+fn openai_tools_to_anthropic(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function")?;
+            Some(json!({
+                "name": f["name"],
+                "description": f["description"].as_str().unwrap_or(""),
+                "input_schema": f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            }))
+        })
+        .collect()
+}
+
+fn openai_tools_to_gemini(tools: &[Value]) -> Value {
+    let decls: Vec<Value> = tools
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function")?;
+            Some(json!({
+                "name": f["name"],
+                "description": f["description"].as_str().unwrap_or(""),
+                "parameters": f.get("parameters").cloned().unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+            }))
+        })
+        .collect();
+    json!([{ "functionDeclarations": decls }])
+}
+
+fn openai_messages_to_anthropic(messages: &[Value]) -> (String, Vec<Value>) {
+    let mut system = String::new();
+    let mut out: Vec<Value> = Vec::new();
+    for m in messages {
+        match m["role"].as_str() {
+            Some("system") => {
+                if let Some(s) = m["content"].as_str() {
+                    if !system.is_empty() {
+                        system.push('\n');
+                    }
+                    system.push_str(s);
+                }
+            }
+            Some("user") => {
+                out.push(json!({ "role": "user", "content": m["content"] }));
+            }
+            Some("assistant") => {
+                let mut blocks = Vec::new();
+                if let Some(text) = m["content"].as_str().filter(|s| !s.is_empty()) {
+                    blocks.push(json!({ "type": "text", "text": text }));
+                }
+                if let Some(tcs) = m["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let input: Value = tc["function"]["arguments"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_else(|| json!({}));
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": tc["id"],
+                            "name": tc["function"]["name"],
+                            "input": input,
+                        }));
+                    }
+                }
+                if !blocks.is_empty() {
+                    out.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+            Some("tool") => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": m["tool_call_id"],
+                    "content": m["content"].as_str().unwrap_or(""),
+                });
+                if let Some(last) = out.last_mut()
+                    && last["role"] == "user"
+                    && let Some(arr) = last["content"].as_array_mut()
+                    && arr.first().is_some_and(|b| b["type"] == "tool_result")
+                {
+                    arr.push(block);
+                } else {
+                    out.push(json!({ "role": "user", "content": [block] }));
+                }
+            }
+            _ => {}
+        }
+    }
+    (system, out)
+}
+
+fn openai_messages_to_gemini(messages: &[Value]) -> (Option<String>, Vec<Value>) {
+    let mut system = None;
+    let mut contents = Vec::new();
+    let mut id_to_name: HashMap<String, String> = HashMap::new();
+    for m in messages {
+        match m["role"].as_str() {
+            Some("system") => {
+                if let Some(s) = m["content"].as_str() {
+                    system = Some(s.to_string());
+                }
+            }
+            Some("user") => {
+                if let Some(s) = m["content"].as_str() {
+                    contents.push(json!({ "role": "user", "parts": [{ "text": s }] }));
+                }
+            }
+            Some("assistant") => {
+                let mut parts = Vec::new();
+                if let Some(s) = m["content"].as_str().filter(|s| !s.is_empty()) {
+                    parts.push(json!({ "text": s }));
+                }
+                if let Some(tcs) = m["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let id = tc["id"].as_str().unwrap_or("").to_string();
+                        let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
+                        let args: Value = tc["function"]["arguments"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_else(|| json!({}));
+                        id_to_name.insert(id, name.clone());
+                        parts.push(json!({ "functionCall": { "name": name, "args": args } }));
+                    }
+                }
+                if !parts.is_empty() {
+                    contents.push(json!({ "role": "model", "parts": parts }));
+                }
+            }
+            Some("tool") => {
+                let call_id = m["tool_call_id"].as_str().unwrap_or("");
+                let name = id_to_name.get(call_id).cloned().unwrap_or_else(|| "tool".into());
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "name": name,
+                            "response": { "output": m["content"].as_str().unwrap_or("") }
+                        }
+                    }]
+                }));
+            }
+            _ => {}
+        }
+    }
+    (system, contents)
+}
+
+fn stream_one_round_blocking(
+    profile: &NativeProviderProfile,
+    api_key: Option<&str>,
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    events: &mpsc::Sender<HarnessEvent>,
+) -> Result<StreamTurn> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .build();
+
+    match profile.kind {
+        NativeProviderKind::OpenAiCompat => {
+            let url = format!("{}/chat/completions", profile.base_url.trim_end_matches('/'));
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+                "stream": true,
+                "stream_options": { "include_usage": true },
+                "max_tokens": DEFAULT_MAX_TOKENS,
+            });
+            if !tools.is_empty() {
+                body["tools"] = Value::Array(tools.to_vec());
+                body["tool_choice"] = json!("auto");
+            }
+            let mut req = agent.post(&url).set("Content-Type", "application/json");
+            if let Some(key) = api_key {
+                req = req.set("Authorization", &format!("Bearer {key}"));
+            }
+            for (k, v) in &profile.extra_headers {
+                req = req.set(k, v);
+            }
+            let resp = req.send_json(&body).map_err(|e| anyhow::anyhow!("{} HTTP error: {e}", profile.name))?;
+            let mut turn = StreamTurn::default();
+            let mut pending: BTreeMap<usize, PendingCall> = BTreeMap::new();
+            let reader = BufReader::new(resp.into_reader());
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if payload == "[DONE]" {
+                    break;
+                }
+                let Ok(chunk) = serde_json::from_str::<Value>(payload) else { continue };
+                if let Some(m) = chunk["model"].as_str() {
+                    turn.model = Some(m.to_string());
+                }
+                if let Some(u) = chunk["usage"].as_object() {
+                    let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let cached = u
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    turn.usage.input = prompt.saturating_sub(cached);
+                    turn.usage.cache_read = cached;
+                    turn.usage.output = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(c) = u.get("cost").and_then(Value::as_f64) {
+                        turn.cost_usd = Some(c);
+                    }
+                }
+                let delta = &chunk["choices"][0]["delta"];
+                if let Some(r) = delta["reasoning"].as_str().or_else(|| delta["reasoning_content"].as_str())
+                    && !r.is_empty()
+                {
+                    let _ = events.blocking_send(HarnessEvent::Thought { text: r.to_string() });
+                }
+                if let Some(c) = delta["content"].as_str()
+                    && !c.is_empty()
+                {
+                    turn.text.push_str(c);
+                    let _ = events.blocking_send(HarnessEvent::Text { text: c.to_string() });
+                }
+                if let Some(arr) = delta["tool_calls"].as_array() {
+                    for tc in arr {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let entry = pending.entry(idx).or_default();
+                        if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                            entry.id = id.to_string();
+                        }
+                        if let Some(name) = tc["function"]["name"].as_str().filter(|s| !s.is_empty()) {
+                            entry.name.push_str(name);
+                        }
+                        if let Some(args) = tc["function"]["arguments"].as_str() {
+                            entry.arguments.push_str(args);
+                        }
+                    }
+                }
+            }
+            turn.tool_calls = pending.into_values().collect();
+            Ok(turn)
+        }
+        NativeProviderKind::Anthropic => {
+            let url = format!("{}/messages", profile.base_url.trim_end_matches('/'));
+            let (system, msgs) = openai_messages_to_anthropic(messages);
+            let mut body = json!({
+                "model": model,
+                "max_tokens": DEFAULT_MAX_TOKENS.min(8192),
+                "messages": msgs,
+                "stream": true,
+            });
+            if !system.is_empty() {
+                body["system"] = json!(system);
+            }
+            if !tools.is_empty() {
+                body["tools"] = Value::Array(openai_tools_to_anthropic(tools));
+            }
+            let mut req = agent
+                .post(&url)
+                .set("Content-Type", "application/json")
+                .set("anthropic-version", "2023-06-01");
+            if let Some(key) = api_key {
+                req = req.set("x-api-key", key);
+            }
+            for (k, v) in &profile.extra_headers {
+                req = req.set(k, v);
+            }
+            let resp = req.send_json(&body).map_err(|e| anyhow::anyhow!("Anthropic HTTP error: {e}"))?;
+            let mut turn = StreamTurn::default();
+            let mut pending: BTreeMap<usize, PendingCall> = BTreeMap::new();
+            let mut current_event = String::new();
+            let reader = BufReader::new(resp.into_reader());
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if let Some(ev) = trimmed.strip_prefix("event:") {
+                    current_event = ev.trim().to_string();
+                } else if let Some(payload) = trimmed.strip_prefix("data:").map(str::trim)
+                    && let Ok(val) = serde_json::from_str::<Value>(payload)
+                {
+                    apply_anthropic_sse_event(&current_event, &val, &mut turn, &mut pending, events);
+                }
+            }
+            turn.tool_calls = pending.into_values().collect();
+            Ok(turn)
+        }
+        NativeProviderKind::Gemini => {
+            let url = format!(
+                "{}/models/{}:streamGenerateContent?alt=sse",
+                profile.base_url.trim_end_matches('/'),
+                model
+            );
+            let (system, contents) = openai_messages_to_gemini(messages);
+            let mut body = json!({ "contents": contents });
+            if let Some(sys) = system {
+                body["systemInstruction"] = json!({ "parts": [{ "text": sys }] });
+            }
+            if !tools.is_empty() {
+                body["tools"] = openai_tools_to_gemini(tools);
+            }
+            let mut req = agent.post(&url).set("Content-Type", "application/json");
+            if let Some(key) = api_key {
+                req = req.set("x-goog-api-key", key);
+            }
+            for (k, v) in &profile.extra_headers {
+                req = req.set(k, v);
+            }
+            let resp = req.send_json(&body).map_err(|e| anyhow::anyhow!("Gemini HTTP error: {e}"))?;
+            let mut turn = StreamTurn::default();
+            let mut call_seq = 0usize;
+            let reader = BufReader::new(resp.into_reader());
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                let Some(payload) = trimmed.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    apply_gemini_sse_chunk(&val, &mut turn, &mut call_seq, events);
+                }
+            }
+            Ok(turn)
+        }
+    }
+}
+
+/// Provider-agnostic native Rust agent harness (`tm-agent`).
+#[derive(Debug, Clone)]
+pub struct NativeAgent {
+    pub id: &'static str,
+    pub profile: NativeProviderProfile,
+    pub api_key: Option<String>,
+    pub sessions_dir: PathBuf,
+}
+
+impl NativeAgent {
+    pub fn new(profile: NativeProviderProfile) -> Self {
+        let id = intern_static(&profile.id);
+        Self {
+            id,
+            profile,
+            api_key: None,
+            sessions_dir: native_sessions_dir(),
+        }
+    }
+
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
+    }
+
+    pub fn with_sessions_dir(mut self, dir: PathBuf) -> Self {
+        self.sessions_dir = dir;
+        self
+    }
+
+    fn resolve_key(&self) -> Result<Option<String>> {
+        if let Some(k) = self.api_key.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Ok(Some(k.trim().to_string()));
+        }
+        if let Some(k) = load_provider_key(&self.profile) {
+            return Ok(Some(k));
+        }
+        if self.profile.local {
+            return Ok(None);
+        }
+        bail!(
+            "{} needs an API key (set {} or save it in Settings -> Providers)",
+            self.profile.name,
+            if self.profile.api_key_env.is_empty() {
+                "your provider key"
+            } else {
+                &self.profile.api_key_env
+            }
+        )
+    }
+}
+
+pub struct NativeSession {
+    session_id: String,
+    sessions_dir: PathBuf,
+    profile: NativeProviderProfile,
+    api_key: Option<String>,
+    model: String,
+    cwd: PathBuf,
+    read_only: bool,
+    code_mode: bool,
+    dictionary: Option<DictionaryAccess>,
+    mcp_tool_names: Vec<String>,
+    tools: Vec<Value>,
+    gate: Arc<dyn PermissionGate>,
+    messages: Vec<Value>,
+}
+
+impl NativeSession {
+    fn push_and_persist(&mut self, msg: Value) {
+        append_session_message(&self.sessions_dir, &self.session_id, &msg);
+        self.messages.push(msg);
+    }
+
+    async fn run_turn(
+        &mut self,
+        events: mpsc::Sender<HarnessEvent>,
+        timeout: Duration,
+    ) -> Result<RunSummary> {
+        let fut = async {
+            let mut total_usage = Usage::default();
+            let mut total_cost: Option<f64> = None;
+            let mut denied: u32 = 0;
+            let mut requests: u32 = 0;
+
+            for _round in 0..MAX_ROUNDS {
+                requests += 1;
+                let profile = self.profile.clone();
+                let key = self.api_key.clone();
+                let model = self.model.clone();
+                let msgs = self.messages.clone();
+                let tools = self.tools.clone();
+                let ev_tx = events.clone();
+
+                let turn = tokio::task::spawn_blocking(move || {
+                    stream_one_round_blocking(&profile, key.as_deref(), &model, &msgs, &tools, &ev_tx)
+                })
+                .await
+                .context("native agent HTTP thread panicked")??;
+
+                total_usage.input += turn.usage.input;
+                total_usage.output += turn.usage.output;
+                total_usage.cache_read += turn.usage.cache_read;
+                total_usage.cache_write += turn.usage.cache_write;
+                if let Some(c) = turn.cost_usd {
+                    total_cost = Some(total_cost.unwrap_or(0.0) + c);
+                }
+
+                if turn.tool_calls.is_empty() {
+                    if !turn.text.is_empty() {
+                        self.push_and_persist(json!({ "role": "assistant", "content": turn.text }));
+                    }
+                    return Ok(RunSummary {
+                        ok: true,
+                        usage: total_usage,
+                        cost_usd: total_cost,
+                        denied,
+                        freed: Some(Freed::default()),
+                        requests: Some(requests),
+                    });
+                }
+
+                let assistant_calls: Vec<Value> = turn
+                    .tool_calls
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tc)| {
+                        let id = if tc.id.is_empty() { format!("call_{requests}_{i}") } else { tc.id.clone() };
+                        json!({
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": tc.name, "arguments": tc.arguments }
+                        })
+                    })
+                    .collect();
+                self.push_and_persist(json!({
+                    "role": "assistant",
+                    "content": if turn.text.is_empty() { Value::Null } else { Value::String(turn.text) },
+                    "tool_calls": assistant_calls,
+                }));
+
+                for (i, tc) in turn.tool_calls.into_iter().enumerate() {
+                    let call_id = if tc.id.is_empty() { format!("call_{requests}_{i}") } else { tc.id };
+                    let parsed_args: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    let _ = events
+                        .send(HarnessEvent::ToolCall {
+                            id: call_id.clone(),
+                            name: tc.name.clone(),
+                            input: parsed_args.clone(),
+                        })
+                        .await;
+
+                    let output = if self.mcp_tool_names.iter().any(|n| n == &tc.name) {
+                        // Enforce PermissionGate on EVERY MCP tool call!
+                        let kind = if crate::acp::is_browser_tool(&tc.name) {
+                            ToolKind::Browser
+                        } else {
+                            ToolKind::Dictionary
+                        };
+                        let allowed = self
+                            .gate
+                            .decide_async(&PermissionRequest {
+                                tool: tc.name.clone(),
+                                kind,
+                                paths: Vec::new(),
+                                command: None,
+                                url: parsed_args["url"].as_str().map(str::to_string),
+                            })
+                            .await
+                            == Decision::Allow;
+                        let _ = events
+                            .send(HarnessEvent::PermissionDecided { tool: tc.name.clone(), allowed })
+                            .await;
+                        if !allowed {
+                            denied += 1;
+                            "permission denied".to_string()
+                        } else if let Some(dict) = &self.dictionary {
+                            match crate::openrouter::call_mcp_tool_pub(dict, &tc.name, parsed_args).await {
+                                Ok(reply) => reply,
+                                Err(err) => format!("error: {err:#}"),
+                            }
+                        } else {
+                            "error: MCP server not attached".to_string()
+                        }
+                    } else if let Some(out) = run_native_builtin_tool(
+                        &tc.name,
+                        &parsed_args,
+                        &self.cwd,
+                        self.read_only,
+                        self.code_mode,
+                        &self.gate,
+                        &events,
+                        &mut denied,
+                    )
+                    .await
+                    {
+                        out
+                    } else {
+                        format!("error: unknown tool `{}`", tc.name)
+                    };
+
+                    let clipped = clip_result(&output);
+                    let _ = events
+                        .send(HarnessEvent::ToolResult {
+                            id: call_id.clone(),
+                            text: clipped.clone(),
+                            diff: None,
+                        })
+                        .await;
+                    self.push_and_persist(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": clipped,
+                    }));
+                }
+            }
+            bail!("{} exceeded {MAX_ROUNDS} tool-calling rounds", self.profile.name);
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| anyhow::anyhow!("{} timed out after {}s", self.profile.name, timeout.as_secs()))?
+    }
+}
+
+#[async_trait]
+impl Session for NativeSession {
+    fn session_id(&self) -> Option<&str> {
+        Some(&self.session_id)
+    }
+
+    async fn follow_up(
+        &mut self,
+        text: String,
+        events: mpsc::Sender<HarnessEvent>,
+        timeout: Duration,
+    ) -> Result<RunSummary> {
+        self.push_and_persist(json!({ "role": "user", "content": text }));
+        self.run_turn(events, timeout).await
+    }
+
+    async fn close(self: Box<Self>) -> Freed {
+        Freed::default()
+    }
+}
+
+#[async_trait]
+impl Harness for NativeAgent {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+
+    async fn run(
+        &self,
+        task: WorkerTask,
+        gate: Arc<dyn PermissionGate>,
+        events: mpsc::Sender<HarnessEvent>,
+    ) -> Result<RunSummary> {
+        let (res, sess) = self.run_kept(task, gate, events).await;
+        if let Some(s) = sess {
+            let _ = s.close().await;
+        }
+        res
+    }
+
+    async fn run_kept(
+        &self,
+        task: WorkerTask,
+        gate: Arc<dyn PermissionGate>,
+        events: mpsc::Sender<HarnessEvent>,
+    ) -> (Result<RunSummary>, Option<Box<dyn Session>>) {
+        let api_key = match self.resolve_key() {
+            Ok(k) => k,
+            Err(e) => return (Err(e), None),
+        };
+        let model = task
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.profile.default_model.clone());
+        let code_mode = task.code_mode && !task.read_only && task.dictionary.is_some();
+
+        let (mcp_schemas, mcp_names) = match &task.dictionary {
+            Some(dict) => crate::openrouter::discover_mcp_tools_pub(dict).await,
+            None => (Vec::new(), Vec::new()),
+        };
+        let mut tools = native_tool_schemas(task.read_only, code_mode);
+        tools.extend(mcp_schemas);
+
+        let now_nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let session_id = format!("nat-{}-{:x}", self.id, now_nanos & 0xffff_ffff_ffff);
+        let _ = events
+            .send(HarnessEvent::SessionStarted { session_id: session_id.clone() })
+            .await;
+        let _ = events
+            .send(HarnessEvent::ModelSelected { requested: task.model.clone(), used: model.clone() })
+            .await;
+
+        let mut session = NativeSession {
+            session_id,
+            sessions_dir: self.sessions_dir.clone(),
+            profile: self.profile.clone(),
+            api_key,
+            model,
+            cwd: task.cwd.clone(),
+            read_only: task.read_only,
+            code_mode,
+            dictionary: task.dictionary.clone(),
+            mcp_tool_names: mcp_names,
+            tools,
+            gate,
+            messages: Vec::new(),
+        };
+        let brief = task.framed_brief_for("run_code");
+        session.push_and_persist(json!({ "role": "user", "content": brief }));
+        let res = session.run_turn(events, task.timeout).await;
+        match res {
+            Ok(summary) if summary.ok => (Ok(summary), Some(Box::new(session))),
+            other => (other, None),
+        }
+    }
+
+    async fn resume_kept(
+        &self,
+        session_id: &str,
+        prompt: String,
+        task: WorkerTask,
+        gate: Arc<dyn PermissionGate>,
+        events: mpsc::Sender<HarnessEvent>,
+    ) -> (Result<RunSummary>, Option<Box<dyn Session>>) {
+        let api_key = match self.resolve_key() {
+            Ok(k) => k,
+            Err(e) => return (Err(e), None),
+        };
+        let prior = load_session_messages(&self.sessions_dir, session_id);
+        let model = task
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.profile.default_model.clone());
+        let code_mode = task.code_mode && !task.read_only && task.dictionary.is_some();
+        let (mcp_schemas, mcp_names) = match &task.dictionary {
+            Some(dict) => crate::openrouter::discover_mcp_tools_pub(dict).await,
+            None => (Vec::new(), Vec::new()),
+        };
+        let mut tools = native_tool_schemas(task.read_only, code_mode);
+        tools.extend(mcp_schemas);
+
+        let _ = events
+            .send(HarnessEvent::SessionStarted { session_id: session_id.to_string() })
+            .await;
+
+        let mut session = NativeSession {
+            session_id: session_id.to_string(),
+            sessions_dir: self.sessions_dir.clone(),
+            profile: self.profile.clone(),
+            api_key,
+            model,
+            cwd: task.cwd.clone(),
+            read_only: task.read_only,
+            code_mode,
+            dictionary: task.dictionary.clone(),
+            mcp_tool_names: mcp_names,
+            tools,
+            gate,
+            messages: prior,
+        };
+        session.push_and_persist(json!({ "role": "user", "content": prompt }));
+        let res = session.run_turn(events, task.timeout).await;
+        match res {
+            Ok(summary) if summary.ok => (Ok(summary), Some(Box::new(session))),
+            other => (other, None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_dev_catalog_parses_providers_costs_and_limits() {
+        let sample = r#"{
+            "anthropic": {
+                "models": {
+                    "claude-sonnet-4-5": {
+                        "name": "Claude Sonnet 4.5",
+                        "reasoning": true,
+                        "tool_call": true,
+                        "limit": { "context": 200000, "output": 64000 },
+                        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 }
+                    }
+                }
+            },
+            "ollama": {
+                "models": {
+                    "qwen2.5-coder": { "name": "Qwen 2.5 Coder", "limit": { "context": 32768 } }
+                }
+            }
+        }"#;
+        let entries = parse_models_dev_json(sample).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].provider, "anthropic");
+        assert_eq!(entries[0].context_limit, Some(200_000));
+        assert_eq!(entries[0].input_cost_per_m, Some(3.0));
+        assert!(entries[0].reasoning);
+    }
+
+    #[test]
+    fn anthropic_and_gemini_sse_parsers_extract_thoughts_text_tools_and_usage() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut turn = StreamTurn::default();
+        let mut pending = BTreeMap::new();
+        apply_anthropic_sse_event(
+            "message_start",
+            &json!({ "message": { "model": "claude-sonnet-4-5", "usage": { "input_tokens": 50, "cache_read_input_tokens": 10 } } }),
+            &mut turn,
+            &mut pending,
+            &tx,
+        );
+        apply_anthropic_sse_event(
+            "content_block_start",
+            &json!({ "index": 0, "content_block": { "type": "tool_use", "id": "tu_1", "name": "read_file" } }),
+            &mut turn,
+            &mut pending,
+            &tx,
+        );
+        apply_anthropic_sse_event(
+            "content_block_delta",
+            &json!({ "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"path\":\"a.rs\"}" } }),
+            &mut turn,
+            &mut pending,
+            &tx,
+        );
+        apply_anthropic_sse_event(
+            "content_block_delta",
+            &json!({ "index": 1, "delta": { "type": "thinking_delta", "thinking": "checking" } }),
+            &mut turn,
+            &mut pending,
+            &tx,
+        );
+        apply_anthropic_sse_event(
+            "content_block_delta",
+            &json!({ "index": 2, "delta": { "type": "text_delta", "text": "done" } }),
+            &mut turn,
+            &mut pending,
+            &tx,
+        );
+        apply_anthropic_sse_event(
+            "message_delta",
+            &json!({ "usage": { "output_tokens": 20 } }),
+            &mut turn,
+            &mut pending,
+            &tx,
+        );
+        assert_eq!(turn.usage.input, 50);
+        assert_eq!(turn.usage.cache_read, 10);
+        assert_eq!(turn.usage.output, 20);
+        assert_eq!(turn.text, "done");
+        assert_eq!(pending[&0].name, "read_file");
+        assert_eq!(pending[&0].arguments, "{\"path\":\"a.rs\"}");
+
+        let mut gturn = StreamTurn::default();
+        let mut seq = 0;
+        apply_gemini_sse_chunk(
+            &json!({
+                "candidates": [{ "content": { "parts": [
+                    { "text": "thinking", "thought": true },
+                    { "functionCall": { "name": "list_files", "args": {} } },
+                    { "text": "answer" }
+                ] } }],
+                "usageMetadata": { "promptTokenCount": 100, "cachedContentTokenCount": 25, "candidatesTokenCount": 12 }
+            }),
+            &mut gturn,
+            &mut seq,
+            &tx,
+        );
+        assert_eq!(gturn.usage.input, 75);
+        assert_eq!(gturn.usage.cache_read, 25);
+        assert_eq!(gturn.usage.output, 12);
+        assert_eq!(gturn.tool_calls.len(), 1);
+        assert_eq!(gturn.tool_calls[0].name, "list_files");
+        assert_eq!(gturn.text, "answer");
+        drop(tx);
+        let mut evs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            evs.push(e);
+        }
+        assert!(evs.iter().any(|e| matches!(e, HarnessEvent::Thought { text } if text == "checking")));
+        assert!(evs.iter().any(|e| matches!(e, HarnessEvent::Text { text } if text == "answer")));
+    }
+
+    #[test]
+    fn native_profiles_persist_and_reject_builtin_collisions() {
+        let dir = std::env::temp_dir().join(format!("tm-nat-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("native-providers.json");
+
+        assert!(upsert_profile_at(&path, NativeProviderProfile {
+            id: "openrouter".into(),
+            base_url: "https://example.com".into(),
+            ..Default::default()
+        }).is_err());
+
+        let saved = upsert_profile_at(&path, NativeProviderProfile {
+            id: "my-ollama".into(),
+            name: "Local Ollama".into(),
+            kind: NativeProviderKind::OpenAiCompat,
+            base_url: "http://127.0.0.1:11434/v1/".into(),
+            default_model: "qwen2.5-coder:32b".into(),
+            local: true,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(load_profiles_at(&path), saved);
+
+        // Resumable JSONL session roundtrip.
+        append_session_message(&dir, "nat-test-1", &json!({ "role": "user", "content": "hi" }));
+        append_session_message(&dir, "nat-test-1", &json!({ "role": "assistant", "content": "hello" }));
+        let msgs = load_session_messages(&dir, "nat-test-1");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["content"], "hello");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn native_builtin_tools_enforce_gate_and_run_shell() {
+        let dir = std::env::temp_dir().join(format!("tm-nat-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        let mut denied = 0;
+
+        // Read-only gate refuses run_shell and write_file.
+        let ro_gate: Arc<dyn PermissionGate> = Arc::new(crate::WorktreeGate::new(&dir, vec![]).read_only());
+        let w = run_native_builtin_tool(
+            "write_file",
+            &json!({ "path": "a.txt", "content": "x" }),
+            &dir,
+            false,
+            false,
+            &ro_gate,
+            &tx,
+            &mut denied,
+        )
+        .await
+        .unwrap();
+        assert_eq!(w, "permission denied");
+        assert_eq!(denied, 1);
+
+        // Shell-enabled gate allows write_file, edit_file, and run_shell.
+        let rw_gate: Arc<dyn PermissionGate> = Arc::new(crate::WorktreeGate::new(&dir, vec![]).with_shell());
+        let ok_w = run_native_builtin_tool(
+            "write_file",
+            &json!({ "path": "a.txt", "content": "hello world" }),
+            &dir,
+            false,
+            false,
+            &rw_gate,
+            &tx,
+            &mut denied,
+        )
+        .await
+        .unwrap();
+        assert!(ok_w.contains("wrote"));
+        let ok_sh = run_native_builtin_tool(
+            "run_shell",
+            &json!({ "command": "cat a.txt" }),
+            &dir,
+            false,
+            false,
+            &rw_gate,
+            &tx,
+            &mut denied,
+        )
+        .await
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&ok_sh).unwrap();
+        assert_eq!(parsed["exit_code"], 0);
+        assert_eq!(parsed["stdout"], "hello world");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

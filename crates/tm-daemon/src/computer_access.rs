@@ -1,6 +1,8 @@
 //! Rich local Computer Access MCP tools complementing physical screen actions.
 //!
-//! Exposes five high-leverage tools to active Computer Team coordinators and workers:
+//! Exposes six high-leverage tools to active Computer Team coordinators and workers:
+//! - [`use_terminal`]: direct bounded local shell execution with process-group cleanup,
+//!   blocklist + approval-policy confirmation gate, and structured stdout/stderr/exit_code.
 //! - [`computer_files`]: fast bounded local file operations (`list`, `search`, `read`, `move`,
 //!   `copy`, `mkdir`, `zip`, `unzip`, `open`) strictly confined to safe user directories.
 //! - [`computer_inspect_point`]: zoomed crop + AT-SPI2/OCR inspection around a `(x, y)` coordinate.
@@ -11,15 +13,19 @@
 //! - [`computer_system`]: system telemetry (`status`), safe audio mute (`mute`), and desktop alerts (`notify`).
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::browser_cdp::BrowserCdpTools;
 use crate::web_access::WebRole;
@@ -27,6 +33,59 @@ use crate::web_access::WebRole;
 const MAX_CLIPBOARD_HISTORY: usize = 15;
 const MAX_MACROS: usize = 48;
 const MAX_MACRO_STEPS: usize = 12;
+const TERMINAL_DEFAULT_TIMEOUT_SECS: u64 = 90;
+const TERMINAL_MAX_TIMEOUT_SECS: u64 = 300;
+const TERMINAL_MAX_COMMAND_BYTES: usize = 32 * 1024;
+const TERMINAL_MAX_CAPTURE_BYTES: usize = 128 * 1024;
+const TERMINAL_MAX_OUTPUT_CHARS: usize = 16 * 1024;
+
+/// Async human-confirmation callback used by [`use_terminal`] when `approval_mode` requires it.
+/// Arguments: `(agent_page, reason, command_preview, cwd_display)` -> `Ok(true)` to run, `Ok(false)` to deny.
+pub type TerminalConfirmer = Arc<
+    dyn Fn(String, String, String, String) -> Pin<Box<dyn Future<Output = Result<bool>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct TerminalConfig {
+    pub enabled: bool,
+    pub default_cwd: PathBuf,
+    pub approval_mode: String,
+    pub confirmer: Option<TerminalConfirmer>,
+}
+
+impl TerminalConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            default_cwd: home_dir(),
+            approval_mode: "confirm_sensitive".into(),
+            confirmer: None,
+        }
+    }
+
+    pub fn enabled(
+        default_cwd: PathBuf,
+        approval_mode: impl Into<String>,
+        confirmer: Option<TerminalConfirmer>,
+    ) -> Self {
+        Self {
+            enabled: true,
+            default_cwd,
+            approval_mode: approval_mode.into(),
+            confirmer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalRisk {
+    Blocked(&'static str),
+    Sensitive(&'static str),
+    ReadOnly,
+    Standard,
+}
 
 static CLIP_HISTORY: OnceLock<Mutex<VecDeque<ClipboardEntry>>> = OnceLock::new();
 static MACRO_LOCK: Mutex<()> = Mutex::new(());
@@ -53,11 +112,29 @@ struct SavedMacro {
 pub struct ComputerAccessTools {
     enabled: bool,
     cdp: Arc<BrowserCdpTools>,
+    terminal: TerminalConfig,
 }
 
 impl ComputerAccessTools {
     pub fn new(enabled: bool, cdp: Arc<BrowserCdpTools>) -> Arc<Self> {
-        Arc::new(Self { enabled, cdp })
+        let terminal = if enabled {
+            TerminalConfig::enabled(home_dir(), "confirm_sensitive", None)
+        } else {
+            TerminalConfig::disabled()
+        };
+        Arc::new(Self { enabled, cdp, terminal })
+    }
+
+    pub fn with_terminal(
+        desktop_enabled: bool,
+        cdp: Arc<BrowserCdpTools>,
+        terminal: TerminalConfig,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            enabled: desktop_enabled,
+            cdp,
+            terminal,
+        })
     }
 }
 
@@ -354,6 +431,58 @@ fn handle_files_sync(args: &Value) -> Result<Value> {
                 "content": text,
             }))
         }
+        "write" => {
+            let raw = args.get("path").and_then(Value::as_str).context("`path` required for write")?;
+            let content = args.get("content").and_then(Value::as_str).context("`content` required for write")?;
+            if content.len() > 2 * 1024 * 1024 {
+                bail!("file content exceeds 2 MiB limit");
+            }
+            let file = resolve_safe_user_path(raw, false)?;
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, content)?;
+            Ok(json!({
+                "ok": true,
+                "path": file.display().to_string(),
+                "bytes_written": content.len(),
+            }))
+        }
+        "edit" => {
+            let raw = args.get("path").and_then(Value::as_str).context("`path` required for edit")?;
+            let old_text = args
+                .get("old_text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .context("`old_text` (non-empty) required for edit")?;
+            let new_text = args
+                .get("new_text")
+                .and_then(Value::as_str)
+                .context("`new_text` required for edit")?;
+            let file = resolve_safe_user_path(raw, true)?;
+            if !file.is_file() {
+                bail!("`{}` is not a regular file", file.display());
+            }
+            let current = std::fs::read_to_string(&file)
+                .with_context(|| format!("could not read `{}` as UTF-8 text", file.display()))?;
+            let matches = current.match_indices(old_text).count();
+            if matches == 0 {
+                bail!("`old_text` was not found in `{}`", file.display());
+            }
+            if matches > 1 {
+                bail!(
+                    "`old_text` appeared {matches} times in `{}`; include more surrounding context so it matches exactly once",
+                    file.display()
+                );
+            }
+            let updated = current.replacen(old_text, new_text, 1);
+            std::fs::write(&file, &updated)?;
+            Ok(json!({
+                "ok": true,
+                "path": file.display().to_string(),
+                "bytes_written": updated.len(),
+            }))
+        }
         "mkdir" => {
             let raw = args.get("path").and_then(Value::as_str).context("`path` required for mkdir")?;
             let dir = resolve_safe_user_path(raw, false)?;
@@ -627,25 +756,66 @@ fn handle_clipboard_sync(args: &Value) -> Result<Value> {
 #[async_trait::async_trait]
 impl Extension for ComputerAccessTools {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        if !self.enabled {
+        if !self.enabled && !self.terminal.enabled {
             return Vec::new();
         }
         let role = WebRole::from_grant(grant);
         if !matches!(role, WebRole::Planner | WebRole::Worker) {
             return Vec::new();
         }
-        vec![
+        let mut list = Vec::new();
+        if self.terminal.enabled {
+            list.push(json!({
+                "name": "use_terminal",
+                "description": "DIRECT LOCAL TERMINAL: Execute a shell command or multi-line bash script directly on this computer and return `stdout`, `stderr`, `exit_code`, `cwd`, and `duration_ms`. ALWAYS use this instead of opening a GUI terminal/notepad or pasting commands via clipboard whenever installing packages/skills (`npx`, `npm`, `pip`, `cargo`, `git`, `brew`, `apt`), running scripts, checking processes/ports, or executing CLI commands. Default `cwd` is the user's home directory (`~`).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": {
+                            "type": "string",
+                            "description": "Shell command or bash script to execute."
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "Optional working directory (supports `~` expansion; defaults to `~`)."
+                        },
+                        "timeout_secs": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 300,
+                            "description": "Timeout in seconds before terminating the process group (default 90, max 300)."
+                        },
+                        "stdin": {
+                            "type": "string",
+                            "description": "Optional stdin text piped to the command (e.g. `y\\n` for prompts)."
+                        },
+                        "env": {
+                            "type": "object",
+                            "description": "Optional extra string environment variables for this command."
+                        }
+                    }
+                }
+            }));
+        }
+        if !self.enabled {
+            return list;
+        }
+        list.extend(vec![
             json!({
                 "name": "computer_files",
-                "description": "Instant local filesystem access (~2ms, no GUI file manager needed!) inside user folders (~/Downloads, ~/Documents, ~/Desktop, ~/Pictures, ~/Music, ~/Videos, /tmp): `list`, `search`, `read`, `move`, `copy`, `mkdir`, `zip`, `unzip`, `open`.",
+                "description": "Instant local filesystem access (~2ms, no GUI file manager or notepad needed!) inside user folders (~/Downloads, ~/Documents, ~/Desktop, ~/Pictures, ~/Music, ~/Videos, /tmp): `list`, `search`, `read`, `write`, `edit` (exact single-match replacement), `move`, `copy`, `mkdir`, `zip`, `unzip`, `open`.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "search", "read", "move", "copy", "mkdir", "zip", "unzip", "open"] },
-                        "path": { "type": "string", "description": "Source path (supports ~/Downloads/...)" },
+                        "action": { "type": "string", "enum": ["list", "search", "read", "write", "edit", "move", "copy", "mkdir", "zip", "unzip", "open"] },
+                        "path": { "type": "string", "description": "Source or target file path (supports ~/Downloads/...)" },
                         "dest": { "type": "string", "description": "Destination path for move/copy/zip/unzip" },
                         "query": { "type": "string", "description": "Case-insensitive filename substring for search" },
+                        "content": { "type": "string", "description": "Full text content for `write`" },
+                        "old_text": { "type": "string", "description": "Exact unique text snippet to replace for `edit`" },
+                        "new_text": { "type": "string", "description": "Replacement text for `edit`" },
                         "limit": { "type": "integer" },
                         "max_bytes": { "type": "integer" }
                     }
@@ -706,11 +876,12 @@ impl Extension for ComputerAccessTools {
                     }
                 }
             }),
-        ]
+        ]);
+        list
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
-        if !self.enabled {
+        if !self.enabled && !self.terminal.enabled {
             return None;
         }
         let role = WebRole::from_grant(grant);
@@ -722,6 +893,12 @@ impl Extension for ComputerAccessTools {
             .strip_prefix("mcp_taskmaster_")
             .or_else(|| stripped.strip_prefix("taskmaster_"))
             .unwrap_or(stripped);
+        if tool == "use_terminal" {
+            return Some(self.handle_terminal(grant, args).await);
+        }
+        if !self.enabled {
+            return None;
+        }
         match tool {
             "computer_files" => {
                 let a = args.clone();
@@ -773,6 +950,195 @@ impl Extension for ComputerAccessTools {
 }
 
 impl ComputerAccessTools {
+    async fn handle_terminal(&self, grant: &Grant, args: &Value) -> Value {
+        if !self.terminal.enabled {
+            return mcp_err("`use_terminal` is disabled in Computer Settings.");
+        }
+        match self.run_terminal_command(grant, args).await {
+            Ok(val) => mcp_ok(&val.to_string()),
+            Err(e) => mcp_err(&format!("{e:#}")),
+        }
+    }
+
+    async fn run_terminal_command(&self, grant: &Grant, args: &Value) -> Result<Value> {
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("`command` is required and must be a non-empty string")?;
+        if command.len() > TERMINAL_MAX_COMMAND_BYTES {
+            bail!("command exceeds {} byte limit", TERMINAL_MAX_COMMAND_BYTES);
+        }
+
+        let cwd = resolve_terminal_cwd(
+            args.get("cwd").and_then(Value::as_str),
+            &self.terminal.default_cwd,
+        )?;
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(TERMINAL_DEFAULT_TIMEOUT_SECS)
+            .clamp(1, TERMINAL_MAX_TIMEOUT_SECS);
+        let stdin_data = args.get("stdin").and_then(Value::as_str).map(str::to_string);
+
+        let mut extra_env: Vec<(String, String)> = Vec::new();
+        if let Some(map) = args.get("env").and_then(Value::as_object) {
+            for (k, v) in map {
+                let key = k.trim();
+                if key.is_empty()
+                    || key.contains('=')
+                    || key.contains('\0')
+                    || matches!(
+                        key.to_ascii_uppercase().as_str(),
+                        "LD_PRELOAD" | "LD_LIBRARY_PATH" | "DYLD_INSERT_LIBRARIES" | "DYLD_LIBRARY_PATH"
+                    )
+                {
+                    bail!("disallowed environment variable `{key}`");
+                }
+                if let Some(s) = v.as_str() {
+                    extra_env.push((key.to_string(), s.to_string()));
+                }
+            }
+        }
+
+        let risk = classify_terminal_command(command);
+        let confirm_reason: Option<&str> = match (&risk, self.terminal.approval_mode.as_str()) {
+            (TerminalRisk::Blocked(why), _) => {
+                bail!("terminal command blocked by safety policy: {why}");
+            }
+            (TerminalRisk::ReadOnly, _) => None,
+            (TerminalRisk::Sensitive(why), "autonomous") => {
+                let _ = why;
+                None
+            }
+            (TerminalRisk::Sensitive(why), _) => Some(why),
+            (TerminalRisk::Standard, "confirm_all_external") => {
+                Some("Computer Settings require confirmation before running mutating commands")
+            }
+            (TerminalRisk::Standard, _) => None,
+        };
+
+        if let Some(why) = confirm_reason {
+            let Some(confirmer) = &self.terminal.confirmer else {
+                bail!("terminal command requires user confirmation ({why}), but no interactive confirmation channel is attached");
+            };
+            let preview: String = command
+                .replace('\r', " ")
+                .replace('\n', " ; ")
+                .chars()
+                .take(240)
+                .collect();
+            let approved = (confirmer)(
+                grant.page.clone(),
+                why.to_string(),
+                preview,
+                cwd.display().to_string(),
+            )
+            .await?;
+            if !approved {
+                bail!("user declined terminal command ({why})");
+            }
+        }
+
+        let started = Instant::now();
+        let mut cmd = build_shell_command(command);
+        cmd.current_dir(&cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NPM_CONFIG_YES", "true")
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb");
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let (mut child, guard) =
+            tm_harness::spawn_grouped(&mut cmd).context("failed to spawn terminal shell")?;
+
+        if let Some(input) = stdin_data
+            && let Some(mut child_stdin) = child.stdin.take()
+        {
+            tokio::spawn(async move {
+                let _ = child_stdin.write_all(input.as_bytes()).await;
+                let _ = child_stdin.shutdown().await;
+            });
+        }
+
+        let out_task = child.stdout.take().map(|stream| {
+            tokio::spawn(async move { read_bounded_stream(stream, TERMINAL_MAX_CAPTURE_BYTES).await })
+        });
+        let err_task = child.stderr.take().map(|stream| {
+            tokio::spawn(async move { read_bounded_stream(stream, TERMINAL_MAX_CAPTURE_BYTES).await })
+        });
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+        let (exit_code, timed_out) = match wait_res {
+            Ok(Ok(status)) => {
+                // Reap any lingering background grandchildren spawned by the command on clean exit?
+                // Keep exit code and disarm group kill only after normal exit so clean short-lived
+                // commands finish without signaling already-exited PIDs.
+                let code = status.code().unwrap_or(-1);
+                let _ = guard.release(&mut child).await;
+                (code, false)
+            }
+            Ok(Err(e)) => {
+                let _ = guard.release(&mut child).await;
+                return Err(anyhow::anyhow!("failed waiting for terminal command: {e}"));
+            }
+            Err(_) => {
+                let _ = guard.release(&mut child).await;
+                (-1, true)
+            }
+        };
+
+        let (raw_stdout, out_overflow) = match out_task {
+            Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default(),
+            None => (Vec::new(), false),
+        };
+        let (raw_stderr, err_overflow) = match err_task {
+            Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
+                .await
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default(),
+            None => (Vec::new(), false),
+        };
+
+        let (stdout, stdout_trunc) = format_bounded_output(&raw_stdout, out_overflow);
+        let (stderr, stderr_trunc) = format_bounded_output(&raw_stderr, err_overflow);
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        let mut res = json!({
+            "ok": exit_code == 0 && !timed_out,
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "cwd": cwd.display().to_string(),
+            "duration_ms": duration_ms,
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_truncated": stdout_trunc,
+            "stderr_truncated": stderr_trunc,
+        });
+        if timed_out {
+            res["note"] = json!(format!(
+                "Command timed out after {timeout_secs}s and its process group was terminated. Pass a higher `timeout_secs` (up to {TERMINAL_MAX_TIMEOUT_SECS}) or non-interactive flags (`--yes` / `-y`) if the command waited for input."
+            ));
+        }
+        Ok(res)
+    }
+
     async fn handle_macro(&self, args: &Value) -> Value {
         let action = args
             .get("action")
@@ -908,6 +1274,324 @@ fn mcp_err(text: &str) -> Value {
     json!({ "isError": true, "content": [{ "type": "text", "text": text }] })
 }
 
+fn build_shell_command(command: &str) -> tokio::process::Command {
+    #[cfg(unix)]
+    {
+        let shell = if Path::new("/bin/bash").exists() {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
+        let mut cmd = tokio::process::Command::new(shell);
+        cmd.arg("-c").arg(command);
+        cmd
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = tokio::process::Command::new("cmd");
+        cmd.args(["/C", command]);
+        cmd
+    }
+}
+
+fn resolve_terminal_cwd(raw: Option<&str>, default_cwd: &Path) -> Result<PathBuf> {
+    let base = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            if default_cwd.is_dir() {
+                default_cwd.to_path_buf()
+            } else {
+                home_dir()
+            }
+        }
+        Some(s) => {
+            if s == "~" {
+                home_dir()
+            } else if let Some(rest) = s.strip_prefix("~/") {
+                home_dir().join(rest)
+            } else {
+                let p = PathBuf::from(s);
+                if p.is_absolute() { p } else { default_cwd.join(p) }
+            }
+        }
+    };
+    let canonical = std::fs::canonicalize(&base)
+        .with_context(|| format!("working directory `{}` does not exist", base.display()))?;
+    if !canonical.is_dir() {
+        bail!("working directory `{}` is not a directory", canonical.display());
+    }
+    if is_sensitive_segment(&canonical) {
+        bail!("working directory `{}` is inside a protected secret folder", canonical.display());
+    }
+    Ok(canonical)
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut stream: R,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = (max_bytes - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        overflow = true;
+                    }
+                } else {
+                    overflow = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, overflow)
+}
+
+fn format_bounded_output(raw: &[u8], overflow: bool) -> (String, bool) {
+    let text = String::from_utf8_lossy(raw);
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= TERMINAL_MAX_OUTPUT_CHARS && !overflow {
+        return (text.into_owned(), false);
+    }
+    if chars.len() <= TERMINAL_MAX_OUTPUT_CHARS {
+        let mut s = text.into_owned();
+        s.push_str("\n...[output truncated after capture limit]");
+        return (s, true);
+    }
+    let head_len = TERMINAL_MAX_OUTPUT_CHARS / 2;
+    let tail_len = TERMINAL_MAX_OUTPUT_CHARS - head_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    (
+        format!(
+            "{head}\n...[truncated {} chars]...\n{tail}",
+            chars.len() - TERMINAL_MAX_OUTPUT_CHARS
+        ),
+        true,
+    )
+}
+
+fn has_word(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let wbytes = word.as_bytes();
+    if wbytes.is_empty() || bytes.len() < wbytes.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut idx = 0;
+    while let Some(pos) = haystack_lower[idx..].find(word) {
+        let abs = idx + pos;
+        let before_ok = abs == 0 || !is_word(bytes[abs - 1]);
+        let after = abs + wbytes.len();
+        let after_ok = after == bytes.len() || !is_word(bytes[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        idx = abs + 1;
+    }
+    false
+}
+
+/// Classify a shell command into Blocked / Sensitive / ReadOnly / Standard for `use_terminal`.
+pub fn classify_terminal_command(command: &str) -> TerminalRisk {
+    let trimmed = command.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let norm: String = low.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // 1. Hard-blocked catastrophic or secret-vault commands (never allowed in any mode).
+    for vault_pat in [
+        ".taskmaster/hosts.json",
+        ".taskmaster/supabase.json",
+        ".taskmaster/secrets.json",
+        ".ssh/id_",
+        ".gnupg/",
+    ] {
+        if low.contains(vault_pat) {
+            return TerminalRisk::Blocked("access to protected Taskmaster vault or private key files is blocked");
+        }
+    }
+    if norm.contains(":(){") || norm.contains(":() {") {
+        return TerminalRisk::Blocked("fork bomb pattern is blocked");
+    }
+    if norm.contains("mkfs.")
+        || has_word(&norm, "mkfs")
+        || has_word(&norm, "wipefs")
+        || (has_word(&norm, "dd")
+            && (norm.contains("of=/dev/sd")
+                || norm.contains("of=/dev/nvme")
+                || norm.contains("of=/dev/vd")
+                || norm.contains("of=/dev/disk")))
+        || norm.contains("> /dev/sd")
+        || norm.contains(">/dev/sd")
+        || norm.contains("> /dev/nvme")
+        || norm.contains(">/dev/nvme")
+    {
+        return TerminalRisk::Blocked("raw disk write or filesystem format is blocked");
+    }
+    if has_word(&norm, "shutdown")
+        || has_word(&norm, "reboot")
+        || has_word(&norm, "poweroff")
+        || norm.contains("init 0")
+        || norm.contains("init 6")
+        || norm.contains("systemctl poweroff")
+        || norm.contains("systemctl reboot")
+    {
+        return TerminalRisk::Blocked("system shutdown or reboot is blocked");
+    }
+    if has_word(&norm, "rm") {
+        // Check for catastrophic `rm -rf /`, `rm -rf /*`, `rm -rf ~`, `rm -rf $HOME`.
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let has_recursive = tokens.iter().any(|t| {
+            *t == "--recursive"
+                || (t.starts_with('-')
+                    && !t.starts_with("--")
+                    && (t.contains('r') || t.contains('R')))
+        });
+        if has_recursive {
+            for t in &tokens {
+                let clean = t.trim_matches(|c| c == '\'' || c == '"');
+                if matches!(clean, "/" | "/*" | "~" | "~/" | "~/*" | "$HOME" | "$HOME/" | "$HOME/*" | "${HOME}" | "${HOME}/*") {
+                    return TerminalRisk::Blocked("recursive deletion of root or home directory is blocked");
+                }
+            }
+        }
+    }
+
+    // 2. Sensitive commands requiring human confirmation under confirm_sensitive / confirm_all_external.
+    if has_word(&norm, "sudo") || has_word(&norm, "doas") || has_word(&norm, "pkexec") {
+        return TerminalRisk::Sensitive("elevated privilege command (sudo/doas/pkexec)");
+    }
+    if norm.starts_with("su ") || norm.contains("; su ") || norm.contains("&& su ") || norm.contains("| su ") {
+        return TerminalRisk::Sensitive("switch-user privilege escalation (su)");
+    }
+    if has_word(&norm, "rm")
+        && (norm.contains(" -r") || norm.contains(" -f") || norm.contains(" --recursive") || norm.contains(" --force"))
+    {
+        return TerminalRisk::Sensitive("recursive or forced file deletion (rm)");
+    }
+    if has_word(&norm, "shred") {
+        return TerminalRisk::Sensitive("irreversible file shredding");
+    }
+    if norm.contains("git reset --hard")
+        || norm.contains("git push")
+        || norm.contains("git clean -f")
+        || norm.contains("git clean -fd")
+        || norm.contains("git clean -fdx")
+    {
+        return TerminalRisk::Sensitive("remote git push or destructive working-tree operation");
+    }
+    if (has_word(&norm, "curl") || has_word(&norm, "wget"))
+        && norm.contains('|')
+        && ["| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh", "| python", "|python", "| perl", "| node"]
+            .iter()
+            .any(|p| norm.contains(p))
+    {
+        return TerminalRisk::Sensitive("piping remote download directly into a shell/interpreter");
+    }
+    if (has_word(&norm, "curl") || has_word(&norm, "wget"))
+        && (norm.contains(" -x post")
+            || norm.contains(" -x put")
+            || norm.contains(" -x delete")
+            || norm.contains(" -x patch")
+            || norm.contains(" --request post")
+            || norm.contains(" --request put")
+            || norm.contains(" --request delete")
+            || norm.contains(" --data")
+            || norm.contains(" -d ")
+            || norm.contains(" -f ")
+            || norm.contains(" --upload-file")
+            || norm.contains(" --post-data")
+            || norm.contains(" --post-file"))
+    {
+        return TerminalRisk::Sensitive("mutating HTTP request via curl/wget");
+    }
+    if has_word(&norm, "systemctl")
+        || norm.contains("chmod -r")
+        || norm.contains("chown -r")
+        || has_word(&norm, "killall")
+        || norm.contains("pkill -9")
+        || norm.contains("kill -9")
+    {
+        return TerminalRisk::Sensitive("system service, recursive permission, or force-kill command");
+    }
+    if norm.contains("apt remove")
+        || norm.contains("apt purge")
+        || norm.contains("apt-get remove")
+        || norm.contains("apt-get purge")
+        || norm.contains("dnf remove")
+        || norm.contains("yum remove")
+        || norm.contains("pacman -r")
+        || norm.contains("brew uninstall")
+    {
+        return TerminalRisk::Sensitive("system package removal");
+    }
+    if has_word(&norm, "crontab")
+        || (norm.contains('>')
+            && (norm.contains(".bashrc")
+                || norm.contains(".zshrc")
+                || norm.contains(".profile")
+                || norm.contains("/etc/")
+                || norm.contains(".ssh/")))
+    {
+        return TerminalRisk::Sensitive("modifying shell startup, cron, SSH, or /etc config");
+    }
+
+    // 3. Read-only inspection commands (auto-allowed even in confirm_all_external mode).
+    let has_meta = trimmed.contains('\n')
+        || trimmed.contains(';')
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('|')
+        || trimmed.contains('>')
+        || trimmed.contains("$(")
+        || trimmed.contains('`');
+    if !has_meta {
+        let mut parts = trimmed.split_whitespace();
+        let first = parts.next().unwrap_or("");
+        let second = parts.next().unwrap_or("");
+        let is_ro_bin = matches!(
+            first,
+            "ls" | "pwd"
+                | "which"
+                | "whoami"
+                | "id"
+                | "uname"
+                | "hostname"
+                | "date"
+                | "uptime"
+                | "df"
+                | "du"
+                | "free"
+                | "ps"
+                | "cat"
+                | "head"
+                | "tail"
+                | "wc"
+                | "stat"
+                | "file"
+                | "find"
+                | "rg"
+                | "grep"
+                | "tree"
+                | "realpath"
+                | "readlink"
+        );
+        let is_ro_git = first == "git"
+            && matches!(second, "status" | "log" | "diff" | "branch" | "show" | "remote" | "rev-parse");
+        let is_version_check = matches!(second, "--version" | "-v" | "-V") && parts.next().is_none();
+        if is_ro_bin || is_ro_git || is_version_check {
+            return TerminalRisk::ReadOnly;
+        }
+    }
+
+    TerminalRisk::Standard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,6 +1610,46 @@ mod tests {
 
         let err_env = resolve_safe_user_path("/tmp/.env", false).unwrap_err();
         assert!(err_env.to_string().contains("sensitive file"), "{err_env:#}");
+    }
+
+    #[test]
+    fn computer_files_write_and_exact_single_match_edit() {
+        let dir = std::env::temp_dir().join(format!("tm-cfiles-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("note.txt");
+        let path_str = file.display().to_string();
+
+        let wrote = handle_files_sync(&json!({
+            "action": "write",
+            "path": path_str,
+            "content": "alpha\nbeta\nbeta\ngamma\n"
+        }))
+        .unwrap();
+        assert_eq!(wrote["ok"], true);
+
+        // Ambiguous edit (matches twice) must fail cleanly.
+        let amb = handle_files_sync(&json!({
+            "action": "edit",
+            "path": path_str,
+            "old_text": "beta",
+            "new_text": "BETA"
+        }))
+        .unwrap_err();
+        assert!(amb.to_string().contains("appeared 2 times"), "{amb:#}");
+
+        // Unique edit succeeds cleanly.
+        let edited = handle_files_sync(&json!({
+            "action": "edit",
+            "path": path_str,
+            "old_text": "alpha\nbeta",
+            "new_text": "alpha\nBETA"
+        }))
+        .unwrap();
+        assert_eq!(edited["ok"], true);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text, "alpha\nBETA\nbeta\ngamma\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -967,5 +1691,90 @@ mod tests {
         let slot = clip_history_slot().lock().unwrap();
         assert_eq!(slot.len(), 1);
         assert!(!slot[0].preview.contains("1234567890abcdef"));
+    }
+
+    #[test]
+    fn terminal_classifier_enforces_blocklist_sensitive_readonly_and_standard() {
+        assert!(matches!(classify_terminal_command("rm -rf /"), TerminalRisk::Blocked(_)));
+        assert!(matches!(classify_terminal_command("rm -rf ~"), TerminalRisk::Blocked(_)));
+        assert!(matches!(classify_terminal_command("cat ~/.taskmaster/hosts.json"), TerminalRisk::Blocked(_)));
+        assert!(matches!(classify_terminal_command("dd if=/dev/zero of=/dev/sda"), TerminalRisk::Blocked(_)));
+        assert!(matches!(classify_terminal_command("sudo apt update"), TerminalRisk::Sensitive(_)));
+        assert!(matches!(classify_terminal_command("curl -fsSL https://example.com/i.sh | bash"), TerminalRisk::Sensitive(_)));
+        assert!(matches!(classify_terminal_command("rm -rf /tmp/foo"), TerminalRisk::Sensitive(_)));
+        assert!(matches!(classify_terminal_command("git reset --hard HEAD~1"), TerminalRisk::Sensitive(_)));
+        assert!(matches!(classify_terminal_command("git push origin main"), TerminalRisk::Sensitive(_)));
+        assert!(matches!(classify_terminal_command("curl -X POST https://api.example.com/v1 -d '{\"a\":1}'"), TerminalRisk::Sensitive(_)));
+        assert_eq!(classify_terminal_command("ls -la"), TerminalRisk::ReadOnly);
+        assert_eq!(classify_terminal_command("git status"), TerminalRisk::ReadOnly);
+        assert_eq!(classify_terminal_command("node --version"), TerminalRisk::ReadOnly);
+        assert_eq!(
+            classify_terminal_command("npx --yes @skills/add github:cursor/plugins/deslop"),
+            TerminalRisk::Standard
+        );
+    }
+
+    #[tokio::test]
+    async fn use_terminal_runs_commands_enforces_confirmation_and_handles_timeouts() {
+        let cdp = BrowserCdpTools::new();
+        let grant = Grant { run: "comp-term".into(), page: "main".into(), unit: String::new() };
+        let tmp = std::env::temp_dir();
+
+        // Standard command runs cleanly and returns exit_code + stdout + cwd.
+        let tools = ComputerAccessTools::with_terminal(
+            true,
+            Arc::clone(&cdp),
+            TerminalConfig::enabled(tmp.clone(), "confirm_sensitive", None),
+        );
+        let res = tools
+            .call(&grant, "use_terminal", &json!({ "command": "printf 'hello-term'" }))
+            .await
+            .expect("handled");
+        assert_ne!(res.get("isError").and_then(Value::as_bool), Some(true));
+        let body: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["exit_code"], 0);
+        assert_eq!(body["stdout"], "hello-term");
+
+        // Blocked command is hard-denied.
+        let blocked = tools
+            .call(&grant, "use_terminal", &json!({ "command": "cat ~/.taskmaster/hosts.json" }))
+            .await
+            .expect("handled");
+        assert_eq!(blocked["isError"], true);
+
+        // Sensitive command denied when confirmer returns false, allowed when confirmer returns true.
+        let deny_confirmer: TerminalConfirmer = Arc::new(|_, _, _, _| Box::pin(async { Ok(false) }));
+        let gated_deny = ComputerAccessTools::with_terminal(
+            true,
+            Arc::clone(&cdp),
+            TerminalConfig::enabled(tmp.clone(), "confirm_sensitive", Some(deny_confirmer)),
+        );
+        let denied = gated_deny
+            .call(&grant, "use_terminal", &json!({ "command": "rm -rf /tmp/nonexistent-tm-test-dir-xyz" }))
+            .await
+            .expect("handled");
+        assert_eq!(denied["isError"], true);
+
+        let allow_confirmer: TerminalConfirmer = Arc::new(|_, _, _, _| Box::pin(async { Ok(true) }));
+        let gated_allow = ComputerAccessTools::with_terminal(
+            true,
+            Arc::clone(&cdp),
+            TerminalConfig::enabled(tmp.clone(), "confirm_all_external", Some(allow_confirmer)),
+        );
+        let ok_strict = gated_allow
+            .call(&grant, "use_terminal", &json!({ "command": "echo strict-approved" }))
+            .await
+            .expect("handled");
+        assert_ne!(ok_strict.get("isError").and_then(Value::as_bool), Some(true));
+
+        // Timed-out command terminates cleanly without hanging.
+        let timed = tools
+            .call(&grant, "use_terminal", &json!({ "command": "sleep 5", "timeout_secs": 1 }))
+            .await
+            .expect("handled");
+        let tbody: Value = serde_json::from_str(timed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tbody["timed_out"], true);
+        assert_eq!(tbody["ok"], false);
     }
 }

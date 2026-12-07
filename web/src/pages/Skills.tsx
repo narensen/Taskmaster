@@ -153,6 +153,7 @@ export function Skills() {
   const list = useLoad(() => api.skills(), []);
   const updates = useLoad(() => api.skillUpdates().catch(() => ({}) as Record<string, string>), []);
   const hits = useLoad(() => (searched.length >= 2 ? api.searchSkills(searched) : Promise.resolve(null)), [searched]);
+  const plugins = useLoad(api.plugins, []);
 
   useEffect(() => {
     setVisibleHits(HITS_PAGE_SIZE);
@@ -274,6 +275,48 @@ export function Skills() {
                   >
                     <FolderInput size={13} aria-hidden /> Copy in
                   </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {plugins.data && plugins.data.length > 0 && (
+        <section aria-labelledby="plugins-h" className="skills-section" data-testid="claude-plugins-section">
+          <h2 id="plugins-h">Claude Plugins ({plugins.data.length})</h2>
+          <p className="muted small">Discovered `.claude-plugin` packages with skills, commands, hooks, and MCP servers.</p>
+          <ul className="skill-list card">
+            {plugins.data.map((p) => (
+              <li key={p.id} className="skill-row" data-testid="claude-plugin-row">
+                <div className="skill-main">
+                  <div className="skill-title">
+                    <span className="strong mono">{p.name}</span>
+                    <span className="muted small mono">v{p.version}</span>
+                    <span className="muted small">{p.skills.length} skill(s) · {p.commands.length} command(s)</span>
+                    {p.has_hooks && <span className="studio-pill">hooks</span>}
+                    {p.mcp_servers.length > 0 && <span className="studio-pill">{p.mcp_servers.length} MCP</span>}
+                  </div>
+                  <p className="muted small skill-about">{p.description || p.root}</p>
+                </div>
+                <div className="skill-actions">
+                  {p.skills.length > 0 && (
+                    <button
+                      type="button"
+                      className="small"
+                      onClick={() =>
+                        void api.importPlugin(p.name).then(
+                          (res) => {
+                            forgetSkills();
+                            toast(`Imported ${res.imported_skills.length} skill(s) from ${p.name}`);
+                            changed();
+                          },
+                          (err) => toast(`Could not import ${p.name}`, why(err)),
+                        )
+                      }
+                    >
+                      <FolderInput size={13} aria-hidden /> Import skills
+                    </button>
+                  )}
                 </div>
               </li>
             ))}

@@ -708,6 +708,14 @@ function ProjectYamlCard() {
           {d.config.shared && d.config.shared.length > 0 && (<><dt>shared</dt><dd className="mono" style={{ margin: 0 }}>{d.config.shared.join(", ")}</dd></>)}
           {d.config.copy && d.config.copy.length > 0 && (<><dt>copy</dt><dd className="mono" style={{ margin: 0 }}>{d.config.copy.join(", ")}</dd></>)}
           {d.config.archive && (<><dt>archive</dt><dd className="mono" style={{ margin: 0 }}>{d.config.archive}</dd></>)}
+          {d.config.hooks && d.config.hooks.length > 0 && (
+            <>
+              <dt>hooks</dt>
+              <dd className="mono" style={{ margin: 0 }} data-testid="project-yaml-hooks">
+                {d.config.hooks.map((h) => `${h.event}:${h.name} (${h.fail_mode})`).join(", ")}
+              </dd>
+            </>
+          )}
         </dl>
       )}
     </div>

@@ -1,4 +1,4 @@
-import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Group as PanelGroup, Panel, Separator } from "react-resizable-panels";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -8,7 +8,6 @@ import {
   Bot,
   Bug,
   ChevronDown,
-  ChevronRight,
   Circle,
   CircleAlert,
   CircleCheck,
@@ -116,7 +115,7 @@ function SidebarGroup({
   return (
     <div className="side-nav-group">
       <button type="button" className="nav-section-toggle" aria-expanded={open} onClick={onToggle}>
-        {open ? <ChevronDown size={11} strokeWidth={1.8} /> : <ChevronRight size={11} strokeWidth={1.8} />}
+        <ChevronDown size={11} strokeWidth={1.8} className={open ? "nav-chev" : "nav-chev closed"} aria-hidden />
         <span>{label}</span>
       </button>
       {open && (
@@ -794,6 +793,15 @@ function useRuns(signedIn: boolean) {
   return { data, reload };
 }
 
+let cachedSideBots: BotRecord[] = [];
+let cachedLiveByBot = new Map<string, string>();
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === "undefined") return true;
+  if (document.querySelector(".shell.no-motion")) return true;
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+}
+
 function SideBots({
   path,
   search,
@@ -807,8 +815,11 @@ function SideBots({
   onPick: () => void;
   embedded?: boolean;
 }) {
-  const [bots, setBots] = useState<BotRecord[]>([]);
-  const [liveByBot, setLiveByBot] = useState<Map<string, string>>(new Map());
+  const [bots, setBots] = useState<BotRecord[]>(() => cachedSideBots);
+  const [liveByBot, setLiveByBot] = useState<Map<string, string>>(() => cachedLiveByBot);
+  const [newlyAddedIds, setNewlyAddedIds] = useState<Set<string>>(() => new Set());
+  const listRef = useRef<HTMLDivElement>(null);
+  const seenIdsRef = useRef<Set<string>>(new Set(cachedSideBots.map((b) => b.id)));
   const activeBotId = useMemo(() => {
     if (path === "/computer") return "taskmaster-pa";
     if (path !== "/bots") return null;
@@ -817,7 +828,24 @@ function SideBots({
 
   const load = useCallback(() => {
     if (!signedIn) return;
-    void api.bots().then((res) => setBots(res.bots), () => {});
+    void api.bots().then(
+      (res) => {
+        const hadExisting = seenIdsRef.current.size > 0;
+        const added: string[] = [];
+        for (const b of res.bots) {
+          if (hadExisting && !seenIdsRef.current.has(b.id)) {
+            added.push(b.id);
+          }
+          seenIdsRef.current.add(b.id);
+        }
+        cachedSideBots = res.bots;
+        setBots(res.bots);
+        if (added.length > 0) {
+          setNewlyAddedIds(new Set(added));
+        }
+      },
+      () => {},
+    );
     void api.computerSessions().then(
       (res) => {
         const next = new Map<string, string>();
@@ -829,6 +857,7 @@ function SideBots({
             }
           }
         }
+        cachedLiveByBot = next;
         setLiveByBot(next);
       },
       () => {},
@@ -842,9 +871,32 @@ function SideBots({
     return () => window.removeEventListener("taskmaster-bots-changed", onChanged);
   }, [load, path]);
 
+  useEffect(() => {
+    if (newlyAddedIds.size === 0) return;
+    const addedList = [...newlyAddedIds];
+    const latestId = addedList[addedList.length - 1];
+    if (latestId) {
+      const row = listRef.current?.querySelector<HTMLElement>(`[data-bot-id="${CSS.escape(latestId)}"]`);
+      if (row) {
+        row.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "nearest" });
+      }
+    }
+    const timer = window.setTimeout(() => setNewlyAddedIds(new Set()), 360);
+    return () => window.clearTimeout(timer);
+  }, [newlyAddedIds]);
+
+  useEffect(() => {
+    if (!activeBotId || !listRef.current) return;
+    const row = listRef.current.querySelector<HTMLElement>(`[data-bot-id="${CSS.escape(activeBotId)}"]`);
+    if (row) {
+      row.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "nearest" });
+    }
+  }, [activeBotId, bots.length]);
+
   return (
     <section
-      className={`side-bots ${embedded ? "is-embedded" : ""}`}
+      className={`side-bots ${embedded ? "is-embedded" : "is-focused"}`}
+      data-reveal={embedded ? "embedded" : "focused"}
       aria-label="Bots"
       data-testid="bot-roster-rail"
     >
@@ -868,9 +920,10 @@ function SideBots({
           </button>
         </Tip>
       </div>
-      <div className="side-bots-list">
-        {bots.map((b) => {
+      <div className="side-bots-list" ref={listRef}>
+        {bots.map((b, index) => {
           const picked = activeBotId === b.id;
+          const isNew = newlyAddedIds.has(b.id);
           const bm = (b.model_3d || "lumi") as BotModel3D;
           const bc = b.colors ?? DEFAULT_MODEL_COLORS[bm] ?? DEFAULT_MODEL_COLORS.lumi;
           const st = liveByBot.get(b.id);
@@ -878,7 +931,9 @@ function SideBots({
             <button
               key={b.id}
               type="button"
-              className={`side-bot-row ${picked ? "on" : ""}`}
+              className={`side-bot-row ${picked ? "on" : ""} ${isNew ? "is-entering" : ""}`}
+              style={{ "--bot-i": index } as CSSProperties}
+              data-bot-id={b.id}
               data-testid={`bot-roster-${b.id}`}
               onClick={() => {
                 onPick();
@@ -893,7 +948,7 @@ function SideBots({
                 name={b.name}
                 size={24}
                 isMainPa={b.id === "taskmaster-pa"}
-                flat={embedded}
+                flat
               />
               <span className="side-bot-row-name clip">{b.name}</span>
               {st && (
@@ -1544,7 +1599,7 @@ export function App() {
                   ) : undefined
                 }
               />
-              {botSurface && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              {showBots && botSurface && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>
             {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}

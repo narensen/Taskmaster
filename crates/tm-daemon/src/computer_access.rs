@@ -139,9 +139,7 @@ impl ComputerAccessTools {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    crate::computer_platform::home_dir()
 }
 
 fn allowed_roots() -> Vec<PathBuf> {
@@ -155,8 +153,9 @@ fn allowed_roots() -> Vec<PathBuf> {
         h.join("Videos"),
         h.join(".taskmaster").join("computer-docs"),
         std::env::temp_dir(),
-        PathBuf::from("/tmp"),
     ];
+    #[cfg(unix)]
+    roots.push(PathBuf::from("/tmp"));
     let xdg_data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| h.join(".local/share"));
@@ -165,20 +164,16 @@ fn allowed_roots() -> Vec<PathBuf> {
 }
 
 fn is_sensitive_segment(path: &Path) -> bool {
-    let low = path.to_string_lossy().to_ascii_lowercase();
+    if crate::computer_platform::is_sensitive_path(path) {
+        return true;
+    }
+    let low = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    low.contains("/.ssh")
-        || low.contains("/.gnupg")
-        || low.contains("/.aws")
-        || low.contains("/.kube")
-        || low.ends_with("/.taskmaster/hosts.json")
-        || low.ends_with("/.taskmaster/supabase.json")
-        || fname == ".env"
-        || fname.starts_with(".env.")
+    low.ends_with("/.taskmaster/supabase.json")
         || fname.ends_with(".pem")
         || fname.ends_with(".key")
 }
@@ -206,7 +201,7 @@ pub(crate) fn resolve_safe_user_path(raw: &str, must_exist: bool) -> Result<Path
     let h = home_dir();
     let joined = if trimmed == "~" {
         h
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
         h.join(rest)
     } else {
         let p = PathBuf::from(trimmed);
@@ -554,6 +549,10 @@ fn handle_files_sync(args: &Value) -> Result<Value> {
         "open" => {
             let raw = args.get("path").and_then(Value::as_str).context("`path` required for open")?;
             let target = resolve_safe_user_path(raw, true)?;
+            if cfg!(target_os = "windows") {
+                crate::computer_platform::windows_open_target(&target.display().to_string())?;
+                return Ok(json!({ "ok": true, "opened": target.display().to_string() }));
+            }
             let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
             Command::new(opener)
                 .arg(&target)
@@ -569,12 +568,16 @@ fn handle_files_sync(args: &Value) -> Result<Value> {
 }
 
 fn find_python_bin() -> PathBuf {
-    let venv_py = home_dir().join(".taskmaster").join("doc-venv").join("bin").join("python");
-    if venv_py.is_file() {
-        venv_py
-    } else {
-        PathBuf::from("python3")
+    let venv_dir = home_dir().join(".taskmaster").join("doc-venv");
+    let unix_py = venv_dir.join("bin").join("python");
+    if unix_py.is_file() {
+        return unix_py;
     }
+    let win_py = venv_dir.join("Scripts").join("python.exe");
+    if win_py.is_file() {
+        return win_py;
+    }
+    PathBuf::from(crate::computer_platform::find_python_executable())
 }
 
 fn load_macros(path: &Path) -> Vec<SavedMacro> {
@@ -631,33 +634,71 @@ fn save_macro_into(path: &Path, args: &Value) -> Result<Value> {
 }
 
 fn system_status_json() -> Value {
-    let mem_info = std::fs::read_to_string("/proc/meminfo").ok().map(|txt| {
-        let mut avail_mb = 0u64;
-        for ln in txt.lines() {
-            if let Some(rest) = ln.strip_prefix("MemAvailable:")
-                && let Ok(kb) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
-            {
-                avail_mb = kb / 1024;
-                break;
+    let mem_info = if cfg!(target_os = "linux") {
+        std::fs::read_to_string("/proc/meminfo").ok().map(|txt| {
+            let mut avail_mb = 0u64;
+            for ln in txt.lines() {
+                if let Some(rest) = ln.strip_prefix("MemAvailable:")
+                    && let Ok(kb) = rest.split_whitespace().next().unwrap_or("0").parse::<u64>()
+                {
+                    avail_mb = kb / 1024;
+                    break;
+                }
             }
-        }
-        avail_mb
-    });
-    let df_line = Command::new("df")
-        .args(["-h", &home_dir().display().to_string()])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .nth(1)
-                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        });
-    let muted = Command::new("wpctl")
-        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-        .output()
-        .ok()
-        .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()));
+            avail_mb
+        })
+    } else if cfg!(target_os = "windows") {
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok()).flatten())
+    } else {
+        None
+    };
+    let df_line = if cfg!(target_os = "windows") {
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$d=Get-PSDrive C; \"C: $([math]::Round($d.Free/1GB,1))GB free / $([math]::Round(($d.Used+$d.Free)/1GB,1))GB\"",
+            ])
+            .output()
+            .ok()
+            .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+    } else {
+        Command::new("df")
+            .args(["-h", &home_dir().display().to_string()])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .nth(1)
+                    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            })
+    };
+    let muted = if cfg!(target_os = "macos") {
+        Command::new("osascript")
+            .args(["-e", "get volume settings"])
+            .output()
+            .ok()
+            .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+    } else if cfg!(target_os = "linux") {
+        Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .output()
+            .ok()
+            .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+    } else {
+        None
+    };
     let cdp_up = crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT);
     let vdisp = crate::virtual_desktop::active_virtual_display();
     let screen_dims = crate::wayland_input::last_screen_dims();
@@ -681,6 +722,14 @@ fn handle_system_sync(args: &Value) -> Result<Value> {
         "status" => Ok(system_status_json()),
         "mute" => {
             let muted = args.get("muted").and_then(Value::as_bool).unwrap_or(true);
+            if cfg!(target_os = "macos") {
+                crate::computer_platform::macos_set_volume(Some(muted), None)?;
+                return Ok(json!({ "ok": true, "muted": muted }));
+            }
+            if cfg!(target_os = "windows") {
+                crate::computer_platform::windows_set_mute(muted)?;
+                return Ok(json!({ "ok": true, "muted": muted }));
+            }
             let wp_val = if muted { "1" } else { "0" };
             let ok = Command::new("wpctl")
                 .args(["set-mute", "@DEFAULT_AUDIO_SINK@", wp_val])
@@ -691,13 +740,21 @@ fn handle_system_sync(args: &Value) -> Result<Value> {
                     .status()
                     .is_ok_and(|s| s.success());
             if !ok {
-                bail!("could not set audio mute (requires wpctl or pactl)");
+                bail!("could not set audio mute (requires wpctl or pactl on Linux)");
             }
             Ok(json!({ "ok": true, "muted": muted }))
         }
         "notify" => {
             let title = args.get("title").and_then(Value::as_str).unwrap_or("Taskmaster");
             let body = args.get("body").and_then(Value::as_str).context("`body` required for notify")?;
+            if cfg!(target_os = "macos") {
+                crate::computer_platform::macos_notify(title, body)?;
+                return Ok(json!({ "ok": true, "notified": title }));
+            }
+            if cfg!(target_os = "windows") {
+                crate::computer_platform::windows_notify(title, body)?;
+                return Ok(json!({ "ok": true, "notified": title }));
+            }
             let st = Command::new("notify-send")
                 .args(["-a", "Taskmaster", title, body])
                 .status()

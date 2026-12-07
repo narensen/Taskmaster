@@ -242,9 +242,9 @@ def take_portal_screenshot(fmt='png', wait_ms=0):
                 'ok': False,
                 'error': 'Wayland screen capture requires one-time user approval (the GNOME portal flashes and plays a shutter without it). STOP retrying desktop tools (`computer_screen`, `click_text`, `find_text`) and immediately call `request_human_intervention(category="blocked", ...)` telling the user to approve Wayland permission once on /computer.',
             }
-    # The monitor stream includes whatever is in front. Taskmaster's own chat
-    # must not be that window, or the agent clicks its own transcript.
-    lower_own_chat()
+    # Never minimize or shift the user's window automatically during screen capture.
+    if os.environ.get('TASKMASTER_LOWER_OWN_CHAT') == '1':
+        lower_own_chat()
     tmp_dir = '/dev/shm' if os.path.isdir('/dev/shm') else '/tmp'
     use_ppm = fmt == 'ppm'
     ext = 'ppm' if use_ppm else 'png'
@@ -1100,7 +1100,7 @@ def handle(req):
         target = str(req.get('app') or req.get('title') or '').strip()
         if not target:
             return {'ok': False, 'error': '`app` or `title` is required'}
-        maximize = bool(req.get('maximize', True))
+        maximize = bool(req.get('maximize', False))
         full_w = sw or stream_w or 1920
         full_h = sh or stream_h or 1080
         query_map = {
@@ -1119,9 +1119,8 @@ def handle(req):
         wins = list_atspi_windows()
         already_active = next((w for w in wins if w['active'] and _app_matches(target, w['app'], w['title'])), None)
         if already_active is not None:
-            lower_own_chat()
             _grab_focus(already_active['_node'])
-            max_note = ensure_maximized(target, full_w, full_h) if maximize else 'skipped'
+            max_note = ensure_maximized(target, full_w, full_h) if maximize else 'kept window geometry'
             return {
                 'ok': True,
                 'result': f"`{target}` is already active ({already_active['title'][:50]}; {max_note})",
@@ -1129,13 +1128,12 @@ def handle(req):
 
         match = next((w for w in wins if _app_matches(target, w['app'], w['title'])), None)
         if match is not None:
-            lower_own_chat()
             if _grab_focus(match['_node']):
                 time.sleep(0.12)
                 wins = list_atspi_windows()
                 now_active = next((w for w in wins if w['active'] and _app_matches(target, w['app'], w['title'])), None)
                 if now_active is not None:
-                    max_note = ensure_maximized(target, full_w, full_h) if maximize else 'skipped'
+                    max_note = ensure_maximized(target, full_w, full_h) if maximize else 'kept window geometry'
                     return {
                         'ok': True,
                         'result': f"focused `{target}` ({now_active['title'][:50]}; {max_note})",

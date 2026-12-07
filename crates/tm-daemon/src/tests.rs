@@ -16154,5 +16154,361 @@ async fn computer_session_sse_stream_pushes_named_events_and_terminal_snapshot()
     assert!(sse_raw.contains("Live Stream Token"), "{sse_raw}");
 }
 
+#[tokio::test]
+async fn phase4_auth_mesh_portals_shares_tree_hooks_plugins_mcp_eval_and_errorography() {
+    async fn call_raw(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, body_out.to_string())
+    }
+
+    let dir = repo("phase4-full");
+    std::fs::write(dir.0.join("README.md"), "# phase4\n").unwrap();
+    git_out(&dir.0, &["add", "."]);
+    git_out(&dir.0, &["commit", "-m", "init"]);
+
+    // Seed a deterministic hook in taskmaster.yaml + a .claude-plugin bundle + a mini native eval suite.
+    std::fs::write(
+        dir.0.join("taskmaster.yaml"),
+        "setup: echo hi\nhooks:\n  pre_merge:\n    - name: ok-hook\n      command: echo hook-ran\n      fail_mode: block\n",
+    )
+    .unwrap();
+    let plugin_dir = dir.0.join(".claude/plugins/demo-plugin");
+    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join("skills/lint-guard")).unwrap();
+    std::fs::write(
+        plugin_dir.join(".claude-plugin/plugin.json"),
+        r#"{"name":"demo-plugin","version":"1.2.0","description":"Demo Claude plugin"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join("skills/lint-guard/SKILL.md"),
+        "---\nname: lint-guard\ndescription: Keep lint green\nallowed-tools: [bash, read]\n---\nRun lint.\n",
+    )
+    .unwrap();
+    let eval_task_dir = dir.0.join("bench/suite/t-pass");
+    std::fs::create_dir_all(&eval_task_dir).unwrap();
+    std::fs::write(
+        eval_task_dir.join("task.json"),
+        serde_json::json!({
+            "id": "t-pass",
+            "category": "cli",
+            "language": "sh",
+            "difficulty": "easy",
+            "prompt": "Create answer.txt containing ok",
+            "starter_files": { "answer.txt": "todo\n" },
+            "hidden_test_file": "check.sh",
+            "hidden_test_content": "#!/bin/sh\ngrep -qx ok answer.txt\n",
+            "hidden_test_command": ["sh", "check.sh"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Seed one finished run for session tree, compaction, portal & share tests.
+    let records = crate::store::Records::files(&dir.0);
+    let req = crate::RunRequest {
+        prompt: Some("Phase 4 test run".into()),
+        ..Default::default()
+    };
+    records.save_request("p4-run", &req).unwrap();
+    records
+        .save_status("p4-run", &serde_json::json!({ "phase": "done", "updated_at": "2026-12-07T00:00:00Z" }))
+        .unwrap();
+
+    let auth = Arc::new(crate::PairingAuth::new(crate::store::Records::files(&dir.0)).unwrap());
+    let options = crate::api::ServerOptions::new(&dir.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server
+        .url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+
+    // 1. Direct Owner Auth setup, password login, bearer access, session listing & logout revocation.
+    let (st, raw) = call_raw(&addr, None, "GET", "/api/auth/status", None).await;
+    assert_eq!(st, 200, "{raw}");
+    let st_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(st_json["configured"], false);
+
+    let (st, raw) = call_raw(
+        &addr,
+        None,
+        "POST",
+        "/api/auth/setup",
+        Some(serde_json::json!({
+            "username": "naren",
+            "password": "remote-control-password",
+            "public_url": "https://tm.example.com"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{raw}");
+    let setup_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let owner_tok = setup_json["token"].as_str().unwrap().to_string();
+    assert!(owner_tok.starts_with("tms_"));
+
+    let (bad_st, _) = call_raw(
+        &addr,
+        None,
+        "POST",
+        "/api/auth/login",
+        Some(serde_json::json!({ "username": "naren", "password": "wrong-password" })),
+    )
+    .await;
+    assert_eq!(bad_st, 401);
+
+    let (ok_st, login_raw) = call_raw(
+        &addr,
+        None,
+        "POST",
+        "/api/auth/login",
+        Some(serde_json::json!({ "username": "naren", "password": "remote-control-password" })),
+    )
+    .await;
+    assert_eq!(ok_st, 200, "{login_raw}");
+    let login_tok = serde_json::from_str::<serde_json::Value>(&login_raw).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Owner bearer token reaches authenticated routes and Connect shows public_url.
+    let (st, conn_raw) = call_raw(&addr, Some(&login_tok), "GET", "/api/connect", None).await;
+    assert_eq!(st, 200, "{conn_raw}");
+    assert!(conn_raw.contains("https://tm.example.com"));
+
+    // Logout revokes login_tok immediately.
+    let (st, _) = call_raw(&addr, Some(&login_tok), "POST", "/api/auth/logout", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200);
+    let (revoked_st, _) = call_raw(&addr, Some(&login_tok), "GET", "/api/connect", None).await;
+    assert_eq!(revoked_st, 401);
+
+    // 2. Self-Hosted Orbs: enroll -> register -> dispatch -> NAT-safe poll -> report.
+    let (st, enr_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/runners/enroll",
+        Some(serde_json::json!({ "label": "gpu-orb" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{enr_raw}");
+    let enroll_tok = serde_json::from_str::<serde_json::Value>(&enr_raw).unwrap()["enrollment"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, reg_raw) = call_raw(
+        &addr,
+        None,
+        "POST",
+        "/api/runners/register",
+        Some(serde_json::json!({
+            "enrollment_token": enroll_tok,
+            "name": "gpu-orb",
+            "os": "linux",
+            "arch": "x86_64",
+            "cpus": 16
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{reg_raw}");
+    let reg_json: serde_json::Value = serde_json::from_str(&reg_raw).unwrap();
+    let runner_id = reg_json["runner"]["id"].as_str().unwrap().to_string();
+    let runner_tok = reg_json["runner_token"].as_str().unwrap().to_string();
+
+    let (st, disp_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        &format!("/api/runners/{runner_id}/dispatch"),
+        Some(serde_json::json!({ "prompt": "Build release" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{disp_raw}");
+    let job_id = serde_json::from_str::<serde_json::Value>(&disp_raw).unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, poll_raw) = call_raw(
+        &addr,
+        Some(&runner_tok),
+        "POST",
+        &format!("/api/runners/{runner_id}/jobs/poll"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, 200, "{poll_raw}");
+    assert!(poll_raw.contains(&job_id));
+
+    let (st, _) = call_raw(
+        &addr,
+        Some(&runner_tok),
+        "POST",
+        &format!("/api/runners/{runner_id}/jobs/{job_id}/report"),
+        Some(serde_json::json!({ "status": "done", "exit_code": 0, "output": "ok" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // 3. Preview portal & signed trajectory share + security checks.
+    let (st, portal_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/runs/p4-run/preview/portal",
+        Some(serde_json::json!({ "label": "Demo" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{portal_raw}");
+    let portal_id = serde_json::from_str::<serde_json::Value>(&portal_raw).unwrap()["portal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        &format!("/api/runs/p4-run/preview/portals/{portal_id}/revoke"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, share_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/runs/p4-run/share",
+        Some(serde_json::json!({ "title": "Shared P4" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{share_raw}");
+    let share_json: serde_json::Value = serde_json::from_str(&share_raw).unwrap();
+    let share_id = share_json["share"]["id"].as_str().unwrap();
+    let share_sig = share_json["share"]["signature"].as_str().unwrap();
+
+    let (st, pub_raw) = call_raw(&addr, None, "GET", &format!("/api/share/{share_id}?sig={share_sig}"), None).await;
+    assert_eq!(st, 200, "{pub_raw}");
+    assert!(pub_raw.contains("Shared P4"));
+    let (bad_sig_st, _) = call_raw(&addr, None, "GET", &format!("/api/share/{share_id}?sig=tampered"), None).await;
+    assert_eq!(bad_sig_st, 404);
+
+    // 4. Session Tree & Smart Context Compaction.
+    let (st, cmp_raw) = call_raw(&addr, Some(&owner_tok), "POST", "/api/runs/p4-run/compact", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{cmp_raw}");
+    let (st, tree_raw) = call_raw(&addr, Some(&owner_tok), "GET", "/api/runs/p4-run/tree", None).await;
+    assert_eq!(st, 200, "{tree_raw}");
+    assert!(tree_raw.contains("p4-run"));
+
+    // 5. Hooks trust gate + execution, .claude-plugin discovery, HTTP MCP upsert, Eval runner & Open Errorography.
+    let (st, hooks_raw) = call_raw(&addr, Some(&owner_tok), "GET", "/api/hooks", None).await;
+    assert_eq!(st, 200, "{hooks_raw}");
+    let hooks_json: serde_json::Value = serde_json::from_str(&hooks_raw).unwrap();
+    assert_eq!(hooks_json["trusted"], false);
+    let hash = hooks_json["hash"].as_str().unwrap().to_string();
+    let (untrusted_st, _) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/hooks/test",
+        Some(serde_json::json!({ "event": "pre_merge" })),
+    )
+    .await;
+    assert_eq!(untrusted_st, 403);
+    let (st, _) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/project-config/trust",
+        Some(serde_json::json!({ "hash": hash })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, run_hook_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/hooks/test",
+        Some(serde_json::json!({ "event": "pre_merge" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{run_hook_raw}");
+    assert!(run_hook_raw.contains("hook-ran"));
+
+    let (st, plugins_raw) = call_raw(&addr, Some(&owner_tok), "GET", "/api/plugins", None).await;
+    assert_eq!(st, 200, "{plugins_raw}");
+    assert!(plugins_raw.contains("demo-plugin"));
+    assert!(plugins_raw.contains("lint-guard"));
+
+    let (st, mcp_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/mcp",
+        Some(serde_json::json!({
+            "name": "remote-linear",
+            "transport": "http",
+            "url": "https://mcp.linear.app/mcp"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{mcp_raw}");
+
+    let (st, eval_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/eval/run",
+        Some(serde_json::json!({ "command": "echo ok > answer.txt" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{eval_raw}");
+    let eval_json: serde_json::Value = serde_json::from_str(&eval_raw).unwrap();
+    assert_eq!(eval_json["run"]["passed"], 1);
+    assert_eq!(eval_json["run"]["total"], 1);
+
+    let (st, err_sync_raw) = call_raw(
+        &addr,
+        Some(&owner_tok),
+        "POST",
+        "/api/errorography/sync",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, 200, "{err_sync_raw}");
+
+    drop(server);
+}
+
+
 
 

@@ -311,25 +311,22 @@ fn find_free_display() -> Option<u32> {
 }
 
 pub fn virtual_chrome_profile_dir() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".taskmaster").join("virtual-chrome")
+    crate::computer_platform::home_dir()
+        .join(".taskmaster")
+        .join("virtual-chrome")
 }
 
 pub fn host_cdp_chrome_profile_dir() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".taskmaster").join("host-cdp-chrome")
+    crate::computer_platform::home_dir()
+        .join(".taskmaster")
+        .join("host-cdp-chrome")
 }
 
 /// Directory where isolated per-app Virtual Computer profiles live (`~/.taskmaster/virtual-apps`).
 pub fn virtual_apps_profile_root() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(".taskmaster").join("virtual-apps")
+    crate::computer_platform::home_dir()
+        .join(".taskmaster")
+        .join("virtual-apps")
 }
 
 /// Configure a child command so X11/GTK/Qt/Electron/Chrome apps render strictly inside
@@ -383,7 +380,9 @@ pub fn status() -> VirtualDesktopStatus {
     {
         guard.running = None;
     }
-    let install_hint = if !xvfb_installed {
+    let install_hint = if !cfg!(target_os = "linux") {
+        Some("Virtual isolated display uses Linux Xvfb; Host Screen + Chrome CDP works natively on this OS.".into())
+    } else if !xvfb_installed {
         Some("sudo apt install -y xvfb openbox".into())
     } else if detected_wm.is_none() {
         Some("sudo apt install -y openbox".into())
@@ -742,30 +741,28 @@ pub fn launch_virtual_chrome_login(url: Option<&str>) -> anyhow::Result<String> 
         }
     }
 
-    for bin_name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
-        if let Ok(bin) = tm_harness::sandbox::resolve_binary(bin_name) {
-            let mut cmd = Command::new(bin);
-            cmd.args([
-                &format!("--user-data-dir={}", profile.display()),
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--new-window",
-                target,
-            ]);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("failed to launch `{bin_name}` for Virtual Chrome sign-in"))?;
-            crate::log::note(&format!(
-                "virtual-desktop: opened `{bin_name}` on host display for Virtual Chrome sign-in ({target})"
-            ));
-            return Ok(format!(
-                "Opened Virtual Chrome (`{bin_name}`) on your screen for one-time sign-in ({target}). Your login stays saved in ~/.taskmaster/virtual-chrome."
-            ));
-        }
+    if let Some(bin) = crate::computer_platform::find_chrome_binary() {
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            &format!("--user-data-dir={}", profile.display()),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--new-window",
+            target,
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch `{bin}` for Virtual Chrome sign-in"))?;
+        crate::log::note(&format!(
+            "virtual-desktop: opened `{bin}` on host display for Virtual Chrome sign-in ({target})"
+        ));
+        return Ok(format!(
+            "Opened Virtual Chrome (`{bin}`) on your screen for one-time sign-in ({target}). Your login stays saved in ~/.taskmaster/virtual-chrome."
+        ));
     }
-    bail!("no Chrome/Chromium binary installed on PATH")
+    bail!("no Chrome/Chromium/Edge binary found on this system")
 }
 
 /// Launch a dedicated Host Chrome instance with loopback CDP (`--remote-debugging-port=9222`)
@@ -785,38 +782,35 @@ pub fn launch_cdp_chrome_host(url: Option<&str>) -> anyhow::Result<String> {
     }
     let profile = host_cdp_chrome_profile_dir();
     let _ = std::fs::create_dir_all(&profile);
-    for bin_name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
-        if let Ok(bin) = tm_harness::sandbox::resolve_binary(bin_name) {
-            let mut cmd = Command::new(bin);
-            cmd.args([
-                &format!("--user-data-dir={}", profile.display()),
-                "--start-maximized",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--force-renderer-accessibility",
-                &format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
-                "--remote-debugging-address=127.0.0.1",
-                "--remote-allow-origins=*",
-            ]);
-            if let Some(u) = url {
-                cmd.arg(u);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("failed to launch `{bin_name}` with CDP"))?;
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while Instant::now() < deadline {
-                if crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT) {
-                    return Ok(format!("launched {bin_name} with CDP on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
-                }
-                std::thread::sleep(Duration::from_millis(120));
-            }
-            bail!("Launched `{bin_name}` but CDP port {VIRTUAL_CDP_PORT} did not open within 6s");
+    if let Some(bin) = crate::computer_platform::find_chrome_binary() {
+        let mut cmd = Command::new(&bin);
+        cmd.args([
+            &format!("--user-data-dir={}", profile.display()),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--force-renderer-accessibility",
+            &format!("--remote-debugging-port={VIRTUAL_CDP_PORT}"),
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-allow-origins=*",
+        ]);
+        if let Some(u) = url {
+            cmd.arg(u);
         }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to launch `{bin}` with CDP"))?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            if crate::browser_cdp::is_cdp_reachable(VIRTUAL_CDP_PORT) {
+                return Ok(format!("launched {bin} with CDP on 127.0.0.1:{VIRTUAL_CDP_PORT}"));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        bail!("Launched `{bin}` but CDP port {VIRTUAL_CDP_PORT} did not open within 6s");
     }
-    bail!("no Chrome/Chromium binary installed on PATH")
+    bail!("no Chrome/Chromium/Edge binary found on this system")
 }
 
 #[derive(Debug, Clone)]
@@ -1093,6 +1087,30 @@ fn app_slug(raw: &str) -> String {
 
 /// Format installed desktop GUI applications for the `computer_act(action='list_apps')` tool.
 pub fn format_installed_apps_summary() -> String {
+    if cfg!(target_os = "macos") {
+        let apps = crate::computer_platform::macos_list_apps();
+        if apps.is_empty() {
+            return "No macOS .app bundles found in /Applications; pass an application name to open_app/switch_app.".into();
+        }
+        let lines: Vec<String> = apps.into_iter().take(65).map(|a| format!("- {a} (app=`{a}`)")).collect();
+        return format!(
+            "Installed macOS applications ({} shown — launch with `switch_app` or `open_app`):\n{}",
+            lines.len(),
+            lines.join("\n")
+        );
+    }
+    if cfg!(target_os = "windows") {
+        let apps = crate::computer_platform::windows_list_apps();
+        if apps.is_empty() {
+            return "No Start Menu shortcuts found; pass an executable or app name to open_app/switch_app.".into();
+        }
+        let lines: Vec<String> = apps.into_iter().take(65).map(|a| format!("- {a} (app=`{a}`)")).collect();
+        return format!(
+            "Installed Windows applications ({} shown — launch with `switch_app` or `open_app`):\n{}",
+            lines.len(),
+            lines.join("\n")
+        );
+    }
     let apps = scan_desktop_apps();
     if apps.is_empty() {
         return "No desktop .desktop applications found; pass a binary name on PATH to open_app/switch_app.".into();
@@ -1113,6 +1131,12 @@ pub fn format_installed_apps_summary() -> String {
 
 /// Launch a resolved desktop app cleanly inside Host mode without forcing an isolated Virtual profile.
 pub fn launch_host_desktop_app(query: &str) -> anyhow::Result<String> {
+    if cfg!(target_os = "macos") {
+        return crate::computer_platform::macos_focus_window(query);
+    }
+    if cfg!(target_os = "windows") {
+        return crate::computer_platform::windows_open_target(query);
+    }
     let (bins, _) = canonical_app_aliases(query);
     if let Some(entry) = find_matching_desktop_app(query, &bins)
         && let Some(bin) = resolve_executable(&entry.exec_prog)

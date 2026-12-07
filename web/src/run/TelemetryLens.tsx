@@ -10,14 +10,18 @@ import {
   Activity,
   Coins,
   Download,
+  ExternalLink,
+  GitBranch,
   GitCommitHorizontal,
   GitFork,
   Layers,
+  Minimize2,
+  Share2,
   ShieldCheck,
   Timer,
   Zap,
 } from "lucide-react";
-import { api, type Checkpoint, type LedgerEntry, type RunDetail, type Totals } from "../api";
+import { api, type Checkpoint, type CompactionSnapshot, type LedgerEntry, type RunDetail, type SessionTreePayload, type Totals } from "../api";
 import { usd } from "../format";
 import { toast } from "../overlay";
 import { navigate } from "../router";
@@ -66,6 +70,12 @@ export function TelemetryLens({
   const [forkBudget, setForkBudget] = useState("");
   const [forking, setForking] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [treeData, setTreeData] = useState<SessionTreePayload | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [lastCompaction, setLastCompaction] = useState<CompactionSnapshot | null>(null);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [portalUrl, setPortalUrl] = useState<string | null>(null);
+  const [busyLink, setBusyLink] = useState<"share" | "portal" | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -78,10 +88,62 @@ export function TelemetryLens({
       .catch(() => {
         if (alive) setCheckpoints([]);
       });
+    api
+      .sessionTree(id)
+      .then((t) => {
+        if (alive) setTreeData(t);
+      })
+      .catch(() => {
+        if (alive) setTreeData(null);
+      });
     return () => {
       alive = false;
     };
   }, [id, detail.phase, detail.pages.length]);
+
+  const doCompact = async () => {
+    setCompacting(true);
+    try {
+      const { compaction } = await api.compactRun(id);
+      setLastCompaction(compaction);
+      toast("Context compacted", `Saved ~${compaction.saved_tokens} tokens (${compaction.dropped_entries} entries folded).`);
+      api.sessionTree(id).then(setTreeData).catch(() => {});
+    } catch (err) {
+      toast("Compaction failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  const doShare = async () => {
+    setBusyLink("share");
+    try {
+      const res = await api.createShareLink(id);
+      const full = `${window.location.origin}${res.path}`;
+      setShareUrl(full);
+      await navigator.clipboard?.writeText(full).catch(() => {});
+      toast("Signed trajectory share link created", "Redacted read-only link copied.");
+    } catch (err) {
+      toast("Could not create share link", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLink(null);
+    }
+  };
+
+  const doPortal = async () => {
+    setBusyLink("portal");
+    try {
+      const res = await api.createPreviewPortal(id);
+      const full = `${window.location.origin}${res.path}`;
+      setPortalUrl(full);
+      await navigator.clipboard?.writeText(full).catch(() => {});
+      toast("Authenticated preview portal created", "Scoped signed portal URL copied.");
+    } catch (err) {
+      toast("Could not create preview portal", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLink(null);
+    }
+  };
 
   const totals = ledger?.totals ?? detail.spent;
   const entries = ledger?.entries ?? [];
@@ -417,6 +479,95 @@ export function TelemetryLens({
             </button>
           </div>
         </div>
+      </section>
+
+      {/* Phase 4: Branching Session Tree, Smart Compaction, Trajectory Shares & Preview Portals */}
+      <section className="studio-card" data-testid="session-tree-panel">
+        <div className="row between wrap gap">
+          <h3>
+            <GitBranch size={14} aria-hidden /> Session Tree, Compaction & Sharing
+          </h3>
+          <div className="row gap wrap">
+            <button
+              type="button"
+              className="ghost small"
+              disabled={compacting}
+              onClick={() => void doCompact()}
+              data-testid="compact-run-btn"
+            >
+              <Minimize2 size={13} aria-hidden /> {compacting ? "Compacting…" : "Compact Context"}
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              disabled={busyLink !== null}
+              onClick={() => void doShare()}
+              data-testid="share-run-btn"
+            >
+              <Share2 size={13} aria-hidden /> {busyLink === "share" ? "Sharing…" : "Share Link"}
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              disabled={busyLink !== null}
+              onClick={() => void doPortal()}
+              data-testid="portal-run-btn"
+            >
+              <ExternalLink size={13} aria-hidden /> {busyLink === "portal" ? "Creating…" : "Preview Portal"}
+            </button>
+          </div>
+        </div>
+
+        {(shareUrl || portalUrl || lastCompaction) && (
+          <div className="phase4-action-output stack small mono">
+            {lastCompaction && (
+              <div data-testid="compaction-result">
+                Compacted #{lastCompaction.turn_index}: ~{lastCompaction.tokens_before} → ~{lastCompaction.tokens_after} tokens (saved ~{lastCompaction.saved_tokens})
+              </div>
+            )}
+            {shareUrl && (
+              <div data-testid="share-link-output">
+                Share URL:{" "}
+                <a href={shareUrl} target="_blank" rel="noreferrer noopener">
+                  {shareUrl}
+                </a>
+              </div>
+            )}
+            {portalUrl && (
+              <div data-testid="portal-link-output">
+                Preview Portal:{" "}
+                <a href={portalUrl} target="_blank" rel="noreferrer noopener">
+                  {portalUrl}
+                </a>
+              </div>
+            )}
+          </div>
+        )}
+
+        {treeData && (
+          <div className="session-tree-list">
+            <div className="muted small">
+              Root: <code className="mono">{treeData.tree.root_id}</code> · {treeData.tree.nodes.length} branch node{treeData.tree.nodes.length === 1 ? "" : "s"} · {treeData.compactions.length} compaction{treeData.compactions.length === 1 ? "" : "s"}
+            </div>
+            <ul className="plain-list">
+              {treeData.tree.nodes.map((n) => (
+                <li key={n.id} className={`ops-row ${n.id === id ? "is-current-node" : ""}`}>
+                  <div className="grow">
+                    <div className="row gap wrap">
+                      <button type="button" className="link mono" onClick={() => navigate(`/runs/${encodeURIComponent(n.id)}`)}>
+                        {n.id}
+                      </button>
+                      <span className="muted small">{n.label}</span>
+                      {n.harness && <span className="studio-pill">{n.harness}{n.model ? ` · ${n.model}` : ""}</span>}
+                      <span className="studio-pill">{n.phase}</span>
+                      {n.has_handoff && <span className="studio-pill">handoff</span>}
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </section>
     </div>
   );

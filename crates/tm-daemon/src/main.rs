@@ -1454,6 +1454,9 @@ mod args_tests {
             | Invocation::Serve(_)
             | Invocation::Acp(_)
             | Invocation::Tui(_)
+            | Invocation::Auth(_)
+            | Invocation::Share(_)
+            | Invocation::Runner(_)
             | Invocation::Preview(_)
             | Invocation::Report { .. }
             | Invocation::Eval(_)
@@ -1517,7 +1520,7 @@ mod args_tests {
     #[test]
     fn eval_and_auto_resume_flags_parse() {
         match invocation_from(["eval".into(), "--suite".into(), "bench/suite".into(), "--check-only".into()]).unwrap() {
-            Invocation::Eval(EvalMode::Suite { dir, check_only }) => {
+            Invocation::Eval(EvalMode::Suite { dir, check_only, .. }) => {
                 assert_eq!(dir, PathBuf::from("bench/suite"));
                 assert!(check_only);
             }

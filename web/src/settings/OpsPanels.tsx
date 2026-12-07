@@ -2,12 +2,15 @@
 // scheduled runs, user MCP servers, remote runners & environments, monthly spend,
 // retention GC, egress audit log, stratified scorecard, and eval suite overview.
 
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   api,
+  type EnrolledRunnerView,
+  type EvalRunSummary,
   type GcReport,
   type NodeHealth,
   type NotificationConfig,
+  type RemoteRunnerJob,
 } from "../api";
 import { Problem, Switch } from "../ui";
 import { keys, useCachedLoad } from "../query";
@@ -240,23 +243,43 @@ export function SchedulesSection() {
 export function UserMcpSection() {
   const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
   const [name, setName] = useState("");
+  const [transport, setTransport] = useState<"stdio" | "http">("stdio");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
+  const [httpUrl, setHttpUrl] = useState("");
+  const [oauthAuthUrl, setOauthAuthUrl] = useState("");
+  const [oauthTokenUrl, setOauthTokenUrl] = useState("");
+  const [oauthClientId, setOauthClientId] = useState("");
   const [rolesText, setRolesText] = useState("worker");
   const [secretKey, setSecretKey] = useState("");
   const [secretVal, setSecretVal] = useState("");
   const [requireApproval, setRequireApproval] = useState(true);
+  const [probed, setProbed] = useState<Record<string, { name: string; description: string }[]>>({});
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !command.trim()) return;
+    if (!name.trim()) return;
+    if (transport === "stdio" && !command.trim()) return;
+    if (transport === "http" && !httpUrl.trim()) return;
     try {
       const secret_env: Record<string, string> = {};
       if (secretKey.trim() && secretVal) secret_env[secretKey.trim()] = secretVal;
+      const oauth =
+        transport === "http" && oauthAuthUrl.trim() && oauthTokenUrl.trim() && oauthClientId.trim()
+          ? {
+              authorization_url: oauthAuthUrl.trim(),
+              token_url: oauthTokenUrl.trim(),
+              client_id: oauthClientId.trim(),
+              scopes: [],
+            }
+          : undefined;
       await api.upsertMcp({
         name: name.trim(),
-        command: command.trim(),
-        args: argsText.trim() ? argsText.trim().split(/\s+/) : [],
+        transport,
+        command: transport === "stdio" ? command.trim() : "",
+        args: transport === "stdio" && argsText.trim() ? argsText.trim().split(/\s+/) : [],
+        url: transport === "http" ? httpUrl.trim() : undefined,
+        oauth,
         roles: rolesText.split(",").map((r) => r.trim()).filter(Boolean),
         secret_env,
         require_approval: requireApproval,
@@ -264,6 +287,10 @@ export function UserMcpSection() {
       setName("");
       setCommand("");
       setArgsText("");
+      setHttpUrl("");
+      setOauthAuthUrl("");
+      setOauthTokenUrl("");
+      setOauthClientId("");
       setSecretKey("");
       setSecretVal("");
       await loaded.reload();
@@ -273,41 +300,116 @@ export function UserMcpSection() {
     }
   };
 
+  const probe = async (srvName: string) => {
+    try {
+      const res = await api.probeMcp(srvName);
+      setProbed((prev) => ({ ...prev, [srvName]: res.tools }));
+      toast(`Discovered ${res.tools.length} tool(s) on ${srvName}`);
+    } catch (err) {
+      toast("MCP probe failed", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const connectOAuth = async (srvName: string) => {
+    try {
+      const res = await api.startMcpOAuth(srvName);
+      window.open(res.authorize_url, "_blank", "noopener,noreferrer");
+      toast("OAuth 2.1 PKCE opened", "Finish sign-in in the new tab, then reload.");
+    } catch (err) {
+      toast("OAuth start failed", err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
     <OpsSection
       id="mcp-servers"
-      title="User MCP servers"
-      note="Attach custom stdio MCP servers per role. Secret environment values are stored in the OS keychain and never written to config JSON."
+      title="User MCP servers & Streamable HTTP Hub"
+      note="Attach local stdio or remote Streamable HTTP MCP servers with OAuth 2.1 PKCE. Tokens and secret env values live in the OS keychain."
     >
       <div className="ops-stack" data-testid="ops-mcp">
         {(loaded.data ?? []).length === 0 ? (
           <div className="muted small">No custom MCP servers configured.</div>
         ) : (
           <ul className="plain-list">
-            {(loaded.data ?? []).map((srv) => (
-              <li key={srv.name} className="ops-row">
-                <div className="grow">
-                  <div className="row gap wrap">
-                    <strong className="mono">{srv.name}</strong>
-                    <span className="mono small muted">{srv.command} {srv.args.join(" ")}</span>
+            {(loaded.data ?? []).map((srv) => {
+              const isHttp = srv.transport === "http";
+              const tools = probed[srv.name];
+              return (
+                <li key={srv.name} className="ops-row">
+                  <div className="grow">
+                    <div className="row gap wrap">
+                      <strong className="mono">{srv.name}</strong>
+                      <span className="studio-pill">{isHttp ? "HTTP" : "stdio"}</span>
+                      <span className="mono small muted">
+                        {isHttp ? srv.url : `${srv.command} ${srv.args.join(" ")}`}
+                      </span>
+                      {srv.oauth_connected && <span className="studio-pill">OAuth connected</span>}
+                    </div>
+                    <div className="muted small">
+                      Roles: {srv.roles.length ? srv.roles.join(", ") : "all"}
+                      {srv.secret_env_keys.length > 0 && ` · vaulted env: ${srv.secret_env_keys.join(", ")}`}
+                      {srv.require_approval ? " · requires approval" : " · auto-allowed"}
+                    </div>
+                    {tools && (
+                      <div className="muted small mono">
+                        Tools ({tools.length}): {tools.map((t) => t.name).join(", ") || "none"}
+                      </div>
+                    )}
                   </div>
-                  <div className="muted small">
-                    Roles: {srv.roles.length ? srv.roles.join(", ") : "all"}
-                    {srv.secret_env_keys.length > 0 && ` · vaulted env: ${srv.secret_env_keys.join(", ")}`}
-                    {srv.require_approval ? " · requires approval" : " · auto-allowed"}
+                  <div className="row gap">
+                    {isHttp && (
+                      <button type="button" className="ghost small" onClick={() => void probe(srv.name)}>
+                        Probe
+                      </button>
+                    )}
+                    {isHttp && srv.oauth && !srv.oauth_connected && (
+                      <button type="button" className="small" onClick={() => void connectOAuth(srv.name)}>
+                        Connect OAuth
+                      </button>
+                    )}
+                    {isHttp && srv.oauth_connected && (
+                      <button
+                        type="button"
+                        className="ghost small"
+                        onClick={() => void api.disconnectMcpOAuth(srv.name).then(() => loaded.reload())}
+                      >
+                        Disconnect
+                      </button>
+                    )}
+                    <button type="button" className="icon" onClick={() => void api.removeMcp(srv.name).then(() => loaded.reload())}>
+                      remove
+                    </button>
                   </div>
-                </div>
-                <button type="button" className="icon" onClick={() => void api.removeMcp(srv.name).then(() => loaded.reload())}>
-                  remove
-                </button>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
         <form className="ops-form-grid" onSubmit={(e) => void add(e)}>
           <input className="mono" placeholder="Server name (e.g. postgres)" value={name} onChange={(e) => setName(e.target.value)} />
-          <input className="mono" placeholder="Command (e.g. npx)" value={command} onChange={(e) => setCommand(e.target.value)} />
-          <input className="mono" placeholder="Args (space-separated)" value={argsText} onChange={(e) => setArgsText(e.target.value)} />
+          <SelectMenu
+            ariaLabel="MCP transport"
+            value={transport}
+            options={[
+              { value: "stdio", label: "stdio command" },
+              { value: "http", label: "Streamable HTTP" },
+            ]}
+            onChange={(v) => setTransport(v as "stdio" | "http")}
+            testId="mcp-transport-select"
+          />
+          {transport === "stdio" ? (
+            <>
+              <input className="mono" placeholder="Command (e.g. npx)" value={command} onChange={(e) => setCommand(e.target.value)} />
+              <input className="mono" placeholder="Args (space-separated)" value={argsText} onChange={(e) => setArgsText(e.target.value)} />
+            </>
+          ) : (
+            <>
+              <input className="mono ops-span-full" placeholder="Streamable HTTP URL (https://...)" value={httpUrl} onChange={(e) => setHttpUrl(e.target.value)} data-testid="mcp-http-url" />
+              <input className="mono" placeholder="OAuth authorize URL (optional)" value={oauthAuthUrl} onChange={(e) => setOauthAuthUrl(e.target.value)} />
+              <input className="mono" placeholder="OAuth token URL (optional)" value={oauthTokenUrl} onChange={(e) => setOauthTokenUrl(e.target.value)} />
+              <input className="mono" placeholder="OAuth client_id (optional)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
+            </>
+          )}
           <input className="mono" placeholder="Roles (worker,mid)" value={rolesText} onChange={(e) => setRolesText(e.target.value)} />
           <input className="mono" placeholder="Secret env key (optional)" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} />
           <input type="password" placeholder="Secret env value (vaulted)" value={secretVal} onChange={(e) => setSecretVal(e.target.value)} />
@@ -316,7 +418,12 @@ export function UserMcpSection() {
               <input type="checkbox" checked={requireApproval} onChange={(e) => setRequireApproval(e.target.checked)} />
               Require approval before tool calls
             </label>
-            <button className="small" disabled={!name.trim() || !command.trim()}>Add MCP server</button>
+            <button
+              className="small"
+              disabled={!name.trim() || (transport === "stdio" ? !command.trim() : !httpUrl.trim())}
+            >
+              Add MCP server
+            </button>
           </div>
         </form>
       </div>
@@ -333,6 +440,40 @@ export function RemoteMeshSection() {
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
   const [probes, setProbes] = useState<Record<string, NodeHealth>>({});
+  const [enrolled, setEnrolled] = useState<EnrolledRunnerView[]>([]);
+  const [jobs, setJobs] = useState<RemoteRunnerJob[]>([]);
+  const [enrollLabel, setEnrollLabel] = useState("");
+  const [joinCmd, setJoinCmd] = useState<string | null>(null);
+  const [enrolling, setEnrolling] = useState(false);
+
+  const loadEnrolled = () => {
+    api
+      .enrolledRunners()
+      .then((res) => {
+        setEnrolled(res.runners);
+        setJobs(res.jobs);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadEnrolled();
+  }, []);
+
+  const enroll = async () => {
+    setEnrolling(true);
+    try {
+      const res = await api.enrollRunner({ label: enrollLabel.trim() || "Remote Orb" });
+      setJoinCmd(res.join_command);
+      setEnrollLabel("");
+      await navigator.clipboard?.writeText(res.join_command).catch(() => {});
+      toast("Runner enrollment token created", "Run the join command on your remote machine.");
+    } catch (err) {
+      toast("Enrollment failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnrolling(false);
+    }
+  };
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -371,6 +512,58 @@ export function RemoteMeshSection() {
       note="Connect remote tm-daemon hosts over Tailscale or LAN. Bearer tokens are vaulted in the OS keychain and never exported."
     >
       <div className="ops-stack" data-testid="ops-mesh">
+        <div className="ops-subblock" data-testid="self-hosted-orbs">
+          <div className="row between wrap gap">
+            <div className="muted small strong">Self-Hosted Orbs ({enrolled.length} enrolled · NAT-safe outbound polling)</div>
+            <div className="row gap">
+              <input
+                className="mono"
+                placeholder="Runner name (e.g. linux-gpu)"
+                value={enrollLabel}
+                onChange={(e) => setEnrollLabel(e.target.value)}
+              />
+              <button
+                type="button"
+                className="primary small"
+                disabled={enrolling}
+                onClick={() => void enroll()}
+                data-testid="enroll-runner-btn"
+              >
+                {enrolling ? "Generating…" : "Enroll Runner"}
+              </button>
+            </div>
+          </div>
+          {joinCmd && (
+            <pre className="phase4-join-cmd mono small" data-testid="runner-join-command">
+              {joinCmd}
+            </pre>
+          )}
+          {enrolled.length > 0 && (
+            <ul className="plain-list">
+              {enrolled.map((r) => (
+                <li key={r.id} className="ops-row">
+                  <div className="grow">
+                    <div className="row gap wrap">
+                      <strong>{r.name}</strong>
+                      <span className="studio-pill">{r.online ? "online" : "offline"}</span>
+                      <span className="mono small muted">{r.os}/{r.arch} · {r.cpus} CPUs</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon"
+                    onClick={() => void api.revokeEnrolledRunner(r.id).then(loadEnrolled)}
+                  >
+                    revoke
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {jobs.length > 0 && (
+            <div className="muted small mono">Recent remote jobs: {jobs.length}</div>
+          )}
+        </div>
         <div className="muted small strong">Runners ({(runners.data ?? []).length})</div>
         {(runners.data ?? []).length === 0 ? (
           <div className="muted small">No remote runners linked.</div>
@@ -447,6 +640,41 @@ export function OperationsSection() {
   const evalSuite = useCachedLoad(keys.evalSuite, api.evalSuite, 60_000);
   const [gcResult, setGcResult] = useState<GcReport | null>(null);
   const [runningGc, setRunningGc] = useState(false);
+  const [evalRuns, setEvalRuns] = useState<EvalRunSummary[]>([]);
+  const [runningEval, setRunningEval] = useState(false);
+  const [syncingErr, setSyncingErr] = useState(false);
+  const [errSyncMsg, setErrSyncMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.evalRuns().then(setEvalRuns).catch(() => {});
+  }, []);
+
+  const triggerEval = async () => {
+    setRunningEval(true);
+    try {
+      const summary = await api.runEvalSuite({ limit: 3 });
+      setEvalRuns((prev) => [summary, ...prev]);
+      toast("Eval run finished", `${summary.passed}/${summary.total} passed (${Math.round(summary.pass_rate * 100)}%)`);
+    } catch (err) {
+      toast("Eval run failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningEval(false);
+    }
+  };
+
+  const triggerErrorographySync = async () => {
+    setSyncingErr(true);
+    try {
+      const res = await api.syncErrorography();
+      const msg = `Pulled ${res.sync.pulled}, pushed ${res.sync.pushed} (${res.sync.remote ?? "no Commons remote configured"})`;
+      setErrSyncMsg(msg);
+      toast("Open Errorography synced", msg);
+    } catch (err) {
+      toast("Errorography sync failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncingErr(false);
+    }
+  };
 
   const triggerGc = async () => {
     setRunningGc(true);
@@ -498,9 +726,33 @@ export function OperationsSection() {
           <button type="button" className="small" disabled={runningGc} onClick={() => void triggerGc()}>
             {runningGc ? "Running GC…" : "Run retention GC"}
           </button>
+          <button
+            type="button"
+            className="ghost small"
+            disabled={runningEval}
+            onClick={() => void triggerEval()}
+            data-testid="run-eval-btn"
+          >
+            {runningEval ? "Running eval…" : "Run Eval Suite"}
+          </button>
+          <button
+            type="button"
+            className="ghost small"
+            disabled={syncingErr}
+            onClick={() => void triggerErrorographySync()}
+            data-testid="sync-errorography-btn"
+          >
+            {syncingErr ? "Syncing…" : "Sync Open Errorography"}
+          </button>
           <button type="button" className="ghost small" onClick={() => { void spend.reload(); void egress.reload(); void stratified.reload(); }}>
             Reload stats
           </button>
+          {errSyncMsg && <span className="muted small mono" data-testid="errorography-sync-msg">{errSyncMsg}</span>}
+          {evalRuns[0] && (
+            <span className="muted small mono" data-testid="eval-last-result">
+              Last eval: {evalRuns[0]?.passed}/{evalRuns[0]?.total} ({evalRuns[0]?.format})
+            </span>
+          )}
           {gcResult && (
             <span className="muted small mono">
               GC: removed {gcResult.removed_runs.length} runs, kept {gcResult.kept_runs}

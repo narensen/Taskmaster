@@ -1909,7 +1909,17 @@ impl Harness for NativeAgent {
             None => (Vec::new(), Vec::new()),
         };
         let mut tools = native_tool_schemas(task.read_only, code_mode);
-        tools.extend(mcp_schemas);
+        let mut seen_tools: std::collections::HashSet<String> = tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for schema in mcp_schemas {
+            if let Some(name) = schema.pointer("/function/name").and_then(Value::as_str)
+                && seen_tools.insert(name.to_string())
+            {
+                tools.push(schema);
+            }
+        }
 
         let now_nanos = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1971,7 +1981,17 @@ impl Harness for NativeAgent {
             None => (Vec::new(), Vec::new()),
         };
         let mut tools = native_tool_schemas(task.read_only, code_mode);
-        tools.extend(mcp_schemas);
+        let mut seen_tools: std::collections::HashSet<String> = tools
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        for schema in mcp_schemas {
+            if let Some(name) = schema.pointer("/function/name").and_then(Value::as_str)
+                && seen_tools.insert(name.to_string())
+            {
+                tools.push(schema);
+            }
+        }
 
         let _ = events
             .send(HarnessEvent::SessionStarted { session_id: session_id.to_string() })

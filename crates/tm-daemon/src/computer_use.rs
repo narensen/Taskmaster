@@ -114,7 +114,7 @@ pub struct ComputerCapabilities {
     pub install_hint: Option<String>,
 }
 
-fn has_bin(name: &str) -> bool {
+pub(crate) fn has_bin(name: &str) -> bool {
     tm_harness::sandbox::resolve_binary(name).is_ok()
 }
 
@@ -149,7 +149,16 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
 
     let display = vdisp
         .clone()
-        .or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| std::env::var("DISPLAY").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            if cfg!(target_os = "macos") {
+                Some("macOS".into())
+            } else if cfg!(target_os = "windows") {
+                Some("Windows".into())
+            } else {
+                None
+            }
+        });
     let wayland = if in_virtual {
         None
     } else {
@@ -164,8 +173,10 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         } else {
             None
         }
-    } else if cfg!(target_os = "macos") && has_bin("screencapture") {
+    } else if cfg!(target_os = "macos") {
         Some("screencapture".into())
+    } else if cfg!(target_os = "windows") {
+        Some("powershell-gdi".into())
     } else if wayland.is_some() && has_bin("grim") {
         Some("grim".into())
     } else if wayland.is_some() && has_bin("python3") && has_bin("gdbus") {
@@ -187,20 +198,32 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
 
     let pointer_backend = if in_virtual {
         if has_bin("xdotool") { Some("xdotool".into()) } else { None }
+    } else if cfg!(target_os = "macos") {
+        if has_bin("cliclick") {
+            Some("cliclick".into())
+        } else if has_bin("osascript") {
+            Some("osascript-jxa".into())
+        } else {
+            None
+        }
+    } else if cfg!(target_os = "windows") {
+        Some("powershell-user32".into())
     } else if wayland_portal_ready {
         Some("wayland-portal".into())
     } else if has_bin("xdotool") {
         Some("xdotool".into())
     } else if has_bin("ydotool") {
         Some("ydotool".into())
-    } else if cfg!(target_os = "macos") && has_bin("cliclick") {
-        Some("cliclick".into())
     } else {
         None
     };
 
     let keyboard_backend = if in_virtual {
         if has_bin("xdotool") { Some("xdotool".into()) } else { None }
+    } else if cfg!(target_os = "macos") && has_bin("osascript") {
+        Some("osascript".into())
+    } else if cfg!(target_os = "windows") {
+        Some("powershell-sendkeys".into())
     } else if wayland_portal_ready {
         Some("wayland-portal".into())
     } else if wayland.is_some() && has_bin("wtype") {
@@ -209,39 +232,43 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         Some("xdotool".into())
     } else if has_bin("ydotool") {
         Some("ydotool".into())
-    } else if cfg!(target_os = "macos") && has_bin("osascript") {
-        Some("osascript".into())
     } else {
         None
     };
 
-    let window_backend = if !in_virtual && wayland_portal_ready {
+    let window_backend = if cfg!(target_os = "macos") && has_bin("osascript") {
+        Some("osascript".into())
+    } else if cfg!(target_os = "windows") {
+        Some("powershell-user32".into())
+    } else if !in_virtual && wayland_portal_ready {
         Some("wayland-atspi".into())
     } else if has_bin("wmctrl") {
         Some("wmctrl".into())
     } else if has_bin("xdotool") {
         Some("xdotool".into())
-    } else if cfg!(target_os = "macos") && has_bin("osascript") {
-        Some("osascript".into())
     } else {
         None
     };
 
-    let clipboard_backend = if !in_virtual && wayland.is_some() && has_bin("wl-copy") && has_bin("wl-paste") {
+    let clipboard_backend = if cfg!(target_os = "macos") && has_bin("pbcopy") {
+        Some("pbcopy".into())
+    } else if cfg!(target_os = "windows") {
+        Some("powershell-clipboard".into())
+    } else if !in_virtual && wayland.is_some() && has_bin("wl-copy") && has_bin("wl-paste") {
         Some("wl-clipboard".into())
     } else if has_bin("xclip") {
         Some("xclip".into())
     } else if has_bin("xsel") {
         Some("xsel".into())
-    } else if cfg!(target_os = "macos") && has_bin("pbcopy") {
-        Some("pbcopy".into())
     } else {
         None
     };
 
     let install_hint = if screenshot_backend.is_none() || pointer_backend.is_none() {
         if cfg!(target_os = "macos") {
-            Some("brew install cliclick".into())
+            Some("Grant Screen Recording & Accessibility access in System Settings → Privacy & Security (optional: brew install cliclick)".into())
+        } else if cfg!(target_os = "windows") {
+            Some("Ensure Windows PowerShell (`powershell.exe`) is available on PATH".into())
         } else if !in_virtual && wayland.is_some() && display.is_none() {
             Some("sudo apt install grim ydotool wtype wl-clipboard".into())
         } else {
@@ -274,13 +301,13 @@ pub fn computer_use_env_enabled() -> bool {
 }
 
 /// Desktop tools for a bot that has the computer capability.
-/// Coding runs stay opt-in (`Settings.computer_use`, default false).
-/// A Computer bot keeps the screen and the keyboard until the person saves `computer_use: false`.
+/// Both coding runs AND bot chats stay opt-in (default `false`) until the person explicitly
+/// turns on Computer Access (`computer_use: true` or `TASKMASTER_COMPUTER_USE=1`).
 pub fn computer_bot_desktop_enabled(project: &std::path::Path) -> bool {
     if computer_use_env_enabled() {
         return true;
     }
-    crate::settings::computer_use_explicit(project).unwrap_or(true)
+    crate::settings::computer_use_explicit(project).unwrap_or(false)
 }
 
 const MAX_ACTS_PER_SESSION: usize = 40;
@@ -689,8 +716,12 @@ struct VisionWorker {
 static VISION_WORKER: OnceLock<Mutex<Option<VisionWorker>>> = OnceLock::new();
 
 const VISION_WORKER_SCRIPT: &str = r#"
-import base64, cairo, concurrent.futures, hashlib, io, json, os, re, subprocess, sys
-from PIL import Image, ImageOps, ImageStat
+import base64, concurrent.futures, hashlib, io, json, os, re, subprocess, sys
+try:
+    import cairo
+except Exception:
+    cairo = None
+from PIL import Image, ImageDraw, ImageOps, ImageStat
 
 last_hash = None
 last_words = []
@@ -724,61 +755,101 @@ def draw_grid_jpeg(im_rgb, region):
         sub = im_rgb.resize((out_w, out_h), Image.Resampling.BILINEAR) if out_w != sw else im_rgb
         ox, oy, span_w, span_h = 0, 0, sw, sh
 
-    bgra_buf = bytearray(sub.convert('RGBA').tobytes('raw', 'BGRA'))
-    surf = cairo.ImageSurface.create_for_data(bgra_buf, cairo.FORMAT_ARGB32, out_w, out_h, out_w * 4)
-    cr = cairo.Context(surf)
-    cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-    cr.set_font_size(10.0)
+    if cairo is not None:
+        bgra_buf = bytearray(sub.convert('RGBA').tobytes('raw', 'BGRA'))
+        surf = cairo.ImageSurface.create_for_data(bgra_buf, cairo.FORMAT_ARGB32, out_w, out_h, out_w * 4)
+        cr = cairo.Context(surf)
+        cr.select_font_face('Sans', cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(10.0)
 
-    def draw_tag(tx, ty, text):
-        ext = cr.text_extents(text)
-        pad = 2
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.72)
-        cr.rectangle(tx - 1, ty - ext.height - pad, ext.width + pad * 2, ext.height + pad * 2)
-        cr.fill()
-        cr.set_source_rgba(0.35, 0.92, 1.0, 0.96)
-        cr.move_to(tx + pad - 1, ty)
-        cr.show_text(text)
+        def draw_tag(tx, ty, text):
+            ext = cr.text_extents(text)
+            pad = 2
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.72)
+            cr.rectangle(tx - 1, ty - ext.height - pad, ext.width + pad * 2, ext.height + pad * 2)
+            cr.fill()
+            cr.set_source_rgba(0.35, 0.92, 1.0, 0.96)
+            cr.move_to(tx + pad - 1, ty)
+            cr.show_text(text)
 
-    n_step = 50 if region else 100
-    nx_start = int(((ox / float(sw)) * 1000.0) // n_step + 1) * n_step
-    nx_end = int(((ox + span_w) / float(sw)) * 1000.0)
-    for nx in range(nx_start, min(1000, nx_end + 1), n_step):
-        gx = (nx / 1000.0) * sw
-        lx = (gx - ox) * scale
-        if 0 <= lx <= out_w:
-            cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
-            cr.set_line_width(1.0)
-            cr.move_to(lx + 0.5, 0)
-            cr.line_to(lx + 0.5, out_h)
-            cr.stroke()
-            draw_tag(lx + 2, 13, str(nx))
+        n_step = 50 if region else 100
+        nx_start = int(((ox / float(sw)) * 1000.0) // n_step + 1) * n_step
+        nx_end = int(((ox + span_w) / float(sw)) * 1000.0)
+        for nx in range(nx_start, min(1000, nx_end + 1), n_step):
+            gx = (nx / 1000.0) * sw
+            lx = (gx - ox) * scale
+            if 0 <= lx <= out_w:
+                cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+                cr.set_line_width(1.0)
+                cr.move_to(lx + 0.5, 0)
+                cr.line_to(lx + 0.5, out_h)
+                cr.stroke()
+                draw_tag(lx + 2, 13, str(nx))
 
-    ny_start = int(((oy / float(sh)) * 1000.0) // n_step + 1) * n_step
-    ny_end = int(((oy + span_h) / float(sh)) * 1000.0)
-    for ny in range(ny_start, min(1000, ny_end + 1), n_step):
-        gy = (ny / 1000.0) * sh
-        ly = (gy - oy) * scale
-        if 0 <= ly <= out_h:
-            cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
-            cr.set_line_width(1.0)
-            cr.move_to(0, ly + 0.5)
-            cr.line_to(out_w, ly + 0.5)
-            cr.stroke()
-            draw_tag(3, ly + 4, str(ny))
+        ny_start = int(((oy / float(sh)) * 1000.0) // n_step + 1) * n_step
+        ny_end = int(((oy + span_h) / float(sh)) * 1000.0)
+        for ny in range(ny_start, min(1000, ny_end + 1), n_step):
+            gy = (ny / 1000.0) * sh
+            ly = (gy - oy) * scale
+            if 0 <= ly <= out_h:
+                cr.set_source_rgba(0.25, 0.85, 1.0, 0.24)
+                cr.set_line_width(1.0)
+                cr.move_to(0, ly + 0.5)
+                cr.line_to(out_w, ly + 0.5)
+                cr.stroke()
+                draw_tag(3, ly + 4, str(ny))
 
-    label_step = n_step * 2
-    lx_start = int(((ox / float(sw)) * 1000.0) // label_step + 1) * label_step
-    ly_start = int(((oy / float(sh)) * 1000.0) // label_step + 1) * label_step
-    for nx in range(lx_start, min(1000, nx_end + 1), label_step):
-        for ny in range(ly_start, min(1000, ny_end + 1), label_step):
-            lx = ((nx / 1000.0) * sw - ox) * scale
-            ly = ((ny / 1000.0) * sh - oy) * scale
-            if 16 <= lx <= out_w - 36 and 16 <= ly <= out_h - 14:
-                draw_tag(lx + 3, ly + 4, f"{nx},{ny}")
+        label_step = n_step * 2
+        lx_start = int(((ox / float(sw)) * 1000.0) // label_step + 1) * label_step
+        ly_start = int(((oy / float(sh)) * 1000.0) // label_step + 1) * label_step
+        for nx in range(lx_start, min(1000, nx_end + 1), label_step):
+            for ny in range(ly_start, min(1000, ny_end + 1), label_step):
+                lx = ((nx / 1000.0) * sw - ox) * scale
+                ly = ((ny / 1000.0) * sh - oy) * scale
+                if 16 <= lx <= out_w - 36 and 16 <= ly <= out_h - 14:
+                    draw_tag(lx + 3, ly + 4, f"{nx},{ny}")
 
-    surf.flush()
-    im_grid = Image.frombuffer('RGB', (out_w, out_h), surf.get_data(), 'raw', 'BGRX', surf.get_stride(), 1)
+        surf.flush()
+        im_grid = Image.frombuffer('RGB', (out_w, out_h), surf.get_data(), 'raw', 'BGRX', surf.get_stride(), 1)
+    else:
+        rgba = sub.convert('RGBA')
+        overlay = Image.new('RGBA', (out_w, out_h), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(overlay)
+
+        def draw_pil_tag(tx, ty, text):
+            bbox = dr.textbbox((tx, ty), text)
+            pad = 2
+            dr.rectangle((bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad), fill=(0, 0, 0, 184))
+            dr.text((tx, ty), text, fill=(89, 235, 255, 245))
+
+        n_step = 50 if region else 100
+        nx_start = int(((ox / float(sw)) * 1000.0) // n_step + 1) * n_step
+        nx_end = int(((ox + span_w) / float(sw)) * 1000.0)
+        for nx in range(nx_start, min(1000, nx_end + 1), n_step):
+            lx = int(round(((nx / 1000.0) * sw - ox) * scale))
+            if 0 <= lx <= out_w:
+                dr.line([(lx, 0), (lx, out_h)], fill=(64, 217, 255, 62), width=1)
+                draw_pil_tag(lx + 3, 2, str(nx))
+
+        ny_start = int(((oy / float(sh)) * 1000.0) // n_step + 1) * n_step
+        ny_end = int(((oy + span_h) / float(sh)) * 1000.0)
+        for ny in range(ny_start, min(1000, ny_end + 1), n_step):
+            ly = int(round(((ny / 1000.0) * sh - oy) * scale))
+            if 0 <= ly <= out_h:
+                dr.line([(0, ly), (out_w, ly)], fill=(64, 217, 255, 62), width=1)
+                draw_pil_tag(3, max(0, ly - 6), str(ny))
+
+        label_step = n_step * 2
+        lx_start = int(((ox / float(sw)) * 1000.0) // label_step + 1) * label_step
+        ly_start = int(((oy / float(sh)) * 1000.0) // label_step + 1) * label_step
+        for nx in range(lx_start, min(1000, nx_end + 1), label_step):
+            for ny in range(ly_start, min(1000, ny_end + 1), label_step):
+                lx = int(round(((nx / 1000.0) * sw - ox) * scale))
+                ly = int(round(((ny / 1000.0) * sh - oy) * scale))
+                if 16 <= lx <= out_w - 36 and 16 <= ly <= out_h - 14:
+                    draw_pil_tag(lx + 3, ly - 5, f"{nx},{ny}")
+
+        im_grid = Image.alpha_composite(rgba, overlay).convert('RGB')
     jpg_buf = io.BytesIO()
     im_grid.save(jpg_buf, format='JPEG', quality=65, optimize=True)
     jpg_raw = jpg_buf.getvalue()
@@ -1096,7 +1167,7 @@ fn vision_worker_call(raw_png: &[u8], mut req: Value) -> Option<Value> {
         while attempt < 2 {
             attempt += 1;
             if guard.is_none()
-                && let Ok(mut child) = Command::new("python3")
+                && let Ok(mut child) = Command::new(crate::computer_platform::find_python_executable())
                     .args(["-u", "-c", VISION_WORKER_SCRIPT])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -1340,18 +1411,22 @@ fn capture_screen_bytes(backend: &str) -> anyhow::Result<Vec<u8>> {
         for attempt in 0..2 {
             let path: PathBuf = unique_tmp_png("tm-screen");
             let path_str = path.display().to_string();
-            let status = match backend {
-                "screencapture" => macos_screencapture(&path_str),
-                "grim" => make_cmd("grim").arg(&path_str).status(),
-                "scrot" => make_cmd("scrot").args(["-o", &path_str]).status(),
-                "gnome-screenshot" => make_cmd("gnome-screenshot").args(["-f", &path_str]).status(),
-                "import" => make_cmd("import").args(["-window", "root", &path_str]).status(),
-                other => bail!("unsupported screenshot backend `{other}`"),
-            }
-            .with_context(|| format!("could not run `{backend}`"))?;
-            if !status.success() {
-                let _ = std::fs::remove_file(&path);
-                bail!("`{backend}` exited with {status}");
+            if backend == "powershell-gdi" {
+                crate::computer_platform::windows_capture_screenshot(&path)?;
+            } else {
+                let status = match backend {
+                    "screencapture" => macos_screencapture(&path_str),
+                    "grim" => make_cmd("grim").arg(&path_str).status(),
+                    "scrot" => make_cmd("scrot").args(["-o", &path_str]).status(),
+                    "gnome-screenshot" => make_cmd("gnome-screenshot").args(["-f", &path_str]).status(),
+                    "import" => make_cmd("import").args(["-window", "root", &path_str]).status(),
+                    other => bail!("unsupported screenshot backend `{other}`"),
+                }
+                .with_context(|| format!("could not run `{backend}`"))?;
+                if !status.success() {
+                    let _ = std::fs::remove_file(&path);
+                    bail!("`{backend}` exited with {status}");
+                }
             }
             let bytes = std::fs::read(&path).context("could not read captured screenshot")?;
             let _ = std::fs::remove_file(&path);
@@ -1687,7 +1762,7 @@ for h in hits:
 
 print(json.dumps(dedup))
 "#;
-    let mut child = Command::new("python3")
+    let mut child = Command::new(crate::computer_platform::find_python_executable())
         .args(["-c", SCRIPT, query])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2185,6 +2260,14 @@ fn smooth_move_xdotool(target_x: i64, target_y: i64) -> anyhow::Result<()> {
 }
 
 fn get_cursor_pos() -> anyhow::Result<String> {
+    if cfg!(target_os = "macos") {
+        let (x, y) = crate::computer_platform::macos_cursor_pos()?;
+        return Ok(format!("x:{x} y:{y}"));
+    }
+    if cfg!(target_os = "windows") {
+        let (x, y) = crate::computer_platform::windows_cursor_pos()?;
+        return Ok(format!("x:{x} y:{y}"));
+    }
     if crate::virtual_desktop::active_virtual_display().is_none()
         && crate::wayland_input::is_connected()
         && let Ok(pos) = crate::wayland_input::cursor_pos()
@@ -2197,7 +2280,7 @@ fn get_cursor_pos() -> anyhow::Result<String> {
             return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
         }
     }
-    bail!("cursor position unavailable (install xdotool)")
+    bail!("cursor position unavailable (install xdotool on Linux, or grant Accessibility on macOS)")
 }
 
 fn run_cmd_checked(program: &str, args: &[String]) -> anyhow::Result<String> {
@@ -2629,7 +2712,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("`app` is required for switch_app (e.g. 'chrome', 'cursor', 'firefox', 'files')")?;
-        let maximize = args.get("maximize").and_then(Value::as_bool).unwrap_or(true);
+        let maximize = args.get("maximize").and_then(Value::as_bool).unwrap_or(false);
         mark_capture_stale();
         if let Some(ref vdisp) = virtual_display {
             let terms = crate::virtual_desktop::virtual_window_terms(app);
@@ -2641,6 +2724,13 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 return Ok(format!("{} (focused window `{title}`)", launched.message));
             }
             return Ok(launched.message);
+        }
+        if cfg!(target_os = "macos") {
+            return crate::computer_platform::macos_focus_window(app);
+        }
+        if cfg!(target_os = "windows") {
+            return crate::computer_platform::windows_focus_window(app)
+                .or_else(|_| crate::computer_platform::windows_open_target(app));
         }
         if crate::wayland_input::is_wayland() {
             return crate::wayland_input::execute("switch_app", args);
@@ -2734,6 +2824,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let x = args.get("x").and_then(Value::as_i64).context("`x` is required")?;
             let y = args.get("y").and_then(Value::as_i64).context("`y` is required")?;
             validate_coords(x, y)?;
+            if cfg!(target_os = "macos") {
+                return crate::computer_platform::macos_mouse_action("move", x, y, 0, 0, 1, 0);
+            }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_mouse_action("move", x, y, 0, 0, 1, 0);
+            }
             if has_bin("xdotool") {
                 smooth_move_xdotool(x, y)?;
                 return Ok(format!("moved cursor to ({x}, {y})"));
@@ -2752,6 +2848,32 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             }
             let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
             let clicks = args.get("clicks").and_then(Value::as_u64).unwrap_or(1).clamp(1, 3);
+            if cfg!(target_os = "macos") {
+                let (cx, cy) = match (x, y) {
+                    (Some(cx), Some(cy)) => (cx, cy),
+                    _ => crate::computer_platform::macos_cursor_pos().unwrap_or((0, 0)),
+                };
+                let act = match button {
+                    "right" => "right_click",
+                    "middle" => "middle_click",
+                    _ if clicks >= 2 => "double_click",
+                    _ => "click",
+                };
+                return crate::computer_platform::macos_mouse_action(act, cx, cy, 0, 0, clicks as i64, 0);
+            }
+            if cfg!(target_os = "windows") {
+                let (cx, cy) = match (x, y) {
+                    (Some(cx), Some(cy)) => (cx, cy),
+                    _ => crate::computer_platform::windows_cursor_pos().unwrap_or((0, 0)),
+                };
+                let act = match button {
+                    "right" => "right_click",
+                    "middle" => "middle_click",
+                    _ if clicks >= 2 => "double_click",
+                    _ => "click",
+                };
+                return crate::computer_platform::windows_mouse_action(act, cx, cy, 0, 0, clicks as i64, 0);
+            }
             if has_bin("xdotool") {
                 if let (Some(cx), Some(cy)) = (x, y) {
                     smooth_move_xdotool(cx, cy)?;
@@ -2788,6 +2910,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let to_y = args.get("to_y").and_then(Value::as_i64).context("`to_y` is required")?;
             validate_coords(x, y)?;
             validate_coords(to_x, to_y)?;
+            if cfg!(target_os = "macos") {
+                return crate::computer_platform::macos_mouse_action("drag", x, y, to_x, to_y, 1, 0);
+            }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_mouse_action("drag", x, y, to_x, to_y, 1, 0);
+            }
             if has_bin("xdotool") {
                 run_cmd_checked(
                     "xdotool",
@@ -2817,6 +2945,24 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 .or_else(|| args.get("submit"))
                 .and_then(Value::as_bool)
                 == Some(true);
+            if cfg!(target_os = "macos") {
+                let msg = crate::computer_platform::macos_type_text(text)?;
+                if press_enter {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    crate::computer_platform::macos_press_key("Return")?;
+                    return Ok(format!("{msg} + pressed Enter"));
+                }
+                return Ok(msg);
+            }
+            if cfg!(target_os = "windows") {
+                let msg = crate::computer_platform::windows_type_text(text)?;
+                if press_enter {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    crate::computer_platform::windows_press_key("Return")?;
+                    return Ok(format!("{msg} + pressed Enter"));
+                }
+                return Ok(msg);
+            }
             let needs_paste = text.chars().count() > 16 || !text.is_ascii() || text.contains('\n');
             let mut pasted = false;
             let typed = if has_bin("xdotool") {
@@ -2861,6 +3007,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         "press" => {
             let raw_key = args.get("key").and_then(Value::as_str).context("`key` is required (e.g. Return, Escape, ctrl+s)")?;
             let key = validate_key_chord(raw_key)?;
+            if cfg!(target_os = "macos") {
+                return crate::computer_platform::macos_press_key(key);
+            }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_press_key(key);
+            }
             if has_bin("xdotool") {
                 let xkey = crate::virtual_desktop::normalize_xdotool_key(key);
                 run_cmd_checked("xdotool", &["key".into(), "--clearmodifiers".into(), xkey])?;
@@ -2872,6 +3024,20 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             let dy = args.get("delta_y").and_then(Value::as_i64).unwrap_or(3);
             let steps = dy.unsigned_abs().clamp(1, 20);
             let btn = if dy >= 0 { "5" } else { "4" };
+            if cfg!(target_os = "macos") {
+                let (cx, cy) = match (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64)) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => crate::computer_platform::macos_cursor_pos().unwrap_or((500, 500)),
+                };
+                return crate::computer_platform::macos_mouse_action("scroll", cx, cy, 0, 0, 1, dy);
+            }
+            if cfg!(target_os = "windows") {
+                let (cx, cy) = match (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64)) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => crate::computer_platform::windows_cursor_pos().unwrap_or((500, 500)),
+                };
+                return crate::computer_platform::windows_mouse_action("scroll", cx, cy, 0, 0, 1, dy);
+            }
             if has_bin("xdotool") {
                 let mut cmd = Vec::new();
                 if let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64)) {
@@ -2884,6 +3050,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             bail!("scroll requires xdotool")
         }
         "windows" => {
+            if cfg!(target_os = "macos") {
+                return crate::computer_platform::macos_list_windows();
+            }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_list_windows();
+            }
             if !in_virtual && crate::wayland_input::is_wayland() {
                 return crate::wayland_input::execute("windows", args);
             }
@@ -2897,6 +3069,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         }
         "focus_window" => {
             let title = args.get("title").and_then(Value::as_str).context("`title` is required")?;
+            if cfg!(target_os = "macos") {
+                return crate::computer_platform::macos_focus_window(title);
+            }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_focus_window(title);
+            }
             if !in_virtual && crate::wayland_input::is_wayland() {
                 return crate::wayland_input::execute("focus_window", args);
             }
@@ -2935,6 +3113,9 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             if let Some(ref vdisp) = virtual_display {
                 return crate::virtual_desktop::launch_browser_in_virtual(vdisp, Some(url));
             }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_open_target(url);
+            }
             let opener = if cfg!(target_os = "macos") {
                 "open"
             } else if has_bin("xdg-open") {
@@ -2964,7 +3145,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                         let target_app = if low.contains("firefox") { "firefox" } else { "chrome" };
                         let _ = crate::wayland_input::execute(
                             "switch_app",
-                            &json!({ "app": target_app, "maximize": true }),
+                            &json!({ "app": target_app, "maximize": false }),
                         );
                     }
                 }
@@ -2990,6 +3171,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             crate::virtual_desktop::launch_cdp_chrome_host(url)
         }
         "clipboard_read" => {
+            if cfg!(target_os = "macos") {
+                return crate::computer_platform::macos_clipboard_read();
+            }
+            if cfg!(target_os = "windows") {
+                return crate::computer_platform::windows_clipboard_read();
+            }
             if !in_virtual && has_bin("wl-paste") {
                 return run_cmd_checked("wl-paste", &["--no-newline".into()]).or_else(|_| {
                     run_cmd_checked("wl-paste", &["--no-newline".into(), "--type".into(), "text/plain".into()])
@@ -3001,10 +3188,18 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             if has_bin("xsel") {
                 return run_cmd_checked("xsel", &["--clipboard".into(), "--output".into()]);
             }
-            bail!("clipboard_read requires wl-paste, xclip, or xsel")
+            bail!("clipboard_read requires wl-paste, xclip, or xsel on Linux")
         }
         "clipboard_write" => {
             let text = args.get("text").and_then(Value::as_str).context("`text` is required")?;
+            if cfg!(target_os = "macos") {
+                crate::computer_platform::macos_clipboard_write(text)?;
+                return Ok(format!("copied {} chars to macOS clipboard", text.chars().count()));
+            }
+            if cfg!(target_os = "windows") {
+                crate::computer_platform::windows_clipboard_write(text)?;
+                return Ok(format!("copied {} chars to Windows clipboard", text.chars().count()));
+            }
             let (prog, prog_args): (&str, &[&str]) = if !in_virtual && has_bin("wl-copy") {
                 ("wl-copy", &[])
             } else if has_bin("xclip") {
@@ -3012,7 +3207,7 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
             } else if has_bin("xsel") {
                 ("xsel", &["--clipboard", "--input"])
             } else {
-                bail!("clipboard_write requires wl-copy, xclip, or xsel");
+                bail!("clipboard_write requires wl-copy, xclip, or xsel on Linux");
             };
             let mut child = make_cmd(prog)
                 .args(prog_args)
@@ -3169,7 +3364,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_bots_keep_the_desktop_until_the_person_pauses_it() {
+    fn computer_bots_require_explicit_opt_in_for_desktop_control() {
         if computer_use_env_enabled() {
             return;
         }
@@ -3177,7 +3372,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".taskmaster")).unwrap();
         std::fs::write(dir.join(".taskmaster/config.json"), "{}\n").unwrap();
-        assert!(computer_bot_desktop_enabled(&dir), "an unset flag still lets a computer bot drive the desktop");
+        assert!(!computer_bot_desktop_enabled(&dir), "an unset flag keeps bots off the desktop by default");
+        crate::settings::write_setting_at(
+            &dir.join(".taskmaster/config.json"),
+            "computer_use",
+            serde_json::json!(true),
+            false,
+        )
+        .unwrap();
+        assert!(computer_bot_desktop_enabled(&dir), "an explicit opt-in enables desktop control");
         crate::settings::write_setting_at(
             &dir.join(".taskmaster/config.json"),
             "computer_use",
@@ -3186,14 +3389,6 @@ mod tests {
         )
         .unwrap();
         assert!(!computer_bot_desktop_enabled(&dir), "an explicit pause stays off");
-        crate::settings::write_setting_at(
-            &dir.join(".taskmaster/config.json"),
-            "computer_use",
-            serde_json::json!(true),
-            false,
-        )
-        .unwrap();
-        assert!(computer_bot_desktop_enabled(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

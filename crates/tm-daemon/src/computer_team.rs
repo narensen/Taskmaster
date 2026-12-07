@@ -1378,6 +1378,7 @@ impl ComputerTeamManager {
                     })
                 });
             let default_cwd = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
                 .unwrap_or_else(|| project.clone());
@@ -1431,10 +1432,8 @@ impl ComputerTeamManager {
             project: project.clone(),
         });
 
-        // Server-side enforcement of bot.desktop_mode when the bot uses desktop/browser/meet.
-        if (bot.has_capability("computer") || bot.has_capability("browser") || bot.has_capability("meet"))
-            && history_ctx.trim().is_empty()
-        {
+        // Only enforce bot.desktop_mode when Computer Access is actually enabled for this session.
+        if computer_desktop_enabled && history_ctx.trim().is_empty() {
             if bot.desktop_mode == "virtual" && crate::virtual_desktop::active_virtual_display().is_none() {
                 let _ = tokio::task::spawn_blocking(|| {
                     crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Virtual)
@@ -1785,21 +1784,9 @@ impl ComputerTeamManager {
 
         let turn_timeout = comp_settings.timeout_secs;
         let turn_stall = comp_settings.stall_secs;
+        // Keep the Host overlay lazy: it starts inside `spawn_agent_event_collector` only when
+        // an actual Host desktop GUI tool runs (never eagerly on ordinary chat turns).
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
-        if allow_host_overlay {
-            let mgr_cb = Arc::clone(self);
-            let id_cb = session_id.to_string();
-            crate::desktop_overlay::start(move |ev| match ev {
-                "stop" => {
-                    mgr_cb.cancel(&id_cb);
-                }
-                "done" => {
-                    mgr_cb.resume_handoff(&id_cb, Some("Completed by user".into()));
-                }
-                _ => {}
-            });
-            crate::desktop_overlay::set_next_act("Live", "Starting");
-        }
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
         let custom_mcp_prefixes: Vec<String> = user_mcp_servers

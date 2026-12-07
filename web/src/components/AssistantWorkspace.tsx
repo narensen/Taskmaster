@@ -73,7 +73,7 @@ import { ComputerSettingsPanel } from "./ComputerSettingsPanel";
 import { DocPreviewCard } from "./DocPreviewCard";
 import { MuseCanvasPanel } from "./MuseCanvasPanel";
 import { UserMemoryPanel } from "./UserMemoryPanel";
-import { isDesktop, toggleOrbWindow, windowControls } from "../desktop";
+import { isDesktop, toggleOrbWindow } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
@@ -245,7 +245,7 @@ export function AssistantWorkspace({
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenSessionRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const autoMinimizedSessionRef = useRef<string | null>(null);
+  const turnsCacheRef = useRef<Map<string, ComputerSession[]>>(new Map());
   const initialLoaded = useRef(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -274,6 +274,10 @@ export function AssistantWorkspace({
           const p = installedProviders.find((x) => x.id === nextBot.harness);
           setSelectedModel(offeredModel(p, nextBot.model));
         }
+      }
+      const cached = turnsCacheRef.current.get(initialBotId);
+      if (cached) {
+        setTurns(cached);
       }
       void openBotChat(initialBotId, sessions);
     }
@@ -383,9 +387,15 @@ export function AssistantWorkspace({
     activeBot?.model,
   ]);
 
-  // Every bot has full access to desktop, browser, meetings, docs, memory, routines, code, and MCP tools.
-  const activeBotHasComputer = true;
-  const activeBotHasBrowserOrMeet = true;
+  // Respect each bot's actual capabilities; never force Computer Access on non-computer bots.
+  const activeBotHasComputer =
+    mode === "computer" || !activeBot || activeBot.capabilities.includes("computer");
+  const activeBotHasBrowserOrMeet =
+    mode === "computer" ||
+    !activeBot ||
+    activeBot.capabilities.includes("browser") ||
+    activeBot.capabilities.includes("meet");
+  const showDesktopChrome = mode === "computer" || (desktopOn && activeBotHasComputer);
 
   const loadBots = () => {
     void api.bots().then((res) => {
@@ -650,29 +660,10 @@ export function AssistantWorkspace({
   }, [isVirtual, drawerOpen, drawerTab, fullscreen, liveFeed, desktopOn, inSandbox]);
 
   useEffect(() => {
-    if (!isDesktop()) return;
-    if (
-      activeSession?.status === "running" &&
-      !isVirtual &&
-      activeBotHasComputer &&
-      desktopOn
-    ) {
-      if (autoMinimizedSessionRef.current !== activeSession.id) {
-        autoMinimizedSessionRef.current = activeSession.id;
-        void windowControls.minimize();
-      }
-      return;
+    if (visibleTurns.length > 0) {
+      turnsCacheRef.current.set(currentBotId, visibleTurns);
     }
-    if (
-      autoMinimizedSessionRef.current &&
-      (!activeSession ||
-        (activeSession.id === autoMinimizedSessionRef.current &&
-          activeSession.status !== "running"))
-    ) {
-      autoMinimizedSessionRef.current = null;
-      void windowControls.restore();
-    }
-  }, [activeSession?.id, activeSession?.status, isVirtual, activeBotHasComputer, desktopOn]);
+  }, [currentBotId, visibleTurns]);
 
   const latestStepCount = activeSession?.steps?.length ?? 0;
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
@@ -939,15 +930,9 @@ export function AssistantWorkspace({
           ? (parentOverride ?? undefined)
           : (activeSession?.id ?? existingThread?.latestId);
       const attachmentIds = attachedDocs.map((d) => d.id);
-      const targetMode =
-        !parentId &&
-        activeBotHasComputer &&
-        activeBot?.desktop_mode &&
-        (activeBot.desktop_mode === "virtual" || activeBot.desktop_mode === "host")
-          ? activeBot.desktop_mode
-          : (caps?.mode ?? "host");
       if (
         !parentId &&
+        desktopOn &&
         activeBotHasComputer &&
         activeBot?.desktop_mode &&
         (activeBot.desktop_mode === "virtual" || activeBot.desktop_mode === "host") &&
@@ -956,34 +941,18 @@ export function AssistantWorkspace({
         const updated = await api.setComputerMode(activeBot.desktop_mode);
         setCaps(updated);
       }
-      let minimizedForHost = false;
-      if (isDesktop() && desktopOn && activeBotHasComputer && targetMode !== "virtual") {
-        minimizedForHost = true;
-        await windowControls.minimizeAsync();
-        await new Promise((r) => window.setTimeout(r, 120));
-      }
-      try {
-        const started = await api.startComputerSession({
-          task: prompt,
-          bot_id: currentBotId,
-          harness,
-          model,
-          parent_session_id: parentId,
-          attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
-        });
-        if (minimizedForHost) {
-          autoMinimizedSessionRef.current = started.id;
-        }
-        setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
-        setDraft("");
-        setAttachedDocs([]);
-        loadSessions();
-      } catch (startErr) {
-        if (minimizedForHost) {
-          void windowControls.restore();
-        }
-        throw startErr;
-      }
+      const started = await api.startComputerSession({
+        task: prompt,
+        bot_id: currentBotId,
+        harness,
+        model,
+        parent_session_id: parentId,
+        attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
+      });
+      setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
+      setDraft("");
+      setAttachedDocs([]);
+      loadSessions();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1256,22 +1225,13 @@ export function AssistantWorkspace({
     setResuming(true);
     setError(null);
     try {
-      let minimizedForHost = false;
-      if (isDesktop() && desktopOn && activeBotHasComputer && !isVirtual) {
-        minimizedForHost = true;
-        await windowControls.minimizeAsync();
-        await new Promise((r) => window.setTimeout(r, 120));
-      }
       const next = await api.resumeComputerSession(
         activeSession.id,
         noteText || undefined,
       );
-      if (minimizedForHost) {
-        autoMinimizedSessionRef.current = next.id;
-      }
       setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
       if (replyOverride === undefined) setHandoffNote("");
-      toast("Reply sent to Computer");
+      toast(`Reply sent to ${mode === "bots" ? (activeBot?.name || "bot") : "Computer"}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1484,7 +1444,7 @@ export function AssistantWorkspace({
           >
             <PictureInPicture2 size={14} />
           </button>
-          {activeBotHasComputer && (
+          {showDesktopChrome && (
             <button
               type="button"
               className="comp-icon-btn"
@@ -1611,46 +1571,50 @@ export function AssistantWorkspace({
           </div>
 
           <div className="comp-head-right row gap">
-            <div className="comp-enable-switch" title="Enable or pause desktop control">
+            <div className="comp-enable-switch" title="Opt-in desktop & screen control for this workspace" data-testid="bot-computer-toggle">
               <Switch
                 on={Boolean(desktopOn)}
                 disabled={toggling || !caps}
                 label={desktopOn ? "Disable computer control" : "Enable computer control"}
                 onChange={(next) => void toggle(next)}
               />
-              <span className="comp-enable-state small">{desktopOn ? "On" : "Off"}</span>
+              <span className="comp-enable-state small">
+                {mode === "bots" ? (desktopOn ? "Computer On" : "Computer Off") : (desktopOn ? "On" : "Off")}
+              </span>
             </div>
 
-            <div className="comp-mode-seg" role="group" aria-label="Desktop mode">
-              <button
-                type="button"
-                className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
-                disabled={switchingMode}
-                onClick={() => void switchMode("virtual")}
-                title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
-              >
-                <Monitor size={12} aria-hidden />
-                <span>
-                  {switchingMode && !isVirtual
-                    ? "Booting…"
-                    : isVirtual
-                      ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
-                      : "Virtual"}
-                </span>
-              </button>
-              <button
-                type="button"
-                className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
-                disabled={switchingMode}
-                onClick={() => void switchMode("host")}
-                title="Control your real laptop desktop directly"
-              >
-                <Laptop size={12} aria-hidden />
-                <span>My Screen</span>
-              </button>
-            </div>
+            {showDesktopChrome && (
+              <div className="comp-mode-seg" role="group" aria-label="Desktop mode">
+                <button
+                  type="button"
+                  className={`comp-mode-btn ${isVirtual ? "is-on" : ""}`}
+                  disabled={switchingMode}
+                  onClick={() => void switchMode("virtual")}
+                  title="Run inside an isolated virtual 1920×1080 desktop so your real laptop mouse & windows stay untouched"
+                >
+                  <Monitor size={12} aria-hidden />
+                  <span>
+                    {switchingMode && !isVirtual
+                      ? "Booting…"
+                      : isVirtual
+                        ? `Virtual ${caps?.virtual_desktop?.display ?? ""}`
+                        : "Virtual"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`comp-mode-btn ${!isVirtual ? "is-on" : ""}`}
+                  disabled={switchingMode}
+                  onClick={() => void switchMode("host")}
+                  title="Control your real desktop directly"
+                >
+                  <Laptop size={12} aria-hidden />
+                  <span>My Screen</span>
+                </button>
+              </div>
+            )}
 
-            {isVirtual && activeBotHasBrowserOrMeet && (
+            {showDesktopChrome && isVirtual && activeBotHasBrowserOrMeet && (
               <button
                 type="button"
                 className="comp-head-pill"
@@ -1664,7 +1628,7 @@ export function AssistantWorkspace({
               </button>
             )}
 
-            {caps?.wayland && (
+            {showDesktopChrome && caps?.wayland && (
               <button
                 type="button"
                 className={`comp-head-pill ${caps.wayland_remote_connected ? "is-ready" : ""}`}

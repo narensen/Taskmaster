@@ -226,15 +226,19 @@ async fn handle(State(state): State<Arc<McpState>>, headers: HeaderMap, body: St
 }
 
 fn apply_tool_policy(tools: &mut Vec<Value>, policy: &ToolPolicy) {
+    let mut seen = std::collections::HashSet::new();
     tools.retain(|tool| {
         let name = tool["name"].as_str().unwrap_or("");
+        if name.is_empty() {
+            return false;
+        }
         if !policy.dictionary && matches!(name, "cite" | "index" | "search") {
             return false;
         }
         if policy.hidden_tools.iter().any(|h| h == name) {
             return false;
         }
-        true
+        seen.insert(name.to_string())
     });
 }
 
@@ -613,5 +617,33 @@ mod tests {
         assert_eq!(strip_dict_prefix("mcp__taskmaster__computer_act"), "computer_act");
         assert_eq!(strip_dict_prefix("run_code"), "run_code");
         assert_eq!(strip_dict_prefix("other__tool"), "other__tool");
+    }
+
+    #[tokio::test]
+    async fn tools_list_deduplicates_duplicate_tool_names() {
+        struct DupTools;
+        #[async_trait::async_trait]
+        impl Extension for DupTools {
+            fn tools(&self, _grant: &Grant) -> Vec<Value> {
+                vec![
+                    json!({ "name": "browser_click", "description": "first", "inputSchema": { "type": "object" } }),
+                    json!({ "name": "browser_click", "description": "duplicate", "inputSchema": { "type": "object" } }),
+                    json!({ "name": "cite", "description": "shadow builtin", "inputSchema": { "type": "object" } }),
+                ]
+            }
+            async fn call(&self, _grant: &Grant, _name: &str, _args: &Value) -> Option<Value> {
+                None
+            }
+        }
+        let (state, app) = setup();
+        state.extend(Arc::new(DupTools));
+        let (status, listed) = rpc(&app, Some("tok-a"), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+        assert_eq!(status, StatusCode::OK);
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        let click_count = names.iter().filter(|&&n| n == "browser_click").count();
+        let cite_count = names.iter().filter(|&&n| n == "cite").count();
+        assert_eq!(click_count, 1, "duplicate browser_click must be deduplicated: {names:?}");
+        assert_eq!(cite_count, 1, "duplicate cite must be deduplicated: {names:?}");
     }
 }

@@ -1189,14 +1189,20 @@ impl Harness for OpenRouter {
             Some(dict) => discover_mcp_tools(dict).await,
             None => Vec::new(),
         };
-        let mcp_tool_names: Vec<String> = mcp_tools
-            .iter()
-            .filter_map(|t| t.pointer("/function/name").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        let mut tools = mcp_tools;
+        let mut seen_tools = std::collections::HashSet::new();
+        let mut tools = Vec::new();
+        for t in mcp_tools {
+            if let Some(name) = t.pointer("/function/name").and_then(Value::as_str)
+                && seen_tools.insert(name.to_string())
+            {
+                tools.push(t);
+            }
+        }
+        let mcp_tool_names: Vec<String> = seen_tools.iter().cloned().collect();
         for builtin in builtin_file_tools(task.read_only) {
-            let name = builtin.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
-            if !mcp_tool_names.iter().any(|n| n == name) {
+            if let Some(name) = builtin.pointer("/function/name").and_then(Value::as_str)
+                && seen_tools.insert(name.to_string())
+            {
                 tools.push(builtin);
             }
         }

@@ -717,6 +717,9 @@ pub fn dodge_point_if_needed(x: i64, y: i64, src_w: u32, src_h: u32) -> bool {
 }
 
 fn has_display() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
     std::env::var("DISPLAY").ok().is_some_and(|v| !v.trim().is_empty())
         || std::env::var("WAYLAND_DISPLAY").ok().is_some_and(|v| !v.trim().is_empty())
 }

@@ -2318,7 +2318,19 @@ pub struct Extensions(pub Vec<Arc<dyn Extension>>);
 #[async_trait::async_trait]
 impl Extension for Extensions {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        self.0.iter().flat_map(|e| e.tools(grant)).collect()
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for ext in &self.0 {
+            for tool in ext.tools(grant) {
+                let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                if seen.insert(name.to_string()) {
+                    out.push(tool);
+                }
+            }
+        }
+        out
     }
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {

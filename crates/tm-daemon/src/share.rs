@@ -95,6 +95,7 @@ pub fn create_portal(
     list.push(portal.clone());
     save_portals(project, &list)?;
 
+    let _ = owner_auth.ensure_persisted();
     let payload = format!("{id}.{expires_at_unix}");
     let sig = owner_auth.sign_blob("tm-portal-v1", payload.as_bytes());
     let token = format!("v1.{payload}.{sig}");
@@ -215,6 +216,7 @@ pub fn create_share(
     let policy = Policy::load(project);
     redact_json(&mut bundle, &policy.redact_patterns);
 
+    let _ = owner_auth.ensure_persisted();
     let payload = format!("{id}:{run_id}:{expires_at_unix}");
     let signature = owner_auth.sign_blob("tm-share-v1", payload.as_bytes());
     let meta = ShareMeta {

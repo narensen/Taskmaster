@@ -1998,17 +1998,15 @@ fn resolve_upload_paths(raw: &[String]) -> anyhow::Result<Vec<String>> {
     if raw.is_empty() {
         bail!("browser_upload requires `paths` (non-empty array of local file paths)");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::computer_platform::home_dir();
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw.iter().take(12) {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let expanded = if let Some(rest) = trimmed.strip_prefix("~/")
-            && let Some(ref h) = home
-        {
-            h.join(rest)
+        let expanded = if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+            home.join(rest)
         } else {
             PathBuf::from(trimmed)
         };
@@ -2029,30 +2027,18 @@ fn resolve_upload_paths(raw: &[String]) -> anyhow::Result<Vec<String>> {
 }
 
 fn is_sensitive_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    let lower = s.to_ascii_lowercase();
-    let file = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    lower.contains("/.ssh/")
-        || lower.contains("/.gnupg/")
-        || lower.contains("/.aws/")
-        || lower.contains("/.kube/")
-        || lower.ends_with("/.taskmaster/hosts.json")
-        || lower.ends_with("/.taskmaster/supabase.json")
-        || file == ".env"
-        || file.starts_with(".env.")
+    if crate::computer_platform::is_sensitive_path(path) {
+        return true;
+    }
+    let lower = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    lower.ends_with("/.taskmaster/supabase.json")
 }
 
 fn resolve_download_dir(raw: Option<&str>) -> anyhow::Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let home = crate::computer_platform::home_dir();
     let path = match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
-            if let Some(rest) = s.strip_prefix("~/") {
+            if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
                 home.join(rest)
             } else {
                 PathBuf::from(s)
@@ -2271,12 +2257,16 @@ impl Extension for BrowserCdpTools {
             if !matches!(role, crate::web_access::WebRole::Planner | crate::web_access::WebRole::Worker) {
                 return Vec::new();
             }
-            if !crate::virtual_desktop::status().available && !is_cdp_reachable(self.port) {
+            if !crate::virtual_desktop::status().available
+                && !is_cdp_reachable(self.port)
+                && crate::computer_platform::find_chrome_binary().is_none()
+            {
                 return Vec::new();
             }
         } else if crate::virtual_desktop::active_virtual_display().is_none() && !is_cdp_reachable(self.port) {
             return Vec::new();
         }
+        let click_name = if self.coding_run_enabled { "browser_cdp_click" } else { "browser_click" };
         vec![
             json!({
                 "name": "browser_dom",
@@ -2291,7 +2281,7 @@ impl Extension for BrowserCdpTools {
                 }
             }),
             json!({
-                "name": "browser_click",
+                "name": click_name,
                 "description": "Click an exact element in Chrome via CDP (~15ms, zero OCR misses, works across open shadow roots and same-origin iframes). Target by `idx` from `browser_dom`, CSS `selector`, or visible `text`. Set `dom_after: true` to return updated DOM in the same call.",
                 "inputSchema": {
                     "type": "object",
@@ -2454,7 +2444,7 @@ impl Extension for BrowserCdpTools {
         let stripped = tm_dictionary::strip_dict_prefix(name);
         let res = match stripped {
             "browser_dom" => self.handle_dom(args).await,
-            "browser_click" => self.handle_click(args).await,
+            "browser_click" | "browser_cdp_click" => self.handle_click(args).await,
             "browser_fill" => self.handle_fill(args).await,
             "browser_batch" => self.handle_batch(args).await,
             "browser_eval" => self.handle_eval(args).await,
@@ -2574,5 +2564,19 @@ mod tests {
         assert!(!loc_js.contains("__COLLECT_ROOTS__"));
 
         assert_eq!(parse_cdp_key_combo("Ctrl+Shift+a").unwrap(), (10, "a".into()));
+    }
+
+    #[test]
+    fn coding_run_cdp_avoids_browser_click_name_collision() {
+        let tools = BrowserCdpTools::for_coding_run(true);
+        let worker = Grant { run: "r".into(), page: "main".into(), unit: String::new() };
+        let listed = tools.tools(&worker);
+        let names: Vec<&str> = listed.iter().filter_map(|t| t["name"].as_str()).collect();
+        if !names.is_empty() {
+            assert!(!names.contains(&"browser_click"), "coding run CDP must not emit duplicate browser_click: {names:?}");
+            assert!(names.contains(&"browser_cdp_click"), "coding run CDP should emit browser_cdp_click: {names:?}");
+            let uniq: std::collections::HashSet<&str> = names.iter().copied().collect();
+            assert_eq!(uniq.len(), names.len(), "CDP tool list must contain unique names");
+        }
     }
 }

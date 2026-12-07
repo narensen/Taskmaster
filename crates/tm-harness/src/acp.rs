@@ -1785,8 +1785,17 @@ fn permission_request(tool_call: &Value) -> PermissionRequest {
 pub fn is_browser_tool(name: &str) -> bool {
     [
         "browser_open",
+        "browser_snapshot",
         "browser_click",
+        "browser_cdp_click",
+        "browser_hover",
         "browser_type",
+        "browser_press",
+        "browser_scroll",
+        "browser_wait_for",
+        "browser_evaluate",
+        "browser_viewport",
+        "browser_appearance",
         "browser_screenshot",
         "browser_console",
         "browser_audit",
@@ -1798,6 +1807,7 @@ pub fn is_browser_tool(name: &str) -> bool {
         "browser_upload",
         "browser_download",
         "browser_extract",
+        "browser_record",
     ]
     .iter()
     .any(|tool| name.ends_with(tool))

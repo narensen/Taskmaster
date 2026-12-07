@@ -29,6 +29,7 @@ pub mod checkpoints;
 pub mod commons;
 pub mod computer_access;
 pub mod computer_logs;
+pub mod computer_platform;
 pub mod computer_team;
 pub mod computer_use;
 pub mod desktop_overlay;

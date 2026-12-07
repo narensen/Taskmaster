@@ -145,9 +145,9 @@ pub struct OwnerAuth {
 }
 
 impl OwnerAuth {
-    /// Load or initialize owner auth & signing state inside `dir` (typically `<project>/.taskmaster`).
+    /// Load owner auth & signing state inside `dir`. Never creates files on disk until
+    /// credentials, sessions, or `public_url` are written so clean git repos stay clean.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let auth_path = dir.join("owner_auth.json");
         let state = if auth_path.is_file() {
             let text = std::fs::read_to_string(&auth_path)
@@ -160,7 +160,7 @@ impl OwnerAuth {
             }
             parsed
         } else {
-            let fresh = StoredOwnerAuth {
+            StoredOwnerAuth {
                 signing_secret_b64: URL_SAFE_NO_PAD.encode(random_bytes(32)?),
                 username: None,
                 salt_b64: None,
@@ -169,9 +169,7 @@ impl OwnerAuth {
                 public_url: None,
                 created_at: None,
                 updated_at: None,
-            };
-            write_private_json(&auth_path, &fresh)?;
-            fresh
+            }
         };
 
         let sessions_path = dir.join("sessions.json");
@@ -205,6 +203,17 @@ impl OwnerAuth {
         URL_SAFE_NO_PAD
             .decode(&state.signing_secret_b64)
             .unwrap_or_else(|_| state.signing_secret_b64.as_bytes().to_vec())
+    }
+
+    /// Ensure the signing key is persisted to `owner_auth.json` (called when creating
+    /// long-lived signed preview portals or trajectory share links).
+    pub fn ensure_persisted(&self) -> anyhow::Result<()> {
+        let path = self.auth_path();
+        if !path.is_file() {
+            let state = self.state.lock().unwrap();
+            write_private_json(&path, &*state)?;
+        }
+        Ok(())
     }
 
     /// Domain-separated HMAC-SHA256 signature (base64url, no padding).

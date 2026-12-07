@@ -709,6 +709,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/skills/{name}/update", post(skills::update))
         .route("/api/skills/{name}/remove", post(skills::remove))
         .route("/api/skills/{name}/import", post(skills::import))
+        .route("/api/skills/import-all", post(skills::import_all))
         .route("/api/plugins", get(skills::list_plugins))
         .route("/api/plugins/import", post(skills::import_plugin))
         .route("/api/gh", get(desk::gh_status))
@@ -2955,7 +2956,7 @@ async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
             live.usage.record_signed_in_fallback(
                 &st.id,
                 st.account,
-                "Signed in · usage updates live as runs execute".into(),
+                "Signed in · live turns tracked locally".into(),
             );
         }
     }

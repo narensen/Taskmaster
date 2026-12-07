@@ -1629,29 +1629,38 @@ export interface ProviderUsageEntry {
   warning: boolean;
 }
 
+export interface UsageProviderActivity {
+  provider: string;
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  tokens: number;
+  cost_usd: number;
+  turns: number;
+  top_model?: string | null;
+  last_used_at?: string | null;
+}
+
+export interface UsageWindowActivity {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  tokens: number;
+  cost_usd: number;
+  turns?: number;
+  coding_runs: number;
+  computer_sessions: number;
+  providers: UsageProviderActivity[];
+}
+
 export interface ProviderUsageSnapshot {
   usage: ProviderUsageEntry[];
   oauth_polling: boolean;
   warning_threshold_pct: number;
-  activity?: {
-    input: number;
-    output: number;
-    cache_read: number;
-    cache_write: number;
-    tokens: number;
-    cost_usd: number;
-    coding_runs: number;
-    computer_sessions: number;
-    providers: {
-      provider: string;
-      input: number;
-      output: number;
-      cache_read: number;
-      cache_write: number;
-      tokens: number;
-      cost_usd: number;
-      turns: number;
-    }[];
+  activity?: UsageWindowActivity & {
+    windows?: Partial<Record<"5h" | "24h" | "7d" | "all", UsageWindowActivity>>;
   };
 }
 
@@ -2288,6 +2297,7 @@ export const api = {
   updateSkill: (name: string) => call<Skill>("POST", `/api/skills/${enc(name)}/update`, {}),
   removeSkill: (name: string) => call<{ removed: string }>("POST", `/api/skills/${enc(name)}/remove`, {}),
   importSkill: (name: string) => call<Skill>("POST", `/api/skills/${enc(name)}/import`, {}),
+  importAllSkills: () => call<{ imported: string[]; count: number }>("POST", "/api/skills/import-all", {}),
   gh: () => call<GhStatus>("GET", "/api/gh"),
   ghPr: (n: number) => call<{ number: number; title: string; url: string; state: string }>("GET", `/api/gh/pr/${n}`),
   hosts: () => call<{ hosts: HostConnection[] }>("GET", "/api/hosts").then((r) => r.hosts),

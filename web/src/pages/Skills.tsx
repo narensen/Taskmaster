@@ -149,6 +149,9 @@ const SkillsSearchForm = memo(function SkillsSearchForm({ initial, onSearch }: {
 
 export function Skills() {
   const [searched, setSearched] = useState(() => (new URLSearchParams(window.location.search).get("q") ?? "").trim());
+  const [scope, setScope] = useState<"all" | "store" | "home" | "project">("all");
+  const [localFilter, setLocalFilter] = useState("");
+  const [importingAll, setImportingAll] = useState(false);
   const [visibleHits, setVisibleHits] = useState(HITS_PAGE_SIZE);
   const list = useLoad(() => api.skills(), []);
   const updates = useLoad(() => api.skillUpdates().catch(() => ({}) as Record<string, string>), []);
@@ -171,11 +174,48 @@ export function Skills() {
     void reloadUpdates();
   }, [reloadList, reloadUpdates]);
 
-  const stored = useMemo(() => (list.data ?? []).filter((s) => s.place === "store"), [list.data]);
-  const found = useMemo(() => (list.data ?? []).filter((s) => s.place !== "store"), [list.data]);
+  const allSkills = list.data ?? [];
+  const filterQ = localFilter.trim().toLowerCase();
+  const matchesFilter = useCallback(
+    (s: Skill) =>
+      !filterQ ||
+      s.name.toLowerCase().includes(filterQ) ||
+      s.description.toLowerCase().includes(filterQ) ||
+      s.path.toLowerCase().includes(filterQ),
+    [filterQ],
+  );
+  const storedAll = useMemo(() => allSkills.filter((s) => s.place === "store"), [allSkills]);
+  const homeAll = useMemo(() => allSkills.filter((s) => s.place === "home"), [allSkills]);
+  const projectAll = useMemo(() => allSkills.filter((s) => s.place === "project"), [allSkills]);
+  const stored = useMemo(() => storedAll.filter(matchesFilter), [storedAll, matchesFilter]);
+  const found = useMemo(
+    () =>
+      allSkills
+        .filter((s) => s.place !== "store" && (scope === "all" || scope === s.place))
+        .filter(matchesFilter),
+    [allSkills, scope, matchesFilter],
+  );
+  const unimportedCount = homeAll.length + projectAll.length;
   const pending = useMemo(() => Object.keys(updates.data ?? {}).length, [updates.data]);
   const shownHits = useMemo(() => (hits.data ?? []).slice(0, visibleHits), [hits.data, visibleHits]);
   const totalHits = hits.data?.length ?? 0;
+
+  const makeAllUniversal = async () => {
+    setImportingAll(true);
+    try {
+      const res = await api.importAllSkills();
+      forgetSkills();
+      toast(
+        res.count > 0 ? `Made ${res.count} skill${res.count === 1 ? "" : "s"} universal` : "All skills are already universal",
+        res.count > 0 ? "Available to every harness and bot across all projects." : undefined,
+      );
+      changed();
+    } catch (err) {
+      toast("Could not import all skills", why(err));
+    } finally {
+      setImportingAll(false);
+    }
+  };
 
   return (
     <div className="page">
@@ -193,6 +233,69 @@ export function Skills() {
       </header>
 
       <SkillsSearchForm initial={searched} onSearch={handleSearch} />
+
+      <div className="skills-scope-bar">
+        <div className="skills-scope-tabs" role="tablist" aria-label="Skill scope filter">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "all"}
+            className={`skills-scope-tab ${scope === "all" ? "is-on" : ""}`}
+            onClick={() => setScope("all")}
+          >
+            All <span className="mono">{allSkills.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "store"}
+            className={`skills-scope-tab ${scope === "store" ? "is-on" : ""}`}
+            onClick={() => setScope("store")}
+          >
+            Universal <span className="mono">{storedAll.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "home"}
+            className={`skills-scope-tab ${scope === "home" ? "is-on" : ""}`}
+            onClick={() => setScope("home")}
+          >
+            Machine <span className="mono">{homeAll.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={scope === "project"}
+            className={`skills-scope-tab ${scope === "project" ? "is-on" : ""}`}
+            onClick={() => setScope("project")}
+          >
+            Project <span className="mono">{projectAll.length}</span>
+          </button>
+        </div>
+        <div className="skills-scope-right">
+          <input
+            type="search"
+            className="skills-local-filter"
+            value={localFilter}
+            onChange={(e) => setLocalFilter(e.target.value)}
+            placeholder="Filter your skills…"
+            aria-label="Filter installed and local skills"
+          />
+          {unimportedCount > 0 && (
+            <button
+              type="button"
+              className="small"
+              disabled={importingAll}
+              onClick={() => void makeAllUniversal()}
+              title="Copy every skill found on this machine into the shared universal store so all harnesses and bots can use it"
+            >
+              <FolderInput size={13} aria-hidden />
+              <span>{importingAll ? "Making universal…" : `Make all universal (${unimportedCount})`}</span>
+            </button>
+          )}
+        </div>
+      </div>
 
       {searched.length >= 2 && (
         <section aria-labelledby="hits-h" className="skills-section">
@@ -222,16 +325,19 @@ export function Skills() {
         </section>
       )}
 
+      {(scope === "all" || scope === "store") && (
       <section aria-labelledby="store-h" className="skills-section">
         <h2 id="store-h">
-          In the store {stored.length > 0 && <span className="muted">{stored.length}</span>}
+          Universal store {stored.length > 0 && <span className="muted">{stored.length}</span>}
           {pending > 0 && <span className="small ask-text"> · {pending} with updates</span>}
         </h2>
         <Problem error={list.error} onRetry={list.reload} />
         {list.loading && !list.data && <Loading rows={3} tall label="Reading the store" />}
         {list.data && stored.length === 0 && (
-          <Empty title="No skills yet" icon={<Puzzle size={18} strokeWidth={1.5} />}>
-            Search above to install one. Every harness gets the same copy.
+          <Empty title={filterQ ? `No universal skills match “${localFilter}”` : "No universal skills yet"} icon={<Puzzle size={18} strokeWidth={1.5} />}>
+            {unimportedCount > 0
+              ? "Click Make all universal above, or search skills.sh to install one. Every harness gets the same copy."
+              : "Search above to install one. Every harness gets the same copy."}
           </Empty>
         )}
         {stored.length > 0 && (
@@ -242,11 +348,14 @@ export function Skills() {
           </ul>
         )}
       </section>
+      )}
 
-      {found.length > 0 && (
+      {(scope === "all" || scope === "home" || scope === "project") && found.length > 0 && (
         <section aria-labelledby="found-h" className="skills-section">
-          <h2 id="found-h">On this machine</h2>
-          <p className="muted small">Skills in this project or your home folder that only one CLI reads. Copy one in to give it to every harness.</p>
+          <h2 id="found-h">
+            On this machine <span className="muted">{found.length}</span>
+          </h2>
+          <p className="muted small">Skills discovered in ~/.agents/skills, ~/.claude/skills, ~/.codex/skills, or this project. Make them universal to share across every harness and bot.</p>
           <ul className="skill-list card">
             {found.map((s) => (
               <li key={`${s.place}-${s.name}`} className="skill-row" data-testid="skill-found">

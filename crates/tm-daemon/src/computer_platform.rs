@@ -102,6 +102,105 @@ pub fn find_python_executable() -> &'static str {
     }
 }
 
+/// Detect the user's real default browser display name across Linux, macOS, and Windows.
+pub fn detect_default_browser_name() -> Option<String> {
+    if cfg!(target_os = "linux")
+        && let Ok(out) = Command::new("xdg-settings")
+            .args(["get", "default-web-browser"])
+            .output()
+        && out.status.success()
+    {
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+        if raw.contains("google-chrome") || raw.contains("chrome") && !raw.contains("chromium") {
+            return Some("Google Chrome".into());
+        }
+        if raw.contains("brave") {
+            return Some("Brave".into());
+        }
+        if raw.contains("firefox") {
+            return Some("Firefox".into());
+        }
+        if raw.contains("edge") {
+            return Some("Microsoft Edge".into());
+        }
+        if raw.contains("chromium") {
+            return Some("Chromium".into());
+        }
+    }
+    if let Some(bin) = find_chrome_binary() {
+        let low = bin.to_ascii_lowercase();
+        if low.contains("google-chrome") || low.contains("google chrome") || low.ends_with("chrome.exe") {
+            return Some("Google Chrome".into());
+        }
+        if low.contains("brave") {
+            return Some("Brave".into());
+        }
+        if low.contains("edge") || low.contains("msedge") {
+            return Some("Microsoft Edge".into());
+        }
+        return Some("Chromium".into());
+    }
+    if crate::computer_use::has_bin("firefox") {
+        return Some("Firefox".into());
+    }
+    None
+}
+
+/// Cached one-time inventory of the user's laptop environment (default browser, installed apps,
+/// available CLI tools, and personal folders) so bots know the machine's real reach immediately
+/// without guessing (e.g., never searching for "Chromium" when Google Chrome is installed).
+pub fn laptop_reach_summary() -> &'static str {
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "Machine: {} ({}) · Home: {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            home_dir().display()
+        ));
+        if let Some(browser) = detect_default_browser_name() {
+            lines.push(format!("Default browser: {browser} (use `open_url` or `switch_app` with this browser — do NOT search for other browsers like Chromium)"));
+        }
+        let app_names: Vec<String> = if cfg!(target_os = "macos") {
+            macos_list_apps().into_iter().take(28).collect()
+        } else if cfg!(target_os = "windows") {
+            windows_list_apps().into_iter().take(28).collect()
+        } else {
+            crate::virtual_desktop::scan_desktop_apps()
+                .into_iter()
+                .map(|a| a.name)
+                .filter(|n| !n.trim().is_empty())
+                .take(28)
+                .collect()
+        };
+        if !app_names.is_empty() {
+            lines.push(format!("Installed desktop apps: {}", app_names.join(", ")));
+        }
+        let cli_candidates = [
+            "git", "gh", "python3", "python", "node", "npm", "pnpm", "cargo", "rustc",
+            "docker", "curl", "jq", "rg", "fd", "ffmpeg", "pandoc", "pdftotext",
+            "libreoffice", "tesseract", "wpctl", "adb", "ssh",
+        ];
+        let clis: Vec<&str> = cli_candidates
+            .into_iter()
+            .filter(|c| crate::computer_use::has_bin(c))
+            .collect();
+        if !clis.is_empty() {
+            lines.push(format!("Available local CLIs (via `use_terminal`): {}", clis.join(", ")));
+        }
+        let h = home_dir();
+        let folders: Vec<&str> = ["Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos", "Projects", "Taskmaster"]
+            .into_iter()
+            .filter(|f| h.join(f).is_dir())
+            .collect();
+        if !folders.is_empty() {
+            lines.push(format!("Personal folders: ~/{}", folders.join(", ~/")));
+        }
+        lines.join("\n")
+    })
+}
+
 // ============================================================================
 // macOS Native Helpers (JXA CoreGraphics + osascript System Events + pbcopy)
 // ============================================================================

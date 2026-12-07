@@ -360,18 +360,26 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           list.push({ id: `k:${k}`, label: k, group: "Dictionary", pick: () => insert({ kind: "key", label: `@${k}`, value: k }, len) });
         }
       } else if (popup.mode === "$") {
-        const all = (await skills()).filter((s) => s.place === "store" && s.enabled);
+        const all = (await skills()).slice().sort((a, b) => {
+          const aPri = a.place === "store" && a.enabled ? 0 : a.place === "home" ? 1 : 2;
+          const bPri = b.place === "store" && b.enabled ? 0 : b.place === "home" ? 1 : 2;
+          if (aPri !== bPri) return aPri - bPri;
+          return a.name.localeCompare(b.name);
+        });
         for (const s of all.filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))) {
+          const scopeTag = s.place === "store" ? "Universal" : s.place === "home" ? "Machine" : "Project";
           list.push({
             id: `$:${s.name}`,
             label: s.name,
-            group: s.description ? s.description.slice(0, 48) + (s.description.length > 48 ? "…" : "") : "Skill",
+            group: s.description
+              ? `${scopeTag} · ${s.description.slice(0, 40)}${s.description.length > 40 ? "…" : ""}`
+              : `${scopeTag} skill`,
             pick: () => insert({ kind: "skill", label: `$${s.name}`, value: s.name, to: "master" }, len),
           });
         }
         list.push({
           id: "$:find",
-          label: popup.query ? `Find skills for “${popup.query}”` : all.length ? "Find more skills" : "No skills yet: find some",
+          label: popup.query ? `Find skills for “${popup.query}”` : all.length ? "Manage & find more skills" : "No skills yet: find some",
           group: "Skills",
           pick: () => {
             setPopup(null);
@@ -427,7 +435,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
       }
       if (!stale) {
-        setOptions(list.slice(0, 24));
+        setOptions(list.slice(0, popup.mode === "$" ? 80 : 24));
         setActive(0);
       }
     })();

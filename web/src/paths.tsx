@@ -18,7 +18,7 @@ export interface PathRef {
 
 // Finding candidates.
 
-const URL_RE = /\bhttps?:\/\/[^\s<>()"'`\]]+[^\s<>()"'`\].,;:!?]/g;
+const URL_RE = /\b(?:https?:\/\/|file:\/\/\/|www\.[a-z0-9-]+\.)[^\s<>()"'`\]]+[^\s<>()"'`\].,;:!?]/gi;
 const SECRET_RES: RegExp[] = [
   /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
@@ -369,8 +369,29 @@ export const PathWord = memo(function PathWord({ text, refd }: { text: string; r
   const full = sep >= 0 ? snap.slice(0, sep) : "";
   const shortLabel = sep >= 0 ? snap.slice(sep + 1) : "";
   const long = useLongPress((x, y) => full && openPathMenu(x, y, full, refd));
-  if (!full) return <>{text}</>;
+  const isExplicitLocalPath =
+    refd.raw.startsWith("~/") ||
+    /^\/(?:home|Users|tmp|var|opt|etc|mnt|media|srv|Volumes)\//.test(refd.raw);
+  if (!full && !isExplicitLocalPath) return <>{text}</>;
   const suffix = lineSuffix(refd);
+  if (!full && isExplicitLocalPath) {
+    return (
+      <a
+        className="path"
+        href={refd.raw}
+        title={`Open ${refd.raw}${suffix}`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void api.openComputerFile(refd.raw + suffix).catch((err) => {
+            toast("Could not open path", err instanceof Error ? err.message : String(err), 3500);
+          });
+        }}
+      >
+        {text}
+      </a>
+    );
+  }
   const word = shortLabel + suffix;
   return (
     <a
@@ -398,8 +419,27 @@ export const PathWord = memo(function PathWord({ text, refd }: { text: string; r
 });
 
 export function ExternalLink({ href, children }: { href: string; children?: ReactNode }) {
+  if (href.startsWith("file://")) {
+    return (
+      <a
+        className="link-word"
+        href={href}
+        title={`Open ${href}`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          void api.openComputerFile(href).catch((err) => {
+            toast("Could not open path", err instanceof Error ? err.message : String(err), 3500);
+          });
+        }}
+      >
+        {children ?? href.replace(/^file:\/\//, "")}
+      </a>
+    );
+  }
+  const targetHref = /^https?:\/\//i.test(href) ? href : `https://${href}`;
   return (
-    <a className="link-word" href={href} target="_blank" rel="noreferrer noopener">
+    <a className="link-word" href={targetHref} target="_blank" rel="noreferrer noopener">
       {children ?? href}
     </a>
   );

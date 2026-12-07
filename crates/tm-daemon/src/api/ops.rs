@@ -1425,24 +1425,114 @@ fn decode_file_uri_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub(super) async fn open_computer_file(Json(body): Json<OpenComputerFileBody>) -> Reply {
-    let decoded = decode_file_uri_path(&body.path);
-    if decoded.is_empty() {
-        return Err(fail(StatusCode::BAD_REQUEST, "path is required"));
+fn strip_line_anchor(raw: &str) -> &str {
+    let without_hash = raw.split('#').next().unwrap_or(raw);
+    let mut s = without_hash;
+    // Strip trailing `:line` or `:line:col` suffixes (preserving Windows drive prefixes like `C:\`).
+    for _ in 0..2 {
+        if let Some((head, tail)) = s.rsplit_once(':')
+            && !head.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit())
+            && !tail.is_empty()
+        {
+            s = head;
+        } else {
+            break;
+        }
     }
-    let path = std::path::Path::new(&decoded);
-    if !path.exists() {
-        return Err(fail(StatusCode::NOT_FOUND, format!("file not found: {decoded}")));
-    }
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(opener)
-        .arg(path)
-        .stdin(std::process::Stdio::null())
+    s
+}
+
+fn spawn_system_open(target: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", target]);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open {decoded}: {err}")))?;
-    ok(json!({ "ok": true, "path": decoded }))
+        .spawn()?;
+    Ok(())
+}
+
+pub(super) async fn open_computer_file(
+    State(app): State<Arc<App>>,
+    Json(body): Json<OpenComputerFileBody>,
+) -> Reply {
+    let trimmed = body.path.trim();
+    if trimmed.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "path is required"));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        spawn_system_open(trimmed)
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open {trimmed}: {err}")))?;
+        return ok(json!({ "ok": true, "path": trimmed, "kind": "url" }));
+    }
+    if trimmed.starts_with("www.") {
+        let url = format!("https://{trimmed}");
+        spawn_system_open(&url)
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open {url}: {err}")))?;
+        return ok(json!({ "ok": true, "path": url, "kind": "url" }));
+    }
+
+    let decoded = decode_file_uri_path(trimmed);
+    let clean = strip_line_anchor(&decoded).trim();
+    if clean.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "path is required"));
+    }
+
+    let expanded = if let Some(rest) = clean.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| std::path::PathBuf::from(clean))
+    } else if clean == "~" {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(clean))
+    } else {
+        std::path::PathBuf::from(clean)
+    };
+
+    let resolved = if expanded.is_absolute() {
+        expanded
+    } else {
+        let in_project = app.project().join(&expanded);
+        if in_project.exists() {
+            in_project
+        } else if let Some(in_home) = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join(&expanded))
+            .filter(|p| p.exists())
+        {
+            in_home
+        } else {
+            in_project
+        }
+    };
+
+    if !resolved.exists() {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            format!("file not found: {}", resolved.display()),
+        ));
+    }
+    let shown = resolved.display().to_string();
+    spawn_system_open(&shown)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open {shown}: {err}")))?;
+    ok(json!({ "ok": true, "path": shown, "kind": "file" }))
 }
 
 // --- Issue intake (Item 4.2) ---

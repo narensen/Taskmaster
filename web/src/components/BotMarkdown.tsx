@@ -1,11 +1,13 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Check, Copy, Eye } from "lucide-react";
 import { api } from "../api";
+import { toast } from "../overlay";
 import { languageOf, tokenize, type ThemedToken } from "../files/highlight";
 
 function openLocalFile(href: string) {
   void api.openComputerFile(href).catch((err) => {
-    console.warn("Failed to open local file:", href, err);
+    const msg = err instanceof Error ? err.message : String(err);
+    toast("Could not open path", msg, 3500);
   });
 }
 
@@ -15,6 +17,32 @@ function decodeFileLabel(href: string): string {
   } catch {
     return href.replace(/^file:\/\//, "");
   }
+}
+
+function isWebUrl(raw: string): boolean {
+  return /^https?:\/\//i.test(raw) || /^www\.[a-z0-9-]+(\.[a-z0-9-]+)+/i.test(raw);
+}
+
+function normalizeWebUrl(raw: string): string {
+  return /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+}
+
+/** True when a backticked or markdown-linked target looks like a reachable local or indexed file path. */
+function looksLikeFilePath(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || /\s/.test(s) || s.length > 320) return false;
+  if (s.startsWith("file://")) return true;
+  if (/^~\/[^\s]+/.test(s)) return true;
+  if (/^\/(?:home|Users|tmp|var|opt|etc|mnt|media|srv|usr|Volumes)\/[^\s]+/.test(s)) return true;
+  // Indexed workspace-relative file path with a known extension (optional :line[:col] or #L10[-L20]).
+  if (
+    /^(?:\.{1,2}\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.@+-]+)+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?$/.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 const LANG_EXT: Record<string, string> = {
@@ -137,12 +165,12 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   );
 }
 
-/** Render inline Markdown (**bold**, *italic*, ~~strike~~, `code`, ![img](url), [label](url), bare URLs)
+/** Render inline Markdown (**bold**, *italic*, ~~strike~~, `code`, ![img](url), [label](url|path), bare URLs, and file paths)
  * safely as React elements with zero dangerouslySetInnerHTML. */
 function renderInline(text: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const pattern =
-    /(!\[([^\]\n]*)\]\(((?:https?:\/\/|data:image\/)[^\s)]+)\)|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|~~([^~\n]+?)~~|`([^`\n]+?)`|\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/)[^\s)]+)\)|((?:https?:\/\/|file:\/\/\/)[^\s<>()]+))/g;
+    /(!\[([^\]\n]*)\]\(((?:https?:\/\/|data:image\/)[^\s)]+)\)|\*\*([^*\n]+?)\*\*|\*([^*\n]+?)\*|~~([^~\n]+?)~~|`([^`\n]+?)`|\[([^\]\n]+)\]\(([^\s)]+)\)|((?:https?:\/\/|file:\/\/\/|www\.)[^\s<>()]+)|((?:~\/|\/(?:home|Users|tmp|var|opt|etc|mnt|media|srv|Volumes)\/)[^\s<>()'"`]+))/g;
   let last = 0;
   let key = 0;
   let match: RegExpExecArray | null;
@@ -168,14 +196,45 @@ function renderInline(text: string): ReactNode[] {
     } else if (match[6] !== undefined) {
       nodes.push(<del key={key++}>{match[6]}</del>);
     } else if (match[7] !== undefined) {
-      nodes.push(
-        <code key={key++} className="mono">
-          {match[7]}
-        </code>,
-      );
+      const codeText = match[7];
+      if (isWebUrl(codeText)) {
+        const href = normalizeWebUrl(codeText);
+        nodes.push(
+          <a key={key++} href={href} target="_blank" rel="noreferrer" className="comp-file-link">
+            <code className="mono">{codeText}</code>
+          </a>,
+        );
+      } else if (looksLikeFilePath(codeText)) {
+        nodes.push(
+          <a
+            key={key++}
+            href={codeText}
+            className="comp-file-link"
+            title={`Open ${decodeFileLabel(codeText)}`}
+            onClick={(e) => {
+              e.preventDefault();
+              openLocalFile(codeText);
+            }}
+          >
+            <code className="mono">{codeText}</code>
+          </a>,
+        );
+      } else {
+        nodes.push(
+          <code key={key++} className="mono">
+            {codeText}
+          </code>,
+        );
+      }
     } else if (match[8] !== undefined && match[9] !== undefined) {
       const href = match[9];
-      if (href.startsWith("file://")) {
+      if (isWebUrl(href)) {
+        nodes.push(
+          <a key={key++} href={normalizeWebUrl(href)} target="_blank" rel="noreferrer">
+            {match[8]}
+          </a>,
+        );
+      } else {
         nodes.push(
           <a
             key={key++}
@@ -187,12 +246,6 @@ function renderInline(text: string): ReactNode[] {
               openLocalFile(href);
             }}
           >
-            {match[8]}
-          </a>,
-        );
-      } else {
-        nodes.push(
-          <a key={key++} href={href} target="_blank" rel="noreferrer">
             {match[8]}
           </a>,
         );
@@ -217,11 +270,29 @@ function renderInline(text: string): ReactNode[] {
         );
       } else {
         nodes.push(
-          <a key={key++} href={cleaned} target="_blank" rel="noreferrer">
+          <a key={key++} href={normalizeWebUrl(cleaned)} target="_blank" rel="noreferrer">
             {cleaned}
           </a>,
         );
       }
+      if (trailing) nodes.push(trailing);
+    } else if (match[11] !== undefined) {
+      const cleaned = match[11].replace(/[.,;:!?)]+$/, "");
+      const trailing = match[11].slice(cleaned.length);
+      nodes.push(
+        <a
+          key={key++}
+          href={cleaned}
+          className="comp-file-link"
+          title={`Open ${cleaned}`}
+          onClick={(e) => {
+            e.preventDefault();
+            openLocalFile(cleaned);
+          }}
+        >
+          {cleaned}
+        </a>,
+      );
       if (trailing) nodes.push(trailing);
     }
     last = match.index + match[0].length;

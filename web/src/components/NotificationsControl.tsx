@@ -89,18 +89,22 @@ export function NotificationsButton() {
       {open && place && (
         <div
           ref={pop}
-          className="usage-pop notify-pop"
+          className="notify-pop"
           role="dialog"
           aria-label="Notifications"
+          data-testid="notifications-popover"
           style={place}
         >
-          <div className="usage-head">
-            <span className="usage-pop-title">Notifications</span>
-            <div className="row gap small">
+          <div className="notify-head">
+            <div className="notify-head-title">
+              <span>Notifications</span>
+              {unread > 0 && <span className="notify-head-count mono">{unread}</span>}
+            </div>
+            <div className="notify-head-actions">
               {unread > 0 && (
                 <button
                   type="button"
-                  className="ghost small usage-refresh"
+                  className="notify-head-btn"
                   onClick={() =>
                     void api.markNotificationsRead().then((res) => {
                       setItems(res.items ?? []);
@@ -108,15 +112,15 @@ export function NotificationsButton() {
                     }, () => {})
                   }
                   title="Mark all read"
+                  aria-label="Mark all read"
                 >
-                  <CheckCheck size={12} aria-hidden />
-                  <span>Read all</span>
+                  <CheckCheck size={14} aria-hidden />
                 </button>
               )}
               {items.length > 0 && (
                 <button
                   type="button"
-                  className="ghost small usage-refresh"
+                  className="notify-head-btn"
                   onClick={() =>
                     void api.clearNotificationsFeed().then((res) => {
                       setItems(res.items ?? []);
@@ -126,12 +130,12 @@ export function NotificationsButton() {
                   title="Clear notifications"
                   aria-label="Clear notifications"
                 >
-                  <Trash2 size={12} aria-hidden />
+                  <Trash2 size={14} aria-hidden />
                 </button>
               )}
               <button
                 type="button"
-                className="ghost small usage-refresh"
+                className="notify-head-btn"
                 onClick={() => {
                   setOpen(false);
                   navigate("/settings?tab=alerts");
@@ -139,15 +143,19 @@ export function NotificationsButton() {
                 title="Notification settings"
                 aria-label="Notification settings"
               >
-                <Settings size={12} aria-hidden />
+                <Settings size={14} aria-hidden />
               </button>
             </div>
           </div>
 
           {items.length === 0 ? (
-            <p className="usage-empty">
-              No notifications yet. Finished routines, approvals needed, rate limits, and completed runs appear here.
-            </p>
+            <div className="notify-empty">
+              <Bell size={18} strokeWidth={1.6} aria-hidden />
+              <div className="notify-empty-title">All caught up</div>
+              <p className="notify-empty-sub">
+                Finished routines, approvals, and completed runs appear here.
+              </p>
+            </div>
           ) : (
             <div className="notify-list">
               {items.map((item) => (
@@ -157,11 +165,14 @@ export function NotificationsButton() {
                   className={`notify-item ${item.read ? "" : "unread"}`}
                   onClick={() => onItemClick(item)}
                 >
-                  <div className="row between gap small">
-                    <strong className="clip">{item.title}</strong>
-                    <span className="small muted mono">{relativeAgo(item.created_at)}</span>
+                  <div className="notify-item-top">
+                    <span className="notify-item-title-wrap">
+                      {!item.read && <span className="notify-unread-dot" aria-hidden />}
+                      <strong className="notify-item-title clip">{item.title}</strong>
+                    </span>
+                    <span className="notify-item-time mono">{relativeAgo(item.created_at)}</span>
                   </div>
-                  {item.detail && <div className="small muted notify-detail">{item.detail}</div>}
+                  {item.detail && <div className="notify-detail">{item.detail}</div>}
                 </button>
               ))}
             </div>

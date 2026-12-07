@@ -113,12 +113,14 @@ impl UsageTracker {
                 }
             }
         }
-        Self {
+        let tracker = Self {
             inner: Arc::new(Mutex::new(TrackerState {
                 map,
                 storage_path: Some(path),
             })),
-        }
+        };
+        tracker.prune_expired();
+        tracker
     }
 
     fn persist_locked(state: &TrackerState) {
@@ -162,12 +164,14 @@ impl UsageTracker {
             updated_at: String::new(),
             warning: false,
         });
+        let now_secs = unix_now_secs();
         if let Some(pct) = report.window_5h_pct {
             entry.window_5h = Some(WindowUsage {
                 pct: pct.clamp(0.0, 100.0),
                 resets_at: report
                     .reset_5h
-                    .clone()
+                    .as_deref()
+                    .map(|r| normalize_reset_timestamp(r, now_secs))
                     .or_else(|| entry.window_5h.as_ref().and_then(|w| w.resets_at.clone())),
             });
         }
@@ -176,7 +180,8 @@ impl UsageTracker {
                 pct: pct.clamp(0.0, 100.0),
                 resets_at: report
                     .reset_7d
-                    .clone()
+                    .as_deref()
+                    .map(|r| normalize_reset_timestamp(r, now_secs))
                     .or_else(|| entry.window_7d.as_ref().and_then(|w| w.resets_at.clone())),
             });
         }
@@ -253,6 +258,66 @@ impl UsageTracker {
         Self::persist_locked(&state);
     }
 
+    /// Record a successful turn for `provider`: clears any stale 100% rate-limit block so a
+    /// provider that is actively succeeding never stays frozen at "100% used".
+    pub fn record_success(&self, provider: &str) {
+        let key = canonical_provider(provider);
+        if key.is_empty() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap();
+        let mut changed = false;
+        if let Some(entry) = state.map.get_mut(&key) {
+            if entry.window_5h.as_ref().is_some_and(|w| w.pct >= 99.0) {
+                entry.window_5h = None;
+                changed = true;
+            }
+            if entry.window_7d.as_ref().is_some_and(|w| w.pct >= 99.0) {
+                entry.window_7d = None;
+                changed = true;
+            }
+            if changed {
+                entry.warning = entry.is_near_limit();
+                entry.note = Some("Active · limit reset".into());
+                entry.updated_at = rfc3339_now();
+            }
+        }
+        if changed {
+            Self::persist_locked(&state);
+        }
+    }
+
+    /// Clear expired rate-limit windows (past ISO `resets_at`, or legacy relative strings like
+    /// `"in 75h50m50s"` whose `updated_at + delta` has already passed).
+    pub fn prune_expired(&self) {
+        let now = unix_now_secs();
+        let mut state = self.inner.lock().unwrap();
+        let mut changed = false;
+        for entry in state.map.values_mut() {
+            let updated_secs = parse_iso_epoch(&entry.updated_at).unwrap_or(now);
+            if let Some(ref w5) = entry.window_5h
+                && window_is_expired(w5, updated_secs, now)
+            {
+                entry.window_5h = None;
+                changed = true;
+            }
+            if let Some(ref w7) = entry.window_7d
+                && window_is_expired(w7, updated_secs, now)
+            {
+                entry.window_7d = None;
+                changed = true;
+            }
+            let next_warn = entry.is_near_limit();
+            if entry.warning != next_warn {
+                entry.warning = next_warn;
+                changed = true;
+            }
+        }
+        if changed {
+            Self::persist_locked(&state);
+        }
+    }
+
     /// Snapshot of all tracked providers, sorted by provider id.
     pub fn snapshot(&self) -> Vec<ProviderUsage> {
         self.inner.lock().unwrap().map.values().cloned().collect()
@@ -291,17 +356,16 @@ impl UsageTracker {
         }
     }
 
-    /// Probe local session logs AND (when `allow_oauth` is true) query provider OAuth usage endpoints
-    /// using installed local credentials (`~/.claude/.credentials.json`, `~/.codex/auth.json`).
+    /// Probe local session logs, expire stale windows, and query live provider usage APIs
+    /// (OpenRouter `/api/v1/key`, plus Claude & Codex OAuth endpoints when `allow_oauth` is true).
     pub fn refresh(&self, allow_oauth: bool) {
+        self.prune_expired();
         self.probe_local_sessions();
+        probe_openrouter_usage(self);
         if !allow_oauth {
             return;
         }
-        let Some(home) = std::env::var_os("HOME") else {
-            return;
-        };
-        let home_path = PathBuf::from(home);
+        let home_path = crate::computer_platform::home_dir();
         probe_claude_oauth(self, &home_path.join(".claude").join(".credentials.json"));
         probe_codex_oauth(self, &home_path.join(".codex").join("auth.json"));
     }
@@ -561,9 +625,111 @@ fn probe_codex_oauth(tracker: &UsageTracker, auth_path: &Path) {
     }
 }
 
-/// Summarize aggregate tokens & cost across Coding Runs and Computer sessions.
+pub(crate) fn parse_openrouter_key_usage_body(body: &Value) -> Option<(Option<f64>, Option<String>, String)> {
+    let data = body.get("data").unwrap_or(body);
+    let usage_total = data.get("usage").and_then(Value::as_f64);
+    let usage_daily = data.get("usage_daily").and_then(Value::as_f64);
+    let usage_weekly = data.get("usage_weekly").and_then(Value::as_f64);
+    let usage_monthly = data.get("usage_monthly").and_then(Value::as_f64);
+    let limit = data.get("limit").and_then(Value::as_f64).filter(|&v| v > 0.0);
+    let remaining = data.get("limit_remaining").and_then(Value::as_f64);
+    let is_free = data.get("is_free_tier").and_then(Value::as_bool).unwrap_or(false);
+
+    if usage_total.is_none() && usage_daily.is_none() && limit.is_none() {
+        return None;
+    }
+
+    let pct = limit.and_then(|lim| {
+        usage_total
+            .map(|u| (u / lim * 100.0).clamp(0.0, 100.0))
+            .or_else(|| remaining.map(|r| ((lim - r) / lim * 100.0).clamp(0.0, 100.0)))
+    });
+    let plan = Some(if is_free { "Free tier".into() } else { "Credits".into() });
+    let mut parts = Vec::new();
+    if let Some(d) = usage_daily {
+        parts.push(format!("Today ${d:.2}"));
+    }
+    if let Some(w) = usage_weekly {
+        parts.push(format!("7d ${w:.2}"));
+    } else if let Some(m) = usage_monthly {
+        parts.push(format!("30d ${m:.2}"));
+    }
+    if let Some(rem) = remaining {
+        parts.push(format!("${rem:.2} left"));
+    } else if let Some(u) = usage_total {
+        parts.push(format!("Total ${u:.2}"));
+    }
+    let note = if parts.is_empty() {
+        "OpenRouter key active".into()
+    } else {
+        parts.join(" · ")
+    };
+    Some((pct, plan, note))
+}
+
+fn probe_openrouter_usage(tracker: &UsageTracker) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(key) = tm_harness::openrouter::load_api_key() else {
+        return;
+    };
+    static LAST_PROBE: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> = std::sync::OnceLock::new();
+    let slot = LAST_PROBE.get_or_init(|| Mutex::new(None));
+    {
+        let mut g = slot.lock().unwrap();
+        if let Some(prev) = *g
+            && prev.elapsed() < Duration::from_secs(60)
+        {
+            return;
+        }
+        *g = Some(std::time::Instant::now());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(4))
+        .build();
+    let resp = agent
+        .get("https://openrouter.ai/api/v1/key")
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Accept", "application/json")
+        .call();
+    if let Ok(ok_resp) = resp
+        && let Ok(body) = ok_resp.into_json::<Value>()
+        && let Some((pct, plan, note)) = parse_openrouter_key_usage_body(&body)
+    {
+        if let Some(p) = pct {
+            tracker.record_report(
+                "openrouter",
+                &RateLimitReport {
+                    window_5h_pct: None,
+                    reset_5h: None,
+                    window_7d_pct: Some(p),
+                    reset_7d: None,
+                    source: Some("openrouter-api".into()),
+                },
+            );
+        }
+        tracker.record_meta("openrouter", plan, Some(note), "openrouter-api");
+    }
+}
+
+/// Summarize aggregate tokens, spend, turns, top models, and rolling time windows (`5h`, `24h`,
+/// `7d`, `all`) across Coding Runs, Computer sessions, and persisted diagnostic session logs.
 pub fn summarize_activity(records: &Records, computer_sessions: &[ComputerSession]) -> Value {
-    #[derive(Default)]
+    struct TurnSample<'a> {
+        provider: &'a str,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+        cost: f64,
+        model: Option<&'a str>,
+        ts_epoch: u64,
+        is_computer: bool,
+    }
+
+    #[derive(Default, Clone)]
     struct Bucket {
         input: u64,
         output: u64,
@@ -571,92 +737,323 @@ pub fn summarize_activity(records: &Records, computer_sessions: &[ComputerSessio
         cache_write: u64,
         cost_usd: f64,
         turns: u64,
+        models: BTreeMap<String, u64>,
+        last_used_epoch: u64,
     }
 
-    let mut total = Bucket::default();
-    let mut by_provider: BTreeMap<String, Bucket> = BTreeMap::new();
-    let mut run_count = 0u64;
-
-    if let Ok(ledgers) = records.recent_ledgers(100) {
-        for entries in ledgers {
-            if !entries.is_empty() {
-                run_count += 1;
+    impl Bucket {
+        fn add(&mut self, s: &TurnSample<'_>) {
+            self.input = self.input.saturating_add(s.input);
+            self.output = self.output.saturating_add(s.output);
+            self.cache_read = self.cache_read.saturating_add(s.cache_read);
+            self.cache_write = self.cache_write.saturating_add(s.cache_write);
+            self.cost_usd += s.cost;
+            self.turns = self.turns.saturating_add(1);
+            if let Some(m) = s.model.map(str::trim).filter(|m| !m.is_empty()) {
+                *self.models.entry(m.to_string()).or_insert(0) += 1;
             }
-            for e in entries {
-                let p = canonical_provider(&e.harness);
-                let b = by_provider.entry(p).or_default();
-                b.input += e.input;
-                b.output += e.output;
-                b.cache_read += e.cache_read;
-                b.cache_write += e.cache_write;
-                b.cost_usd += e.cost_usd.unwrap_or(0.0);
-                b.turns += 1;
+            if s.ts_epoch > self.last_used_epoch {
+                self.last_used_epoch = s.ts_epoch;
+            }
+        }
 
-                total.input += e.input;
-                total.output += e.output;
-                total.cache_read += e.cache_read;
-                total.cache_write += e.cache_write;
-                total.cost_usd += e.cost_usd.unwrap_or(0.0);
-                total.turns += 1;
+        fn to_json(&self, provider: &str) -> Value {
+            let top_model = self
+                .models
+                .iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(m, _)| m.clone());
+            json!({
+                "provider": provider,
+                "input": self.input,
+                "output": self.output,
+                "cache_read": self.cache_read,
+                "cache_write": self.cache_write,
+                "tokens": self.input + self.output + self.cache_read + self.cache_write,
+                "cost_usd": self.cost_usd,
+                "turns": self.turns,
+                "top_model": top_model,
+                "last_used_at": (self.last_used_epoch > 0).then(|| epoch_to_iso(self.last_used_epoch)),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct WindowAgg {
+        total: Bucket,
+        by_provider: BTreeMap<String, Bucket>,
+        coding_runs: u64,
+        computer_sessions: u64,
+    }
+
+    impl WindowAgg {
+        fn record(&mut self, s: &TurnSample<'_>) {
+            let p = canonical_provider(s.provider);
+            let p_key = if p.is_empty() { "other".to_string() } else { p };
+            self.by_provider.entry(p_key).or_default().add(s);
+            self.total.add(s);
+            if s.is_computer {
+                self.computer_sessions += 1;
+            }
+        }
+
+        fn to_json(&self) -> Value {
+            let mut providers: Vec<(u64, u64, Value)> = self
+                .by_provider
+                .iter()
+                .map(|(p, b)| {
+                    let toks = b.input + b.output + b.cache_read + b.cache_write;
+                    (toks, b.turns, b.to_json(p))
+                })
+                .collect();
+            providers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let providers: Vec<Value> = providers.into_iter().map(|(_, _, v)| v).collect();
+            json!({
+                "input": self.total.input,
+                "output": self.total.output,
+                "cache_read": self.total.cache_read,
+                "cache_write": self.total.cache_write,
+                "tokens": self.total.input + self.total.output + self.total.cache_read + self.total.cache_write,
+                "cost_usd": self.total.cost_usd,
+                "turns": self.total.turns,
+                "coding_runs": self.coding_runs,
+                "computer_sessions": self.computer_sessions,
+                "providers": providers,
+            })
+        }
+    }
+
+    struct Windows {
+        now: u64,
+        all: WindowAgg,
+        d7: WindowAgg,
+        h24: WindowAgg,
+        h5: WindowAgg,
+    }
+
+    impl Windows {
+        fn feed_turn(&mut self, s: &TurnSample<'_>) {
+            let age = if s.ts_epoch > 0 { self.now.saturating_sub(s.ts_epoch) } else { u64::MAX };
+            self.all.record(s);
+            if age <= 7 * 86_400 {
+                self.d7.record(s);
+            }
+            if age <= 86_400 {
+                self.h24.record(s);
+            }
+            if age <= 5 * 3600 {
+                self.h5.record(s);
             }
         }
     }
 
-    let mut computer_count = 0u64;
-    for s in computer_sessions {
-        computer_count += 1;
-        let p = canonical_provider(&s.harness);
-        let b = by_provider.entry(p).or_default();
-        b.input += s.input_tokens;
-        b.output += s.output_tokens;
-        b.cache_read += s.cache_read_tokens;
-        b.cache_write += s.cache_write_tokens;
-        b.cost_usd += s.cost_usd.unwrap_or(0.0);
-        b.turns += 1;
+    let now = unix_now_secs();
+    let mut wins = Windows {
+        now,
+        all: WindowAgg::default(),
+        d7: WindowAgg::default(),
+        h24: WindowAgg::default(),
+        h5: WindowAgg::default(),
+    };
 
-        total.input += s.input_tokens;
-        total.output += s.output_tokens;
-        total.cache_read += s.cache_read_tokens;
-        total.cache_write += s.cache_write_tokens;
-        total.cost_usd += s.cost_usd.unwrap_or(0.0);
-        total.turns += 1;
+    if let Ok(ledgers) = records.recent_ledgers(150) {
+        for entries in ledgers {
+            if entries.is_empty() {
+                continue;
+            }
+            wins.all.coding_runs += 1;
+            let mut in_7d = false;
+            let mut in_24h = false;
+            let mut in_5h = false;
+            for e in entries {
+                let ts_epoch = parse_iso_epoch(&e.at).unwrap_or(0);
+                let age = if ts_epoch > 0 { now.saturating_sub(ts_epoch) } else { u64::MAX };
+                if age <= 7 * 86_400 { in_7d = true; }
+                if age <= 86_400 { in_24h = true; }
+                if age <= 5 * 3600 { in_5h = true; }
+                wins.feed_turn(&TurnSample {
+                    provider: &e.harness,
+                    input: e.input,
+                    output: e.output,
+                    cache_read: e.cache_read,
+                    cache_write: e.cache_write,
+                    cost: e.cost_usd.unwrap_or(0.0),
+                    model: e.model_used.as_deref().or(e.model.as_deref()),
+                    ts_epoch,
+                    is_computer: false,
+                });
+            }
+            if in_7d { wins.d7.coding_runs += 1; }
+            if in_24h { wins.h24.coding_runs += 1; }
+            if in_5h { wins.h5.coding_runs += 1; }
+        }
     }
 
-    let providers: Vec<Value> = by_provider
-        .into_iter()
-        .map(|(provider, b)| {
-            json!({
-                "provider": provider,
-                "input": b.input,
-                "output": b.output,
-                "cache_read": b.cache_read,
-                "cache_write": b.cache_write,
-                "tokens": b.input + b.output + b.cache_read + b.cache_write,
-                "cost_usd": b.cost_usd,
-                "turns": b.turns,
-            })
-        })
-        .collect();
+    let mut seen_sessions = BTreeSet::new();
+    for s in computer_sessions {
+        seen_sessions.insert(s.id.clone());
+        wins.feed_turn(&TurnSample {
+            provider: &s.harness,
+            input: s.input_tokens,
+            output: s.output_tokens,
+            cache_read: s.cache_read_tokens,
+            cache_write: s.cache_write_tokens,
+            cost: s.cost_usd.unwrap_or(0.0),
+            model: s.model.as_deref(),
+            ts_epoch: s.created_at,
+            is_computer: true,
+        });
+    }
 
-    json!({
-        "input": total.input,
-        "output": total.output,
-        "cache_read": total.cache_read,
-        "cache_write": total.cache_write,
-        "tokens": total.input + total.output + total.cache_read + total.cache_write,
-        "cost_usd": total.cost_usd,
-        "coding_runs": run_count,
-        "computer_sessions": computer_count,
-        "providers": providers,
-    })
+    // Also include persisted computer-logs.jsonl session rows not currently in memory so
+    // providers like Antigravity/Grok show real turn counts & active models across restarts.
+    if !cfg!(test)
+        && let Some(log_path) = crate::computer_logs::log_path()
+        && let Ok(text) = std::fs::read_to_string(&log_path)
+    {
+        for line in text.lines().rev().take(1200) {
+            if !line.contains("\"kind\":\"session\"") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let Some(sid) = v.get("session_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !seen_sessions.insert(sid.to_string()) {
+                continue;
+            }
+            let harness = v.get("harness").and_then(Value::as_str).unwrap_or("other");
+            let model = v.get("model").and_then(Value::as_str);
+            let ts_epoch = v.get("ts").and_then(Value::as_str).and_then(parse_iso_epoch).unwrap_or(0);
+            wins.feed_turn(&TurnSample {
+                provider: harness,
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                cost: 0.0,
+                model,
+                ts_epoch,
+                is_computer: true,
+            });
+        }
+    }
+
+    let mut root = wins.all.to_json();
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert(
+            "windows".into(),
+            json!({
+                "5h": wins.h5.to_json(),
+                "24h": wins.h24.to_json(),
+                "7d": wins.d7.to_json(),
+                "all": wins.all.to_json(),
+            }),
+        );
+    }
+    root
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    epoch_to_iso(secs)
+    epoch_to_iso(unix_now_secs())
+}
+
+/// Parse relative durations like `"in 75h50m50s"`, `"in 4h 20m"`, `"30m"` into seconds.
+pub(crate) fn parse_relative_duration_secs(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    let rest = s.strip_prefix("in ").unwrap_or(&s).trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    let mut num = String::new();
+    let mut matched = false;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+        } else if matches!(ch, 'd' | 'h' | 'm' | 's') {
+            if let Ok(v) = num.parse::<u64>() {
+                total = total.saturating_add(match ch {
+                    'd' => v.saturating_mul(86_400),
+                    'h' => v.saturating_mul(3_600),
+                    'm' => v.saturating_mul(60),
+                    's' => v,
+                    _ => 0,
+                });
+                matched = true;
+            }
+            num.clear();
+        } else if !ch.is_whitespace() {
+            return None;
+        }
+    }
+    matched.then_some(total)
+}
+
+/// Convert relative reset strings (`"in 4h20m"`) into real ISO-8601 UTC timestamps anchored at `now_secs`.
+pub(crate) fn normalize_reset_timestamp(raw: &str, now_secs: u64) -> String {
+    if let Some(delta) = parse_relative_duration_secs(raw) {
+        return epoch_to_iso(now_secs.saturating_add(delta));
+    }
+    raw.trim().to_string()
+}
+
+fn parse_iso_epoch(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 19 || !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    let hh: u64 = s[11..13].parse().ok()?;
+    let mm: u64 = s[14..16].parse().ok()?;
+    let ss: u64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn window_is_expired(w: &WindowUsage, updated_secs: u64, now_secs: u64) -> bool {
+    let Some(ref raw) = w.resets_at else {
+        return false;
+    };
+    if let Some(target) = parse_iso_epoch(raw) {
+        return now_secs >= target;
+    }
+    if let Some(delta) = parse_relative_duration_secs(raw) {
+        return now_secs >= updated_secs.saturating_add(delta);
+    }
+    false
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -742,7 +1139,7 @@ mod tests {
         let file = dir.join("rollout.jsonl");
         std::fs::write(
             &file,
-            "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":27.5,\"resets_at\":\"2026-12-05T05:00:00Z\"},\"secondary\":{\"used_percent\":9.0}}}}\n",
+            "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":27.5,\"resets_at\":\"2099-12-05T05:00:00Z\"},\"secondary\":{\"used_percent\":9.0}}}}\n",
         )
         .unwrap();
 
@@ -759,5 +1156,58 @@ mod tests {
         assert_eq!(snap[0].provider, "codex");
         assert_eq!(snap[0].window_5h.as_ref().unwrap().pct, 27.5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalizes_relative_resets_prunes_stale_limits_and_parses_openrouter() {
+        assert_eq!(parse_relative_duration_secs("in 75h50m50s"), Some(75 * 3600 + 50 * 60 + 50));
+        assert_eq!(parse_relative_duration_secs("in 2h 15m"), Some(2 * 3600 + 15 * 60));
+
+        let tracker = UsageTracker::new();
+        tracker.record_report(
+            "agy",
+            &RateLimitReport {
+                window_5h_pct: Some(100.0),
+                reset_5h: Some("2020-01-01T00:00:00Z".into()),
+                window_7d_pct: None,
+                reset_7d: None,
+                source: Some("acp".into()),
+            },
+        );
+        tracker.prune_expired();
+        let snap = tracker.snapshot();
+        assert!(snap[0].window_5h.is_none());
+        assert!(!snap[0].warning);
+
+        tracker.record_report(
+            "agy",
+            &RateLimitReport {
+                window_5h_pct: Some(100.0),
+                reset_5h: Some("2099-01-01T00:00:00Z".into()),
+                window_7d_pct: None,
+                reset_7d: None,
+                source: Some("acp".into()),
+            },
+        );
+        tracker.record_success("agy");
+        let snap2 = tracker.snapshot();
+        assert!(snap2[0].window_5h.is_none());
+        assert!(!snap2[0].warning);
+
+        let or_body = json!({
+            "data": {
+                "usage": 4.5,
+                "usage_daily": 0.75,
+                "usage_weekly": 2.10,
+                "limit": 10.0,
+                "limit_remaining": 5.5,
+                "is_free_tier": false
+            }
+        });
+        let (pct, plan, note) = parse_openrouter_key_usage_body(&or_body).unwrap();
+        assert!((pct.unwrap() - 45.0).abs() < 0.01);
+        assert_eq!(plan.as_deref(), Some("Credits"));
+        assert!(note.contains("Today $0.75"));
+        assert!(note.contains("$5.50 left"));
     }
 }

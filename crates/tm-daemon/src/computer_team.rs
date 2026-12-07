@@ -1644,6 +1644,7 @@ impl ComputerTeamManager {
             let mut parts = Vec::new();
             let clock = crate::scheduler::local_clock_now();
             parts.push(format!("Current local time: {}", crate::scheduler::format_local_clock(&clock)));
+            parts.push(crate::computer_platform::laptop_reach_summary().to_string());
             if wants_desktop_ctx
                 && crate::virtual_desktop::active_virtual_display().is_none()
                 && let Some(win_summary) = crate::wayland_input::active_window_summary()
@@ -1866,7 +1867,7 @@ impl ComputerTeamManager {
             let own_chat = if has_virtual {
                 ""
             } else {
-                " Keep waits tight (`1.5s–2.0s` instead of `4.0s`) when navigating pages. In Chrome/web apps without CDP, use `open_url`, `click_text`, `/` (in-page search in Gmail/apps), or `Ctrl+l` in the address bar; call `switch_app` only if the target app is not already active."
+                " Keep waits tight (`1.5s–2.0s` instead of `4.0s`) when navigating pages. Never guess raw pixel coordinates in Gmail or dense web lists when `click_text` (exact visible sender/subject/button text) or direct URLs work — for Gmail, jump straight to `https://mail.google.com/mail/u/0/#search/<query>` (or `/u/1/` for a second Google account) and use `click_text` or Gmail keyboard shortcuts (`/` search, `j`/`k` move, `Enter` open) instead of blind coordinate clicks! Call `switch_app` only if the target app is not already active."
             };
             format!(
                 "\n             4. EXHAUST EVERY AVENUE & FINISH THE WHOLE TASK: Never lazily leave items marked 'unindexed' or stop halfway through a list (e.g. checking only 2 of 8 items). Use EVERY tool at your disposal in escalation order: (a) fast parallel web searches with alternate queries, (b) fetching official websites/about/team/press pages, and (c) for ANY remaining unindexed, gated, or logged-in items (LinkedIn, Gmail, portals, desktop apps), open Chrome/the app directly and look up EVERY remaining item until the full list is complete. A verified 'not found' IS a valid result — but ONLY after you genuinely tried every available avenue! Never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`; chain predictable steps into one {chain}; confirm final state via trailing `dom_after: true` or `capture_after: true`.{own_chat}\n\
@@ -2051,6 +2052,9 @@ impl ComputerTeamManager {
         let mut learned: Option<PlaybookLearnData> = None;
         match run_res {
             Ok(summary) => {
+                if reply::limit_of(&reply_text).is_none() {
+                    live.usage.record_success(harness.id());
+                }
                 self.update_session(session_id, |s| {
                     s.input_tokens = s.input_tokens.saturating_add(summary.usage.input);
                     s.output_tokens = s.output_tokens.saturating_add(summary.usage.output);

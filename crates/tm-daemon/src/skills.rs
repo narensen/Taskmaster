@@ -212,10 +212,27 @@ impl Store {
             });
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut roots: Vec<(PathBuf, &'static str, String)> =
-            [".agents/skills", ".claude/skills"].iter().map(|r| (project.join(r), "project", r.to_string())).collect();
+        let mut roots: Vec<(PathBuf, &'static str, String)> = [
+            ".agents/skills",
+            ".claude/skills",
+            ".codex/skills",
+            ".cursor/skills",
+        ]
+        .iter()
+        .map(|r| (project.join(r), "project", r.to_string()))
+        .collect();
+        // Unmanaged folders already inside `~/.taskmaster/skills` (self.root) that aren't in skills.json yet.
+        roots.push((self.root.clone(), "home", self.root.display().to_string()));
         if let Some(home) = &home {
-            for r in [".claude/skills", ".agents/skills"] {
+            for r in [
+                ".agents/skills",
+                ".claude/skills",
+                ".codex/skills",
+                ".gemini/antigravity/skills",
+                ".cursor/skills",
+                ".config/agents/skills",
+                ".config/opencode/skills",
+            ] {
                 roots.push((home.join(r), "home", home.join(r).display().to_string()));
             }
         }
@@ -609,13 +626,52 @@ impl Store {
         let file = if found.place == "project" { project.join(&found.path) } else { PathBuf::from(&found.path) };
         let from = file.parent().context("no folder")?;
         let dest = self.root.join(name);
-        copy_dir(from, &dest, 0)?;
+        if from != dest {
+            copy_dir(from, &dest, 0)?;
+        }
         let mut registry = self.registry();
         registry.skills.retain(|r| r.name != name);
         registry.skills.push(Record { name: name.to_string(), source: None, enabled: true, installed: rfc3339_now(), updated: None });
         registry.skills.sort_by(|a, b| a.name.cmp(&b.name));
         self.save(&registry)?;
         self.get(name).context("the skill was copied but cannot be read")
+    }
+
+    /// Copy every discovered project/home/universal skill into the shared store and enable it.
+    pub fn import_all(&self, project: &Path) -> anyhow::Result<Vec<String>> {
+        let mut imported = Vec::new();
+        let mut registry = self.registry();
+        for found in self.list(project) {
+            if found.place == "store" || !valid_name(&found.name) {
+                continue;
+            }
+            if registry.skills.iter().any(|r| r.name == found.name) {
+                continue;
+            }
+            let file = if found.place == "project" {
+                project.join(&found.path)
+            } else {
+                PathBuf::from(&found.path)
+            };
+            let Some(from) = file.parent() else { continue };
+            let dest = self.root.join(&found.name);
+            if from != dest && copy_dir(from, &dest, 0).is_err() {
+                continue;
+            }
+            registry.skills.push(Record {
+                name: found.name.clone(),
+                source: None,
+                enabled: true,
+                installed: rfc3339_now(),
+                updated: None,
+            });
+            imported.push(found.name);
+        }
+        if !imported.is_empty() {
+            registry.skills.sort_by(|a, b| a.name.cmp(&b.name));
+            self.save(&registry)?;
+        }
+        Ok(imported)
     }
 
     pub fn set_enabled(&self, name: &str, enabled: bool) -> anyhow::Result<Skill> {

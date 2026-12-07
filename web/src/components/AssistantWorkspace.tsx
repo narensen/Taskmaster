@@ -16,7 +16,6 @@ import {
   Camera,
   Check,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   Clock,
   Copy,
@@ -1345,10 +1344,6 @@ export function AssistantWorkspace({
     loadSessions();
   };
 
-  const toggleStepsFor = (id: string) => {
-    setExpandedSteps((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
-
   const composerElement = (
     <form
       className="comp-composer"
@@ -1983,39 +1978,39 @@ export function AssistantWorkspace({
                           )}
 
                           {hasReasoningTrail && (
-                            <div
-                              className={`comp-steps-card comp-reasoning-card ${turn.stream_thought?.trim() ? "comp-thought-stream" : ""}`}
+                            <details
+                              className={`comp-reasoning-drop ${turn.stream_thought?.trim() ? "comp-thought-stream" : ""}`}
                               data-testid="comp-reasoning-trail"
+                              open={stepsOpen}
+                              onToggle={(e) => {
+                                const isOpen = (e.currentTarget as HTMLDetailsElement).open;
+                                setExpandedSteps((prev) =>
+                                  Boolean(prev[turn.id]) === isOpen ? prev : { ...prev, [turn.id]: isOpen },
+                                );
+                              }}
                             >
-                              <button
-                                type="button"
-                                className="comp-steps-toggle"
-                                onClick={() => toggleStepsFor(turn.id)}
-                                aria-expanded={stepsOpen}
-                              >
-                                {stepsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                              <summary className="comp-reasoning-summary">
+                                <ChevronRight size={13} className="comp-reasoning-chev" aria-hidden />
                                 <span className="comp-reasoning-label">
                                   {isWorking ? (turn.stream_thought?.trim() ? "Thinking stream…" : "Thinking") : "Reasoning"}
                                 </span>
                                 {latestHint && (
-                                  <span className="comp-steps-preview clip">{latestHint}</span>
+                                  <span className="comp-reasoning-preview clip">{latestHint}</span>
                                 )}
-                              </button>
-                              {stepsOpen && (
-                                <div className="comp-reasoning-body">
-                                  {turn.stream_thought?.trim() && (
-                                    <div className="comp-thought-body">{turn.stream_thought.trim()}</div>
-                                  )}
-                                  {reasoningHints.length > 0 && (
-                                    <ul className="comp-trail-list">
-                                      {reasoningHints.map((hint, idx) => (
-                                        <li key={`${idx}-${hint}`}>{hint}</li>
-                                      ))}
-                                    </ul>
-                                  )}
-                                </div>
-                              )}
-                            </div>
+                              </summary>
+                              <div className="comp-reasoning-box">
+                                {turn.stream_thought?.trim() && (
+                                  <div className="comp-thought-body">{turn.stream_thought.trim()}</div>
+                                )}
+                                {reasoningHints.length > 0 && (
+                                  <ul className="comp-trail-list">
+                                    {reasoningHints.map((hint, idx) => (
+                                      <li key={`${idx}-${hint}`}>{hint}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            </details>
                           )}
 
                           {isWorking && turn.stream_text && !turn.final_reply && (

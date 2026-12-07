@@ -447,9 +447,16 @@ def list_atspi_windows():
                     continue
                 states = [s.value_nick for s in win.get_state_set().get_states()]
                 title = (win.get_name() or '').strip()
-                rect_t = (alow, title, ext.x, ext.y, ext.width, ext.height)
+                disp_app = aname or alow
+                if alow in ('chromium', 'electron') and title:
+                    tlow = title.lower()
+                    for known in ('spotify', 'discord', 'slack', 'obsidian', 'notion', 'whatsapp', 'telegram', 'cursor', 'visual studio code', 't3code'):
+                        if known in tlow:
+                            disp_app = known.title()
+                            break
+                rect_t = (disp_app.lower(), title, ext.x, ext.y, ext.width, ext.height)
                 out.append({
-                    'app': aname or alow,
+                    'app': disp_app,
                     'title': title,
                     'active': ('active' in states),
                     'x': int(ext.x),

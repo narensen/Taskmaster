@@ -107,6 +107,12 @@ pub async fn import(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>)
     ok(json!(skill))
 }
 
+pub async fn import_all(State(app): State<Arc<App>>) -> Reply {
+    let (store, project) = (store(&app), app.project());
+    let imported = blocking(move || store.import_all(&project)).await?;
+    ok(json!({ "imported": imported, "count": imported.len() }))
+}
+
 /// `GET /api/plugins` — discover `.claude-plugin` packages in the project and home directory.
 pub async fn list_plugins(State(app): State<Arc<App>>) -> Reply {
     let project = app.project();

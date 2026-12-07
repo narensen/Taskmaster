@@ -1718,10 +1718,11 @@ impl Driver {
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
         let no_tools_plan = self.small || (fresh && !self.web_access.planner_can_research());
         brief.push_str(
-            "\n\nResponse format: write a clear, readable explanation in normal markdown prose so the user can follow your architecture and decisions, \
-             then include the structured plan inside `<tm_plan>...</tm_plan>` tags using `<kind>`, `<summary>`, `<design>` (UI only), \
-             `<contract path=\"...\">...</contract>`, `<unit id=\"...\" owned_glob=\"...\" route=\"...\" ui=\"true|false\" cites=\"...\">brief</unit>`, \
-             and `<dictionary key=\"...\" kind=\"hint\" summary=\"...\">...</dictionary>` (or put JSON inside `<tm_plan>`).",
+            "\n\nResponse format: write a concise explanation in normal markdown prose so the user can follow your architecture and decisions, \
+             then emit the structured plan inside `<tm_plan>...</tm_plan>` tags — containing either one valid JSON plan object (without code fences) \
+             or `<kind>`, `<summary>`, `<design>` (UI only), `<contract path=\"...\">...</contract>`, \
+             `<unit id=\"...\" owned_glob=\"...\" route=\"...\" ui=\"true|false\" cites=\"...\">brief</unit>`, \
+             and `<dictionary key=\"...\" kind=\"hint\" summary=\"...\">...</dictionary>` tags.",
         );
         if !no_tools_plan {
             brief.push_str(" You may also call the `submit_plan` MCP tool for immediate inline validation before finishing your turn.\n");
@@ -2437,7 +2438,7 @@ impl Driver {
                 for error in errors {
                     brief.push_str(&format!("- {error}\n"));
                 }
-                brief.push_str("Reply with a corrected JSON object.\n");
+                brief.push_str("Fix those issues in your corrected plan.\n");
             }
             return Ok(brief);
         }
@@ -2458,7 +2459,7 @@ impl Driver {
                 for error in errors {
                     brief.push_str(&format!("- {error}\n"));
                 }
-                brief.push_str("Reply with a corrected JSON object.\n");
+                brief.push_str("Fix those issues in your corrected plan.\n");
             }
             return Ok(brief);
         }
@@ -2591,7 +2592,7 @@ impl Driver {
             for error in errors {
                 brief.push_str(&format!("- {error}\n"));
             }
-            brief.push_str("Reply with a corrected JSON object.\n");
+            brief.push_str("Fix those issues in your corrected plan.\n");
         }
         Ok(brief)
     }
@@ -8114,6 +8115,9 @@ impl Driver {
             mcp_reply_bytes: (answer.mcp_calls > 0).then_some(answer.mcp_reply_bytes),
         };
         self.records.charge(&self.id, &entry)?;
+        if answer.ok {
+            self.live.usage.record_success(&bill.harness);
+        }
         for (tool, _query, allowed) in &answer.native_searches {
             let web_entry = LedgerEntry {
                 at: rfc3339_now(),

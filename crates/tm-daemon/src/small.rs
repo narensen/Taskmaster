@@ -47,7 +47,7 @@ every `<img>` actually loads (`naturalWidth > 0` with zero 404/network errors �
 
 /// How decisive a planner is told to be. A planner that works out every file in its head
 /// spends the whole time limit and never writes the plan.
-pub const DECIDE_RULE: &str = "Decide quickly: settle the pages, the shared contracts and the design system, then write the JSON at once. \
+pub const DECIDE_RULE: &str = "Decide quickly: settle the pages, the shared contracts and the design system, then write the plan at once. \
 Do not work out each file's code or every CSS rule in your head; the workers write those from the design system, and the free \
 checks catch what they miss. A plan written now beats a perfect plan that is never written.\n";
 
@@ -245,11 +245,12 @@ pub fn phase_brief(
     brief
 }
 
-/// Up-front JSON formatting and contract line-cap rules shown before plan examples so
-/// planners avoid avoidable JSON syntax errors and >200-line contract rejections.
-pub const JSON_AND_CONTRACT_LIMIT_RULE: &str = "Strict output limits: reply with ONE valid JSON object only \
-(no prose outside JSON, no trailing commas, escape quotes and use \\n inside JSON strings—never raw unescaped newlines). \
-Keep every locked contract concise: target <= 120 lines and NEVER exceed the hard 200-line limit per contract (400 lines total across the plan).\n";
+/// Up-front contract line-cap and JSON syntax rules shown before plan examples so
+/// planners avoid avoidable syntax errors and >200-line contract rejections without
+/// contradicting the `<tm_plan>` response format.
+pub const JSON_AND_CONTRACT_LIMIT_RULE: &str = "Contract & syntax rules: keep every locked contract concise \
+(target <= 120 lines and NEVER exceed the hard 200-line limit per contract, 400 lines total across the plan). \
+When emitting JSON inside `<tm_plan>`, keep it strictly valid (no trailing commas, escape quotes, and use \\n inside JSON strings—never raw unescaped newlines).\n";
 
 /// Compact repair prompt for a warm planner session that already has the request and its
 /// rejected plan in context: sends only the rejection reasons instead of resending the full plan.

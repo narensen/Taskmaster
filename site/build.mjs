@@ -218,10 +218,7 @@ ${body}
 <a href="${GITHUB}/issues">Issues</a>
 </div></footer>
 <script src="/site.js" defer></script>
-${motion ? `<script src="/vendor/gsap.min.js" defer></script>
-<script src="/vendor/ScrollTrigger.min.js" defer></script>
-<script src="/vendor/lenis.min.js" defer></script>
-<script src="/motion.js" defer></script>` : ""}
+${motion ? `<script src="/motion.js" defer></script>` : ""}
 </body>
 </html>
 `;
@@ -239,57 +236,80 @@ ${rows.map((r) => `<tr><th scope="row">${escape(r.title ?? `${r.name}: ${r.label
     : `<p class="empty">No benchmark has been published yet. When one is, its raw results land in <a href="${GITHUB}/tree/main/bench"><code>bench/</code></a> and show up here, with the harness and the prompt next to every number.</p>`;
   const download = latest ? `/releases/` : `${GITHUB}#quickstart`;
   return layout({
-    title: "Taskmaster: one master plans, workers build, every page is checked",
-    description: "Taskmaster is a multi-model coding harness: one master model plans the product, cheaper workers build its pages in parallel, and each page is verified before the run is done.",
+    title: "Taskmaster",
+    description: "Taskmaster is a local multi-model coding studio. A master locks the plan, workers build in isolated worktrees, and a different model reviews the result. Computer access stays off until you turn it on.",
     path: "/",
     motion: true,
-    body: `<div class="hero"><div class="wrap">
-<p class="eyebrow">multi-model coding harness</p>
-<h1>One master plans. Workers build. <span>Nothing is done until it is checked.</span></h1>
-<p class="lede">Describe a product once. A strong model locks the plan and the contracts every page shares. Cheaper models build the pages side by side, each in its own worktree. Type checks, the project's own build and a real browser look at every page before the run says done.</p>
+    body: `<div class="stage"><div class="wrap stage-grid">
+<div>
+<h1>Several models. One plan. Your machine.</h1>
+<p class="lede">Describe the change once. A master locks the contracts. Workers build in separate git worktrees, up to 16 at once. A different model reviews before the run is called done.</p>
 <div class="actions">
 <a class="button primary" href="${download}">Download${latest ? ` <small>${escape(latest.tag)}</small>` : ""}</a>
-<a class="button" href="${GITHUB}">Read the source on GitHub</a>
+<a class="button" href="#install">Install</a>
+</div>
+</div>
+<div class="machine" data-state="done" aria-hidden="true">
+<div class="machine-bar"><span class="dot"></span><span>taskmaster run</span><span class="live" data-phase>done</span></div>
+<p class="prompt"><span>prompt</span>Add a command palette</p>
+<ol class="lanes">
+<li data-lane="plan"><span>plan</span><b data-status>locked</b><span class="bar"><i></i></span></li>
+<li data-lane="api"><span>api</span><b data-status>merged</b><span class="bar"><i></i></span></li>
+<li data-lane="ui"><span>palette</span><b data-status>merged</b><span class="bar"><i></i></span></li>
+<li data-lane="test"><span>tests</span><b data-status>merged</b><span class="bar"><i></i></span></li>
+<li data-lane="check"><span>check</span><b data-status>passed</b><span class="bar"><i></i></span></li>
+</ol>
+<p class="verdict" data-verdict>review passed</p>
+</div>
+</div></div>
+
+<section class="band" aria-labelledby="studio"><div class="wrap">
+<div class="split">
+<div>
+<h2 id="studio">The studio stays local</h2>
+<p>The terminal (<code>taskmaster</code> or <code>tm</code>), the desktop app, and the web Studio at <code>127.0.0.1:8737</code> talk to the same daemon. Workers run behind a sandbox. Only the files a unit owns merge back.</p>
+<p>Code Mode batches edits and asks the project's own checks. Warm language servers report diagnostics after each write. <code>.flow</code> answers with the code graph instead of whole files.</p>
+</div>
+<div>
+<h2 id="computer">The computer stays off</h2>
+<p>Computer access is a separate switch in Settings. Off, nothing looks at your screen. On, a Computer Team can use your display inside a visible frame, or an isolated virtual desktop that does not share it.</p>
+<p>Logins, 2FA, and payment pages pause for you. Stop is always on the frame.</p>
+</div>
 </div>
 <figure class="shot">
 <img class="dark-only" src="/img/run-dark.png" width="1360" height="860" alt="A finished run: its plan, the token ledger split into output, input and cache, and each agent's work.">
 <img class="light-only" src="/img/run-light.png" width="1360" height="860" alt="The same run in the light theme." loading="lazy">
-<figcaption>A finished run. The token ledger splits every agent's tokens into output, input, cache writes and cache reads.</figcaption>
+<figcaption>A finished run. Output, input, cache writes, and cache reads are split per agent.</figcaption>
 </figure>
-</div></div>
-
-<section class="band" aria-labelledby="how"><div class="wrap">
-<h2 id="how">How a run goes</h2>
-<p class="lead">The run is a state machine with a log. Models do the writing; Taskmaster decides what happens next, so a run that stops resumes from its log.</p>
-<ol class="steps">
-<li><span class="n">01 plan</span><h3>The master locks the plan</h3><p>Pages, the files each one owns, and the shared contracts are fixed before anyone builds.</p></li>
-<li><span class="n">02 build</span><h3>Workers build in parallel</h3><p>Each page gets its own agent and worktree. Only files inside its glob are merged.</p></li>
-<li><span class="n">03 check</span><h3>Everything is checked for free</h3><p>Types, lint, the project's build and tests, and a headless browser on every page. No tokens spent.</p></li>
-<li><span class="n">04 repair</span><h3>Failures go back to their owner</h3><p>An error returns to the page that owns the file, and climbs to a stronger model only when it has to.</p></li>
-</ol>
-</div></section>
-
-<section class="band" aria-labelledby="numbers"><div class="wrap">
-<h2 id="numbers">Measured, not promised</h2>
-<p class="lead">Wall time and tokens for real builds, read from Taskmaster's own ledger. Output tokens lead: they are what a harness can cut by asking models for less.</p>
-${table}
 </div></section>
 
 <section class="band" aria-labelledby="providers"><div class="wrap">
-<h2 id="providers">Runs on the CLIs you already pay for</h2>
-<p class="lead">Each role can use a different harness, so the reviewer is never the model that wrote the page. Install, update and sign in to each from inside the app.</p>
+<h2 id="providers">Whoever you already pay</h2>
 <ul class="providers">
 <li><strong>Claude Code</strong><span>claude</span></li>
+<li><strong>Codex</strong><span>codex</span></li>
 <li><strong>Grok Build</strong><span>grok</span></li>
 <li><strong>Antigravity</strong><span>agy</span></li>
-<li><strong>Codex</strong><span>codex</span></li>
 <li><strong>OpenCode</strong><span>opencode</span></li>
+<li><strong>OpenRouter</strong><span>HTTPS, no extra CLI</span></li>
 </ul>
+<p class="note">Master, worker, reviewer, and verifier each pick their own. The reviewer is not the model that wrote the code. <code>--worker auto</code> routes from the local scorecard.</p>
 </div></section>
 
-<section class="band" aria-labelledby="get"><div class="wrap closing">
-<div><h2 id="get">Get Taskmaster</h2><p class="hint">macOS and Linux desktop apps, and a server build of tm-daemon for headless machines.</p></div>
-<div class="actions"><a class="button primary" href="${download}">Download</a><a class="button" href="${GITHUB}">GitHub</a></div>
+<section class="band" aria-labelledby="numbers"><div class="wrap">
+<h2 id="numbers">Measured on one machine</h2>
+${table}
+</div></section>
+
+<section class="band" id="install" aria-labelledby="get"><div class="wrap install">
+<div>
+<h2 id="get">Install</h2>
+<p class="prose">Desktop builds for macOS, Windows, and Linux, or the daemon from source. Then <code>taskmaster setup</code> and sign in to one provider.</p>
+<div class="actions"><a class="button primary" href="${download}">Download</a><a class="button" href="${GITHUB}">Source</a></div>
+</div>
+<pre class="cmd"><code>./scripts/install.sh
+taskmaster setup
+taskmaster serve .</code></pre>
 </div></section>`,
   });
 }
@@ -344,33 +364,56 @@ ${body}
   });
 }
 
-// The landing page only: Lenis for the scroll, GSAP's ScrollTrigger to bring each band in
-// once as it reaches the view. Short, ease-out, no bounce; with reduced motion, nothing runs
-// and the page is as it was written.
+// One loop: the sample run on the landing page fills, holds, and starts again.
+// Reduced motion and a missing machine leave the finished state the HTML already shows.
 const MOTION_JS = `(function () {
-  if (!window.gsap || !window.ScrollTrigger || !window.Lenis) return;
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  var gsap = window.gsap;
-  gsap.registerPlugin(window.ScrollTrigger);
-  var lenis = new window.Lenis({ duration: 0.9, easing: function (t) { return 1 - Math.pow(1 - t, 3); }, smoothWheel: true });
-  lenis.on("scroll", window.ScrollTrigger.update);
-  gsap.ticker.add(function (time) { lenis.raf(time * 1000); });
-  gsap.ticker.lagSmoothing(0);
-  document.querySelectorAll('a[href^="#"]').forEach(function (a) {
-    a.addEventListener("click", function (e) {
-      var target = document.querySelector(a.getAttribute("href"));
-      if (target) { e.preventDefault(); lenis.scrollTo(target, { offset: -24 }); }
+  var machine = document.querySelector(".machine");
+  if (!machine || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  var bars = machine.querySelectorAll(".bar i");
+  var statuses = machine.querySelectorAll("[data-status]");
+  var phase = machine.querySelector("[data-phase]");
+  var verdict = machine.querySelector("[data-verdict]");
+  var rest = ["locked", "merged", "merged", "merged", "passed"];
+  var live = ["locking", "running", "running", "running", "running"];
+  var steps = [
+    { i: 0, at: 280, label: "planning" },
+    { i: 1, at: 980, label: "building" },
+    { i: 2, at: 1180, label: "building" },
+    { i: 3, at: 1380, label: "building" },
+    { i: 4, at: 2680, label: "checking" }
+  ];
+  function play() {
+    machine.dataset.state = "run";
+    if (verdict) verdict.textContent = "waiting on review";
+    if (phase) phase.textContent = "planning";
+    statuses.forEach(function (node, i) { node.textContent = i === 0 ? "open" : "queued"; });
+    bars.forEach(function (bar) {
+      bar.style.transition = "none";
+      bar.style.transform = "scaleX(0)";
     });
-  });
-  // Each band rises once, a little, as it comes into view; lists follow one item at a time.
-  gsap.utils.toArray(".band .wrap").forEach(function (band) {
-    var parts = band.querySelectorAll("h2, .lead, .steps li, .providers li, .table-wrap, .note, .empty, .closing > *");
-    if (!parts.length) return;
-    gsap.from(parts, { opacity: 0, y: 14, duration: 0.3, ease: "power2.out", stagger: 0.05, clearProps: "opacity,transform", scrollTrigger: { trigger: band, start: "top 86%", once: true } });
-  });
-  // The screenshot settles as the hero scrolls away.
-  var shot = document.querySelector(".hero .shot");
-  if (shot) gsap.to(shot, { y: -20, ease: "none", scrollTrigger: { trigger: ".hero", start: "top top", end: "bottom top", scrub: true } });
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        bars.forEach(function (bar) { bar.style.transition = ""; });
+        steps.forEach(function (step) {
+          setTimeout(function () {
+            if (phase) phase.textContent = step.label;
+            if (statuses[step.i]) statuses[step.i].textContent = live[step.i];
+            if (bars[step.i]) bars[step.i].style.transform = "scaleX(1)";
+            setTimeout(function () {
+              if (statuses[step.i]) statuses[step.i].textContent = rest[step.i];
+            }, 520);
+          }, step.at);
+        });
+      });
+    });
+    setTimeout(function () {
+      machine.dataset.state = "done";
+      if (phase) phase.textContent = "done";
+      if (verdict) verdict.textContent = "review passed";
+    }, 4000);
+    setTimeout(play, 7600);
+  }
+  play();
 })();
 `;
 
@@ -421,12 +464,11 @@ export async function build({ offline = false, out = join(here, "dist") } = {}) 
   writeFileSync(join(out, "releases.json"), JSON.stringify(list, null, 2));
   writeFileSync(join(out, "site.js"), SITE_JS);
   writeFileSync(join(out, "motion.js"), MOTION_JS);
-  // Lenis and GSAP are served from the site itself, like everything else (see the CSP).
-  mkdirSync(join(out, "vendor"), { recursive: true });
-  for (const [from, to] of [["gsap/dist/gsap.min.js", "gsap.min.js"], ["gsap/dist/ScrollTrigger.min.js", "ScrollTrigger.min.js"], ["lenis/dist/lenis.min.js", "lenis.min.js"]]) {
-    copyFileSync(join(here, "node_modules", from), join(out, "vendor", to));
-  }
   copyFileSync(join(here, "src/site.css"), join(out, "site.css"));
+  mkdirSync(join(out, "fonts"), { recursive: true });
+  for (const name of ["ubuntu-mono-latin-400-normal.woff2", "ubuntu-mono-latin-700-normal.woff2", "UBUNTU-FONT-LICENCE.txt"]) {
+    copyFileSync(join(here, "src/fonts", name), join(out, "fonts", name));
+  }
   for (const f of ["icon.png", "favicon.ico", "favicon-32.png", "apple-touch-icon.png"]) copyFileSync(join(root, "assets", f), join(out, f));
   for (const [from, to] of [["33-run-tokens-dark.png", "run-dark.png"], ["33-run-tokens-light.png", "run-light.png"]]) {
     const src = join(root, "assets/screenshots", from);

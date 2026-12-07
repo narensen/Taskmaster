@@ -1446,9 +1446,9 @@ export function App() {
     [showBots],
   );
 
-  const shareMatch = /^\/share\/([^/]+)$/.exec(path);
-  if (shareMatch) {
-    return <SharedRun id={decodeURIComponent(shareMatch[1])} />;
+  const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];
+  if (shareId) {
+    return <SharedRun id={decodeURIComponent(shareId)} />;
   }
   if (!signedIn) return <SignIn />;
   if (path === "/orb") {

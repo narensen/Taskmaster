@@ -131,7 +131,7 @@ function SidebarGroup({
                 aria-current={on ? "page" : undefined}
                 onClick={onPick}
               >
-                <Icon size={13.5} strokeWidth={1.6} />
+                <Icon size={15.5} strokeWidth={1.7} />
                 <span>{item.label}</span>
                 {hasAlert && item.to === "/bots" && (
                   <span className="nav-alert-dot" aria-label="Needs your input" />
@@ -946,7 +946,7 @@ function SideBots({
                 model3d={b.model_3d}
                 colors={{ ...bc, bg: "transparent" }}
                 name={b.name}
-                size={24}
+                size={28}
                 isMainPa={b.id === "taskmaster-pa"}
                 flat
               />

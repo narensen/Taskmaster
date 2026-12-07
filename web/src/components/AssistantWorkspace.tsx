@@ -14,6 +14,7 @@ import {
   ArrowUp,
   Brain,
   Camera,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -23,6 +24,7 @@ import {
   ExternalLink,
   FileText,
   Hand,
+  Info,
   Keyboard,
   Laptop,
   Layout,
@@ -177,6 +179,101 @@ function formatRelativeTime(unixSec: number): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
+function extractFriendlyHost(text: string): string | null {
+  const m = text.match(/https?:\/\/([^/\s"']+)/i);
+  if (!m?.[1]) return null;
+  const host = m[1].replace(/^www\./i, "").toLowerCase();
+  if (host.includes("linkedin.com")) return "LinkedIn";
+  if (host.includes("mail.google.com")) return "Gmail";
+  if (host.includes("github.com")) return "GitHub";
+  if (host.includes("youtube.com")) return "YouTube";
+  if (host.includes("docs.google.com")) return "Google Docs";
+  if (host.includes("spotify.com")) return "Spotify";
+  return host;
+}
+
+function humanizeActivityHint(toolRaw: string, summaryRaw: string): string {
+  const tool = toolRaw.toLowerCase();
+  const summary = summaryRaw.trim();
+  const host = extractFriendlyHost(summary);
+
+  if (tool.includes("search_web") || tool.includes("web_search")) {
+    const q = summary.replace(/^.*?(?:search_web|web_search)[:\s"']*/i, "").replace(/["']+$/g, "").trim();
+    if (q && q.toLowerCase() !== "search_web" && q.toLowerCase() !== "web_search" && q.length <= 72) {
+      return `Searching for "${q}"`;
+    }
+    return "Searching the web";
+  }
+  if (tool.includes("web_fetch")) {
+    return host ? `Reading ${host}` : "Reading web page";
+  }
+  if (tool.includes("browser") || summary.toLowerCase().includes("open_url")) {
+    if (host) return `Checking ${host}`;
+    return "Browsing the web";
+  }
+  if (tool.includes("computer_screen")) {
+    return "Looking at the screen";
+  }
+  if (tool.includes("computer_act")) {
+    if (host) return `Opening ${host}`;
+    const appMatch = summary.match(/(?:switch_app|open_app|focus_window)\s+"?([^"\n\[]+)"?/i);
+    if (appMatch?.[1]) return `Switching to ${appMatch[1].trim()}`;
+    return "Working on screen";
+  }
+  if (tool.includes("doc_create_pptx") || tool.includes("doc_edit_pptx")) {
+    return "Preparing presentation";
+  }
+  if (tool.includes("doc_create_docx") || tool.includes("doc_edit_docx")) {
+    return "Drafting document";
+  }
+  if (tool.includes("doc_create_xlsx")) {
+    return "Building spreadsheet";
+  }
+  if (tool.includes("doc_build_script") || tool.includes("doc_inspect") || tool.includes("computer_pdf")) {
+    return "Preparing document";
+  }
+  if (tool.includes("handoff_to_bot") || tool.includes("list_bots")) {
+    return "Consulting another bot";
+  }
+  if (tool.includes("user_memory")) {
+    return "Checking saved memory";
+  }
+  if (tool.includes("computer_schedule")) {
+    return "Updating schedule";
+  }
+  if (tool.includes("use_terminal")) {
+    return "Running a background check";
+  }
+  if (tool.includes("computer_files")) {
+    return "Checking local files";
+  }
+  if (tool.includes("request_human_intervention")) {
+    return "Waiting for your input";
+  }
+  if (tool.includes("render_ui_preview")) {
+    return "Updating live canvas";
+  }
+  if (tool.includes("meet_")) {
+    return "Checking live meeting";
+  }
+  if (tool.includes("spawn_agent") || tool.includes("compare_models")) {
+    return "Working through options";
+  }
+  if (host) return `Checking ${host}`;
+  return "Working on it";
+}
+
+function buildReasoningHints(turn: ComputerSession): string[] {
+  const hints: string[] = [];
+  for (const st of turn.steps ?? []) {
+    const h = humanizeActivityHint(st.tool || "", st.summary || "");
+    if (h && hints[hints.length - 1] !== h) {
+      hints.push(h);
+    }
+  }
+  return hints;
+}
+
 export function AssistantWorkspace({
   mode,
   initialBotId,
@@ -211,6 +308,7 @@ export function AssistantWorkspace({
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [turns, setTurns] = useState<ComputerSession[]>([]);
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
+  const [copiedTurnId, setCopiedTurnId] = useState<string | null>(null);
   const [handoffNote, setHandoffNote] = useState("");
   const [resuming, setResuming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -1825,7 +1923,12 @@ export function AssistantWorkspace({
                   const mainAgent = turn.agents.find((a) => a.id === "main") ?? turn.agents[0];
                   const specialists = turn.agents.filter((a) => a.id !== "main");
                   const stepsOpen = Boolean(expandedSteps[turn.id]);
-                  const lastActivity = mainAgent?.activity?.[mainAgent.activity.length - 1];
+                  const reasoningHints = buildReasoningHints(turn);
+                  const latestHint = reasoningHints[reasoningHints.length - 1]
+                    ?? (mainAgent?.activity?.length
+                      ? humanizeActivityHint("", mainAgent.activity[mainAgent.activity.length - 1] ?? "")
+                      : undefined);
+                  const hasReasoningTrail = Boolean(turn.stream_thought?.trim()) || reasoningHints.length > 0;
                   const isWorking = turn.status === "running";
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
@@ -1859,34 +1962,59 @@ export function AssistantWorkspace({
                                 bg: "transparent",
                               }}
                               name={turn.bot_name || "Taskmaster"}
-                              size={26}
-                              mood={turn.id === activeSession?.id ? botHeroMood : isWorking ? "thinking" : isFailed ? "error" : "idle"}
-                              audioLevel={turn.id === activeSession?.id ? audioLevel : 0}
+                              size={22}
                               isMainPa={(turn.bot_id || "taskmaster-pa") === "taskmaster-pa"}
+                              flat
                             />
-                            <span className="strong">{turn.bot_name || "Taskmaster"}</span>
-                            <span className="comp-model-tag mono">
-                              <ProviderLogo id={turn.harness} size={11} />
-                              <span>{turn.model || turn.harness}</span>
-                            </span>
-                            <span className={`comp-status-tag comp-status-${turn.status}`}>
-                              {isWorking && <span className="spin" aria-hidden />}
-                              {turn.status.replace("_", " ")}
-                            </span>
-                            <span className="comp-time-tag">{formatRelativeTime(turn.created_at)}</span>
+                            <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
+                            {(isWorking || isFailed || turn.status === "needs_human") && (
+                              <span className={`comp-status-tag comp-status-${turn.status}`}>
+                                {isWorking && <span className="spin" aria-hidden />}
+                                {turn.status.replace("_", " ")}
+                              </span>
+                            )}
                           </div>
 
-                          {isWorking && turn.stream_thought && (
-                            <details className="comp-thought-stream small muted">
-                              <summary>Thinking stream…</summary>
-                              <div className="comp-thought-body">{turn.stream_thought}</div>
-                            </details>
+                          {isWorking && latestHint && (
+                            <div className="comp-live-activity small">
+                              <span className="spin" aria-hidden />
+                              <span>{latestHint}…</span>
+                            </div>
                           )}
 
-                          {isWorking && lastActivity && (
-                            <div className="comp-live-activity mono small">
-                              <span className="spin" aria-hidden />
-                              <span>{lastActivity}</span>
+                          {hasReasoningTrail && (
+                            <div
+                              className={`comp-steps-card comp-reasoning-card ${turn.stream_thought?.trim() ? "comp-thought-stream" : ""}`}
+                              data-testid="comp-reasoning-trail"
+                            >
+                              <button
+                                type="button"
+                                className="comp-steps-toggle"
+                                onClick={() => toggleStepsFor(turn.id)}
+                                aria-expanded={stepsOpen}
+                              >
+                                {stepsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                                <span className="comp-reasoning-label">
+                                  {isWorking ? (turn.stream_thought?.trim() ? "Thinking stream…" : "Thinking") : "Reasoning"}
+                                </span>
+                                {latestHint && (
+                                  <span className="comp-steps-preview clip">{latestHint}</span>
+                                )}
+                              </button>
+                              {stepsOpen && (
+                                <div className="comp-reasoning-body">
+                                  {turn.stream_thought?.trim() && (
+                                    <div className="comp-thought-body">{turn.stream_thought.trim()}</div>
+                                  )}
+                                  {reasoningHints.length > 0 && (
+                                    <ul className="comp-trail-list">
+                                      {reasoningHints.map((hint, idx) => (
+                                        <li key={`${idx}-${hint}`}>{hint}</li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                </div>
+                              )}
                             </div>
                           )}
 
@@ -1894,37 +2022,6 @@ export function AssistantWorkspace({
                             <div className="comp-bot-reply comp-bot-streaming" data-testid="comp-live-stream">
                               <BotMarkdown text={turn.stream_text} />
                               <span className="comp-stream-caret" aria-hidden />
-                            </div>
-                          )}
-
-                          {turn.steps && turn.steps.length > 0 && (
-                            <div className="comp-steps-card">
-                              <button
-                                type="button"
-                                className="comp-steps-toggle"
-                                onClick={() => toggleStepsFor(turn.id)}
-                                aria-expanded={stepsOpen}
-                              >
-                                {stepsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                                <span>
-                                  {turn.steps.length}{" "}
-                                  {turn.steps.length === 1 ? "action" : "actions"}
-                                </span>
-                                <span className="comp-steps-preview mono clip">
-                                  {turn.steps[turn.steps.length - 1]?.summary}
-                                </span>
-                              </button>
-                              {stepsOpen && (
-                                <ol className="comp-steps-list mono small">
-                                  {turn.steps.map((st) => (
-                                    <li key={st.seq}>
-                                      <span className="muted">{st.seq}.</span>
-                                      <span className="comp-step-tool">{st.tool}</span>
-                                      <span>{st.summary}</span>
-                                    </li>
-                                  ))}
-                                </ol>
-                              )}
                             </div>
                           )}
 
@@ -1987,21 +2084,30 @@ export function AssistantWorkspace({
                               </div>
                               <div className="strong small">{turn.handoff.reason}</div>
                               <p className="small muted">{turn.handoff.instructions}</p>
-                              {turn.handoff.options && turn.handoff.options.length > 0 && (
-                                <div className="comp-handoff-options">
-                                  {turn.handoff.options.map((opt) => (
-                                    <button
-                                      key={opt}
-                                      type="button"
-                                      className="small comp-handoff-opt"
-                                      disabled={resuming}
-                                      onClick={() => void resumeHandoff(undefined, opt)}
-                                    >
-                                      {opt}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
+                              {(() => {
+                                const opts =
+                                  turn.handoff.options && turn.handoff.options.length > 0
+                                    ? turn.handoff.options
+                                    : turn.handoff.category === "confirmation" || turn.handoff.category === "confirm_target"
+                                      ? ["Yes", "No"]
+                                      : [];
+                                if (opts.length === 0) return null;
+                                return (
+                                  <div className="comp-handoff-options">
+                                    {opts.map((opt) => (
+                                      <button
+                                        key={opt}
+                                        type="button"
+                                        className={`small comp-handoff-opt ${opt.toLowerCase() === "yes" ? "primary" : ""}`}
+                                        disabled={resuming}
+                                        onClick={() => void resumeHandoff(undefined, opt)}
+                                      >
+                                        {opt}
+                                      </button>
+                                    ))}
+                                  </div>
+                                );
+                              })()}
                               <div className="comp-handoff-row">
                                 <input
                                   className="grow"
@@ -2064,18 +2170,83 @@ export function AssistantWorkspace({
                               </div>
                             )}
 
-                          {turn.verification && (
-                            <div
-                              className={`comp-verify-badge small ${
-                                turn.verification.verified ? "is-ok" : "is-warn"
-                              }`}
-                            >
-                              {turn.verification.verified ? (
-                                <CheckCircle2 size={13} aria-hidden />
-                              ) : (
-                                <ShieldAlert size={13} aria-hidden />
+                          {!isWorking && (turn.final_reply || turn.verification || turn.model || turn.harness) && (
+                            <div className="comp-reply-meta-foot">
+                              {turn.final_reply && (
+                                <button
+                                  type="button"
+                                  className={`comp-info-btn ${copiedTurnId === turn.id ? "is-copied" : ""}`}
+                                  data-testid="reply-copy-btn"
+                                  aria-label="Copy response"
+                                  title={copiedTurnId === turn.id ? "Copied" : "Copy response"}
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(turn.final_reply).then(() => {
+                                      setCopiedTurnId(turn.id);
+                                      window.setTimeout(() => {
+                                        setCopiedTurnId((cur) => (cur === turn.id ? null : cur));
+                                      }, 1600);
+                                    });
+                                  }}
+                                >
+                                  {copiedTurnId === turn.id ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                                </button>
                               )}
-                              <span>{turn.verification.note}</span>
+                              {!isFailed && (
+                                <button
+                                  type="button"
+                                  className="comp-info-btn"
+                                  data-testid="reply-retry-btn"
+                                  aria-label="Regenerate response"
+                                  title="Regenerate response"
+                                  disabled={launching || inSandbox}
+                                  onClick={() => retryTurn(turn)}
+                                >
+                                  <RotateCcw size={13} aria-hidden />
+                                </button>
+                              )}
+                              <div className="comp-info-wrap">
+                                <button
+                                  type="button"
+                                  className="comp-info-btn"
+                                  data-testid="reply-info-btn"
+                                  aria-label="Response details"
+                                >
+                                  <Info size={13} aria-hidden />
+                                </button>
+                                <div className="comp-info-pop" role="tooltip" data-testid="reply-info-pop">
+                                  <div className="comp-info-row">
+                                    <span className="comp-info-key">Received</span>
+                                    <span className="comp-info-val mono">
+                                      {new Date(turn.created_at * 1000).toLocaleTimeString([], {
+                                        hour: "2-digit",
+                                        minute: "2-digit",
+                                        second: "2-digit",
+                                      })}{" "}
+                                      · {formatRelativeTime(turn.created_at)}
+                                    </span>
+                                  </div>
+                                  <div className="comp-info-row">
+                                    <span className="comp-info-key">Model</span>
+                                    <span className="comp-info-val mono">
+                                      <ProviderLogo id={turn.harness} size={11} />
+                                      <span>{turn.model || turn.harness}</span>
+                                    </span>
+                                  </div>
+                                  {turn.verification && (
+                                    <div className="comp-info-row">
+                                      <span className="comp-info-key">Status</span>
+                                      <span className="comp-info-val">
+                                        {turn.verification.verified ? (
+                                          <CheckCircle2 size={12} aria-hidden />
+                                        ) : (
+                                          <ShieldAlert size={12} aria-hidden />
+                                        )}
+                                        <span>{turn.verification.note}</span>
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           )}
 

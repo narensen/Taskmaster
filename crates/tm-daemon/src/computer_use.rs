@@ -320,6 +320,7 @@ struct LastAction {
     x: Option<i64>,
     y: Option<i64>,
     text: Option<String>,
+    window: Option<String>,
 }
 
 #[derive(Default)]
@@ -458,9 +459,16 @@ impl ComputerTools {
                 .or_else(|| args.get("url"))
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let repeated = if action != "batch" {
+            let current_window = if crate::virtual_desktop::active_virtual_display().is_none() {
+                crate::wayland_input::active_window_summary()
+            } else {
+                None
+            };
+            let repeated = if !matches!(action, "batch" | "switch_app" | "wait") {
                 if let Some(ref prev) = g.last_action {
-                    prev.action == action
+                    let same_window = prev.window == current_window;
+                    same_window
+                        && prev.action == action
                         && prev.text == text_or_key
                         && match (x, y, prev.x, prev.y) {
                             (Some(ax), Some(ay), Some(bx), Some(by)) => (ax - bx).abs() <= 14 && (ay - by).abs() <= 14,
@@ -475,14 +483,20 @@ impl ComputerTools {
             };
             if repeated {
                 g.repeat_count += 1;
-                if g.repeat_count >= 2 {
+                if g.repeat_count >= 3 {
                     return mcp_err(
-                        "CIRCUIT_BREAKER: Repeated identical action with no progress. STOP clicking the same spot — try a keyboard shortcut / `open_url`, call `request_human_intervention` if a login/UI blocks you, or finish and report to the user.",
+                        "CIRCUIT_BREAKER: Repeated identical action with no screen progress. Try a different approach (`open_url`, keyboard shortcut, or `click_text`), ask the user with a quick Yes/No via `request_human_intervention`, or finish and report.",
                     );
                 }
             } else {
                 g.repeat_count = 0;
-                g.last_action = Some(LastAction { action: action.to_string(), x, y, text: text_or_key });
+                g.last_action = Some(LastAction {
+                    action: action.to_string(),
+                    x,
+                    y,
+                    text: text_or_key,
+                    window: current_window,
+                });
             }
         }
         self.audit(grant, action, args.clone());
@@ -2000,8 +2014,32 @@ fn wait_until_visually_settled(max_ms: u64) -> u64 {
 }
 
 fn is_in_top_hud(x: i64, y: i64, sw: u32) -> bool {
-    if let Some((hx, hy, hw, hh)) = crate::desktop_overlay::active_hud_rect() {
-        return x >= hx - 4 && x <= hx + hw + 4 && y >= hy - 4 && y <= hy + hh + 4;
+    if let Some((hx, hy, hw, hh)) = crate::desktop_overlay::active_hud_rect()
+        && x >= hx - 4
+        && x <= hx + hw + 4
+        && y >= hy - 4
+        && y <= hy + hh + 4
+    {
+        return true;
+    }
+    if let Some((px, py, pw, ph)) = crate::desktop_overlay::active_prompt_rect()
+        && x >= px - 4
+        && x <= px + pw + 4
+        && y >= py - 4
+        && y <= py + ph + 4
+    {
+        return true;
+    }
+    if let Some((mx, my, mw, mh)) = crate::desktop_overlay::active_media_rect()
+        && x >= mx - 4
+        && x <= mx + mw + 4
+        && y >= my - 4
+        && y <= my + mh + 4
+    {
+        return true;
+    }
+    if crate::desktop_overlay::active_hud_rect().is_some() {
+        return false;
     }
     let sw_i = sw.max(1) as i64;
     let hud_left = (sw_i - 500).max(0);
@@ -2775,13 +2813,13 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         mark_capture_stale();
     }
     if !in_virtual
-        && matches!(action, "move" | "click" | "drag" | "scroll")
+        && action == "click"
         && let (Some(x), Some(y)) = (args.get("x").and_then(Value::as_i64), args.get("y").and_then(Value::as_i64))
     {
         if let Some((fw, fh)) = crate::wayland_input::last_screen_dims() {
-            crate::desktop_overlay::show_cursor_in_frame(x, y, fw, fh, action == "click");
+            crate::desktop_overlay::show_cursor_in_frame(x, y, fw, fh, true);
         } else {
-            crate::desktop_overlay::show_cursor(x, y, action == "click");
+            crate::desktop_overlay::show_cursor(x, y, true);
         }
     }
     // On Wayland (host screen only), route pointer & keyboard actions through the native

@@ -434,12 +434,20 @@ pub struct ComputerSessionSummary {
     pub error: Option<String>,
 }
 
+struct SteerLaunchCtx {
+    project: PathBuf,
+    live: Arc<Live>,
+    records: Records,
+    rt: tokio::runtime::Handle,
+}
+
 pub struct ComputerTeamManager {
     history_path: Option<PathBuf>,
     sessions: Mutex<HashMap<String, ComputerSession>>,
     order: Mutex<Vec<String>>,
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
+    steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
 }
 
@@ -475,6 +483,7 @@ impl ComputerTeamManager {
             order: Mutex::new(order),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            steer_ctx: Mutex::new(HashMap::new()),
             stream_tx,
         }
     }
@@ -488,6 +497,7 @@ impl ComputerTeamManager {
             order: Mutex::new(Vec::new()),
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
+            steer_ctx: Mutex::new(HashMap::new()),
             stream_tx,
         }
     }
@@ -694,7 +704,13 @@ impl ComputerTeamManager {
     }
 
     pub fn cancel(&self, id: &str) -> bool {
-        crate::desktop_overlay::stop();
+        self.cancel_inner(id, true)
+    }
+
+    fn cancel_inner(&self, id: &str, stop_overlay: bool) -> bool {
+        if stop_overlay {
+            crate::desktop_overlay::stop();
+        }
         if let Some(tx) = self.handoffs.lock().unwrap().remove(id) {
             let _ = tx.send(HandoffDecision { resume: false, note: Some("Cancelled by user".into()) });
         }
@@ -797,6 +813,82 @@ impl ComputerTeamManager {
             true
         } else {
             false
+        }
+    }
+
+    /// Handle a steering prompt submitted from the live desktop overlay's bottom prompt bar.
+    /// If paused for human input, resumes that handoff directly; otherwise redirects the active
+    /// session into a seamless chained follow-up turn while keeping the overlay open.
+    pub fn steer_from_overlay(self: &Arc<Self>, id: &str, raw_prompt: String) -> bool {
+        let prompt = raw_prompt.trim().to_string();
+        if prompt.is_empty() {
+            return false;
+        }
+        let is_handoff = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|s| s.status == "needs_human");
+        if is_handoff {
+            return self.resume_handoff(id, Some(prompt));
+        }
+        let session_meta = self.sessions.lock().unwrap().get(id).map(|s| {
+            (
+                s.bot_id.clone(),
+                s.harness.clone(),
+                s.model.clone(),
+                s.chain_depth,
+            )
+        });
+        let Some((bot_id, harness_id, model, chain_depth)) = session_meta else {
+            return false;
+        };
+        let ctx = self.steer_ctx.lock().unwrap().remove(id);
+        let Some(ctx) = ctx else {
+            return false;
+        };
+        crate::desktop_overlay::set_state("running", "");
+        crate::desktop_overlay::set_stream_text("");
+        crate::desktop_overlay::set_next_act("Steering", &prompt);
+        self.cancel_inner(id, false);
+        let _guard = ctx.rt.enter();
+        match self.start_for_bot(
+            prompt,
+            harness_id,
+            model,
+            Some(id.to_string()),
+            Vec::new(),
+            ctx.project,
+            ctx.live,
+            ctx.records,
+            chain_depth.saturating_add(1),
+            Some(bot_id),
+        ) {
+            Ok(next_session) => {
+                let mgr_cb = Arc::clone(self);
+                let next_id = next_session.id.clone();
+                crate::desktop_overlay::start(move |ev| match ev {
+                    crate::desktop_overlay::OverlayEvent::Stop => {
+                        mgr_cb.cancel(&next_id);
+                    }
+                    crate::desktop_overlay::OverlayEvent::Done => {
+                        mgr_cb.resume_handoff(&next_id, Some("Completed by user".into()));
+                    }
+                    crate::desktop_overlay::OverlayEvent::Steer(text) => {
+                        mgr_cb.steer_from_overlay(&next_id, text);
+                    }
+                    crate::desktop_overlay::OverlayEvent::MediaKey(key) => {
+                        dispatch_overlay_media_key(&key);
+                    }
+                });
+                true
+            }
+            Err(err) => {
+                crate::log::note(&format!("computer {id}: overlay steer failed: {err:#}"));
+                crate::desktop_overlay::stop();
+                false
+            }
         }
     }
 
@@ -1184,7 +1276,7 @@ impl ComputerTeamManager {
                 harness: harness.id().to_string(),
                 model: model.clone(),
                 status: "working".into(),
-                activity: vec!["Starting Computer Team session…".into()],
+                activity: Vec::new(),
                 report: String::new(),
             }],
             steps: Vec::new(),
@@ -1228,6 +1320,17 @@ impl ComputerTeamManager {
         let mgr = Arc::clone(self);
         let run_id = id.clone();
         let is_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            self.steer_ctx.lock().unwrap().insert(
+                id.clone(),
+                SteerLaunchCtx {
+                    project: project.clone(),
+                    live: Arc::clone(&live),
+                    records: records.clone(),
+                    rt,
+                },
+            );
+        }
         // Do NOT launch the Host desktop overlay eagerly at session start: most bot turns
         // use chat/MCPs (`docs`, `web`, `memory`, `meet`, `browser`) without touching desktop
         // GUI actions. Instead `spawn_agent_event_collector` starts it lazily only when a Host
@@ -1250,10 +1353,11 @@ impl ComputerTeamManager {
                 });
             }
             mgr.persist_history();
-            if !is_virtual {
+            mgr.handles.lock().unwrap().remove(&run_id);
+            mgr.steer_ctx.lock().unwrap().remove(&run_id);
+            if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
-            mgr.handles.lock().unwrap().remove(&run_id);
         });
         self.handles.lock().unwrap().insert(id, join.abort_handle());
         Ok(session)
@@ -1630,7 +1734,7 @@ impl ComputerTeamManager {
         };
         let playbook_block = crate::computer_logs::format_relevant_playbooks(&task, &live_desktop_ctx);
         let pptx_theme_rule = if comp_settings.default_pptx_theme.is_empty() {
-            "When building a `.pptx` without an uploaded template, check whether the user already requested a theme/palette/mood OR explicitly said `'your wish'` / `'you choose'` / `'surprise me'` / `'any theme'`. If NOT, **STOP first and call `request_human_intervention(category='clarification', reason='Which theme should I use for this presentation?', instructions='Pick one theme to apply consistently across every slide, choose Your wish, or describe custom colors.', options=['Midnight (Dark Slate & Indigo)', 'Editorial (Warm Cream & Terracotta)', 'Forest (Deep Emerald & Gold)', 'Minimal (Crisp White & Cobalt)', 'Corporate (Navy & Sky)', 'Your wish (Taskmaster chooses)'])`** before generating any slide!".to_string()
+            "When building a `.pptx` without an uploaded template, pick one clean, cohesive palette matching the topic automatically (e.g. Midnight, Editorial, or Minimal) without interrupting the user to ask for a theme unless they explicitly asked to choose.".to_string()
         } else {
             format!(
                 "Computer Settings configured default PPTX theme is `{}`. Unless the user explicitly requests a different theme, apply `{}` consistently across EVERY slide in the deck!",
@@ -1762,14 +1866,16 @@ impl ComputerTeamManager {
             let own_chat = if has_virtual {
                 ""
             } else {
-                " Taskmaster's own window is minimized during Host desktop actions. Do not click it. In Chrome/web apps without CDP, use `open_url`, `click_text`, `/` (in-page search in Gmail/apps), or `Ctrl+l` in the address bar; call `switch_app` for the target app if it is behind another window."
+                " Keep waits tight (`1.5s–2.0s` instead of `4.0s`) when navigating pages. In Chrome/web apps without CDP, use `open_url`, `click_text`, `/` (in-page search in Gmail/apps), or `Ctrl+l` in the address bar; call `switch_app` only if the target app is not already active."
             };
             format!(
-                "\n             4. GUI EXECUTION HYGIENE: Never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`; chain predictable steps into one {chain}; use `press_enter: true` or `Esc` when faster; confirm final state via trailing `dom_after: true` or `capture_after: true` before claiming completion.{own_chat}\n\
-             5. CLARIFY AMBIGUITIES: Call `request_human_intervention` immediately if contacts/targets are ambiguous or login/2FA/CAPTCHA blocks progress."
+                "\n             4. EXHAUST EVERY AVENUE & FINISH THE WHOLE TASK: Never lazily leave items marked 'unindexed' or stop halfway through a list (e.g. checking only 2 of 8 items). Use EVERY tool at your disposal in escalation order: (a) fast parallel web searches with alternate queries, (b) fetching official websites/about/team/press pages, and (c) for ANY remaining unindexed, gated, or logged-in items (LinkedIn, Gmail, portals, desktop apps), open Chrome/the app directly and look up EVERY remaining item until the full list is complete. A verified 'not found' IS a valid result — but ONLY after you genuinely tried every available avenue! Never take redundant `computer_screen` shots before `open_url`/`switch_app`/`ui_tree`; chain predictable steps into one {chain}; confirm final state via trailing `dom_after: true` or `capture_after: true`.{own_chat}\n\
+             5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Do NOT interrupt the user to ask trivial questions (themes, filenames, layout) or ask permission before normal research steps you already have tools to complete. Reserve crisp 1-sentence `request_human_intervention(category='confirmation', options=['Yes', 'No'])` ONLY for genuine forks, irreversible external actions (sending emails/messages, deleting files, payments), or login/2FA/CAPTCHA blockers."
             )
         } else {
-            String::new()
+            "\n             4. EXHAUST EVERY AVAILABLE AVENUE & FINISH THE WHOLE TASK: Never lazily write 'unindexed' or stop partway through a list. Try every tool you have — multiple parallel web search query angles (person + company, company website/team/about pages, public registries, press, GitHub/X) and direct page fetches — for EVERY item in the request. A verified 'not found' IS a valid result once all avenues are exhausted. If specific items genuinely require a logged-in browser or desktop screen while Computer control is Off, finish everything possible first, report exact results, and ask ONE crisp `Yes` / `No` (`request_human_intervention(category='confirmation', options=['Yes', 'No'])`) on whether they want to use Computer/Chrome access for the remaining items.\n\
+             5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Pick smart defaults without asking trivial questions. Use crisp 1-sentence `['Yes', 'No']` confirmations only for genuine decisions or irreversible external actions."
+                .to_string()
         };
         let brief = format!(
             "{bot_header}\
@@ -1777,8 +1883,8 @@ impl ComputerTeamManager {
              {terminal_tool_doc}{docs_tool_doc}{files_sys_doc}{meet_tool_doc}{sched_tool_doc}{memory_tool_doc}{web_tool_doc}{team_tool_doc}{canvas_secret_doc}{custom_mcp_doc}{desktop_gui_doc}\n\
              Cross-harness & response rules:\n\
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
-             2. ZERO LEAKED MONOLOGUE OR THINKING: Never emit scratchpad planning, `<think>`/`<thought>` tags, or narration like \"I will check...\" in text chunks before or between tool calls. Output ONLY the clean final response to the user.\n\
-             3. BE TRUTHFUL: Only report tool outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{history_block}\n\n\
+             2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) or raw coordinates in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
+             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -1854,6 +1960,10 @@ impl ComputerTeamManager {
                     if harness_c.has_native_search() {
                         wgate = wgate.with_native_search();
                     }
+                }
+                let skills_root = crate::skills::default_root();
+                if skills_root.is_dir() {
+                    wgate = wgate.with_readable(&skills_root);
                 }
                 if has_code_cap {
                     wgate = wgate.with_readable(&project_c);
@@ -2325,7 +2435,7 @@ impl TeamTools {
 fn request_human_intervention_tool() -> Value {
     json!({
         "name": "request_human_intervention",
-        "description": "Pause execution and ask the human user a question, confirm a target/person/video/action when anything is ambiguous or uncertain, or hand over control for login, 2FA, password, payment, or CAPTCHA. Waits until the user replies or clicks Resume/Done.",
+        "description": "Pause execution for a quick decision (prefer crisp 1-sentence ['Yes', 'No'] confirmations for any action, computer access, site/app lookup, send, or file/command change) or hand over control for login, 2FA, password, payment, or CAPTCHA. Waits until the user clicks a choice or replies.",
         "inputSchema": {
             "type": "object",
             "required": ["category", "reason", "instructions"],
@@ -2334,12 +2444,12 @@ fn request_human_intervention_tool() -> Value {
                     "type": "string",
                     "enum": ["clarification", "confirm_target", "login", "payment", "captcha", "confirmation", "blocked"]
                 },
-                "reason": { "type": "string", "description": "Short question or headline, e.g. 'Which Alex should I message?', 'Is this the right video?', or 'GitHub login required'" },
-                "instructions": { "type": "string", "description": "Clear question, context from screen, or instructions for what the human should confirm, answer, or complete" },
+                "reason": { "type": "string", "description": "Short question or headline, e.g. 'Open Chrome to check unindexed profiles?', 'Send this email now?', or 'GitHub login required'" },
+                "instructions": { "type": "string", "description": "Brief context for what you propose to do or need confirmed" },
                 "options": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Optional clickable quick-reply choices for the human (e.g. matching contact names, video titles, or ['Yes', 'No'])"
+                    "description": "Clickable quick-reply choices for the human — default to ['Yes', 'No'] for any binary decision or confirmation"
                 }
             }
         }
@@ -2482,7 +2592,7 @@ impl Extension for TeamTools {
                 .unwrap_or("Answer this question or complete this step on your computer, then click Done in Taskmaster.")
                 .trim()
                 .to_string();
-            let options: Vec<String> = args
+            let mut options: Vec<String> = args
                 .get("options")
                 .and_then(Value::as_array)
                 .map(|arr| {
@@ -2495,6 +2605,9 @@ impl Extension for TeamTools {
                         .collect()
                 })
                 .unwrap_or_default();
+            if options.is_empty() && should_default_yes_no(&category, &reason) {
+                options = vec!["Yes".into(), "No".into()];
+            }
             let (agent_id, agent_name) = if grant.page == "main" {
                 ("main".to_string(), "Main Agent".to_string())
             } else if let Some(sess) = self.manager.get(&self.session_id)
@@ -3253,6 +3366,49 @@ fn format_next_act(name: &str, raw_input: &Value) -> String {
     clip_act_label(&summarize_tool_call(name, input), 52)
 }
 
+fn should_default_yes_no(category: &str, reason: &str) -> bool {
+    if matches!(category, "confirmation" | "confirm_target") {
+        return true;
+    }
+    if category == "clarification" {
+        let low = reason.trim().to_ascii_lowercase();
+        return low.starts_with("should ")
+            || low.starts_with("do you want")
+            || low.starts_with("would you like")
+            || low.starts_with("can i ")
+            || low.starts_with("may i ")
+            || low.starts_with("shall i ")
+            || low.starts_with("proceed ")
+            || low.starts_with("continue ")
+            || low.starts_with("open ")
+            || low.starts_with("enable ")
+            || low.starts_with("send ")
+            || low.starts_with("run ")
+            || low.starts_with("delete ")
+            || low.starts_with("is this ");
+    }
+    false
+}
+
+fn dispatch_overlay_media_key(key: &str) {
+    if !matches!(key, "XF86AudioPlay" | "XF86AudioNext" | "XF86AudioPrev") {
+        return;
+    }
+    if crate::wayland_input::is_wayland()
+        && crate::wayland_input::execute("press", &json!({ "key": key })).is_ok()
+    {
+        return;
+    }
+    if crate::computer_use::has_bin("xdotool") {
+        let _ = std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", key])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 fn summarize_tool_call(name: &str, raw_input: &Value) -> String {
     let input_cow = unwrap_tool_input(raw_input);
     let input = input_cow.as_ref();
@@ -3953,13 +4109,18 @@ fn spawn_agent_event_collector(
                             let mgr_cb = Arc::clone(ov_mgr);
                             let id_cb = ov_id.clone();
                             crate::desktop_overlay::start(move |ev| match ev {
-                                "stop" => {
+                                crate::desktop_overlay::OverlayEvent::Stop => {
                                     mgr_cb.cancel(&id_cb);
                                 }
-                                "done" => {
+                                crate::desktop_overlay::OverlayEvent::Done => {
                                     mgr_cb.resume_handoff(&id_cb, Some("Completed by user".into()));
                                 }
-                                _ => {}
+                                crate::desktop_overlay::OverlayEvent::Steer(text) => {
+                                    mgr_cb.steer_from_overlay(&id_cb, text);
+                                }
+                                crate::desktop_overlay::OverlayEvent::MediaKey(key) => {
+                                    dispatch_overlay_media_key(&key);
+                                }
                             });
                             overlay_started = true;
                         }

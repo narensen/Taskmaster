@@ -22573,3 +22573,733 @@ html.theme-dark {
     transform: none;
   }
 }
+
+/* Bot response info button & hover metadata popover (monochrome, GPU-composited) */
+.comp-reply-meta-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.comp-info-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.comp-info-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  box-shadow: none;
+  cursor: pointer;
+  transition:
+    color 140ms ease-out,
+    background-color 140ms ease-out,
+    border-color 140ms ease-out,
+    transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comp-info-btn:hover,
+.comp-info-btn:focus-visible {
+  color: var(--ink);
+  background: var(--bg-hover);
+  border-color: var(--line);
+}
+
+.comp-info-btn:active {
+  transform: scale(0.96);
+}
+
+.comp-info-pop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  min-width: 240px;
+  max-width: 340px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate3d(0, 4px, 0);
+  transition:
+    opacity 150ms ease-out,
+    transform 160ms cubic-bezier(0.23, 1, 0.32, 1),
+    visibility 0s linear 160ms;
+}
+
+.comp-info-wrap:hover .comp-info-pop,
+.comp-info-wrap:focus-within .comp-info-pop {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 150ms ease-out,
+    transform 160ms cubic-bezier(0.23, 1, 0.32, 1),
+    visibility 0s linear 0s;
+}
+
+.comp-info-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.comp-info-key {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.comp-info-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink);
+  text-align: right;
+  word-break: break-word;
+}
+
+.shell.no-motion .comp-info-pop,
+.shell.no-motion .comp-info-btn {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comp-info-pop {
+    transform: none;
+    transition: opacity 120ms ease-out;
+  }
+  .comp-info-btn:active {
+    transform: none;
+  }
+}
+
+/* ============================================================================
+   Bot Interaction UI/UX Polish (Operate Mode, Monochrome, 68ch Reading Rhythm)
+   ============================================================================ */
+
+.comp-bot-page .comp-chat-head {
+  height: auto;
+  min-height: 46px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.comp-bot-page .comp-head-pill {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  transition:
+    color 140ms ease-out,
+    background-color 140ms ease-out,
+    border-color 140ms ease-out;
+}
+
+.comp-bot-page .comp-head-pill:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+
+.comp-bot-page .comp-head-pill.is-open,
+.comp-bot-page .comp-head-pill.is-ready {
+  color: var(--ink);
+  background: var(--bg-elev);
+  border-color: var(--line);
+}
+
+.comp-bot-page .comp-messages-inner {
+  max-width: 740px;
+  gap: 26px;
+  padding: 20px 18px 28px;
+}
+
+.comp-bot-page .comp-turn {
+  gap: 12px;
+}
+
+.comp-bot-page .comp-msg-user {
+  max-width: min(80%, 540px);
+  padding: 10px 15px;
+  border-radius: 14px 14px 4px 14px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink);
+}
+
+.comp-bot-page .comp-msg-user-text {
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.comp-bot-page .comp-msg-bot {
+  gap: 8px;
+}
+
+.comp-bot-page .comp-bot-meta {
+  gap: 7px;
+  min-height: 24px;
+}
+
+.comp-bot-page .comp-bot-author {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+}
+
+.comp-bot-page .comp-bot-reply {
+  font-size: 14.5px;
+  line-height: 1.64;
+  color: var(--ink);
+  max-width: 70ch;
+}
+
+.comp-bot-page .comp-steps-card {
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+}
+
+.comp-bot-page .comp-steps-toggle {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.comp-bot-page .comp-steps-toggle:hover {
+  color: var(--ink);
+}
+
+.comp-bot-page .comp-composer-dock {
+  padding: 8px 16px 16px;
+  border-top: none;
+  background: linear-gradient(to top, var(--bg) 78%, transparent);
+}
+
+.comp-bot-page .comp-composer-dock-inner {
+  max-width: 740px;
+}
+
+.comp-bot-page .comp-composer-box {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  padding: 10px 12px 8px;
+  box-shadow: none;
+  transition: border-color 150ms ease-out;
+}
+
+.comp-bot-page .comp-composer-box:focus-within {
+  border-color: var(--line-strong);
+}
+
+.comp-bot-page .comp-composer-input {
+  font-size: 14px;
+  line-height: 1.5;
+  padding: 2px 4px 6px;
+}
+
+.comp-bot-page .comp-send-btn {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  border-radius: 9px;
+}
+
+.comp-bot-page .comp-suggestion-card {
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  padding: 11px 13px;
+  text-align: left;
+  transition:
+    border-color 140ms ease-out,
+    background-color 140ms ease-out,
+    transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.comp-bot-page .comp-suggestion-card:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+  transform: translate3d(0, -1px, 0);
+}
+
+.comp-bot-page .comp-suggestion-card:active {
+  transform: scale(0.985);
+}
+
+.comp-info-btn.is-copied {
+  color: var(--ink);
+}
+
+.comp-reply-meta-foot {
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.shell.no-motion .comp-bot-page .comp-suggestion-card:hover,
+.shell.no-motion .comp-bot-page .comp-suggestion-card:active {
+  transform: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell .comp-bot-page .comp-suggestion-card:hover,
+  .shell .comp-bot-page .comp-suggestion-card:active {
+    transform: none;
+  }
+}
+
+/* ============================================================================
+   Impeccable Scale, Sidebar Presence & Monochrome Tonal Contrast (DMs + Runs)
+   Bigger, clearer sidebar & elements, crisp contrast in both dark & light,
+   and clean natural-language Reasoning trail styling.
+   ============================================================================ */
+
+/* 1. Bigger, clearer, higher-craft sidebar */
+.shell {
+  --side: 262px;
+}
+
+.shell .side {
+  width: auto;
+  min-width: 0;
+}
+
+.shell .side-brand-row {
+  padding: 10px 12px 6px;
+}
+
+.shell .side-brand {
+  font-size: 15.5px;
+  font-weight: 600;
+  gap: 9px;
+}
+
+.shell .side-brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+.shell .side-new-run-btn {
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  border-radius: 8px;
+}
+
+.shell .side-search {
+  padding: 4px 10px 8px;
+}
+
+.shell .side-search .palette-hint {
+  height: 36px;
+  min-height: 36px;
+  padding: 0 11px;
+  font-size: 13.5px;
+  border-radius: 9px;
+}
+
+.shell .side .nav {
+  padding: 4px 10px 10px;
+  max-height: 46%;
+}
+
+.shell .side .nav-section-toggle {
+  min-height: 26px;
+  height: 26px;
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+  margin-top: 8px;
+  padding: 0 8px;
+  gap: 7px;
+}
+
+.shell .side .nav a {
+  height: 34px;
+  min-height: 34px;
+  padding: 0 10px;
+  gap: 10px;
+  font-size: 14px;
+  border-radius: 9px;
+}
+
+.shell .side .runlist {
+  padding: 8px 10px 6px;
+}
+
+.shell .side .runrow {
+  min-height: 38px;
+  padding: 7px 10px;
+  font-size: 13.5px;
+  border-radius: 9px;
+}
+
+.shell .side-bots {
+  padding: 10px 10px 8px;
+  gap: 8px;
+}
+
+.shell .side-bots-title {
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+}
+
+.shell .side-bots-count {
+  font-size: 11.5px;
+  padding: 2px 7px;
+}
+
+.shell .side-bots-add {
+  width: 28px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  border-radius: 8px;
+}
+
+.shell .side-bot-row {
+  min-height: 42px;
+  padding: 7px 10px !important;
+  gap: 10px;
+  border-radius: 10px;
+}
+
+.shell .side-bot-row-name {
+  font-size: 14px;
+}
+
+.shell .side-foot {
+  padding: 8px 12px;
+}
+
+.shell .side-foot-ico-btn {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+}
+
+/* 2. Bigger elements + crisp monochrome tonal contrast in Bot DMs (Dark & Light) */
+.comp-bot-page .comp-chat-head {
+  min-height: 52px;
+  padding: 8px 18px;
+}
+
+.comp-bot-page .bot-chat-name {
+  font-size: 15px;
+}
+
+.comp-bot-page .comp-head-pill {
+  height: 32px;
+  min-height: 32px;
+  padding: 0 11px;
+  font-size: 13px;
+  border-radius: 9px;
+}
+
+.comp-bot-page .comp-icon-btn {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 9px;
+}
+
+.comp-bot-page .comp-messages-inner {
+  max-width: 780px;
+  gap: 28px;
+  padding: 24px 22px 32px;
+}
+
+.comp-bot-page .comp-bot-author {
+  font-size: 14px;
+}
+
+.comp-bot-page .comp-msg-user {
+  max-width: min(82%, 580px);
+  padding: 12px 17px;
+  border-radius: 16px 16px 5px 16px;
+}
+
+.comp-bot-page .comp-msg-user-text {
+  font-size: 15px;
+  line-height: 1.58;
+}
+
+.comp-bot-page .comp-bot-reply {
+  font-size: 15.5px;
+  line-height: 1.66;
+  max-width: 72ch;
+}
+
+.comp-bot-page .comp-composer-dock-inner {
+  max-width: 780px;
+}
+
+.comp-bot-page .comp-composer-box {
+  padding: 12px 14px 10px;
+  border-radius: 16px;
+}
+
+.comp-bot-page .comp-composer-input {
+  font-size: 15px;
+  line-height: 1.55;
+  padding: 4px 6px 8px;
+}
+
+.comp-bot-page .comp-send-btn {
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  border-radius: 10px;
+}
+
+.comp-bot-page .comp-suggestion-card {
+  padding: 13px 16px;
+  border-radius: 13px;
+  font-size: 14px;
+}
+
+.comp-info-btn {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+}
+
+/* Reasoning / activity trail (no raw tool badges) */
+.comp-bot-page .comp-live-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  color: var(--muted);
+  padding: 2px 0;
+}
+
+.comp-bot-page .comp-reasoning-card {
+  border-radius: 11px;
+  max-width: 68ch;
+}
+
+.comp-bot-page .comp-reasoning-card .comp-steps-toggle {
+  padding: 8px 12px;
+  font-size: 13px;
+  gap: 7px;
+}
+
+.comp-bot-page .comp-reasoning-label {
+  font-weight: 550;
+  color: var(--ink);
+}
+
+.comp-bot-page .comp-reasoning-body {
+  padding: 0 14px 12px 30px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.comp-bot-page .comp-trail-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+}
+
+/* Dark mode: crisp monochrome tonal layering for Bot DMs AND Runs */
+.shell.theme-dark .comp-chat-main {
+  background: #08080B;
+}
+
+.shell.theme-dark .comp-bot-page .comp-chat-head {
+  background: #0C0C10;
+  border-bottom-color: rgba(255, 255, 255, 0.09);
+}
+
+.shell.theme-dark .comp-bot-page .comp-msg-user {
+  background: #1D1D24;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: #F7F7FA;
+}
+
+.shell.theme-dark .comp-bot-page .comp-bot-reply {
+  color: #ECECF2;
+}
+
+.shell.theme-dark .comp-bot-page .comp-reasoning-card {
+  background: #111116;
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.shell.theme-dark .comp-bot-page .comp-composer-box {
+  background: #14141A;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.shell.theme-dark .comp-bot-page .comp-composer-box:focus-within {
+  background: #17171E;
+  border-color: rgba(255, 255, 255, 0.30);
+}
+
+.shell.theme-dark .comp-bot-page .comp-suggestion-card {
+  background: #131319;
+  border-color: rgba(255, 255, 255, 0.11);
+}
+
+.shell.theme-dark .comp-bot-page .comp-suggestion-card:hover {
+  background: #1B1B23;
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+/* Light mode: crisp monochrome tonal layering for Bot DMs AND Runs */
+.shell.theme-light .comp-chat-main {
+  background: #FFFFFF;
+}
+
+.shell.theme-light .comp-bot-page .comp-chat-head {
+  background: #F7F8FA;
+  border-bottom-color: #E2E5EB;
+}
+
+.shell.theme-light .comp-bot-page .comp-msg-user {
+  background: #ECEEF2;
+  border: 1px solid #D5D9E2;
+  color: #111216;
+}
+
+.shell.theme-light .comp-bot-page .comp-reasoning-card {
+  background: #F6F7F9;
+  border-color: #E2E5EB;
+}
+
+.shell.theme-light .comp-bot-page .comp-composer-box {
+  background: #F5F6F8;
+  border: 1px solid #D3D7E0;
+}
+
+.shell.theme-light .comp-bot-page .comp-composer-box:focus-within {
+  background: #FFFFFF;
+  border-color: #8D94A3;
+}
+
+.shell.theme-light .comp-bot-page .comp-suggestion-card {
+  background: #F6F7F9;
+  border-color: #DFE2E9;
+}
+
+/* 3. Matching contrast & bigger readable typography for Runs (RunView) */
+.shell .run-main .flow-top {
+  min-height: 52px;
+  padding: 10px 18px;
+}
+
+.shell .run-main .flow-top-headline {
+  font-size: 15.5px;
+  font-weight: 600;
+}
+
+.shell .run-main .flow-note {
+  padding: 14px 18px;
+  border-radius: 14px;
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.shell .run-main .flow-said {
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.shell .run-main .flow-ask,
+.shell .run-main .flow-end {
+  padding: 16px 18px;
+  border-radius: 14px;
+  font-size: 14.5px;
+}
+
+.shell .run-main .flow-life {
+  font-size: 14.5px;
+  line-height: 1.55;
+}
+
+.shell.theme-dark .run-main {
+  background: #08080B;
+}
+
+.shell.theme-dark .run-main .flow-top {
+  background: #0C0C10;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.shell.theme-dark .run-main .flow-note {
+  background: #1B1B22;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: #F4F4F7;
+}
+
+.shell.theme-dark .run-main .flow-ask,
+.shell.theme-dark .run-main .flow-end {
+  background: #131319;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.shell.theme-dark .run-main .composer-bar {
+  background: #0C0C10;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.shell.theme-light .run-main {
+  background: #FFFFFF;
+}
+
+.shell.theme-light .run-main .flow-top {
+  background: #F7F8FA;
+  border-bottom: 1px solid #E2E5EB;
+}
+
+.shell.theme-light .run-main .flow-note {
+  background: #ECEEF2;
+  border: 1px solid #D5D9E2;
+  color: #111216;
+}
+
+.shell.theme-light .run-main .flow-ask,
+.shell.theme-light .run-main .flow-end {
+  background: #F6F7F9;
+  border: 1px solid #DFE2E9;
+}

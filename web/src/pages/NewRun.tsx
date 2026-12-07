@@ -145,10 +145,8 @@ export function NewRun() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // A role with no provider opens the options, so the question is asked where it is answered.
-  useEffect(() => {
-    if (settings.data && missing.length) setAdvanced(true);
-  }, [settings.data, missing.length]);
+  // Roles & pages opens as a modal when the user clicks Options / More roles, or on submit
+  // if a required role is still unconfigured (never blocking the composer on initial load).
 
   const importIssue = async () => {
     const raw = issueUrl.trim();
@@ -521,9 +519,20 @@ export function NewRun() {
         </div>
         <Problem error={action.error} />
         {noneInstalled(providers.data) && <ProviderSetup providers={list} checking={providers.isFetching} />}
-        <div className="roles-pop-anchor">
-          {advanced && (
-            <section ref={rolesPopRef} className="ask-advanced roles-popup" role="dialog" aria-label="Roles and pages">
+        {advanced && (
+          <div
+            className="roles-modal-backdrop"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setAdvanced(false);
+            }}
+          >
+            <section
+              ref={rolesPopRef}
+              className="ask-advanced roles-popup roles-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Roles and pages"
+            >
               <div className="row between">
                 <h2 className="section-title">Roles and pages</h2>
                 <button type="button" className="icon" aria-label="Close options" onClick={() => setAdvanced(false)}>
@@ -569,8 +578,8 @@ export function NewRun() {
                 </button>
               </div>
             </section>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );

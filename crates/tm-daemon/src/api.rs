@@ -1582,6 +1582,13 @@ impl App {
         if active.contains_key(id) {
             return Err(fail(StatusCode::CONFLICT, format!("run `{id}` is in progress")));
         }
+        if !ctx.path.join(".git").exists() {
+            let _ = std::fs::create_dir_all(&ctx.path);
+            let _ = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&ctx.path)
+                .status();
+        }
         let workspace_local = match ctx.records.meta(id)? {
             Some(meta) => meta.branch.is_none(),
             None => request.workspace.as_deref() == Some("local") || !crate::git::has_head(&ctx.path),

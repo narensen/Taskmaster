@@ -287,25 +287,38 @@ impl UsageTracker {
         }
     }
 
-    /// Clear expired rate-limit windows (past ISO `resets_at`, or legacy relative strings like
-    /// `"in 75h50m50s"` whose `updated_at + delta` has already passed).
+    /// Clear expired or stale rate-limit windows (past ISO `resets_at`, legacy relative strings
+    /// whose `updated_at + delta` has passed, or 5-hour windows older than 6 hours without refresh).
     pub fn prune_expired(&self) {
         let now = unix_now_secs();
         let mut state = self.inner.lock().unwrap();
         let mut changed = false;
         for entry in state.map.values_mut() {
             let updated_secs = parse_iso_epoch(&entry.updated_at).unwrap_or(now);
-            if let Some(ref w5) = entry.window_5h
-                && window_is_expired(w5, updated_secs, now)
-            {
-                entry.window_5h = None;
-                changed = true;
+            let age_secs = now.saturating_sub(updated_secs);
+            if let Some(ref mut w5) = entry.window_5h {
+                if age_secs > 6 * 3600 || window_is_expired(w5, updated_secs, now) {
+                    entry.window_5h = None;
+                    changed = true;
+                } else if let Some(ref raw) = w5.resets_at {
+                    let norm = normalize_reset_timestamp(raw, updated_secs);
+                    if &norm != raw {
+                        w5.resets_at = Some(norm);
+                        changed = true;
+                    }
+                }
             }
-            if let Some(ref w7) = entry.window_7d
-                && window_is_expired(w7, updated_secs, now)
-            {
-                entry.window_7d = None;
-                changed = true;
+            if let Some(ref mut w7) = entry.window_7d {
+                if age_secs > 8 * 86_400 || window_is_expired(w7, updated_secs, now) {
+                    entry.window_7d = None;
+                    changed = true;
+                } else if let Some(ref raw) = w7.resets_at {
+                    let norm = normalize_reset_timestamp(raw, updated_secs);
+                    if &norm != raw {
+                        w7.resets_at = Some(norm);
+                        changed = true;
+                    }
+                }
             }
             let next_warn = entry.is_near_limit();
             if entry.warning != next_warn {

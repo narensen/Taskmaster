@@ -277,9 +277,60 @@ impl Store {
         out
     }
 
-    /// Enabled store skills: what the planner may attach.
+    /// Enabled store skills: what the planner may attach automatically.
     pub fn enabled(&self) -> Vec<Skill> {
         self.list(Path::new("/nonexistent")).into_iter().filter(|s| s.place == "store" && s.enabled).collect()
+    }
+
+    /// All skills available to ingest for `project`: enabled store skills plus discovered
+    /// project skills (and machine/home universal skills outside unit tests) not explicitly
+    /// disabled in the store.
+    pub fn available(&self, project: &Path) -> Vec<Skill> {
+        let disabled: std::collections::HashSet<String> = self
+            .registry()
+            .skills
+            .into_iter()
+            .filter(|r| !r.enabled)
+            .map(|r| r.name)
+            .collect();
+        self.list(project)
+            .into_iter()
+            .filter(|s| {
+                if s.place == "store" {
+                    s.enabled
+                } else if cfg!(test) {
+                    s.place == "project" && !disabled.contains(&s.name)
+                } else {
+                    !disabled.contains(&s.name)
+                }
+            })
+            .collect()
+    }
+
+    /// Resolve the `SKILL.md` file path on disk for `skill`.
+    fn skill_file_path(&self, project: &Path, skill: &Skill) -> PathBuf {
+        if skill.place == "project" {
+            let p = PathBuf::from(&skill.path);
+            if p.is_absolute() { p } else { project.join(p) }
+        } else {
+            PathBuf::from(&skill.path)
+        }
+    }
+
+    /// Read a skill's `SKILL.md` instructions (stripping YAML front-matter), capped at `max_chars`.
+    pub fn read_body(&self, project: &Path, name: &str, max_chars: usize) -> Option<String> {
+        let skill = self.available(project).into_iter().find(|s| s.name == name)?;
+        let raw = std::fs::read_to_string(self.skill_file_path(project, &skill)).ok()?;
+        let body = strip_front_matter(&raw).trim();
+        if body.is_empty() {
+            return None;
+        }
+        let clipped: String = body.chars().take(max_chars).collect();
+        if body.chars().count() > max_chars {
+            Some(format!("{clipped}\n…(truncated; read full SKILL.md for remaining details)"))
+        } else {
+            Some(clipped)
+        }
     }
 }
 
@@ -731,16 +782,65 @@ impl Store {
     /// Copy the named enabled skills into `worktree/.taskmaster/skills/`. Returns the ones
     /// copied, with their descriptions.
     pub fn deliver(&self, names: &[String], worktree: &Path) -> Vec<(String, String)> {
-        let enabled = self.enabled();
+        self.deliver_for_project(Path::new("/nonexistent"), names, worktree)
+            .into_iter()
+            .map(|(n, d, _)| (n, d))
+            .collect()
+    }
+
+    /// Copy the named available skills (from store, project, or home/universal skill directories)
+    /// into `worktree/.taskmaster/skills/`. Returns `(name, description, body_excerpt)` for each
+    /// delivered skill so workers can ingest the instructions immediately even without extra reads.
+    pub fn deliver_for_project(
+        &self,
+        project: &Path,
+        names: &[String],
+        worktree: &Path,
+    ) -> Vec<(String, String, Option<String>)> {
+        let available = self.available(project);
         let mut out = Vec::new();
         for name in names {
-            let Some(skill) = enabled.iter().find(|s| &s.name == name) else { continue };
+            let Some(skill) = available.iter().find(|s| &s.name == name) else { continue };
+            let file = self.skill_file_path(project, skill);
+            let Some(src_dir) = file.parent() else { continue };
             let dest = worktree.join(".taskmaster/skills").join(name);
-            if copy_dir(&self.root.join(name), &dest, 0).is_ok() {
-                out.push((name.clone(), skill.description.clone()));
+            let copied = if src_dir == dest {
+                true
+            } else {
+                copy_dir(src_dir, &dest, 0).is_ok()
+            };
+            if copied {
+                let body = std::fs::read_to_string(&file).ok().and_then(|raw| {
+                    let b = strip_front_matter(&raw).trim().to_string();
+                    if b.is_empty() {
+                        None
+                    } else if b.chars().count() > 2400 {
+                        let clipped: String = b.chars().take(2400).collect();
+                        Some(format!("{clipped}\n…(read `.taskmaster/skills/{name}/SKILL.md` for full instructions)"))
+                    } else {
+                        Some(b)
+                    }
+                });
+                out.push((name.clone(), skill.description.clone(), body));
             }
         }
         out
+    }
+}
+
+fn strip_front_matter(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let Some(rest) = trimmed.strip_prefix("---") else {
+        return text;
+    };
+    let Some(rest) = rest.strip_prefix('\n').or_else(|| rest.strip_prefix("\r\n")) else {
+        return text;
+    };
+    if let Some(end) = rest.find("\n---") {
+        let after = &rest[end + 4..];
+        after.strip_prefix('\n').or_else(|| after.strip_prefix("\r\n")).unwrap_or(after)
+    } else {
+        text
     }
 }
 
@@ -772,7 +872,7 @@ fn encode(text: &str) -> String {
     out
 }
 
-/// The skills a person asked for in a prompt: `skill \`name\`` or `$name`.
+/// The skills a person asked for in a prompt: `skill \`name\``, `$name`, or `/name`.
 pub fn asked_for(prompt: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |name: &str| {
@@ -786,10 +886,12 @@ pub fn asked_for(prompt: &str) -> Vec<String> {
         }
     }
     for word in prompt.split_whitespace() {
-        if let Some(name) = word.strip_prefix('$')
+        let stripped = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | '`' | '.' | ',' | ';' | ':' | '!' | '?'));
+        if let Some(name) = stripped.strip_prefix('$').or_else(|| stripped.strip_prefix('/'))
             && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !name.contains('/')
         {
-            push(name.trim_end_matches(['.', ',', ';', ':', ')']));
+            push(name.trim_end_matches(['.', ',', ';', ':', ')', '!', '?']));
         }
     }
     out

@@ -970,7 +970,7 @@ function SideFooter({ path, onPick, showBots }: { path: string; onPick: () => vo
   const targetBot = studio.waitingComputer?.bot_id || "taskmaster-pa";
   return (
     <div className="side-foot">
-      {showBots && (
+      {showBots && studio.mood !== "idle" && (
         <Link
           to={`/bots?bot=${encodeURIComponent(targetBot)}`}
           className={`side-bot-status side-foot-status mood-${studio.mood}`}
@@ -991,8 +991,16 @@ function SideFooter({ path, onPick, showBots }: { path: string; onPick: () => vo
                 aria-label="Toggle floating orb"
                 onClick={() => {
                   onPick();
-                  if (isDesktop()) void toggleOrbWindow();
-                  else navigate("/orb");
+                  if (isDesktop()) {
+                    void toggleOrbWindow().then(
+                      (opened) => {
+                        if (opened === null) navigate("/orb");
+                      },
+                      () => navigate("/orb"),
+                    );
+                  } else {
+                    navigate("/orb");
+                  }
                 }}
               >
                 <Sparkles size={15} strokeWidth={1.6} />
@@ -1554,6 +1562,7 @@ export function App() {
                   <kbd>{MOD} K</kbd>
                 </button>
               </div>
+              {showBots && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
               <nav className="nav">
                 <SidebarGroup
                   label="Studio"
@@ -1589,17 +1598,7 @@ export function App() {
                   onPick={closeDrawer}
                 />
               </nav>
-              <RunList
-                runs={runs.data}
-                path={path}
-                onPick={closeDrawer}
-                botsSection={
-                  showBots && !botSurface ? (
-                    <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} embedded />
-                  ) : undefined
-                }
-              />
-              {showBots && botSurface && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              <RunList runs={runs.data} path={path} onPick={closeDrawer} />
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>
             {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}

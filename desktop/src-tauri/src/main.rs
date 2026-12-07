@@ -108,17 +108,25 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     let url: tauri::Url = format!("{}/orb", base.trim_end_matches('/'))
         .parse()
         .map_err(|e: tauri::url::ParseError| e.to_string())?;
-    let builder = WebviewWindowBuilder::new(app, "orb", WebviewUrl::External(url))
-        .title("Taskmaster Orb")
-        .inner_size(240.0, 300.0)
-        .resizable(false)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .zoom_hotkeys_enabled(false)
-        .initialization_script(&script);
-    let win = builder.build().map_err(|e| e.to_string())?;
+    let build_orb = |transparent: bool| {
+        let mut b = WebviewWindowBuilder::new(app, "orb", WebviewUrl::External(url.clone()))
+            .title("Taskmaster Orb")
+            .inner_size(260.0, 320.0)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .zoom_hotkeys_enabled(false)
+            .initialization_script(&script);
+        if transparent {
+            b = b.transparent(true);
+        }
+        b.build()
+    };
+    let win = build_orb(true)
+        .or_else(|_| build_orb(false))
+        .map_err(|e| e.to_string())?;
+    let _ = win.show();
     let _ = win.set_focus();
     Ok(true)
 }

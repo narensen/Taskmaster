@@ -122,7 +122,7 @@ export function OrbCompanion() {
             ? "Check error"
             : mood === "done"
               ? "Done"
-              : "Ready";
+              : "";
 
   const resolvedModel = (bot?.model_3d || "orb") as BotModel3D;
   const activeColors = {
@@ -158,7 +158,7 @@ export function OrbCompanion() {
           <span className="small strong clip">{bot?.name || "Taskmaster Orb"}</span>
         </div>
         <div className="row gap small">
-          <span className="orb-mood-pill">{moodLabel}</span>
+          {moodLabel && <span className="orb-mood-pill">{moodLabel}</span>}
           <button
             type="button"
             className="orb-mini-btn"

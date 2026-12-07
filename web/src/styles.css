@@ -24229,3 +24229,118 @@ html.theme-dark {
   outline: none;
   border-color: var(--line-strong);
 }
+
+
+/* ============================================================================
+   Strictly Boxless Reasoning Trail, Roles & Pages Modal Popup, Top Bots Rail
+   ============================================================================ */
+
+/* Strictly no boxes, borders, backgrounds, or cards inside Reasoning dropdown */
+.shell .comp-bot-page .comp-reasoning-drop,
+.shell .comp-bot-page .comp-reasoning-box,
+.shell .comp-bot-page .comp-reasoning-box .comp-thought-body,
+.shell .comp-bot-page .comp-reasoning-box .comp-trail-list,
+.shell .comp-bot-page .comp-reasoning-box .comp-trail-list li {
+  border: none !important;
+  background: transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+.shell .comp-bot-page .comp-reasoning-box {
+  margin: 4px 0 6px 19px;
+  padding: 2px 0 2px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell .comp-bot-page .comp-reasoning-box .comp-thought-body {
+  padding: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+.shell .comp-bot-page .comp-reasoning-box .comp-trail-list {
+  margin: 0;
+  padding: 0 0 0 14px;
+  list-style: disc;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.shell .comp-bot-page .comp-reasoning-box .comp-trail-list li {
+  padding: 0;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Roles & Pages centered modal popup */
+.roles-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.56);
+}
+
+.shell.theme-light .roles-modal-backdrop {
+  background: rgba(17, 18, 22, 0.32);
+}
+
+.roles-modal-backdrop .roles-modal {
+  position: relative;
+  top: auto;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  transform: none;
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(82vh, 720px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0;
+  padding: 20px 22px;
+  border-radius: 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.52);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.shell.theme-dark .roles-modal-backdrop .roles-modal {
+  background: #121218;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.shell.theme-light .roles-modal-backdrop .roles-modal {
+  background: #FFFFFF;
+  border-color: #D5D9E2;
+  box-shadow: 0 18px 48px rgba(17, 18, 22, 0.16);
+}
+
+/* Bots pinned at the top of the sidebar */
+.side > .side-bots {
+  border-top: none;
+  border-bottom: 1px solid var(--line);
+  margin: 0;
+  padding: 6px 10px 10px;
+  flex: 0 0 auto;
+}
+
+.side > .side-bots .side-bots-list {
+  max-height: 210px;
+  overflow-y: auto;
+}

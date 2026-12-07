@@ -60,9 +60,9 @@ pub fn run(project: &Path) -> DoctorReport {
             id: "git".into(),
             label: "Git repository".into(),
             category: "workspace".into(),
-            status: CheckStatus::Fail,
-            detail: "Project folder is not a git repository.".into(),
-            fix: Some("Run `git init` and make an initial commit so Taskmaster can isolate worktrees.".into()),
+            status: CheckStatus::Warn,
+            detail: "Project folder is not a git repository yet; Taskmaster will initialize git automatically when you start a run.".into(),
+            fix: Some("Optional: run `git init` and make an initial commit for parallel worktrees.".into()),
         });
     } else {
         let has_head = crate::git::has_head(project);
@@ -119,13 +119,13 @@ pub fn run(project: &Path) -> DoctorReport {
         let mut missing = Vec::new();
         for id in &chosen {
             if HARNESSES.contains(&id.as_str()) {
-                let bin = match id.as_str() {
-                    "agy" => "antigravity",
-                    "cursor" => "cursor-agent",
-                    other => other,
+                let bins: &[&str] = match id.as_str() {
+                    "agy" | "antigravity" => &["agy", "antigravity"],
+                    "cursor" => &["cursor-agent", "cursor"],
+                    other => &[other],
                 };
-                if tm_harness::sandbox::resolve_binary(bin).is_err() && !on_path(bin) {
-                    missing.push(format!("{id} (`{bin}`)"));
+                if !bins.iter().any(|b| tm_harness::sandbox::resolve_binary(b).is_ok() || on_path(b)) {
+                    missing.push(format!("{id} (`{}`)", bins[0]));
                 }
             }
         }
@@ -269,13 +269,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn doctor_reports_missing_git_as_blocker_and_policy_as_ok() {
+    fn doctor_reports_missing_git_as_warn_and_policy_as_ok() {
         let dir = std::env::temp_dir().join(format!("tm-doctor-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let report = run(&dir);
-        assert!(!report.ok);
-        assert!(report.checks.iter().any(|c| c.id == "git" && c.status == CheckStatus::Fail));
+        assert!(report.ok);
+        assert!(report.checks.iter().any(|c| c.id == "git" && c.status == CheckStatus::Warn));
         assert!(report.checks.iter().any(|c| c.id == "policy" && c.status == CheckStatus::Ok));
         let _ = std::fs::remove_dir_all(&dir);
     }

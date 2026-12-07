@@ -559,7 +559,7 @@ struct Driver {
     project_config: Option<crate::project_config::LoadedProjectConfig>,
     /// Untracked files created by `taskmaster.yaml` setup/copy before the worker ran, so
     /// ownership checks do not reject setup artifacts like `.ready`.
-    setup_artifacts: HashMap<PathBuf, BTreeSet<String>>,
+    setup_artifacts: HashMap<PathBuf, HashMap<String, Option<String>>>,
     /// Guards [`Driver::finalize`] so end-of-run cleanup/delivery/reporting runs once per turn.
     finalized: bool,
     /// Pages whose most recent repair produced no diff and was counted as passed.
@@ -862,6 +862,12 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     }
     extensions.push(crate::scheduler::ScheduleTools::for_coding(project.clone()));
     extensions.push(plan_tools.clone());
+    let mcp_hub = Arc::new(crate::mcp_http::McpHubExtension::new(project.clone()));
+    if crate::mcp_user::list(&project).iter().any(|s| s.enabled && s.transport == "http") {
+        let hub_bg = mcp_hub.clone();
+        tokio::task::spawn_blocking(move || hub_bg.refresh());
+    }
+    extensions.push(mcp_hub);
     mcp.extend(Arc::new(crate::code::Extensions(extensions)));
     mcp.on_reply({
         let live = live.clone();
@@ -2927,11 +2933,7 @@ impl Driver {
                         let reused_step = git::reset_worktree(&warm.worktree, &self.tree).and_then(|()| {
                             let yaml_cfg = self.project_config.as_ref().map(|l| &l.config);
                             crate::project_config::apply_shared_and_copy(&self.project, &warm.worktree, yaml_cfg);
-                            let pre: BTreeSet<String> = git::worktree_changes(&warm.worktree)
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|c| c.path)
-                                .collect();
+                            let pre = snapshot_setup_artifacts(&warm.worktree);
                             if pre.is_empty() {
                                 self.setup_artifacts.remove(&warm.worktree);
                             } else {
@@ -4424,7 +4426,13 @@ impl Driver {
                         &product.answer.usage,
                         product.answer.requests,
                     );
+                    let needs_compact = crate::memory::should_compact(
+                        product.answer.requests.unwrap_or(1) as usize,
+                        context_tokens,
+                        if errors.is_some() { 2 } else { 0 },
+                    );
                     let clean = errors.is_none()
+                        && !needs_compact
                         && matches!(outcome, Ok(WorkerOutcome::Passed))
                         && product.prior_clean
                         && self.config.warm_reuse_max_context > 0
@@ -4652,7 +4660,7 @@ impl Driver {
             let mut changes: Vec<git::Change> = git::worktree_changes(&product.worktree)?
                 .into_iter()
                 .filter(|c| !self.is_synced_or_unchanged(&product.worktree, c))
-                .filter(|c| ignored.is_none_or(|set| !set.contains(&c.path)))
+                .filter(|c| ignored.is_none_or(|map| !is_unchanged_setup_artifact(&product.worktree, c, map)))
                 .filter(|c| !tm_verify::is_flow_path(&c.path))
                 .collect();
             if units.len() > 1
@@ -6814,7 +6822,7 @@ impl Driver {
             .unwrap_or_default()
             .into_iter()
             .filter(|c| !self.is_synced_or_unchanged(worktree, c))
-            .filter(|c| ignored.is_none_or(|set| !set.contains(&c.path)))
+            .filter(|c| ignored.is_none_or(|map| !is_unchanged_setup_artifact(worktree, c, map)))
             .any(|c| !tm_verify::is_flow_path(&c.path))
     }
 
@@ -7763,13 +7771,16 @@ impl Driver {
         out
     }
 
-    /// What earlier attempts at this page did, for the one taking over.
+    /// What earlier attempts at this page did, plus any cross-harness / fork handoff.
     fn handoff(&self, page: &str, tier: Tier) -> anyhow::Result<String> {
+        let mut out = String::new();
+        if let Some(packet) = crate::handoff::take(&self.records, &self.id) {
+            out.push_str(&crate::handoff::brief_section(&packet));
+        }
         let attempts = self.records.attempts(&self.id, page)?;
         if attempts.is_empty() {
-            return Ok(String::new());
+            return Ok(out);
         }
-        let mut out = String::new();
         if attempts.len() >= 2 {
             let memos: Vec<crate::memory::AttemptMemo> = attempts
                 .iter()
@@ -8555,11 +8566,7 @@ impl Driver {
                 bail!("taskmaster.yaml setup `{setup_cmd}` failed: {}", clip(output.trim(), 500));
             }
         }
-        let pre: BTreeSet<String> = git::worktree_changes(&path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| c.path)
-            .collect();
+        let pre = snapshot_setup_artifacts(&path);
         if !pre.is_empty() {
             self.setup_artifacts.insert(path.clone(), pre);
         }
@@ -9925,6 +9932,49 @@ async fn ask(mut request: AgentRequest) -> anyhow::Result<Answer> {
     unreachable!("the last attempt always returns")
 }
 
+fn file_content_hash(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn snapshot_setup_artifacts(worktree: &Path) -> HashMap<String, Option<String>> {
+    git::worktree_changes(worktree)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            let hash = if c.status == 'D' { None } else { file_content_hash(&worktree.join(&c.path)) };
+            (c.path, hash)
+        })
+        .collect()
+}
+
+fn is_unchanged_setup_artifact(
+    worktree: &Path,
+    change: &git::Change,
+    snapshot: &HashMap<String, Option<String>>,
+) -> bool {
+    let Some(expected) = snapshot.get(&change.path) else {
+        return false;
+    };
+    let current = if change.status == 'D' {
+        None
+    } else {
+        file_content_hash(&worktree.join(&change.path))
+    };
+    current == *expected
+}
+
 /// Read an agent's events as they come: the text is the answer, everything goes to the
 /// run's transcript, refused calls are kept with what they asked for, a commit budget's
 /// watcher sees the tool calls and thoughts, and provider session ids / rate limits are tracked.
@@ -11190,5 +11240,35 @@ mod engine_coherence_tests {
         apply_run_end_fields(&mut err_end, &Err(anyhow::anyhow!("timed out")), &[]);
         assert_eq!(err_end["ok"], false);
         assert_eq!(err_end["error"], "timed out");
+    }
+
+    #[test]
+    fn setup_artifact_snapshot_ignores_untouched_env_but_detects_worker_edits() {
+        let root = std::env::temp_dir().join(format!("tm-engine-setup-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "Test"]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@e.com"]).current_dir(&root).status().unwrap();
+        std::fs::write(root.join("README.md"), "hi\n").unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(&root).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&root).status().unwrap();
+
+        // Simulate host `.env` provisioned before worker starts.
+        std::fs::write(root.join(".env"), "SECRET=original\n").unwrap();
+        let snap = snapshot_setup_artifacts(&root);
+        let change = git::Change { status: 'A', path: ".env".into() };
+        assert!(is_unchanged_setup_artifact(&root, &change, &snap));
+
+        // If worker modifies `.env`, it must no longer be ignored so policy can reject it.
+        std::fs::write(root.join(".env"), "SECRET=modified_by_worker\n").unwrap();
+        assert!(!is_unchanged_setup_artifact(&root, &change, &snap));
+
+        // A brand-new `.env.prod` created by the worker is never in the snapshot.
+        std::fs::write(root.join(".env.prod"), "NEW=1\n").unwrap();
+        let new_change = git::Change { status: 'A', path: ".env.prod".into() };
+        assert!(!is_unchanged_setup_artifact(&root, &new_change, &snap));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

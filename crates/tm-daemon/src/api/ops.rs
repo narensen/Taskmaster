@@ -136,6 +136,187 @@ pub(super) async fn probe_runner(State(app): State<Arc<App>>, UrlPath(id): UrlPa
     ok(json!({ "health": health }))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct EnrollRunnerBody {
+    label: String,
+    labels: Vec<String>,
+    max_parallel: Option<usize>,
+    ttl_secs: Option<u64>,
+}
+
+/// `POST /api/runners/enroll` — mint a one-time runner enrollment token + join CLI command.
+pub(super) async fn enroll_runner(
+    State(app): State<Arc<App>>,
+    body: Option<Json<EnrollRunnerBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let created = crate::mesh::create_enrollment(
+        &app.project(),
+        &body.label,
+        body.labels,
+        body.max_parallel,
+        body.ttl_secs,
+    )
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    let hub = app
+        .owner_auth
+        .public_url()
+        .unwrap_or_else(|| format!("http://{}", app.addr));
+    let join_command = format!(
+        "taskmaster runner join --hub {} --token {}",
+        hub.trim_end_matches('/'),
+        created.token
+    );
+    ok(json!({
+        "enrollment": created,
+        "hub_url": hub,
+        "join_command": join_command,
+    }))
+}
+
+/// Public `POST /api/runners/register` — exchange a one-time enrollment token for a runner bearer token.
+pub(super) async fn register_runner(
+    State(app): State<Arc<App>>,
+    Json(req): Json<crate::mesh::RegisterRunnerRequest>,
+) -> Reply {
+    let (runner, runner_token) = crate::mesh::register_runner(&app.project(), req)
+        .map_err(|err| fail(StatusCode::UNAUTHORIZED, format!("{err:#}")))?;
+    ok(json!({ "runner": runner, "runner_token": runner_token }))
+}
+
+/// `GET /api/runners/enrolled` — list Self-Hosted Orb runners and recent remote jobs.
+pub(super) async fn list_enrolled_runners(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({
+        "runners": crate::mesh::list_enrolled_runners(&app.project()),
+        "jobs": crate::mesh::list_jobs(&app.project(), None),
+    }))
+}
+
+/// `POST /api/runners/enrolled/{id}/revoke` — revoke an enrolled runner.
+pub(super) async fn revoke_enrolled_runner(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let revoked = crate::mesh::revoke_enrolled_runner(&app.project(), &id)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    if !revoked {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown runner `{id}`")));
+    }
+    ok(json!({ "ok": true, "id": id }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct DispatchRunnerJobBody {
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    kind: String,
+    prompt: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+/// `POST /api/runners/{id}/dispatch` — queue work for an enrolled remote runner.
+pub(super) async fn dispatch_runner_job(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<DispatchRunnerJobBody>,
+) -> Reply {
+    let job = crate::mesh::enqueue_job(
+        &app.project(),
+        &id,
+        body.run_id,
+        &body.kind,
+        &body.prompt,
+        body.payload,
+    )
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "job": job }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct RunnerHeartbeatBody {
+    active_jobs: usize,
+    load_avg: f64,
+    harnesses: Option<Vec<String>>,
+    public_url: Option<String>,
+}
+
+fn require_runner_token(app: &App, runner_id: &str, headers: &axum::http::HeaderMap) -> Result<(), super::ApiError> {
+    let Some(tok) = super::bearer(headers) else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "runner bearer token required"));
+    };
+    if !crate::mesh::authenticate_runner(&app.project(), runner_id, tok) {
+        return Err(fail(StatusCode::UNAUTHORIZED, "invalid or revoked runner token"));
+    }
+    Ok(())
+}
+
+/// Runner-authenticated `POST /api/runners/{id}/heartbeat`.
+pub(super) async fn runner_heartbeat(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<RunnerHeartbeatBody>,
+) -> Reply {
+    require_runner_token(&app, &id, &headers)?;
+    let runner = crate::mesh::heartbeat_runner(
+        &app.project(),
+        &id,
+        body.active_jobs,
+        body.load_avg,
+        body.harnesses,
+        body.public_url,
+    )
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "runner": runner }))
+}
+
+/// Runner-authenticated `POST /api/runners/{id}/jobs/poll` — claim next queued job (works behind NAT).
+pub(super) async fn runner_poll_job(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Reply {
+    require_runner_token(&app, &id, &headers)?;
+    let _ = crate::mesh::heartbeat_runner(&app.project(), &id, 0, 0.0, None, None);
+    let job = crate::mesh::poll_next_job(&app.project(), &id)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "job": job }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct RunnerReportJobBody {
+    status: String,
+    exit_code: Option<i32>,
+    output: Option<String>,
+    error: Option<String>,
+}
+
+/// Runner-authenticated `POST /api/runners/{id}/jobs/{job_id}/report`.
+pub(super) async fn runner_report_job(
+    State(app): State<Arc<App>>,
+    UrlPath((id, job_id)): UrlPath<(String, String)>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<RunnerReportJobBody>,
+) -> Reply {
+    require_runner_token(&app, &id, &headers)?;
+    let job = crate::mesh::report_job(
+        &app.project(),
+        &id,
+        &job_id,
+        &body.status,
+        body.exit_code,
+        body.output,
+        body.error,
+    )
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "job": job }))
+}
+
 pub(crate) async fn list_environments(State(app): State<Arc<App>>) -> Reply {
     let envs = crate::mesh::list_nodes(&app.project(), "environments.json");
     ok(json!({ "environments": envs }))
@@ -170,9 +351,18 @@ pub(super) async fn remove_environment(State(app): State<Arc<App>>, UrlPath(id):
 #[derive(Deserialize)]
 pub(super) struct McpBody {
     name: String,
+    #[serde(default = "default_mcp_transport")]
+    transport: String,
+    #[serde(default)]
     command: String,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    oauth: Option<crate::mcp_user::McpOAuthConfig>,
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
@@ -183,6 +373,10 @@ pub(super) struct McpBody {
     require_approval: Option<bool>,
 }
 
+fn default_mcp_transport() -> String {
+    "stdio".into()
+}
+
 pub(super) async fn list_mcp(State(app): State<Arc<App>>) -> Reply {
     ok(json!({ "servers": crate::mcp_user::list(&app.project()) }))
 }
@@ -191,8 +385,13 @@ pub(super) async fn upsert_mcp(State(app): State<Arc<App>>, Json(body): Json<Mcp
     let vault = crate::mesh::default_vault();
     let srv = crate::mcp_user::UserMcpServer {
         name: body.name,
+        transport: body.transport,
         command: body.command,
         args: body.args,
+        url: body.url,
+        headers: body.headers,
+        oauth: body.oauth,
+        oauth_connected: false,
         env: body.env,
         secret_env_keys: vec![],
         roles: body.roles,
@@ -209,6 +408,73 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
     let removed = crate::mcp_user::remove(&app.project(), &vault, &name)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     ok(json!({ "removed": removed }))
+}
+
+/// `POST /api/mcp/{name}/probe` — probe a Streamable HTTP MCP server and list its tools.
+pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
+    let project = app.project();
+    let servers = crate::mcp_user::list(&project);
+    let Some(srv) = servers.into_iter().find(|s| s.name == name) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("MCP server `{name}` not found")));
+    };
+    if srv.transport != "http" {
+        return Err(fail(StatusCode::BAD_REQUEST, "probe is supported for Streamable HTTP MCP servers"));
+    }
+    let tools = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::probe_http_server(&srv, &vault)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "server": name, "tools": tools }))
+}
+
+/// `POST /api/mcp/{name}/oauth/start` — begin OAuth 2.1 PKCE login for a Streamable HTTP MCP server.
+pub(super) async fn mcp_oauth_start(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
+    let servers = crate::mcp_user::list(&app.project());
+    let Some(srv) = servers.into_iter().find(|s| s.name == name) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("MCP server `{name}` not found")));
+    };
+    let base = app
+        .owner_auth
+        .public_url()
+        .unwrap_or_else(|| format!("http://{}", app.addr));
+    let redirect_uri = format!("{}/api/mcp/oauth/callback", base.trim_end_matches('/'));
+    let (authorize_url, state) = crate::mcp_http::start_oauth(&srv, &redirect_uri)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "authorize_url": authorize_url, "state": state, "redirect_uri": redirect_uri }))
+}
+
+/// Public `GET /api/mcp/oauth/callback?state=...&code=...` — finish OAuth 2.1 PKCE token exchange.
+pub(super) async fn mcp_oauth_callback(
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    use axum::response::{Html, IntoResponse};
+    let (Some(state), Some(code)) = (query.get("state").cloned(), query.get("code").cloned()) else {
+        return fail(StatusCode::BAD_REQUEST, "missing OAuth state or code").into_response();
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::complete_oauth(&state, &code, &vault)
+    })
+    .await;
+    match res {
+        Ok(Ok(server_name)) => Html(format!(
+            "<!doctype html><html><body style='font-family:sans-serif;padding:24px'><h2>Connected {server_name}</h2><p>OAuth token stored securely in the local keychain. You may close this window and return to Taskmaster.</p></body></html>"
+        ))
+        .into_response(),
+        Ok(Err(err)) => fail(StatusCode::BAD_REQUEST, format!("{err:#}")).into_response(),
+        Err(err) => fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// `POST /api/mcp/{name}/oauth/disconnect` — clear vaulted OAuth tokens for an MCP server.
+pub(super) async fn mcp_oauth_disconnect(UrlPath(name): UrlPath<String>) -> Reply {
+    let vault = crate::mesh::default_vault();
+    crate::mcp_http::disconnect_oauth(&name, &vault)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "server": name }))
 }
 
 // --- Agent Interactions (`ask_user` / `request_secret`) ---
@@ -709,8 +975,7 @@ fn authorize_doc_asset(
     headers: &axum::http::HeaderMap,
     query: &std::collections::HashMap<String, String>,
 ) -> Result<(), super::ApiError> {
-    let tok = super::bearer(headers).or_else(|| query.get("token").map(String::as_str));
-    match tok.and_then(|t| app.auth.identify(t)) {
+    match app.identify_any(headers, query.get("token").map(String::as_str)) {
         Some(p) if p.is_agent() => Err(fail(StatusCode::FORBIDDEN, "an agent token works only on /mcp")),
         Some(_) => Ok(()),
         None => Err(fail(StatusCode::UNAUTHORIZED, "a token is required")),
@@ -1435,7 +1700,138 @@ pub(super) async fn eval_suite(State(app): State<Arc<App>>) -> Reply {
     } else {
         Vec::new()
     };
-    ok(json!({ "tasks": tasks }))
+    let history = crate::eval_suite::list_eval_history(&app.project());
+    ok(json!({ "tasks": tasks, "history": history }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct RunEvalBody {
+    suite_dir: Option<String>,
+    format: Option<String>,
+    command: Option<String>,
+    limit: Option<usize>,
+}
+
+/// `POST /api/eval/run` — execute a native, SWE-bench Lite, or Terminal-Bench eval suite.
+pub(super) async fn run_eval(
+    State(app): State<Arc<App>>,
+    body: Option<Json<RunEvalBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let project = app.project();
+    let suite_path = body
+        .suite_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = std::path::PathBuf::from(s);
+            if p.is_absolute() { p } else { project.join(p) }
+        })
+        .unwrap_or_else(|| project.join("bench/suite"));
+    let format_hint = body.format.clone();
+    let cmd = body.command.clone();
+    let limit = body.limit;
+    let summary = tokio::task::spawn_blocking(move || {
+        let (fmt, tasks) = crate::eval_suite::load_any_suite(&suite_path, format_hint.as_deref())?;
+        if tasks.is_empty() {
+            anyhow::bail!("no eval tasks found at {}", suite_path.display());
+        }
+        let summary = crate::eval_suite::execute_suite(&suite_path, &fmt, &tasks, cmd.as_deref(), limit, None)?;
+        crate::eval_suite::save_eval_history(&project, &summary)?;
+        Ok::<_, anyhow::Error>(summary)
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "run": summary }))
+}
+
+/// `GET /api/eval/runs` — list historical eval suite runs.
+pub(super) async fn list_eval_runs(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "runs": crate::eval_suite::list_eval_history(&app.project()) }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct SyncErrorographyBody {
+    remote: Option<String>,
+    share_errorography: Option<bool>,
+}
+
+/// `POST /api/errorography/sync` — opt-in Open Errorography network sync via `tm-commons`.
+pub(super) async fn sync_errorography(
+    State(app): State<Arc<App>>,
+    body: Option<Json<SyncErrorographyBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let project = app.project();
+    let settings = crate::settings::Settings::load(&project).unwrap_or_default();
+    let share_opt_in = body.share_errorography.unwrap_or(settings.commons.share_errorography);
+    let remote = body
+        .remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| settings.commons.remote.clone());
+    let token = if crate::settings::is_placeholder(&settings.commons.token) {
+        String::new()
+    } else {
+        settings.commons.token.clone()
+    };
+    let records = app.records();
+    let mut book = records.book().unwrap_or_default();
+    let report = tokio::task::spawn_blocking(move || {
+        let rep = crate::commons::sync_open_errorography(&remote, &token, share_opt_in, &mut book)?;
+        Ok::<_, anyhow::Error>((rep, book))
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    .map_err(|err| fail(StatusCode::BAD_GATEWAY, format!("{err:#}")))?;
+    let (sync_report, updated_book) = report;
+    let _ = records.save_book(&updated_book);
+    ok(json!({ "sync": sync_report, "errorography": updated_book }))
+}
+
+/// Hub endpoint `GET /api/commons/errorography` — serve local promoted redacted lessons.
+pub(super) async fn hub_list_errorography(State(app): State<Arc<App>>) -> Reply {
+    let book = app.records().book().unwrap_or_default();
+    let mut lessons = Vec::new();
+    for (model, mistakes) in &book.models {
+        for m in mistakes {
+            if let Some(fix) = m.fix.as_deref().filter(|f| !f.trim().is_empty()) {
+                lessons.push(crate::commons::OpenErrorographyLesson {
+                    model: model.clone(),
+                    signature: m.signature.clone(),
+                    sample: crate::policy::redact_text(&m.sample, &[]),
+                    fix: crate::policy::redact_text(fix, &[]),
+                    upvotes: m.count,
+                    updated_at: crate::time::rfc3339_now(),
+                });
+            }
+        }
+    }
+    ok(json!({ "lessons": lessons }))
+}
+
+/// Hub endpoint `POST /api/commons/errorography` — receive an opt-in redacted lesson.
+pub(super) async fn hub_submit_errorography(
+    State(app): State<Arc<App>>,
+    Json(lesson): Json<crate::commons::OpenErrorographyLesson>,
+) -> Reply {
+    if lesson.model.trim().is_empty() || lesson.signature.trim().is_empty() || lesson.fix.trim().is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "model, signature, and fix are required"));
+    }
+    let records = app.records();
+    let mut book = records.book().unwrap_or_default();
+    let sample = crate::policy::redact_text(&lesson.sample, &[]);
+    let fix = crate::policy::redact_text(&lesson.fix, &[]);
+    book.record(lesson.model.trim(), &sample);
+    book.learn_fix(lesson.model.trim(), lesson.signature.trim(), &fix);
+    let _ = records.save_book(&book);
+    ok(json!({ "ok": true }))
 }
 
 // --- Phase 1: Web Access settings, cache management, and per-run web activity ---
@@ -1894,4 +2290,258 @@ pub(super) async fn fire_computer_webhook(
     })?;
     ok(json!({ "ok": true, "routine": routine, "session_id": session_id }))
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2: Universal ACP Agent Registry, Native Rust Agent Providers & models.dev Catalog
+// ---------------------------------------------------------------------------
+
+fn looks_like_secret_key(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    up.contains("KEY")
+        || up.contains("TOKEN")
+        || up.contains("SECRET")
+        || up.contains("PASS")
+        || up.contains("AUTH")
+}
+
+fn redact_kv_pairs(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            if looks_like_secret_key(k) && !v.is_empty() {
+                (k.clone(), "***".to_string())
+            } else {
+                (k.clone(), v.clone())
+            }
+        })
+        .collect()
+}
+
+fn merge_redacted_kv_pairs(
+    incoming: Vec<(String, String)>,
+    existing: &[(String, String)],
+) -> Vec<(String, String)> {
+    incoming
+        .into_iter()
+        .map(|(k, v)| {
+            if v == "***"
+                && let Some((_, old_v)) = existing.iter().find(|(ek, _)| ek == &k)
+            {
+                return (k, old_v.clone());
+            }
+            (k, v)
+        })
+        .collect()
+}
+
+fn acp_agent_view(
+    spec: &tm_harness::acp_registry::AcpAgentSpec,
+    preset_ids: &std::collections::HashSet<String>,
+) -> Value {
+    let mut redacted = spec.clone();
+    redacted.env = redact_kv_pairs(&spec.env);
+    let mut val = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("installed".into(), json!(spec.is_installed()));
+        obj.insert("preset".into(), json!(preset_ids.contains(&spec.id)));
+    }
+    val
+}
+
+/// `GET /api/acp/agents` — list built-in ACP presets + custom agents from `~/.taskmaster/acp-agents.json`.
+pub(crate) async fn list_acp_agents() -> Reply {
+    let preset_ids: std::collections::HashSet<String> = tm_harness::acp_registry::preset_specs()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let agents: Vec<Value> = tokio::task::spawn_blocking(move || {
+        tm_harness::acp_registry::all_agents()
+            .iter()
+            .map(|spec| acp_agent_view(spec, &preset_ids))
+            .collect()
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    let path = tm_harness::acp_registry::registry_path().map(|p| p.display().to_string());
+    ok(json!({ "agents": agents, "registry_path": path }))
+}
+
+/// `POST /api/acp/agents` — validate and upsert a custom ACP agent spec.
+pub(crate) async fn upsert_acp_agent(
+    Json(mut spec): Json<tm_harness::acp_registry::AcpAgentSpec>,
+) -> Reply {
+    let existing = tm_harness::acp_registry::load_custom_agents();
+    let norm_id = spec.id.trim().to_ascii_lowercase();
+    if let Some(prev) = existing.iter().find(|a| a.id == norm_id) {
+        spec.env = merge_redacted_kv_pairs(spec.env, &prev.env);
+    }
+    tm_harness::acp_registry::upsert_custom_agent(spec)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let preset_ids: std::collections::HashSet<String> = tm_harness::acp_registry::preset_specs()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let agents: Vec<Value> = tm_harness::acp_registry::all_agents()
+        .iter()
+        .map(|s| acp_agent_view(s, &preset_ids))
+        .collect();
+    ok(json!({ "ok": true, "id": norm_id, "agents": agents }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RegistryDeleteBody {
+    pub id: String,
+}
+
+/// `POST /api/acp/agents/delete` — remove a custom ACP agent entry by id.
+pub(crate) async fn delete_acp_agent(Json(body): Json<RegistryDeleteBody>) -> Reply {
+    let id = body.id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`id` is required"));
+    }
+    tm_harness::acp_registry::delete_custom_agent(&id)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let preset_ids: std::collections::HashSet<String> = tm_harness::acp_registry::preset_specs()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let agents: Vec<Value> = tm_harness::acp_registry::all_agents()
+        .iter()
+        .map(|s| acp_agent_view(s, &preset_ids))
+        .collect();
+    ok(json!({ "ok": true, "deleted": id, "agents": agents }))
+}
+
+fn native_provider_view(
+    profile: &tm_harness::native_agent::NativeProviderProfile,
+    preset_ids: &std::collections::HashSet<String>,
+    probe_local: bool,
+) -> Value {
+    let mut redacted = profile.clone();
+    redacted.extra_headers = redact_kv_pairs(&profile.extra_headers);
+    let has_key = tm_harness::native_agent::load_provider_key(profile).is_some();
+    let probed = if probe_local && profile.local && profile.enabled {
+        Some(tm_harness::native_agent::probe_local_models(profile))
+    } else {
+        None
+    };
+    let mut val = serde_json::to_value(&redacted).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("has_key".into(), json!(has_key));
+        obj.insert("preset".into(), json!(preset_ids.contains(&profile.id)));
+        if let Some(local_models) = probed {
+            obj.insert("local_models".into(), json!(local_models));
+        }
+    }
+    val
+}
+
+/// `GET /api/native-providers` — list native Rust agent providers (cloud + local LLMs).
+/// Never returns raw API keys; set `?probe_local=1` to auto-discover running Ollama / LM Studio / vLLM models.
+pub(crate) async fn list_native_providers(
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let probe_local = query
+        .get("probe_local")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let preset_ids: std::collections::HashSet<String> =
+        tm_harness::native_agent::preset_profiles()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+    let providers: Vec<Value> = tokio::task::spawn_blocking(move || {
+        tm_harness::native_agent::all_profiles()
+            .iter()
+            .map(|p| native_provider_view(p, &preset_ids, probe_local))
+            .collect()
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+    let path = tm_harness::native_agent::profiles_path().map(|p| p.display().to_string());
+    ok(json!({ "providers": providers, "profiles_path": path }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct NativeProviderUpsertBody {
+    #[serde(flatten)]
+    pub profile: tm_harness::native_agent::NativeProviderProfile,
+    /// Optional API key stored out-of-band in `~/.config/taskmaster/keys/<id>.key` (mode `0600`).
+    #[serde(default)]
+    pub api_key: Option<String>,
+}
+
+/// `POST /api/native-providers` — upsert a native LLM provider profile and optionally store its `0600` API key.
+pub(crate) async fn upsert_native_provider(Json(body): Json<NativeProviderUpsertBody>) -> Reply {
+    let mut profile = body.profile;
+    let existing = tm_harness::native_agent::load_profiles();
+    let norm_id = profile.id.trim().to_ascii_lowercase();
+    if let Some(prev) = existing.iter().find(|p| p.id == norm_id) {
+        profile.extra_headers = merge_redacted_kv_pairs(profile.extra_headers, &prev.extra_headers);
+    }
+    let sanitized = profile
+        .sanitized()
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let id = sanitized.id.clone();
+    tm_harness::native_agent::upsert_profile(sanitized.clone())
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    if let Some(key) = body.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        tm_harness::native_agent::save_provider_key(&id, key)
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    }
+    let has_key = tm_harness::native_agent::load_provider_key(&sanitized).is_some();
+    ok(json!({ "ok": true, "id": id, "has_key": has_key }))
+}
+
+/// `POST /api/native-providers/delete` — remove a custom native LLM provider profile by id.
+pub(crate) async fn delete_native_provider(Json(body): Json<RegistryDeleteBody>) -> Reply {
+    let id = body.id.trim().to_ascii_lowercase();
+    if id.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`id` is required"));
+    }
+    tm_harness::native_agent::delete_profile(&id)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "deleted": id }))
+}
+
+/// `GET /api/models/catalog` — `models.dev` model capability & pricing catalog (24h cached + offline fallback).
+pub(crate) async fn models_catalog(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let refresh = query
+        .get("refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let allow_network = refresh && !app.offline && !crate::settings::offline_env_enabled();
+    let provider_filter = query
+        .get("provider")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let q_filter = query
+        .get("q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let (mut models, source) = tokio::task::spawn_blocking(move || {
+        tm_harness::native_agent::load_models_dev_catalog(allow_network)
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?;
+
+    if let Some(ref p) = provider_filter {
+        models.retain(|m| m.provider.eq_ignore_ascii_case(p));
+    }
+    if let Some(ref q) = q_filter {
+        models.retain(|m| {
+            m.id.to_ascii_lowercase().contains(q)
+                || m.name.to_ascii_lowercase().contains(q)
+                || m.provider.to_ascii_lowercase().contains(q)
+        });
+    }
+    ok(json!({
+        "source": source,
+        "count": models.len(),
+        "models": models,
+    }))
+}
+
 

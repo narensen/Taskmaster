@@ -398,11 +398,20 @@ pub struct CommonsSettings {
     /// Say how Commons entries did in this machine's runs, which is how their pass rates
     /// are earned. Only the entry and pass or fail are sent.
     pub report: bool,
+    /// Opt-in "Open Errorography" network: share promoted redacted failure fixes & pull
+    /// community fixes from the Commons service. Off by default.
+    pub share_errorography: bool,
 }
 
 impl Default for CommonsSettings {
     fn default() -> Self {
-        CommonsSettings { remote: String::new(), token: String::new(), share: false, report: true }
+        CommonsSettings {
+            remote: String::new(),
+            token: String::new(),
+            share: false,
+            report: true,
+            share_errorography: false,
+        }
     }
 }
 

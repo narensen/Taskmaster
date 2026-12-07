@@ -41,6 +41,7 @@ import { byRecent, flagsOf, ordered, toggleFlag, useRuns } from "../runs";
 import { dropOnRun } from "../App";
 import { consumeCloneRequest } from "../commands";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
+import { DictateButton } from "../components/DictateButton";
 import { ModePicker, useRunMode } from "../components/ModePicker";
 import {
   AttachmentStrip,
@@ -747,6 +748,7 @@ export function Gallery() {
                   <GoalButton value={goal} onChange={setGoal} side="bottom" />
                 </div>
                 <div className="composer-group composer-end-actions">
+                  <DictateButton composer={composer} testId="gallery-dictate-btn" />
                   <button
                     type="button"
                     className="comp-icon-btn attach-btn"

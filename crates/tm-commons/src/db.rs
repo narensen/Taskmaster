@@ -129,6 +129,19 @@ pub struct Counts {
     pub open_reports: u64,
 }
 
+/// One community-shared Errorography lesson (opt-in "Open Errorography" network).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ErrorographyLesson {
+    pub model: String,
+    pub signature: String,
+    pub sample: String,
+    pub fix: String,
+    #[serde(default)]
+    pub upvotes: u64,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[async_trait]
 pub trait Db: Send + Sync {
     /// Create whatever is missing. Safe to run on every start.
@@ -164,6 +177,11 @@ pub trait Db: Send + Sync {
     async fn resolve_report(&self, id: i64) -> anyhow::Result<bool>;
 
     async fn counts(&self) -> anyhow::Result<Counts>;
+
+    /// Opt-in Open Errorography network: list community lessons (optionally filtered by model).
+    async fn list_errorography(&self, model: Option<&str>) -> anyhow::Result<Vec<ErrorographyLesson>>;
+    /// Opt-in Open Errorography network: upsert/upvote one secret-checked lesson.
+    async fn submit_errorography(&self, lesson: &ErrorographyLesson, author: i64) -> anyhow::Result<ErrorographyLesson>;
 }
 
 /// The entries to serve: for each key, the approved version that has done best in use.
@@ -225,6 +243,7 @@ struct State {
     usage: BTreeMap<(String, String, i64), (u64, u64)>,
     reports: Vec<(Report, bool)>,
     next_report: i64,
+    errorography: BTreeMap<(String, String), ErrorographyLesson>,
 }
 
 /// Everything in this process. Lost on restart.
@@ -452,6 +471,37 @@ impl Db for Memory {
             users: state.users.len() as u64,
             open_reports: state.reports.iter().filter(|(_, done)| !done).count() as u64,
         })
+    }
+
+    async fn list_errorography(&self, model: Option<&str>) -> anyhow::Result<Vec<ErrorographyLesson>> {
+        let state = self.0.lock().unwrap();
+        let mut out: Vec<ErrorographyLesson> = state
+            .errorography
+            .values()
+            .filter(|l| model.is_none_or(|m| l.model.eq_ignore_ascii_case(m)))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| b.upvotes.cmp(&a.upvotes).then_with(|| a.model.cmp(&b.model)));
+        Ok(out)
+    }
+
+    async fn submit_errorography(&self, lesson: &ErrorographyLesson, _author: i64) -> anyhow::Result<ErrorographyLesson> {
+        let mut state = self.0.lock().unwrap();
+        let key = (lesson.model.clone(), lesson.signature.clone());
+        let entry = state.errorography.entry(key).or_insert_with(|| ErrorographyLesson {
+            model: lesson.model.clone(),
+            signature: lesson.signature.clone(),
+            sample: lesson.sample.clone(),
+            fix: lesson.fix.clone(),
+            upvotes: 0,
+            updated_at: rfc3339(),
+        });
+        entry.upvotes += 1;
+        if !lesson.fix.trim().is_empty() {
+            entry.fix = lesson.fix.clone();
+        }
+        entry.updated_at = rfc3339();
+        Ok(entry.clone())
     }
 }
 

@@ -28,7 +28,7 @@ use serde_json::json;
 use tm_harness::pty::Key;
 use tm_harness::setup::Action;
 
-use super::{App, ApiError, Reply, accepted, bearer, fail, ok};
+use super::{App, ApiError, Reply, accepted, fail, ok};
 use crate::jobs::{MAX_INPUT, StartError, Target};
 
 pub async fn overview(State(app): State<Arc<App>>) -> Reply {
@@ -131,8 +131,7 @@ pub async fn stream_job(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let token = bearer(&headers).or(query.get("token").map(String::as_str));
-    if token.and_then(|token| app.auth.identify(token)).is_none() {
+    if app.identify_any(&headers, query.get("token").map(String::as_str)).is_none() {
         return Err(fail(StatusCode::UNAUTHORIZED, "a token is required"));
     }
     let job = app.jobs.get(&id).ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no job `{id}`")))?;

@@ -106,3 +106,38 @@ pub async fn import(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>)
     let skill = store.import(&project, &name).map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
     ok(json!(skill))
 }
+
+/// `GET /api/plugins` — discover `.claude-plugin` packages in the project and home directory.
+pub async fn list_plugins(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let plugins = blocking(move || Ok(crate::skills::discover_claude_plugins(&project))).await?;
+    ok(json!({ "plugins": plugins }))
+}
+
+#[derive(Deserialize)]
+pub struct ImportPluginBody {
+    pub plugin_name: String,
+}
+
+/// `POST /api/plugins/import` — import all skills from a discovered `.claude-plugin` into the store.
+pub async fn import_plugin(State(app): State<Arc<App>>, Json(body): Json<ImportPluginBody>) -> Reply {
+    let project = app.project();
+    let store = store(&app);
+    let target = body.plugin_name.trim().to_string();
+    let imported = blocking(move || {
+        let plugins = crate::skills::discover_claude_plugins(&project);
+        let plugin = plugins
+            .into_iter()
+            .find(|p| p.name == target || p.id == target)
+            .ok_or_else(|| anyhow::anyhow!("plugin `{target}` not found"))?;
+        let mut names = Vec::new();
+        for sk in &plugin.skills {
+            if valid_name(&sk.name) && let Ok(skill) = store.import(&project, &sk.name) {
+                names.push(skill.name);
+            }
+        }
+        Ok(json!({ "plugin": plugin.name, "imported_skills": names }))
+    })
+    .await?;
+    ok(imported)
+}

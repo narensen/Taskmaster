@@ -12,8 +12,10 @@ pub mod forge;
 pub mod git;
 pub mod history;
 pub mod lint;
+pub mod post;
 pub mod rules;
 pub mod run;
+pub mod sarif;
 
 /// Directory inside the review checkout that holds the context files.
 pub const CONTEXT_DIR: &str = ".taskmaster-review";

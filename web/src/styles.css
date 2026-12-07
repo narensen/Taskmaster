@@ -21689,3 +21689,655 @@ html.theme-dark {
   justify-content: flex-end;
   padding-top: 4px;
 }
+
+/* ---------- 4. Light-Theme Taskmaster Bust Medallion (No Photo-Negative Inversion) ---------- */
+
+.shell.theme-light .side-brand-mark,
+.shell.theme-light .bot-avatar-flat-icon {
+  filter: none !important;
+  background-color: #0B0B0E;
+  border-radius: 6px;
+}
+
+.shell.theme-light .bot-avatar.is-chad-pa {
+  background: radial-gradient(circle at 38% 30%, #1E1E24 0%, #09090C 100%) !important;
+  border-radius: 50% !important;
+  padding: 7%;
+  box-sizing: border-box;
+  box-shadow:
+    0 8px 22px -8px rgba(0, 0, 0, 0.34),
+    0 2px 6px rgba(0, 0, 0, 0.14),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08) !important;
+  overflow: hidden;
+}
+
+.shell.theme-light .bot-avatar.is-chad-pa.bot-avatar-flat {
+  padding: 0;
+}
+
+.shell.theme-light .bot-avatar.is-chad-pa .bot-avatar-flat-icon {
+  border-radius: 50%;
+}
+
+.shell.theme-light .side-bot-row .bot-avatar.is-chad-pa,
+.shell.theme-light .comp-chat-head .bot-avatar.is-chad-pa {
+  padding: 2px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22) !important;
+}
+
+.shell.theme-light .bot-stage-aura.is-hero::before {
+  opacity: 0 !important;
+}
+
+/* Entrances that were popping in. Tokens stay --ease / --t-fast / --t-base.
+   Toasts are Sonner's own 400ms ease on --y; this file does not restyle that path.
+   .no-motion still kills these. Reduced motion keeps opacity and drops travel. */
+
+.tm-confirm-backdrop {
+  transition: opacity var(--t-base) var(--ease);
+}
+.tm-confirm-card {
+  transform-origin: center;
+  transition:
+    opacity var(--t-base) var(--ease),
+    transform var(--t-base) var(--ease);
+}
+.tm-confirm-backdrop[data-ending-style] {
+  opacity: 0;
+}
+.tm-confirm-card[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.approval-dock {
+  transition:
+    opacity var(--t-fast) var(--ease),
+    transform var(--t-fast) var(--ease);
+}
+.comp-handoff-card {
+  transition:
+    opacity var(--t-base) var(--ease),
+    transform var(--t-base) var(--ease);
+}
+
+@starting-style {
+  .tm-confirm-backdrop { opacity: 0; }
+  .tm-confirm-card {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  .approval-dock {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  .comp-handoff-card {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* Native <details> hides the body before a child transition can run.
+   ::details-content plus allow-discrete keeps the close visible until height finishes. */
+.plan-fold,
+.bot-creator-advanced {
+  interpolate-size: allow-keywords;
+}
+.plan-fold::details-content,
+.bot-creator-advanced::details-content {
+  height: 0;
+  opacity: 0;
+  overflow: clip;
+  transition:
+    height var(--t-base) var(--ease),
+    opacity var(--t-base) var(--ease),
+    content-visibility var(--t-base) allow-discrete;
+}
+.plan-fold[open]::details-content,
+.bot-creator-advanced[open]::details-content {
+  height: auto;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell:not(.no-motion) .tm-confirm-backdrop,
+  .shell:not(.no-motion) .tm-confirm-card,
+  .shell:not(.no-motion) .approval-dock,
+  .shell:not(.no-motion) .comp-handoff-card {
+    transition: opacity var(--t-fast) var(--ease) !important;
+  }
+  .shell:not(.no-motion) .tm-confirm-card,
+  .shell:not(.no-motion) .tm-confirm-card[data-ending-style],
+  .shell:not(.no-motion) .approval-dock,
+  .shell:not(.no-motion) .comp-handoff-card {
+    transform: none !important;
+  }
+  .shell:not(.no-motion) .plan-fold::details-content,
+  .shell:not(.no-motion) .bot-creator-advanced::details-content {
+    transition:
+      opacity var(--t-fast) var(--ease),
+      content-visibility var(--t-fast) allow-discrete !important;
+  }
+  html body .shell:not(.no-motion) [data-sonner-toast] {
+    transition: opacity var(--t-fast) ease !important;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  @starting-style {
+    .shell:not(.no-motion) .tm-confirm-card,
+    .shell:not(.no-motion) .approval-dock,
+    .shell:not(.no-motion) .comp-handoff-card {
+      transform: none;
+    }
+  }
+}
+
+/* ---------- Phase 3: ReviewLens 2.0, Git Workbench, Split-Pane Workspace & Composer Dictation ---------- */
+
+/* ReviewLens 2.0: Change-Stack Tour, Blast-Radius Graph, Risk Badges, Hunk Actions, Inline Editor */
+.review-tour-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.review-layer-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  font-size: 10px;
+  font-family: var(--mono);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.review-layer-tag {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  background: var(--bg-elev);
+  flex-shrink: 0;
+}
+
+.review-file-meta {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.review-risk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  background: var(--bg-elev);
+  white-space: nowrap;
+}
+
+.review-risk-pill[data-risk="high"],
+.review-risk-pill[data-risk="warn"] {
+  border-color: var(--ask);
+  color: var(--ask);
+}
+
+.review-risk-pill[data-risk="critical"] {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.review-blast-panel {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elev);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-blast-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 12px;
+}
+
+.review-blast-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.review-blast-node {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 12px;
+}
+
+.review-blast-node:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+}
+
+.review-blast-edge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--ink);
+}
+
+.review-stack-banner {
+  align-items: flex-start;
+}
+
+.review-stack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.review-inline-editor {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.review-inline-textarea {
+  width: 100%;
+  min-height: 260px;
+  resize: vertical;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-sunken);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.55;
+  box-sizing: border-box;
+}
+
+.review-hunk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.review-hunk-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+/* Interactive GitChip Workbench Popover */
+.shell button.git-chip {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.shell button.git-chip:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.git-wb-pop {
+  width: 390px;
+  max-width: calc(100vw - 24px);
+  max-height: 74vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.36);
+  z-index: 90;
+  overflow: hidden;
+  transition: opacity var(--t-fast) var(--ease);
+}
+
+.git-wb-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.git-wb-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.git-wb-tab {
+  flex: 1;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 7px 6px;
+  cursor: pointer;
+}
+
+.git-wb-tab.on {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.git-wb-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.git-wb-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.git-wb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.git-wb-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.git-wb-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.git-wb-file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.git-wb-file:hover,
+.git-wb-file.is-current {
+  background: var(--bg-hover);
+}
+
+.git-wb-branch-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  padding: 2px 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.git-wb-commit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.git-wb-textarea,
+.git-wb-input {
+  width: 100%;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+}
+
+.git-wb-empty {
+  padding: 8px 4px;
+}
+
+.git-wb-conflict-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--ask);
+  background: var(--bg);
+}
+
+/* Multi-Tab & Split-Pane Workspace */
+.ws-tab-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 10px;
+  height: 30px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.ws-tab-list {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  padding: 0 4px 0 8px;
+  max-width: 170px;
+}
+
+.ws-tab.on {
+  background: var(--bg-elev);
+  border-color: var(--line);
+}
+
+.ws-tab-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ws-tab.on .ws-tab-btn {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.ws-tab-close,
+.ws-tab-add {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+}
+
+.ws-tab-close:hover,
+.ws-tab-add:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.ws-split-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.ws-pane-scroll {
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+
+.ws-secondary-pane {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.ws-secondary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elev);
+  flex-shrink: 0;
+}
+
+.ws-secondary-select {
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 11.5px;
+  padding: 3px 8px;
+}
+
+/* Inline Composer Voice Dictation */
+.composer-dictate-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+}
+
+.composer-dictate-interim {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+}
+
+.shell .composer-foot-unified .composer-end-actions button.comp-icon-btn.is-live {
+  border-color: var(--line-strong) !important;
+  background: var(--bg-active) !important;
+  color: var(--ink) !important;
+}
+
+/* Restore keyboard focus rings on dark-mode primary buttons and keep Roles pop-up anchored below composer */
+.shell.theme-dark button:focus-visible,
+.shell.theme-dark button.primary:focus-visible,
+.shell.theme-dark .button.primary:focus-visible,
+.shell.theme-dark .composer-foot-unified .send-btn:focus-visible {
+  outline: none !important;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 3.5px var(--focus-ring) !important;
+}
+
+.shell .roles-pop-anchor {
+  position: relative;
+  width: 100%;
+  height: 0;
+  overflow: visible;
+}
+
+.shell .ask-advanced.roles-popup {
+  position: absolute;
+  top: 8px;
+  right: 0;
+  bottom: auto;
+  width: min(440px, 100%);
+  max-height: min(460px, 56vh);
+}

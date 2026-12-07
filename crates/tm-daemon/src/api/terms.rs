@@ -32,7 +32,7 @@ use tm_harness::GroupGuard;
 use tm_harness::pty::{self, PtyWriter};
 use tokio::sync::watch;
 
-use super::{App, ApiError, Reply, bearer, fail, ok};
+use super::{App, ApiError, Reply, fail, ok};
 
 const SCROLLBACK: usize = 512 * 1024;
 /// A person rarely needs more; a runaway script opening shells is stopped here.
@@ -227,8 +227,7 @@ pub async fn stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let token = bearer(&headers).or(query.get("token").map(String::as_str));
-    if token.and_then(|token| app.auth.identify(token)).is_none() {
+    if app.identify_any(&headers, query.get("token").map(String::as_str)).is_none() {
         return Err(fail(StatusCode::UNAUTHORIZED, "a token is required"));
     }
     let term = app.terms.get(&id)?;

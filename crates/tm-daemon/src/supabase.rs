@@ -1538,6 +1538,22 @@ async fn collect_snapshot(
 }
 
 async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<Value, String> {
+    if kind != "project.open"
+        && let Some(proj) = payload
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let ctx = app.resolve_project_ctx(proj).map_err(|e| e.1)?;
+        return crate::api::SCOPED_PROJECT
+            .scope(ctx, execute_command_inner(app, kind, payload))
+            .await;
+    }
+    execute_command_inner(app, kind, payload).await
+}
+
+async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> Result<Value, String> {
     match kind {
         "refresh" => Ok(json!({ "ok": true })),
         "run.create" => {
@@ -1948,6 +1964,32 @@ async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<
                 .map_err(|e| format!("{e:#}"))?;
             app.supabase.wake_sync();
             Ok(json!({ "ok": true, "bot": bot }))
+        }
+        "voice.transcribe" => {
+            let body: crate::api::ops::VoiceTranscribeBody = serde_json::from_value(payload.clone())
+                .map_err(|e| format!("invalid voice.transcribe payload: {e}"))?;
+            body_of(crate::api::ops::computer_voice_transcribe(Json(body)).await).await
+        }
+        "acp.agents" => body_of(crate::api::ops::list_acp_agents().await).await,
+        "native.providers" => {
+            let mut q = std::collections::HashMap::new();
+            if payload["probe_local"].as_bool().unwrap_or(false) {
+                q.insert("probe_local".to_string(), "1".to_string());
+            }
+            body_of(crate::api::ops::list_native_providers(Query(q)).await).await
+        }
+        "models.catalog" => {
+            let mut q = std::collections::HashMap::new();
+            if payload["refresh"].as_bool().unwrap_or(false) {
+                q.insert("refresh".to_string(), "1".to_string());
+            }
+            if let Some(p) = payload["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                q.insert("provider".to_string(), p.to_string());
+            }
+            if let Some(search) = payload["q"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                q.insert("q".to_string(), search.to_string());
+            }
+            body_of(crate::api::ops::models_catalog(State(app.clone()), Query(q)).await).await
         }
         other => Err(format!("unknown remote command `{other}`")),
     }

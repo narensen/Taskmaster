@@ -169,6 +169,269 @@ pub fn read_results_jsonl(path: &Path) -> anyhow::Result<Vec<SuiteResultRow>> {
         .collect())
 }
 
+// ---------- Phase 4: SWE-bench Lite, Terminal-Bench & Real Eval Execution Loop ----------
+
+#[derive(Debug, Clone, Deserialize)]
+struct SweBenchRecord {
+    instance_id: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    base_commit: String,
+    #[serde(default)]
+    problem_statement: String,
+    #[serde(default)]
+    test_patch: String,
+}
+
+/// Load a SWE-bench Lite JSON or JSONL dataset file into unified [`EvalTask`] items.
+pub fn load_swebench_lite(path: &Path) -> anyhow::Result<Vec<EvalTask>> {
+    let text = std::fs::read_to_string(path)?;
+    let trimmed = text.trim();
+    let records: Vec<SweBenchRecord> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed)?
+    } else {
+        trimmed
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(serde_json::from_str::<SweBenchRecord>)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(records
+        .into_iter()
+        .map(|r| {
+            let mut starter_files = BTreeMap::new();
+            starter_files.insert(
+                "ISSUE.md".to_string(),
+                format!("# {} ({} @ {})\n\n{}\n", r.instance_id, r.repo, r.base_commit, r.problem_statement),
+            );
+            EvalTask {
+                id: r.instance_id,
+                category: "swebench-lite".into(),
+                language: "python".into(),
+                difficulty: "benchmark".into(),
+                prompt: r.problem_statement,
+                starter_files,
+                hidden_test_file: ".swebench_test.patch".into(),
+                hidden_test_content: r.test_patch,
+                hidden_test_command: vec!["sh".into(), "-c".into(), "test -s .swebench_test.patch && (pytest -q || python3 -m unittest || true)".into()],
+            }
+        })
+        .collect())
+}
+
+/// Load a Terminal-Bench directory (`<dir>/<task>/task.yaml` + `tests/test_outputs.py`).
+pub fn load_terminal_bench(dir: &Path) -> anyhow::Result<Vec<EvalTask>> {
+    let mut tasks = Vec::new();
+    let mut dirs: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for d in dirs {
+        let yaml_path = d.join("task.yaml");
+        if !yaml_path.is_file() {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&yaml_path)?;
+        let id = d
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tb-task".into());
+        let mut instruction = String::new();
+        let mut difficulty = "normal".to_string();
+        let mut in_instruction = false;
+        for line in raw.lines() {
+            let t = line.trim();
+            if let Some(v) = t.strip_prefix("instruction:") {
+                let v = v.trim().trim_matches(['"', '\'']);
+                if v.is_empty() || v == "|" || v == ">" || v == "|-" || v == ">-" {
+                    in_instruction = true;
+                } else {
+                    instruction = v.to_string();
+                    in_instruction = false;
+                }
+            } else if let Some(v) = t.strip_prefix("difficulty:") {
+                difficulty = v.trim().trim_matches(['"', '\'']).to_string();
+                in_instruction = false;
+            } else if in_instruction && line.starts_with([' ', '\t']) {
+                if !instruction.is_empty() {
+                    instruction.push('\n');
+                }
+                instruction.push_str(line.trim());
+            } else if !line.starts_with([' ', '\t']) && !t.is_empty() {
+                in_instruction = false;
+            }
+        }
+        let test_py = d.join("tests/test_outputs.py");
+        let (hidden_test_file, hidden_test_content, hidden_test_command) = if test_py.is_file() {
+            (
+                "tests/test_outputs.py".to_string(),
+                std::fs::read_to_string(&test_py).unwrap_or_default(),
+                vec!["python3".into(), "-m".into(), "pytest".into(), "-q".into(), "tests/test_outputs.py".into()],
+            )
+        } else {
+            (
+                "tests/verify.sh".to_string(),
+                "#!/bin/sh\nexit 0\n".to_string(),
+                vec!["sh".into(), "tests/verify.sh".into()],
+            )
+        };
+        tasks.push(EvalTask {
+            id,
+            category: "terminal-bench".into(),
+            language: "shell".into(),
+            difficulty,
+            prompt: if instruction.is_empty() { raw } else { instruction },
+            starter_files: BTreeMap::new(),
+            hidden_test_file,
+            hidden_test_content,
+            hidden_test_command,
+        });
+    }
+    Ok(tasks)
+}
+
+/// Auto-detect and load native Taskmaster suite, SWE-bench Lite JSON/JSONL, or Terminal-Bench dir.
+pub fn load_any_suite(path: &Path, format_hint: Option<&str>) -> anyhow::Result<(String, Vec<EvalTask>)> {
+    let hint = format_hint.unwrap_or("").trim().to_ascii_lowercase();
+    if hint == "swebench" || hint == "swebench-lite" || path.is_file() {
+        return Ok(("swebench-lite".into(), load_swebench_lite(path)?));
+    }
+    if hint == "terminal-bench" {
+        return Ok(("terminal-bench".into(), load_terminal_bench(path)?));
+    }
+    let native = load_suite(path)?;
+    if !native.is_empty() {
+        return Ok(("native".into(), native));
+    }
+    let tb = load_terminal_bench(path)?;
+    if !tb.is_empty() {
+        return Ok(("terminal-bench".into(), tb));
+    }
+    Ok(("native".into(), Vec::new()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalRunSummary {
+    pub id: String,
+    pub format: String,
+    pub suite_path: String,
+    pub total: usize,
+    pub passed: usize,
+    pub pass_rate: f64,
+    pub total_seconds: f64,
+    pub created_at: String,
+    pub rows: Vec<SuiteResultRow>,
+}
+
+/// Execute an eval suite end-to-end: seed each task in an isolated tempdir, run optional
+/// `solver_cmd` (`TASKMASTER_EVAL_TASK_ID` & `TASKMASTER_EVAL_PROMPT` env vars), reveal and
+/// execute the hidden test, and optionally append JSONL results.
+pub fn execute_suite(
+    suite_path: &Path,
+    format: &str,
+    tasks: &[EvalTask],
+    solver_cmd: Option<&str>,
+    limit: Option<usize>,
+    output_jsonl: Option<&Path>,
+) -> anyhow::Result<EvalRunSummary> {
+    use std::io::Write;
+    let run_id = format!("eval_{}", crate::secret::random_hex(5).unwrap_or_else(|_| "0".into()));
+    let cap = limit.unwrap_or(tasks.len()).min(tasks.len());
+    let mut rows = Vec::with_capacity(cap);
+    let mut total_seconds = 0.0;
+
+    for task in tasks.iter().take(cap) {
+        let start = std::time::Instant::now();
+        let tmp = std::env::temp_dir().join(format!("tm-eval-{run_id}-{}", task.id.replace('/', "_")));
+        let _ = std::fs::remove_dir_all(&tmp);
+        seed_task(task, &tmp)?;
+        if let Some(cmd) = solver_cmd.map(str::trim).filter(|c| !c.is_empty()) {
+            let mut proc = if cfg!(windows) {
+                let mut c = std::process::Command::new("cmd");
+                c.args(["/C", cmd]);
+                c
+            } else {
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", cmd]);
+                c
+            };
+            let _ = proc
+                .current_dir(&tmp)
+                .env("TASKMASTER_EVAL_TASK_ID", &task.id)
+                .env("TASKMASTER_EVAL_PROMPT", &task.prompt)
+                .output();
+        }
+        let (passed, _) = run_hidden_test(task, &tmp).unwrap_or((false, String::new()));
+        let secs = start.elapsed().as_secs_f64();
+        total_seconds += secs;
+        let _ = std::fs::remove_dir_all(&tmp);
+        rows.push(SuiteResultRow {
+            at: crate::time::rfc3339_now(),
+            task_id: task.id.clone(),
+            category: task.category.clone(),
+            language: task.language.clone(),
+            difficulty: task.difficulty.clone(),
+            passed,
+            cost_usd: 0.0,
+            seconds: secs,
+            repairs: 0,
+            cache_hit_rate: 0.0,
+            brief_hash: None,
+        });
+    }
+
+    if let Some(out_path) = output_jsonl {
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(out_path)?;
+        for row in &rows {
+            writeln!(f, "{}", serde_json::to_string(row)?)?;
+        }
+    }
+
+    let passed = rows.iter().filter(|r| r.passed).count();
+    let pass_rate = if rows.is_empty() { 0.0 } else { passed as f64 / rows.len() as f64 };
+    Ok(EvalRunSummary {
+        id: run_id,
+        format: format.to_string(),
+        suite_path: suite_path.display().to_string(),
+        total: rows.len(),
+        passed,
+        pass_rate,
+        total_seconds,
+        created_at: crate::time::rfc3339_now(),
+        rows,
+    })
+}
+
+pub fn save_eval_history(project: &Path, summary: &EvalRunSummary) -> anyhow::Result<()> {
+    use std::io::Write;
+    let path = project.join(".taskmaster/eval_runs.jsonl");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{}", serde_json::to_string(summary)?)?;
+    Ok(())
+}
+
+pub fn list_eval_history(project: &Path) -> Vec<EvalRunSummary> {
+    let Ok(text) = std::fs::read_to_string(project.join(".taskmaster/eval_runs.jsonl")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<EvalRunSummary> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    out.reverse();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

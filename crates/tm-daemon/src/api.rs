@@ -123,6 +123,33 @@
 //! GET  /api/rsi/draft             build a redacted GitHub issue preview for a run/review error
 //! POST /api/rsi/draft             build a redacted GitHub issue preview from an error payload
 //! POST /api/rsi/report            file a confirmed GitHub issue (requires explicit consent: true)
+//! GET  /api/acp/agents            list built-in ACP presets and custom ACP agent specs
+//! POST /api/acp/agents            upsert a custom ACP agent spec (`~/.taskmaster/acp-agents.json`)
+//! POST /api/acp/agents/delete     delete a custom ACP agent spec by id
+//! GET  /api/native-providers      list native Rust agent providers (?probe_local=1 probes local LLMs)
+//! POST /api/native-providers      upsert a native LLM provider profile and optional 0600 API key
+//! POST /api/native-providers/delete delete a custom native LLM provider profile by id
+//! GET  /api/models/catalog        models.dev capability and pricing catalog (?refresh=1&provider=&q=)
+//! GET  /api/runs/{id}/tour        graph-backed Change-Stack Tour, blast-radius graph, taint & supply-chain badges
+//! POST /api/runs/{id}/hunk        accept or revert a single diff hunk in ReviewLens 2.0
+//! POST /api/runs/{id}/pr/stack    push multi-phase/layer run as chained stacked PRs
+//! POST /api/file                  safe inline file edit inside the project root
+//! GET  /api/git/status            detailed working-tree status (staged/unstaged/untracked/conflicted)
+//! GET  /api/git/branches          local branches with upstream ahead/behind
+//! POST /api/git/checkout          switch or create a branch
+//! POST /api/git/branch/delete     delete a local branch
+//! POST /api/git/stage             stage paths or all changes
+//! POST /api/git/unstage           unstage paths or all changes
+//! POST /api/git/discard           discard working-tree changes for paths
+//! POST /api/git/commit            commit staged index
+//! GET  /api/git/stash             list stashes
+//! POST /api/git/stash             push a new stash
+//! POST /api/git/stash/apply       apply or pop a stash
+//! POST /api/git/stash/drop        drop a stash
+//! POST /api/git/conflicts/resolve resolve a conflicted file (ours/theirs/mark)
+//! POST /api/git/abort             abort an active merge or rebase
+//! GET  /api/git/diff              working-tree or staged diff (?staged=1&path=)
+//! POST /api/git/hunk              stage, unstage, or discard a single diff hunk
 //! ```
 //!
 //! Installing, updating and signing in to harness CLIs is in `api/setup.rs`, and the
@@ -177,6 +204,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 
 mod alerts;
+pub(crate) mod auth_api;
 pub(crate) mod connect;
 pub(crate) mod desk;
 mod hosts;
@@ -286,18 +314,21 @@ impl Drop for Server {
         crate::log::note("shutting down");
         // H3: handed-off runs are not cancelled and their questions not refused: the next
         // daemon carries on with them.
-        if !self.app.holder.as_ref().is_some_and(|holder| holder.handing_off()) {
-            for active in self.app.active.lock().unwrap().values() {
-                let _ = active.cancel_mode.send(crate::CancelMode::Force);
-                let _ = active.cancel.send(true);
+        let handing_off = self.app.holder.as_ref().is_some_and(|holder| holder.handing_off());
+        for ctx in self.app.all_ctxs() {
+            if !handing_off {
+                for active in ctx.active.lock().unwrap().values() {
+                    let _ = active.cancel_mode.send(crate::CancelMode::Force);
+                    let _ = active.cancel.send(true);
+                }
+                ctx.live.approvals.refuse_all();
             }
-            self.app.live.approvals.refuse_all();
+            ctx.previews.stop_all();
         }
         if let Some((_, task)) = self.app.network.lock().unwrap().take() {
             task.abort();
         }
         self.app.supabase.mark_offline_best_effort();
-        self.app.previews.stop_all();
         self.app.jobs.stop_all();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
@@ -315,13 +346,30 @@ impl Server {
     }
 }
 
-struct Active {
+tokio::task_local! {
+    /// Per-request or per-background-task project context, allowing concurrent multi-project execution.
+    pub(crate) static SCOPED_PROJECT: Arc<ProjectCtx>;
+}
+
+pub(crate) struct Active {
     cancel: watch::Sender<bool>,
     cancel_mode: watch::Sender<crate::CancelMode>,
     budget_usd: Option<f64>,
     worker_restarts: crate::WorkerRestarts,
     /// The run commits into the project's own working tree, so it must run alone.
     in_place: bool,
+}
+
+/// Isolated state for one open repository in the multi-project daemon registry.
+pub(crate) struct ProjectCtx {
+    pub(crate) path: PathBuf,
+    pub(crate) records: Records,
+    pub(crate) dictionary: PathBuf,
+    pub(crate) commons: PathBuf,
+    pub(crate) active: Mutex<HashMap<String, Active>>,
+    pub(crate) live: Arc<Live>,
+    pub(crate) previews: crate::preview::Previews,
+    pub(crate) reviews: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 type RunFingerprint = [(u64, u128); 4];
@@ -346,18 +394,24 @@ struct CachedAsset {
 pub(crate) struct App {
     /// Parent of the first project this daemon opened; new projects are created here.
     workspace: PathBuf,
-    project_slot: Mutex<PathBuf>,
-    records_slot: Mutex<Records>,
+    /// Registry of concurrently open repositories keyed by canonical project path.
+    projects: Mutex<HashMap<PathBuf, Arc<ProjectCtx>>>,
+    /// Default project used when a request does not specify `X-Taskmaster-Project` or `?project=`.
+    default_project: Mutex<PathBuf>,
+    /// Preview command override from startup settings, applied to newly opened projects.
+    preview_command: String,
+    /// Shared approval policy applied to all open and newly opened projects.
+    approvals_policy: Mutex<crate::approvals::Policy>,
+    /// Optional phone-alert forwarder registered on every project's `Live::approvals`.
+    alerts_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<(String, Value)>>>,
     auth: Arc<dyn Auth>,
+    pub(crate) owner_auth: Arc<crate::owner_auth::OwnerAuth>,
     store: Option<Arc<dyn Store>>,
     remote: Option<Arc<dyn CommonsRemote>>,
-    dictionary_slot: Mutex<PathBuf>,
-    commons_slot: Mutex<PathBuf>,
     harness: HarnessFactory,
     web: Option<PathBuf>,
     /// In-memory cache of static web assets validated against file length & mtime.
     asset_cache: Mutex<HashMap<PathBuf, CachedAsset>>,
-    active: Mutex<HashMap<String, Active>>,
     /// Cached `view()` JSON + pre-serialized string for settled (inactive) runs, validated via O(1) file metadata stats.
     summary_cache: Mutex<SummaryCache>,
     /// Tracks per-run revision numbers so `GET /api/runs?since=<seq>` returns only changed rows.
@@ -366,12 +420,8 @@ pub(crate) struct App {
     addr: SocketAddr,
     /// Each harness's model list, kept so a page or a new run does not wait on five CLIs.
     providers: crate::provider_cache::ProviderCache,
-    pub(crate) live: Arc<Live>,
     /// The editor override; the settings file's value until `POST /api/settings` changes it.
     editor: Mutex<String>,
-    previews: crate::preview::Previews,
-    /// Running review jobs, so cancelling one (or its run) can stop the agents.
-    reviews: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     jobs: Arc<crate::jobs::Jobs>,
     terms: terms::Terminals,
     skills_root: PathBuf,
@@ -429,11 +479,15 @@ impl Server {
             eprintln!("taskmaster: the holder did not take the agents ({err}); they stop with this daemon");
             0
         });
-        let runs: Vec<String> = self.app.active.lock().unwrap().keys().cloned().collect();
-        for run in &runs {
-            self.app.live.flush(run);
+        let mut total_runs = 0usize;
+        for ctx in self.app.all_ctxs() {
+            let runs: Vec<String> = ctx.active.lock().unwrap().keys().cloned().collect();
+            total_runs += runs.len();
+            for run in &runs {
+                ctx.live.flush(run);
+            }
         }
-        crate::log::note(&format!("handed {kept} agent(s) of {} run(s) to the next daemon", runs.len()));
+        crate::log::note(&format!("handed {kept} agent(s) of {total_runs} run(s) to the next daemon"));
         kept
     }
 
@@ -466,28 +520,42 @@ impl Server {
         let workspace = project.parent().unwrap_or(&project).to_path_buf();
         let dictionary = options.dictionary.unwrap_or_else(|| project.join(".taskmaster/dictionary"));
         let commons = options.commons.unwrap_or_else(|| project.join(".taskmaster/commons"));
+        let initial_ctx = Arc::new(ProjectCtx {
+            path: project.clone(),
+            records,
+            dictionary,
+            commons,
+            active: Mutex::new(HashMap::new()),
+            live,
+            previews: crate::preview::Previews::new(project_for_previews, options.preview_command.clone()),
+            reviews: Mutex::new(HashMap::new()),
+        });
+        let mut projects = HashMap::new();
+        projects.insert(project.clone(), initial_ctx);
+        let owner_auth = Arc::new(
+            crate::owner_auth::OwnerAuth::open(&project.join(".taskmaster"))
+                .context("cannot initialize owner authentication store")?,
+        );
         let app = Arc::new(App {
             workspace,
-            dictionary_slot: Mutex::new(dictionary),
-            commons_slot: Mutex::new(commons),
-            project_slot: Mutex::new(project),
-            records_slot: Mutex::new(records),
+            projects: Mutex::new(projects),
+            default_project: Mutex::new(project),
+            preview_command: options.preview_command,
+            approvals_policy: Mutex::new(options.approvals),
+            alerts_tx: Mutex::new(None),
             auth: options.auth,
+            owner_auth,
             store: options.store,
             remote: options.remote,
             harness: options.harness,
             web: options.web.filter(|dir| dir.join("index.html").is_file()),
             asset_cache: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashMap::new()),
             summary_cache: Mutex::new(HashMap::new()),
             run_index: Arc::default(),
             runs_tracker: Mutex::new(RunsTracker::default()),
             addr,
             providers: Default::default(),
-            live,
             editor: Mutex::new(options.editor),
-            previews: crate::preview::Previews::new(project_for_previews, options.preview_command),
-            reviews: Mutex::new(HashMap::new()),
             jobs: Arc::new(crate::jobs::Jobs::new(options.setup_planner.unwrap_or_else(crate::jobs::default_planner))),
             terms: terms::Terminals::default(),
             skills_root: options.skills,
@@ -564,6 +632,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/cancel", post(cancel_run))
         .route("/api/runs/{id}/flags", post(settle::set_flags))
         .route("/api/runs/{id}/roles", post(switch::switch_roles))
+        .route("/api/runs/{id}/handoff", post(switch::switch_roles))
+        .route("/api/runs/{id}/tree", get(studio::session_tree))
+        .route("/api/runs/{id}/compact", post(studio::compact_run))
+        .route("/api/runs/{id}/compactions", get(studio::list_compactions))
         .route("/api/races", post(race::create_race))
         .route("/api/races/{id}", get(race::show_race))
         .route("/api/races/{id}/pick", post(race::pick_winner))
@@ -579,9 +651,13 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/project-config", get(desk::project_config))
         .route("/api/project-config/trust", post(desk::trust_project_config))
         .route("/api/project-config/generate", post(desk::generate_project_config))
+        .route("/api/hooks", get(desk::list_hooks))
+        .route("/api/hooks/test", post(desk::test_hooks))
         .route("/api/dictionary", get(search_dictionary))
         .route("/api/dictionary/{key}", get(show_entry))
         .route("/api/errorography", get(errorography))
+        .route("/api/errorography/sync", post(ops::sync_errorography))
+        .route("/api/commons/errorography", get(ops::hub_list_errorography).post(ops::hub_submit_errorography))
         .route("/api/scorecard", get(scorecard))
         .route("/api/reviews", get(list_reviews).post(create_review))
         .route("/api/reviews/{id}", get(show_review))
@@ -600,7 +676,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/terminal", post(desk::terminal))
         .route("/api/runs/{id}/diff", get(desk::diff))
         .route("/api/runs/{id}/diff-stats", get(desk::diff_stats))
+        .route("/api/runs/{id}/tour", get(desk::review_tour))
+        .route("/api/runs/{id}/hunk", post(desk::apply_run_hunk))
         .route("/api/runs/{id}/pr", post(desk::open_pr))
+        .route("/api/runs/{id}/pr/stack", post(desk::open_stacked_prs))
         .route("/api/runs/{id}/preview", get(desk::preview).post(desk::start_preview))
         .route("/api/runs/{id}/preview/restart", post(desk::restart_preview))
         .route("/api/runs/{id}/preview/stop", post(desk::stop_preview))
@@ -615,7 +694,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/editors", get(desk::editors))
         .route("/api/open", post(desk::open))
         .route("/api/paths", post(desk::paths))
-        .route("/api/file", get(desk::file))
+        .route("/api/file", get(desk::file).post(desk::save_file))
         .route("/api/files", get(desk::files))
         .route("/api/grep", get(desk::grep))
         .route("/api/terminals", get(terms::list).post(terms::open))
@@ -630,12 +709,29 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/skills/{name}/update", post(skills::update))
         .route("/api/skills/{name}/remove", post(skills::remove))
         .route("/api/skills/{name}/import", post(skills::import))
+        .route("/api/plugins", get(skills::list_plugins))
+        .route("/api/plugins/import", post(skills::import_plugin))
         .route("/api/gh", get(desk::gh_status))
         .route("/api/gh/pr/{number}", get(desk::gh_pr))
         .route("/api/hosts", get(hosts::list).post(hosts::connect))
         .route("/api/hosts/{id}", axum::routing::delete(hosts::forget))
         .route("/api/hosts/{id}/repos", post(hosts::create_repo))
         .route("/api/git", get(hosts::git_state))
+        .route("/api/git/status", get(hosts::git_status))
+        .route("/api/git/branches", get(hosts::git_branches))
+        .route("/api/git/checkout", post(hosts::git_checkout))
+        .route("/api/git/branch/delete", post(hosts::git_delete_branch))
+        .route("/api/git/stage", post(hosts::git_stage))
+        .route("/api/git/unstage", post(hosts::git_unstage))
+        .route("/api/git/discard", post(hosts::git_discard))
+        .route("/api/git/commit", post(hosts::git_commit))
+        .route("/api/git/stash", get(hosts::git_stash_list).post(hosts::git_stash_push))
+        .route("/api/git/stash/apply", post(hosts::git_stash_apply))
+        .route("/api/git/stash/drop", post(hosts::git_stash_drop))
+        .route("/api/git/conflicts/resolve", post(hosts::git_resolve_conflict))
+        .route("/api/git/abort", post(hosts::git_abort))
+        .route("/api/git/diff", get(hosts::git_working_diff))
+        .route("/api/git/hunk", post(hosts::git_hunk))
         .route("/api/git/remote", post(hosts::set_remote))
         .route("/api/git/push", post(hosts::push))
         .route("/api/git/clone", post(hosts::clone))
@@ -653,6 +749,12 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/checkpoints", get(studio::checkpoints))
         .route("/api/runs/{id}/fork", post(studio::fork_run))
         .route("/api/runs/{id}/bundle", get(studio::bundle))
+        .route("/api/runs/{id}/share", post(studio::create_share_link))
+        .route("/api/shares", get(studio::list_shares))
+        .route("/api/shares/{id}/revoke", post(studio::revoke_share))
+        .route("/api/runs/{id}/preview/portal", post(desk::create_preview_portal))
+        .route("/api/runs/{id}/preview/portals", get(desk::list_preview_portals))
+        .route("/api/runs/{id}/preview/portals/{portal_id}/revoke", post(desk::revoke_preview_portal))
         .route("/api/metrics/spend", get(ops::monthly_spend))
         .route("/api/interactions", get(ops::list_interactions))
         .route("/api/interactions/{id}", post(ops::respond_interaction))
@@ -696,10 +798,17 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runners", get(ops::list_runners).post(ops::upsert_runner))
         .route("/api/runners/{id}/remove", post(ops::remove_runner))
         .route("/api/runners/{id}/probe", post(ops::probe_runner))
+        .route("/api/runners/enroll", post(ops::enroll_runner))
+        .route("/api/runners/enrolled", get(ops::list_enrolled_runners))
+        .route("/api/runners/enrolled/{id}/revoke", post(ops::revoke_enrolled_runner))
+        .route("/api/runners/{id}/dispatch", post(ops::dispatch_runner_job))
         .route("/api/environments", get(ops::list_environments).post(ops::upsert_environment))
         .route("/api/environments/{id}/remove", post(ops::remove_environment))
         .route("/api/mcp", get(ops::list_mcp).post(ops::upsert_mcp))
         .route("/api/mcp/{name}/remove", post(ops::remove_mcp))
+        .route("/api/mcp/{name}/probe", post(ops::probe_mcp))
+        .route("/api/mcp/{name}/oauth/start", post(ops::mcp_oauth_start))
+        .route("/api/mcp/{name}/oauth/disconnect", post(ops::mcp_oauth_disconnect))
         .route("/api/notifications", get(ops::get_notifications).post(ops::update_notifications))
         .route("/api/notifications/test", post(ops::test_notification))
         .route("/api/notifications/feed", get(ops::get_notifications_feed))
@@ -737,10 +846,17 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/contracts/propose", post(ops::propose_contract))
         .route("/api/scorecard/stratified", get(ops::stratified_scorecard))
         .route("/api/eval/suite", get(ops::eval_suite))
+        .route("/api/eval/runs", get(ops::list_eval_runs))
+        .route("/api/eval/run", post(ops::run_eval))
         .route("/api/rsi/draft", get(crate::rsi::draft_get).post(crate::rsi::draft_post))
         .route("/api/rsi/report", post(crate::rsi::report))
         .route("/api/web-access", get(ops::get_web_access).post(ops::update_web_access))
         .route("/api/web-access/cache/clear", post(ops::clear_web_cache))
+        .route("/api/acp/agents", get(ops::list_acp_agents).post(ops::upsert_acp_agent))
+        .route("/api/acp/agents/delete", post(ops::delete_acp_agent))
+        .route("/api/native-providers", get(ops::list_native_providers).post(ops::upsert_native_provider))
+        .route("/api/native-providers/delete", post(ops::delete_native_provider))
+        .route("/api/models/catalog", get(ops::models_catalog))
         .route("/api/connect", get(connect::overview))
         .route("/api/connect/network", post(connect::set_network))
         .route("/api/connect/supabase", get(connect::supabase_status).post(connect::supabase_configure))
@@ -759,10 +875,15 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/devices/agent", post(connect::mint_agent))
         .route("/api/devices/{id}/rename", post(connect::rename_device))
         .route("/api/devices/{id}/revoke", post(connect::revoke_device))
+        .route("/api/auth/password", post(auth_api::change_password))
+        .route("/api/auth/sessions", get(auth_api::list_sessions))
+        .route("/api/auth/sessions/{id}/revoke", post(auth_api::revoke_session))
+        .route("/api/auth/public-url", post(auth_api::set_public_url))
         .route("/mcp", post(connect::mcp).get(connect::mcp_no_stream))
         .route("/api/runs/{id}/web", get(ops::run_web_activity))
         .route("/api/search/runs", get(search_runs))
         .route_layer(middleware::from_fn_with_state(app.clone(), idempotency_guard))
+        .route_layer(middleware::from_fn_with_state(app.clone(), scope_project))
         .route_layer(middleware::from_fn_with_state(app.clone(), guard));
     Router::new()
         .route("/metrics", get(ops::prometheus_metrics))
@@ -778,6 +899,19 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/triggers/{token}", post(ops::fire_computer_webhook))
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
+        .route("/api/auth/status", get(auth_api::status))
+        .route("/api/auth/setup", post(auth_api::setup))
+        .route("/api/auth/login", post(auth_api::login))
+        .route("/api/auth/logout", post(auth_api::logout))
+        .route("/api/share/{id}", get(studio::read_public_share))
+        .route("/api/mcp/oauth/callback", get(ops::mcp_oauth_callback))
+        .route("/api/runners/register", post(ops::register_runner))
+        .route("/api/runners/{id}/heartbeat", post(ops::runner_heartbeat))
+        .route("/api/runners/{id}/jobs/poll", post(ops::runner_poll_job))
+        .route("/api/runners/{id}/jobs/{job_id}/report", post(ops::runner_report_job))
+        .route("/portal/{token}", get(desk::portal_proxy_root).post(desk::portal_proxy_root))
+        .route("/portal/{token}/", get(desk::portal_proxy_root).post(desk::portal_proxy_root))
+        .route("/portal/{token}/{*path}", get(desk::portal_proxy_path).post(desk::portal_proxy_path))
         .route("/skill.md", get(connect::skill))
         .merge(private)
         .fallback(frontend)
@@ -789,14 +923,86 @@ fn router(app: Arc<App>) -> Router {
 // Access.
 
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
-    match bearer(request.headers()).and_then(|token| app.auth.identify(token)) {
+    match auth_api::identify_request(&app, request.headers()) {
         // An outside agent's token is for the MCP server only: it cannot pair devices,
         // revoke them, or read the rest of the API.
-        Some(principal) if principal.is_agent() && request.uri().path() != "/mcp" => {
+        Some((principal, _)) if principal.is_agent() && request.uri().path() != "/mcp" => {
             fail(StatusCode::FORBIDDEN, "an agent token works only on /mcp").into_response()
+        }
+        Some((_, Some(id)))
+            if request.method() == Method::POST && !auth_api::csrf_ok_for_cookie(request.headers(), &id) =>
+        {
+            fail(StatusCode::FORBIDDEN, "CSRF validation failed for cookie-authenticated POST").into_response()
         }
         Some(_) => next.run(request).await,
         None => fail(StatusCode::UNAUTHORIZED, "a token is required").into_response(),
+    }
+}
+
+fn percent_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Ok(s), Some(v)) = (
+                    std::str::from_utf8(&bytes[i + 1..i + 3]),
+                    std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()),
+                ) {
+                    let _ = s;
+                    out.push(v);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn extract_project_hint(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    if let Some(val) = headers
+        .get("x-taskmaster-project")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(val.to_string());
+    }
+    if let Some(qs) = query {
+        for pair in qs.split('&') {
+            if let Some(val) = pair.strip_prefix("project=") {
+                let decoded = percent_decode_query(val);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Bind `SCOPED_PROJECT` for authenticated requests specifying `X-Taskmaster-Project` or `?project=`.
+async fn scope_project(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let hint = extract_project_hint(request.headers(), request.uri().query());
+    let Some(raw) = hint else {
+        return next.run(request).await;
+    };
+    match app.resolve_project_ctx(&raw) {
+        Ok(ctx) => SCOPED_PROJECT.scope(ctx, next.run(request)).await,
+        Err(err) => err.into_response(),
     }
 }
 
@@ -815,7 +1021,7 @@ async fn idempotency_guard(State(app): State<Arc<App>>, request: Request, next: 
     else {
         return next.run(request).await;
     };
-    let cache_key = format!("{}::{}", request.uri().path(), raw_key);
+    let cache_key = format!("{}::{}::{}", app.project().display(), request.uri().path(), raw_key);
     let ttl = Duration::from_secs(600);
     {
         let mut cache = app.idempotency.lock().unwrap();
@@ -845,6 +1051,24 @@ pub(super) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
+impl App {
+    /// Identify a caller from `Authorization: Bearer`, signed `tm_session` cookie, or `?token=`.
+    pub(crate) fn identify_any(
+        &self,
+        headers: &HeaderMap,
+        query_token: Option<&str>,
+    ) -> Option<crate::auth::Principal> {
+        if let Some((p, _)) = auth_api::identify_request(self, headers) {
+            return Some(p);
+        }
+        let tok = query_token.map(str::trim).filter(|s| !s.is_empty())?;
+        if let Some(id) = self.owner_auth.identify_bearer(tok) {
+            return Some(id.principal);
+        }
+        self.auth.identify(tok)
+    }
+}
+
 /// A frontend served from somewhere else (a dev server, a desktop or phone shell) may
 /// call the API. Access is by bearer token, not cookies, so any origin is safe to allow.
 async fn cors(request: Request, next: Next) -> Response {
@@ -852,7 +1076,10 @@ async fn cors(request: Request, next: Next) -> Response {
     let mut response = if preflight { StatusCode::NO_CONTENT.into_response() } else { next.run(request).await };
     let headers = response.headers_mut();
     headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("authorization, content-type, idempotency-key"));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("authorization, content-type, idempotency-key, x-taskmaster-project, x-tm-csrf"),
+    );
     headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
     response
 }
@@ -915,8 +1142,19 @@ fn accepted(body: Value) -> Reply {
 }
 
 async fn health(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut auth = app.auth.describe();
+    if let Some(obj) = auth.as_object_mut() {
+        let configured = app.owner_auth.is_configured();
+        obj.insert("password_login".into(), json!(configured));
+        if configured
+            && let Some(methods) = obj.get_mut("methods").and_then(|m| m.as_array_mut())
+            && !methods.iter().any(|v| v.as_str() == Some("password"))
+        {
+            methods.push(json!("password"));
+        }
+    }
     // `terminal` is false where this build has no terminal (Windows, for now).
-    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "auth": app.auth.describe(), "terminal": tm_harness::pty::AVAILABLE }))
+    Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "auth": auth, "terminal": tm_harness::pty::AVAILABLE }))
 }
 
 /// Everything that is not the API: the built frontend, or the small built-in page.
@@ -1031,36 +1269,44 @@ enum Decision {
 }
 
 impl App {
-    pub(crate) fn project(&self) -> PathBuf {
-        self.project_slot.lock().unwrap().clone()
-    }
-
-    pub(crate) fn records(&self) -> Records {
-        self.records_slot.lock().unwrap().clone()
-    }
-
-    fn dictionary(&self) -> PathBuf {
-        self.dictionary_slot.lock().unwrap().clone()
-    }
-
-    fn commons(&self) -> PathBuf {
-        self.commons_slot.lock().unwrap().clone()
-    }
-
-    /// Open `path` as the current project. Existing run records stay in the previous
-    /// project; this daemon now lists and drives the new one.
-    fn use_project(&self, path: PathBuf) -> Result<(), ApiError> {
-        if !self.active.lock().unwrap().is_empty() {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "a run is in progress; wait for it to finish before opening another project",
-            ));
+    /// Active project context for the current request/task, or the daemon's default project.
+    pub(crate) fn ctx(&self) -> Arc<ProjectCtx> {
+        if let Ok(ctx) = SCOPED_PROJECT.try_with(Arc::clone) {
+            return ctx;
         }
-        if !self.reviews.lock().unwrap().is_empty() {
-            return Err(fail(
-                StatusCode::CONFLICT,
-                "a review is in progress; wait for it to finish before opening another project",
-            ));
+        let default_path = self.default_project.lock().unwrap().clone();
+        let map = self.projects.lock().unwrap();
+        if let Some(ctx) = map.get(&default_path) {
+            return Arc::clone(ctx);
+        }
+        map.values().next().map(Arc::clone).expect("at least one ProjectCtx registered")
+    }
+
+    pub(crate) fn live(&self) -> Arc<Live> {
+        self.ctx().live.clone()
+    }
+
+    pub(crate) fn all_ctxs(&self) -> Vec<Arc<ProjectCtx>> {
+        self.projects.lock().unwrap().values().cloned().collect()
+    }
+
+    pub(crate) fn register_alerts_tx(&self, tx: tokio::sync::mpsc::UnboundedSender<(String, Value)>) {
+        *self.alerts_tx.lock().unwrap() = Some(tx.clone());
+        for ctx in self.all_ctxs() {
+            ctx.live.set_alerts(tx.clone());
+        }
+    }
+
+    pub(crate) fn set_approvals_policy_all(&self, policy: crate::approvals::Policy) {
+        *self.approvals_policy.lock().unwrap() = policy;
+        for ctx in self.all_ctxs() {
+            ctx.live.approvals.set_policy(policy);
+        }
+    }
+
+    pub(crate) fn get_or_open_ctx(&self, path: PathBuf) -> Result<Arc<ProjectCtx>, ApiError> {
+        if let Some(existing) = self.projects.lock().unwrap().get(&path).cloned() {
+            return Ok(existing);
         }
         if self.store.is_some() {
             return Err(fail(
@@ -1068,18 +1314,87 @@ impl App {
                 "this daemon keeps records in a shared store, so it cannot open another project",
             ));
         }
-        self.previews.stop_all();
         let records = Records::files(&path);
-        *self.dictionary_slot.lock().unwrap() = path.join(".taskmaster/dictionary");
-        *self.commons_slot.lock().unwrap() = path.join(".taskmaster/commons");
-        *self.records_slot.lock().unwrap() = records;
-        *self.project_slot.lock().unwrap() = path.clone();
-        self.previews.retarget(path);
-        Ok(())
+        let live_store: Arc<dyn Store> = Arc::new(crate::store::FileStore::in_project(&path));
+        let live = Arc::new(Live::new(live_store));
+        let policy = *self.approvals_policy.lock().unwrap();
+        live.approvals.set_policy(policy);
+        if let Some(tx) = self.alerts_tx.lock().unwrap().clone() {
+            live.set_alerts(tx);
+        }
+        let previews = crate::preview::Previews::new(path.clone(), self.preview_command.clone());
+        let ctx = Arc::new(ProjectCtx {
+            dictionary: path.join(".taskmaster/dictionary"),
+            commons: path.join(".taskmaster/commons"),
+            path: path.clone(),
+            records,
+            active: Mutex::new(HashMap::new()),
+            live,
+            previews,
+            reviews: Mutex::new(HashMap::new()),
+        });
+        let mut map = self.projects.lock().unwrap();
+        Ok(Arc::clone(map.entry(path).or_insert(ctx)))
+    }
+
+    pub(crate) fn resolve_project_ctx(&self, raw: &str) -> Result<Arc<ProjectCtx>, ApiError> {
+        let trimmed = raw.trim();
+        let candidate = PathBuf::from(trimmed);
+        let resolved = if !candidate.is_absolute() && valid_key(trimmed) {
+            self.workspace.join(trimmed)
+        } else {
+            candidate
+        };
+        let path = resolved
+            .canonicalize()
+            .map_err(|_| fail(StatusCode::NOT_FOUND, format!("`{trimmed}` is not a folder on this machine")))?;
+        if let Some(existing) = self.projects.lock().unwrap().get(&path).cloned() {
+            return Ok(existing);
+        }
+        let workspace = self.workspace.canonicalize().unwrap_or_else(|_| self.workspace.clone());
+        if path.parent() != Some(workspace.as_path()) || !path.join(".git").exists() {
+            return Err(fail(StatusCode::BAD_REQUEST, "open a git repository that sits in the workspace"));
+        }
+        self.get_or_open_ctx(path)
+    }
+
+    pub(crate) fn project(&self) -> PathBuf {
+        self.ctx().path.clone()
+    }
+
+    pub(crate) fn records(&self) -> Records {
+        self.ctx().records.clone()
+    }
+
+    fn dictionary(&self) -> PathBuf {
+        self.ctx().dictionary.clone()
+    }
+
+    fn commons(&self) -> PathBuf {
+        self.ctx().commons.clone()
+    }
+
+    /// Open `path` as the default project without disturbing active runs, reviews, or previews
+    /// in other open projects.
+    fn use_project(&self, path: PathBuf) -> Result<Arc<ProjectCtx>, ApiError> {
+        let ctx = self.get_or_open_ctx(path.clone())?;
+        *self.default_project.lock().unwrap() = path;
+        Ok(ctx)
     }
 
     fn is_active(&self, id: &str) -> bool {
-        self.active.lock().unwrap().contains_key(id)
+        self.ctx().active.lock().unwrap().contains_key(id)
+    }
+
+    pub(crate) fn cancel_active(&self, id: &str) -> bool {
+        let ctx = self.ctx();
+        let active = ctx.active.lock().unwrap();
+        if let Some(run) = active.get(id) {
+            let _ = run.cancel_mode.send(crate::CancelMode::Graceful);
+            let _ = run.cancel.send(true);
+            return true;
+        }
+        false
     }
 
     fn replay(&self, id: &str) -> anyhow::Result<Option<Run>> {
@@ -1131,7 +1446,8 @@ impl App {
         // A cancelled run ends in the failed phase; the log says which it was.
         let cancelled = run.phase == RunPhase::Failed && self.records().events(id)?.last() == Some(&tm_core::Event::Cancelled);
         let (is_active, cancelling, budget_usd) = {
-            let guard = self.active.lock().unwrap();
+            let ctx = self.ctx();
+            let guard = ctx.active.lock().unwrap();
             match guard.get(id) {
                 Some(active) => (true, active.cancel_mode.borrow().as_str(), active.budget_usd),
                 None => (false, None, None),
@@ -1146,7 +1462,7 @@ impl App {
         let prompt_head = request.as_ref().and_then(|r| r.prompt.as_deref()).and_then(|prompt| {
             prompt.lines().map(str::trim).find(|line| !line.is_empty()).map(|line| line.chars().take(160).collect::<String>())
         });
-        let approvals = self.live.approvals.list(Some(id));
+        let approvals = self.live().approvals.list(Some(id));
         let pending_approvals = approvals.len();
         let blocked_agents: Vec<Value> = approvals
             .iter()
@@ -1260,13 +1576,14 @@ impl App {
 
     /// Start driving `id` in the background.
     fn start(self: &Arc<Self>, id: &str, request: RunRequest, decision: Decision) -> Result<(), ApiError> {
-        let mut active = self.active.lock().unwrap();
+        let ctx = self.ctx();
+        let mut active = ctx.active.lock().unwrap();
         if active.contains_key(id) {
             return Err(fail(StatusCode::CONFLICT, format!("run `{id}` is in progress")));
         }
-        let workspace_local = match self.records().meta(id)? {
+        let workspace_local = match ctx.records.meta(id)? {
             Some(meta) => meta.branch.is_none(),
-            None => request.workspace.as_deref() == Some("local") || !crate::git::has_head(&self.project()),
+            None => request.workspace.as_deref() == Some("local") || !crate::git::has_head(&ctx.path),
         };
         let in_place = workspace_local;
         if !active.is_empty() && (in_place || active.values().any(|other| other.in_place)) {
@@ -1281,16 +1598,16 @@ impl App {
         let initial_cancel = if matches!(decision, Decision::Cancel) { crate::CancelMode::Force } else { crate::CancelMode::None };
         let (cancel, cancelled) = watch::channel(initial_cancel.is_cancelled());
         let (cancel_mode, cancel_mode_rx) = watch::channel(initial_cancel);
-        let mut config = Config::new(self.project());
+        let mut config = Config::new(ctx.path.clone());
         config.skills = Some(self.skills_root.clone());
-        let saved = crate::settings::Settings::load(&self.project()).unwrap_or_default();
+        let saved = crate::settings::Settings::load(&ctx.path).unwrap_or_default();
         config.checker = saved.checker.enabled;
         config.code_mode = saved.code_mode.enabled;
         config.code_script_secs = saved.code_mode.script_secs;
         config.code_sh_secs = saved.code_mode.sh_secs;
         config.worker_shell = saved.sandbox.shell;
         config.package_indexes = saved.sandbox.package_indexes;
-        config.prices = crate::settings::load_price_table(&saved, &self.project(), None)
+        config.prices = crate::settings::load_price_table(&saved, &ctx.path, None)
             .unwrap_or_else(|_| crate::settings::price_table(&saved));
         config.timeout = crate::settings::agent_limit(saved.agents.timeout_secs);
         config.warm_idle = std::time::Duration::from_secs(saved.agents.warm_idle_secs);
@@ -1299,7 +1616,7 @@ impl App {
         config.browser = self.browser;
         config.brownfield_scout = saved.scout.enabled;
         config.brownfield_scout_min_files = saved.scout.min_files;
-        let policy = crate::policy::Policy::load(&self.project());
+        let policy = crate::policy::Policy::load(&ctx.path);
         let policy_cap = policy.max_run_cost_usd.filter(|v| v.is_finite() && *v > 0.0);
         let req_or_saved = request
             .max_cost_usd
@@ -1334,29 +1651,30 @@ impl App {
         }
         config.permission_mode = request.permission_mode;
         config.computer_use = request.computer_use;
-        config.master_answers = crate::settings::Settings::load(&self.project()).map(|s| s.approvals.master_answers).unwrap_or(false);
+        config.master_answers = crate::settings::Settings::load(&ctx.path).map(|s| s.approvals.master_answers).unwrap_or(false);
         config.holder = self.holder.clone();
-        config.dictionary = Some(self.dictionary().clone());
-        config.commons = Some(self.commons().clone());
+        config.dictionary = Some(ctx.dictionary.clone());
+        config.commons = Some(ctx.commons.clone());
         config.store = self.store.clone();
         config.remote = self.remote.clone();
         config.cancel = cancelled;
         config.cancel_mode = Some(cancel_mode_rx);
         let worker_restarts: crate::WorkerRestarts = Arc::new(Mutex::new(HashMap::new()));
         config.worker_restarts = Some(worker_restarts.clone());
-        config.live = Some(self.live.clone());
-        self.live.approvals.reopen(id);
+        config.live = Some(ctx.live.clone());
+        ctx.live.approvals.reopen(id);
         // The run is about to change what it built, so a preview of the old build goes.
-        self.previews.stop(id);
-        self.summary_cache.lock().unwrap().remove(&(self.project(), id.to_string()));
+        ctx.previews.stop(id);
+        self.summary_cache.lock().unwrap().remove(&(ctx.path.clone(), id.to_string()));
         active.insert(id.to_string(), Active { cancel, cancel_mode, budget_usd, worker_restarts, in_place });
         self.unsettle_on_start(id);
-        let _ = self.records().save_suggestion(id, None);
+        let _ = ctx.records.save_suggestion(id, None);
         drop(active);
 
         let app = self.clone();
         let id = id.to_string();
-        tokio::spawn(async move {
+        let spawn_ctx = Arc::clone(&ctx);
+        tokio::spawn(SCOPED_PROJECT.scope(spawn_ctx, async move {
             let result = drive(config, harnesses).await;
             if let Err(err) = &result {
                 eprintln!("taskmaster: run {id}: {err:#}");
@@ -1370,17 +1688,18 @@ impl App {
             } else {
                 "Stopped: the run ended before this call did."
             };
-            app.live.close_open_calls(&id, why);
+            let live = app.live();
+            live.close_open_calls(&id, why);
             let _limited = matches!(&result, Err(err) if err.downcast_ref::<crate::reply::ReportedLimit>().is_some());
-            app.live.approvals.set_advisor(&id, None);
+            live.approvals.set_advisor(&id, None);
             app.record_outcome(&id, result);
             // A4: If this run has an active goal and no human note is already queued, check
             // the goal while the run is still marked active so polling clients do not observe
             // a premature idle window before the follow-up Agent turn starts.
             app.evaluate_goal(&id, budget_usd).await;
-            app.active.lock().unwrap().remove(&id);
+            app.ctx().active.lock().unwrap().remove(&id);
             app.summary_cache.lock().unwrap().remove(&(app.project(), id.clone()));
-            app.live.notify_events(&id);
+            live.notify_events(&id);
             // A note (from a person or from an unmet goal) wakes the next turn now.
             if let Err(err) = app.wake_for_note(&id) {
                 eprintln!("taskmaster: run {id}: a note was not picked up: {}", err.1);
@@ -1394,9 +1713,13 @@ impl App {
             if !app.is_active(&id) {
                 let settler = app.clone();
                 let run = id.clone();
-                let _ = tokio::task::spawn_blocking(move || settler.auto_settle(&run, false)).await;
+                let settle_ctx = app.ctx();
+                let _ = tokio::task::spawn_blocking(move || {
+                    SCOPED_PROJECT.sync_scope(settle_ctx, || settler.auto_settle(&run, false))
+                })
+                .await;
             }
-        });
+        }));
         Ok(())
     }
 
@@ -1414,8 +1737,8 @@ impl App {
         }
         let Ok(request) = self.request_for(id) else { return };
         let Ok(harnesses) = Harnesses::from_roles(&request.roles, &*self.harness) else { return };
-        let (total, _) = self.live.read(id, usize::MAX);
-        let (_, tail) = self.live.read(id, total.saturating_sub(300));
+        let (total, _) = self.live().read(id, usize::MAX);
+        let (_, tail) = self.live().read(id, total.saturating_sub(300));
         let asked = tail
             .iter()
             .rev()
@@ -1434,7 +1757,8 @@ impl App {
         let model = request.models.master.clone();
         let app = self.clone();
         let id = id.to_string();
-        tokio::spawn(async move {
+        let ctx = self.ctx();
+        tokio::spawn(SCOPED_PROJECT.scope(ctx, async move {
             let scratch = std::env::temp_dir().join(format!("tm-suggest-{id}"));
             let _ = std::fs::create_dir_all(&scratch);
             let (text, entry) = crate::suggest::ask(harnesses.master.clone(), model, &scratch, prompt).await;
@@ -1449,9 +1773,9 @@ impl App {
             if let Some(text) = text {
                 let _ = app.records().save_suggestion(&id, Some(&crate::suggest::Suggestion { text, at: crate::time::rfc3339_now() }));
                 app.summary_cache.lock().unwrap().remove(&(app.project(), id.clone()));
-                app.live.notify_events(&id);
+                app.live().notify_events(&id);
             }
-        });
+        }));
     }
 
     /// A4: after a turn, check the run's goal. While it does not hold, queue an Agent turn
@@ -1472,7 +1796,8 @@ impl App {
         let cancelled = self.records().events(id).ok().and_then(|events| events.last().cloned()) == Some(tm_core::Event::Cancelled);
         let status = self.records().status(id).ok().flatten().unwrap_or(Value::Null);
         let limited = status.get("limit").is_some_and(|limit| !limit.is_null());
-        if cancelled || limited || self.live.notes(id).iter().any(|note| !note.delivered) {
+        let live = self.live();
+        if cancelled || limited || live.notes(id).iter().any(|note| !note.delivered) {
             return;
         }
         if let Some(cap) = budget_usd.filter(|cap| cap.is_finite() && *cap > 0.0) {
@@ -1486,12 +1811,13 @@ impl App {
         let mut checking = prev.clone();
         checking.state = "checking".into();
         let _ = self.records().save_goal(id, &checking);
-        self.live.notify_events(id);
+        live.notify_events(id);
 
+        let ctx = self.ctx();
         let branch = self.records().meta(id).ok().flatten().and_then(|meta| meta.branch);
         let merged = status["merged"].as_bool().unwrap_or(false);
-        let check = crate::goals::check_goal(&self.project(), branch.as_deref(), merged, id, &goal, &self.previews).await;
-        let stopped_meanwhile = self.active.lock().unwrap().get(id).is_some_and(|active| *active.cancel.borrow());
+        let check = crate::goals::check_goal(&ctx.path, branch.as_deref(), merged, id, &goal, &ctx.previews).await;
+        let stopped_meanwhile = ctx.active.lock().unwrap().get(id).is_some_and(|active| *active.cancel.borrow());
         if stopped_meanwhile {
             self.finish_goal(id, prev, "stopped", "stopped: the run was cancelled during the goal check".into());
             return;
@@ -1501,7 +1827,7 @@ impl App {
         self.push_goal(id, &next, check.met, &check.detail);
         if !check.met && next.state == "active" {
             let task = crate::goals::follow_up_prompt(&goal, next.attempts, &check);
-            if let Err(err) = self.live.add_note_full(id, "master", &task, Some("agent"), false) {
+            if let Err(err) = live.add_note_full(id, "master", &task, Some("agent"), false) {
                 eprintln!("taskmaster: run {id}: the goal's next turn was not queued: {err:#}");
             }
         }
@@ -1523,7 +1849,7 @@ impl App {
             "stopped" => format!("goal not met, stopped after {} of {} turns: {}", progress.attempts, progress.max_turns, progress.condition),
             _ => format!("goal not met yet ({} of {} turns): {}", progress.attempts, progress.max_turns, progress.condition),
         };
-        self.live.push(
+        self.live().push(
             id,
             &json!({ "id": "runtime", "role": "runtime" }),
             "goal",
@@ -1541,7 +1867,8 @@ impl App {
     /// A note on a finished run starts the master again. The event is written before the
     /// driver starts, so a crash mid-follow-up resumes the pages instead of stopping.
     fn wake_for_note(self: &Arc<Self>, id: &str) -> Result<(), ApiError> {
-        let notes = self.live.write_lock();
+        let live = self.live();
+        let notes = live.write_lock();
         if self.is_active(id) {
             return Ok(());
         }
@@ -1552,7 +1879,7 @@ impl App {
         if !matches!(run.phase, RunPhase::Done | RunPhase::Failed) || run.pages.is_empty() {
             return Ok(());
         }
-        let pending: Vec<crate::live::Note> = self.live.notes(id).into_iter().filter(|note| !note.delivered).collect();
+        let pending: Vec<crate::live::Note> = live.notes(id).into_iter().filter(|note| !note.delivered).collect();
         if pending.is_empty() {
             return Ok(());
         }
@@ -1569,7 +1896,7 @@ impl App {
             Some(Event::FollowUp | Event::AgentTurn { .. }) => false,
             _ if mode == crate::RunMode::Agent => {
                 // One agent takes the notes as its task: the master does not read them first.
-                let notes_taken = self.live.take_fresh_held(&notes, id, |_| true);
+                let notes_taken = live.take_fresh_held(&notes, id, |_| true);
                 taken = notes_taken.iter().map(|note| note.id.clone()).collect();
                 let failed = (run.phase == RunPhase::Failed).then(|| self.records().status(id).ok().flatten()).flatten();
                 let error = failed.as_ref().and_then(|status| status["error"].as_str()).map(str::to_string)
@@ -1577,21 +1904,21 @@ impl App {
                 let handoff = crate::handoff::take(&self.records(), id);
                 let plan = crate::turns::turn_plan(turn, &notes_taken, request.prompt.as_deref(), run.plan.as_ref(), error.as_deref(), handoff.as_deref());
                 let (agent, fields) = crate::turns::turn_entry(turn, mode, &notes_taken);
-                self.live.push_held(&notes, id, &agent, "turn", fields);
+                live.push_held(&notes, id, &agent, "turn", fields);
                 events.push(Event::AgentTurn { plan });
                 true
             }
             _ => {
-                self.live.unqueue_all_held(&notes, id);
+                live.unqueue_all_held(&notes, id);
                 let (agent, fields) = crate::turns::turn_entry(turn, mode, &pending);
-                self.live.push_held(&notes, id, &agent, "turn", fields);
+                live.push_held(&notes, id, &agent, "turn", fields);
                 events.push(Event::FollowUp);
                 true
             }
         };
         if appended {
             self.records().save_events(id, &events)?;
-            self.live.notify_events(id);
+            live.notify_events(id);
         }
         // The lock is held through start so a second note cannot start a second driver.
         match self.start(id, request, Decision::Continue) {
@@ -1600,8 +1927,8 @@ impl App {
                 if appended {
                     events.pop();
                     let _ = self.records().save_events(id, &events);
-                    self.live.notify_events(id);
-                    self.live.return_held(&notes, id, &taken);
+                    live.notify_events(id);
+                    live.return_held(&notes, id, &taken);
                 }
                 Err(err)
             }
@@ -1653,7 +1980,7 @@ pub(crate) async fn list_runs(State(app): State<Arc<App>>, Query(query): Query<R
     let mut pairs: Vec<(String, Arc<str>, Value)> = Vec::new();
     for id in records.run_ids()? {
         let is_active = app.is_active(&id);
-        let pending_approvals = app.live.approvals.list(Some(&id)).len();
+        let pending_approvals = app.live().approvals.list(Some(&id)).len();
         let fp = (!is_active && pending_approvals == 0).then(|| records.run_fingerprint(&id)).flatten();
         if let Some(fp) = fp {
             let hit = app
@@ -1735,7 +2062,8 @@ async fn restart_worker(
         return Err(fail(StatusCode::BAD_REQUEST, "invalid worker page id"));
     }
     let live_tx = {
-        let active = app.active.lock().unwrap();
+        let ctx = app.ctx();
+        let active = ctx.active.lock().unwrap();
         active
             .get(&id)
             .and_then(|run| run.worker_restarts.lock().unwrap().get(&page).cloned())
@@ -1744,7 +2072,7 @@ async fn restart_worker(
         tx.send_modify(|v| *v += 1);
         return ok(json!({ "ok": true, "mode": "restarted", "page": page }));
     }
-    app.live.add_note(&id, &format!("page:{page}"), "Retry this worker and fix the failure.")?;
+    app.live().add_note(&id, &format!("page:{page}"), "Retry this worker and fix the failure.")?;
     app.wake_for_note(&id)?;
     ok(json!({ "ok": true, "mode": "queued", "page": page }))
 }
@@ -1880,7 +2208,7 @@ pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<New
         &mut models,
         "normal",
         "general",
-        &app.live.usage.near_limit(),
+        &app.live().usage.near_limit(),
     );
     app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     if let Some(name) = &body.template {
@@ -1991,7 +2319,7 @@ async fn run_events(
 }
 
 struct Feed {
-    app: Arc<App>,
+    ctx: Arc<ProjectCtx>,
     id: String,
     /// How many of the run's events the client already has.
     seen: usize,
@@ -2014,18 +2342,28 @@ async fn run_stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let token = bearer(&headers).or(query.get("token").map(String::as_str));
-    if token.and_then(|token| app.auth.identify(token)).is_none() {
+    if app.identify_any(&headers, query.get("token").map(String::as_str)).is_none() {
         return Err(fail(StatusCode::UNAUTHORIZED, "a token is required"));
     }
-    app.known(&id)?;
+    let project_hint = headers
+        .get("x-taskmaster-project")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| query.get("project").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    let ctx = match project_hint {
+        Some(raw) => app.resolve_project_ctx(&raw)?,
+        None => app.ctx(),
+    };
+    SCOPED_PROJECT.sync_scope(Arc::clone(&ctx), || app.known(&id))?;
     let resume = headers.get("last-event-id").and_then(|value| value.to_str().ok()).map(str::to_string);
     let seen = resume.or_else(|| query.get("after").cloned()).and_then(|n| n.parse().ok()).unwrap_or(0);
     let agents_seen = query.get("agents_after").and_then(|n| n.parse().ok()).unwrap_or(0);
-    let seq = app.live.watch(&id);
+    let seq = ctx.live.watch(&id);
     let last_seq = *seq.borrow();
     let feed = Feed {
-        app,
+        ctx,
         id,
         seen,
         agents_seen,
@@ -2051,14 +2389,14 @@ async fn run_stream(
             }
             // Read "is it running" before checking the sequence/files: anything written
             // while it ran is then seen before emitting `idle`.
-            let active = feed.app.is_active(&feed.id);
+            let active = feed.ctx.active.lock().unwrap().contains_key(&feed.id);
             let cur_seq = *feed.seq.borrow_and_update();
 
             let mut read_agents = !feed.initialized || cur_seq.agents != feed.last_seq.agents;
             let mut read_events = !feed.initialized || cur_seq.events != feed.last_seq.events;
             if feed.check_stat || !active {
                 feed.check_stat = false;
-                let records = feed.app.records();
+                let records = &feed.ctx.records;
                 if !read_agents {
                     let st = records.stat(&agents_key);
                     if st.is_none() || st != feed.last_agents_stat {
@@ -2075,9 +2413,9 @@ async fn run_stream(
 
             if read_agents {
                 let start_idx = feed.agents_seen;
-                let (agents_total, said) = feed.app.live.read(&feed.id, start_idx);
+                let (agents_total, said) = feed.ctx.live.read(&feed.id, start_idx);
                 feed.last_seq.agents = cur_seq.agents;
-                feed.last_agents_stat = feed.app.records().stat(&agents_key);
+                feed.last_agents_stat = feed.ctx.records.stat(&agents_key);
                 for (offset, entry) in said.iter().enumerate() {
                     let wire = desk::stub_large_output(entry, start_idx + offset);
                     feed.ready.push_back(SseEvent::default().event("agent").data(wire.to_string()));
@@ -2086,7 +2424,7 @@ async fn run_stream(
             }
 
             if read_events {
-                let records = feed.app.records();
+                let records = &feed.ctx.records;
                 let events = records.events(&feed.id).unwrap_or_default();
                 feed.last_seq.events = cur_seq.events;
                 feed.last_events_stat = records.stat(&events_key);
@@ -2106,7 +2444,10 @@ async fn run_stream(
                 continue;
             }
             if !active {
-                let phase = Run::replay_with(feed.app.parallel(&feed.id), feed.app.focused(&feed.id), feed.cached_events.clone()).phase;
+                let meta = feed.ctx.records.meta(&feed.id).ok().flatten();
+                let parallel = meta.as_ref().map(|m| m.parallel.max(1)).unwrap_or(1);
+                let focused = meta.is_some_and(|m| m.focused);
+                let phase = Run::replay_with(parallel, focused, feed.cached_events.clone()).phase;
                 feed.ready.push_back(SseEvent::default().event("idle").data(json!({ "phase": phase }).to_string()));
                 feed.over = true;
             } else {
@@ -2134,8 +2475,7 @@ async fn computer_session_stream(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>>>, ApiError> {
-    let token = bearer(&headers).or(query.get("token").map(String::as_str));
-    if token.and_then(|token| app.auth.identify(token)).is_none() {
+    if app.identify_any(&headers, query.get("token").map(String::as_str)).is_none() {
         return Err(fail(StatusCode::UNAUTHORIZED, "a token is required"));
     }
     let initial = app
@@ -2290,7 +2630,7 @@ pub(crate) async fn rewind_run(
     if app.is_active(&id) {
         return Err(fail(StatusCode::CONFLICT, "cannot rewind a run while it is active"));
     }
-    if body.revert_files && !app.active.lock().unwrap().is_empty() {
+    if body.revert_files && !app.ctx().active.lock().unwrap().is_empty() {
         return Err(fail(
             StatusCode::CONFLICT,
             "cannot revert files while another run is building in this checkout",
@@ -2298,8 +2638,9 @@ pub(crate) async fn rewind_run(
     }
 
     // Read full transcript and locate the turn boundary.
-    app.live.flush(&id);
-    let (_, entries) = app.live.read(&id, 0);
+    let live = app.live();
+    live.flush(&id);
+    let (_, entries) = live.read(&id, 0);
     let mut message = String::new();
     let mut keep_entries = entries.len();
     let mut drop_note_ids: Vec<String> = Vec::new();
@@ -2384,7 +2725,7 @@ pub(crate) async fn rewind_run(
         .and_then(|e| e["at"].as_str())
         .map(str::to_string);
 
-    let dropped_entries = app.live.truncate_transcript(&id, keep_entries)?;
+    let dropped_entries = live.truncate_transcript(&id, keep_entries)?;
     if body.turn == 1 {
         let _ = app.records().save_changes(&id, &[]);
         let _ = app.records().save_ledger(&id, &[]);
@@ -2403,10 +2744,10 @@ pub(crate) async fn rewind_run(
             let _ = app.records().save_ledger(&id, &ledger);
         }
     }
-    let _ = app.live.remove_notes(&id, &drop_note_ids);
+    let _ = live.remove_notes(&id, &drop_note_ids);
     crate::checkpoints::prune_from(&app.project(), &id, body.turn + 1);
     app.summary_cache.lock().unwrap().remove(&(app.project(), id.clone()));
-    app.live.notify_events(&id);
+    live.notify_events(&id);
 
     ok(json!({
         "ok": true,
@@ -2431,7 +2772,7 @@ pub(crate) async fn approve_run(
 ) -> Reply {
     waiting(&app.known(&id)?)?;
     if let Some(note) = body.and_then(|Json(body)| body.note).filter(|text| !text.trim().is_empty()) {
-        app.live.add_note(&id, "master", note.trim())?;
+        app.live().add_note(&id, "master", note.trim())?;
     }
     app.start(&id, app.request_for(&id)?, Decision::Approve)?;
     accepted(json!({ "id": id }))
@@ -2499,15 +2840,16 @@ pub(crate) async fn undo_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
 async fn delete_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let _ = app.known(&id)?;
     app.stop_run_reviews(&id);
+    let ctx = app.ctx();
     {
-        let active = app.active.lock().unwrap();
+        let active = ctx.active.lock().unwrap();
         if let Some(active) = active.get(&id) {
             let _ = active.cancel_mode.send(crate::CancelMode::Force);
             let _ = active.cancel.send(true);
         }
     }
-    app.live.approvals.refuse_run(&id);
-    app.previews.stop(&id);
+    ctx.live.approvals.refuse_run(&id);
+    ctx.previews.stop(&id);
     app.records()
         .delete_run(&id)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
@@ -2531,8 +2873,9 @@ pub(crate) async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath
         _ => None,
     };
     app.stop_run_reviews(&id);
+    let ctx = app.ctx();
     {
-        let active = app.active.lock().unwrap();
+        let active = ctx.active.lock().unwrap();
         if let Some(active) = active.get(&id) {
             let current = *active.cancel_mode.borrow();
             // A second cancel while already draining gracefully escalates immediately to Force.
@@ -2547,14 +2890,14 @@ pub(crate) async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath
             };
             let _ = active.cancel_mode.send(next);
             let _ = active.cancel.send(true);
-            app.live.push(
+            ctx.live.push(
                 &id,
                 &json!({ "id": "master", "role": "master" }),
                 "cancelling",
                 json!({ "mode": next.as_str().unwrap_or("graceful") }),
             );
-            app.live.approvals.refuse_run(&id);
-            app.previews.stop(&id);
+            ctx.live.approvals.refuse_run(&id);
+            ctx.previews.stop(&id);
             return accepted(json!({ "id": id, "mode": next.as_str().unwrap_or("graceful") }));
         }
     }
@@ -2583,7 +2926,8 @@ async fn providers(State(app): State<Arc<App>>, Query(query): Query<HashMap<Stri
 
 pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
     let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    let usage = app.live.usage.clone();
+    let live = app.live();
+    let usage = live.usage.clone();
     let oauth_polling = saved.usage.oauth_polling;
     let _ = tokio::task::spawn_blocking(move || {
         usage.refresh(oauth_polling);
@@ -2591,7 +2935,7 @@ pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
     .await;
     let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
     ok(json!({
-        "usage": app.live.usage.snapshot(),
+        "usage": live.usage.snapshot(),
         "oauth_polling": saved.usage.oauth_polling,
         "warning_threshold_pct": crate::usage::WARNING_THRESHOLD_PCT,
         "activity": activity,
@@ -2600,14 +2944,15 @@ pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
 
 async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
     let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    let usage = app.live.usage.clone();
+    let live = app.live();
+    let usage = live.usage.clone();
     let _ = tokio::task::spawn_blocking(move || {
         usage.refresh(true);
     })
     .await;
     for st in tm_harness::setup::provider_statuses().await {
         if st.installed && st.signed_in == Some(true) {
-            app.live.usage.record_signed_in_fallback(
+            live.usage.record_signed_in_fallback(
                 &st.id,
                 st.account,
                 "Signed in · usage updates live as runs execute".into(),
@@ -2616,7 +2961,7 @@ async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
     }
     let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
     ok(json!({
-        "usage": app.live.usage.snapshot(),
+        "usage": live.usage.snapshot(),
         "oauth_polling": saved.usage.oauth_polling,
         "warning_threshold_pct": crate::usage::WARNING_THRESHOLD_PCT,
         "activity": activity,
@@ -2696,7 +3041,15 @@ fn workspace_child(workspace: &std::path::Path, name: &str) -> Result<PathBuf, A
 
 /// The projects in the workspace: its folders that are git repositories, the open one first.
 pub(crate) async fn list_projects(State(app): State<Arc<App>>) -> Reply {
-    let current = app.project();
+    let current = app.default_project.lock().unwrap().clone();
+    let active_by_path: HashMap<PathBuf, usize> = app
+        .all_ctxs()
+        .into_iter()
+        .map(|ctx| {
+            let count = ctx.active.lock().unwrap().len();
+            (ctx.path.clone(), count)
+        })
+        .collect();
     let mut list: Vec<Value> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&app.workspace) {
         for entry in entries.flatten().take(2000) {
@@ -2709,12 +3062,27 @@ pub(crate) async fn list_projects(State(app): State<Arc<App>>) -> Reply {
                 continue;
             }
             let path = path.canonicalize().unwrap_or(path);
-            list.push(json!({ "name": name, "path": path.display().to_string(), "current": path == current }));
+            let active_runs = active_by_path.get(&path).copied().unwrap_or(0);
+            let opened = active_by_path.contains_key(&path);
+            list.push(json!({
+                "name": name,
+                "path": path.display().to_string(),
+                "current": path == current,
+                "opened": opened,
+                "active_runs": active_runs,
+            }));
         }
     }
     if !list.iter().any(|p| p["current"] == true) {
         let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        list.push(json!({ "name": name, "path": current.display().to_string(), "current": true }));
+        let active_runs = active_by_path.get(&current).copied().unwrap_or(0);
+        list.push(json!({
+            "name": name,
+            "path": current.display().to_string(),
+            "current": true,
+            "opened": true,
+            "active_runs": active_runs,
+        }));
     }
     list.sort_by(|a, b| b["current"].as_bool().cmp(&a["current"].as_bool()).then(a["name"].as_str().cmp(&b["name"].as_str())));
     ok(json!({ "projects": list, "workspace": app.workspace.display().to_string() }))
@@ -2730,7 +3098,8 @@ pub(crate) async fn open_project(State(app): State<Arc<App>>, Json(body): Json<O
     let path = PathBuf::from(body.path.trim())
         .canonicalize()
         .map_err(|_| fail(StatusCode::NOT_FOUND, format!("`{}` is not a folder on this machine", body.path)))?;
-    if path == app.project() {
+    let current_default = app.default_project.lock().unwrap().clone();
+    if path == current_default {
         return ok(json!({ "project": path.display().to_string() }));
     }
     let workspace = app.workspace.canonicalize().unwrap_or_else(|_| app.workspace.clone());
@@ -2762,58 +3131,62 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
     if !switch {
         return ok(json!({ "project": path.display().to_string() }));
     }
-    app.use_project(path.clone())?;
+    let new_ctx = app.use_project(path.clone())?;
     if prompt.is_none() && body.plan.is_none() {
         return ok(json!({ "project": path.display().to_string() }));
     }
-    let id = format!("run-{}", random_hex(4)?);
-    let saved = crate::settings::Settings::load(&path).unwrap_or_default();
-    let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
-    let models: Models = if body.roles.is_empty() {
-        with_defaults(&saved.models, body.models).map_err(bad_request)?
-    } else {
-        with_defaults(&Models::default(), body.models).map_err(bad_request)?
-    };
-    let roles = Roles::resolve(&crate::settings::Settings::saved_roles(&path), &body.roles).map_err(bad_request)?;
-    app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    if let Some(name) = &body.template {
-        crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    }
-    let mode = mode_of(body.mode.as_deref())?;
-    let workspace = workspace_of(body.workspace.as_deref())?;
-    let has_custom_plan = body.plan.is_some();
-    let request = RunRequest {
-        prompt,
-        plan: body.plan,
-        roles,
-        models,
-        parallel: body.parallel,
-        timeout_secs: body.timeout_secs,
-        template: body.template,
-        max_cost_usd: body.max_cost_usd,
-        mode,
-        permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
-        goal: goal.clone(),
-        hold: body.hold,
-        race: None,
-        computer_use: body.computer_use,
-        workspace,
-        base_ref: None,
-    };
-    let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
-    let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
-    app.records().save_request(&id, &request)?;
-    for att in &body.attachments {
-        if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
-            let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
-            let _ = crate::attachments::save(&path, &id, &att.name, mime, &bytes);
-        }
-    }
-    if let Some(spec) = &goal {
-        app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
-    }
-    app.start(&id, request, decision)?;
-    accepted(json!({ "id": id, "project": path.display().to_string() }))
+    SCOPED_PROJECT
+        .scope(new_ctx, async move {
+            let id = format!("run-{}", random_hex(4)?);
+            let saved = crate::settings::Settings::load(&path).unwrap_or_default();
+            let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+            let models: Models = if body.roles.is_empty() {
+                with_defaults(&saved.models, body.models).map_err(bad_request)?
+            } else {
+                with_defaults(&Models::default(), body.models).map_err(bad_request)?
+            };
+            let roles = Roles::resolve(&crate::settings::Settings::saved_roles(&path), &body.roles).map_err(bad_request)?;
+            app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+            if let Some(name) = &body.template {
+                crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+            }
+            let mode = mode_of(body.mode.as_deref())?;
+            let workspace = workspace_of(body.workspace.as_deref())?;
+            let has_custom_plan = body.plan.is_some();
+            let request = RunRequest {
+                prompt,
+                plan: body.plan,
+                roles,
+                models,
+                parallel: body.parallel,
+                timeout_secs: body.timeout_secs,
+                template: body.template,
+                max_cost_usd: body.max_cost_usd,
+                mode,
+                permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
+                goal: goal.clone(),
+                hold: body.hold,
+                race: None,
+                computer_use: body.computer_use,
+                workspace,
+                base_ref: None,
+            };
+            let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
+            let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
+            app.records().save_request(&id, &request)?;
+            for att in &body.attachments {
+                if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
+                    let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
+                    let _ = crate::attachments::save(&path, &id, &att.name, mime, &bytes);
+                }
+            }
+            if let Some(spec) = &goal {
+                app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
+            }
+            app.start(&id, request, decision)?;
+            accepted(json!({ "id": id, "project": path.display().to_string() }))
+        })
+        .await
 }
 
 /// The MCP server's tool names, for the check that the shipped skill names the same ones.
@@ -2964,32 +3337,41 @@ impl App {
     /// next daemon. The run's own drive picks the agents up.
     async fn take_over_held(self: &Arc<Self>) {
         let Some(holder) = &self.holder else { return };
-        let project = self.project().display().to_string();
-        let mut runs: Vec<String> = holder
+        let mut pairs: Vec<(String, String)> = holder
             .list()
             .await
             .unwrap_or_default()
             .into_iter()
-            .filter(|info| info.kept && info.meta["project"] == project.as_str())
-            .filter_map(|info| info.meta["run"].as_str().map(str::to_string))
+            .filter(|info| info.kept)
+            .filter_map(|info| {
+                let proj = info.meta["project"].as_str()?.to_string();
+                let run = info.meta["run"].as_str()?.to_string();
+                Some((proj, run))
+            })
             .collect();
-        runs.sort();
-        runs.dedup();
-        for run in runs {
-            if self.is_active(&run) {
-                continue;
-            }
-            let request = match self.request_for(&run) {
-                Ok(request) => request,
-                Err(err) => {
-                    eprintln!("taskmaster: run {run} could not be picked up: {err:#}");
-                    continue;
-                }
-            };
-            match self.start(&run, request, Decision::Continue) {
-                Ok(()) => crate::log::note(&format!("run {run}: picked up from the last daemon")),
-                Err(err) => eprintln!("taskmaster: run {run} could not be picked up: {}", err.1),
-            }
+        pairs.sort();
+        pairs.dedup();
+        for (proj, run) in pairs {
+            let Ok(ctx) = self.resolve_project_ctx(&proj) else { continue };
+            let app = Arc::clone(self);
+            SCOPED_PROJECT
+                .scope(ctx, async move {
+                    if app.is_active(&run) {
+                        return;
+                    }
+                    let request = match app.request_for(&run) {
+                        Ok(request) => request,
+                        Err(err) => {
+                            eprintln!("taskmaster: run {run} could not be picked up: {err:#}");
+                            return;
+                        }
+                    };
+                    match app.start(&run, request, Decision::Continue) {
+                        Ok(()) => crate::log::note(&format!("run {run}: picked up from the last daemon")),
+                        Err(err) => eprintln!("taskmaster: run {run} could not be picked up: {}", err.1),
+                    }
+                })
+                .await;
         }
     }
 
@@ -3069,7 +3451,7 @@ impl App {
     }
 
     fn stop_review(&self, id: &str) {
-        if let Some(handle) = self.reviews.lock().unwrap().remove(id) {
+        if let Some(handle) = self.ctx().reviews.lock().unwrap().remove(id) {
             handle.abort();
         }
     }
@@ -3108,8 +3490,9 @@ fn start_review(app: &Arc<App>, body: NewReview, run: Option<String>) -> Reply {
         "focus": body.focus,
     });
     app.records().save_review(&id, &job)?;
-    let (records, job_id, tracker) = (app.records().clone(), id.clone(), app.clone());
-    let handle = tokio::spawn(async move {
+    let ctx = app.ctx();
+    let (records, job_id, review_ctx) = (ctx.records.clone(), id.clone(), Arc::clone(&ctx));
+    let handle = tokio::spawn(SCOPED_PROJECT.scope(Arc::clone(&ctx), async move {
         match tm_review::run::run(&options, reviewer, verifier).await {
             Ok(report) => {
                 job["status"] = json!("done");
@@ -3124,9 +3507,9 @@ fn start_review(app: &Arc<App>, body: NewReview, run: Option<String>) -> Reply {
         if let Err(err) = records.save_review(&job_id, &job) {
             eprintln!("taskmaster: review {job_id} was not recorded: {err:#}");
         }
-        tracker.reviews.lock().unwrap().remove(&job_id);
-    });
-    app.reviews.lock().unwrap().insert(id.clone(), handle.abort_handle());
+        review_ctx.reviews.lock().unwrap().remove(&job_id);
+    }));
+    ctx.reviews.lock().unwrap().insert(id.clone(), handle.abort_handle());
     accepted(json!({ "id": id }))
 }
 
@@ -3211,28 +3594,38 @@ mod tests {
         std::fs::write(web.join("assets/app-123.js"), "console.log('cached');").unwrap();
 
         let auth = Arc::new(crate::PairingAuth::new(Records::files(&proj)).unwrap());
+        let initial_ctx = Arc::new(ProjectCtx {
+            path: proj.clone(),
+            records: Records::files(&proj),
+            dictionary: root.join("dict"),
+            commons: root.join("commons"),
+            active: Mutex::new(HashMap::new()),
+            live: Arc::new(Live::new(Arc::new(crate::store::FileStore::in_project(&proj)))),
+            previews: crate::preview::Previews::new(proj.clone(), String::new()),
+            reviews: Mutex::new(HashMap::new()),
+        });
+        let mut projects = HashMap::new();
+        projects.insert(proj.clone(), initial_ctx);
         let app = Arc::new(App {
             workspace: root.clone(),
-            dictionary_slot: Mutex::new(root.join("dict")),
-            commons_slot: Mutex::new(root.join("commons")),
-            project_slot: Mutex::new(proj.clone()),
-            records_slot: Mutex::new(Records::files(&proj)),
+            projects: Mutex::new(projects),
+            default_project: Mutex::new(proj.clone()),
+            preview_command: String::new(),
+            approvals_policy: Mutex::new(crate::approvals::Policy::default()),
+            alerts_tx: Mutex::new(None),
             auth,
+            owner_auth: Arc::new(crate::owner_auth::OwnerAuth::open(&proj.join(".taskmaster")).unwrap()),
             store: None,
             remote: None,
             harness: Arc::new(tm_harness::harness),
             web: Some(web),
             asset_cache: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashMap::new()),
             summary_cache: Mutex::new(HashMap::new()),
             run_index: Arc::default(),
             runs_tracker: Mutex::new(RunsTracker::default()),
             addr: ([127, 0, 0, 1], 0).into(),
             providers: Default::default(),
-            live: Arc::new(Live::new(Arc::new(crate::store::FileStore::in_project(&proj)))),
             editor: Mutex::new(String::new()),
-            previews: crate::preview::Previews::new(proj.clone(), String::new()),
-            reviews: Mutex::new(HashMap::new()),
             jobs: Arc::new(crate::jobs::Jobs::new(crate::jobs::default_planner())),
             terms: terms::Terminals::default(),
             skills_root: root.join("skills"),

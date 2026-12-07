@@ -522,7 +522,7 @@ pub async fn add_note(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>,
         return Err(fail(StatusCode::BAD_REQUEST, format!("unknown mode `{mode}`: use `auto`, `code` or `agent`")));
     }
     let note = app.live().add_note_full(&id, &body.to, body.text.trim(), mode, body.queued)?;
-    app.live.notify_events(&id);
+    app.live().notify_events(&id);
     app.wake_for_note(&id)?;
     ok(json!(note))
 }
@@ -619,7 +619,7 @@ pub async fn add_notes_batch(
         let note = app.live().add_note_full(&id, &to, &text, mode, body.queued)?;
         created.push(note);
     }
-    app.live.notify_events(&id);
+    app.live().notify_events(&id);
     app.wake_for_note(&id)?;
     ok(json!({ "count": created.len(), "notes": created }))
 }
@@ -661,7 +661,7 @@ pub async fn edit_note(
         None => (None, None),
     };
     if app.live().edit_note_full(&id, &note, text.as_deref(), queued)? {
-        app.live.notify_events(&id);
+        app.live().notify_events(&id);
         if queued == Some(false) {
             app.wake_for_note(&id)?;
         }
@@ -678,7 +678,7 @@ pub async fn promote_note(
 ) -> Reply {
     app.known(&id)?;
     if app.live().edit_note_full(&id, &note, None, Some(false))? {
-        app.live.notify_events(&id);
+        app.live().notify_events(&id);
         app.wake_for_note(&id)?;
         ok(json!({ "ok": true, "notes": app.live().notes(&id) }))
     } else {
@@ -724,7 +724,7 @@ pub async fn post_swarm(
             let mut board = crate::swarm::load_board(&project, &id);
             board.title = Some(title.to_string());
             crate::swarm::save_board(&project, &id, &board);
-            app.live.notify_events(&id);
+            app.live().notify_events(&id);
             ok(json!(board))
         }
         "post" => {
@@ -753,7 +753,7 @@ pub async fn post_swarm(
                 "swarm_post",
                 json!({ "seq": seq, "author": author, "message": msg }),
             );
-            app.live.notify_events(&id);
+            app.live().notify_events(&id);
             ok(json!(board))
         }
         "add" => {
@@ -798,7 +798,7 @@ pub async fn post_swarm(
             });
             let author = body.author.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(PERSON);
             tools.spawn_from_args(&grant, author, &args).map_err(|msg| fail(StatusCode::BAD_REQUEST, msg))?;
-            app.live.notify_events(&id);
+            app.live().notify_events(&id);
             ok(json!(crate::swarm::load_board(&project, &id)))
         }
         "merge" => {
@@ -844,7 +844,7 @@ pub async fn post_swarm(
                 "swarm_worker_done",
                 json!({ "worker": worker, "state": "killed" }),
             );
-            app.live.notify_events(&id);
+            app.live().notify_events(&id);
             ok(json!(board))
         }
         other => Err(fail(
@@ -1176,6 +1176,339 @@ pub async fn open_pr(
         }
         Err(err) => Err(fail(StatusCode::CONFLICT, err)),
     }
+}
+
+/// `GET /api/runs/{id}/tour` — Graph-backed PR Change-Stack Tour (`Contracts → Core → UI → Tests → Config`)
+/// with `.flow` reverse-dependency blast radius, taint, and supply-chain risk badges.
+pub async fn review_tour(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let run = app.known(&id)?;
+    let meta = app
+        .records()
+        .meta(&id)?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "this run has not started building"))?;
+    let (Some(base), Some(branch)) = (meta.base.clone(), meta.branch.clone()) else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "this run built in the project's own working tree, so it has no branch to tour",
+        ));
+    };
+    let head = run_head(&app, &id, &branch)
+        .ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
+    let project = app.project();
+    let plan = run.plan.clone();
+    let tour = tokio::task::spawn_blocking(move || -> Result<crate::review_tour::ReviewTour, String> {
+        let diff_text = git(&project, &["diff", "--no-color", &base, &head])?;
+        let diff_text = crate::git::unroot_worktrees(&project, &diff_text);
+        let numstat = git(&project, &["diff", "--numstat", &base, &head]).unwrap_or_default();
+        let stats = crate::review_tour::parse_numstat(&numstat);
+        Ok(crate::review_tour::build_review_tour(&project, &diff_text, stats, plan.as_ref()))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+    ok(json!(tour))
+}
+
+#[derive(Deserialize)]
+pub struct RunHunkBody {
+    pub patch: String,
+    /// `"accept"` or `"revert"`.
+    pub action: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// `POST /api/runs/{id}/hunk` — accept or revert a single diff hunk from ReviewLens 2.0.
+pub async fn apply_run_hunk(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<RunHunkBody>,
+) -> Reply {
+    app.known(&id)?;
+    let action = body.action.trim().to_string();
+    if !matches!(action.as_str(), "accept" | "revert") {
+        return Err(fail(StatusCode::BAD_REQUEST, "action must be `accept` or `revert`"));
+    }
+    if action == "accept" {
+        return ok(json!({ "ok": true, "action": "accept", "path": body.path }));
+    }
+    if app.is_active(&id) {
+        return Err(fail(StatusCode::CONFLICT, "cannot revert a hunk while this run is active"));
+    }
+    let meta = app.records().meta(&id)?;
+    let status = app.records().status(&id)?.unwrap_or(Value::Null);
+    let merged = status["merged"].as_bool().unwrap_or(false);
+    let branch = meta.and_then(|m| m.branch);
+    let project = app.project();
+    let patch = body.patch;
+    let label_path = body.path.clone().unwrap_or_else(|| "file".into());
+    let run_id = id.clone();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        if merged || branch.is_none() || !branch.as_deref().is_some_and(|b| crate::git::branch_exists(&project, b)) {
+            crate::git::apply_hunk_patch(&project, &patch, true, false)
+                .map_err(|e| format!("{e:#}"))?;
+            return Ok(json!({ "ok": true, "action": "revert", "target": "working_tree", "path": label_path }));
+        }
+        let branch_name = branch.unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "tm-hunk-{}-{}",
+            std::process::id(),
+            crate::secret::random_hex(3).unwrap_or_else(|_| "wt".into())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let add_res = crate::git::add_worktree(&project, &tmp, &branch_name);
+        if let Err(err) = add_res {
+            return Err(format!("could not open worktree for `{branch_name}`: {err:#}"));
+        }
+        let work = (|| -> Result<String, String> {
+            crate::git::apply_hunk_patch(&tmp, &patch, true, false).map_err(|e| format!("{e:#}"))?;
+            crate::git::git(&tmp, &["add", "-A"]).map_err(|e| format!("{e:#}"))?;
+            let msg = format!("review({run_id}): revert hunk in {label_path}");
+            crate::git::git(&tmp, &["commit", "-q", "-m", &msg]).map_err(|e| format!("{e:#}"))?;
+            let new_head = crate::git::head(&tmp).map_err(|e| format!("{e:#}"))?;
+            crate::git::git(&project, &["branch", "-f", &branch_name, &new_head])
+                .map_err(|e| format!("{e:#}"))?;
+            Ok(new_head)
+        })();
+        let _ = crate::git::remove_worktree(&project, &tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let new_head = work?;
+        Ok(json!({ "ok": true, "action": "revert", "target": "branch", "branch": branch_name, "commit": new_head, "path": label_path }))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+
+    if let Some(commit) = result["commit"].as_str() {
+        let _ = app.live().set_tip(&id, commit);
+        app.live().notify_events(&id);
+    }
+    ok(result)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct StackedPrBody {
+    pub draft: Option<bool>,
+    pub dry_run: bool,
+}
+
+#[derive(serde::Serialize)]
+struct StackLayerPlan {
+    index: usize,
+    name: String,
+    branch: String,
+    base: String,
+    files: Vec<String>,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+/// `POST /api/runs/{id}/pr/stack` — partition a finished run into chained phase/layer stack
+/// branches (`base → stack-1 → stack-2 → ...`) and open cross-linked stacked PRs via `gh`.
+pub async fn open_stacked_prs(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<StackedPrBody>>,
+) -> Reply {
+    let run = app.known(&id)?;
+    if run.phase != RunPhase::Done {
+        return Err(fail(StatusCode::CONFLICT, "stacked PRs can be opened once the run is done"));
+    }
+    let meta = app
+        .records()
+        .meta(&id)?
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "this run has no branch"))?;
+    let (Some(base_sha), Some(run_branch)) = (meta.base.clone(), meta.branch.clone()) else {
+        return Err(fail(StatusCode::CONFLICT, "this run has no branch to stack"));
+    };
+    let head = run_head(&app, &id, &run_branch)
+        .ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{run_branch}` is gone and its last commit was not kept")))?;
+    let plan = run.plan.clone();
+    let prompt = app.request_for(&id)?.prompt;
+    let opts = body.map(|b| b.0).unwrap_or_default();
+    let draft = opts.draft.unwrap_or(true);
+    let dry_run = opts.dry_run;
+    let project = app.project();
+    let run_id = id.clone();
+
+    let stacked = tokio::task::spawn_blocking(move || -> Result<Vec<StackLayerPlan>, String> {
+        let numstat = git(&project, &["diff", "--numstat", &base_sha, &head])?;
+        let stats = crate::review_tour::parse_numstat(&numstat);
+        if stats.is_empty() {
+            return Err("this run has no file changes to stack".into());
+        }
+
+        // Partition by Plan phases when multi-phase, otherwise by Review Tour layers (Contracts -> Core -> UI -> Tests -> Config).
+        let mut buckets: Vec<(String, Vec<String>)> = Vec::new();
+        if let Some(ref p) = plan
+            && p.phases.len() > 1
+        {
+            let mut by_phase: std::collections::BTreeMap<usize, Vec<String>> = std::collections::BTreeMap::new();
+            for (file, _, _) in &stats {
+                let mut assigned = None;
+                for page in &p.pages {
+                    if let Ok(g) = globset::Glob::new(&page.owned_glob)
+                        && g.compile_matcher().is_match(file)
+                    {
+                        assigned = Some(page.phase);
+                        break;
+                    }
+                }
+                by_phase.entry(assigned.unwrap_or(0)).or_default().push(file.clone());
+            }
+            for (phase_idx, files) in by_phase {
+                let name = p
+                    .phases
+                    .get(phase_idx)
+                    .map(|ph| ph.id.clone())
+                    .unwrap_or_else(|| format!("phase-{}", phase_idx + 1));
+                buckets.push((name, files));
+            }
+        } else {
+            let mut by_layer: std::collections::BTreeMap<crate::review_tour::ReviewLayer, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for (file, _, _) in &stats {
+                let layer = crate::review_tour::classify_layer(file, plan.as_ref());
+                by_layer.entry(layer).or_default().push(file.clone());
+            }
+            for (layer, files) in by_layer {
+                buckets.push((layer.id().to_string(), files));
+            }
+        }
+
+        let base_branch = crate::git::current_branch(&project).unwrap_or_else(|| "main".into());
+        let title_prefix = prompt
+            .as_deref()
+            .and_then(|p| p.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(|l| l.chars().take(52).collect::<String>())
+            .unwrap_or_else(|| run_id.clone());
+
+        let total = buckets.len();
+        let mut layers: Vec<StackLayerPlan> = Vec::with_capacity(total);
+        let mut prev_base = base_branch.clone();
+        for (i, (name, files)) in buckets.into_iter().enumerate() {
+            let slug: String = name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '-' })
+                .collect();
+            let branch = format!("tm/{run_id}/stack-{}-{slug}", i + 1);
+            let title = format!("[{}/{}] {title_prefix} ({name})", i + 1, total);
+            layers.push(StackLayerPlan {
+                index: i + 1,
+                name,
+                branch: branch.clone(),
+                base: prev_base,
+                files,
+                title,
+                url: None,
+            });
+            prev_base = branch;
+        }
+
+        if dry_run {
+            return Ok(layers);
+        }
+
+        if gh_account(&project)["account"].is_null() {
+            return Err("gh is not signed in on this machine".into());
+        }
+
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "tm-stack-{}-{}",
+            std::process::id(),
+            crate::secret::random_hex(3).unwrap_or_else(|_| "st".into())
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::git::add_worktree(&project, &tmp, &base_sha).map_err(|e| format!("{e:#}"))?;
+
+        let build_result = (|| -> Result<(), String> {
+            let mut prev_ref = base_sha.clone();
+            for layer in &mut layers {
+                crate::git::git(&tmp, &["checkout", "-q", "-B", &layer.branch, &prev_ref])
+                    .map_err(|e| format!("{e:#}"))?;
+                for file in &layer.files {
+                    // Check if file exists in `head`; if deleted in `head`, remove it from stack layer.
+                    let exists_in_head = crate::git::git(&tmp, &["cat-file", "-e", &format!("{head}:{file}")]).is_ok();
+                    if exists_in_head {
+                        crate::git::git(&tmp, &["checkout", &head, "--", file])
+                            .map_err(|e| format!("{e:#}"))?;
+                    } else {
+                        let _ = crate::git::git(&tmp, &["rm", "-f", "--quiet", "--", file]);
+                    }
+                }
+                crate::git::git(&tmp, &["add", "-A"]).map_err(|e| format!("{e:#}"))?;
+                if !crate::git::git(&tmp, &["diff", "--cached", "--name-only"])
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    let msg = format!("{} (stack {}/{})", layer.title, layer.index, total);
+                    crate::git::git(&tmp, &["commit", "-q", "-m", &msg]).map_err(|e| format!("{e:#}"))?;
+                }
+                let tip = crate::git::head(&tmp).map_err(|e| format!("{e:#}"))?;
+                crate::git::git(&project, &["branch", "-f", &layer.branch, &tip])
+                    .map_err(|e| format!("{e:#}"))?;
+                git(&project, &["push", "-u", "origin", &layer.branch])?;
+                prev_ref = tip;
+            }
+            Ok(())
+        })();
+
+        let _ = crate::git::remove_worktree(&project, &tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        build_result?;
+
+        let stack_table: String = layers
+            .iter()
+            .map(|l| format!("- Layer {}/{}: `{}` ({} files)", l.index, total, l.branch, l.files.len()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for layer in &mut layers {
+            let pr_body = format!(
+                "Part {}/{} of stacked run `{run_id}` (`{}`).\n\n### Stack\n{stack_table}\n",
+                layer.index, total, layer.name
+            );
+            let mut args = vec!["pr", "create"];
+            if draft {
+                args.push("--draft");
+            }
+            args.extend([
+                "--base",
+                &layer.base,
+                "--head",
+                &layer.branch,
+                "--title",
+                &layer.title,
+                "--body",
+                &pr_body,
+            ]);
+            let out = gh(&project, &args)?;
+            let url = out
+                .lines()
+                .map(str::trim)
+                .rfind(|line| line.starts_with("http"))
+                .unwrap_or(out.trim())
+                .to_string();
+            layer.url = Some(url);
+        }
+        Ok(layers)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+
+    if let Some(first_url) = stacked.first().and_then(|l| l.url.as_deref()) {
+        app.remember_pr(&id, first_url);
+    }
+    ok(json!({ "ok": true, "dry_run": dry_run, "layers": stacked }))
 }
 
 // Editors.
@@ -1526,6 +1859,81 @@ pub async fn file(State(app): State<Arc<App>>, Query(query): Query<HashMap<Strin
     }))
 }
 
+#[derive(Deserialize)]
+pub struct SaveFileBody {
+    pub path: String,
+    pub content: String,
+}
+
+/// `POST /api/file` — safe inline file edit restricted strictly to non-sensitive project files.
+pub async fn save_file(State(app): State<Arc<App>>, Json(body): Json<SaveFileBody>) -> Reply {
+    let raw = body.path.trim().replace('\\', "/");
+    if !crate::git::safe_rel(&raw) {
+        return Err(fail(StatusCode::BAD_REQUEST, "path must stay inside the project"));
+    }
+    if body.content.len() as u64 > PREVIEW_LIMIT {
+        return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "file content exceeds 512 KiB limit"));
+    }
+    if body.content.as_bytes().contains(&0) {
+        return Err(fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "binary content is not supported"));
+    }
+    let project = app.project();
+    let dest = project.join(&raw);
+    if sensitive(&dest) {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "keys, credentials, environment files and .git cannot be edited inline",
+        ));
+    }
+    let policy = crate::policy::Policy::load(&project);
+    if let crate::policy::PathVerdict::Denied(reason) = policy.check_path(&raw) {
+        return Err(fail(StatusCode::FORBIDDEN, format!("blocked by project policy: {reason}")));
+    }
+    let bytes_len = body.content.len();
+    let rel_for_flow = raw.clone();
+    let content = body.content;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let canon_project = project.canonicalize().map_err(|e| e.to_string())?;
+        let parent = dest.parent().ok_or_else(|| "invalid parent path".to_string())?;
+        // Walk up to the nearest existing ancestor and verify no symlink escapes project root.
+        let mut probe = parent.to_path_buf();
+        while !probe.exists() {
+            if let Ok(meta) = std::fs::symlink_metadata(&probe)
+                && meta.file_type().is_symlink()
+            {
+                return Err("refusing to write through a symlink".into());
+            }
+            if !probe.pop() {
+                return Err("path escapes project root".into());
+            }
+        }
+        let canon_ancestor = probe.canonicalize().map_err(|e| e.to_string())?;
+        if !canon_ancestor.starts_with(&canon_project) {
+            return Err("path escapes project root".into());
+        }
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let canon_parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        if !canon_parent.starts_with(&canon_project) {
+            return Err("path escapes project root".into());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&dest)
+            && meta.file_type().is_symlink()
+        {
+            return Err("refusing to write through a symlink".into());
+        }
+        std::fs::write(&dest, content.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = tm_flow::update_files(&project, &[rel_for_flow]);
+        Ok(())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+
+    ok(json!({ "ok": true, "path": raw, "bytes": bytes_len }))
+}
+
 pub async fn files(State(app): State<Arc<App>>) -> Reply {
     let text = git(&app.project(), &["ls-files", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
     let list: Vec<&str> = text.lines().take(20_000).collect();
@@ -1668,6 +2076,43 @@ pub async fn preview_proxy_path(
     preview_proxy_inner(app, id, path, query, uri.query().map(str::to_string), headers).await
 }
 
+const PREVIEW_PROXY_COOKIE: &str = "tm_prev_proxy";
+
+fn mint_preview_proxy_cookie(app: &App, run_id: &str) -> String {
+    let exp = crate::owner_auth::unix_now().saturating_add(3600);
+    let payload = format!("{run_id}.{exp}");
+    let sig = app.owner_auth.sign_blob("tm-prev-proxy-v1", payload.as_bytes());
+    format!(
+        "{PREVIEW_PROXY_COOKIE}=v1.{payload}.{sig}; Path=/api/runs/{run_id}/preview/proxy; HttpOnly; SameSite=Lax; Max-Age=3600"
+    )
+}
+
+fn verify_preview_proxy_cookie(app: &App, run_id: &str, headers: &axum::http::HeaderMap) -> bool {
+    let Some(hdr) = headers.get(axum::http::header::COOKIE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(raw) = crate::owner_auth::extract_cookie(hdr, PREVIEW_PROXY_COOKIE) else {
+        return false;
+    };
+    let mut parts = raw.split('.');
+    let (Some("v1"), Some(cid), Some(exp_str), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if cid != run_id {
+        return false;
+    }
+    let Ok(exp) = exp_str.parse::<u64>() else {
+        return false;
+    };
+    if exp <= crate::owner_auth::unix_now() {
+        return false;
+    }
+    let payload = format!("{cid}.{exp_str}");
+    app.owner_auth.verify_blob("tm-prev-proxy-v1", payload.as_bytes(), sig)
+}
+
 async fn preview_proxy_inner(
     app: Arc<App>,
     id: String,
@@ -1677,24 +2122,76 @@ async fn preview_proxy_inner(
     headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let token = super::bearer(&headers).or(query.get("token").map(String::as_str));
-    // Allow tokenless asset sub-requests when the request comes from our same-origin proxy Referer.
-    let referer_ok = headers
-        .get(axum::http::header::REFERER)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|r| r.contains(&format!("/api/runs/{id}/preview/proxy")));
-    if !referer_ok && token.and_then(|t| app.auth.identify(t)).is_none() {
+    let authed_directly = app.identify_any(&headers, query.get("token").map(String::as_str)).is_some();
+    let authed_cookie = verify_preview_proxy_cookie(&app, &id, &headers);
+    if !authed_directly && !authed_cookie {
         return fail(StatusCode::UNAUTHORIZED, "a token is required").into_response();
     }
-    if app.known(&id).is_err() {
+    let project_hint = headers
+        .get("x-taskmaster-project")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| query.get("project").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    let ctx = if let Some(raw) = project_hint {
+        match app.resolve_project_ctx(&raw) {
+            Ok(c) => c,
+            Err(err) => return err.into_response(),
+        }
+    } else {
+        let cur = app.ctx();
+        if cur.previews.status(&id).is_some_and(|s| s.state == "running") {
+            cur
+        } else {
+            app.all_ctxs()
+                .into_iter()
+                .find(|c| c.previews.status(&id).is_some_and(|s| s.state == "running"))
+                .unwrap_or(cur)
+        }
+    };
+    if super::SCOPED_PROJECT.sync_scope(Arc::clone(&ctx), || app.known(&id)).is_err() {
         return fail(StatusCode::NOT_FOUND, "run not found").into_response();
     }
-    let Some(status) = app.ctx().previews.status(&id).filter(|s| s.state == "running") else {
+    let Some(status) = ctx.previews.status(&id).filter(|s| s.state == "running") else {
         return fail(StatusCode::CONFLICT, "the preview is not running").into_response();
     };
-    let port = status.port;
+    let proxy_prefix = format!("/api/runs/{id}/preview/proxy");
+    let mut response = proxy_to_local_port(
+        status.port,
+        "GET",
+        rel_path,
+        raw_query,
+        &headers,
+        Vec::new(),
+        &proxy_prefix,
+        token,
+    )
+    .await;
+    if authed_directly
+        && let Ok(val) = axum::http::HeaderValue::from_str(&mint_preview_proxy_cookie(&app, &id))
+    {
+        response.headers_mut().append(axum::http::header::SET_COOKIE, val);
+    }
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_to_local_port(
+    port: u16,
+    method: &str,
+    rel_path: String,
+    raw_query: Option<String>,
+    headers: &axum::http::HeaderMap,
+    req_body: Vec<u8>,
+    proxy_prefix: &str,
+    append_token: Option<&str>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let target_path = if rel_path.is_empty() {
         "/".to_string()
     } else if rel_path.starts_with('/') {
@@ -1706,7 +2203,7 @@ async fn preview_proxy_inner(
         .as_deref()
         .unwrap_or("")
         .split('&')
-        .filter(|part| !part.is_empty() && !part.starts_with("token="))
+        .filter(|part| !part.is_empty() && !part.starts_with("token=") && !part.starts_with("project="))
         .collect();
     let request_uri = if forwarded_qs.is_empty() {
         target_path
@@ -1722,10 +2219,22 @@ async fn preview_proxy_inner(
         Ok(Ok(s)) => s,
         _ => return fail(StatusCode::BAD_GATEWAY, "could not reach the preview server").into_response(),
     };
-    let req = format!(
-        "GET {request_uri} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    let content_type_hdr = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| format!("Content-Type: {ct}\r\n"))
+        .unwrap_or_default();
+    let content_len_hdr = if !req_body.is_empty() || method == "POST" {
+        format!("Content-Length: {}\r\n", req_body.len())
+    } else {
+        String::new()
+    };
+    let req_head = format!(
+        "{method} {request_uri} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{content_type_hdr}{content_len_hdr}Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
-    if stream.write_all(req.as_bytes()).await.is_err() {
+    if stream.write_all(req_head.as_bytes()).await.is_err()
+        || (!req_body.is_empty() && stream.write_all(&req_body).await.is_err())
+    {
         return fail(StatusCode::BAD_GATEWAY, "preview write failed").into_response();
     }
     let mut raw = Vec::new();
@@ -1759,10 +2268,9 @@ async fn preview_proxy_inner(
     if chunked {
         body = decode_chunked(&body);
     }
-    let proxy_prefix = format!("/api/runs/{id}/preview/proxy");
     if content_type.to_ascii_lowercase().starts_with("text/html") {
         let html = String::from_utf8_lossy(&body);
-        let rewritten_attrs = rewrite_html_root_paths(&html, &proxy_prefix);
+        let rewritten_attrs = rewrite_html_root_paths(&html, proxy_prefix);
         let with_base = if rewritten_attrs.contains("<base ") {
             rewritten_attrs
         } else {
@@ -1785,13 +2293,13 @@ async fn preview_proxy_inner(
     }
     let mut response = (status_code, [(axum::http::header::CONTENT_TYPE, content_type)], body).into_response();
     if let Some(loc) = location {
-        let mut rewritten_loc = if loc.starts_with('/') && !loc.starts_with("//") && !loc.starts_with(&proxy_prefix) {
+        let mut rewritten_loc = if loc.starts_with('/') && !loc.starts_with("//") && !loc.starts_with(proxy_prefix) {
             format!("{proxy_prefix}{loc}")
         } else {
             loc
         };
-        if rewritten_loc.starts_with(&proxy_prefix)
-            && let Some(tok) = token.filter(|_| !rewritten_loc.contains("token="))
+        if rewritten_loc.starts_with(proxy_prefix)
+            && let Some(tok) = append_token.filter(|_| !rewritten_loc.contains("token="))
         {
             let sep = if rewritten_loc.contains('?') { '&' } else { '?' };
             rewritten_loc.push_str(&format!("{sep}token={tok}"));
@@ -1801,6 +2309,119 @@ async fn preview_proxy_inner(
         }
     }
     response
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct CreatePortalBody {
+    pub label: String,
+    pub ttl_secs: Option<u64>,
+}
+
+/// `POST /api/runs/{id}/preview/portal` — mint an HMAC-signed, revocable preview portal URL.
+pub async fn create_preview_portal(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<CreatePortalBody>>,
+) -> Reply {
+    app.known(&id)?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let created = crate::share::create_portal(
+        &app.project(),
+        &app.owner_auth,
+        &id,
+        &body.label,
+        body.ttl_secs,
+    )
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    let base = app
+        .owner_auth
+        .public_url()
+        .unwrap_or_else(|| format!("http://{}", app.addr));
+    let url = format!("{}{}", base.trim_end_matches('/'), created.path);
+    ok(json!({
+        "portal": created.portal,
+        "token": created.token,
+        "path": created.path,
+        "url": url,
+    }))
+}
+
+/// `GET /api/runs/{id}/preview/portals` — list active preview portals for a run.
+pub async fn list_preview_portals(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    app.known(&id)?;
+    ok(json!({ "portals": crate::share::list_portals(&app.project(), Some(&id)) }))
+}
+
+/// `POST /api/runs/{id}/preview/portals/{portal_id}/revoke` — revoke a preview portal.
+pub async fn revoke_preview_portal(
+    State(app): State<Arc<App>>,
+    UrlPath((_run_id, portal_id)): UrlPath<(String, String)>,
+) -> Reply {
+    let revoked = crate::share::revoke_portal(&app.project(), &portal_id)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    if !revoked {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no active portal `{portal_id}`")));
+    }
+    ok(json!({ "ok": true, "id": portal_id }))
+}
+
+/// Public authenticated preview portal entrypoint (`GET`/`POST /portal/{token}` & `/portal/{token}/{*path}`).
+pub async fn portal_proxy_root(
+    State(app): State<Arc<App>>,
+    UrlPath(token): UrlPath<String>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    portal_proxy_inner(app, token, String::new(), method, uri.query().map(str::to_string), headers, body.to_vec()).await
+}
+
+pub async fn portal_proxy_path(
+    State(app): State<Arc<App>>,
+    UrlPath((token, path)): UrlPath<(String, String)>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    portal_proxy_inner(app, token, path, method, uri.query().map(str::to_string), headers, body.to_vec()).await
+}
+
+async fn portal_proxy_inner(
+    app: Arc<App>,
+    token: String,
+    rel_path: String,
+    method: axum::http::Method,
+    raw_query: Option<String>,
+    headers: axum::http::HeaderMap,
+    req_body: Vec<u8>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(portal) = crate::share::verify_portal(&app.project(), &app.owner_auth, &token) else {
+        return fail(StatusCode::UNAUTHORIZED, "invalid, expired, or revoked preview portal").into_response();
+    };
+    let ctx = app
+        .all_ctxs()
+        .into_iter()
+        .find(|c| c.previews.status(&portal.run_id).is_some_and(|s| s.state == "running"))
+        .unwrap_or_else(|| app.ctx());
+    let Some(status) = ctx.previews.status(&portal.run_id).filter(|s| s.state == "running") else {
+        return fail(StatusCode::CONFLICT, "the preview server for this portal is not running").into_response();
+    };
+    let m = if method == axum::http::Method::POST { "POST" } else { "GET" };
+    let prefix = format!("/portal/{token}");
+    let mut resp = proxy_to_local_port(status.port, m, rel_path, raw_query, &headers, req_body, &prefix, None).await;
+    resp.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-robots-tag"),
+        axum::http::HeaderValue::from_static("noindex, nofollow"),
+    );
+    resp
 }
 
 fn rewrite_html_root_paths(html: &str, proxy_prefix: &str) -> String {
@@ -2085,6 +2706,63 @@ pub async fn generate_project_config(
         let _ = crate::project_config::trust(&project, &loaded.hash);
     }
     ok(project_config_view(&project))
+}
+
+/// `GET /api/hooks` — list deterministic lifecycle hooks declared in `taskmaster.yaml`.
+pub async fn list_hooks(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    match crate::project_config::load(&project) {
+        Ok(Some(loaded)) => ok(json!({
+            "exists": true,
+            "trusted": loaded.trusted,
+            "hash": loaded.hash,
+            "hooks": loaded.config.hooks,
+        })),
+        Ok(None) => ok(json!({
+            "exists": false,
+            "trusted": true,
+            "hash": null,
+            "hooks": [],
+        })),
+        Err(err) => Err(fail(StatusCode::BAD_REQUEST, format!("{err:#}"))),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TestHookBody {
+    pub event: String,
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+/// `POST /api/hooks/test` — execute matching trusted lifecycle hooks for one event against the project.
+pub async fn test_hooks(State(app): State<Arc<App>>, Json(body): Json<TestHookBody>) -> Reply {
+    let project = app.project();
+    let loaded = crate::project_config::load(&project)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "taskmaster.yaml not found"))?;
+    let event = body.event.trim().to_string();
+    let tool = body.tool.clone();
+    let target = body.target.clone();
+    let outcomes = tokio::task::spawn_blocking(move || {
+        crate::hooks::run_hooks(
+            &loaded,
+            &crate::hooks::HookContext {
+                worktree: &project,
+                run_id: "hook-test",
+                event: &event,
+                tool: tool.as_deref(),
+                target: target.as_deref(),
+            },
+        )
+    })
+    .await
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    .map_err(|err| fail(StatusCode::FORBIDDEN, format!("{err:#}")))?;
+    let blocked = outcomes.iter().any(|o| o.blocked);
+    ok(json!({ "blocked": blocked, "outcomes": outcomes }))
 }
 
 #[derive(Deserialize, Default)]

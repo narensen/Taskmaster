@@ -9,6 +9,7 @@ import { api, type DiffStats, type PreviewCapture, type PreviewView, type Review
 import { takeAttachments } from "../App";
 import { setRunContext } from "../commands";
 import { CancelControl, type ActiveWorkerItem } from "../components/CancelControl";
+import { DictateButton } from "../components/DictateButton";
 import { Composer, messageText, type ComposerHandle } from "../composer";
 import { phaseLabel, usd } from "../format";
 import { FilesPanel } from "../lazy";
@@ -1700,6 +1701,7 @@ export function RunView({ id }: { id: string }) {
                     <Bookmark size={13} aria-hidden />
                   </button>
                 )}
+                <DictateButton composer={composer} testId="run-dictate-btn" />
                 <button
                   type="button"
                   className="comp-icon-btn"

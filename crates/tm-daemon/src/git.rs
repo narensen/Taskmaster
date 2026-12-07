@@ -483,17 +483,182 @@ fn link_dir(src: &Path, dst: &Path) {
     let _ = std::os::windows::fs::symlink_dir(src, dst);
 }
 
-/// Let a checkout use the project's installed packages: they are not in git. Links are
-/// made only when the project has the dependency cache and the checkout does not. Windows
-/// allows directory links only with Developer Mode on or as an administrator; without it
-/// the checkout goes without, as it would with no packages installed.
-pub fn borrow_node_modules(project: &Path, tree: &Path) {
-    for name in ["node_modules", ".venv", "venv"] {
-        link_dir(&project.join(name), &tree.join(name));
+/// Zero-copy Copy-on-Write directory clone when supported by the underlying filesystem:
+/// - macOS APFS: `clonefile(src, dst, CLONE_NOFOLLOW)`
+/// - Linux Btrfs / XFS reflink / bcachefs: `cp -a --reflink=always -- src dst`
+///
+/// Returns `true` only when a true CoW clone succeeded; never falls back to a slow full byte copy.
+pub fn cow_clone_dir(src: &Path, dst: &Path) -> bool {
+    if !src.is_dir() || dst.exists() || dst.symlink_metadata().is_ok() {
+        return false;
     }
-    // Monorepos often keep frontend/backend packages one level down (e.g. `web/node_modules`).
-    let Ok(entries) = std::fs::read_dir(project) else {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> std::ffi::c_int;
+        }
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        let (Ok(c_src), Ok(c_dst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
+            return false;
+        };
+        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
+        if rc == 0 {
+            return true;
+        }
+        if dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_dir_all(dst);
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ok = Command::new("cp")
+            .args(["-a", "--reflink=always", "--"])
+            .arg(src)
+            .arg(dst)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return true;
+        }
+        if dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_dir_all(dst);
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+/// Zero-copy Copy-on-Write single-file clone (APFS `clonefile` or Linux `--reflink=always`).
+pub fn cow_clone_file(src: &Path, dst: &Path) -> bool {
+    if !src.is_file() || dst.exists() || dst.symlink_metadata().is_ok() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> std::ffi::c_int;
+        }
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        let (Ok(c_src), Ok(c_dst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) else {
+            return false;
+        };
+        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
+        if rc == 0 {
+            return true;
+        }
+        if dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(dst);
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ok = Command::new("cp")
+            .args(["-a", "--reflink=always", "--"])
+            .arg(src)
+            .arg(dst)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return true;
+        }
+        if dst.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(dst);
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (src, dst);
+        false
+    }
+}
+
+/// Provision a heavy dependency directory into a worktree: prefer a zero-copy CoW snapshot
+/// (so parallel workers cannot mutate each other's caches), falling back to a symlink when the
+/// filesystem does not support reflinks.
+fn provision_dep_dir(src: &Path, dst: &Path) {
+    if !src.is_dir() || dst.exists() || dst.symlink_metadata().is_ok() {
         return;
+    }
+    if !cow_clone_dir(src, dst) {
+        link_dir(src, dst);
+    }
+}
+
+/// True for runtime dotenv files (`.env`, `.env.local`, `.env.development`, etc.), excluding
+/// checked-in templates like `.env.example`, `.env.sample`, `.env.template`, and `.env.dist`.
+pub fn is_copyable_env_filename(name: &str) -> bool {
+    if name == ".env" {
+        return true;
+    }
+    if !name.starts_with(".env.") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !lower.ends_with(".example")
+        && !lower.ends_with(".sample")
+        && !lower.ends_with(".template")
+        && !lower.ends_with(".dist")
+        && !lower.ends_with(".bak")
+        && !lower.ends_with(".orig")
+}
+
+fn copy_env_files_in_dir(src_dir: &Path, dst_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return 0;
+    };
+    let mut copied = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if !is_copyable_env_filename(name_str) {
+            continue;
+        }
+        let src = entry.path();
+        // Refuse symlinks so a symlinked `.env` cannot pull arbitrary host files into a worktree.
+        let Ok(meta) = std::fs::symlink_metadata(&src) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let dst = dst_dir.join(name_str);
+        if dst.exists() || dst.symlink_metadata().is_ok() {
+            continue;
+        }
+        let ok = cow_clone_file(&src, &dst) || std::fs::copy(&src, &dst).is_ok();
+        if ok {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+            copied += 1;
+        }
+    }
+    copied
+}
+
+/// Copy host `.env` / `.env.*` runtime files into a worktree with `0600` permissions (never
+/// following symlinks and never overwriting files already tracked in git).
+pub fn copy_env_files(project: &Path, tree: &Path) -> usize {
+    let mut total = copy_env_files_in_dir(project, tree);
+    let Ok(entries) = std::fs::read_dir(project) else {
+        return total;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -501,12 +666,42 @@ pub fn borrow_node_modules(project: &Path, tree: &Path) {
         if s.starts_with('.') || matches!(s, "node_modules" | "target" | "venv" | "dist" | "build") {
             continue;
         }
-        let sub_src = entry.path().join("node_modules");
-        let sub_tree = tree.join(s);
-        if sub_src.is_dir() && sub_tree.is_dir() {
-            link_dir(&sub_src, &sub_tree.join("node_modules"));
+        let sub_src = entry.path();
+        let sub_dst = tree.join(s);
+        if sub_src.is_dir() && sub_dst.is_dir() {
+            total += copy_env_files_in_dir(&sub_src, &sub_dst);
         }
     }
+    total
+}
+
+/// Let a checkout use the project's installed packages and runtime `.env` files in sub-second
+/// time: tries zero-copy Copy-on-Write clones (`clonefile` on APFS, `cp --reflink=always` on
+/// Btrfs/XFS) first, falling back to symlinks for `node_modules`/`.venv`/`venv` when the
+/// filesystem does not support reflinks. `target/` is only CoW-cloned (never symlinked, so
+/// parallel `cargo` invocations never collide on build locks).
+pub fn borrow_node_modules(project: &Path, tree: &Path) {
+    for name in ["node_modules", ".venv", "venv"] {
+        provision_dep_dir(&project.join(name), &tree.join(name));
+    }
+    // Only CoW-clone Rust's `target/` directory; symlinking it causes lock contention across workers.
+    let _ = cow_clone_dir(&project.join("target"), &tree.join("target"));
+    // Monorepos often keep frontend/backend packages one level down (e.g. `web/node_modules`).
+    if let Ok(entries) = std::fs::read_dir(project) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(s) = name.to_str() else { continue };
+            if s.starts_with('.') || matches!(s, "node_modules" | "target" | "venv" | "dist" | "build") {
+                continue;
+            }
+            let sub_src = entry.path().join("node_modules");
+            let sub_tree = tree.join(s);
+            if sub_src.is_dir() && sub_tree.is_dir() {
+                provision_dep_dir(&sub_src, &sub_tree.join("node_modules"));
+            }
+        }
+    }
+    let _ = copy_env_files(project, tree);
 }
 
 pub fn worktree_dir(project: &Path, run_id: &str, label: &str) -> PathBuf {
@@ -729,6 +924,446 @@ pub fn clone_repo(url: &str, dest: &Path, basic: Option<&str>) -> anyhow::Result
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: Interactive Git Workbench & Hunk Patch Primitives
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StatusEntry {
+    pub path: String,
+    pub index: String,
+    pub worktree: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DetailedStatus {
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub merging: bool,
+    pub rebasing: bool,
+    pub staged: Vec<StatusEntry>,
+    pub unstaged: Vec<StatusEntry>,
+    pub untracked: Vec<String>,
+    pub conflicted: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BranchInfo {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub last_commit: String,
+    pub subject: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub message: String,
+}
+
+fn git_dir(repo: &Path) -> PathBuf {
+    git(repo, &["rev-parse", "--git-dir"])
+        .map(|raw| {
+            let p = PathBuf::from(raw.trim());
+            if p.is_absolute() { p } else { repo.join(p) }
+        })
+        .unwrap_or_else(|_| repo.join(".git"))
+}
+
+/// Structured working-tree status splitting staged, unstaged, untracked, and conflicted files,
+/// plus upstream ahead/behind and merge/rebase state.
+pub fn detailed_status(repo: &Path) -> anyhow::Result<DetailedStatus> {
+    let raw = git_bytes(repo, &["status", "--porcelain=v2", "--branch", "-z"])?;
+    let mut branch: Option<String> = None;
+    let mut detached = false;
+    let mut upstream: Option<String> = None;
+    let mut ahead: u32 = 0;
+    let mut behind: u32 = 0;
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    let mut untracked = Vec::new();
+    let mut conflicted = Vec::new();
+
+    let mut records = raw.split(|&b| b == 0).peekable();
+    while let Some(rec) = records.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec);
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            let name = rest.trim();
+            if name == "(detached)" {
+                detached = true;
+                branch = None;
+            } else {
+                branch = Some(name.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            upstream = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for part in rest.split_whitespace() {
+                if let Some(n) = part.strip_prefix('+') {
+                    ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = part.strip_prefix('-') {
+                    behind = n.parse().unwrap_or(0);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("? ") {
+            if !rest.is_empty() {
+                untracked.push(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            // Unmerged entry: `u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+            let parts: Vec<&str> = rest.splitn(10, ' ').collect();
+            if let Some(path) = parts.get(9) {
+                conflicted.push((*path).to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("1 ") {
+            // Ordinary changed entry: `1 <xy> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+            let parts: Vec<&str> = rest.splitn(8, ' ').collect();
+            if let (Some(xy), Some(path)) = (parts.first(), parts.get(7)) {
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                if x != '.' {
+                    staged.push(StatusEntry {
+                        path: (*path).to_string(),
+                        index: x.to_string(),
+                        worktree: y.to_string(),
+                    });
+                }
+                if y != '.' {
+                    unstaged.push(StatusEntry {
+                        path: (*path).to_string(),
+                        index: x.to_string(),
+                        worktree: y.to_string(),
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            // Rename/copy entry: `2 <xy> <sub> <mH> <mI> <mW> <hH> <hI> <Xscore> <path>\0<origPath>`
+            let _orig = records.next();
+            let parts: Vec<&str> = rest.splitn(9, ' ').collect();
+            if let (Some(xy), Some(path)) = (parts.first(), parts.get(8)) {
+                let mut chars = xy.chars();
+                let x = chars.next().unwrap_or('.');
+                let y = chars.next().unwrap_or('.');
+                if x != '.' {
+                    staged.push(StatusEntry {
+                        path: (*path).to_string(),
+                        index: x.to_string(),
+                        worktree: y.to_string(),
+                    });
+                }
+                if y != '.' {
+                    unstaged.push(StatusEntry {
+                        path: (*path).to_string(),
+                        index: x.to_string(),
+                        worktree: y.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let gdir = git_dir(repo);
+    let merging = gdir.join("MERGE_HEAD").exists();
+    let rebasing = gdir.join("rebase-merge").exists() || gdir.join("rebase-apply").exists();
+
+    Ok(DetailedStatus {
+        branch,
+        detached,
+        upstream,
+        ahead,
+        behind,
+        merging,
+        rebasing,
+        staged,
+        unstaged,
+        untracked,
+        conflicted,
+    })
+}
+
+pub fn list_branches(repo: &Path) -> anyhow::Result<Vec<BranchInfo>> {
+    let fmt = "%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(objectname:short)\t%(contents:subject)";
+    let out = git(repo, &["for-each-ref", "--sort=-committerdate", &format!("--format={fmt}"), "refs/heads"])?;
+    let mut list = Vec::new();
+    for line in out.lines() {
+        let parts: Vec<&str> = line.splitn(6, '\t').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let current = parts[0].trim() == "*";
+        let name = parts[1].trim().to_string();
+        let upstream = (!parts[2].trim().is_empty()).then(|| parts[2].trim().to_string());
+        let track = parts[3];
+        let mut ahead = 0u32;
+        let mut behind = 0u32;
+        for chunk in track.trim_matches(|c| c == '[' || c == ']').split(',') {
+            let chunk = chunk.trim();
+            if let Some(n) = chunk.strip_prefix("ahead ") {
+                ahead = n.trim().parse().unwrap_or(0);
+            } else if let Some(n) = chunk.strip_prefix("behind ") {
+                behind = n.trim().parse().unwrap_or(0);
+            }
+        }
+        list.push(BranchInfo {
+            name,
+            current,
+            upstream,
+            ahead,
+            behind,
+            last_commit: parts[4].trim().to_string(),
+            subject: parts[5].trim().to_string(),
+        });
+    }
+    Ok(list)
+}
+
+pub fn checkout_branch(repo: &Path, name: &str, create: bool) -> anyhow::Result<()> {
+    check_branch_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    if create {
+        git(repo, &["checkout", "-b", name])?;
+    } else {
+        git(repo, &["checkout", name])?;
+    }
+    Ok(())
+}
+
+pub fn delete_branch(repo: &Path, name: &str, force: bool) -> anyhow::Result<()> {
+    check_branch_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    if current_branch(repo).as_deref() == Some(name) {
+        bail!("cannot delete the currently checked-out branch `{name}`");
+    }
+    let flag = if force { "-D" } else { "-d" };
+    git(repo, &["branch", flag, name])?;
+    Ok(())
+}
+
+pub fn stage_paths(repo: &Path, paths: &[String], all: bool) -> anyhow::Result<()> {
+    if all {
+        git(repo, &["add", "-A"])?;
+        return Ok(());
+    }
+    if paths.is_empty() {
+        bail!("choose at least one path to stage");
+    }
+    for p in paths {
+        if !safe_rel(p) {
+            bail!("refusing unsafe path `{p}`");
+        }
+    }
+    let mut args = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    git(repo, &args)?;
+    Ok(())
+}
+
+pub fn unstage_paths(repo: &Path, paths: &[String], all: bool) -> anyhow::Result<()> {
+    if all {
+        if has_head(repo) {
+            git(repo, &["reset", "HEAD", "--"])?;
+        } else {
+            git(repo, &["rm", "--cached", "-r", "--quiet", "."])?;
+        }
+        return Ok(());
+    }
+    if paths.is_empty() {
+        bail!("choose at least one path to unstage");
+    }
+    for p in paths {
+        if !safe_rel(p) {
+            bail!("refusing unsafe path `{p}`");
+        }
+    }
+    if has_head(repo) {
+        let mut args = vec!["reset", "HEAD", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        git(repo, &args)?;
+    } else {
+        let mut args = vec!["rm", "--cached", "--quiet", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        git(repo, &args)?;
+    }
+    Ok(())
+}
+
+pub fn discard_paths(repo: &Path, paths: &[String]) -> anyhow::Result<()> {
+    if paths.is_empty() {
+        bail!("choose at least one path to discard");
+    }
+    let st = detailed_status(repo)?;
+    let untracked_set: std::collections::HashSet<&str> = st.untracked.iter().map(String::as_str).collect();
+    let mut tracked_to_restore: Vec<&str> = Vec::new();
+    for p in paths {
+        if !safe_rel(p) {
+            bail!("refusing unsafe path `{p}`");
+        }
+        if untracked_set.contains(p.as_str()) {
+            let full = repo.join(p);
+            if full.is_dir() {
+                let _ = std::fs::remove_dir_all(&full);
+            } else if full.exists() || full.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&full);
+            }
+        } else {
+            tracked_to_restore.push(p.as_str());
+        }
+    }
+    if !tracked_to_restore.is_empty() {
+        let mut args = vec!["checkout", "--"];
+        args.extend(tracked_to_restore);
+        git(repo, &args)?;
+    }
+    Ok(())
+}
+
+pub fn commit_staged(repo: &Path, message: &str, amend: bool) -> anyhow::Result<String> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        bail!("a commit message is required");
+    }
+    require_identity(repo)?;
+    let mut args = vec!["commit", "-q", "-m", msg];
+    if amend {
+        args.push("--amend");
+    }
+    git(repo, &args)?;
+    head(repo)
+}
+
+pub fn stash_list(repo: &Path) -> anyhow::Result<Vec<StashEntry>> {
+    let out = git(repo, &["stash", "list", "--format=%gd\t%s"])?;
+    let mut entries = Vec::new();
+    for (idx, line) in out.lines().enumerate() {
+        let mut parts = line.splitn(2, '\t');
+        let reference = parts.next().unwrap_or("").trim().to_string();
+        let message = parts.next().unwrap_or("").trim().to_string();
+        if !reference.is_empty() {
+            entries.push(StashEntry { index: idx, reference, message });
+        }
+    }
+    Ok(entries)
+}
+
+pub fn stash_push(repo: &Path, message: Option<&str>, include_untracked: bool) -> anyhow::Result<String> {
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("-u");
+    }
+    if let Some(m) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("-m");
+        args.push(m);
+    }
+    git(repo, &args)
+}
+
+pub fn stash_apply(repo: &Path, index: usize, pop: bool) -> anyhow::Result<String> {
+    let stash_ref = format!("stash@{{{index}}}");
+    let sub = if pop { "pop" } else { "apply" };
+    git(repo, &["stash", sub, &stash_ref])
+}
+
+pub fn stash_drop(repo: &Path, index: usize) -> anyhow::Result<String> {
+    let stash_ref = format!("stash@{{{index}}}");
+    git(repo, &["stash", "drop", &stash_ref])
+}
+
+pub fn resolve_conflict(repo: &Path, path: &str, strategy: &str) -> anyhow::Result<()> {
+    if !safe_rel(path) {
+        bail!("refusing unsafe path `{path}`");
+    }
+    match strategy {
+        "ours" => {
+            git(repo, &["checkout", "--ours", "--", path])?;
+            git(repo, &["add", "--", path])?;
+        }
+        "theirs" => {
+            git(repo, &["checkout", "--theirs", "--", path])?;
+            git(repo, &["add", "--", path])?;
+        }
+        "mark" => {
+            git(repo, &["add", "--", path])?;
+        }
+        other => bail!("unknown conflict strategy `{other}`: use `ours`, `theirs`, or `mark`"),
+    }
+    Ok(())
+}
+
+pub fn abort_merge_or_rebase(repo: &Path) -> anyhow::Result<String> {
+    let gdir = git_dir(repo);
+    if gdir.join("MERGE_HEAD").exists() {
+        git(repo, &["merge", "--abort"])?;
+        return Ok("merge".into());
+    }
+    if gdir.join("rebase-merge").exists() || gdir.join("rebase-apply").exists() {
+        git(repo, &["rebase", "--abort"])?;
+        return Ok("rebase".into());
+    }
+    bail!("no merge or rebase is currently in progress")
+}
+
+pub fn working_diff(repo: &Path, staged: bool, path: Option<&str>) -> anyhow::Result<String> {
+    let mut args = vec!["diff", "--no-color"];
+    if staged {
+        args.push("--cached");
+    }
+    if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+        if !safe_rel(p) {
+            bail!("refusing unsafe path `{p}`");
+        }
+        args.push("--");
+        args.push(p);
+    }
+    git(repo, &args)
+}
+
+/// Apply or reverse a single-hunk unified patch against `repo` (index when `cached`, working tree otherwise).
+pub fn apply_hunk_patch(repo: &Path, patch: &str, reverse: bool, cached: bool) -> anyhow::Result<()> {
+    use std::io::Write;
+    if patch.trim().is_empty() {
+        bail!("patch is empty");
+    }
+    if patch.len() > 512 * 1024 {
+        bail!("patch exceeds 512 KiB limit");
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["apply", "--unidiff-zero", "--whitespace=nowarn"]);
+    if cached {
+        cmd.arg("--cached");
+    }
+    if reverse {
+        cmd.arg("-R");
+    }
+    let mut child = cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to run git apply")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(patch.as_bytes());
+        if !patch.ends_with('\n') {
+            let _ = stdin.write_all(b"\n");
+        }
+    }
+    let out = child.wait_with_output().context("git apply failed")?;
+    if !out.status.success() {
+        bail!("git apply failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -899,6 +1534,127 @@ mod tests {
         let sha = head(&root).unwrap();
         git(&root, &["checkout", "-q", "--detach", &sha]).unwrap();
         assert_eq!(head_and_dirty(&root), Some((None, true, false)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_env_files_sets_0600_skips_templates_and_symlinks() {
+        let root = std::env::temp_dir().join(format!("tm-git-env-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(proj.join("web")).unwrap();
+        std::fs::create_dir_all(tree.join("web")).unwrap();
+
+        std::fs::write(proj.join(".env"), "API_KEY=secret123\n").unwrap();
+        std::fs::write(proj.join(".env.local"), "DEBUG=1\n").unwrap();
+        std::fs::write(proj.join(".env.example"), "API_KEY=placeholder\n").unwrap();
+        std::fs::write(proj.join(".env.sample"), "SAMPLE=1\n").unwrap();
+        std::fs::write(proj.join("web/.env.development"), "VITE_PORT=3000\n").unwrap();
+        // Pre-existing file in tree must not be clobbered.
+        std::fs::write(tree.join(".env.local"), "EXISTING=keep\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside.txt");
+            std::fs::write(&outside, "DO_NOT_EXFILTRATE\n").unwrap();
+            std::os::unix::fs::symlink(&outside, proj.join(".env.symlink")).unwrap();
+        }
+
+        let copied = copy_env_files(&proj, &tree);
+        assert_eq!(copied, 2, "expected .env and web/.env.development to be copied");
+        assert_eq!(std::fs::read_to_string(tree.join(".env")).unwrap(), "API_KEY=secret123\n");
+        assert_eq!(std::fs::read_to_string(tree.join(".env.local")).unwrap(), "EXISTING=keep\n");
+        assert_eq!(std::fs::read_to_string(tree.join("web/.env.development")).unwrap(), "VITE_PORT=3000\n");
+        assert!(!tree.join(".env.example").exists());
+        assert!(!tree.join(".env.sample").exists());
+        assert!(!tree.join(".env.symlink").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(tree.join(".env")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "copied .env must have 0600 permissions");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn borrow_node_modules_provisions_deps_and_env_without_symlinking_target() {
+        let root = std::env::temp_dir().join(format!("tm-git-cow-borrow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let tree = root.join("tree");
+        std::fs::create_dir_all(proj.join("node_modules/pkg")).unwrap();
+        std::fs::write(proj.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::create_dir_all(proj.join("target/debug")).unwrap();
+        std::fs::write(proj.join("target/debug/stamp"), "ok").unwrap();
+        std::fs::write(proj.join(".env"), "TOKEN=abc\n").unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+
+        borrow_node_modules(&proj, &tree);
+
+        assert!(tree.join("node_modules/pkg/index.js").is_file());
+        assert_eq!(std::fs::read_to_string(tree.join(".env")).unwrap(), "TOKEN=abc\n");
+        // If `target` exists in `tree`, it MUST be a real CoW directory clone, never a symlink.
+        if let Ok(meta) = std::fs::symlink_metadata(tree.join("target")) {
+            assert!(!meta.file_type().is_symlink(), "target/ must never be symlinked");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workbench_status_branches_stage_commit_stash_and_hunk_revert_roundtrip() {
+        let root = std::env::temp_dir().join(format!("tm-git-workbench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&root).status().unwrap();
+        git(&root, &["config", "user.name", "Test"]).unwrap();
+        git(&root, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(root.join("app.txt"), "line1\nline2\nline3\n").unwrap();
+        git(&root, &["add", "."]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+
+        // Create and switch branch.
+        checkout_branch(&root, "feat/wb", true).unwrap();
+        let branches = list_branches(&root).unwrap();
+        assert!(branches.iter().any(|b| b.name == "feat/wb" && b.current));
+
+        // Modify tracked file and create untracked file.
+        std::fs::write(root.join("app.txt"), "line1\nline2-edited\nline3\n").unwrap();
+        std::fs::write(root.join("extra.txt"), "hello\n").unwrap();
+        let st = detailed_status(&root).unwrap();
+        assert_eq!(st.branch.as_deref(), Some("feat/wb"));
+        assert_eq!(st.unstaged.len(), 1);
+        assert_eq!(st.untracked, vec!["extra.txt".to_string()]);
+
+        // Test hunk revert on working tree.
+        let diff = working_diff(&root, false, Some("app.txt")).unwrap();
+        assert!(diff.contains("line2-edited"));
+        apply_hunk_patch(&root, &diff, true, false).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("app.txt")).unwrap(), "line1\nline2\nline3\n");
+
+        // Re-edit, stash, verify clean, pop stash, stage & commit.
+        std::fs::write(root.join("app.txt"), "line1\nline2-v2\nline3\n").unwrap();
+        stash_push(&root, Some("wip-edit"), true).unwrap();
+        assert_eq!(stash_list(&root).unwrap().len(), 1);
+        assert!(detailed_status(&root).unwrap().unstaged.is_empty());
+        stash_apply(&root, 0, true).unwrap();
+        assert!(stash_list(&root).unwrap().is_empty());
+
+        stage_paths(&root, &["app.txt".into(), "extra.txt".into()], false).unwrap();
+        let st2 = detailed_status(&root).unwrap();
+        assert_eq!(st2.staged.len(), 2);
+        let sha = commit_staged(&root, "workbench commit", false).unwrap();
+        assert!(!sha.is_empty());
+
+        // Switch back and delete feature branch.
+        checkout_branch(&root, "main", false).unwrap();
+        delete_branch(&root, "feat/wb", true).unwrap();
+        assert!(!list_branches(&root).unwrap().iter().any(|b| b.name == "feat/wb"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

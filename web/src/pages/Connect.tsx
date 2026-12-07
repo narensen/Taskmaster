@@ -8,7 +8,7 @@
 //   watch and steer runs here.
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Bot, Check, Cloud, Copy, ExternalLink, Laptop, Link2, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
+import { Bot, Check, Cloud, Copy, ExternalLink, KeyRound, Laptop, Link2, LogOut, Monitor, Pencil, Plug, RefreshCw, Server, Smartphone, Trash2, Wifi } from "lucide-react";
 import { SelectMenu } from "../components/SelectMenu";
 import {
   api,
@@ -35,6 +35,7 @@ const ROUTE_NAME: Record<ConnectRoute["kind"], string> = {
   "this-computer": "This computer",
   "local-network": "Local network",
   tailscale: "Tailscale",
+  public: "Public HTTPS",
   network: "Network",
 };
 
@@ -917,6 +918,230 @@ function SupabaseCard() {
   );
 }
 
+/** Direct password login, signed sessions, and public HTTPS URL (no Tailscale required). */
+function DirectLoginCard({ onChange }: { onChange: () => void }) {
+  const status = useLoad(api.authStatus, []);
+  const sessions = useLoad(api.authSessions, []);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [publicUrl, setPublicUrl] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    if (status.data?.public_url !== undefined) {
+      setPublicUrl(status.data.public_url ?? "");
+    }
+    if (status.data?.username_hint) {
+      setUsername((prev) => prev || status.data?.username_hint || "");
+    }
+  }, [status.data]);
+
+  const reloadAll = async () => {
+    await Promise.all([status.reload(), sessions.reload()]);
+    onChange();
+  };
+
+  const setup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy("setup");
+    setError(null);
+    try {
+      const me = deviceLabel();
+      await api.authSetup({
+        username: username.trim(),
+        password,
+        label: me.label,
+        kind: me.kind,
+        public_url: publicUrl.trim() || undefined,
+      });
+      setPassword("");
+      await reloadAll();
+      toast("Direct login enabled", "Sign in remotely with username and password over HTTPS.");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const rotate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy("rotate");
+    setError(null);
+    try {
+      await api.authChangePassword({
+        current_password: currentPassword,
+        new_password: newPassword,
+        revoke_other_sessions: true,
+      });
+      setCurrentPassword("");
+      setNewPassword("");
+      await reloadAll();
+      toast("Password rotated", "Other login sessions were revoked.");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const savePublicUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy("url");
+    setError(null);
+    try {
+      await api.authSetPublicUrl(publicUrl.trim() || null);
+      await reloadAll();
+      toast(publicUrl.trim() ? "Public HTTPS URL saved" : "Public URL cleared");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const signOut = async () => {
+    setBusy("logout");
+    try {
+      await api.authLogout();
+    } catch {
+      // ignore network error on logout
+    }
+    localStorage.removeItem("taskmaster.token");
+    window.dispatchEvent(new Event("taskmaster-auth"));
+    setBusy(null);
+  };
+
+  const st = status.data;
+  const activeSessions = sessions.data?.sessions ?? [];
+
+  return (
+    <Card
+      id="direct-auth"
+      icon={<KeyRound size={15} aria-hidden />}
+      title="Direct Remote Login (No Tailscale)"
+      note="Set an owner username & password + optional public HTTPS URL (reverse proxy, VPS, or Cloudflare Tunnel) to control Taskmaster directly from anywhere."
+    >
+      <div className="stack" data-testid="direct-auth-card">
+        <div className="row between wrap gap">
+          <span className="small">
+            Status:{" "}
+            <strong>
+              {st?.configured ? `Enabled (${st.username_hint ?? "owner"})` : "Not configured"}
+            </strong>
+            {st?.public_url && (
+              <>
+                {" "}
+                · <span className="mono">{st.public_url}</span>
+              </>
+            )}
+          </span>
+          <button type="button" className="ghost small" onClick={() => void signOut()} disabled={busy !== null} data-testid="sign-out-btn">
+            <LogOut size={13} aria-hidden /> Sign out
+          </button>
+        </div>
+
+        {!st?.configured ? (
+          <form className="ops-form-grid" onSubmit={(e) => void setup(e)} data-testid="connect-auth-setup">
+            <input
+              className="mono"
+              placeholder="Owner username (e.g. naren)"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              data-testid="connect-auth-username"
+            />
+            <input
+              type="password"
+              placeholder="Password (min 8 chars)"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              data-testid="connect-auth-password"
+            />
+            <input
+              className="mono ops-span-full"
+              placeholder="Public HTTPS URL (optional, e.g. https://tm.yourdomain.com)"
+              value={publicUrl}
+              onChange={(e) => setPublicUrl(e.target.value)}
+              data-testid="connect-auth-public-url"
+            />
+            <div className="ops-span-full row end">
+              <button
+                className="primary small"
+                disabled={!username.trim() || password.length < 8 || busy !== null}
+                data-testid="connect-auth-save"
+              >
+                {busy === "setup" ? "Enabling…" : "Enable password login"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <>
+            <form className="row gap wrap" onSubmit={(e) => void savePublicUrl(e)}>
+              <input
+                className="grow mono"
+                placeholder="https://tm.yourdomain.com"
+                value={publicUrl}
+                onChange={(e) => setPublicUrl(e.target.value)}
+                data-testid="connect-auth-public-url"
+              />
+              <button className="small" disabled={busy !== null} data-testid="connect-public-url-save">
+                {busy === "url" ? "Saving…" : "Save public URL"}
+              </button>
+            </form>
+            <details>
+              <summary className="small muted">Rotate password & active login sessions ({activeSessions.length})</summary>
+              <div className="stack" style={{ marginTop: 10 }}>
+                <form className="ops-form-grid" onSubmit={(e) => void rotate(e)}>
+                  <input
+                    type="password"
+                    placeholder="Current password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                  />
+                  <input
+                    type="password"
+                    placeholder="New password (min 8 chars)"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                  />
+                  <div className="ops-span-full row end">
+                    <button className="small" disabled={!currentPassword || newPassword.length < 8 || busy !== null}>
+                      {busy === "rotate" ? "Rotating…" : "Rotate password"}
+                    </button>
+                  </div>
+                </form>
+                {activeSessions.length > 0 && (
+                  <ul className="plain-list">
+                    {activeSessions.map((s) => (
+                      <li key={s.id} className="ops-row">
+                        <div className="grow">
+                          <strong>{s.label}</strong>{" "}
+                          <span className="mono small muted">({s.kind}) · {s.username}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon"
+                          onClick={() => void api.authRevokeSession(s.id).then(() => sessions.reload())}
+                        >
+                          revoke
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </details>
+          </>
+        )}
+        <Problem error={error} />
+      </div>
+    </Card>
+  );
+}
+
 export function Connect() {
   const view = useLoad(api.connect, []);
   const devices = useLoad(api.devices, [], 5000);
@@ -926,6 +1151,7 @@ export function Connect() {
     if (id) window.setTimeout(() => document.getElementById(id)?.scrollIntoView({ block: "start" }), 50);
   }, [view.data]);
   const reload = () => {
+    void view.reload();
     void devices.reload();
   };
   return (
@@ -933,12 +1159,13 @@ export function Connect() {
       <header className="page-head">
         <div className="grow">
           <h1>Connect</h1>
-          <p className="page-lede">Pair a phone or another computer with a link, add your other machines, and let outside agents drive Taskmaster.</p>
+          <p className="page-lede">Control Taskmaster remotely with direct password login over HTTPS, pair devices, enroll Self-Hosted Orb runners, or connect outside agents.</p>
         </div>
       </header>
       <Problem error={view.error} onRetry={() => void view.reload()} />
       <Reach view={view.data} onChange={() => view.reload()} />
       <div className="connect-grid">
+        <DirectLoginCard onChange={reload} />
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
         <SupabaseCard />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />

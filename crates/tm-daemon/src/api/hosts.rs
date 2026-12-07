@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use axum::Json;
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -355,4 +355,344 @@ fn clone_into(url: &str, dest: &std::path::Path) -> Result<PathBuf, String> {
     }
     cloned.map_err(|err| hosts::scrub(&format!("{err:#}"), &token))?;
     dest.canonicalize().map_err(|err| format!("cannot open the clone: {err}"))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Interactive Git Workbench Routes (GET / POST only)
+// ---------------------------------------------------------------------------
+
+pub async fn git_status(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let st = blocked(move || {
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!(st))
+}
+
+pub async fn git_branches(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let branches = blocked(move || {
+        git::list_branches(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "branches": branches }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CheckoutBody {
+    branch: String,
+    #[serde(default)]
+    create: bool,
+}
+
+pub async fn git_checkout(State(app): State<Arc<App>>, Json(body): Json<CheckoutBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let name = body.branch.trim().to_string();
+    git::check_branch_name(&name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let create = body.create;
+    let st = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::checkout_branch(&project, &name, create).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "status": st }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct DeleteBranchBody {
+    branch: String,
+    #[serde(default)]
+    force: bool,
+}
+
+pub async fn git_delete_branch(State(app): State<Arc<App>>, Json(body): Json<DeleteBranchBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let name = body.branch.trim().to_string();
+    git::check_branch_name(&name).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let force = body.force;
+    blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::delete_branch(&project, &name, force).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        Ok(())
+    })
+    .await?;
+    ok(json!({ "ok": true, "deleted": body.branch.trim() }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct PathsBody {
+    paths: Vec<String>,
+    all: bool,
+}
+
+pub async fn git_stage(State(app): State<Arc<App>>, Json(body): Json<PathsBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let st = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::stage_paths(&project, &body.paths, body.all).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "status": st }))
+}
+
+pub async fn git_unstage(State(app): State<Arc<App>>, Json(body): Json<PathsBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let st = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::unstage_paths(&project, &body.paths, body.all).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "status": st }))
+}
+
+pub async fn git_discard(State(app): State<Arc<App>>, Json(body): Json<PathsBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let st = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::discard_paths(&project, &body.paths).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "status": st }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CommitBody {
+    message: String,
+    #[serde(default)]
+    amend: bool,
+}
+
+pub async fn git_commit(State(app): State<Arc<App>>, Json(body): Json<CommitBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let msg = body.message.trim().to_string();
+    if msg.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "a commit message is required"));
+    }
+    let amend = body.amend;
+    let (sha, st) = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        let sha = git::commit_staged(&project, &msg, amend).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        let st = git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        Ok((sha, st))
+    })
+    .await?;
+    ok(json!({ "ok": true, "commit": sha, "status": st }))
+}
+
+pub async fn git_stash_list(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let entries = blocked(move || {
+        git::stash_list(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "stashes": entries }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct StashPushBody {
+    message: Option<String>,
+    include_untracked: bool,
+}
+
+pub async fn git_stash_push(State(app): State<Arc<App>>, Json(body): Json<StashPushBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let (out, stashes, status) = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        let out = git::stash_push(&project, body.message.as_deref(), body.include_untracked)
+            .map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        let stashes = git::stash_list(&project).unwrap_or_default();
+        let status = git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        Ok((out, stashes, status))
+    })
+    .await?;
+    ok(json!({ "ok": true, "output": out.trim(), "stashes": stashes, "status": status }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct StashIndexBody {
+    index: usize,
+    pop: bool,
+}
+
+pub async fn git_stash_apply(State(app): State<Arc<App>>, Json(body): Json<StashIndexBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let (stashes, status) = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::stash_apply(&project, body.index, body.pop).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        let stashes = git::stash_list(&project).unwrap_or_default();
+        let status = git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        Ok((stashes, status))
+    })
+    .await?;
+    ok(json!({ "ok": true, "stashes": stashes, "status": status }))
+}
+
+pub async fn git_stash_drop(State(app): State<Arc<App>>, Json(body): Json<StashIndexBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let stashes = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::stash_drop(&project, body.index).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::stash_list(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "stashes": stashes }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResolveConflictBody {
+    path: String,
+    strategy: String,
+}
+
+pub async fn git_resolve_conflict(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ResolveConflictBody>,
+) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let status = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::resolve_conflict(&project, body.path.trim(), body.strategy.trim())
+            .map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "status": status }))
+}
+
+pub async fn git_abort(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let (kind, status) = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        let kind = git::abort_merge_or_rebase(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        let status = git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        Ok((kind, status))
+    })
+    .await?;
+    ok(json!({ "ok": true, "aborted": kind, "status": status }))
+}
+
+pub async fn git_working_diff(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let staged = query
+        .get("staged")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let path = query.get("path").cloned();
+    let diff = blocked(move || {
+        git::working_diff(&project, staged, path.as_deref()).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "staged": staged, "diff": diff }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct HunkBody {
+    patch: String,
+    /// `"stage"`, `"unstage"`, or `"discard"`.
+    action: String,
+}
+
+pub async fn git_hunk(State(app): State<Arc<App>>, Json(body): Json<HunkBody>) -> Reply {
+    let project = app.project();
+    if !git::is_repo(&project) {
+        return Err(fail(StatusCode::CONFLICT, "this project is not a git repository"));
+    }
+    let (reverse, cached) = match body.action.trim() {
+        "stage" => (false, true),
+        "unstage" => (true, true),
+        "discard" => (true, false),
+        other => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("unknown hunk action `{other}`: use `stage`, `unstage`, or `discard`"),
+            ));
+        }
+    };
+    let status = blocked(move || {
+        let lock = crate::engine::project_lock(&project);
+        let _guard = lock.lock().unwrap();
+        git::apply_hunk_patch(&project, &body.patch, reverse, cached)
+            .map_err(|e| crate::api::redact(&format!("{e:#}")))?;
+        invalidate_git_cache(&project);
+        git::detailed_status(&project).map_err(|e| crate::api::redact(&format!("{e:#}")))
+    })
+    .await?;
+    ok(json!({ "ok": true, "status": status }))
 }

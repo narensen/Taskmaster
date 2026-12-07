@@ -90,6 +90,8 @@ export interface ComposerHandle {
   addFiles: (files: FileList | File[]) => Promise<void>;
   /** Replace the text with `text` and put the caret at its end. */
   setText: (text: string) => void;
+  /** Append dictated/inserted text at the end without discarding existing chips or prompt text. */
+  insertText: (text: string) => void;
 }
 
 export interface ComposerProps {
@@ -294,6 +296,21 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setText: (text) => {
       if (!ref.current) return;
       ref.current.textContent = text;
+      sync();
+      ref.current.focus();
+      const range = document.createRange();
+      range.selectNodeContents(ref.current);
+      range.collapse(false);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    },
+    insertText: (text) => {
+      const clean = text.trim();
+      if (!ref.current || !clean) return;
+      const existing = ref.current.textContent ?? "";
+      const prefix = existing.length > 0 && !/\s$/.test(existing) ? " " : "";
+      ref.current.appendChild(document.createTextNode(`${prefix}${clean}`));
       sync();
       ref.current.focus();
       const range = document.createRange();

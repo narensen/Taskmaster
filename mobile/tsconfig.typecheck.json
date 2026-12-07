@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "isolatedModules": true,
+    "paths": {
+      "react": ["../web/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../web/node_modules/@types/react/jsx-runtime.d.ts"]
+    }
+  },
+  "include": ["types/offline-stubs.d.ts", "App.tsx", "src/**/*.ts", "src/**/*.tsx"]
+}

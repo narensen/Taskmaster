@@ -3,7 +3,7 @@
 // window's drag area in the desktop app.
 
 import { useEffect, useState, type ReactNode } from "react";
-import { ChevronsUpDown, Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
+import { ChevronsUpDown, Columns2, Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
 import { Link } from "../router";
 import { MOD, isDesktop, isMac, ownTitleBar, windowControls } from "../desktop";
 import { Tip } from "../components/Tip";
@@ -46,6 +46,8 @@ export function TitleBar({
   onTerminal,
   onMenu,
   terminalOpen,
+  splitOpen = false,
+  onToggleSplit,
   showGit = true,
   extra,
 }: {
@@ -54,6 +56,8 @@ export function TitleBar({
   onTerminal: () => void;
   onMenu: () => void;
   terminalOpen: boolean;
+  splitOpen?: boolean;
+  onToggleSplit?: () => void;
   showGit?: boolean;
   extra?: ReactNode;
 }) {
@@ -108,6 +112,20 @@ export function TitleBar({
         {extra}
         <NotificationsButton />
         <UsageButton placement="top" showLabel />
+        {onToggleSplit && (
+          <Tip label={splitOpen ? "Close split pane" : "Split workspace pane"} keys={`${MOD} ⇧ \\`}>
+            <button
+              type="button"
+              className={`tb-btn ${splitOpen ? "on" : ""}`}
+              data-testid="split-pane-btn"
+              aria-label={splitOpen ? "Close split pane" : "Split workspace pane"}
+              aria-pressed={splitOpen}
+              onClick={onToggleSplit}
+            >
+              <Columns2 size={14} strokeWidth={1.75} />
+            </button>
+          </Tip>
+        )}
         <Tip label="Terminal" keys={`${MOD} J`}>
           <button type="button" className={`tb-btn ${terminalOpen ? "on" : ""}`} aria-label="Terminal" aria-pressed={terminalOpen} onClick={onTerminal}>
             <SquareTerminal size={14} strokeWidth={1.75} />

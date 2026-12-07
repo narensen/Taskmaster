@@ -1,4 +1,5 @@
 import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Group as PanelGroup, Panel, Separator } from "react-resizable-panels";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Archive,
@@ -40,6 +41,7 @@ import { api, setToken, token, tokenFromRedirect, type Bot as BotRecord, type Co
 import { Link, match, navigate, usePath, useSearch } from "./router";
 import { Gallery } from "./pages/Gallery";
 import { SignIn } from "./pages/SignIn";
+import { SharedRun } from "./pages/SharedRun";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import { UsageButton } from "./components/UsageControl";
@@ -1354,6 +1356,86 @@ export function App() {
     }
     return { mood, statusLabel, waitingComputer, clearWaitingComputer };
   }, [runs.data, p.seenRuns, waitingComputer, clearWaitingComputer]);
+  const [wsTabs, setWsTabs] = useState<Array<{ path: string; label: string }>>(() => {
+    try {
+      const raw = localStorage.getItem("tm:workspace-tabs:v1");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.slice(0, 8);
+      }
+    } catch {
+      // Ignore corrupt storage.
+    }
+    return [];
+  });
+  const [splitPath, setSplitPath] = useState<string | null>(null);
+
+  const labelForTab = useCallback((p: string): string => {
+    if (p === "/" || p === "/runs") return "Home";
+    if (p === "/runs/new") return "New Run";
+    if (p.startsWith("/runs/")) return decodeURIComponent(p.slice("/runs/".length));
+    if (p === "/files") return "Files";
+    if (p === "/reviews") return "Reviews";
+    if (p.startsWith("/reviews/")) return `Review ${decodeURIComponent(p.slice("/reviews/".length))}`;
+    if (p === "/knowledge") return "Knowledge";
+    if (p === "/settings") return "Settings";
+    if (p === "/computer") return "Computer";
+    if (p === "/bots") return "Bots";
+    return p.replace(/^\//, "") || "Home";
+  }, []);
+
+  useEffect(() => {
+    if (!signedIn || path === "/orb" || path === "/pair") return;
+    setWsTabs((prev) => {
+      const label = labelForTab(path);
+      const exists = prev.find((t) => t.path === path);
+      const next = exists
+        ? prev.map((t) => (t.path === path ? { path, label } : t))
+        : [...prev, { path, label }].slice(-8);
+      try {
+        localStorage.setItem("tm:workspace-tabs:v1", JSON.stringify(next));
+      } catch {
+        // Ignore storage errors.
+      }
+      return next;
+    });
+  }, [path, signedIn, labelForTab]);
+
+  const toggleSplit = useCallback(() => {
+    setSplitPath((cur) => (cur ? null : path === "/files" ? "/reviews" : "/files"));
+  }, [path]);
+
+  const closeWsTab = useCallback(
+    (targetPath: string) => {
+      setWsTabs((prev) => {
+        const next = prev.filter((t) => t.path !== targetPath);
+        try {
+          localStorage.setItem("tm:workspace-tabs:v1", JSON.stringify(next));
+        } catch {
+          // Ignore.
+        }
+        if (targetPath === path && next.length > 0) {
+          navigate(next[next.length - 1]!.path);
+        }
+        return next;
+      });
+      setSplitPath((cur) => (cur === targetPath ? null : cur));
+    },
+    [path],
+  );
+
+  useEffect(() => {
+    const onSplitKey = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.shiftKey && (e.key === "\\" || e.key === "|")) {
+        e.preventDefault();
+        toggleSplit();
+      }
+    };
+    window.addEventListener("keydown", onSplitKey);
+    return () => window.removeEventListener("keydown", onSplitKey);
+  }, [toggleSplit]);
+
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
   const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer" && path !== "/bots";
@@ -1364,6 +1446,10 @@ export function App() {
     [showBots],
   );
 
+  const shareMatch = /^\/share\/([^/]+)$/.exec(path);
+  if (shareMatch) {
+    return <SharedRun id={decodeURIComponent(shareMatch[1])} />;
+  }
   if (!signedIn) return <SignIn />;
   if (path === "/orb") {
     return (
@@ -1384,6 +1470,8 @@ export function App() {
               onTerminal={toggleTerm}
               onMenu={() => setDrawer(!drawer)}
               terminalOpen={term}
+              splitOpen={splitPath !== null}
+              onToggleSplit={toggleSplit}
               showGit={showGit}
               extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
             />
@@ -1462,9 +1550,112 @@ export function App() {
             {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
             <main className="main">
               <ConnectionBanner />
-              <div key={path} className="route">
-                <Page path={path} />
-              </div>
+              {(wsTabs.length > 1 || splitPath !== null) && (
+                <div className="ws-tab-bar" data-testid="workspace-tabs" role="tablist" aria-label="Open workspace tabs">
+                  <div className="ws-tab-list">
+                    {wsTabs.map((t) => {
+                      const active = t.path === path;
+                      return (
+                        <div key={t.path} className={`ws-tab ${active ? "on" : ""}`}>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            className="ws-tab-btn"
+                            onClick={() => navigate(t.path)}
+                            title={t.path}
+                          >
+                            <span className="clip">{t.label}</span>
+                          </button>
+                          {wsTabs.length > 1 && (
+                            <button
+                              type="button"
+                              className="ws-tab-close"
+                              aria-label={`Close ${t.label}`}
+                              onClick={() => closeWsTab(t.path)}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <button
+                    type="button"
+                    className="ws-tab-add"
+                    title="New run tab"
+                    aria-label="New run tab"
+                    onClick={() => navigate("/runs/new")}
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+              )}
+              {splitPath ? (
+                <div className="ws-split-wrap" data-testid="workspace-split">
+                  <PanelGroup orientation="horizontal" id="taskmaster-workspace-split">
+                    <Panel id="ws-primary" defaultSize="55%" minSize="30%">
+                      <div key={path} className="route ws-pane-scroll">
+                        <Page path={path} />
+                      </div>
+                    </Panel>
+                    <Separator className="split-handle" />
+                    <Panel id="ws-secondary" defaultSize="45%" minSize="25%">
+                      <div className="ws-secondary-pane">
+                        <div className="ws-secondary-bar">
+                          <select
+                            className="ws-secondary-select"
+                            aria-label="Split pane view"
+                            value={splitPath}
+                            onChange={(e) => setSplitPath(e.target.value)}
+                          >
+                            <option value="/files">Files</option>
+                            <option value="/reviews">Reviews</option>
+                            <option value="/runs/new">New Run</option>
+                            <option value="/knowledge">Knowledge</option>
+                            {wsTabs
+                              .filter((t) => !["/files", "/reviews", "/runs/new", "/knowledge"].includes(t.path))
+                              .map((t) => (
+                                <option key={t.path} value={t.path}>
+                                  {t.label}
+                                </option>
+                              ))}
+                          </select>
+                          <div className="row gap">
+                            <button
+                              type="button"
+                              className="ghost small"
+                              onClick={() => {
+                                const prev = path;
+                                navigate(splitPath);
+                                setSplitPath(prev);
+                              }}
+                            >
+                              Swap
+                            </button>
+                            <button
+                              type="button"
+                              className="icon"
+                              aria-label="Close split pane"
+                              onClick={() => setSplitPath(null)}
+                            >
+                              <X size={13} />
+                            </button>
+                          </div>
+                        </div>
+                        <div key={`split:${splitPath}`} className="route ws-pane-scroll">
+                          <Page path={splitPath} />
+                        </div>
+                      </div>
+                    </Panel>
+                  </PanelGroup>
+                </div>
+              ) : (
+                <div key={path} className="route">
+                  <Page path={path} />
+                </div>
+              )}
             </main>
             <nav className="mobile-bottom-bar" aria-label="Quick navigation">
               <Link

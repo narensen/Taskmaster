@@ -2071,12 +2071,26 @@ mod http {
 
     impl Client {
         async fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+            self.call_with_headers(method, path, &[], body).await
+        }
+
+        async fn call_with_headers(
+            &self,
+            method: &str,
+            path: &str,
+            extra_headers: &[(&str, &str)],
+            body: Option<Value>,
+        ) -> (u16, Value) {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let mut stream = tokio::net::TcpStream::connect(&self.addr).await.unwrap();
             let body = body.map(|value| value.to_string()).unwrap_or_default();
             let auth = self.token.as_ref().map(|token| format!("authorization: Bearer {token}\r\n")).unwrap_or_default();
+            let mut extra = String::new();
+            for (k, v) in extra_headers {
+                extra.push_str(&format!("{k}: {v}\r\n"));
+            }
             let request = format!(
-                "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{auth}\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n{auth}{extra}\r\n{body}",
                 self.addr,
                 body.len()
             );
@@ -3215,6 +3229,252 @@ mod http {
         let (_, still) = client.get("/api/settings").await;
         assert_eq!(still["project"], tmp.0.canonicalize().unwrap().display().to_string().as_str());
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[tokio::test]
+    async fn multi_project_registry_runs_projects_concurrently_without_409_conflict() {
+        let tmp_a = repo("api-multi-proj-a");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp_a, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        let proj_a = tmp_a.0.canonicalize().unwrap();
+        let proj_a_str = proj_a.display().to_string();
+
+        // Create sibling repo B without switching yet.
+        let name_b = format!("tm-multi-b-{}", std::process::id());
+        let (st_create, created_b) = client.post("/api/projects", json!({ "name": name_b, "switch": false })).await;
+        assert_eq!(st_create, 200, "{created_b}");
+        let proj_b = PathBuf::from(created_b["project"].as_str().unwrap());
+        let proj_b_str = proj_b.display().to_string();
+        choose_roles(&proj_b);
+
+        // Start a run on project A.
+        let planned = serde_json::to_value(plan(&[("a", &[])])).unwrap();
+        let (st_a, body_a) = client.post("/api/runs", json!({ "id": "run-a", "plan": planned })).await;
+        assert_eq!(st_a, 202, "{body_a}");
+
+        // Immediately switch default project to B — must NOT return 409 even if run-a is still driving.
+        let (st_open, opened_b) = client.post("/api/projects/open", json!({ "path": proj_b_str })).await;
+        assert_eq!(st_open, 200, "switching project must not 409: {opened_b}");
+
+        // Start a run on project B concurrently.
+        let (st_b, body_b) = client.post("/api/runs", json!({ "id": "run-b", "plan": planned })).await;
+        assert_eq!(st_b, 202, "{body_b}");
+
+        // Wait for both runs to settle in their own isolated project contexts.
+        client.settled("run-b", "awaiting_approval").await;
+        for _ in 0..400 {
+            let (_, r) = client
+                .call_with_headers("GET", "/api/runs/run-a", &[("x-taskmaster-project", &proj_a_str)], None)
+                .await;
+            if r["phase"] == "awaiting_approval" && r["active"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Default project (B) lists only run-b.
+        let (st_list_b, runs_b) = client.get("/api/runs").await;
+        assert_eq!(st_list_b, 200);
+        let ids_b: Vec<&str> = runs_b["runs"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids_b.contains(&"run-b"), "{runs_b}");
+        assert!(!ids_b.contains(&"run-a"), "{runs_b}");
+
+        // Scoped via X-Taskmaster-Project header (A) lists only run-a.
+        let (st_list_a, runs_a) = client
+            .call_with_headers("GET", "/api/runs", &[("x-taskmaster-project", &proj_a_str)], None)
+            .await;
+        assert_eq!(st_list_a, 200, "{runs_a}");
+        let ids_a: Vec<&str> = runs_a["runs"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids_a.contains(&"run-a"), "{runs_a}");
+        assert!(!ids_a.contains(&"run-b"), "{runs_a}");
+
+        // Scoped via ?project=<name> query parameter also routes to A.
+        let proj_a_name = proj_a.file_name().unwrap().to_str().unwrap();
+        let (st_qs, runs_qs) = client.get(&format!("/api/runs?project={proj_a_name}")).await;
+        assert_eq!(st_qs, 200, "{runs_qs}");
+        let ids_qs: Vec<&str> = runs_qs["runs"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(ids_qs.contains(&"run-a"), "{runs_qs}");
+        assert!(!ids_qs.contains(&"run-b"), "{runs_qs}");
+
+        // Security check: unauthenticated requests with X-Taskmaster-Project still get 401 before path lookup.
+        let unauth = Client { addr: client.addr.clone(), token: None };
+        let (st_unauth, _) = unauth
+            .call_with_headers("GET", "/api/runs", &[("x-taskmaster-project", "/etc")], None)
+            .await;
+        assert_eq!(st_unauth, 401);
+
+        // Authenticated requests targeting paths outside workspace are rejected.
+        let (st_bad, _) = client
+            .call_with_headers("GET", "/api/runs", &[("x-taskmaster-project", "/tmp")], None)
+            .await;
+        assert_eq!(st_bad, 400);
+
+        let _ = std::fs::remove_dir_all(&proj_b);
+    }
+
+    #[tokio::test]
+    async fn phase2_acp_native_providers_and_models_catalog_routes_respond_safely() {
+        let tmp = repo("api-phase2-registries");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        // 1. ACP agent registry lists built-in presets (gemini, cursor-agent, kiro, pi, goose).
+        let (st_acp, acp_body) = client.get("/api/acp/agents").await;
+        assert_eq!(st_acp, 200, "{acp_body}");
+        let acp_ids: Vec<&str> = acp_body["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert!(acp_ids.contains(&"gemini"), "{acp_body}");
+        assert!(acp_ids.contains(&"goose"), "{acp_body}");
+
+        // Reject overriding a built-in harness as a custom ACP agent.
+        let (st_bad_acp, _) = client
+            .post("/api/acp/agents", json!({ "id": "claude", "binary": "claude" }))
+            .await;
+        assert_eq!(st_bad_acp, 400);
+
+        // 2. Native Rust agent providers list cloud + local presets and never leak raw keys.
+        let (st_np, np_body) = client.get("/api/native-providers").await;
+        assert_eq!(st_np, 200, "{np_body}");
+        let np_list = np_body["providers"].as_array().unwrap();
+        assert!(np_list.iter().any(|p| p["id"] == "ollama" && p["local"] == true), "{np_body}");
+        assert!(np_list.iter().any(|p| p["id"] == "anthropic"), "{np_body}");
+        for p in np_list {
+            assert!(p.get("api_key").is_none(), "raw api_key must never appear in GET response: {p}");
+            assert!(p.get("has_key").is_some_and(|v| v.is_boolean()), "{p}");
+        }
+
+        // Reject invalid provider id.
+        let (st_bad_np, _) = client
+            .post("/api/native-providers", json!({ "id": "../bad", "base_url": "http://127.0.0.1:11434" }))
+            .await;
+        assert_eq!(st_bad_np, 400);
+
+        // 3. models.dev catalog works offline via fallback and supports ?q= and ?provider= filters.
+        let (st_cat, cat_body) = client.get("/api/models/catalog?q=claude").await;
+        assert_eq!(st_cat, 200, "{cat_body}");
+        assert!(cat_body["count"].as_u64().unwrap_or(0) >= 1, "{cat_body}");
+        assert!(
+            cat_body["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["id"].as_str().unwrap_or("").to_ascii_lowercase().contains("claude")
+                    || m["name"].as_str().unwrap_or("").to_ascii_lowercase().contains("claude")
+                    || m["provider"].as_str().unwrap_or("").to_ascii_lowercase().contains("claude")),
+            "{cat_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase3_review_tour_inline_save_stacked_prs_and_git_workbench_roundtrip() {
+        let tmp = repo("api-phase3-workbench");
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        // 1. Inline file save enforces security boundaries.
+        let (st_env, _) = client.post("/api/file", json!({ "path": ".env", "content": "A=1\n" })).await;
+        assert_eq!(st_env, 403);
+        let (st_esc, _) = client.post("/api/file", json!({ "path": "../escape.txt", "content": "x" })).await;
+        assert_eq!(st_esc, 400);
+        let (st_ok, saved) = client
+            .post("/api/file", json!({ "path": "src/main.rs", "content": "fn main() { println!(\"v1\"); }\n" }))
+            .await;
+        assert_eq!(st_ok, 200, "{saved}");
+
+        // 2. Git Workbench HTTP roundtrip: status -> initial commit -> create branch -> stage -> commit -> stash.
+        let (st_status, status_body) = client.get("/api/git/status").await;
+        assert_eq!(st_status, 200, "{status_body}");
+        let orig_branch = status_body["branch"].as_str().unwrap_or("main").to_string();
+        assert!(
+            status_body["unstaged"].as_array().unwrap().len()
+                + status_body["untracked"].as_array().unwrap().len()
+                >= 1,
+            "{status_body}"
+        );
+        // Commit initial file on orig_branch so orig_branch exists as a real ref before branching.
+        assert_eq!(client.post("/api/git/stage", json!({ "all": true })).await.0, 200);
+        assert_eq!(client.post("/api/git/commit", json!({ "message": "initial commit" })).await.0, 200);
+
+        let (st_co, co_body) = client
+            .post("/api/git/checkout", json!({ "branch": "feat/p3", "create": true }))
+            .await;
+        assert_eq!(st_co, 200, "{co_body}");
+        assert_eq!(co_body["status"]["branch"], "feat/p3");
+
+        let _ = client
+            .post("/api/file", json!({ "path": "src/main.rs", "content": "fn main() { println!(\"v2\"); }\n" }))
+            .await;
+        let (st_stage, staged_body) = client
+            .post("/api/git/stage", json!({ "paths": ["src/main.rs"] }))
+            .await;
+        assert_eq!(st_stage, 200, "{staged_body}");
+        assert_eq!(staged_body["status"]["staged"].as_array().unwrap().len(), 1);
+
+        let (st_commit, commit_body) = client
+            .post("/api/git/commit", json!({ "message": "phase3 workbench commit" }))
+            .await;
+        assert_eq!(st_commit, 200, "{commit_body}");
+        assert!(commit_body["commit"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Edit & stash roundtrip.
+        let _ = client
+            .post("/api/file", json!({ "path": "src/main.rs", "content": "fn main() { println!(\"stashed\"); }\n" }))
+            .await;
+        let (st_sp, sp_body) = client
+            .post("/api/git/stash", json!({ "message": "wip", "include_untracked": true }))
+            .await;
+        assert_eq!(st_sp, 200, "{sp_body}");
+        assert_eq!(sp_body["stashes"].as_array().unwrap().len(), 1);
+        let (st_pop, pop_body) = client
+            .post("/api/git/stash/apply", json!({ "index": 0, "pop": true }))
+            .await;
+        assert_eq!(st_pop, 200, "{pop_body}");
+        assert!(pop_body["stashes"].as_array().unwrap().is_empty());
+
+        // Discard restored edit and switch back to main.
+        let (st_disc, _) = client.post("/api/git/discard", json!({ "paths": ["src/main.rs"] })).await;
+        assert_eq!(st_disc, 200);
+        let (st_br, br_body) = client.get("/api/git/branches").await;
+        assert_eq!(st_br, 200, "{br_body}");
+        assert!(br_body["branches"].as_array().unwrap().iter().any(|b| b["name"] == "feat/p3"));
+        let (st_back, back_body) = client
+            .post("/api/git/checkout", json!({ "branch": orig_branch, "create": false }))
+            .await;
+        assert_eq!(st_back, 200, "{back_body}");
+        let (st_del, del_body) = client
+            .post("/api/git/branch/delete", json!({ "branch": "feat/p3", "force": true }))
+            .await;
+        assert_eq!(st_del, 200, "{del_body}");
+
+        // 3. Run a full build -> inspect ReviewLens 2.0 tour & stacked PR dry-run plan.
+        let planned = serde_json::to_value(plan(&[("a", &[])])).unwrap();
+        let (st_run, _) = client.post("/api/runs", json!({ "id": "p3-run", "plan": planned, "yes": true })).await;
+        assert_eq!(st_run, 202);
+        client.settled("p3-run", "done").await;
+
+        let (st_tour, tour) = client.get("/api/runs/p3-run/tour").await;
+        assert_eq!(st_tour, 200, "{tour}");
+        assert!(tour["layers"].is_array(), "{tour}");
+        assert!(tour["graph"]["nodes"].is_array(), "{tour}");
+        assert!(tour["summary"]["total_files"].as_u64().unwrap_or(0) >= 1, "{tour}");
+
+        let (st_stack, stack) = client
+            .post("/api/runs/p3-run/pr/stack", json!({ "dry_run": true }))
+            .await;
+        assert_eq!(st_stack, 200, "{stack}");
+        assert_eq!(stack["dry_run"], true);
+        assert!(!stack["layers"].as_array().unwrap().is_empty(), "{stack}");
     }
 
     #[tokio::test]

@@ -274,8 +274,21 @@ export function confirmDialog(options: ConfirmOptions): Promise<boolean> {
   });
 }
 
+/** How long the confirm exit runs. Matches `--t-base`, or `--t-fast` when motion is reduced. */
+function confirmExitMs(): number {
+  if (document.querySelector(".shell")?.classList.contains("no-motion")) return 0;
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const name = reduced ? "--t-fast" : "--t-base";
+  const n = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name));
+  return Number.isFinite(n) ? n : reduced ? 120 : 200;
+}
+
 export function ConfirmDialog() {
   const [req, setReq] = useState<ConfirmRequest | null>(activeConfirm);
+  const [view, setView] = useState<ConfirmRequest | null>(activeConfirm);
+  const [ending, setEnding] = useState(false);
+  const viewRef = useRef(view);
+  viewRef.current = view;
 
   useEffect(() => {
     confirmListeners.add(setReq);
@@ -283,6 +296,21 @@ export function ConfirmDialog() {
       confirmListeners.delete(setReq);
     };
   }, []);
+
+  useEffect(() => {
+    if (req) {
+      setView(req);
+      setEnding(false);
+      return;
+    }
+    if (!viewRef.current) return;
+    setEnding(true);
+    const t = window.setTimeout(() => {
+      setView(null);
+      setEnding(false);
+    }, confirmExitMs());
+    return () => window.clearTimeout(t);
+  }, [req]);
 
   useEffect(() => {
     if (!req) return;
@@ -301,37 +329,43 @@ export function ConfirmDialog() {
     return () => window.removeEventListener("keydown", onKey);
   }, [req]);
 
-  if (!req) return null;
+  if (!view) return null;
 
   const close = (ok: boolean) => {
+    if (!req || ending) return;
     req.resolve(ok);
     setConfirm(null);
   };
 
   return (
-    <div className="tm-confirm-backdrop" onClick={() => close(false)}>
+    <div
+      className="tm-confirm-backdrop"
+      data-ending-style={ending ? "" : undefined}
+      onClick={() => close(false)}
+    >
       <div
         className="tm-confirm-card"
+        data-ending-style={ending ? "" : undefined}
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="tm-confirm-title"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 id="tm-confirm-title" className="tm-confirm-title">
-          {req.title}
+          {view.title}
         </h3>
-        {req.body && <p className="tm-confirm-body">{req.body}</p>}
+        {view.body && <p className="tm-confirm-body">{view.body}</p>}
         <div className="tm-confirm-actions">
           <button type="button" className="ghost small" onClick={() => close(false)}>
-            {req.cancelLabel ?? "Cancel"}
+            {view.cancelLabel ?? "Cancel"}
           </button>
           <button
             type="button"
-            className={`small ${req.danger ? "tm-confirm-danger" : "primary"}`}
+            className={`small ${view.danger ? "tm-confirm-danger" : "primary"}`}
             autoFocus
             onClick={() => close(true)}
           >
-            {req.confirmLabel ?? "Confirm"}
+            {view.confirmLabel ?? "Confirm"}
           </button>
         </div>
       </div>

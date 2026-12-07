@@ -20,6 +20,8 @@ pub struct SwitchBody {
     roles: serde_json::Map<String, Value>,
     /// Seat → model, for the seats that change; an empty string is the provider's default.
     models: serde_json::Map<String, Value>,
+    /// When true and the run is active, gracefully cancel the in-flight turn before switching.
+    force_live: bool,
 }
 
 fn label(roles: &Roles, models: &Models, seat: &str) -> String {
@@ -35,7 +37,15 @@ fn label(roles: &Roles, models: &Models, seat: &str) -> String {
 pub(crate) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>, Json(body): Json<SwitchBody>) -> Reply {
     let run = app.known(&id)?;
     if app.is_active(&id) {
-        return Err(fail(StatusCode::CONFLICT, "the run is working: stop it, or wait for this turn to end, then switch"));
+        if body.force_live {
+            let _ = app.cancel_active(&id);
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        } else {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "the run is working: stop it, wait for this turn to end, or pass force_live: true to hand off immediately",
+            ));
+        }
     }
     if body.roles.is_empty() && body.models.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "name a seat to switch: roles or models"));
@@ -103,19 +113,26 @@ pub(crate) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPa
     let live = app.live();
     let (total, _) = live.read(&id, usize::MAX);
     let (_, tail) = live.read(&id, total.saturating_sub(300));
-    let text = crate::handoff::compile(
+    let (text, packet) = crate::handoff::compile_packet(
         &Facts {
             plan: run.plan.as_ref(),
             run: &run,
             events: &events,
             diff_stat,
             error: status["error"].as_str(),
-            said: crate::suggest::last_words(&tail, 5),
+            said: crate::suggest::last_words(&tail, 8),
         },
         &from,
         &to,
     );
-    let handoff = Handoff { from, to, text, at: crate::time::rfc3339_now(), used: false };
+    let handoff = Handoff {
+        from,
+        to,
+        text,
+        at: crate::time::rfc3339_now(),
+        used: false,
+        packet: Some(packet),
+    };
     let internal = |err: anyhow::Error| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}"));
     records.save_request(&id, &request).map_err(internal)?;
     records.save_handoff(&id, &handoff).map_err(internal)?;

@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use super::{App, Reply, bearer, fail, ok};
+use super::{App, Reply, fail, ok};
 
 /// One way to reach this daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,10 +249,27 @@ fn route_json(route: &Route) -> Value {
 }
 
 pub async fn overview(State(app): State<Arc<App>>) -> Reply {
-    let (routes, tailscale) = current_routes(&app).await;
+    let (mut routes, tailscale) = current_routes(&app).await;
+    let public_url = app.owner_auth.public_url();
+    if let Some(ref pub_url) = public_url {
+        let trimmed = pub_url.trim_end_matches('/');
+        let url_with_slash = format!("{trimmed}/");
+        if !routes.iter().any(|r| r.url == url_with_slash) {
+            routes.insert(
+                0,
+                Route {
+                    kind: "public",
+                    address: trimmed.to_string(),
+                    url: url_with_slash,
+                },
+            );
+        }
+    }
     let only_here = routes.iter().all(|route| route.kind == "this-computer");
     let net_addr = app.network.lock().unwrap().as_ref().map(|(addr, _)| *addr);
-    let network_mode = if app.addr.ip().is_unspecified() {
+    let network_mode = if public_url.is_some() {
+        "public"
+    } else if app.addr.ip().is_unspecified() {
         "all"
     } else if addr_is_tailscale(app.addr) || net_addr.is_some_and(addr_is_tailscale) {
         "tailscale"
@@ -262,12 +279,17 @@ pub async fn overview(State(app): State<Arc<App>>) -> Reply {
         "local"
     };
     let base = routes.first().map(|route| route.url.clone()).unwrap_or_default();
+    let auth_status = app.owner_auth.status();
     ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "bind": app.addr.to_string(),
         "only_this_computer": only_here,
         "network_mode": network_mode,
         "can_disconnect": net_addr.is_some(),
+        "public_url": public_url,
+        "password_login_enabled": auth_status.password_login_enabled,
+        "owner_username": auth_status.username_hint,
+        "active_sessions": auth_status.active_sessions,
         "routes": routes.iter().map(route_json).collect::<Vec<_>>(),
         "tailscale": tailscale,
         "mcp_url": format!("{base}mcp"),
@@ -339,7 +361,14 @@ pub async fn create_pairing(State(app): State<Arc<App>>, body: Option<Json<Pairi
     let Some(offer) = app.auth.offer(&body.label, &body.kind, ttl)? else {
         return Err(fail(StatusCode::CONFLICT, "this daemon signs devices in with accounts, not pairing links"));
     };
-    let (routes, _) = current_routes(&app).await;
+    let (mut routes, _) = current_routes(&app).await;
+    if let Some(pub_url) = app.owner_auth.public_url() {
+        let trimmed = pub_url.trim_end_matches('/');
+        let url_with_slash = format!("{trimmed}/");
+        if !routes.iter().any(|r| r.url == url_with_slash) {
+            routes.insert(0, Route { kind: "public", address: trimmed.to_string(), url: url_with_slash });
+        }
+    }
     let links: Vec<Value> = routes
         .iter()
         .map(|route| json!({ "kind": route.kind, "address": route.address, "url": format!("{}pair#code={}", route.url, offer.code) }))
@@ -348,9 +377,9 @@ pub async fn create_pairing(State(app): State<Arc<App>>, body: Option<Json<Pairi
     ok(json!({ "code": offer.code, "label": offer.label, "kind": offer.kind, "expires_at": offer.expires_at, "links": links }))
 }
 
-/// The paired device behind this request.
+/// The paired device or owner session behind this request.
 fn caller(app: &App, headers: &HeaderMap) -> Option<String> {
-    bearer(headers).and_then(|token| app.auth.identify(token)).map(|principal| principal.id)
+    app.identify_any(headers, None).map(|principal| principal.id)
 }
 
 pub async fn devices(State(app): State<Arc<App>>, headers: HeaderMap) -> Reply {

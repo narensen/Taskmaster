@@ -115,6 +115,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/terms", get(terms))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/commons/entries", get(api_entries).post(api_submit))
+        .route("/api/commons/errorography", get(api_errorography_list).post(api_errorography_submit))
         .route("/api/commons/usage", post(api_usage))
         .route("/api/commons/reports", post(api_report))
         .route("/api/me", get(api_me))
@@ -659,4 +660,54 @@ async fn api_me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Respo
         "moderator": app.is_moderator(&user),
     }))
     .into_response())
+}
+
+async fn api_errorography_list(
+    State(app): State<Arc<App>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let model = q.get("model").map(String::as_str).filter(|s| !s.trim().is_empty());
+    let lessons = app.db.list_errorography(model).await?;
+    Ok(([(header::CACHE_CONTROL, "public, max-age=60")], Json(json!({ "lessons": lessons }))).into_response())
+}
+
+#[derive(Deserialize)]
+struct SubmitLessonBody {
+    model: String,
+    signature: String,
+    #[serde(default)]
+    sample: String,
+    fix: String,
+}
+
+async fn api_errorography_submit(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<SubmitLessonBody>,
+) -> Result<Response, ApiError> {
+    let user = caller(&app, &headers).await?;
+    let model = body.model.trim();
+    let signature = body.signature.trim();
+    let fix = body.fix.trim();
+    if model.is_empty() || signature.is_empty() || fix.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "model, signature, and fix are required"));
+    }
+    let combined = format!("{model}\n{signature}\n{}\n{fix}", body.sample);
+    let secrets = crate::scan::credentials(&combined);
+    if !secrets.is_empty() {
+        return Err(fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("lesson looks like it contains {}; nothing was shared", secrets.join(", ")),
+        ));
+    }
+    let lesson = crate::db::ErrorographyLesson {
+        model: model.chars().take(120).collect(),
+        signature: signature.chars().take(240).collect(),
+        sample: body.sample.trim().chars().take(400).collect(),
+        fix: fix.chars().take(600).collect(),
+        upvotes: 1,
+        updated_at: String::new(),
+    };
+    let saved = app.db.submit_errorography(&lesson, user.id).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "lesson": saved }))).into_response())
 }

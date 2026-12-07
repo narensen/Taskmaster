@@ -1,0 +1,134 @@
+name: "Taskmaster Review & Auto-Fix"
+description: "Run headless tm-review with SARIF Code Scanning upload, PR inline comments (--post-pr), and @taskmaster fix comment handling."
+branding:
+  icon: "shield"
+  color: "gray-dark"
+
+inputs:
+  mode:
+    description: "Execution mode: 'review' (PR review + SARIF + comments) or 'fix' (apply @taskmaster fix on PR branch)."
+    required: false
+    default: "review"
+  pr-number:
+    description: "Pull request number to review or fix."
+    required: true
+  reviewer:
+    description: "Harness id for reviewer (e.g. claude, codex, openrouter, anthropic, openai)."
+    required: false
+    default: "openrouter"
+  verifier:
+    description: "Harness id for verifier."
+    required: false
+    default: "openrouter"
+  reviewer-model:
+    description: "Optional model id for reviewer."
+    required: false
+    default: ""
+  verifier-model:
+    description: "Optional model id for verifier."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Path to write SARIF 2.1.0 output."
+    required: false
+    default: "tm-review.sarif"
+  post-pr:
+    description: "Post confirmed findings as inline GitHub PR review comments."
+    required: false
+    default: "true"
+  upload-sarif:
+    description: "Upload generated SARIF to GitHub Code Scanning."
+    required: false
+    default: "true"
+  fail-on-findings:
+    description: "Fail the workflow step when confirmed findings are reported."
+    required: false
+    default: "false"
+  fix-prompt:
+    description: "Instruction extracted from the @taskmaster fix comment."
+    required: false
+    default: ""
+  github-token:
+    description: "GitHub token with pull-requests:write and security-events:write."
+    required: true
+
+outputs:
+  sarif-file:
+    description: "Path to the generated SARIF 2.1.0 file."
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Ensure tm-review binary
+      shell: bash
+      run: |
+        if ! command -v tm-review >/dev/null 2>&1; then
+          cargo build --release -p tm-review -p tm-daemon --locked
+          echo "${PWD}/target/release" >> "$GITHUB_PATH"
+        fi
+
+    - name: Run headless tm-review (--sarif --post-pr)
+      if: ${{ inputs.mode == 'review' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        GITHUB_PR_NUMBER: ${{ inputs.pr-number }}
+      run: |
+        ARGS=(
+          "."
+          "--pr" "${{ inputs.pr-number }}"
+          "--reviewer" "${{ inputs.reviewer }}"
+          "--verifier" "${{ inputs.verifier }}"
+          "--sarif-out" "${{ inputs.sarif-file }}"
+          "--repo" "${GITHUB_REPOSITORY}"
+        )
+        if [ -n "${{ inputs.reviewer-model }}" ]; then
+          ARGS+=("--reviewer-model" "${{ inputs.reviewer-model }}")
+        fi
+        if [ -n "${{ inputs.verifier-model }}" ]; then
+          ARGS+=("--verifier-model" "${{ inputs.verifier-model }}")
+        fi
+        if [ "${{ inputs.post-pr }}" = "true" ]; then
+          ARGS+=("--post-pr")
+        fi
+        if [ "${{ inputs.fail-on-findings }}" = "true" ]; then
+          ARGS+=("--fail-on-findings")
+        fi
+        tm-review "${ARGS[@]}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: ${{ inputs.mode == 'review' && inputs.upload-sarif == 'true' && always() }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: taskmaster-review
+
+    - name: Apply @taskmaster fix on PR branch
+      if: ${{ inputs.mode == 'fix' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        PR_NUM="${{ inputs.pr-number }}"
+        HEAD_REF="$(gh pr view "$PR_NUM" --json headRefName -q .headRefName)"
+        git fetch origin "$HEAD_REF"
+        git checkout "$HEAD_REF"
+        PROMPT="${{ inputs.fix-prompt }}"
+        if [ -z "$PROMPT" ]; then
+          PROMPT="Address the confirmed tm-review findings on PR #${PR_NUM} and ensure all tests pass."
+        fi
+        tm-daemon --project . --prompt "$PROMPT" --yes --mode agent \
+          --master "${{ inputs.reviewer }}" --worker "${{ inputs.reviewer }}"
+        if ! git diff --quiet; then
+          git config user.name "taskmaster[bot]"
+          git config user.email "taskmaster-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "fix(pr-${PR_NUM}): apply @taskmaster fix"
+          git push origin "HEAD:${HEAD_REF}"
+          gh pr comment "$PR_NUM" --body "Applied \`@taskmaster fix\` and pushed a commit to \`${HEAD_REF}\`."
+        else
+          gh pr comment "$PR_NUM" --body "\`@taskmaster fix\` completed with no repository changes."
+        fi

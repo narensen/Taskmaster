@@ -23,6 +23,52 @@ pub struct Handoff {
     /// Set once an agent was given it.
     #[serde(default)]
     pub used: bool,
+    /// Structured lossless handoff packet carried across harnesses or forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet: Option<tm_core::HandoffPacket>,
+}
+
+/// Compile a structured, provider-neutral lossless [`tm_core::HandoffPacket`] alongside text.
+pub fn compile_packet(
+    facts: &Facts,
+    from: &BTreeMap<String, String>,
+    to: &BTreeMap<String, String>,
+) -> (String, tm_core::HandoffPacket) {
+    let text = compile(facts, from, to);
+    let decisions = facts
+        .plan
+        .map(|p| {
+            p.contracts
+                .iter()
+                .take(16)
+                .map(|c| format!("contract {}", c.path))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let open_files = facts
+        .diff_stat
+        .lines()
+        .filter_map(|l| l.split('|').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("file changed") && !s.contains("files changed"))
+        .take(30)
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let open_failures = open_failures(facts.events, facts.run);
+    let packet = tm_core::HandoffPacket {
+        version: 1,
+        from: from.clone(),
+        to: to.clone(),
+        summary: text.lines().take(6).collect::<Vec<_>>().join("\n"),
+        decisions,
+        open_files,
+        diff_stat: facts.diff_stat.clone(),
+        open_failures,
+        recent_turns: facts.said.clone(),
+        token_estimate: tm_core::estimate_tokens(&text),
+        created_at: crate::time::rfc3339_now(),
+    };
+    (text, packet)
 }
 
 pub struct Facts<'a> {
@@ -135,12 +181,17 @@ pub fn diff_stat(project: &Path, status: &Value, base: Option<&str>, branch: Opt
         .unwrap_or_default()
 }
 
-/// The pending handoff's text, marked used so only the first agent of the turn gets it.
+/// The pending handoff's text (or latest compaction brief), marked used so the next agent gets it.
 pub fn take(records: &crate::store::Records, run: &str) -> Option<String> {
     let mut handoff = records.handoff(run).ok().flatten().filter(|h| !h.used)?;
     handoff.used = true;
     records.save_handoff(run, &handoff).ok()?;
     Some(handoff.text)
+}
+
+/// Peek at any pending handoff without consuming it.
+pub fn peek(records: &crate::store::Records, run: &str) -> Option<Handoff> {
+    records.handoff(run).ok().flatten()
 }
 
 /// The handoff for a brief: the text once, then never again.

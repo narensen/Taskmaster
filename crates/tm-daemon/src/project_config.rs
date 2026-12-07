@@ -16,6 +16,31 @@ use sha2::{Digest, Sha256};
 pub const CONFIG_FILE: &str = "taskmaster.yaml";
 const TRUST_FILE: &str = "trusted_yaml.json";
 
+/// One deterministic lifecycle hook declared under `hooks:` in `taskmaster.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleHook {
+    pub name: String,
+    /// Lifecycle point: `pre_tool`, `post_tool`, `pre_merge`, `post_merge`, `pre_review`,
+    /// `post_verify`, `on_finish`, `on_worktree_create`, `on_worktree_archive`.
+    pub event: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout_secs: u64,
+    /// `"block"` (default) halts the action on non-zero exit; `"warn"` logs and continues.
+    #[serde(default = "default_hook_fail_mode")]
+    pub fail_mode: String,
+}
+
+fn default_hook_timeout() -> u64 {
+    30
+}
+
+fn default_hook_fail_mode() -> String {
+    "block".into()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectConfig {
@@ -31,6 +56,8 @@ pub struct ProjectConfig {
     pub copy: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<LifecycleHook>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +81,7 @@ impl ProjectConfig {
             || self.preview.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.test.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.archive.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || !self.hooks.is_empty()
     }
 
     pub fn command_summary(&self) -> String {
@@ -70,34 +98,124 @@ impl ProjectConfig {
         if let Some(cmd) = self.archive.as_deref().filter(|s| !s.trim().is_empty()) {
             parts.push(format!("archive: `{cmd}`"));
         }
+        for hook in &self.hooks {
+            parts.push(format!("hook.{}: `{}`", hook.event, hook.command));
+        }
         parts.join(", ")
     }
 
-    /// Canonical SHA-256 digest of all executable command fields.
+    /// Canonical SHA-256 digest of all executable command fields (including lifecycle hooks).
     pub fn commands_hash(&self) -> String {
-        let canonical = serde_json::json!({
-            "setup": self.setup.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "preview": self.preview.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "test": self.test.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            "archive": self.archive.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        });
+        let canonical = if self.hooks.is_empty() {
+            serde_json::json!({
+                "setup": self.setup.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "preview": self.preview.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "test": self.test.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "archive": self.archive.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            })
+        } else {
+            serde_json::json!({
+                "setup": self.setup.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "preview": self.preview.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "test": self.test.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "archive": self.archive.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                "hooks": self.hooks,
+            })
+        };
         let mut hasher = Sha256::new();
         hasher.update(canonical.to_string().as_bytes());
         format!("{:x}", hasher.finalize())
     }
 }
 
-/// Parse the flat YAML subset used by `taskmaster.yaml`: scalar keys (`setup`, `preview`,
-/// `test`, `archive`) and string list keys (`shared`, `copy`, in flow `[a, b]` or block `- a` form).
+/// Parse the YAML subset used by `taskmaster.yaml`: scalar keys (`setup`, `preview`,
+/// `test`, `archive`), string list keys (`shared`, `copy`), and nested `hooks:` entries.
 pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
     let mut cfg = ProjectConfig::default();
     let mut current_list: Option<&'static str> = None;
+    let mut in_hooks = false;
+    let mut current_hook_event: Option<String> = None;
+    let mut pending_hook: Option<LifecycleHook> = None;
+
+    let flush_pending = |pending: &mut Option<LifecycleHook>, out: &mut Vec<LifecycleHook>| {
+        if let Some(h) = pending.take()
+            && !h.command.trim().is_empty()
+        {
+            out.push(h);
+        }
+    };
 
     for (line_no, raw_line) in text.lines().enumerate() {
         let stripped = strip_yaml_comment(raw_line);
+        let indent = stripped.len() - stripped.trim_start_matches([' ', '\t']).len();
         let trimmed = stripped.trim();
         if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
             continue;
+        }
+        if indent == 0 {
+            flush_pending(&mut pending_hook, &mut cfg.hooks);
+            in_hooks = false;
+            current_hook_event = None;
+        }
+        if in_hooks && indent > 0 {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                let item = item.trim();
+                let event = current_hook_event.clone().unwrap_or_else(|| "pre_tool".into());
+                if let Some((hk, hv)) = item.split_once(':') {
+                    flush_pending(&mut pending_hook, &mut cfg.hooks);
+                    let mut h = LifecycleHook {
+                        name: format!("{event}-{}", cfg.hooks.len() + 1),
+                        event,
+                        command: String::new(),
+                        matcher: None,
+                        timeout_secs: default_hook_timeout(),
+                        fail_mode: default_hook_fail_mode(),
+                    };
+                    apply_hook_field(&mut h, hk.trim(), hv.trim());
+                    pending_hook = Some(h);
+                } else {
+                    flush_pending(&mut pending_hook, &mut cfg.hooks);
+                    let cmd = unquote_scalar(item);
+                    if !cmd.is_empty() {
+                        cfg.hooks.push(LifecycleHook {
+                            name: format!("{event}-{}", cfg.hooks.len() + 1),
+                            event,
+                            command: cmd,
+                            matcher: None,
+                            timeout_secs: default_hook_timeout(),
+                            fail_mode: default_hook_fail_mode(),
+                        });
+                    }
+                }
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let k = k.trim();
+                let v = v.trim();
+                if indent <= 2 {
+                    flush_pending(&mut pending_hook, &mut cfg.hooks);
+                    let ev = k.to_string();
+                    if v.is_empty() {
+                        current_hook_event = Some(ev);
+                    } else {
+                        let cmd = unquote_scalar(v);
+                        if !cmd.is_empty() {
+                            cfg.hooks.push(LifecycleHook {
+                                name: ev.clone(),
+                                event: ev,
+                                command: cmd,
+                                matcher: None,
+                                timeout_secs: default_hook_timeout(),
+                                fail_mode: default_hook_fail_mode(),
+                            });
+                        }
+                        current_hook_event = None;
+                    }
+                } else if let Some(ref mut h) = pending_hook {
+                    apply_hook_field(h, k, v);
+                }
+                continue;
+            }
         }
         if let Some(item) = trimmed.strip_prefix("- ") {
             let val = unquote_scalar(item.trim());
@@ -122,6 +240,10 @@ pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
             "preview" => cfg.preview = non_empty(unquote_scalar(val)),
             "test" => cfg.test = non_empty(unquote_scalar(val)),
             "archive" => cfg.archive = non_empty(unquote_scalar(val)),
+            "hooks" => {
+                in_hooks = true;
+                current_hook_event = None;
+            }
             "shared" => {
                 if val.is_empty() {
                     current_list = Some("shared");
@@ -141,7 +263,27 @@ pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
             }
         }
     }
+    flush_pending(&mut pending_hook, &mut cfg.hooks);
     Ok(cfg)
+}
+
+fn apply_hook_field(h: &mut LifecycleHook, key: &str, raw_val: &str) {
+    let val = unquote_scalar(raw_val);
+    match key {
+        "name" if !val.is_empty() => h.name = val,
+        "command" | "run" => h.command = val,
+        "matcher" | "match" => h.matcher = non_empty(val),
+        "timeout_secs" | "timeout" => {
+            if let Ok(n) = val.parse::<u64>() {
+                h.timeout_secs = n.clamp(1, 600);
+            }
+        }
+        "fail_mode" | "on_fail" => {
+            let lower = val.to_ascii_lowercase();
+            h.fail_mode = if lower == "warn" { "warn".into() } else { "block".into() };
+        }
+        _ => {}
+    }
 }
 
 fn non_empty(s: String) -> Option<String> {
@@ -294,9 +436,16 @@ pub fn apply_shared_and_copy(project: &Path, worktree: &Path, cfg: Option<&Proje
             if let Some(parent) = dest.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::copy(&src, &dest);
+            if !crate::git::cow_clone_file(&src, &dest) {
+                let _ = fs::copy(&src, &dest);
+            }
         } else if src.is_dir() {
-            let _ = copy_dir_recursive(&src, &dest);
+            if let Some(parent) = dest.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if !crate::git::cow_clone_dir(&src, &dest) {
+                let _ = copy_dir_recursive(&src, &dest);
+            }
         }
     }
 }
@@ -310,7 +459,10 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> std::io::Result<()> {
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst)?;
         } else if ty.is_file() {
-            fs::copy(entry.path(), dst)?;
+            let src_file = entry.path();
+            if !crate::git::cow_clone_file(&src_file, &dst) {
+                fs::copy(src_file, dst)?;
+            }
         }
     }
     Ok(())

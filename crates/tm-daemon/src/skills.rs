@@ -235,6 +235,28 @@ impl Store {
                 out.push(Skill { name, description: description.unwrap_or_default(), place, path, enabled: false, source: None, installed: None, updated: None });
             }
         }
+        // Also surface skills bundled inside `.claude-plugin` packages in the project or home.
+        for plugin in discover_claude_plugins(project) {
+            for sk in plugin.skills {
+                if out.iter().any(|s: &Skill| s.name == sk.name) {
+                    continue;
+                }
+                out.push(Skill {
+                    name: sk.name,
+                    description: if sk.description.is_empty() {
+                        format!("From plugin `{}`", plugin.name)
+                    } else {
+                        sk.description
+                    },
+                    place: if plugin.place == "project" { "project" } else { "home" },
+                    path: sk.path,
+                    enabled: false,
+                    source: None,
+                    installed: None,
+                    updated: None,
+                });
+            }
+        }
         out
     }
 
@@ -242,6 +264,196 @@ impl Store {
     pub fn enabled(&self) -> Vec<Skill> {
         self.list(Path::new("/nonexistent")).into_iter().filter(|s| s.place == "store" && s.enabled).collect()
     }
+}
+
+/// Extended `SKILL.md` front-matter metadata (`allowed-tools`, `argument-hint`, `model`, `version`).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SkillMeta {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub allowed_tools: Vec<String>,
+    pub argument_hint: Option<String>,
+    pub model: Option<String>,
+    pub version: Option<String>,
+}
+
+pub fn parse_skill_meta(text: &str) -> SkillMeta {
+    let (name, description) = front_matter(text);
+    let mut meta = SkillMeta { name, description, ..Default::default() };
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return meta;
+    }
+    for line in lines {
+        if line.trim() == "---" {
+            break;
+        }
+        let clean = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
+        if let Some(v) = line.strip_prefix("allowed-tools:") {
+            meta.allowed_tools = clean(v)
+                .trim_matches(['[', ']'])
+                .split(',')
+                .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        } else if let Some(v) = line.strip_prefix("argument-hint:") {
+            meta.argument_hint = Some(clean(v)).filter(|s| !s.is_empty());
+        } else if let Some(v) = line.strip_prefix("model:") {
+            meta.model = Some(clean(v)).filter(|s| !s.is_empty());
+        } else if let Some(v) = line.strip_prefix("version:") {
+            meta.version = Some(clean(v)).filter(|s| !s.is_empty());
+        }
+    }
+    meta
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginSkillRef {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub allowed_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginCommandRef {
+    pub name: String,
+    pub path: String,
+}
+
+/// A discovered Claude Code `.claude-plugin` bundle (manifest + skills + commands + hooks + MCP).
+#[derive(Debug, Clone, Serialize)]
+pub struct ClaudePlugin {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub author: Option<String>,
+    pub root: String,
+    pub place: &'static str,
+    pub skills: Vec<PluginSkillRef>,
+    pub commands: Vec<PluginCommandRef>,
+    pub has_hooks: bool,
+    pub mcp_servers: Vec<String>,
+}
+
+/// Discover `.claude-plugin/plugin.json` bundles in the project root, `.claude/plugins/*`,
+/// and `~/.claude/plugins/*`.
+pub fn discover_claude_plugins(project: &Path) -> Vec<ClaudePlugin> {
+    let mut candidates: Vec<(PathBuf, &'static str)> = Vec::new();
+    if project.join(".claude-plugin/plugin.json").is_file() {
+        candidates.push((project.to_path_buf(), "project"));
+    }
+    for sub in [".claude/plugins", ".agents/plugins"] {
+        let dir = project.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().join(".claude-plugin/plugin.json").is_file() {
+                    candidates.push((entry.path(), "project"));
+                }
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let dir = home.join(".claude/plugins");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().join(".claude-plugin/plugin.json").is_file() {
+                    candidates.push((entry.path(), "home"));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (root, place) in candidates {
+        let manifest_path = root.join(".claude-plugin/plugin.json");
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let folder_name = root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "plugin".into());
+        let name = manifest["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&folder_name)
+            .to_string();
+        let version = manifest["version"].as_str().unwrap_or("0.1.0").to_string();
+        let description = manifest["description"].as_str().unwrap_or("").to_string();
+        let author = manifest["author"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| manifest["author"]["name"].as_str().map(str::to_string));
+
+        let mut skills = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root.join("skills")) {
+            for entry in entries.flatten() {
+                let file = entry.path().join("SKILL.md");
+                let Ok(text) = std::fs::read_to_string(&file) else { continue };
+                let meta = parse_skill_meta(&text);
+                let sk_name = meta
+                    .name
+                    .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+                skills.push(PluginSkillRef {
+                    name: sk_name,
+                    description: meta.description.unwrap_or_default(),
+                    path: file.display().to_string(),
+                    allowed_tools: meta.allowed_tools,
+                });
+            }
+        }
+
+        let mut commands = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root.join("commands")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    let cname = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    commands.push(PluginCommandRef {
+                        name: cname,
+                        path: path.display().to_string(),
+                    });
+                }
+            }
+        }
+
+        let has_hooks = root.join("hooks/hooks.json").is_file()
+            || manifest.get("hooks").is_some_and(|v| !v.is_null());
+
+        let mut mcp_servers = Vec::new();
+        if let Ok(mcp_raw) = std::fs::read_to_string(root.join(".mcp.json"))
+            && let Ok(mcp_val) = serde_json::from_str::<serde_json::Value>(&mcp_raw)
+            && let Some(obj) = mcp_val["mcpServers"].as_object()
+        {
+            mcp_servers = obj.keys().cloned().collect();
+        }
+
+        out.push(ClaudePlugin {
+            id: format!("{place}:{name}"),
+            name,
+            version,
+            description,
+            author,
+            root: root.display().to_string(),
+            place,
+            skills,
+            commands,
+            has_hooks,
+            mcp_servers,
+        });
+    }
+    out
+}
+
+impl Store {
 
     pub fn search(&self, query: &str) -> anyhow::Result<Vec<Hit>> {
         let query = query.trim();

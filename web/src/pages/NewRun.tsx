@@ -18,6 +18,7 @@ import { Composer, messageText, type ComposerHandle, type Message } from "../com
 import { Field, Problem, useAction, useLoad } from "../ui";
 import { toast } from "../overlay";
 import { RoleDeck } from "../components/RoleDeck";
+import { DictateButton } from "../components/DictateButton";
 import { ModePicker, useRunMode } from "../components/ModePicker";
 import {
   AttachmentStrip,
@@ -396,6 +397,7 @@ export function NewRun() {
                 />
               </div>
               <div className="composer-group composer-end-actions">
+                <DictateButton composer={composer} testId="new-run-dictate-btn" />
                 <button
                   type="button"
                   className="comp-icon-btn"

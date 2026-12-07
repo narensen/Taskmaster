@@ -116,3 +116,101 @@ impl CommonsRemote for HttpCommons {
         }
     }
 }
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct OpenErrorographyLesson {
+    pub model: String,
+    pub signature: String,
+    #[serde(default)]
+    pub sample: String,
+    pub fix: String,
+    #[serde(default)]
+    pub upvotes: u64,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ErrorographySyncReport {
+    pub pulled: usize,
+    pub pushed: usize,
+    pub shared_enabled: bool,
+    pub remote: Option<String>,
+}
+
+/// Opt-in Open Errorography network sync against `base` (`/api/commons/errorography`).
+/// Pulling is read-only; pushing only runs when `share_enabled == true` and `token` is non-empty,
+/// and only pushes locally promoted (`count >= PROMOTE_AT`) redacted lessons.
+pub fn sync_open_errorography(
+    base: &str,
+    token: &str,
+    share_enabled: bool,
+    book: &mut tm_core::Book,
+) -> anyhow::Result<ErrorographySyncReport> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() || crate::settings::is_placeholder(base) {
+        return Ok(ErrorographySyncReport {
+            pulled: 0,
+            pushed: 0,
+            shared_enabled: share_enabled,
+            remote: None,
+        });
+    }
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).build();
+    let url = format!("{base}/api/commons/errorography");
+    let mut pulled = 0usize;
+    let mut req = agent.get(&url);
+    if !token.trim().is_empty() {
+        req = req.set("authorization", &format!("Bearer {}", token.trim()));
+    }
+    if let Ok(resp) = req.call()
+        && let Ok(val) = resp.into_json::<serde_json::Value>()
+        && let Some(arr) = val["lessons"].as_array()
+    {
+        for item in arr {
+            if let Ok(lesson) = serde_json::from_value::<OpenErrorographyLesson>(item.clone())
+                && !lesson.fix.trim().is_empty()
+                && book.fix_for(&lesson.model, &lesson.signature).is_none()
+            {
+                book.record(&lesson.model, &lesson.sample);
+                book.learn_fix(&lesson.model, &lesson.signature, &lesson.fix);
+                pulled += 1;
+            }
+        }
+    }
+
+    let mut pushed = 0usize;
+    if share_enabled && !token.trim().is_empty() {
+        for (model, mistakes) in &book.models {
+            for m in mistakes {
+                if m.count < tm_core::PROMOTE_AT {
+                    continue;
+                }
+                let Some(fix) = m.fix.as_deref().map(str::trim).filter(|f| !f.is_empty()) else {
+                    continue;
+                };
+                let sample = crate::policy::redact_text(&m.sample, &[]);
+                let fix_clean = crate::policy::redact_text(fix, &[]);
+                let res = agent
+                    .post(&url)
+                    .set("authorization", &format!("Bearer {}", token.trim()))
+                    .send_json(json!({
+                        "model": model,
+                        "signature": m.signature,
+                        "sample": sample,
+                        "fix": fix_clean,
+                    }));
+                if res.is_ok() {
+                    pushed += 1;
+                }
+            }
+        }
+    }
+
+    Ok(ErrorographySyncReport {
+        pulled,
+        pushed,
+        shared_enabled: share_enabled,
+        remote: Some(base.to_string()),
+    })
+}

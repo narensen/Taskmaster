@@ -912,6 +912,126 @@ export interface GitState {
   remotes: GitRemote[];
 }
 
+export interface GitStatusEntry {
+  path: string;
+  index: string;
+  worktree: string;
+}
+
+export interface GitDetailedStatus {
+  branch: string | null;
+  detached: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  merging: boolean;
+  rebasing: boolean;
+  staged: GitStatusEntry[];
+  unstaged: GitStatusEntry[];
+  untracked: string[];
+  conflicted: string[];
+}
+
+export interface GitBranchInfo {
+  name: string;
+  current: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  last_commit: string;
+  subject: string;
+}
+
+export interface GitStashEntry {
+  index: number;
+  reference: string;
+  message: string;
+}
+
+export interface RiskBadge {
+  kind: string;
+  severity: string;
+  label: string;
+  detail: string;
+}
+
+export interface ReviewFileTour {
+  path: string;
+  layer: string;
+  layer_label: string;
+  added: number;
+  removed: number;
+  risk: string;
+  impacted_files: string[];
+  affected_tests: string[];
+  entrypoints: string[];
+  impacted_units: string[];
+  risk_badges: RiskBadge[];
+}
+
+export interface ReviewLayerGroup {
+  id: string;
+  label: string;
+  order: number;
+  files: string[];
+  added: number;
+  removed: number;
+  max_risk: string;
+}
+
+export interface BlastGraphNode {
+  id: string;
+  label: string;
+  kind: "changed" | "impacted" | "test" | "entrypoint" | string;
+  layer: string;
+  risk: string;
+}
+
+export interface BlastGraphEdge {
+  from: string;
+  to: string;
+  via: string;
+}
+
+export interface ReviewTour {
+  layers: ReviewLayerGroup[];
+  files: ReviewFileTour[];
+  graph: {
+    nodes: BlastGraphNode[];
+    edges: BlastGraphEdge[];
+  };
+  taint_findings: Array<{
+    file: string;
+    sink_kind: string;
+    source_hint: string;
+    sink_hint: string;
+    sanitized: boolean;
+    evidence: string;
+  }>;
+  supply_chain: {
+    allowed: boolean;
+    added_dependencies: Array<{ ecosystem: string; name: string; version: string }>;
+    findings: Array<{ package: string; category: string; severity: string; reason: string }>;
+  };
+  summary: {
+    total_files: number;
+    total_added: number;
+    total_removed: number;
+    total_impacted_files: number;
+    max_risk: string;
+  };
+}
+
+export interface StackLayerPlan {
+  index: number;
+  name: string;
+  branch: string;
+  base: string;
+  files: string[];
+  title: string;
+  url?: string;
+}
+
 export interface GrepHit {
   path: string;
   line: number;
@@ -925,6 +1045,15 @@ export interface ProjectEntry {
   current: boolean;
 }
 
+export interface LifecycleHook {
+  name: string;
+  event: string;
+  command: string;
+  matcher?: string | null;
+  timeout_secs: number;
+  fail_mode: string;
+}
+
 export interface ProjectConfigData {
   setup?: string;
   preview?: string;
@@ -932,6 +1061,7 @@ export interface ProjectConfigData {
   shared?: string[];
   copy?: string[];
   archive?: string;
+  hooks?: LifecycleHook[];
 }
 
 export interface ProjectConfigPayload {
@@ -994,7 +1124,7 @@ export type DeviceKind = "browser" | "phone" | "desktop" | "machine" | "agent";
 
 /** One way to reach the daemon: this computer, the local network, the tailnet. */
 export interface ConnectRoute {
-  kind: "this-computer" | "local-network" | "tailscale" | "network";
+  kind: "this-computer" | "local-network" | "tailscale" | "public" | "network";
   address: string;
   /** Ends in `/`. */
   url: string;
@@ -1006,9 +1136,13 @@ export interface ConnectView {
   /** Only this computer can reach the daemon: it listens on loopback. */
   only_this_computer: boolean;
   /** Current network exposure mode. */
-  network_mode?: "local" | "lan" | "tailscale" | "all";
+  network_mode?: "local" | "lan" | "tailscale" | "public" | "all";
   /** True when a secondary listener opened from Connect can be closed without restarting. */
   can_disconnect?: boolean;
+  public_url?: string | null;
+  password_login_enabled?: boolean;
+  owner_username?: string | null;
+  active_sessions?: number;
   routes: ConnectRoute[];
   tailscale: { running: boolean; ip: string | null; dns: string | null };
   mcp_url: string;
@@ -1419,10 +1553,22 @@ export interface NodeHealth {
   error?: string | null;
 }
 
+export interface McpOAuthConfig {
+  authorization_url: string;
+  token_url: string;
+  client_id: string;
+  scopes: string[];
+}
+
 export interface UserMcpServer {
   name: string;
+  transport?: "stdio" | "http" | string;
   command: string;
   args: string[];
+  url?: string | null;
+  headers?: Record<string, string>;
+  oauth?: McpOAuthConfig | null;
+  oauth_connected?: boolean;
   env: Record<string, string>;
   secret_env_keys: string[];
   roles: string[];
@@ -2053,8 +2199,13 @@ export const api = {
       `/api/runs/${enc(id)}/diff?scope=${scope}${page ? `&page=${enc(page)}` : ""}`,
     ),
   diffStats: (id: string) => call<DiffStats>("GET", `/api/runs/${enc(id)}/diff-stats`),
+  reviewTour: (id: string) => call<ReviewTour>("GET", `/api/runs/${enc(id)}/tour`),
+  applyRunHunk: (id: string, body: { patch: string; action: "accept" | "revert"; path?: string }) =>
+    call<{ ok: boolean; action: string; target?: string; commit?: string }>("POST", `/api/runs/${enc(id)}/hunk`, body),
   draftPr: (id: string, body?: { title?: string; body?: string; draft?: boolean }) =>
     call<{ url: string }>("POST", `/api/runs/${enc(id)}/pr`, body ?? {}),
+  openStackedPrs: (id: string, body?: { draft?: boolean; dry_run?: boolean }) =>
+    call<{ ok: boolean; dry_run: boolean; layers: StackLayerPlan[] }>("POST", `/api/runs/${enc(id)}/pr/stack`, body ?? {}),
   proposeContract: (id: string, path: string, proposed_content: string) =>
     call<{ proposal: { compatible: boolean; breaking_changes?: string[]; summary?: string } }>(
       "POST",
@@ -2115,6 +2266,8 @@ export const api = {
     call<{ paths: Record<string, string | null>; project: string }>("POST", "/api/paths", { paths }),
   file: (path: string) =>
     call<{ path: string; full: string; content: string; truncated: boolean }>("GET", `/api/file?path=${enc(path)}`),
+  saveFile: (path: string, content: string) =>
+    call<{ ok: boolean; path: string; bytes: number }>("POST", "/api/file", { path, content }),
   files: () => call<{ files: string[] }>("GET", "/api/files").then((r) => r.files),
   grep: (q: string) => call<{ hits: GrepHit[]; truncated: boolean }>("GET", `/api/grep?q=${enc(q)}`),
   projects: () => call<{ projects: ProjectEntry[]; workspace: string }>("GET", "/api/projects"),
@@ -2143,6 +2296,38 @@ export const api = {
   createHostRepo: (id: string, body: { name: string; private?: boolean; push?: boolean }) =>
     call<{ clone_url: string | null; html_url: string; pushed: boolean }>("POST", `/api/hosts/${enc(id)}/repos`, body),
   git: () => call<GitState>("GET", "/api/git"),
+  gitStatus: () => call<GitDetailedStatus>("GET", "/api/git/status"),
+  gitBranches: () => call<{ branches: GitBranchInfo[] }>("GET", "/api/git/branches").then((r) => r.branches),
+  gitCheckout: (branch: string, create = false) =>
+    call<{ ok: boolean; status: GitDetailedStatus }>("POST", "/api/git/checkout", { branch, create }),
+  gitDeleteBranch: (branch: string, force = false) =>
+    call<{ ok: boolean; deleted: string }>("POST", "/api/git/branch/delete", { branch, force }),
+  gitStage: (body: { paths?: string[]; all?: boolean }) =>
+    call<{ ok: boolean; status: GitDetailedStatus }>("POST", "/api/git/stage", body),
+  gitUnstage: (body: { paths?: string[]; all?: boolean }) =>
+    call<{ ok: boolean; status: GitDetailedStatus }>("POST", "/api/git/unstage", body),
+  gitDiscard: (paths: string[]) =>
+    call<{ ok: boolean; status: GitDetailedStatus }>("POST", "/api/git/discard", { paths }),
+  gitCommit: (message: string, amend = false) =>
+    call<{ ok: boolean; commit: string; status: GitDetailedStatus }>("POST", "/api/git/commit", { message, amend }),
+  gitStashes: () => call<{ stashes: GitStashEntry[] }>("GET", "/api/git/stash").then((r) => r.stashes),
+  gitStashPush: (body?: { message?: string; include_untracked?: boolean }) =>
+    call<{ ok: boolean; output: string; stashes: GitStashEntry[]; status: GitDetailedStatus }>("POST", "/api/git/stash", body ?? {}),
+  gitStashApply: (index: number, pop = false) =>
+    call<{ ok: boolean; stashes: GitStashEntry[]; status: GitDetailedStatus }>("POST", "/api/git/stash/apply", { index, pop }),
+  gitStashDrop: (index: number) =>
+    call<{ ok: boolean; stashes: GitStashEntry[] }>("POST", "/api/git/stash/drop", { index }),
+  gitResolveConflict: (path: string, strategy: "ours" | "theirs" | "mark") =>
+    call<{ ok: boolean; status: GitDetailedStatus }>("POST", "/api/git/conflicts/resolve", { path, strategy }),
+  gitAbort: () =>
+    call<{ ok: boolean; aborted: string; status: GitDetailedStatus }>("POST", "/api/git/abort", {}),
+  gitWorkingDiff: (staged = false, path?: string) =>
+    call<{ staged: boolean; diff: string }>(
+      "GET",
+      `/api/git/diff?staged=${staged ? "1" : "0"}${path ? `&path=${enc(path)}` : ""}`,
+    ),
+  gitHunk: (patch: string, action: "stage" | "unstage" | "discard") =>
+    call<{ ok: boolean; status: GitDetailedStatus }>("POST", "/api/git/hunk", { patch, action }),
   setRemote: (body: { name: string; url: string }) => call<GitState>("POST", "/api/git/remote", body),
   pushGit: (body?: { remote?: string; branch?: string }) => call<{ remote: string; branch: string }>("POST", "/api/git/push", body ?? {}),
   cloneRepo: (body: { url: string; name?: string }) => call<{ path: string; name: string }>("POST", "/api/git/clone", body),
@@ -2170,9 +2355,27 @@ export const api = {
     call<{ environment: RemoteNode }>("POST", "/api/environments", body).then((r) => r.environment),
   removeEnvironment: (id: string) => call<{ removed: boolean }>("POST", `/api/environments/${enc(id)}/remove`, {}),
   mcpServers: () => call<{ servers: UserMcpServer[] }>("GET", "/api/mcp").then((r) => r.servers),
-  upsertMcp: (body: { name: string; command: string; args?: string[]; env?: Record<string, string>; secret_env?: Record<string, string>; roles?: string[]; enabled?: boolean; require_approval?: boolean }) =>
-    call<{ server: UserMcpServer }>("POST", "/api/mcp", body).then((r) => r.server),
+  upsertMcp: (body: {
+    name: string;
+    transport?: "stdio" | "http";
+    command?: string;
+    args?: string[];
+    url?: string;
+    headers?: Record<string, string>;
+    oauth?: McpOAuthConfig;
+    env?: Record<string, string>;
+    secret_env?: Record<string, string>;
+    roles?: string[];
+    enabled?: boolean;
+    require_approval?: boolean;
+  }) => call<{ server: UserMcpServer }>("POST", "/api/mcp", body).then((r) => r.server),
   removeMcp: (name: string) => call<{ removed: boolean }>("POST", `/api/mcp/${enc(name)}/remove`, {}),
+  probeMcp: (name: string) =>
+    call<{ server: string; tools: { name: string; description: string }[] }>("POST", `/api/mcp/${enc(name)}/probe`, {}),
+  startMcpOAuth: (name: string) =>
+    call<{ authorize_url: string; state: string; redirect_uri: string }>("POST", `/api/mcp/${enc(name)}/oauth/start`, {}),
+  disconnectMcpOAuth: (name: string) =>
+    call<{ ok: boolean; server: string }>("POST", `/api/mcp/${enc(name)}/oauth/disconnect`, {}),
   notifications: () => call<{ notifications: NotificationConfig }>("GET", "/api/notifications").then((r) => r.notifications),
   updateNotifications: (cfg: NotificationConfig) =>
     call<{ notifications: NotificationConfig }>("POST", "/api/notifications", cfg).then((r) => r.notifications),
@@ -2293,6 +2496,82 @@ export const api = {
     call<SupabasePairResult>("POST", "/api/connect/supabase/pair", body),
   revokeSupabasePhone: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/connect/supabase/phones/${enc(id)}/revoke`, {}),
+
+  // Phase 4: Direct Owner Auth, Remote Runners, Preview Portals, Shares, Session Tree, Compaction, Hooks, Plugins, Evals, Open Errorography
+  authStatus: () => call<OwnerAuthStatus>("GET", "/api/auth/status"),
+  authSetup: (body: { username: string; password: string; label?: string; kind?: string; public_url?: string }) =>
+    call<OwnerLoginGrant>("POST", "/api/auth/setup", body),
+  authLogin: (body: { username: string; password: string; label?: string; kind?: string }) =>
+    call<OwnerLoginGrant>("POST", "/api/auth/login", body),
+  authLogout: () => call<{ ok: boolean; revoked: boolean }>("POST", "/api/auth/logout", {}),
+  authChangePassword: (body: {
+    current_password: string;
+    new_password: string;
+    new_username?: string;
+    revoke_other_sessions?: boolean;
+  }) => call<{ ok: boolean; status: OwnerAuthStatus }>("POST", "/api/auth/password", body),
+  authSessions: () => call<{ sessions: OwnerSessionView[]; current_session_id?: string | null }>("GET", "/api/auth/sessions"),
+  authRevokeSession: (id: string) => call<{ ok: boolean; id: string }>("POST", `/api/auth/sessions/${enc(id)}/revoke`, {}),
+  authSetPublicUrl: (public_url: string | null) =>
+    call<{ ok: boolean; public_url: string | null }>("POST", "/api/auth/public-url", { public_url }),
+
+  sessionTree: (id: string) => call<SessionTreePayload>("GET", `/api/runs/${enc(id)}/tree`),
+  compactRun: (id: string, body?: { keep_recent?: number; max_summary_chars?: number }) =>
+    call<{ compaction: CompactionSnapshot }>("POST", `/api/runs/${enc(id)}/compact`, body ?? {}),
+  handoffRun: (id: string, body: { roles?: Record<string, string>; models?: Record<string, string | null>; force_live?: boolean }) =>
+    call<{ roles: Record<string, string>; models: Record<string, string | null>; handoff: Record<string, unknown> | null }>(
+      "POST",
+      `/api/runs/${enc(id)}/handoff`,
+      body,
+    ),
+
+  createPreviewPortal: (id: string, body?: { label?: string; ttl_secs?: number }) =>
+    call<{ portal: PreviewPortalView; token: string; path: string; url: string }>(
+      "POST",
+      `/api/runs/${enc(id)}/preview/portal`,
+      body ?? {},
+    ),
+  listPreviewPortals: (id: string) =>
+    call<{ portals: PreviewPortalView[] }>("GET", `/api/runs/${enc(id)}/preview/portals`).then((r) => r.portals),
+  revokePreviewPortal: (runId: string, portalId: string) =>
+    call<{ ok: boolean }>("POST", `/api/runs/${enc(runId)}/preview/portals/${enc(portalId)}/revoke`, {}),
+
+  createShareLink: (id: string, body?: { title?: string; ttl_secs?: number }) =>
+    call<{ share: ShareMeta; path: string; url: string }>("POST", `/api/runs/${enc(id)}/share`, body ?? {}),
+  listShares: () => call<{ shares: ShareMeta[] }>("GET", "/api/shares").then((r) => r.shares),
+  revokeShare: (id: string) => call<{ ok: boolean }>("POST", `/api/shares/${enc(id)}/revoke`, {}),
+  readPublicShare: (id: string, sig: string) =>
+    call<{ meta: ShareMeta; bundle: Record<string, unknown> }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`),
+
+  enrollRunner: (body?: { label?: string; labels?: string[]; max_parallel?: number; ttl_secs?: number }) =>
+    call<{ enrollment: { id: string; token: string; expires_at: string }; hub_url: string; join_command: string }>(
+      "POST",
+      "/api/runners/enroll",
+      body ?? {},
+    ),
+  enrolledRunners: () =>
+    call<{ runners: EnrolledRunnerView[]; jobs: RemoteRunnerJob[] }>("GET", "/api/runners/enrolled"),
+  revokeEnrolledRunner: (id: string) =>
+    call<{ ok: boolean }>("POST", `/api/runners/enrolled/${enc(id)}/revoke`, {}),
+  dispatchRunnerJob: (id: string, body: { prompt: string; kind?: string; run_id?: string }) =>
+    call<{ job: RemoteRunnerJob }>("POST", `/api/runners/${enc(id)}/dispatch`, body),
+
+  hooks: () => call<{ exists: boolean; trusted: boolean; hash: string | null; hooks: LifecycleHook[] }>("GET", "/api/hooks"),
+  testHooks: (body: { event: string; tool?: string; target?: string }) =>
+    call<{ blocked: boolean; outcomes: HookOutcome[] }>("POST", "/api/hooks/test", body),
+  plugins: () => call<{ plugins: ClaudePluginView[] }>("GET", "/api/plugins").then((r) => r.plugins),
+  importPlugin: (plugin_name: string) =>
+    call<{ plugin: string; imported_skills: string[] }>("POST", "/api/plugins/import", { plugin_name }),
+
+  evalRuns: () => call<{ runs: EvalRunSummary[] }>("GET", "/api/eval/runs").then((r) => r.runs),
+  runEvalSuite: (body?: { suite_dir?: string; format?: string; command?: string; limit?: number }) =>
+    call<{ run: EvalRunSummary }>("POST", "/api/eval/run", body ?? {}).then((r) => r.run),
+  syncErrorography: (body?: { remote?: string; share_errorography?: boolean }) =>
+    call<{ sync: { pulled: number; pushed: number; shared_enabled: boolean; remote: string | null } }>(
+      "POST",
+      "/api/errorography/sync",
+      body ?? {},
+    ),
 };
 
 export interface RsiDraft {
@@ -2725,4 +3004,159 @@ export interface BotUpsertPayload {
   voice?: string;
   auto_speak?: boolean;
   starters?: string[];
+}
+
+export interface OwnerSessionView {
+  id: string;
+  username: string;
+  label: string;
+  kind: string;
+  created_at: string;
+  expires_at: string;
+  last_seen_at?: string | null;
+  active: boolean;
+}
+
+export interface OwnerAuthStatus {
+  configured: boolean;
+  password_login_enabled: boolean;
+  username_hint: string | null;
+  public_url: string | null;
+  active_sessions: number;
+  authenticated: boolean;
+  can_setup: boolean;
+  session?: { id: string; username: string; via_cookie: boolean; csrf_token: string } | null;
+}
+
+export interface OwnerLoginGrant {
+  token: string;
+  csrf_token: string;
+  username: string;
+  session: OwnerSessionView;
+  public_url?: string | null;
+}
+
+export interface SessionTreeNode {
+  id: string;
+  parent_id?: string | null;
+  root_id: string;
+  fork_turn?: number | null;
+  fork_checkpoint?: string | null;
+  label: string;
+  harness: string;
+  model?: string | null;
+  phase: string;
+  created_at: string;
+  compactions: number;
+  has_handoff: boolean;
+}
+
+export interface CompactionSnapshot {
+  id: string;
+  turn_index: number;
+  tokens_before: number;
+  tokens_after: number;
+  saved_tokens: number;
+  summary: string;
+  preserved_facts: string[];
+  dropped_entries: number;
+  created_at: string;
+}
+
+export interface SessionTreePayload {
+  tree: {
+    root_id: string;
+    focus_id: string;
+    nodes: SessionTreeNode[];
+    ancestors: string[];
+    children: Record<string, string[]>;
+  };
+  handoff: Record<string, unknown> | null;
+  compactions: CompactionSnapshot[];
+}
+
+export interface PreviewPortalView {
+  id: string;
+  run_id: string;
+  label: string;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface ShareMeta {
+  id: string;
+  run_id: string;
+  title: string;
+  created_at: string;
+  expires_at: string;
+  signature: string;
+}
+
+export interface EnrolledRunnerView {
+  id: string;
+  name: string;
+  labels: string[];
+  max_parallel: number;
+  os: string;
+  arch: string;
+  cpus: number;
+  harnesses: string[];
+  public_url?: string | null;
+  enabled: boolean;
+  online: boolean;
+  active_jobs: number;
+  load_avg: number;
+  last_seen_at: string;
+}
+
+export interface RemoteRunnerJob {
+  id: string;
+  runner_id: string;
+  run_id?: string | null;
+  kind: string;
+  prompt: string;
+  status: string;
+  created_at: string;
+  finished_at?: string | null;
+  exit_code?: number | null;
+  output?: string | null;
+  error?: string | null;
+}
+
+export interface HookOutcome {
+  name: string;
+  event: string;
+  command: string;
+  ok: boolean;
+  blocked: boolean;
+  fail_mode: string;
+  exit_code?: number | null;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+}
+
+export interface ClaudePluginView {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  author?: string | null;
+  root: string;
+  place: string;
+  skills: { name: string; description: string; path: string; allowed_tools: string[] }[];
+  commands: { name: string; path: string }[];
+  has_hooks: boolean;
+  mcp_servers: string[];
+}
+
+export interface EvalRunSummary {
+  id: string;
+  format: string;
+  suite_path: string;
+  total: number;
+  passed: number;
+  pass_rate: number;
+  total_seconds: number;
+  created_at: string;
 }

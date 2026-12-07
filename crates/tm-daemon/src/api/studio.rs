@@ -446,8 +446,8 @@ pub(crate) async fn fork_run(
         req.prompt = Some(prompt);
         req.plan = None;
     } else if req.prompt.is_none() && req.plan.is_none() {
-        if let Some(plan) = source_run.plan {
-            req.plan = Some(plan);
+        if let Some(ref plan) = source_run.plan {
+            req.plan = Some(plan.clone());
         } else {
             return Err(fail(StatusCode::BAD_REQUEST, "source run has neither a prompt nor a plan to fork"));
         }
@@ -466,6 +466,67 @@ pub(crate) async fn fork_run(
     let effective_yes = body.yes.unwrap_or(req.mode == crate::RunMode::Agent && !custom_plan);
     let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
     app.records().save_request(&new_id, &req)?;
+
+    // Persist branching session tree lineage & carry a lossless handoff packet from parent -> child.
+    let project = app.project();
+    let parent_lineage = read_lineage(&project, &id);
+    let root_id = parent_lineage
+        .as_ref()
+        .map(|l| l.root_run_id.clone())
+        .unwrap_or_else(|| id.clone());
+    let lineage = SessionLineage {
+        parent_run_id: Some(id.clone()),
+        root_run_id: root_id.clone(),
+        fork_turn: body.from_turn,
+        fork_checkpoint: base_sha.clone(),
+        label: body
+            .note
+            .as_deref()
+            .map(|n| n.lines().next().unwrap_or("").chars().take(60).collect())
+            .filter(|s: &String| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Fork of {id}")),
+        created_at: rfc3339_now(),
+    };
+    let _ = write_lineage(&project, &new_id, &lineage);
+
+    // Build a lossless handoff packet from parent run state so the forked branch inherits full context.
+    let parent_events = app.records().events(&id).unwrap_or_default();
+    let parent_status = app.records().status(&id).ok().flatten().unwrap_or_default();
+    let parent_meta = app.records().meta(&id).ok().flatten();
+    let parent_diff_stat = crate::handoff::diff_stat(
+        &project,
+        &parent_status,
+        parent_meta.as_ref().and_then(|m| m.base.as_deref()),
+        parent_meta.as_ref().and_then(|m| m.branch.as_deref()),
+    );
+    let (ptotal, _) = app.live().read(&id, usize::MAX);
+    let (_, ptail) = app.live().read(&id, ptotal.saturating_sub(200));
+    let from_map = BTreeMap::from([("parent".to_string(), id.clone())]);
+    let to_map = BTreeMap::from([("fork".to_string(), format!("{} ({})", new_id, req.roles.master))]);
+    let (handoff_text, packet) = crate::handoff::compile_packet(
+        &crate::handoff::Facts {
+            plan: req.plan.as_ref(),
+            run: &source_run,
+            events: &parent_events,
+            diff_stat: parent_diff_stat,
+            error: parent_status["error"].as_str(),
+            said: crate::suggest::last_words(&ptail, 6),
+        },
+        &from_map,
+        &to_map,
+    );
+    let _ = app.records().save_handoff(
+        &new_id,
+        &crate::handoff::Handoff {
+            from: from_map,
+            to: to_map,
+            text: handoff_text,
+            at: rfc3339_now(),
+            used: false,
+            packet: Some(packet),
+        },
+    );
+
     if let Some(note) = body.note.filter(|n| !n.trim().is_empty()) {
         let context_prefix = match (&base_sha, body.from_turn) {
             (Some(sha), Some(turn)) => format!("[Forked from run `{id}` turn {turn} at `{}`]\n\n", &sha[..sha.len().min(7)]),
@@ -475,22 +536,18 @@ pub(crate) async fn fork_run(
         let _ = app.live().add_note(&new_id, "master", &format!("{context_prefix}{note}"));
     }
     app.start(&new_id, req, decision)?;
-    accepted(json!({ "id": new_id, "forked_from": id, "base_ref": base_sha }))
+    accepted(json!({ "id": new_id, "forked_from": id, "root_id": root_id, "base_ref": base_sha }))
 }
 
-/// `GET /api/runs/{id}/bundle` — secret-redacted portable `.tmrun.json` Flight Recorder bundle.
-pub(super) async fn bundle(
-    State(app): State<Arc<App>>,
-    UrlPath(id): UrlPath<String>,
-) -> Reply {
-    let run = app.known(&id)?;
+pub(super) fn build_redacted_bundle(app: &App, id: &str) -> Result<Value, super::ApiError> {
+    let run = app.known(id)?;
     let records = app.records();
-    let view = app.view(&id, &run)?;
-    let events = records.events(&id)?;
-    let ledger = records.ledger(&id)?;
-    let changes = records.changes(&id)?;
-    let transcript = records.transcript(&id)?;
-    let checkpoints = collect_checkpoints(&app, &id);
+    let view = app.view(id, &run)?;
+    let events = records.events(id)?;
+    let ledger = records.ledger(id)?;
+    let changes = records.changes(id)?;
+    let transcript = records.transcript(id)?;
+    let checkpoints = collect_checkpoints(app, id);
 
     // Compute cache economics & per-role breakdown.
     let spent = totals(&ledger);
@@ -548,5 +605,325 @@ pub(super) async fn bundle(
 
     let policy = Policy::load(&app.project());
     redact_json(&mut raw, &policy.redact_patterns);
-    ok(raw)
+    Ok(raw)
+}
+
+/// `GET /api/runs/{id}/bundle` — secret-redacted portable `.tmrun.json` Flight Recorder bundle.
+pub(super) async fn bundle(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    ok(build_redacted_bundle(&app, &id)?)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct CreateShareBody {
+    title: Option<String>,
+    ttl_secs: Option<u64>,
+}
+
+/// `POST /api/runs/{id}/share` — create a signed, read-only, secret-redacted trajectory link (`tm share`).
+pub(super) async fn create_share_link(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<CreateShareBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let bundle = build_redacted_bundle(&app, &id)?;
+    let meta = crate::share::create_share(
+        &app.project(),
+        &app.owner_auth,
+        &id,
+        body.title.as_deref(),
+        bundle,
+        body.ttl_secs,
+    )
+    .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    let path = format!("/share/{}?sig={}", meta.id, meta.signature);
+    let base = app
+        .owner_auth
+        .public_url()
+        .unwrap_or_else(|| format!("http://{}", app.addr));
+    let url = format!("{}{}", base.trim_end_matches('/'), path);
+    ok(json!({ "share": meta, "path": path, "url": url }))
+}
+
+/// `GET /api/shares` — list active trajectory shares.
+pub(super) async fn list_shares(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "shares": crate::share::list_shares(&app.project()) }))
+}
+
+/// `POST /api/shares/{id}/revoke` — revoke a trajectory share link.
+pub(super) async fn revoke_share(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let revoked = crate::share::revoke_share(&app.project(), &id)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    if !revoked {
+        return Err(fail(StatusCode::NOT_FOUND, format!("no active share `{id}`")));
+    }
+    ok(json!({ "ok": true, "id": id }))
+}
+
+/// Public `GET /api/share/{id}?sig=...` — verify HMAC signature & return read-only redacted trajectory.
+pub(super) async fn read_public_share(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Reply {
+    let Some(sig) = query.get("sig").map(String::as_str).filter(|s| !s.is_empty()) else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "share signature `sig` is required"));
+    };
+    let Some(snap) = crate::share::read_verified_share(&app.project(), &app.owner_auth, &id, sig) else {
+        return Err(fail(StatusCode::NOT_FOUND, "share link is invalid, expired, or revoked"));
+    };
+    ok(json!({ "meta": snap.meta, "bundle": snap.bundle }))
+}
+
+// ---------- Branching Session Tree & Smart Context Compaction ----------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SessionLineage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_run_id: Option<String>,
+    root_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_turn: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fork_checkpoint: Option<String>,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+fn lineage_path(project: &std::path::Path, run_id: &str) -> std::path::PathBuf {
+    project.join(".taskmaster/runs").join(run_id).join("lineage.json")
+}
+
+fn read_lineage(project: &std::path::Path, run_id: &str) -> Option<SessionLineage> {
+    let text = std::fs::read_to_string(lineage_path(project, run_id)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_lineage(project: &std::path::Path, run_id: &str, lineage: &SessionLineage) -> anyhow::Result<()> {
+    let path = lineage_path(project, run_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(lineage)?)?;
+    Ok(())
+}
+
+fn compactions_path(project: &std::path::Path, run_id: &str) -> std::path::PathBuf {
+    project.join(".taskmaster/runs").join(run_id).join("compactions.jsonl")
+}
+
+pub(crate) fn read_compactions(project: &std::path::Path, run_id: &str) -> Vec<tm_core::CompactionSnapshot> {
+    let Ok(text) = std::fs::read_to_string(compactions_path(project, run_id)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<tm_core::CompactionSnapshot>(line).ok())
+        .collect()
+}
+
+fn append_compaction(
+    project: &std::path::Path,
+    run_id: &str,
+    snap: &tm_core::CompactionSnapshot,
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let path = compactions_path(project, run_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{}", serde_json::to_string(snap)?)?;
+    Ok(())
+}
+
+/// `GET /api/runs/{id}/tree` — full branching session tree (root, ancestors, siblings, forks).
+pub(super) async fn session_tree(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    app.known(&id)?;
+    let project = app.project();
+    let records = app.records();
+    let all_ids = records.run_ids().unwrap_or_else(|_| vec![id.clone()]);
+    let mut nodes = Vec::new();
+
+    for rid in all_ids {
+        let lineage = read_lineage(&project, &rid);
+        let req = records.request(&rid).ok().flatten();
+        let status = records.status(&rid).ok().flatten().unwrap_or_default();
+        let compactions = read_compactions(&project, &rid).len();
+        let has_handoff = records.handoff(&rid).ok().flatten().is_some();
+        let phase = status["phase"].as_str().unwrap_or("unknown").to_string();
+        let created_at = lineage
+            .as_ref()
+            .map(|l| l.created_at.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| status["updated_at"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let label = lineage
+            .as_ref()
+            .map(|l| l.label.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                req.as_ref()
+                    .and_then(|r| r.prompt.as_deref())
+                    .map(|p| p.lines().next().unwrap_or("").chars().take(60).collect())
+            })
+            .unwrap_or_else(|| rid.clone());
+        let harness = req
+            .as_ref()
+            .map(|r| r.roles.master.clone())
+            .unwrap_or_default();
+        let model = req.as_ref().and_then(|r| r.models.master.clone());
+
+        nodes.push(tm_core::SessionNode {
+            id: rid.clone(),
+            parent_id: lineage.as_ref().and_then(|l| l.parent_run_id.clone()),
+            root_id: lineage
+                .as_ref()
+                .map(|l| l.root_run_id.clone())
+                .unwrap_or(rid),
+            fork_turn: lineage.as_ref().and_then(|l| l.fork_turn),
+            fork_checkpoint: lineage.as_ref().and_then(|l| l.fork_checkpoint.clone()),
+            label,
+            harness,
+            model,
+            phase,
+            created_at,
+            compactions,
+            has_handoff,
+        });
+    }
+
+    let tree = tm_core::SessionTree::build(nodes, &id);
+    let pending_handoff = crate::handoff::peek(&records, &id);
+    let compactions = read_compactions(&project, &id);
+    ok(json!({
+        "tree": tree,
+        "handoff": pending_handoff,
+        "compactions": compactions,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct CompactRunBody {
+    keep_recent: Option<usize>,
+    max_summary_chars: Option<usize>,
+}
+
+/// `POST /api/runs/{id}/compact` — smart context compaction producing a structured snapshot + brief.
+pub(super) async fn compact_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<CompactRunBody>>,
+) -> Reply {
+    app.known(&id)?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let keep_recent = body.keep_recent.unwrap_or(6).clamp(1, 30);
+    let max_chars = body.max_summary_chars.unwrap_or(4000).clamp(500, 12_000);
+    let project = app.project();
+    let records = app.records();
+    let (_, raw_entries) = app.live().read(&id, 0);
+    let lines: Vec<String> = raw_entries
+        .iter()
+        .filter_map(|v| {
+            let text = v["text"].as_str().or_else(|| v["message"].as_str())?;
+            let kind = v["kind"].as_str().unwrap_or("msg");
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(format!("[{kind}] {trimmed}"))
+            }
+        })
+        .collect();
+
+    let before_text = lines.join("\n");
+    let tokens_before = tm_core::estimate_tokens(&before_text);
+    let (summary, facts, dropped) = if lines.len() > keep_recent {
+        tm_core::compact_transcript_entries(&lines, keep_recent, max_chars)
+    } else {
+        (
+            format!("Context is already compact ({} entries, ~{} tokens).", lines.len(), tokens_before),
+            lines.iter().take(4).cloned().collect(),
+            0,
+        )
+    };
+    let tail_text = lines
+        .iter()
+        .rev()
+        .take(keep_recent)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokens_after = tm_core::estimate_tokens(&summary) + tm_core::estimate_tokens(&tail_text);
+    let saved_tokens = tokens_before.saturating_sub(tokens_after);
+    let existing = read_compactions(&project, &id);
+    let snap = tm_core::CompactionSnapshot {
+        id: format!("cmp_{}", crate::secret::random_hex(5).unwrap_or_else(|_| "0".into())),
+        turn_index: existing.len() + 1,
+        tokens_before,
+        tokens_after,
+        saved_tokens,
+        summary: summary.clone(),
+        preserved_facts: facts,
+        dropped_entries: dropped,
+        created_at: rfc3339_now(),
+    };
+    append_compaction(&project, &id, &snap)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+
+    // Queue compacted brief as next-turn context handoff if none is pending.
+    if records.handoff(&id).ok().flatten().is_none_or(|h| h.used) {
+        let mut from = BTreeMap::new();
+        let mut to = BTreeMap::new();
+        from.insert("context".into(), format!("~{tokens_before} tokens"));
+        to.insert("context".into(), format!("~{tokens_after} tokens"));
+        let _ = records.save_handoff(
+            &id,
+            &crate::handoff::Handoff {
+                from,
+                to,
+                text: summary,
+                at: rfc3339_now(),
+                used: false,
+                packet: None,
+            },
+        );
+    }
+
+    app.live().push(
+        &id,
+        &json!({ "id": "runtime", "role": "runtime" }),
+        "compaction",
+        json!({
+            "text": format!(
+                "compacted {} entries (~{} → ~{} tokens, saved ~{})",
+                snap.dropped_entries, snap.tokens_before, snap.tokens_after, snap.saved_tokens
+            ),
+            "ok": true,
+            "compaction": snap,
+        }),
+    );
+    app.live().notify_events(&id);
+    ok(json!({ "compaction": snap }))
+}
+
+/// `GET /api/runs/{id}/compactions` — list recorded context compaction snapshots.
+pub(super) async fn list_compactions(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    app.known(&id)?;
+    ok(json!({ "compactions": read_compactions(&app.project(), &id) }))
 }

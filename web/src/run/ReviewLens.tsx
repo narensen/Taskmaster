@@ -5,21 +5,38 @@
 
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Eye,
   FileDiff,
   GitFork,
   GitPullRequest,
+  Layers,
   MessageSquarePlus,
+  Network,
+  Pencil,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Send,
   ShieldCheck,
   X,
 } from "lucide-react";
-import { api, type DiffStats, type PreviewCapture, type PreviewView, type PrStatusReport, type PrSyncReport, type ReviewJob, type RunDetail } from "../api";
+import {
+  api,
+  type DiffStats,
+  type PreviewCapture,
+  type PreviewView,
+  type PrStatusReport,
+  type PrSyncReport,
+  type ReviewFileTour,
+  type ReviewJob,
+  type ReviewTour,
+  type RunDetail,
+  type StackLayerPlan,
+} from "../api";
 import { toast } from "../overlay";
 import { ExternalLink } from "../paths";
 import { setPrefs, usePrefs } from "../prefs";
@@ -68,6 +85,18 @@ export function ReviewLens({
   const [find, setFind] = useState("");
   const [showAllFiles, setShowAllFiles] = useState<Set<string>>(() => new Set());
   const [showPreview, setShowPreview] = useState(false);
+
+  // ReviewLens 2.0: Change-Stack Tour, Blast-Radius Graph, Hunk Accept/Revert, Inline Editor, Stacked PRs
+  const [tour, setTour] = useState<ReviewTour | null>(null);
+  const [activeLayer, setActiveLayer] = useState<string>("all");
+  const [showBlastGraph, setShowBlastGraph] = useState(false);
+  const [diffNonce, setDiffNonce] = useState(0);
+  const [acceptedHunks, setAcceptedHunks] = useState<Set<string>>(() => new Set());
+  const [editingFile, setEditingFile] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState("");
+  const [editLoading, setEditLoading] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
+  const [stackPreview, setStackPreview] = useState<StackLayerPlan[] | null>(null);
 
   // Inline comment composer anchored to a clicked diff line (O3 batched drafts)
   const [commentAt, setCommentAt] = useState<{ file: string; line: number } | null>(null);
@@ -134,16 +163,51 @@ export function ReviewLens({
     return () => {
       alive = false;
     };
-  }, [id, scope, detail.phase, detail.pages.length]);
+  }, [id, scope, detail.phase, detail.pages.length, diffNonce]);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .reviewTour(id)
+      .then((res) => {
+        if (alive) setTour(res);
+      })
+      .catch(() => {
+        if (alive) setTour(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [id, detail.phase, detail.pages.length, diffNonce]);
 
   const files = useMemo(() => parseDiff(rawDiff), [rawDiff]);
+  const tourByPath = useMemo(() => {
+    const map = new Map<string, ReviewFileTour>();
+    for (const f of tour?.files ?? []) map.set(f.path, f);
+    return map;
+  }, [tour]);
+  const tourOrderByPath = useMemo(() => {
+    const map = new Map<string, number>();
+    (tour?.files ?? []).forEach((f, idx) => map.set(f.path, idx));
+    return map;
+  }, [tour]);
   const filteredFiles = useMemo(() => {
     const q = find.trim().toLowerCase();
-    if (!q) return files;
-    return files.filter(
-      (f) => f.path.toLowerCase().includes(q) || f.lines.some((l) => l.text.toLowerCase().includes(q)),
-    );
-  }, [files, find]);
+    const list = files.filter((f) => {
+      if (activeLayer !== "all") {
+        const tf = tourByPath.get(f.path);
+        if (tf && tf.layer !== activeLayer) return false;
+      }
+      if (!q) return true;
+      return f.path.toLowerCase().includes(q) || f.lines.some((l) => l.text.toLowerCase().includes(q));
+    });
+    if (tourOrderByPath.size > 0) {
+      return [...list].sort(
+        (a, b) => (tourOrderByPath.get(a.path) ?? 9999) - (tourOrderByPath.get(b.path) ?? 9999),
+      );
+    }
+    return list;
+  }, [files, find, activeLayer, tourByPath, tourOrderByPath]);
 
   const ownerForFile = (filePath: string): string => {
     if (scope !== "run") return `page:${scope}`;
@@ -261,6 +325,81 @@ export function ReviewLens({
     }
   };
 
+  const previewOrPushStack = async (dryRun: boolean) => {
+    setBusyAction(dryRun ? "stack-preview" : "stack-push");
+    try {
+      const res = await api.openStackedPrs(id, { draft: true, dry_run: dryRun });
+      setStackPreview(res.layers);
+      if (!dryRun) {
+        const urls = res.layers.map((l) => l.url).filter(Boolean);
+        toast("Stacked PRs opened", `${urls.length} PR(s) created in sequence`, 3500);
+        if (urls[0]) setPrUrl(urls[0]);
+      }
+    } catch (err) {
+      toast("Stacked PRs failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const startInlineEdit = async (filePath: string) => {
+    setEditingFile(filePath);
+    setEditLoading(true);
+    try {
+      const res = await api.file(filePath);
+      setEditDraft(res.content);
+    } catch (err) {
+      toast("Could not open file for editing", err instanceof Error ? err.message : String(err));
+      setEditingFile(null);
+    } finally {
+      setEditLoading(false);
+    }
+  };
+
+  const saveInlineEdit = async () => {
+    if (!editingFile) return;
+    setEditSaving(true);
+    try {
+      await api.saveFile(editingFile, editDraft);
+      toast("File saved", editingFile, 2200);
+      setEditingFile(null);
+      setDiffNonce((n) => n + 1);
+      onReload();
+    } catch (err) {
+      toast("Could not save file", err instanceof Error ? err.message : String(err));
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
+  const handleHunkAction = async (
+    filePath: string,
+    hunkKey: string,
+    patch: string,
+    action: "accept" | "revert",
+  ) => {
+    if (action === "accept") {
+      setAcceptedHunks((prev) => {
+        const next = new Set(prev);
+        if (next.has(hunkKey)) next.delete(hunkKey);
+        else next.add(hunkKey);
+        return next;
+      });
+      return;
+    }
+    setBusyAction(`hunk:${hunkKey}`);
+    try {
+      await api.applyRunHunk(id, { patch, action: "revert", path: filePath });
+      toast("Hunk reverted", filePath, 2500);
+      setDiffNonce((n) => n + 1);
+      onReload();
+    } catch (err) {
+      toast("Could not revert hunk", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const totalStat = diffStats?.total;
   const viewedCount = files.filter((f) => isFileViewed(f.path, f.hash)).length;
 
@@ -308,6 +447,16 @@ export function ReviewLens({
             </button>
           )}
           <DiffStyleToggle value={prefs.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
+          {tour && (
+            <button
+              type="button"
+              className={`ghost small ${showBlastGraph ? "on" : ""}`}
+              data-testid="toggle-blast-graph"
+              onClick={() => setShowBlastGraph((v) => !v)}
+            >
+              <Network size={13} aria-hidden /> Blast ({tour.summary.total_impacted_files})
+            </button>
+          )}
           <button
             type="button"
             className={`ghost small ${showPreview ? "on" : ""}`}
@@ -329,6 +478,17 @@ export function ReviewLens({
           {detail.merged && !detail.undone && !detail.active && (
             <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void undoMerge()}>
               <RotateCcw size={13} aria-hidden /> Undo Merge
+            </button>
+          )}
+          {detail.phase === "done" && detail.branch && (
+            <button
+              type="button"
+              className="ghost small"
+              data-testid="stack-prs-btn"
+              disabled={busyAction !== null}
+              onClick={() => void previewOrPushStack(true)}
+            >
+              <Layers size={13} aria-hidden /> Stack PRs
             </button>
           )}
           {detail.phase === "done" && ghReady && detail.branch && !prUrl && (
@@ -383,9 +543,135 @@ export function ReviewLens({
         </div>
       )}
 
+      {stackPreview && (
+        <div className="review-banner review-stack-banner" data-testid="stack-prs-banner">
+          <Layers size={14} aria-hidden />
+          <div className="review-stack-list">
+            <strong>Stacked PR Plan ({stackPreview.length} layer{stackPreview.length === 1 ? "" : "s"}):</strong>
+            {stackPreview.map((layer) => (
+              <span key={layer.branch} className="mono small">
+                [{layer.index}] {layer.base} → {layer.branch} ({layer.files.length} file{layer.files.length === 1 ? "" : "s"})
+                {layer.url ? (
+                  <>
+                    {" "}
+                    <ExternalLink href={layer.url}>Open PR</ExternalLink>
+                  </>
+                ) : null}
+              </span>
+            ))}
+          </div>
+          <span className="grow" />
+          {ghReady && !stackPreview.some((l) => l.url) && (
+            <button
+              type="button"
+              className="primary small"
+              disabled={busyAction !== null}
+              onClick={() => void previewOrPushStack(false)}
+            >
+              {busyAction === "stack-push" ? "Pushing…" : "Push & Open Stack"}
+            </button>
+          )}
+          <button type="button" className="icon" onClick={() => setStackPreview(null)} aria-label="Dismiss stack plan">
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {showBlastGraph && tour && (
+        <section className="review-blast-panel" data-testid="blast-radius-panel">
+          <div className="row between gap">
+            <div className="row gap">
+              <Network size={14} aria-hidden />
+              <strong>.flow Blast-Radius & Risk Graph</strong>
+              <span className="review-risk-pill" data-risk={tour.summary.max_risk}>
+                risk: {tour.summary.max_risk}
+              </span>
+              <span className="muted small">
+                {tour.summary.total_files} changed → {tour.summary.total_impacted_files} impacted file(s)
+              </span>
+              {tour.taint_findings.length > 0 && (
+                <span className="review-risk-pill" data-risk="high">
+                  <AlertTriangle size={11} aria-hidden /> {tour.taint_findings.length} taint
+                </span>
+              )}
+              {!tour.supply_chain.allowed && (
+                <span className="review-risk-pill" data-risk="critical">
+                  Supply-chain flag ({tour.supply_chain.findings.length})
+                </span>
+              )}
+            </div>
+            <button type="button" className="icon" onClick={() => setShowBlastGraph(false)} aria-label="Close blast graph">
+              <X size={13} />
+            </button>
+          </div>
+          <div className="review-blast-grid">
+            <div className="review-blast-col">
+              <div className="review-rail-title">Changed ({tour.files.length})</div>
+              {tour.files.slice(0, 12).map((f) => {
+                const match = files.find((df) => df.path === f.path);
+                return (
+                  <a
+                    key={f.path}
+                    href={match ? `#rev-file-${match.hash}` : undefined}
+                    className="review-blast-node is-changed"
+                  >
+                    <span className="mono clip">{f.path}</span>
+                    <span className="review-risk-pill" data-risk={f.risk}>
+                      {f.layer_label}
+                    </span>
+                  </a>
+                );
+              })}
+            </div>
+            <div className="review-blast-col">
+              <div className="review-rail-title">Reverse-Dependency Edges ({tour.graph.edges.length})</div>
+              {tour.graph.edges.length === 0 ? (
+                <div className="muted small">No downstream reverse-dependency edges recorded in `.flow`.</div>
+              ) : (
+                tour.graph.edges.slice(0, 14).map((edge, idx) => (
+                  <div key={idx} className="review-blast-edge mono small">
+                    <span className="clip">{edge.from.split("/").pop()}</span>
+                    <span className="muted">──{edge.via}──▶</span>
+                    <span className="clip">{edge.to}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
       <div className={`review-body ${showPreview ? "with-preview" : ""}`}>
-        {/* Left Unit & File Rail */}
+        {/* Left Change-Stack Tour, Unit & File Rail */}
         <aside className="review-rail" aria-label="Diff scopes">
+          {tour && tour.layers.length > 0 && (
+            <div className="review-tour-block" data-testid="review-tour-layers">
+              <div className="review-rail-title">Change-Stack Tour</div>
+              <button
+                type="button"
+                className={`review-scope-btn ${activeLayer === "all" ? "on" : ""}`}
+                onClick={() => setActiveLayer("all")}
+              >
+                <span>All layers</span>
+                <span className="mono small">{tour.summary.total_files}</span>
+              </button>
+              {tour.layers.map((layer) => (
+                <button
+                  key={layer.id}
+                  type="button"
+                  className={`review-scope-btn ${activeLayer === layer.id ? "on" : ""}`}
+                  onClick={() => setActiveLayer(layer.id)}
+                >
+                  <span className="row gap clip">
+                    <span className="review-layer-step">{layer.order + 1}</span>
+                    <span className="clip">{layer.label}</span>
+                  </span>
+                  <span className="mono small muted">{layer.files.length}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="review-rail-title">Units</div>
           <button
             type="button"
@@ -449,27 +735,90 @@ export function ReviewLens({
             const isViewed = isFileViewed(file.path, file.hash);
             const showAll = showAllFiles.has(file.path);
             const shownLines = showAll ? file.lines : file.lines.slice(0, 400);
+            const fileTour = tourByPath.get(file.path);
+            const isEditing = editingFile === file.path;
             return (
               <article key={file.path} id={`rev-file-${file.hash}`} className={`review-file-card ${isViewed ? "is-viewed" : ""}`}>
                 <header className="review-file-head">
-                  <div className="row gap clip">
+                  <div className="row gap clip review-file-meta">
+                    {fileTour && (
+                      <span className="review-layer-tag">{fileTour.layer_label}</span>
+                    )}
                     <code className="mono">{file.path}</code>
                     <span className="mono small diff-add">+{file.added}</span>
                     {file.removed > 0 && <span className="mono small diff-del">-{file.removed}</span>}
+                    {fileTour?.risk_badges.map((badge, bIdx) => (
+                      <span
+                        key={bIdx}
+                        className="review-risk-pill"
+                        data-risk={badge.severity}
+                        title={badge.detail}
+                      >
+                        {badge.label}
+                      </span>
+                    ))}
                   </div>
-                  <button
-                    type="button"
-                    className={`ghost small ${isViewed ? "on" : ""}`}
-                    onClick={() => toggleFileViewed(file.path, file.hash)}
-                  >
-                    <Check size={12} aria-hidden /> {isViewed ? "Viewed" : "Mark viewed"}
-                  </button>
+                  <div className="row gap">
+                    <button
+                      type="button"
+                      className={`ghost small ${isEditing ? "on" : ""}`}
+                      data-testid="review-edit-file"
+                      onClick={() => {
+                        if (isEditing) setEditingFile(null);
+                        else void startInlineEdit(file.path);
+                      }}
+                    >
+                      <Pencil size={12} aria-hidden /> {isEditing ? "Close" : "Edit"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`ghost small ${isViewed ? "on" : ""}`}
+                      onClick={() => toggleFileViewed(file.path, file.hash)}
+                    >
+                      <Check size={12} aria-hidden /> {isViewed ? "Viewed" : "Mark viewed"}
+                    </button>
+                  </div>
                 </header>
 
-                {!isViewed && (
+                {isEditing && (
+                  <div className="review-inline-editor" data-testid="review-inline-editor">
+                    {editLoading ? (
+                      <div className="muted small">Loading file…</div>
+                    ) : (
+                      <>
+                        <textarea
+                          className="review-inline-textarea mono"
+                          value={editDraft}
+                          onChange={(e) => setEditDraft(e.target.value)}
+                          spellCheck={false}
+                        />
+                        <div className="row between gap">
+                          <span className="muted small">Saves directly to {file.path} and updates `.flow`.</span>
+                          <div className="row gap">
+                            <button type="button" className="ghost small" onClick={() => setEditingFile(null)}>
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              className="primary small"
+                              data-testid="review-save-file"
+                              disabled={editSaving}
+                              onClick={() => void saveInlineEdit()}
+                            >
+                              <Save size={12} aria-hidden /> {editSaving ? "Saving…" : "Save file"}
+                            </button>
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {!isViewed && !isEditing && (
                   <ReviewFileLines
                     filePath={file.path}
                     totalLines={file.lines.length}
+                    allLines={file.lines}
                     shownLines={shownLines}
                     showAll={showAll}
                     diffStyle={prefs.diffStyle}
@@ -482,6 +831,9 @@ export function ReviewLens({
                     saveDraftComment={saveDraftComment}
                     removeComment={removeComment}
                     toggleResolve={toggleResolve}
+                    acceptedHunks={acceptedHunks}
+                    busyAction={busyAction}
+                    onHunkAction={handleHunkAction}
                     onShowAll={() => setShowAllFiles((prev) => new Set(prev).add(file.path))}
                   />
                 )}
@@ -509,9 +861,23 @@ export function ReviewLens({
   );
 }
 
+function buildSingleHunkPatch(filePath: string, allLines: DiffLine[], hunkIndex: number): string {
+  const header = allLines[hunkIndex];
+  if (!header || header.kind !== "hunk") return "";
+  const out = [`--- a/${filePath}`, `+++ b/${filePath}`, header.text];
+  for (let i = hunkIndex + 1; i < allLines.length; i++) {
+    const ln = allLines[i]!;
+    if (ln.kind === "hunk") break;
+    const prefix = ln.kind === "add" ? "+" : ln.kind === "del" ? "-" : " ";
+    out.push(`${prefix}${ln.text}`);
+  }
+  return `${out.join("\n")}\n`;
+}
+
 function ReviewFileLines({
   filePath,
   totalLines,
+  allLines,
   shownLines,
   showAll,
   diffStyle,
@@ -524,10 +890,14 @@ function ReviewFileLines({
   saveDraftComment,
   removeComment,
   toggleResolve,
+  acceptedHunks,
+  busyAction,
+  onHunkAction,
   onShowAll,
 }: {
   filePath: string;
   totalLines: number;
+  allLines: DiffLine[];
   shownLines: DiffLine[];
   showAll: boolean;
   diffStyle: DiffStyle;
@@ -540,6 +910,9 @@ function ReviewFileLines({
   saveDraftComment: () => void;
   removeComment: (id: string) => void;
   toggleResolve: (id: string) => void;
+  acceptedHunks: Set<string>;
+  busyAction: string | null;
+  onHunkAction: (filePath: string, hunkKey: string, patch: string, action: "accept" | "revert") => Promise<void>;
   onShowAll: () => void;
 }) {
   const tokens = useDiffTokens(filePath, shownLines);
@@ -618,10 +991,41 @@ function ReviewFileLines({
           <tbody>
             {splitRows.map((row, idx) => {
               if (row.kind === "hunk") {
+                const hunkIdx = allLines.findIndex((l) => l.kind === "hunk" && l.text === row.hunkText);
+                const hunkKey = `${filePath}:${hunkIdx}:${row.hunkText ?? ""}`;
+                const accepted = acceptedHunks.has(hunkKey);
                 return (
                   <tr key={idx} className="dl hunk">
                     <td colSpan={4} className="hunk">
-                      {row.hunkText}
+                      <div className="review-hunk-bar">
+                        <span>{row.hunkText}</span>
+                        {hunkIdx >= 0 && (
+                          <span className="review-hunk-actions">
+                            <button
+                              type="button"
+                              className={`ghost small ${accepted ? "on" : ""}`}
+                              onClick={() => void onHunkAction(filePath, hunkKey, "", "accept")}
+                            >
+                              <Check size={11} aria-hidden /> {accepted ? "Accepted" : "Accept"}
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost small"
+                              disabled={busyAction !== null}
+                              onClick={() =>
+                                void onHunkAction(
+                                  filePath,
+                                  hunkKey,
+                                  buildSingleHunkPatch(filePath, allLines, hunkIdx),
+                                  "revert",
+                                )
+                              }
+                            >
+                              <RotateCcw size={11} aria-hidden /> Revert
+                            </button>
+                          </span>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );
@@ -722,7 +1126,41 @@ function ReviewFileLines({
               </span>
               <span className="review-code">
                 {line.kind === "hunk" ? (
-                  line.text
+                  <span className="review-hunk-bar">
+                    <span>{line.text}</span>
+                    <span className="review-hunk-actions">
+                      {(() => {
+                        const hunkKey = `${filePath}:${i}:${line.text}`;
+                        const accepted = acceptedHunks.has(hunkKey);
+                        return (
+                          <>
+                            <button
+                              type="button"
+                              className={`ghost small ${accepted ? "on" : ""}`}
+                              onClick={() => void onHunkAction(filePath, hunkKey, "", "accept")}
+                            >
+                              <Check size={11} aria-hidden /> {accepted ? "Accepted" : "Accept"}
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost small"
+                              disabled={busyAction !== null}
+                              onClick={() =>
+                                void onHunkAction(
+                                  filePath,
+                                  hunkKey,
+                                  buildSingleHunkPatch(filePath, allLines, i),
+                                  "revert",
+                                )
+                              }
+                            >
+                              <RotateCcw size={11} aria-hidden /> Revert
+                            </button>
+                          </>
+                        );
+                      })()}
+                    </span>
+                  </span>
                 ) : (
                   <DiffCodeText text={line.text} tokens={tokens?.get(i)} intra={intra.get(i)} kind={line.kind} />
                 )}

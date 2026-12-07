@@ -165,6 +165,16 @@ impl Report {
         out.push_str(&format!("Recorded in {HISTORY_FILE}.\n"));
         out
     }
+
+    /// Serialize confirmed findings as SARIF 2.1.0 JSON for GitHub Code Scanning & CI.
+    pub fn to_sarif(&self) -> serde_json::Value {
+        crate::sarif::to_sarif(self)
+    }
+
+    /// Render confirmed findings as pretty-printed SARIF 2.1.0 JSON.
+    pub fn render_sarif(&self) -> String {
+        crate::sarif::render_sarif(self)
+    }
 }
 
 fn short(rev: &str) -> &str {

@@ -9,7 +9,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{ConnectOptions, Row};
 use tm_core::{DictionaryEntry, EntryKind};
 
-use crate::db::{Counts, Db, Identity, Report, Status, Submission, TokenInfo, User};
+use crate::db::{Counts, Db, ErrorographyLesson, Identity, Report, Status, Submission, TokenInfo, User};
 
 const SCHEMA: &str = r#"
 create table if not exists users (
@@ -68,6 +68,15 @@ create table if not exists reports (
     resolved boolean not null default false
 );
 create index if not exists reports_open on reports(resolved);
+create table if not exists errorography_lessons (
+    model text not null,
+    signature text not null,
+    sample text not null,
+    fix text not null,
+    upvotes bigint not null default 1,
+    updated_at timestamptz not null default now(),
+    primary key (model, signature)
+);
 "#;
 
 const STAMP: &str = r#"'YYYY-MM-DD"T"HH24:MI:SS"Z"'"#;
@@ -400,6 +409,62 @@ impl Db for Postgres {
             pending: row.get::<i64, _>("pending") as u64,
             users: row.get::<i64, _>("users") as u64,
             open_reports: row.get::<i64, _>("open_reports") as u64,
+        })
+    }
+
+    async fn list_errorography(&self, model: Option<&str>) -> anyhow::Result<Vec<ErrorographyLesson>> {
+        let rows = if let Some(m) = model {
+            sqlx::query(&format!(
+                "select model, signature, sample, fix, upvotes, to_char(updated_at at time zone 'UTC', {STAMP}) as updated_at \
+                 from errorography_lessons where lower(model) = lower($1) order by upvotes desc, updated_at desc limit 500"
+            ))
+            .bind(m)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(&format!(
+                "select model, signature, sample, fix, upvotes, to_char(updated_at at time zone 'UTC', {STAMP}) as updated_at \
+                 from errorography_lessons order by upvotes desc, updated_at desc limit 500"
+            ))
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| ErrorographyLesson {
+                model: r.get("model"),
+                signature: r.get("signature"),
+                sample: r.get("sample"),
+                fix: r.get("fix"),
+                upvotes: r.get::<i64, _>("upvotes") as u64,
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
+    async fn submit_errorography(&self, lesson: &ErrorographyLesson, _author: i64) -> anyhow::Result<ErrorographyLesson> {
+        let row = sqlx::query(&format!(
+            "insert into errorography_lessons (model, signature, sample, fix, upvotes, updated_at) \
+             values ($1, $2, $3, $4, 1, now()) \
+             on conflict (model, signature) do update set \
+               fix = case when excluded.fix <> '' then excluded.fix else errorography_lessons.fix end, \
+               upvotes = errorography_lessons.upvotes + 1, \
+               updated_at = now() \
+             returning model, signature, sample, fix, upvotes, to_char(updated_at at time zone 'UTC', {STAMP}) as updated_at"
+        ))
+        .bind(&lesson.model)
+        .bind(&lesson.signature)
+        .bind(&lesson.sample)
+        .bind(&lesson.fix)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(ErrorographyLesson {
+            model: row.get("model"),
+            signature: row.get("signature"),
+            sample: row.get("sample"),
+            fix: row.get("fix"),
+            upvotes: row.get::<i64, _>("upvotes") as u64,
+            updated_at: row.get("updated_at"),
         })
     }
 }

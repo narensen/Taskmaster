@@ -313,10 +313,11 @@ pub fn resolve_harness(id: &str) -> Option<Result<AcpHarness>> {
         }
         return Some(custom.to_harness());
     }
-    if let Some(preset) = preset_specs().into_iter().find(|a| a.id == target) {
-        if preset.enabled && preset.is_installed() {
-            return Some(preset.to_harness());
-        }
+    if let Some(preset) = preset_specs().into_iter().find(|a| a.id == target)
+        && preset.enabled
+        && preset.is_installed()
+    {
+        return Some(preset.to_harness());
     }
     None
 }

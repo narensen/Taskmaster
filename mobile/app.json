@@ -1,0 +1,38 @@
+{
+  "expo": {
+    "name": "Taskmaster",
+    "slug": "taskmaster-mobile",
+    "version": "2.1.0",
+    "orientation": "portrait",
+    "scheme": "taskmaster",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "dev.taskmaster.mobile",
+      "infoPlist": {
+        "NSMicrophoneUsageDescription": "Record voice instructions to steer coding runs.",
+        "NSCameraUsageDescription": "Scan a Taskmaster daemon pairing QR code.",
+        "NSLocalNetworkUsageDescription": "Connect directly to your Taskmaster daemon over LAN or Tailscale (<25ms).",
+        "NSSupportsLiveActivities": true
+      }
+    },
+    "android": {
+      "package": "dev.taskmaster.mobile",
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.CAMERA",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.FOREGROUND_SERVICE"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-notifications",
+        {
+          "color": "#111114"
+        }
+      ]
+    ]
+  }
+}

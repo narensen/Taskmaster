@@ -1,0 +1,56 @@
+# Ready-to-copy workflow for repositories using Taskmaster's headless PR review & `@taskmaster fix`.
+name: Taskmaster Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  security-events: write
+
+jobs:
+  review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: narensen/Taskmaster/.github/actions/tm-review@main
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with:
+          mode: review
+          pr-number: ${{ github.event.pull_request.number }}
+          reviewer: openrouter
+          verifier: openrouter
+          post-pr: "true"
+          upload-sarif: "true"
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  fix:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, '@taskmaster fix') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: narensen/Taskmaster/.github/actions/tm-review@main
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        with:
+          mode: fix
+          pr-number: ${{ github.event.issue.number }}
+          reviewer: openrouter
+          fix-prompt: ${{ github.event.comment.body }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}

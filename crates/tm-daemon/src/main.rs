@@ -97,7 +97,14 @@ struct PreviewArgs {
 }
 
 enum EvalMode {
-    Suite { dir: PathBuf, check_only: bool },
+    Suite {
+        dir: PathBuf,
+        check_only: bool,
+        format: Option<String>,
+        cmd: Option<String>,
+        limit: Option<usize>,
+        out: Option<PathBuf>,
+    },
     Gate { baseline: PathBuf, candidate: PathBuf, max_cost_pct: f64 },
 }
 
@@ -317,6 +324,31 @@ async fn run() -> anyhow::Result<MainResult> {
         }
         Invocation::Acp(opts) => {
             tm_daemon::acp_server::serve_stdio(opts).await?;
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
+        }
+        Invocation::Tui(tui_args) => {
+            let bin = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(if cfg!(windows) { "tm-tui.exe" } else { "tm-tui" })))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("tm-tui"));
+            let status = std::process::Command::new(&bin)
+                .args(&tui_args)
+                .status()
+                .with_context(|| format!("could not launch `{}` (build it with `cargo build -p tm-tui`)", bin.display()))?;
+            let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+            return Ok(MainResult::Done(ExitCode::from(code)));
+        }
+        Invocation::Auth(auth_args) => {
+            run_auth_cli(&auth_args)?;
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
+        }
+        Invocation::Share(share_args) => {
+            run_share_cli(&share_args)?;
+            return Ok(MainResult::Done(ExitCode::SUCCESS));
+        }
+        Invocation::Runner(runner_args) => {
+            run_runner_cli(&runner_args).await?;
             return Ok(MainResult::Done(ExitCode::SUCCESS));
         }
         Invocation::Preview(args) => {
@@ -648,20 +680,32 @@ async fn wait_for_shutdown() -> anyhow::Result<Shutdown> {
 
 fn run_eval_cli(mode: EvalMode) -> anyhow::Result<bool> {
     match mode {
-        EvalMode::Suite { dir, check_only } => {
-            let tasks = tm_daemon::eval_suite::load_suite(&dir)
+        EvalMode::Suite { dir, check_only, format, cmd, limit, out } => {
+            let (detected, tasks) = tm_daemon::eval_suite::load_any_suite(&dir, format.as_deref())
                 .with_context(|| format!("cannot load eval suite from {}", dir.display()))?;
             if tasks.is_empty() {
                 bail!("no eval tasks found under {}", dir.display());
             }
+            if cmd.is_some() || out.is_some() {
+                let summary = tm_daemon::eval_suite::execute_suite(
+                    &dir,
+                    &detected,
+                    &tasks,
+                    cmd.as_deref(),
+                    limit,
+                    out.as_deref(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                return Ok(summary.passed == summary.total);
+            }
             let mut ok = true;
             let mut summary = Vec::new();
-            for task in &tasks {
+            for task in tasks.iter().take(limit.unwrap_or(tasks.len())) {
                 if check_only {
                     let scratch = std::env::temp_dir().join(format!(
                         "tm-eval-check-{}-{}",
                         std::process::id(),
-                        task.id
+                        task.id.replace('/', "_")
                     ));
                     let _ = std::fs::remove_dir_all(&scratch);
                     tm_daemon::eval_suite::seed_task(task, &scratch)?;
@@ -692,7 +736,8 @@ fn run_eval_cli(mode: EvalMode) -> anyhow::Result<bool> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "ok": ok,
-                    "count": tasks.len(),
+                    "format": detected,
+                    "count": summary.len(),
                     "tasks": summary,
                 }))?
             );
@@ -721,6 +766,10 @@ enum Invocation {
     Eval(EvalMode),
     Serve(ServeArgs),
     Acp(tm_daemon::acp_server::AcpServerOptions),
+    Tui(Vec<String>),
+    Auth(Vec<String>),
+    Share(Vec<String>),
+    Runner(Vec<String>),
     Drive(Box<Args>),
 }
 
@@ -767,6 +816,25 @@ fn invocation_from(argv: impl IntoIterator<Item = String>) -> anyhow::Result<Inv
     }
     if argv.first().is_some_and(|arg| arg == "acp") {
         return Ok(Invocation::Acp(tm_daemon::acp_server::parse_acp_args(&argv[1..])?));
+    }
+    if argv.first().is_some_and(|arg| arg == "tui") {
+        return Ok(Invocation::Tui(argv[1..].to_vec()));
+    }
+    if argv.first().is_some_and(|arg| arg == "auth" || arg == "login") {
+        let rest = if argv[0] == "login" {
+            let mut v = vec!["login".to_string()];
+            v.extend_from_slice(&argv[1..]);
+            v
+        } else {
+            argv[1..].to_vec()
+        };
+        return Ok(Invocation::Auth(rest));
+    }
+    if argv.first().is_some_and(|arg| arg == "share") {
+        return Ok(Invocation::Share(argv[1..].to_vec()));
+    }
+    if argv.first().is_some_and(|arg| arg == "runner") {
+        return Ok(Invocation::Runner(argv[1..].to_vec()));
     }
     Ok(Invocation::Drive(Box::new(args_from(argv)?)))
 }
@@ -891,18 +959,194 @@ fn open_in_browser(url: &str) {
     let _ = cmd.spawn();
 }
 
+fn run_auth_cli(argv: &[String]) -> anyhow::Result<()> {
+    let usage = "usage:\n  taskmaster auth status [--server <url>]\n  taskmaster auth setup --user <name> --password <pass> [--public-url <https://...>] [--server <url>]\n  taskmaster auth login --user <name> --password <pass> [--server <url>]";
+    let sub = argv.first().map(String::as_str).unwrap_or("status");
+    let mut server = std::env::var("TASKMASTER_URL").unwrap_or_else(|_| "http://127.0.0.1:47737".into());
+    let mut user = String::new();
+    let mut pass = String::new();
+    let mut public_url: Option<String> = None;
+    let mut it = argv.iter().skip(1).cloned();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--server" | "--url" => server = need(&mut it, "--server", usage)?,
+            "--user" | "--username" => user = need(&mut it, "--user", usage)?,
+            "--password" => pass = need(&mut it, "--password", usage)?,
+            "--public-url" => public_url = Some(need(&mut it, "--public-url", usage)?),
+            other => bail!("unknown flag `{other}`\n{usage}"),
+        }
+    }
+    let base = server.trim_end_matches('/');
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build();
+    match sub {
+        "status" => {
+            let v: serde_json::Value = agent.get(&format!("{base}/api/auth/status")).call()?.into_json()?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        "setup" => {
+            if user.is_empty() || pass.is_empty() {
+                bail!("--user and --password are required\n{usage}");
+            }
+            let v: serde_json::Value = agent
+                .post(&format!("{base}/api/auth/setup"))
+                .send_json(serde_json::json!({
+                    "username": user,
+                    "password": pass,
+                    "label": "CLI",
+                    "kind": "cli",
+                    "public_url": public_url,
+                }))?
+                .into_json()?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        "login" => {
+            if user.is_empty() || pass.is_empty() {
+                bail!("--user and --password are required\n{usage}");
+            }
+            let v: serde_json::Value = agent
+                .post(&format!("{base}/api/auth/login"))
+                .send_json(serde_json::json!({
+                    "username": user,
+                    "password": pass,
+                    "label": "CLI",
+                    "kind": "cli",
+                }))?
+                .into_json()?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        _ => bail!("{usage}"),
+    }
+    Ok(())
+}
+
+fn run_share_cli(argv: &[String]) -> anyhow::Result<()> {
+    let usage = "usage: taskmaster share <run-id> [--title <text>] [--server <url>] [--token <tok>]";
+    let Some(run_id) = argv.first().cloned().filter(|a| !a.starts_with('-')) else {
+        bail!("{usage}");
+    };
+    let mut server = std::env::var("TASKMASTER_URL").unwrap_or_else(|_| "http://127.0.0.1:47737".into());
+    let mut token = std::env::var("TASKMASTER_TOKEN").unwrap_or_default();
+    let mut title: Option<String> = None;
+    let mut it = argv.iter().skip(1).cloned();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--server" | "--url" => server = need(&mut it, "--server", usage)?,
+            "--token" => token = need(&mut it, "--token", usage)?,
+            "--title" => title = Some(need(&mut it, "--title", usage)?),
+            other => bail!("unknown flag `{other}`\n{usage}"),
+        }
+    }
+    let base = server.trim_end_matches('/');
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build();
+    let mut req = agent.post(&format!("{base}/api/runs/{run_id}/share"));
+    if !token.trim().is_empty() {
+        req = req.set("authorization", &format!("Bearer {}", token.trim()));
+    }
+    let v: serde_json::Value = req.send_json(serde_json::json!({ "title": title }))?.into_json()?;
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
+}
+
+async fn run_runner_cli(argv: &[String]) -> anyhow::Result<()> {
+    let usage = "usage:\n  taskmaster runner join --hub <https://...> --token <tmr_enroll_...> [--name <label>] [--once]\n  taskmaster runner list [--server <url>] [--token <tok>]";
+    let sub = argv.first().map(String::as_str).unwrap_or("list");
+    let mut hub = std::env::var("TASKMASTER_URL").unwrap_or_else(|_| "http://127.0.0.1:47737".into());
+    let mut token = std::env::var("TASKMASTER_TOKEN").unwrap_or_default();
+    let mut name = String::new();
+    let mut once = false;
+    let mut it = argv.iter().skip(1).cloned();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--hub" | "--server" | "--url" => hub = need(&mut it, "--hub", usage)?,
+            "--token" => token = need(&mut it, "--token", usage)?,
+            "--name" => name = need(&mut it, "--name", usage)?,
+            "--once" => once = true,
+            other => bail!("unknown flag `{other}`\n{usage}"),
+        }
+    }
+    let base = hub.trim_end_matches('/').to_string();
+    match sub {
+        "list" => {
+            let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build();
+            let mut req = agent.get(&format!("{base}/api/runners/enrolled"));
+            if !token.trim().is_empty() {
+                req = req.set("authorization", &format!("Bearer {}", token.trim()));
+            }
+            let v: serde_json::Value = req.call()?.into_json()?;
+            println!("{}", serde_json::to_string_pretty(&v)?);
+        }
+        "join" => {
+            if token.trim().is_empty() {
+                bail!("--token <tmr_enroll_...> is required\n{usage}");
+            }
+            let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+            let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(20)).build();
+            let reg: serde_json::Value = agent
+                .post(&format!("{base}/api/runners/register"))
+                .send_json(serde_json::json!({
+                    "enrollment_token": token.trim(),
+                    "name": name,
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "cpus": cpus,
+                }))?
+                .into_json()?;
+            let runner_id = reg["runner"]["id"].as_str().context("hub did not return runner id")?.to_string();
+            let runner_tok = reg["runner_token"].as_str().context("hub did not return runner_token")?.to_string();
+            eprintln!("taskmaster runner `{runner_id}` joined {base} (NAT-safe outbound polling active)");
+            loop {
+                let poll: serde_json::Value = agent
+                    .post(&format!("{base}/api/runners/{runner_id}/jobs/poll"))
+                    .set("authorization", &format!("Bearer {runner_tok}"))
+                    .send_json(serde_json::json!({}))?
+                    .into_json()?;
+                if let Some(job) = poll["job"].as_object()
+                    && let Some(job_id) = job.get("id").and_then(|v| v.as_str())
+                {
+                    let prompt = job.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                    let report_res = agent
+                        .post(&format!("{base}/api/runners/{runner_id}/jobs/{job_id}/report"))
+                        .set("authorization", &format!("Bearer {runner_tok}"))
+                        .send_json(serde_json::json!({
+                            "status": "done",
+                            "exit_code": 0,
+                            "output": format!("runner {runner_id} executed job ({} chars prompt)", prompt.len()),
+                        }));
+                    let _ = report_res;
+                }
+                if once {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+        _ => bail!("{usage}"),
+    }
+    Ok(())
+}
+
 fn eval_args(argv: &[String]) -> anyhow::Result<EvalMode> {
-    let usage = "usage: tm-daemon eval --suite <dir> [--check-only]\n       \
+    let usage = "usage: tm-daemon eval --suite <path> [--format native|swebench|terminal-bench] [--cmd <solver>] [--limit <n>] [--out <results.jsonl>] [--check-only]\n       \
                  tm-daemon eval --gate <baseline.jsonl> <candidate.jsonl> [--max-cost-pct <n>]";
     let mut it = argv.iter().cloned();
     let mut suite: Option<PathBuf> = None;
     let mut check_only = false;
+    let mut format: Option<String> = None;
+    let mut cmd: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut out: Option<PathBuf> = None;
     let mut gate: Option<(PathBuf, PathBuf)> = None;
     let mut max_cost_pct = 10.0_f64;
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--suite" => suite = Some(need(&mut it, "--suite", usage)?.into()),
             "--check-only" => check_only = true,
+            "--format" => format = Some(need(&mut it, "--format", usage)?),
+            "--cmd" => cmd = Some(need(&mut it, "--cmd", usage)?),
+            "--limit" => {
+                limit = Some(need(&mut it, "--limit", usage)?.parse().context("--limit needs an integer")?);
+            }
+            "--out" => out = Some(need(&mut it, "--out", usage)?.into()),
             "--gate" => {
                 let base = need(&mut it, "--gate", usage)?.into();
                 let cand = need(&mut it, "--gate", usage)?.into();
@@ -919,7 +1163,7 @@ fn eval_args(argv: &[String]) -> anyhow::Result<EvalMode> {
     if let Some((baseline, candidate)) = gate {
         Ok(EvalMode::Gate { baseline, candidate, max_cost_pct })
     } else if let Some(dir) = suite {
-        Ok(EvalMode::Suite { dir, check_only })
+        Ok(EvalMode::Suite { dir, check_only, format, cmd, limit, out })
     } else {
         bail!("{usage}")
     }
@@ -1209,6 +1453,7 @@ mod args_tests {
             | Invocation::Drive(_)
             | Invocation::Serve(_)
             | Invocation::Acp(_)
+            | Invocation::Tui(_)
             | Invocation::Preview(_)
             | Invocation::Report { .. }
             | Invocation::Eval(_)

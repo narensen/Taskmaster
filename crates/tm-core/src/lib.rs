@@ -8,10 +8,15 @@ pub mod plan;
 pub mod playbooks;
 pub mod run;
 pub mod schema;
+pub mod session_tree;
 pub mod types;
 
 pub use citations::{Citation, Citations, page_is_fresh};
 pub use errorography::{Book, Mistake, PROMOTE_AT, ProjectNote, digest, project_lesson};
+pub use session_tree::{
+    CompactionSnapshot, HandoffPacket, SessionNode, SessionTree, compact_transcript_entries,
+    estimate_tokens,
+};
 pub use ledger::{
     LedgerEntry, ModelScore, ModelScorecard, Prices, RECOMMEND_FIRST_PASS, Role, SCORE_MIN_UNITS, STRUGGLING_FIRST_PASS, Shape, Spend, StratifiedScore, Totals, auto_route, forecast,
     lookup_price, scorecard, stratified_scores, totals,

@@ -856,6 +856,7 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_native_builtin_tool(
     name: &str,
     args: &Value,

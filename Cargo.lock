@@ -1975,6 +1975,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tm-tui"
+version = "2.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tm-core",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
 name = "tm-verify"
 version = "2.1.0"
 dependencies = [

@@ -1,6 +1,4 @@
-import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Group as PanelGroup, Panel, Separator } from "react-resizable-panels";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ComponentType } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -39,8 +37,7 @@ import {
 import { api, setToken, token, tokenFromRedirect, type Bot as BotRecord, type ComputerSession, type RunSummary } from "./api";
 import { Link, match, navigate, usePath, useSearch } from "./router";
 import { Gallery } from "./pages/Gallery";
-import { SignIn } from "./pages/SignIn";
-import { SharedRun } from "./pages/SharedRun";
+import { BootScreenLoader, RouteLoader } from "./components/LaunchLoader";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import { UsageButton } from "./components/UsageControl";
@@ -56,13 +53,22 @@ import { readFile } from "./composer";
 import { typing } from "./keys";
 import { RunBar } from "./run/Meter";
 import { TitleBar, type Crumb } from "./shell/TitleBar";
+import type { VirtualRunListProps } from "./shell/VirtualRunList";
 import { ConnectionBanner } from "./shell/Connection";
 import { QuickTerminal } from "./lazy";
 import { Tip, TipProvider } from "./components/Tip";
-import { prefetchRun, prefetchSettings, useSettings } from "./query";
+import { fetchComputerSessions, prefetchRun, prefetchSettings, useSettings } from "./query";
 import { watchComputerHandoff, watchRuns } from "./notify";
 import { MOD, isDesktop, isMac, toggleOrbWindow } from "./desktop";
 
+const SignInLazy = lazy(() => import("./pages/SignIn").then((m) => ({ default: m.SignIn })));
+const SharedRunLazy = lazy(() => import("./pages/SharedRun").then((m) => ({ default: m.SharedRun })));
+const SplitWorkspaceLazy = lazy(() => import("./shell/SplitWorkspace").then((m) => ({ default: m.SplitWorkspace })));
+const VirtualRunListLazy = lazy(() =>
+  import("./shell/VirtualRunList").then((m) => ({
+    default: m.VirtualRunList as ComponentType<VirtualRunListProps<SidebarListItem>>,
+  })),
+);
 const PaletteLazy = lazy(() => import("./palette").then((m) => ({ default: m.Palette })));
 const ShortcutsLazy = lazy(() => import("./shell/Shortcuts").then((m) => ({ default: m.Shortcuts })));
 const OrbCompanionLazy = lazy(() => import("./pages/Orb").then((m) => ({ default: m.OrbCompanion })));
@@ -224,24 +230,32 @@ function preloadSettingsPage() {
 
 function usePrefetchScreens() {
   useEffect(() => {
+    let idle: number | undefined;
     const go = () => {
       void loaders.run().catch(() => undefined);
       void loaders.newRun().catch(() => undefined);
       void loaders.settings().catch(() => undefined);
-      prefetchSettings();
     };
-    if ("requestIdleCallback" in window) {
-      const handle = window.requestIdleCallback(go, { timeout: 2000 });
-      return () => window.cancelIdleCallback(handle);
-    }
-    const handle = globalThis.setTimeout(go, 900);
-    return () => globalThis.clearTimeout(handle);
+    // Wait until initial launch settles so home paint and API requests finish uncontended.
+    const delay = globalThis.setTimeout(() => {
+      if ("requestIdleCallback" in window) {
+        idle = window.requestIdleCallback(go, { timeout: 2500 });
+      } else {
+        go();
+      }
+    }, 1500);
+    return () => {
+      globalThis.clearTimeout(delay);
+      if (idle !== undefined && "cancelIdleCallback" in window) {
+        window.cancelIdleCallback(idle);
+      }
+    };
   }, []);
 }
 
 function Page({ path }: { path: string }) {
   return (
-    <Suspense fallback={<div className="page" aria-busy="true" />}>
+    <Suspense fallback={<RouteLoader />}>
       <Screen path={path} />
     </Suspense>
   );
@@ -567,6 +581,8 @@ const RunRow = memo(function RunRow({
   );
 });
 
+type SidebarListItem = { kind: "head"; group: Group } | { kind: "run"; run: RunSummary; group: Group; i: number };
+
 const RunList = memo(function RunList({
   runs,
   path,
@@ -593,8 +609,7 @@ const RunList = memo(function RunList({
   for (const item of list) counts.set(item.group, (counts.get(item.group) ?? 0) + 1);
 
   // Rows and group heads in one flat list, folded groups left out.
-  type Item = { kind: "head"; group: Group } | { kind: "run"; run: RunSummary; group: Group; i: number };
-  const items: Item[] = [];
+  const items: SidebarListItem[] = [];
   let last: Group | null = null;
   list.forEach(({ run, group }, i) => {
     if (group !== last) items.push({ kind: "head", group });
@@ -612,37 +627,34 @@ const RunList = memo(function RunList({
     </button>
   );
 
-  const virtual = useVirtualizer({
-    count: items.length,
-    getScrollElement: () => scroller.current,
-    estimateSize: (i) => (items[i]?.kind === "head" ? 30 : 40),
-    overscan: 10,
-    enabled: list.length > VIRTUAL_AFTER,
-  });
+  const renderFlatRows = () => (
+    <ul>
+      {items.map((item) => (
+        <li key={item.kind === "head" ? `h:${item.group}` : item.run.id}>
+          {item.kind === "head" ? head(item.group) : <RunRow run={item.run} group={item.group} i={item.i} on={isOn(item.run)} clock={clocks[item.run.id]} onPick={onPick} />}
+        </li>
+      ))}
+    </ul>
+  );
 
   return (
     <div className="runlist" ref={scroller}>
       {list.length === 0 ? (
         <div className="runlist-empty">Runs you start show up here.</div>
       ) : list.length > VIRTUAL_AFTER ? (
-        <div style={{ height: virtual.getTotalSize(), position: "relative" }}>
-          {virtual.getVirtualItems().map((v) => {
-            const item = items[v.index]!;
-            return (
-              <div key={item.kind === "head" ? `h:${item.group}` : item.run.id} ref={virtual.measureElement} data-index={v.index} className="vrow" style={{ transform: `translateY(${v.start}px)` }}>
-                {item.kind === "head" ? head(item.group) : <RunRow run={item.run} group={item.group} i={item.i} on={isOn(item.run)} clock={clocks[item.run.id]} onPick={onPick} />}
-              </div>
-            );
-          })}
-        </div>
+        <Suspense fallback={renderFlatRows()}>
+          <VirtualRunListLazy
+            items={items}
+            scrollerRef={scroller}
+            estimateSize={(i) => (items[i]?.kind === "head" ? 30 : 40)}
+            getKey={(item) => (item.kind === "head" ? `h:${item.group}` : item.run.id)}
+            renderItem={(item) =>
+              item.kind === "head" ? head(item.group) : <RunRow run={item.run} group={item.group} i={item.i} on={isOn(item.run)} clock={clocks[item.run.id]} onPick={onPick} />
+            }
+          />
+        </Suspense>
       ) : (
-        <ul>
-          {items.map((item) => (
-            <li key={item.kind === "head" ? `h:${item.group}` : item.run.id}>
-              {item.kind === "head" ? head(item.group) : <RunRow run={item.run} group={item.group} i={item.i} on={isOn(item.run)} clock={clocks[item.run.id]} onPick={onPick} />}
-            </li>
-          ))}
-        </ul>
+        renderFlatRows()
       )}
       <MachineRuns signedIn />
       <label className="check small">
@@ -826,7 +838,7 @@ function SideBots({
     return new URLSearchParams(search).get("bot")?.trim() || null;
   }, [path, search]);
 
-  const load = useCallback(() => {
+  const load = useCallback((force = false) => {
     if (!signedIn) return;
     void api.bots().then(
       (res) => {
@@ -846,7 +858,7 @@ function SideBots({
       },
       () => {},
     );
-    void api.computerSessions().then(
+    void fetchComputerSessions(force).then(
       (res) => {
         const next = new Map<string, string>();
         for (const s of res.sessions) {
@@ -865,11 +877,15 @@ function SideBots({
   }, [signedIn]);
 
   useEffect(() => {
-    load();
-    const onChanged = () => load();
+    load(false);
+    const onChanged = () => load(true);
     window.addEventListener("taskmaster-bots-changed", onChanged);
-    return () => window.removeEventListener("taskmaster-bots-changed", onChanged);
-  }, [load, path]);
+    window.addEventListener("taskmaster-reconnected", onChanged);
+    return () => {
+      window.removeEventListener("taskmaster-bots-changed", onChanged);
+      window.removeEventListener("taskmaster-reconnected", onChanged);
+    };
+  }, [load]);
 
   useEffect(() => {
     if (newlyAddedIds.size === 0) return;
@@ -1041,10 +1057,9 @@ function useWaitingComputerSession(signedIn: boolean): {
       return;
     }
     let alive = true;
-    const poll = () => {
+    const poll = (force = false) => {
       if (document.visibilityState !== "visible") return;
-      api
-        .computerSessions()
+      fetchComputerSessions(force)
         .then((res) => {
           if (!alive) return;
           const hit = res.sessions.find((s) => s.status === "needs_human");
@@ -1075,10 +1090,10 @@ function useWaitingComputerSession(signedIn: boolean): {
         })
         .catch(() => {});
     };
-    const initial = window.setTimeout(poll, 600);
-    const interval = window.setInterval(poll, 3500);
+    const initial = window.setTimeout(() => poll(false), 600);
+    const interval = window.setInterval(() => poll(true), 3500);
     const onVis = () => {
-      if (document.visibilityState === "visible") poll();
+      if (document.visibilityState === "visible") poll(true);
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -1511,9 +1526,19 @@ export function App() {
 
   const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];
   if (shareId) {
-    return <SharedRun id={decodeURIComponent(shareId)} />;
+    return (
+      <Suspense fallback={<BootScreenLoader label="Opening shared run…" />}>
+        <SharedRunLazy id={decodeURIComponent(shareId)} />
+      </Suspense>
+    );
   }
-  if (!signedIn) return <SignIn />;
+  if (!signedIn) {
+    return (
+      <Suspense fallback={<BootScreenLoader label="Connecting to studio…" />}>
+        <SignInLazy />
+      </Suspense>
+    );
+  }
   if (path === "/orb") {
     return (
       <Suspense fallback={null}>
@@ -1541,7 +1566,7 @@ export function App() {
             <aside className={`side ${drawer ? "open" : ""} ${botSurface ? "side-no-gallery" : ""}`} aria-label="Main">
               <div className="side-brand-row">
                 <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
-                  <img className="side-brand-mark" src="/icon.png" alt="" width={18} height={18} />
+                  <img className="side-brand-mark" src="/favicon-32.png" alt="" width={18} height={18} />
                   <span>Taskmaster</span>
                 </Link>
                 <Tip label="New run" keys="N">
@@ -1647,64 +1672,15 @@ export function App() {
                 </div>
               )}
               {splitPath ? (
-                <div className="ws-split-wrap" data-testid="workspace-split">
-                  <PanelGroup orientation="horizontal" id="taskmaster-workspace-split">
-                    <Panel id="ws-primary" defaultSize="55%" minSize="30%">
-                      <div key={path} className="route ws-pane-scroll">
-                        <Page path={path} />
-                      </div>
-                    </Panel>
-                    <Separator className="split-handle" />
-                    <Panel id="ws-secondary" defaultSize="45%" minSize="25%">
-                      <div className="ws-secondary-pane">
-                        <div className="ws-secondary-bar">
-                          <select
-                            className="ws-secondary-select"
-                            aria-label="Split pane view"
-                            value={splitPath}
-                            onChange={(e) => setSplitPath(e.target.value)}
-                          >
-                            <option value="/files">Files</option>
-                            <option value="/reviews">Reviews</option>
-                            <option value="/runs/new">New Run</option>
-                            <option value="/knowledge">Knowledge</option>
-                            {wsTabs
-                              .filter((t) => !["/files", "/reviews", "/runs/new", "/knowledge"].includes(t.path))
-                              .map((t) => (
-                                <option key={t.path} value={t.path}>
-                                  {t.label}
-                                </option>
-                              ))}
-                          </select>
-                          <div className="row gap">
-                            <button
-                              type="button"
-                              className="ghost small"
-                              onClick={() => {
-                                const prev = path;
-                                navigate(splitPath);
-                                setSplitPath(prev);
-                              }}
-                            >
-                              Swap
-                            </button>
-                            <button
-                              type="button"
-                              className="icon"
-                              aria-label="Close split pane"
-                              onClick={() => setSplitPath(null)}
-                            >
-                              <X size={13} />
-                            </button>
-                          </div>
-                        </div>
-                        <div key={`split:${splitPath}`} className="route ws-pane-scroll">
-                          <Page path={splitPath} />
-                        </div>
-                      </div>
-                    </Panel>
-                  </PanelGroup>
-                </div>
+                <Suspense fallback={<RouteLoader label="Opening split pane…" />}>
+                  <SplitWorkspaceLazy
+                    path={path}
+                    splitPath={splitPath}
+                    setSplitPath={setSplitPath}
+                    wsTabs={wsTabs}
+                    renderPage={(targetPath) => <Page path={targetPath} />}
+                  />
+                </Suspense>
               ) : (
                 <div key={path} className="route">
                   <Page path={path} />

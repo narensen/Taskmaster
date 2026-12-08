@@ -2,7 +2,7 @@
 // own controls on the right, on the same surface as the app below it. The bar is the
 // window's drag area in the desktop app.
 
-import { useEffect, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
 import { ChevronsUpDown, Columns2, Minus, Moon, Square, Copy, Sun, SquareTerminal, X, PanelLeft } from "lucide-react";
 import { Link } from "../router";
 import { MOD, isDesktop, isMac, ownTitleBar, windowControls } from "../desktop";
@@ -10,7 +10,8 @@ import { Tip } from "../components/Tip";
 import { NotificationsButton } from "../components/NotificationsControl";
 import { UsageButton } from "../components/UsageControl";
 import { setPrefs, usePrefs } from "../prefs";
-import { GitChip } from "./GitChip";
+
+const GitChipLazy = lazy(() => import("./GitChip").then((m) => ({ default: m.GitChip })));
 
 export interface Crumb {
   label: string;
@@ -93,7 +94,11 @@ export function TitleBar({
           })}
         </ol>
       </nav>
-      {showGit && <GitChip />}
+      {showGit && (
+        <Suspense fallback={null}>
+          <GitChipLazy />
+        </Suspense>
+      )}
       {showGit && onPalette && (
         <Tip label="Switch project or search" keys={`${MOD} K`}>
           <button

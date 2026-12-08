@@ -11,9 +11,142 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>Taskmaster</title>
+    <script>
+      try {
+        var raw = localStorage.getItem("taskmaster.prefs");
+        if (raw) {
+          var prefs = JSON.parse(raw);
+          if (prefs && prefs.theme === "light") document.documentElement.classList.add("tm-boot-light");
+          if (prefs && prefs.motion === false) document.documentElement.classList.add("tm-boot-static");
+        }
+      } catch (e) {}
+    </script>
+    <style>
+      :root {
+        --tm-boot-bg: #070709;
+        --tm-boot-ink: #f5f5f7;
+        --tm-boot-muted: #8a8a94;
+        --tm-boot-line: rgba(255, 255, 255, 0.14);
+        --tm-boot-track: rgba(255, 255, 255, 0.09);
+      }
+      html.tm-boot-light {
+        --tm-boot-bg: #f7f7f5;
+        --tm-boot-ink: #141417;
+        --tm-boot-muted: #5a5a62;
+        --tm-boot-line: rgba(20, 20, 23, 0.14);
+        --tm-boot-track: rgba(20, 20, 23, 0.1);
+      }
+      html,
+      body,
+      #root {
+        height: 100%;
+        margin: 0;
+        background: var(--tm-boot-bg);
+        color: var(--tm-boot-ink);
+      }
+      .tm-boot {
+        min-height: 100%;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: var(--tm-boot-bg);
+        color: var(--tm-boot-ink);
+        font-family: "Ubuntu Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        -webkit-font-smoothing: antialiased;
+        box-sizing: border-box;
+      }
+      .tm-boot-stage {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        text-align: center;
+      }
+      .tm-boot-orb {
+        position: relative;
+        width: 56px;
+        height: 56px;
+        display: grid;
+        place-items: center;
+        color: var(--tm-boot-ink);
+      }
+      .tm-boot-ring {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        border: 1.5px solid var(--tm-boot-line);
+        border-top-color: var(--tm-boot-ink);
+      }
+      .tm-boot-mark {
+        display: block;
+        opacity: 0.94;
+      }
+      .tm-boot-wordmark {
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: var(--tm-boot-ink);
+      }
+      .tm-boot-bar {
+        position: relative;
+        width: 164px;
+        height: 2px;
+        border-radius: 999px;
+        background: var(--tm-boot-track);
+        overflow: hidden;
+      }
+      .tm-boot-sweep {
+        position: absolute;
+        inset: 0 auto 0 0;
+        width: 44%;
+        border-radius: 999px;
+        background: var(--tm-boot-ink);
+        transform: translateX(64%);
+      }
+      .tm-boot-sub {
+        font-size: 12px;
+        color: var(--tm-boot-muted);
+      }
+      @media (prefers-reduced-motion: no-preference) {
+        html:not(.tm-boot-static) .tm-boot-ring {
+          animation: tm-boot-spin 1.15s cubic-bezier(0.55, 0.25, 0.45, 0.75) infinite;
+        }
+        html:not(.tm-boot-static) .tm-boot-sweep {
+          animation: tm-boot-slide 1.35s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+        }
+      }
+      @keyframes tm-boot-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+      @keyframes tm-boot-slide {
+        0% { transform: translateX(-100%); opacity: 0.45; }
+        50% { opacity: 1; }
+        100% { transform: translateX(240%); opacity: 0.45; }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="tm-boot" class="tm-boot" role="status" aria-live="polite" aria-label="Loading Taskmaster" data-testid="launch-loader">
+        <div class="tm-boot-stage">
+          <div class="tm-boot-orb" aria-hidden="true">
+            <span class="tm-boot-ring"></span>
+            <svg class="tm-boot-mark" viewBox="0 0 32 32" width="26" height="26" fill="none">
+              <rect x="3" y="3" width="26" height="26" rx="7" stroke="currentColor" stroke-opacity="0.24" stroke-width="1.25" />
+              <path d="M9.5 11.25H22.5M16 11.25V21.75" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+              <circle cx="21.5" cy="20.5" r="1.75" fill="currentColor" fill-opacity="0.72" />
+            </svg>
+          </div>
+          <div class="tm-boot-wordmark">TASKMASTER</div>
+          <div class="tm-boot-bar" aria-hidden="true"><span class="tm-boot-sweep"></span></div>
+          <div class="tm-boot-sub">Starting workspace…</div>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

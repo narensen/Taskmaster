@@ -204,3 +204,61 @@ test("App blocks Ctrl/Cmd+wheel and gesture pinch zoom while keeping normal whee
     shellTouchAction: "pan-x pan-y",
   });
 });
+
+test("Launch renders monochrome pre-hydrate loader immediately without blank screen", async ({ page, daemon }) => {
+  let releaseAssets!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseAssets = resolve;
+  });
+  await page.route("**/assets/**", async (route) => {
+    await gate;
+    await route.continue();
+  });
+
+  await page.addInitScript((token) => {
+    localStorage.setItem("taskmaster.token", token);
+    localStorage.setItem("taskmaster.prefs", JSON.stringify({ theme: "dark" }));
+  }, daemon.token);
+
+  const nav = page.goto(daemon.url, { waitUntil: "commit" });
+  const loader = page.getByTestId("launch-loader");
+  await expect(loader).toBeVisible();
+  await expect(loader).toContainText("TASKMASTER");
+  await expect(loader).toContainText("Starting workspace…");
+  const bg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+  expect(bg).toBe("rgb(7, 7, 9)");
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const infiniteCount = await page.evaluate(() =>
+    document.getAnimations().filter((a) => a.playState === "running" && a.effect?.getTiming().iterations === Infinity).length,
+  );
+  expect(infiniteCount).toBe(0);
+
+  releaseAssets();
+  await nav;
+  await expect(page.locator(".home-composer .composer-input")).toBeVisible();
+});
+
+test("Lazy route transition shows styled route loader while chunk loads", async ({ open, page }) => {
+  await open("/");
+
+  let releaseSettings!: () => void;
+  const chunkPaused = new Promise<void>((resolve) => {
+    releaseSettings = resolve;
+  });
+  let interceptActive = true;
+  await page.route("**/assets/Settings-*.js", async (route) => {
+    if (interceptActive) {
+      await chunkPaused;
+    }
+    await route.continue();
+  });
+
+  await page.getByRole("link", { name: "Settings" }).click();
+  await expect(page.getByTestId("route-loader")).toBeVisible();
+  await expect(page.getByTestId("route-loader")).toContainText("Loading view…");
+
+  interceptActive = false;
+  releaseSettings();
+  await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
+});

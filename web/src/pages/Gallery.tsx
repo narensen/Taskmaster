@@ -168,7 +168,7 @@ function RunCard({ run, folder }: { run: RunSummary; group?: string; index?: num
     >
       <Link morph to={`/runs/${encodeURIComponent(run.id)}`} onClick={() => markRunSeen(run)} className="frame-link" aria-label={`Open ${run.id}`} style={{ viewTransitionName: morphName(run.id) } as React.CSSProperties}>
         {shot ? (
-          <img className="frame shot" src={shot} alt={`Latest page of ${run.id}`} />
+          <img className="frame shot" src={shot} alt={`Latest page of ${run.id}`} loading="lazy" decoding="async" />
         ) : (
           <div className="frame typed" data-testid="typed-frame">
             <div className="typed-line">{folder || run.id}</div>

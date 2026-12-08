@@ -24380,3 +24380,88 @@ a,
     font-size: max(16px, 1em);
   }
 }
+
+/* Monochrome boot & route loading views (zero blank screen on startup or route switch) */
+.tm-route-loader {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-height: 60vh;
+}
+
+.tm-route-loader-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tm-route-skel-title {
+  width: min(260px, 60%);
+  height: 22px;
+  border-radius: var(--r-sm);
+}
+
+.tm-route-skel-sub {
+  width: min(420px, 82%);
+  height: 13px;
+  border-radius: var(--r-xs);
+}
+
+.tm-route-loader-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 28px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--bg-elev);
+}
+
+.tm-route-loader-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.tm-route-loader-cards .skeleton.tall {
+  height: 88px;
+  border-radius: var(--r-lg);
+}
+
+.shell.theme-dark .tm-route-loader .tm-boot-orb,
+.shell.theme-dark .tm-route-loader .tm-boot-wordmark {
+  color: var(--ink);
+}
+
+.shell.theme-dark .tm-route-loader .tm-boot-ring {
+  border-color: var(--line);
+  border-top-color: var(--ink);
+}
+
+.shell.theme-dark .tm-route-loader .tm-boot-bar {
+  background: var(--tint);
+}
+
+.shell.theme-dark .tm-route-loader .tm-boot-sweep {
+  background: var(--ink);
+}
+
+.shell.theme-light .tm-route-loader .tm-boot-ring {
+  border-color: var(--line);
+  border-top-color: var(--ink);
+}
+
+.shell.theme-light .tm-route-loader .tm-boot-bar {
+  background: var(--bg-sunken);
+}
+
+.shell.theme-light .tm-route-loader .tm-boot-sweep {
+  background: var(--ink);
+}
+
+.shell.no-motion .tm-boot-ring,
+.shell.no-motion .tm-boot-sweep {
+  animation: none !important;
+}

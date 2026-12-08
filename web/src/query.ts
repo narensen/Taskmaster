@@ -127,3 +127,29 @@ export function prefetchFile(path: string) {
 export function refreshSettings() {
   void queryClient.invalidateQueries({ queryKey: keys.settings });
 }
+
+type SessionsResponse = Awaited<ReturnType<typeof api.computerSessions>>;
+let sessionsInFlight: Promise<SessionsResponse> | null = null;
+let sessionsCached: { at: number; data: SessionsResponse } | null = null;
+
+/** Coalesce simultaneous `/api/computer/sessions` fetches across sidebar and handoff polling. */
+export function fetchComputerSessions(force = false): Promise<SessionsResponse> {
+  const now = Date.now();
+  if (!force && sessionsCached && now - sessionsCached.at < 1500) {
+    return Promise.resolve(sessionsCached.data);
+  }
+  if (!force && sessionsInFlight) {
+    return sessionsInFlight;
+  }
+  const req = api
+    .computerSessions()
+    .then((res) => {
+      sessionsCached = { at: Date.now(), data: res };
+      return res;
+    })
+    .finally(() => {
+      if (sessionsInFlight === req) sessionsInFlight = null;
+    });
+  sessionsInFlight = req;
+  return req;
+}

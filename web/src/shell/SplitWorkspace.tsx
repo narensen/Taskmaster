@@ -1,0 +1,84 @@
+import type { ReactNode } from "react";
+import { Group as PanelGroup, Panel, Separator } from "react-resizable-panels";
+import { X } from "lucide-react";
+import { navigate } from "../router";
+
+export interface WorkspaceTabItem {
+  path: string;
+  label: string;
+}
+
+export function SplitWorkspace({
+  path,
+  splitPath,
+  setSplitPath,
+  wsTabs,
+  renderPage,
+}: {
+  path: string;
+  splitPath: string;
+  setSplitPath: (next: string | null) => void;
+  wsTabs: WorkspaceTabItem[];
+  renderPage: (targetPath: string) => ReactNode;
+}) {
+  return (
+    <div className="ws-split-wrap" data-testid="workspace-split">
+      <PanelGroup orientation="horizontal" id="taskmaster-workspace-split">
+        <Panel id="ws-primary" defaultSize="55%" minSize="30%">
+          <div key={path} className="route ws-pane-scroll">
+            {renderPage(path)}
+          </div>
+        </Panel>
+        <Separator className="split-handle" />
+        <Panel id="ws-secondary" defaultSize="45%" minSize="25%">
+          <div className="ws-secondary-pane">
+            <div className="ws-secondary-bar">
+              <select
+                className="ws-secondary-select"
+                aria-label="Split pane view"
+                value={splitPath}
+                onChange={(e) => setSplitPath(e.target.value)}
+              >
+                <option value="/files">Files</option>
+                <option value="/reviews">Reviews</option>
+                <option value="/runs/new">New Run</option>
+                <option value="/knowledge">Knowledge</option>
+                {wsTabs
+                  .filter((t) => !["/files", "/reviews", "/runs/new", "/knowledge"].includes(t.path))
+                  .map((t) => (
+                    <option key={t.path} value={t.path}>
+                      {t.label}
+                    </option>
+                  ))}
+              </select>
+              <div className="row gap">
+                <button
+                  type="button"
+                  className="ghost small"
+                  onClick={() => {
+                    const prev = path;
+                    navigate(splitPath);
+                    setSplitPath(prev);
+                  }}
+                >
+                  Swap
+                </button>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label="Close split pane"
+                  onClick={() => setSplitPath(null)}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+            </div>
+            <div key={`split:${splitPath}`} className="route ws-pane-scroll">
+              {renderPage(splitPath)}
+            </div>
+          </div>
+        </Panel>
+      </PanelGroup>
+    </div>
+  );
+}

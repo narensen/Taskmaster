@@ -717,6 +717,41 @@ impl Live {
         }
     }
 
+    /// Remove one undelivered note by id; returns `true` when found and removed.
+    pub fn remove_note(&self, run: &str, id: &str) -> anyhow::Result<bool> {
+        let _guard = self.notes_lock.lock().unwrap();
+        let mut notes = self.notes(run);
+        let Some(idx) = notes.iter().position(|n| n.id == id && !n.delivered) else {
+            return Ok(false);
+        };
+        notes.remove(idx);
+        self.save_notes(run, &notes)?;
+        Ok(true)
+    }
+
+    /// Reorder an undelivered note relative to another undelivered note (`None` moves it to the end).
+    pub fn reorder_note(&self, run: &str, id: &str, before_id: Option<&str>) -> anyhow::Result<bool> {
+        let _guard = self.notes_lock.lock().unwrap();
+        let mut notes = self.notes(run);
+        let Some(from_idx) = notes.iter().position(|n| n.id == id && !n.delivered) else {
+            return Ok(false);
+        };
+        if before_id == Some(id) {
+            return Ok(true);
+        }
+        let item = notes.remove(from_idx);
+        let insert_idx = match before_id {
+            Some(target) => notes
+                .iter()
+                .position(|n| n.id == target && !n.delivered)
+                .unwrap_or(notes.len()),
+            None => notes.len(),
+        };
+        notes.insert(insert_idx, item);
+        self.save_notes(run, &notes)?;
+        Ok(true)
+    }
+
     /// Remove notes by id (used when rewinding a run to an earlier turn, A2).
     pub fn remove_notes(&self, run: &str, ids: &[String]) -> anyhow::Result<()> {
         if ids.is_empty() {

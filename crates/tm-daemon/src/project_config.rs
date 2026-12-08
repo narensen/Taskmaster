@@ -15,6 +15,160 @@ use sha2::{Digest, Sha256};
 
 pub const CONFIG_FILE: &str = "taskmaster.yaml";
 const TRUST_FILE: &str = "trusted_yaml.json";
+const EXTRAS_FILE: &str = "project_extras.json";
+
+/// Named project action button (`t3.json` / UI script runner parity).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectAction {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub run_on_worktree_create: bool,
+    #[serde(default)]
+    pub run_on_settle: bool,
+    #[serde(default)]
+    pub stop_on_settle: bool,
+    #[serde(default)]
+    pub async_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub auto_open_preview: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackedFolder {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BranchNamingConfig {
+    /// `"repo_conventions" | "static_prefix" | "semantic" | "custom"`
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default)]
+    pub start_from_origin: bool,
+}
+
+impl Default for BranchNamingConfig {
+    fn default() -> Self {
+        Self {
+            mode: "repo_conventions".into(),
+            prefix: None,
+            instructions: None,
+            start_from_origin: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectIcon {
+    /// `"lucide" | "emoji" | "monogram"`
+    pub kind: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+/// Per-project actions (`t3.json` importable), extra tracked folders, branch rules, and icon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<ProjectAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_folders: Vec<TrackedFolder>,
+    #[serde(default)]
+    pub branch_naming: BranchNamingConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_icon: Option<ProjectIcon>,
+}
+
+pub fn load_extras(project: &Path) -> ProjectExtras {
+    let path = project.join(".taskmaster").join(EXTRAS_FILE);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_extras(project: &Path, extras: &ProjectExtras) -> anyhow::Result<ProjectExtras> {
+    let dir = project.join(".taskmaster");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(EXTRAS_FILE);
+    let mut clean = extras.clone();
+    clean.tracked_folders.truncate(64);
+    fs::write(&path, serde_json::to_string_pretty(&clean)?)?;
+    Ok(clean)
+}
+
+pub fn find_t3_json(project: &Path) -> Option<std::path::PathBuf> {
+    for rel in ["t3.json", ".t3/t3.json"] {
+        let candidate = project.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Parse scripts/actions declared in `t3.json` (if present) and merge missing IDs into extras.
+pub fn import_t3_actions(project: &Path) -> anyhow::Result<ProjectExtras> {
+    let Some(t3_path) = find_t3_json(project) else {
+        bail!("no t3.json found in project");
+    };
+    let raw = fs::read_to_string(&t3_path)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).context("t3.json is invalid JSON")?;
+    let mut extras = load_extras(project);
+    let scripts = parsed
+        .get("scripts")
+        .or_else(|| parsed.get("actions"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (idx, item) in scripts.iter().enumerate() {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(command) = item.get("command").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let id = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("t3-{}", idx + 1));
+        if extras.actions.iter().any(|a| a.id == id) {
+            continue;
+        }
+        extras.actions.push(ProjectAction {
+            id,
+            name: name.to_string(),
+            command: command.to_string(),
+            icon: item.get("icon").and_then(serde_json::Value::as_str).map(str::to_string),
+            run_on_worktree_create: item.get("runOnWorktreeCreate").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            run_on_settle: item.get("runOnSettle").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            stop_on_settle: item.get("stopOnSettle").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            async_run: item.get("async").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            preview_url: item.get("previewUrl").and_then(serde_json::Value::as_str).map(str::to_string),
+            auto_open_preview: item.get("autoOpenPreview").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        });
+    }
+    save_extras(project, &extras)
+}
 
 /// One deterministic lifecycle hook declared under `hooks:` in `taskmaster.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -603,5 +757,24 @@ archive: ""
         let mut cfg2 = cfg.clone();
         cfg2.setup = Some("touch .ready".into());
         assert_ne!(cfg.commands_hash(), cfg2.commands_hash());
+    }
+
+    #[test]
+    fn imports_t3_json_actions_and_persists_project_extras() {
+        let dir = std::env::temp_dir().join(format!("tm-proj-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("t3.json"),
+            r#"{"scripts":[{"id":"lint","name":"Lint","command":"npm run lint","icon":"lint","runOnWorktreeCreate":true}]}"#,
+        )
+        .unwrap();
+        let imported = import_t3_actions(&dir).unwrap();
+        assert_eq!(imported.actions.len(), 1);
+        assert_eq!(imported.actions[0].name, "Lint");
+        assert!(imported.actions[0].run_on_worktree_create);
+        let reloaded = load_extras(&dir);
+        assert_eq!(reloaded.actions[0].command, "npm run lint");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

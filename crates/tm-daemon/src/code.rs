@@ -142,6 +142,7 @@ const computerAgent = (opts) => call("delegateTask", { type: "computer", compute
 const delegate = subagent;
 const subagents = (tasks, maxConcurrency) => call("delegateTasks", { tasks: Array.isArray(tasks) ? tasks : [tasks], ...(maxConcurrency ? { max_concurrency: maxConcurrency } : {}) });
 const computer = (op, args = {}) => call("computer", { op, ...(args && typeof args === "object" ? args : {}) });
+const queue = (action, opts = {}) => call("queue", { action, ...(opts && typeof opts === "object" ? opts : {}) });
 const askUser = (question, options) => call("askUser", question && typeof question === "object" ? question : { question: String(question ?? ""), options: Array.isArray(options) ? options : [] });
 const requestSecret = (name, label, reason, delivery = "file") => call("requestSecret", name && typeof name === "object" ? name : { name, ...(label ? { label } : {}), ...(reason ? { reason } : {}), delivery });
 
@@ -155,7 +156,7 @@ async function runBody(code) {
     fn = new AsyncFunction(
       "read", "write", "writeFile", "edit", "patch", "applyPatch", "tryPatch", "grep", "ls", "diff", "symbols", "flow",
       "readMany", "test", "testAffected", "e2e", "probe", "diagnostics", "outline", "definition", "references",
-      "sh", "check", "browser", "computer", "status", "wait", "subagent", "computerAgent", "delegate", "subagents", "askUser", "requestSecret", "console", "require",
+      "sh", "check", "browser", "computer", "queue", "status", "wait", "subagent", "computerAgent", "delegate", "subagents", "askUser", "requestSecret", "console", "require",
       `return (async () => {\n${code}\n})();`
     );
   } catch (err) {
@@ -168,7 +169,7 @@ async function runBody(code) {
     const result = await fn(
       read, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow,
       readMany, test, testAffected, e2e, probe, diagnostics, outline, definition, references,
-      sh, check, browser, computer, status, wait, subagent, computerAgent, delegate, subagents, askUser, requestSecret, scopedConsole, require
+      sh, check, browser, computer, queue, status, wait, subagent, computerAgent, delegate, subagents, askUser, requestSecret, scopedConsole, require
     );
     if (state.pending.length > 0) {
       await Promise.all(state.pending);
@@ -1414,6 +1415,7 @@ impl CodeTools {
             }
             "wait" => self.wait_op(grant, scope, args).await,
             "computer" => self.call_computer_tool(grant, scope, args).await,
+            "queue" => self.call_agent_tool(grant, "queue_control", args).await,
             "delegateTask" => self.call_agent_tool(grant, "delegate_task", args).await,
             "delegateTasks" => self.call_agent_tool(grant, "delegate_tasks", args).await,
             "askUser" => self.call_agent_tool(grant, "ask_user", args).await,
@@ -2349,9 +2351,9 @@ impl Extension for CodeTools {
             return Vec::new();
         };
         let description = if scope.read_only {
-            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, computer, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log."
+            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, computer, queue, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log."
         } else {
-            "Async JS over worktree (await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, computer, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log. End with return await test() or e2e()."
+            "Async JS over worktree (await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, computer, queue, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log. End with return await test() or e2e()."
         };
         let properties = if scope.read_only {
             json!({

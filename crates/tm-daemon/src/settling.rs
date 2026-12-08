@@ -37,11 +37,24 @@ pub struct RunFlags {
     /// The pull request the run opened, so a merge there settles it too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// RFC 3339 UTC timestamp until which the run is snoozed from the main inbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<String>,
+    /// Server-persisted unread marker toggled by users or automation.
+    #[serde(skip_serializing_if = "is_false")]
+    pub unread: bool,
 }
 
 impl RunFlags {
     pub fn is_empty(&self) -> bool {
         *self == RunFlags::default()
+    }
+
+    pub fn is_snoozed(&self, now_secs: u64) -> bool {
+        self.snoozed_until
+            .as_deref()
+            .and_then(crate::time::parse_rfc3339)
+            .is_some_and(|until| until > now_secs)
     }
 }
 
@@ -142,5 +155,12 @@ mod tests {
         assert_eq!(auto_reason(&never, &merged_quiet, now, rules), None);
         assert_eq!(auto_reason(&never, &idle, now, rules), None);
         assert_eq!(auto_reason(&flags, &idle, now, SettleSettings { idle_days: 0, ..rules }), None, "0 days is off");
+
+        let snoozed = RunFlags {
+            snoozed_until: Some("2026-11-23T14:00:00Z".into()),
+            ..RunFlags::default()
+        };
+        assert!(snoozed.is_snoozed(now));
+        assert!(!snoozed.is_snoozed(parse("2026-11-23T14:00:00Z").unwrap()));
     }
 }

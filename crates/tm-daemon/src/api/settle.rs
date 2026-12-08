@@ -24,6 +24,10 @@ pub struct FlagsBody {
     settled: Option<bool>,
     archived: Option<bool>,
     never_settle: Option<bool>,
+    unread: Option<bool>,
+    snoozed_until: Option<String>,
+    snooze_seconds: Option<u64>,
+    unsnooze: Option<bool>,
 }
 
 impl App {
@@ -66,11 +70,18 @@ impl App {
     /// A run the daemon settled comes back out when it starts working again.
     pub(super) fn unsettle_on_start(&self, id: &str) {
         let mut flags = self.run_flags(id);
+        let mut changed = false;
         if flags.settled && flags.settled_by.as_deref() == Some("taskmaster") {
             flags.settled = false;
             flags.settled_by = None;
             flags.settled_reason = None;
             flags.settled_at = None;
+            changed = true;
+        }
+        if flags.snoozed_until.take().is_some() {
+            changed = true;
+        }
+        if changed {
             let _ = self.save_run_flags(id, &flags);
         }
     }
@@ -121,7 +132,18 @@ pub(super) fn spawn_sweeper(app: Weak<App>) {
                 for ctx in app.all_ctxs() {
                     let app_ref = app.clone();
                     super::SCOPED_PROJECT.sync_scope(ctx, || {
+                        let now = crate::time::parse_rfc3339(&crate::time::rfc3339_now()).unwrap_or(0);
                         for id in app_ref.records().run_ids().unwrap_or_default() {
+                            let mut flags = app_ref.run_flags(&id);
+                            if let Some(ref ts) = flags.snoozed_until
+                                && crate::time::parse_rfc3339(ts).is_some_and(|until| until <= now)
+                            {
+                                flags.snoozed_until = None;
+                                flags.unread = true;
+                                if app_ref.save_run_flags(&id, &flags).is_ok() {
+                                    app_ref.live().notify_events(&id);
+                                }
+                            }
                             if let Some(reason) = app_ref.auto_settle(&id, true) {
                                 crate::log::note(&format!("run {id} settled: {reason}"));
                             }
@@ -147,6 +169,26 @@ pub(super) async fn set_flags(State(app): State<Arc<App>>, UrlPath(id): UrlPath<
     }
     if let Some(on) = body.archived {
         flags.archived = on;
+    }
+    if let Some(on) = body.unread {
+        flags.unread = on;
+    }
+    if body.unsnooze == Some(true) {
+        flags.snoozed_until = None;
+    } else if let Some(secs) = body.snooze_seconds {
+        let clamped = secs.clamp(60, 365 * 86_400);
+        flags.snoozed_until = Some(crate::time::rfc3339_after(Duration::from_secs(clamped)));
+        flags.unread = false;
+    } else if let Some(ref ts) = body.snoozed_until {
+        let trimmed = ts.trim();
+        if trimmed.is_empty() {
+            flags.snoozed_until = None;
+        } else if let Some(parsed) = crate::time::parse_rfc3339(trimmed) {
+            flags.snoozed_until = Some(crate::time::rfc3339(parsed));
+            flags.unread = false;
+        } else {
+            return Err(fail(StatusCode::BAD_REQUEST, "invalid `snoozed_until` RFC 3339 timestamp"));
+        }
     }
     match body.settled {
         Some(true) if !flags.settled => {

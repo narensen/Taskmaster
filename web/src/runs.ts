@@ -7,9 +7,16 @@ import type { BotMood } from "./components/BotScene3D";
 import { toast, undoable } from "./overlay";
 import { prefs, setPrefs, type RunFlags } from "./prefs";
 
-export type Group = "Needs you" | "Working" | "Pinned" | "Runs" | "Settled" | "Archived";
+export type Group = "Needs you" | "Working" | "Pinned" | "Runs" | "Snoozed" | "Settled" | "Archived";
 
 export const WORKING = new Set(["planning", "building", "reviewing", "verifying"]);
+
+export function isSnoozed(flags: ServerRunFlags | RunFlags | undefined): boolean {
+  const raw = (flags as ServerRunFlags | undefined)?.snoozed_until;
+  if (!raw) return false;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms > Date.now();
+}
 
 /** A run's flags: the daemon's (A8). A browser's own flags from before count until they move up. */
 export function flagsOf(run: RunSummary): ServerRunFlags {
@@ -22,12 +29,13 @@ export function groupOf(run: RunSummary, flags: ServerRunFlags | RunFlags | unde
   if (flags?.archived) return "Archived";
   if (run.needs_you || (run.pending_approvals ?? 0) > 0 || run.phase === "awaiting_approval") return "Needs you";
   if (WORKING.has(run.phase) && run.active) return "Working";
+  if (isSnoozed(flags)) return "Snoozed";
   if (flags?.pinned) return "Pinned";
   if (flags?.settled) return "Settled";
   return "Runs";
 }
 
-const ORDER: Group[] = ["Needs you", "Working", "Pinned", "Runs", "Settled", "Archived"];
+const ORDER: Group[] = ["Needs you", "Working", "Pinned", "Runs", "Snoozed", "Settled", "Archived"];
 
 /** Runs in the order they are shown, with their group. Archived ones only when asked. */
 export function ordered(runs: RunSummary[], showArchived: boolean): { run: RunSummary; group: Group }[] {
@@ -73,6 +81,27 @@ export function toggleFlag(run: RunSummary, flag: Flag) {
   const before = !!flagsOf(run)[flag];
   void setFlag(run.id, flag, !before);
   undoable(`${VERB[flag][before ? 1 : 0]} ${run.id}`, () => void setFlag(run.id, flag, before));
+}
+
+export async function snoozeRun(
+  runId: string,
+  opts: { snooze_seconds?: number; snoozed_until?: string; unsnooze?: boolean },
+) {
+  try {
+    await api.setRunFlags(runId, opts);
+    reloadRuns();
+  } catch (err) {
+    toast("Could not update snooze", err instanceof Error ? err.message : String(err));
+  }
+}
+
+export async function setRunUnread(runId: string, unread: boolean) {
+  try {
+    await api.setRunFlags(runId, { unread });
+    reloadRuns();
+  } catch (err) {
+    toast("Could not update unread state", err instanceof Error ? err.message : String(err));
+  }
 }
 
 /** Move this browser's flags from before A8 up to the daemon, once per run it knows. */

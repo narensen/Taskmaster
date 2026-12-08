@@ -25547,3 +25547,13 @@ a,
 }
 
 
+/* Custom timed snooze dialog */
+.snooze-dialog {
+  width: min(400px, calc(100vw - 32px));
+}
+
+.snooze-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

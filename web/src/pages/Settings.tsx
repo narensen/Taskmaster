@@ -718,6 +718,178 @@ function ProjectYamlCard() {
           )}
         </dl>
       )}
+      <ProjectExtrasBlock payload={d} onReload={() => void cfg.reload()} />
+    </div>
+  );
+}
+
+function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").ProjectConfigPayload; onReload: () => void }) {
+  const [extras, setExtras] = useState<import("../api").ProjectExtras>(() =>
+    payload.extras ?? {
+      actions: [],
+      tracked_folders: [],
+      branch_naming: { mode: "repo_conventions", prefix: "", instructions: "", start_from_origin: false },
+    },
+  );
+  const [newActionName, setNewActionName] = useState("");
+  const [newActionCmd, setNewActionCmd] = useState("");
+  const [newFolderPath, setNewFolderPath] = useState("");
+  const [runningId, setRunningId] = useState<string | null>(null);
+  const [actionOut, setActionOut] = useState<string | null>(null);
+
+  const saveExtras = async (next: import("../api").ProjectExtras) => {
+    try {
+      const saved = await api.saveProjectExtras(next);
+      setExtras(saved.extras);
+      onReload();
+      toast("Saved project extras");
+    } catch (err) {
+      toast("Save failed", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
+      <div className="row between gap wrap">
+        <div>
+          <strong className="small">Project actions, tracked folders & branch rules</strong>
+          <div className="muted small">Compatible with `t3.json` scripts, multi-repo worktrees, and custom branch prefixes.</div>
+        </div>
+        {payload.t3_json_available && (
+          <button
+            type="button"
+            className="small"
+            onClick={() => {
+              void api.importT3Actions().then((r) => {
+                setExtras(r.extras);
+                toast("Imported actions from t3.json");
+              }).catch((err) => toast("Import failed", String(err)));
+            }}
+          >
+            Import from t3.json
+          </button>
+        )}
+      </div>
+
+      <div className="row gap wrap" style={{ marginTop: 8 }}>
+        <select
+          aria-label="Branch naming mode"
+          value={extras.branch_naming.mode}
+          onChange={(e) => void saveExtras({ ...extras, branch_naming: { ...extras.branch_naming, mode: e.target.value } })}
+        >
+          <option value="repo_conventions">Repo conventions</option>
+          <option value="static_prefix">Static branch prefix</option>
+          <option value="semantic">Semantic branch naming</option>
+          <option value="custom">Custom branch instructions</option>
+        </select>
+        {extras.branch_naming.mode === "static_prefix" && (
+          <input
+            placeholder="e.g. feat/"
+            value={extras.branch_naming.prefix ?? ""}
+            onChange={(e) => setExtras((x) => ({ ...x, branch_naming: { ...x.branch_naming, prefix: e.target.value } }))}
+            onBlur={() => void saveExtras(extras)}
+          />
+        )}
+        <label className="small muted row" style={{ gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={!!extras.branch_naming.start_from_origin}
+            onChange={(e) => void saveExtras({ ...extras, branch_naming: { ...extras.branch_naming, start_from_origin: e.target.checked } })}
+          />
+          Start new worktrees from origin
+        </label>
+      </div>
+
+      {extras.actions.length > 0 && (
+        <div className="row gap wrap" style={{ marginTop: 8 }}>
+          {extras.actions.map((act) => (
+            <button
+              key={act.id}
+              type="button"
+              className="chip"
+              disabled={runningId === act.id}
+              title={act.command}
+              onClick={() => {
+                setRunningId(act.id);
+                void api.runProjectAction(act.id).then((r) => {
+                  setActionOut(`${act.name}: exit ${r.exit_code ?? 0}\n${(r.stdout || r.stderr || "(no output)").trim()}`);
+                  toast(r.ok ? `${act.name} succeeded` : `${act.name} failed`);
+                }).catch((e) => toast("Action error", String(e))).finally(() => setRunningId(null));
+              }}
+            >
+              {runningId === act.id ? `Running ${act.name}…` : act.name}
+            </button>
+          ))}
+        </div>
+      )}
+      {actionOut && (
+        <pre className="small mono" style={{ marginTop: 8, padding: 8, border: "1px solid var(--line)", maxHeight: 160, overflow: "auto" }}>
+          {actionOut}
+        </pre>
+      )}
+      <div className="row gap wrap" style={{ marginTop: 8 }}>
+        <input placeholder="Action name" value={newActionName} onChange={(e) => setNewActionName(e.target.value)} />
+        <input className="grow" placeholder="Shell command (e.g. npm run lint)" value={newActionCmd} onChange={(e) => setNewActionCmd(e.target.value)} />
+        <button
+          type="button"
+          className="small"
+          disabled={!newActionName.trim() || !newActionCmd.trim()}
+          onClick={() => {
+            const next = {
+              ...extras,
+              actions: [
+                ...extras.actions,
+                { id: `act-${Date.now().toString(36)}`, name: newActionName.trim(), command: newActionCmd.trim() },
+              ],
+            };
+            setNewActionName("");
+            setNewActionCmd("");
+            void saveExtras(next);
+          }}
+        >
+          Add action
+        </button>
+      </div>
+
+      <div className="row gap wrap" style={{ marginTop: 8 }}>
+        <input
+          className="grow"
+          placeholder="Add tracked folder path (multi-repo worktree)"
+          value={newFolderPath}
+          onChange={(e) => setNewFolderPath(e.target.value)}
+        />
+        <button
+          type="button"
+          className="small"
+          disabled={!newFolderPath.trim()}
+          onClick={() => {
+            const p = newFolderPath.trim();
+            const name = p.split("/").filter(Boolean).pop() ?? p;
+            const next = { ...extras, tracked_folders: [...extras.tracked_folders, { path: p, name }] };
+            setNewFolderPath("");
+            void saveExtras(next);
+          }}
+        >
+          Add folder
+        </button>
+      </div>
+      {extras.tracked_folders.length > 0 && (
+        <div className="row gap wrap" style={{ marginTop: 6 }}>
+          {extras.tracked_folders.map((tf) => (
+            <span key={tf.path} className="chip small mono" title={tf.path}>
+              {tf.name}
+              <button
+                type="button"
+                className="icon"
+                aria-label={`Remove ${tf.name}`}
+                onClick={() => void saveExtras({ ...extras, tracked_folders: extras.tracked_folders.filter((x) => x.path !== tf.path) })}
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

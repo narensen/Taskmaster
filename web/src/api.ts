@@ -215,6 +215,8 @@ export interface ServerRunFlags {
   settled_reason?: string;
   settled_at?: string;
   pr_url?: string;
+  snoozed_until?: string | null;
+  unread?: boolean;
 }
 
 /** O5: one provider's run in a race, as the compare view shows it. */
@@ -1111,6 +1113,44 @@ export interface ProjectConfigData {
   hooks?: LifecycleHook[];
 }
 
+export interface ProjectAction {
+  id: string;
+  name: string;
+  command: string;
+  icon?: string | null;
+  run_on_worktree_create?: boolean;
+  run_on_settle?: boolean;
+  stop_on_settle?: boolean;
+  async_run?: boolean;
+  preview_url?: string | null;
+  auto_open_preview?: boolean;
+}
+
+export interface TrackedFolder {
+  path: string;
+  name: string;
+}
+
+export interface BranchNamingConfig {
+  mode: "repo_conventions" | "static_prefix" | "semantic" | "custom" | string;
+  prefix?: string | null;
+  instructions?: string | null;
+  start_from_origin?: boolean;
+}
+
+export interface ProjectIcon {
+  kind: "lucide" | "emoji" | "monogram" | string;
+  value: string;
+  color?: string | null;
+}
+
+export interface ProjectExtras {
+  actions: ProjectAction[];
+  tracked_folders: TrackedFolder[];
+  branch_naming: BranchNamingConfig;
+  project_icon?: ProjectIcon | null;
+}
+
 export interface ProjectConfigPayload {
   exists: boolean;
   path: string;
@@ -1120,6 +1160,8 @@ export interface ProjectConfigPayload {
   has_commands: boolean;
   trusted: boolean;
   error?: string;
+  extras?: ProjectExtras;
+  t3_json_available?: boolean;
 }
 
 export interface TerminalInfo {
@@ -2314,7 +2356,19 @@ export const api = {
     call<{ id: string; runs: { run: string; provider: string }[] }>("POST", "/api/races", body),
   race: (id: string) => call<RaceView>("GET", `/api/races/${enc(id)}`),
   pickRace: (id: string, run: string) => call<RaceView>("POST", `/api/races/${enc(id)}/pick`, { run }),
-  setRunFlags: (id: string, flags: { pinned?: boolean; settled?: boolean; archived?: boolean; never_settle?: boolean }) =>
+  setRunFlags: (
+    id: string,
+    flags: {
+      pinned?: boolean;
+      settled?: boolean;
+      archived?: boolean;
+      never_settle?: boolean;
+      unread?: boolean;
+      snoozed_until?: string | null;
+      snooze_seconds?: number;
+      unsnooze?: boolean;
+    },
+  ) =>
     call<{ flags: ServerRunFlags }>("POST", `/api/runs/${enc(id)}/flags`, flags).then((r) => r.flags),
   /** Words from the project's runs (A7): each hit names the run, the entry, the agent and the turn. */
   searchRuns: (q: string, limit = 20) =>
@@ -2348,6 +2402,8 @@ export const api = {
   },
   promoteNote: (id: string, note: string) =>
     call<{ ok: boolean; notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/${enc(note)}/promote`, {}),
+  reorderNote: (id: string, note: string, before_id: string | null) =>
+    call<{ ok: boolean; notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/${enc(note)}/reorder`, { before_id }),
   swarm: (id: string) =>
     call<SwarmBoard>("GET", `/api/runs/${enc(id)}/swarm`),
   postSwarm: (
@@ -2470,6 +2526,15 @@ export const api = {
   projectConfig: () => call<ProjectConfigPayload>("GET", "/api/project-config"),
   trustProjectConfig: (hash?: string) => call<ProjectConfigPayload>("POST", "/api/project-config/trust", hash ? { hash } : {}),
   generateProjectConfig: (overwrite = false) => call<ProjectConfigPayload>("POST", "/api/project-config/generate", { overwrite }),
+  projectExtras: () => call<{ extras: ProjectExtras; t3_json_available: boolean }>("GET", "/api/project-config/extras"),
+  saveProjectExtras: (extras: ProjectExtras) => call<{ extras: ProjectExtras }>("POST", "/api/project-config/extras", extras),
+  importT3Actions: () => call<{ extras: ProjectExtras }>("POST", "/api/project-config/import-t3", {}),
+  runProjectAction: (actionId: string) =>
+    call<{ ok: boolean; exit_code: number | null; action: string; stdout: string; stderr: string }>(
+      "POST",
+      `/api/project-config/actions/${enc(actionId)}/run`,
+      {},
+    ),
   terminals: () => call<{ terminals: TerminalInfo[] }>("GET", "/api/terminals").then((r) => r.terminals),
   openTerminal: (cols: number, rows: number) => call<TerminalInfo>("POST", "/api/terminals", { cols, rows }),
   terminalInput: (id: string, data: string) => call("POST", `/api/terminals/${enc(id)}/input`, { data }),

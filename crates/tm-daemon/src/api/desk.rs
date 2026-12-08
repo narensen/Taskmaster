@@ -740,6 +740,27 @@ pub async fn promote_note(
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ReorderNoteBody {
+    before_id: Option<String>,
+}
+
+pub async fn reorder_note(
+    State(app): State<Arc<App>>,
+    UrlPath((id, note)): UrlPath<(String, String)>,
+    body: Option<Json<ReorderNoteBody>>,
+) -> Reply {
+    app.known(&id)?;
+    let before = body.and_then(|Json(b)| b.before_id).filter(|s| !s.trim().is_empty());
+    if app.live().reorder_note(&id, &note, before.as_deref())? {
+        app.live().notify_events(&id);
+        ok(json!({ "ok": true, "notes": app.live().notes(&id) }))
+    } else {
+        Err(fail(StatusCode::CONFLICT, "that note was delivered or does not exist"))
+    }
+}
+
 pub async fn get_swarm(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     app.known(&id)?;
     ok(json!(crate::swarm::load_board(&app.project(), &id)))
@@ -2702,6 +2723,8 @@ pub async fn decide(State(app): State<Arc<App>>, UrlPath((id, decision)): UrlPat
 
 fn project_config_view(project: &Path) -> Value {
     let path = project.join(crate::project_config::CONFIG_FILE);
+    let extras = crate::project_config::load_extras(project);
+    let t3_json = crate::project_config::find_t3_json(project).is_some();
     match crate::project_config::load(project) {
         Ok(Some(loaded)) => json!({
             "exists": true,
@@ -2711,12 +2734,16 @@ fn project_config_view(project: &Path) -> Value {
             "hash": loaded.hash,
             "has_commands": loaded.has_commands,
             "trusted": loaded.trusted,
+            "extras": extras,
+            "t3_json_available": t3_json,
         }),
         Ok(None) => json!({
             "exists": false,
             "path": path.display().to_string(),
             "trusted": true,
             "has_commands": false,
+            "extras": extras,
+            "t3_json_available": t3_json,
         }),
         Err(err) => json!({
             "exists": path.is_file(),
@@ -2724,12 +2751,71 @@ fn project_config_view(project: &Path) -> Value {
             "trusted": false,
             "has_commands": true,
             "error": format!("{err:#}"),
+            "extras": extras,
+            "t3_json_available": t3_json,
         }),
     }
 }
 
 pub async fn project_config(State(app): State<Arc<App>>) -> Reply {
     ok(project_config_view(&app.project()))
+}
+
+pub async fn get_project_extras(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    ok(json!({
+        "extras": crate::project_config::load_extras(&project),
+        "t3_json_available": crate::project_config::find_t3_json(&project).is_some(),
+    }))
+}
+
+pub async fn save_project_extras(
+    State(app): State<Arc<App>>,
+    Json(body): Json<crate::project_config::ProjectExtras>,
+) -> Reply {
+    let project = app.project();
+    let saved = crate::project_config::save_extras(&project, &body)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!({ "extras": saved }))
+}
+
+pub async fn import_t3_actions_route(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let extras = crate::project_config::import_t3_actions(&project)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "extras": extras }))
+}
+
+pub async fn run_project_action(
+    State(app): State<Arc<App>>,
+    UrlPath(action_id): UrlPath<String>,
+) -> Reply {
+    let project = app.project();
+    let extras = crate::project_config::load_extras(&project);
+    let Some(action) = extras.actions.into_iter().find(|a| a.id == action_id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("project action `{action_id}` not found")));
+    };
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(&action.command)
+        .current_dir(&project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| fail(StatusCode::GATEWAY_TIMEOUT, "action timed out after 120s"))?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("failed to run action: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).chars().take(16_000).collect::<String>();
+    let stderr = String::from_utf8_lossy(&out.stderr).chars().take(8_000).collect::<String>();
+    ok(json!({
+        "ok": out.status.success(),
+        "exit_code": out.status.code(),
+        "action": action.name,
+        "stdout": stdout,
+        "stderr": stderr,
+    }))
 }
 
 #[derive(Deserialize, Default)]

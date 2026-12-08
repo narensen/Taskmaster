@@ -48,7 +48,7 @@ import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
 import { isRunUnread, markRunSeen, prefs, setPrefs, useMotion, usePrefs } from "./prefs";
 import { MachineRuns } from "./shell/Machines";
-import { RunsContext, StudioContext, flagsOf, groupOf, migrateLocalFlags, ordered, setRunsReloader, toggleFlag, useStudio, type Group, type StudioState } from "./runs";
+import { RunsContext, StudioContext, flagsOf, groupOf, isSnoozed, migrateLocalFlags, ordered, setRunUnread, setRunsReloader, snoozeRun, toggleFlag, useStudio, type Group, type StudioState } from "./runs";
 import { phaseLabel, shortSpan, usd } from "./format";
 import { readFile } from "./composer";
 import { typing } from "./keys";
@@ -58,6 +58,7 @@ import type { VirtualRunListProps } from "./shell/VirtualRunList";
 import { ConnectionBanner } from "./shell/Connection";
 import { QuickTerminal } from "./lazy";
 import { Tip, TipProvider } from "./components/Tip";
+import { CustomSnoozeDialog } from "./components/CustomSnoozeDialog";
 import { fetchComputerSessions, prefetchRun, prefetchSettings, useSettings } from "./query";
 import { watchComputerHandoff, watchRuns } from "./notify";
 import { MOD, isDesktop, isMac, toggleOrbWindow } from "./desktop";
@@ -432,6 +433,7 @@ function useClocks(ids: string[], runs: RunSummary[] = []) {
 function RunMark({ run, group }: { run: RunSummary; group: Group }) {
   if (group === "Working") return <CircleDot size={13} />;
   if (group === "Needs you") return <CircleAlert size={13} />;
+  if (group === "Snoozed") return <Clock size={13} />;
   if (run.phase === "failed") return <CircleX size={13} />;
   if (run.merged && run.merge_commit) return <GitMerge size={13} />;
   if (run.phase === "done") return <CircleCheck size={13} />;
@@ -481,7 +483,9 @@ const RunRow = memo(function RunRow({
   const p = usePrefs();
   const { reload } = useContext(RunsContext);
   const flags = flagsOf(run);
-  const unread = !on && isRunUnread(run, p.seenRuns);
+  const snoozed = isSnoozed(flags);
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const unread = !on && (!!flags.unread || isRunUnread(run, p.seenRuns));
   const removeRun = async () => {
     const ok = await confirmDialog({
       title: `Delete ${run.id}?`,
@@ -503,6 +507,8 @@ const RunRow = memo(function RunRow({
     openMenu(x, y, [
       { label: "Open in VS Code", run: () => void openRunInEditor(run.id, "vscode") },
       { label: flags.pinned ? "Unpin" : "Pin", run: () => toggleFlag(run, "pinned") },
+      { label: snoozed ? "Wake / manage snooze…" : "Snooze until…", run: () => setSnoozeOpen(true) },
+      { label: flags.unread ? "Mark read" : "Mark unread", run: () => void setRunUnread(run.id, !flags.unread) },
       { label: flags.settled ? "Unsettle" : "Settle", run: () => toggleFlag(run, "settled") },
       { label: flags.archived ? "Unarchive" : "Archive", run: () => toggleFlag(run, "archived") },
       {
@@ -545,7 +551,16 @@ const RunRow = memo(function RunRow({
       onMouseEnter={() => prefetchRun(run.id)}
       onFocus={() => prefetchRun(run.id)}
     >
-      <Link to={`/runs/${encodeURIComponent(run.id)}`} className="runrow-link" onClick={() => { markRunSeen(run); onPick(); }} aria-current={on ? "page" : undefined}>
+      <Link
+        to={`/runs/${encodeURIComponent(run.id)}`}
+        className="runrow-link"
+        onClick={() => {
+          markRunSeen(run);
+          if (flags.unread) void setRunUnread(run.id, false);
+          onPick();
+        }}
+        aria-current={on ? "page" : undefined}
+      >
         <span className={`run-ico ${icoClass}`} title={run.state_reason} aria-hidden>
           <RunMark run={run} group={group} />
         </span>
@@ -574,10 +589,27 @@ const RunRow = memo(function RunRow({
         <button className="icon" title={flags.archived ? "Unarchive" : "Archive"} aria-label={flags.archived ? "Unarchive" : "Archive"} onClick={() => toggleFlag(run, "archived")}>
           {flags.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
         </button>
+        <button className="icon" title={snoozed ? "Wake / manage snooze" : "Snooze"} aria-label={snoozed ? "Wake or manage snooze" : "Snooze"} onClick={() => setSnoozeOpen(true)}>
+          <Clock size={13} />
+        </button>
         <button className="icon" title="Delete run" aria-label="Delete run" onClick={() => void removeRun()}>
           <Trash2 size={13} />
         </button>
       </span>
+      <CustomSnoozeDialog
+        open={snoozeOpen}
+        runId={run.id}
+        currentUntil={flags.snoozed_until}
+        onClose={() => setSnoozeOpen(false)}
+        onSnooze={async (opts) => {
+          await snoozeRun(run.id, opts);
+          toast(`Snoozed ${run.id}`);
+        }}
+        onUnsnooze={async () => {
+          await snoozeRun(run.id, { unsnooze: true });
+          toast(`Woke ${run.id}`);
+        }}
+      />
     </div>
   );
 });

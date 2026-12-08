@@ -968,6 +968,106 @@ impl AgentTools {
         }
     }
 
+    fn handle_queue_control(&self, grant: &Grant, args: &Value) -> Value {
+        let target_run = args
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&grant.run);
+        let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim) else {
+            return mcp_err("`action` is required (list|read|edit|cancel|reorder|promote_to_steer)");
+        };
+        let note_id = args
+            .get("note_id")
+            .or_else(|| args.get("queued_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match action {
+            "list" => {
+                let pending: Vec<_> = self
+                    .live
+                    .notes(target_run)
+                    .into_iter()
+                    .filter(|n| !n.delivered)
+                    .collect();
+                mcp_ok(&json!({ "ok": true, "run": target_run, "notes": pending }).to_string())
+            }
+            "read" => {
+                let Some(id) = note_id else {
+                    return mcp_err("`note_id` is required for `read`");
+                };
+                let notes = self.live.notes(target_run);
+                let Some(found) = notes.into_iter().find(|n| n.id == id) else {
+                    return mcp_err(&format!("note `{id}` not found"));
+                };
+                mcp_ok(&json!({ "ok": true, "run": target_run, "note": found }).to_string())
+            }
+            "edit" => {
+                let Some(id) = note_id else {
+                    return mcp_err("`note_id` is required for `edit`");
+                };
+                let Some(text) = args.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("non-empty `text` is required for `edit`");
+                };
+                match self.live.edit_note_full(target_run, id, Some(text), None) {
+                    Ok(true) => {
+                        self.live.notify_events(target_run);
+                        mcp_ok(&json!({ "ok": true, "run": target_run, "note_id": id }).to_string())
+                    }
+                    Ok(false) => mcp_err("note was already delivered or does not exist"),
+                    Err(e) => mcp_err(&format!("edit failed: {e:#}")),
+                }
+            }
+            "cancel" => {
+                let Some(id) = note_id else {
+                    return mcp_err("`note_id` is required for `cancel`");
+                };
+                match self.live.remove_note(target_run, id) {
+                    Ok(true) => {
+                        self.live.notify_events(target_run);
+                        mcp_ok(&json!({ "ok": true, "cancelled": id }).to_string())
+                    }
+                    Ok(false) => mcp_err("note was already delivered or does not exist"),
+                    Err(e) => mcp_err(&format!("cancel failed: {e:#}")),
+                }
+            }
+            "reorder" => {
+                let Some(id) = note_id else {
+                    return mcp_err("`note_id` is required for `reorder`");
+                };
+                let before_id = args
+                    .get("before_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match self.live.reorder_note(target_run, id, before_id) {
+                    Ok(true) => {
+                        self.live.notify_events(target_run);
+                        mcp_ok(&json!({ "ok": true, "notes": self.live.notes(target_run) }).to_string())
+                    }
+                    Ok(false) => mcp_err("note was already delivered or does not exist"),
+                    Err(e) => mcp_err(&format!("reorder failed: {e:#}")),
+                }
+            }
+            "promote_to_steer" => {
+                let Some(id) = note_id else {
+                    return mcp_err("`note_id` is required for `promote_to_steer`");
+                };
+                match self.live.edit_note_full(target_run, id, None, Some(false)) {
+                    Ok(true) => {
+                        self.live.notify_events(target_run);
+                        mcp_ok(&json!({ "ok": true, "promoted": id }).to_string())
+                    }
+                    Ok(false) => mcp_err("note was already delivered or does not exist"),
+                    Err(e) => mcp_err(&format!("promote failed: {e:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown `queue_control` action `{other}`")),
+        }
+    }
+
     fn handle_thread_transfer(&self, grant: &Grant, args: &Value) -> Value {
         let action = args
             .get("action")
@@ -1451,6 +1551,21 @@ impl Extension for AgentTools {
                 }
             }),
             json!({
+                "name": "queue_control",
+                "description": "Inspect, edit, cancel, reorder, or promote-to-steer queued follow-up notes on a run.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "read", "edit", "cancel", "reorder", "promote_to_steer"] },
+                        "run": { "type": "string", "description": "Run id (defaults to current run)" },
+                        "note_id": { "type": "string", "description": "Queued note id" },
+                        "text": { "type": "string", "description": "Replacement text for action='edit'" },
+                        "before_id": { "type": ["string", "null"], "description": "Target note id to insert before for action='reorder' (null moves to end)" }
+                    }
+                }
+            }),
+            json!({
                 "name": "thread_transfer",
                 "description": "Fork run context snapshot into a reusable checkpoint or merge a fork's context back into a run.",
                 "inputSchema": {
@@ -1565,6 +1680,7 @@ impl Extension for AgentTools {
             "submit_output" => Some(self.handle_submit_output(grant, args)),
             "thread_read" => Some(self.handle_thread_read(grant, args)),
             "thread_send" => Some(self.handle_thread_send(grant, args)),
+            "queue_control" => Some(self.handle_queue_control(grant, args)),
             "thread_transfer" => Some(self.handle_thread_transfer(grant, args)),
             "worktree_handoff" => Some(self.handle_worktree_handoff(grant, args)),
             "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
@@ -1830,6 +1946,57 @@ mod tests {
 
         let del_grant = Grant { run: "r-comp".into(), page: "master".into(), unit: "delegate:1:d1-2".into() };
         assert_eq!(WebRole::agent_tag(&del_grant), json!({ "id": "delegate/d1-2", "role": "subagent" }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queue_control_lists_edits_reorders_promotes_and_cancels_notes() {
+        let dir = std::env::temp_dir().join(format!("tm-qctl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let grant = Grant { run: "r-q".into(), page: "master".into(), unit: String::new() };
+
+        let n1 = live.add_note_full("r-q", "master", "first queued", None, true).unwrap();
+        let n2 = live.add_note_full("r-q", "master", "second queued", None, true).unwrap();
+
+        let listed = tools.call(&grant, "queue_control", &json!({ "action": "list" })).await.unwrap();
+        assert_ne!(listed["isError"], true);
+        let lval: Value = serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lval["notes"].as_array().unwrap().len(), 2);
+
+        let reordered = tools
+            .call(&grant, "queue_control", &json!({ "action": "reorder", "note_id": n2.id, "before_id": n1.id }))
+            .await
+            .unwrap();
+        assert_ne!(reordered["isError"], true);
+        let notes = live.notes("r-q");
+        assert_eq!(notes[0].id, n2.id);
+
+        let edited = tools
+            .call(&grant, "queue_control", &json!({ "action": "edit", "note_id": n1.id, "text": "updated text" }))
+            .await
+            .unwrap();
+        assert_ne!(edited["isError"], true);
+        assert_eq!(live.notes("r-q").iter().find(|n| n.id == n1.id).unwrap().text, "updated text");
+
+        let promoted = tools
+            .call(&grant, "queue_control", &json!({ "action": "promote_to_steer", "note_id": n1.id }))
+            .await
+            .unwrap();
+        assert_ne!(promoted["isError"], true);
+        assert!(!live.notes("r-q").iter().find(|n| n.id == n1.id).unwrap().queued);
+
+        let cancelled = tools
+            .call(&grant, "queue_control", &json!({ "action": "cancel", "note_id": n2.id }))
+            .await
+            .unwrap();
+        assert_ne!(cancelled["isError"], true);
+        assert_eq!(live.notes("r-q").len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

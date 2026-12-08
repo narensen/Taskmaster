@@ -34,9 +34,9 @@ for (const theme of ["dark", "light"] as const) {
   test(`landing page, ${theme}: content, contrast, and the theme switch`, async ({ page }) => {
     if (theme === "light") await page.addInitScript(() => localStorage.setItem("taskmaster-site-theme", "light"));
     await page.goto(base + "/");
-    await expect(page.getByRole("heading", { level: 1 })).toContainText("One master plans.");
+    await expect(page.getByRole("heading", { level: 1 })).toContainText("Several models. One plan. Your machine.");
     await expect(page.getByRole("link", { name: /Download/ }).first()).toHaveAttribute("href", "/releases/");
-    await expect(page.getByRole("link", { name: "Read the source on GitHub" })).toHaveAttribute("href", "https://github.com/narensen/Taskmaster");
+    await expect(page.getByRole("link", { name: "Source", exact: true }).first()).toHaveAttribute("href", "https://github.com/narensen/Taskmaster");
     for (const name of ["Claude Code", "Grok Build", "Antigravity", "Codex", "OpenCode"]) await expect(page.locator(".providers")).toContainText(name);
     expect(await lowContrast(page)).toEqual([]);
     await expect(page.getByRole("button", { name: theme === "dark" ? "Use the light theme" : "Use the dark theme" })).toBeVisible();

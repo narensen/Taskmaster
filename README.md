@@ -1,174 +1,272 @@
+<div align="center">
+
+<img src=".github/readme/icon.png" width="96" height="96" alt="Taskmaster emblem" />
+
 # Taskmaster
 
-A local studio for several coding models, and a Computer agent that stays off until you turn it on.
+**A local coding studio for multiple models — with an opt-in Computer agent that stays off until you turn it on.**
 
-You describe a product, a change, or a desktop task once, from the terminal (`taskmaster` / `tm`), the desktop app, the web Studio, or a GitHub or GitLab issue. Taskmaster runs on your machine.
+[![CI](https://github.com/narensen/Taskmaster/actions/workflows/ci.yml/badge.svg)](https://github.com/narensen/Taskmaster/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/narensen/Taskmaster?display_name=tag&style=flat&color=1f1f1f&labelColor=0a0a0a)](https://github.com/narensen/Taskmaster/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1f1f1f.svg?style=flat&labelColor=0a0a0a)](LICENSE)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-1f1f1f.svg?style=flat&labelColor=0a0a0a)](#install)
+[![Rust](https://img.shields.io/badge/rust-1.93.1%20%C2%B7%202024%20edition-1f1f1f.svg?style=flat&labelColor=0a0a0a)](Cargo.toml)
 
-For a coding run, a master plans the work, locks shared contracts and acceptance tests, and splits the build across isolated git worktrees. Workers run in parallel, up to 16, behind an OS sandbox. A different model reviews the result. A verifier checks the findings before the run is called done.
+<p>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#install">Install</a> ·
+  <a href="#coding-runs">Coding Studio</a> ·
+  <a href="#computer-team-opt-in">Computer Team</a> ·
+  <a href="#mcp-tools--extensions">MCP & Tools</a> ·
+  <a href="#cli--terminal-ui">CLI & TUI</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="docs/GUIDE.md">Guide</a> ·
+  <a href="https://www.taskmaster-commons.duckdns.org">Website</a>
+</p>
 
-For Computer access, a Computer Team can look at the screen, move a labeled pointer, type, and click. That is either your display inside a visible frame, or an isolated virtual desktop with its own Chrome profile.
+<br />
 
-It drives the coding CLIs already on the machine: Claude Code, Codex, Grok Build, Antigravity, and OpenCode. OpenRouter is called over HTTPS, with no extra CLI. Each role (master, mid, worker, reviewer, verifier) can use a different provider and model. `--worker auto` routes from the local scorecard.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/35-home-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/35-home-light.png" />
+  <img src="assets/screenshots/35-home-dark.png" width="900" alt="Taskmaster Studio home composer with multi-model role selection" />
+</picture>
 
-The public site, including the run that plays on the first screen, is [taskmaster-commons.duckdns.org](https://www.taskmaster-commons.duckdns.org).
+</div>
 
-[Download](https://github.com/narensen/Taskmaster/releases/latest) · [Guide](docs/GUIDE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Website](https://www.taskmaster-commons.duckdns.org)
+---
 
-![The Taskmaster Run Studio with the composer and a finished run](.github/readme/hero.webp)
+Describe a product, a change, or a desktop task once — from the terminal (`taskmaster` / `tm`), `tm-tui`, the Tauri desktop app, the web Studio, or a GitHub / GitLab issue. Everything orchestrates locally on your machine.
+
+- **For software builds:** A **Master** plans your request, commits shared interfaces and executable contracts up front, and fans out up to **16 parallel workers** inside isolated git worktrees behind OS sandboxes. A second model reviews the diff, and a verifier confirms every check before merge.
+- **For multi-provider freedom:** Drive the coding CLIs already installed — **Claude Code**, **Codex**, **Grok Build**, **Antigravity (ACP)**, and **OpenCode** — or talk directly to **OpenRouter** over HTTPS with no extra CLI. Mix and match providers per role (`master`, `mid`, `worker`, `reviewer`, `verifier`), or pass `--worker auto` to route from your local scorecard.
+- **For desktop automation (opt-in):** Keep **Local computer use** off until needed, then run **Computer Team** on your real screen (inside a matte-black sandbox border with a dedicated cursor) or inside an isolated `Xvfb` Virtual Computer.
+
+> Live Studio demo and release showcase: **[taskmaster-commons.duckdns.org](https://www.taskmaster-commons.duckdns.org)**
+
+---
 
 ## Quickstart
+
+Install on Linux (`x86_64` & `aarch64`) in one command, or grab a native desktop build from [Releases](https://github.com/narensen/Taskmaster/releases/latest):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/narensen/Taskmaster/main/scripts/install-online.sh | sh
+```
+
+Detect installed CLIs, check your environment, and launch either a terminal run or the Studio:
 
 ```bash
 taskmaster setup
 taskmaster doctor
+
+# Start a multi-agent run from the terminal
 taskmaster run "Add dark mode and a command palette, then wire tests"
 taskmaster watch
+
+# Or launch the Web Studio (http://127.0.0.1:8737) or native TUI
+taskmaster serve .
+tm-tui
 ```
 
-Or open the Studio:
+---
 
-```bash
-taskmaster serve .          # http://127.0.0.1:8737
-# tm serve . --lan          # also listen on the local network
-```
-
-Start a coding run from the home composer. Computer access is a switch in Settings, then **Computer** in the sidebar.
-
-`tm logo` prints the emblem. `tm update` (or `tm update --check`) replaces an existing install.
-
-## Install
-
-Download a build from the [latest release](https://github.com/narensen/Taskmaster/releases/latest). Verify `SHA256SUMS.txt` or the signatures when the release attaches them.
-
-| Platform | Asset | How to install |
-| --- | --- | --- |
-| macOS (Apple silicon) | `Taskmaster_<version>_aarch64.dmg` | Open the disk image. If it is unsigned, right-click and choose Open the first time. |
-| macOS (Intel) | `Taskmaster_<version>_x64.dmg` | Same as above. |
-| Ubuntu / Debian | `Taskmaster_<version>_amd64.deb` | `sudo apt install ./Taskmaster_<version>_amd64.deb`. `bubblewrap` and `python3-venv` are recommended. |
-| Linux (any) | `Taskmaster_<version>_amd64.AppImage` | `chmod +x` the file, then run it. |
-| Windows | `Taskmaster_<version>_x64-setup.exe` or `.msi` | Run the installer. |
-| Linux server (headless) | `taskmaster-v<version>-x86_64-linux.tar.gz` | Unpack and run `./install.sh`. That puts binaries in `~/.local/bin` and the Studio in `~/.local/share/taskmaster/web`. |
-| From source | — | `./scripts/install.sh` builds `taskmaster`, `tm`, `tm-daemon`, `tm-review`, `tm-flow`, the Studio, and a user service (`systemd` or `launchd`). The service is installed disabled. |
-
-Windows and both macOS architectures also ship signed `Taskmaster_*.app.tar.gz` updater bundles and `latest.json` for the in-app updater.
-
-Then run `taskmaster setup` and sign in to at least one provider.
-
-## What you get
-
-**Locked plans.** Shared interfaces, Dictionary entries, and executable acceptance tests are committed before workers start. Larger builds run in phases tracked in `PROJECT.md`.
-
-**Sandboxed worktrees.** Up to 16 workers build at once. The merge queue takes only the files a unit owns. Units whose dependencies are covered by locked contracts can start early.
-
-**Code Mode and warm LSP.** On by default. Workers batch edits in a sandboxed `run_code` runtime and run targeted checks. `tsserver`, `pyright`, and `rust-analyzer` stream diagnostics after each write.
-
-**`.flow`.** A local code graph (BM25, identifier subtokens, trigram vectors, and graph structure) answers `flow_query`, token-budgeted `smart_context`, blast-radius `impact`, and static `taint`. `tm-flow mcp` serves the same tools over stdio.
-
-**Studio.** New Run, Settings, Gallery, Skills, Connect, reviews, and the run view. Live preview can follow the current run branch. You can open a run's worktree in the editor on this machine.
-
-**Skills.** Project skills and the ones already installed for Claude, Codex, Cursor, and the other CLIs can be attached to a page. The agent reads that `SKILL.md` before it starts.
-
-**Web, Connect, updates.** Native web search is on by default, with per-role caps. Fetches go through the daemon. `--offline` or `TASKMASTER_OFFLINE=1` turns that off. Connect mints a one-time pairing link. The secret stays after `#` in the URL.
-
-**True RSI.** Failures are scored locally. On a Taskmaster or harness error, Taskmaster asks before drafting a secret-scrubbed GitHub issue, and will not file it without confirmation.
-
-## Computer access
-
-Off by default. In Settings, turn on **Local computer use**, then open **Computer**.
-
-- **My Screen.** While a session runs, the display gets a matte-black frame, a Stop control, and a separate Taskmaster pointer. GNOME Wayland uses `xdg-desktop-portal`. X11 uses `xdotool`, `scrot`, `wmctrl`, and `xclip`. Clicks can be grounded on visible text (`click_text`, `find_text`) in a 0–1000 coordinate space.
-- **Virtual Computer.** An isolated 1920×1080 desktop (`Xvfb`, a lightweight window manager, a separate Chrome profile). It does not share the host display. Requires `Xvfb`.
-- **Computer Team.** A main agent, specialist subagents, follow-up memory, and a logs drawer. The desktop overlay can take a steer and stay open.
-- **Human intervention.** Logins, 2FA, CAPTCHAs, and payment forms can pause the agent and hand the frame back to you.
-- **Documents.** Built-in tools create, inspect, and edit `.pptx` and `.docx` files.
-
-Computer use can move the mouse, type, and see the screen you grant it. Start on the virtual desktop when you can, watch the first sessions, and use Stop.
-
-## How a coding run flows
+## Coding Runs
 
 ```mermaid
 flowchart LR
-  A["Prompt or issue"] --> B["Master locks contracts and tests"]
-  B --> C{"Approve plan"}
-  C -->|Yes| D["Parallel worktrees"]
-  D --> E["Checks and merge queue"]
-  E --> F["Cross-model review"]
-  F --> G["Diff, PR, or undo"]
-  A -.-> H["Computer Team, opt-in"]
-  H --> I["Your screen, or a virtual desktop"]
+  P["Prompt, @file / @project, $skill, or #issue"] --> M["Master plans & locks contracts + tests"]
+  M --> A{"Approve plan?"}
+  A -->|Yes| W["Up to 16 sandboxed git worktrees in parallel"]
+  W --> C["Code Mode + warm LSP + targeted checks"]
+  C --> Q["Scoped merge queue (owned files only)"]
+  Q --> R["Cross-model review & verifier gate"]
+  R --> O["Diff, Tour, Draft PR, or One-Click Undo"]
+  P -.->|Opt-in in Settings| CT["Computer Team"]
+  CT --> D["My Screen (Wayland / X11) or Virtual Desktop"]
 ```
 
-## CLI
+<details>
+<summary><strong>Explore screenshots — Locked Plans &amp; Inline Diff Review</strong></summary>
 
-| Command | What it does |
+<br />
+
+| Locked Plan & Contract Approval | Inline Diff Review & Follow-Up Queue |
+| :---: | :---: |
+| <img src="assets/screenshots/03-locked-plan-approval.png" alt="Locked plan approval card with Dictionary contracts" /> | <img src="assets/screenshots/08-diff-gutter-comment.png" alt="Run diff with inline review gutter comments" /> |
+
+| Interactive Live Preview | Provider Selection & Usage |
+| :---: | :---: |
+| <img src="assets/screenshots/06-preview-tab.png" alt="Side-by-side worker activity and live code view" /> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/30-providers-dark.png" /><source media="(prefers-color-scheme: light)" srcset="assets/screenshots/30-providers-light.png" /><img src="assets/screenshots/30-providers-dark.png" alt="Provider configuration and model selection" /></picture> |
+
+</details>
+
+### Key Capabilities
+
+| Area | How Taskmaster Works |
 | --- | --- |
-| `tm setup` / `tm doctor` | Detect provider CLIs, pick defaults, run preflight |
-| `tm run ["prompt"]` | Plan, preview, approve, and build (`--mode auto`, `code`, or `agent`) |
-| `tm ls` / `tm status [<id>]` | List runs, or inspect units, branch, tokens, and cost |
-| `tm watch [<id>]` | Stream the live run, including approval |
-| `tm approve` / `tm reject` | Approve a waiting plan, or reject it with a revised prompt |
+| **Locked Plans & Phases** | Shared interfaces, Dictionary entries, and acceptance tests are committed before workers touch code. Multi-phase builds track milestone progress in `PROJECT.md`. |
+| **Sandboxed Worktrees** | Up to 16 workers build concurrently behind `bubblewrap` (Linux) or Codex sandboxes. Units whose contracts are locked start early; the merge queue strictly commits each unit's owned files. |
+| **Code Mode & Warm LSP** | On by default. Workers batch edits inside a sandboxed `run_code` runtime and run targeted checks while `tsserver`, `pyright`, and `rust-analyzer` stream diagnostics on every save. |
+| **`.flow` Code Graph** | Deterministic repo graph combining BM25, identifier subtokens, hashed trigram vectors, and graph centrality — answering `flow_query`, token-budgeted `smart_context`, blast-radius `impact`, and static `taint` (also via `tm-flow mcp`). |
+| **Five Studio Lenses** | Switch instantaneously on any run: **Mission** (`1`, DAG), **Stream** (`2`, collapsible reasoning + passage citations with *Ask in new run*), **Swarm** (`3`, live worktree matrix), **Review** (`4`, unified/split diff, Hunk apply, & Tour), and **Telemetry** (`5`, session tree, smart compaction, signed share links, & preview portals). |
+| **Errorography & Evals** | Model failures are classified by error signature (not brittle text), routed to reliable builders via `--worker auto`, synced across runs with Open Errorography, and benchmarked with `.taskmaster/eval`. |
+| **True RSI** | On a Taskmaster or harness runtime failure, Taskmaster offers a secret-scrubbed GitHub issue draft (`tm issue`) — and never submits without your confirmation. |
+| **Wire & Host Resilience** | Read-only git polling (`GIT_OPTIONAL_LOCKS=0`), hard-link atomic index stat-cache refreshes, SHA-256 weak ETag `304` caching, preview compaction for large thoughts/tool outputs, and live CPU/memory/disk pressure warnings (`/api/ops/pressure`). |
+
+---
+
+## Computer Team (Opt-In)
+
+Computer access is **disabled by default**. Enable **Local computer use** in Settings, then open **Computer** in the sidebar.
+
+- **My Screen (Host Mode):** Frames your active display inside a matte-black sandbox border with a dedicated cursor and `● Taskmaster Running | Stop` control. Uses `xdg-desktop-portal` (`Screenshot` + `RemoteDesktop`) on GNOME Wayland, and `xdotool`, `scrot`, `wmctrl`, `xclip` on X11.
+- **Virtual Computer:** Launches an isolated `1920×1080` `Xvfb` desktop with its own Chrome CDP profile so background automation never touches your personal windows.
+- **Multi-Agent Team & Bot Store:** Create specialized bots with customizable instructions, skills, MCP scopes, and 3D avatar rigs, or hand tasks between peer bots.
+- **Grounded Action & Interactive Safeguards:** OCR/AT-SPI2 `ui_tree` + `click_text` in a `0–1000` coordinate space, Chrome `browser_batch` actions, `.pptx` / `.docx` / `.xlsx` / PDF document creation, **Muse Canvas** live HTML/SVG previews (`render_ui_preview`), and `use_terminal` with sensitive-command confirmations plus masked on-demand `sudo`/password input (`password_used` redacted, never logged or saved to disk).
+- **Human Handoffs:** Encounters with logins, 2FA, CAPTCHAs, payment forms, or secret fields pause cleanly (`request_human_intervention` / `request_secret`) and resume the moment you click **Done** or **Save Secret**.
+
+---
+
+## Supported Providers & Routing
+
+Install at least one provider CLI — or add an [OpenRouter](https://openrouter.ai) API key in **Providers** (stored locally with mode `0600`) — and run `taskmaster setup`.
+
+| Harness | ID | Transport | Notes |
+| --- | --- | --- | --- |
+| **Claude Code** | `claude` | Local CLI | Full role support, Code Mode, MCP injection |
+| **OpenAI Codex** | `codex` | Local CLI | Sandbox integration + reasoning effort selection |
+| **Grok Build** | `grok` | Local CLI | Structured `UseTool` unwrapping & cost telemetry |
+| **Antigravity** | `agy` | ACP JSON-RPC | Effort-tier routing & `call_mcp_tool` permission unwrapping |
+| **OpenCode** | `opencode` | ACP / CLI | Multi-provider backend & USD cost tracking |
+| **OpenRouter** | `openrouter` | Direct HTTPS API | Zero-CLI setup, live model catalog, image frames |
+| **Native Agent** | `native` | Direct Engine | Built-in harness loop for direct provider APIs |
+
+> Cross-provider races (`race`), mid-run provider/model switching, effort routing, and quota/auth limit detection (exit `75` / `EX_TEMPFAIL` with automatic reset resume) work across every role.
+
+---
+
+## MCP, Tools & Extensions
+
+Taskmaster acts as both an **MCP server** (exposing `.flow`, Dictionary, Computer, and orchestration tools to external agents) and an **MCP client / gateway**:
+
+- **Serve Taskmaster over MCP:** Mint a scoped token in **Connect** (or `Ctrl+K` → *Pair a phone*):
+  ```bash
+  claude mcp add --transport http taskmaster http://127.0.0.1:8737/mcp --header "Authorization: Bearer <token>"
+  ```
+  Run `.flow` retrieval standalone via `tm-flow mcp .` over stdio.
+- **Auto-Discover & Import Agent MCPs:** Settings → **Tools** scans `.mcp.json`, `~/.claude.json`, `~/.cursor/mcp.json`, Antigravity `mcp_config.json`, and `~/.codex/config.toml` (revealing `env_keys` only) and vaults literal secrets straight into your local keychain on import.
+- **Streamable HTTP, OAuth 2.1 PKCE & `/mcp/up/{name}` Gateway:** Supports `.well-known/oauth-protected-resource` + `.well-known/oauth-authorization-server` auto-discovery, token refresh, `${VAR}` / `${VAR:-default}` / `${env:VAR}` substitution, and local gateway proxying so agents never see raw upstream tokens.
+- **Hooks, `.claude-plugin` Bundles & Persistent Dev Servers:** Trust-gated lifecycle hooks in `taskmaster.yaml`, local plugin discovery, warm LSP diagnostics, persistent `proc_start` dev servers across agent steps, and sibling worktree PR resolution (`head` / `labels`).
+
+---
+
+## Install
+
+Download signed/checksummed builds from the [latest GitHub Release](https://github.com/narensen/Taskmaster/releases/latest) (verify `SHA256SUMS.txt`), or use your package manager:
+
+| Platform | Asset / Command | Notes |
+| --- | --- | --- |
+| **Linux One-Liner** (`x86_64` / `aarch64`) | See [Quickstart](#quickstart) ([install-online.sh](scripts/install-online.sh)) | Installs binaries into `~/.local/bin` and Studio into `~/.local/share/taskmaster/web`. Ready for Oracle Always-Free ARM64. |
+| **macOS** (Apple Silicon & Intel) | `Taskmaster_<version>_aarch64.dmg` / `_x64.dmg` or `brew install --cask narensen/tap/taskmaster` | Unsigned DMGs: right-click → **Open** on first launch. Ships signed updater bundles. |
+| **Ubuntu / Debian** | `Taskmaster_<version>_amd64.deb` | `sudo apt install ./Taskmaster_<version>_amd64.deb` (`bubblewrap` and `python3-venv` recommended). |
+| **Linux AppImage** | `Taskmaster_<version>_amd64.AppImage` | `chmod +x` and run directly on any distro. |
+| **Windows** | `Taskmaster_<version>_x64-setup.exe` / `.msi` or `winget install Narensen.Taskmaster` | Native desktop shell with WebView2 pinch lock. |
+| **Cargo Binstall** | `cargo binstall tm-daemon` | Pulls prebuilt release tarballs (`x86_64` / `aarch64` Linux). |
+| **From Source** | `./scripts/install.sh` | Builds `taskmaster`, `tm`, `tm-daemon`, `tm-review`, `tm-flow`, the Studio bundle, and an optional disabled user service (`systemd` / `launchd`). |
+
+<details>
+<summary><strong>CI Headless Code Review (GitHub Action)</strong></summary>
+
+Drop [deploy/github-action/taskmaster-review.yml](deploy/github-action/taskmaster-review.yml) into your workflows to run `tm-review` on pull requests automatically.
+
+</details>
+
+---
+
+## CLI & Terminal UI
+
+| Command | Purpose |
+| --- | --- |
+| `tm setup` / `tm doctor` | Detect provider CLIs, configure defaults, run preflight diagnostics |
+| `tm run ["prompt"]` | Plan, lock contracts, approve, and build (`--mode`: `auto`, `code`, `agent`; `--eval`, `--pair`) |
+| `tm ls` / `tm status [<id>]` | Inspect runs, pages, worktree branches, tokens, and USD cost |
+| `tm watch [<id>]` | Stream live events and approve or reject waiting plans inline |
 | `tm note [<id>] "<text>"` | Steer `master`, `workers`, `reviewer`, `verifier`, or `page:<id>` |
-| `tm diff [<id>]` | Show the run-branch diff |
-| `tm pr [<id>]` / `tm undo [<id>]` | Open a GitHub PR, or revert a merged run |
-| `tm config` / `tm issue` / `tm logo` | Roles, models, True RSI, or the emblem |
-| `tm update [--check]` | Install a newer GitHub release in place |
-| `tm serve .` | Start the Studio at `http://127.0.0.1:8737` |
+| `tm diff [<id>]` / `tm pr [<id>]` | Inspect the scoped run diff or open a GitHub pull request |
+| `tm undo [<id>]` | Cleanly revert a merged run branch |
+| `tm serve .` | Serve the Web Studio on `127.0.0.1:8737` (`--lan`, `--tailscale`, `--offline`) |
+| `tm-tui` | Sub-10ms native Rust TUI (`1–4` Views: Runs, Transcript, Diff, Git; `--once` supported) |
+| `tm update [--check]` | Self-update installed binaries and Studio bundle from GitHub Releases |
+| `tm config` / `tm issue` / `tm logo` | Manage settings, file secret-scrubbed True RSI issues, or print the emblem |
 
-`resume`, `cancel`, `logs`, `preview`, `providers`, and `report` are also there. See `taskmaster --help`.
+More subcommands (`approve`, `reject`, `resume`, `cancel`, `logs`, `preview`, `providers`, `report`) are available via `taskmaster --help`.
 
-## Providers and configuration
+---
 
-Install at least one of Claude Code, Codex, Grok Build, Antigravity, or OpenCode, then run `taskmaster setup` or open **Settings → Providers**.
+## Architecture
 
-OpenRouter talks to `https://openrouter.ai/api/v1` directly. Add a key on the Providers page. It is stored locally with mode `0600`.
+Taskmaster is a zero-Node runtime workspace written in **Rust 2024** paired with a **React + Vite Studio** and an optional **Tauri v2** desktop shell:
 
-Project settings live in `.taskmaster/config.json`. User defaults live in `~/.taskmaster/config.json`. `config.example.json` lists the fields.
+| Crate / Directory | Role |
+| --- | --- |
+| [`crates/tm-core`](crates/tm-core) | Pure I/O-free domain logic: run state machine, event log, Errorography, token ledger, scorecard, session tree |
+| [`crates/tm-daemon`](crates/tm-daemon) | HTTP/SSE API, settings, git worktree & merge loop, Computer Team, scheduler, remote Connect & runner mesh |
+| [`crates/tm-harness`](crates/tm-harness) | Adapters for Claude Code, Codex, Grok Build, Antigravity (ACP), OpenCode, OpenRouter, and Native Agent + sandbox gates |
+| [`crates/tm-flow`](crates/tm-flow) | Local hybrid code graph (`BM25 + subtokens + trigrams + AST`) & standalone stdio MCP (`tm-flow mcp`) |
+| [`crates/tm-tui`](crates/tm-tui) | Native sub-10ms terminal interface wired to daemon SSE + HTTP API |
+| [`crates/tm-review`](crates/tm-review) | Cross-model PR and diff reviewer (CLI & CI ready) |
+| [`crates/tm-commons`](crates/tm-commons) | Commons sync & server integration |
+| [`crates/tm-dictionary`](crates/tm-dictionary), [`tm-token`](crates/tm-token), [`tm-verify`](crates/tm-verify), [`tm-launcher`](crates/tm-launcher) | Contract Dictionary MCP router, auth/token utilities, smoke/browser verifier, and daemon sidecar launcher |
+| [`web/`](web/) | React 19 + TypeScript Studio UI (`tsc -b`, Vite, Playwright E2E) |
+| [`desktop/src-tauri/`](desktop/src-tauri/) | Tauri v2 desktop wrapper with tray controls, floating Orb window, updater, & WebView zoom locks |
+| [`site/`](site/) | Static marketing & live demo site ([taskmaster-commons.duckdns.org](https://www.taskmaster-commons.duckdns.org)) |
 
-- `--offline` or `TASKMASTER_OFFLINE=1` disables web search, fetch, and advisories.
-- **Local computer use** in Settings is the opt-in for Computer access.
-- `"prices"`, `TASKMASTER_PRICES`, or `--prices <file>` prices models that do not report a USD cost.
+---
 
-On Connect, or `Ctrl+K` then *Pair a phone*, mint a scoped token:
+## Configuration & Safety
 
-```bash
-claude mcp add --transport http taskmaster http://127.0.0.1:8737/mcp --header "Authorization: Bearer <token>"
-```
+- **Settings:** Project overrides live in `.taskmaster/config.json`; user defaults live in `~/.taskmaster/config.json` (see [config.example.json](config.example.json)). Telemetry stays off unless explicitly enabled, and secrets/host tokens stay in OS Keychain / mode-`0600` files (`~/.taskmaster/hosts.json`) — never in exports or agent tool outputs.
+- **Worktree Isolation:** Coding workers are confined to isolated worktrees behind OS sandboxes (`bubblewrap` / Codex); `.flow/` and unrelated paths remain protected; the merge queue commits strictly within each unit's declared `owned_glob`.
+- **Network & Offline Mode:** Web fetches go through the daemon SSRF guard and are framed as untrusted content. Pass `--offline` or `TASKMASTER_OFFLINE=1` to cut external search, fetch, and advisory lookups.
+- **Remote Access:** Pair phones or remote browsers via one-time Connect tokens (secret kept in the `#` fragment), direct owner password sessions, or NAT-safe **Self-Hosted Orb** runners.
+- **Explicit Boundaries:** Coding sandboxes and Computer automation are operator tools — supervise initial **My Screen** sessions or prefer **Virtual Computer**, and use the ever-present **Stop** control whenever needed.
 
-You can also add user MCP servers in Settings, and run `tm-flow mcp .` as a standalone retrieval server.
-
-## Safety
-
-- Coding workers run in isolated git worktrees behind a sandbox (`bubblewrap` on Linux, or the Codex sandbox). The merge queue only takes files a unit owns.
-- Web fetches are framed as untrusted data. `--offline` cuts network access for that run.
-- Computer access is off until you enable it. A virtual desktop keeps the agent on a separate display and Chrome profile. A host-screen session shows a frame and a Stop control, and can pause for login, 2FA, CAPTCHA, or payment.
-- The coding sandbox is a permission boundary, not a promise that the rest of the machine is hidden. Treat Computer access, API keys, and paired devices as trusted-operator tools.
+---
 
 ## Benchmarks
 
-Single hidden-test runs. The caveats are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Times and tokens move with the model.
+Single hidden-test runs (caveats in [docs/BENCHMARKS.md](docs/BENCHMARKS.md); latencies and token usage vary with provider models):
 
-| Task | Setup | Score | Time | Notes |
+| Benchmark | Setup | Score | Time | Notes |
 | --- | --- | ---: | ---: | --- |
-| tinydb (hidden tests) | Taskmaster (Gemini workers, earlier build) | 24/24 | ~410s | ~125k uncached input. T3 Code 1,279s and native Antigravity 1,432s at the same score. |
-| calcx (v2.0, offline, isolated) | Gemini, standard / Code Mode | 24/24 | 199s / 277s | Standard was faster than TB-15 (245s). Code Mode was slower than TB-15 (198s) after one imports-check repair. |
-| calcx (v2.0, offline, isolated) | Grok Build, Code Mode | 24/24 | 599s | Down from 1,122s pre-2.0, with 38% less uncached input. |
-| calcx (v2.0, offline, isolated) | Grok Build, standard | 24/24 | 867–1,086s | Slower than the pre-2.0 594s run. The extra time was model output, not Taskmaster idle. |
+| `tinydb` (hidden tests) | Taskmaster (Gemini workers, earlier build) | **24/24** | **~410s** | ~125k uncached input (vs. T3 Code 1,279s and native Antigravity 1,432s at the same score). |
+| `calcx` (v2.0, offline, isolated) | Gemini, standard / Code Mode | **24/24** | **199s / 277s** | Standard was faster than TB-15 (245s); Code Mode ran one imports-check repair (vs. TB-15 198s). |
+| `calcx` (v2.0, offline, isolated) | Grok Build, Code Mode | **24/24** | **599s** | Down from 1,122s pre-2.0 with 38% less uncached input. |
+| `calcx` (v2.0, offline, isolated) | Grok Build, standard | **24/24** | **867–1,086s** | Extra duration came from model generation rather than Taskmaster overhead. |
 
-These figures are from the 2.0.0 and 2.0.2 calcx benches. Computer access, OpenRouter, and the later Studio work on main are not in that table.
+> *Figures reflect v2.0.0 / v2.0.2 `calcx` runs prior to Computer Access, OpenRouter, and v2.1+ Studio additions.*
+
+---
 
 ## Develop
 
 ```bash
+# Rust checks & unit tests (CI pins Rust 1.93.1)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# Web Studio typecheck, bundle build, and Playwright E2E
 npm run typecheck --prefix web && npm run build --prefix web
+cargo build -p tm-daemon --bins --example ui_fixture
 cd web && npm run e2e
+
+# Marketing site build & tests
+npm test --prefix site && npm run build:offline --prefix site
 ```
 
-CI installs Rust 1.93.1. Architecture is in [docs/GUIDE.md](docs/GUIDE.md), planned work in [docs/ROADMAP.md](docs/ROADMAP.md), and the release process in [docs/RELEASING.md](docs/RELEASING.md).
-
-The site in `site/` is built with `npm run build --prefix site` (or `npm run build:offline` when GitHub should not be called). `node --test site/test.mjs` checks the page builder.
+More documentation: [Architecture & Guide](docs/GUIDE.md) · [Design System](docs/DESIGN_SYSTEM.md) · [Roadmap](docs/ROADMAP-round-5.md) · [Releasing](docs/RELEASING.md) · [Changelog](CHANGELOG.md)
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).

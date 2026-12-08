@@ -225,17 +225,12 @@ export function ProviderPicker({
             title={name ? `${prefix ? `${prefix}: ` : ""}${name} · ${mLabel}` : `Choose ${label.toLowerCase()}`}
             data-testid={testId}
           >
-            <ProviderLogo id={value?.harness} size={13} />
+            <ProviderLogo id={value?.harness} size={14} />
             <span className="prov-trigger-text">
               {prefix && <span className="prov-pill-prefix">{prefix}</span>}
-              {name ? (
-                <>
-                  <span className="prov-pill-name">{name}</span>
-                  <span className="prov-trigger-model">· {mLabel}</span>
-                </>
-              ) : (
-                <span>Choose {prefix ? prefix.toLowerCase() : "model"}</span>
-              )}
+              <span className="prov-pill-name">
+                {name ? (value?.model || mLabel !== "default model" ? mLabel : name) : `Select ${prefix ? prefix.toLowerCase() : "model"}`}
+              </span>
             </span>
             <ChevronDown size={11} className="prov-chev" aria-hidden />
           </button>
@@ -356,16 +351,12 @@ export function WorkersPicker({
           title={workerName ? `Workers: ${workerName} · ${mLabel}` : "Worker provider and model (parallelism decided by model)"}
           data-testid="workers-picker"
         >
-          <Users size={13} aria-hidden />
-          {value?.harness && <ProviderLogo id={value.harness} size={13} />}
+          {value?.harness ? <ProviderLogo id={value.harness} size={14} /> : <Users size={13} aria-hidden />}
           <span className="prov-trigger-text">
-            <span className="prov-pill-name">Workers</span>
-            {workerName && (
-              <span className="prov-trigger-model">
-                · {workerName}
-                {value?.model ? ` · ${mLabel}` : ""}
-              </span>
-            )}
+            <span className="prov-pill-prefix">Workers</span>
+            <span className="prov-pill-name">
+              {workerName ? (value?.model || mLabel !== "default model" ? mLabel : workerName) : "Select"}
+            </span>
           </span>
           <ChevronDown size={11} className="prov-chev" aria-hidden />
         </button>

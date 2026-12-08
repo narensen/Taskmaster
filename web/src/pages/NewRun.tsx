@@ -321,12 +321,10 @@ export function NewRun() {
             <div className="composer-foot-unified">
               <div className="composer-group composer-models">
                 <ModePicker value={runMode} onChange={setRunMode} />
-                <span className="composer-pill-sep" aria-hidden />
                 {runMode !== "code" ? (
                   <ProviderPicker
                     label={runMode === "agent" ? "Direct agent provider" : "Model provider"}
                     variant="pill"
-                    prefix={runMode === "agent" ? "Agent" : "Model"}
                     side="bottom"
                     providers={list}
                     loading={providers.isLoading}

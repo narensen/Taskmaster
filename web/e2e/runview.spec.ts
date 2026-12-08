@@ -255,8 +255,9 @@ test("Review sits in the mode picker of a finished run, not in a box after every
   await expect(page.getByTestId("done-summary")).toBeVisible();
   // No review box until a review is asked for.
   await expect(page.getByTestId("review-card")).toHaveCount(0);
+  await page.getByTestId("mode-picker").click();
   await page.getByTestId("mode-review").click();
-  await expect(page.getByTestId("mode-review")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("mode-picker")).toHaveAttribute("data-mode", "review");
   await page.locator(".composer-input").last().click();
   await page.keyboard.type("Look hard at the cart totals");
   await page.keyboard.press("Enter");

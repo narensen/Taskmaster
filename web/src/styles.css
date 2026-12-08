@@ -25275,16 +25275,23 @@ a,
 .agent-branch {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-branch + .agent-branch {
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  padding-top: 10px;
 }
 
 .subagents-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-left: 16px;
-  padding-left: 12px;
+  gap: 8px;
+  margin: 2px 0 6px 14px;
+  padding-left: 14px;
   border-left: 1px solid var(--line-strong);
+  min-width: 0;
 }
 
 .subagents-group-head {
@@ -25302,21 +25309,241 @@ a,
 .subagents-stack {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
 }
 
-.agent-card.is-subagent {
-  border-color: var(--line);
-  background: var(--bg-soft);
+.shell .agent-card.is-subagent {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  padding: 2px 0 !important;
+}
+
+.agent-head-row,
+.agent-headline-bar {
+  min-width: 0;
+}
+
+.agent-headline-bar {
+  overflow: hidden;
+  gap: 8px;
+}
+
+.agent-name {
+  flex: 0 1 auto;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-headline-text {
+  flex: 1 1 80px;
+  min-width: 0;
+}
+
+.agent-meta {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .agent-subagent-pill {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 999px;
   border: 1px solid var(--line-strong);
   color: var(--muted);
-  background: var(--bg-elev);
+  background: transparent;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.subagent-live-bar {
+  padding: 0 0 6px;
+  gap: 6px;
+}
+
+.subagent-live-chip {
+  border-radius: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  background: transparent;
+}
+
+.swarm-lens .swarm-field {
+  flex: 1 1 180px;
+  min-width: 160px;
+}
+
+/* T3 Code-style borderless composer dropdowns (no pill boxes, clean logo + model + mode) */
+.shell .composer-foot-unified {
+  align-items: center !important;
+  justify-content: space-between !important;
+  row-gap: 6px !important;
+  column-gap: 6px !important;
+}
+
+.shell .composer-foot-unified .composer-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  row-gap: 6px;
+  min-width: 0;
+}
+
+.shell .composer-foot-unified .composer-models {
+  flex: 1 1 auto !important;
+  min-width: 0;
+}
+
+.shell .composer-foot-unified .model-pill,
+.shell .composer-foot-unified .prov-pill-trigger,
+.shell .composer-foot-unified .prov-pill-trigger.empty,
+.shell .composer-foot-unified .mode-dropdown-trigger,
+.shell .composer-foot-unified .run-opt,
+.shell .composer-foot-unified .select-pill,
+.shell .composer-foot-unified .access-pill,
+.shell .composer-foot-unified .comp-ghost-btn,
+.shell.theme-dark .composer-foot-unified .model-pill,
+.shell.theme-dark .composer-foot-unified .prov-pill-trigger,
+.shell.theme-dark .composer-foot-unified .mode-dropdown-trigger,
+.shell.theme-dark .composer-foot-unified .run-opt,
+.shell.theme-dark .composer-foot-unified .select-pill,
+.shell.theme-dark .composer-foot-unified .access-pill,
+.shell.theme-dark .composer-foot-unified .comp-ghost-btn {
+  border: 0 !important;
+  border-style: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-radius: 6px !important;
+  max-width: none !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 7px !important;
+  gap: 6px !important;
+  font-size: 12.5px !important;
+  color: var(--ink) !important;
+  white-space: nowrap;
+}
+
+.shell .composer-foot-unified .model-pill:hover,
+.shell .composer-foot-unified .prov-pill-trigger:hover,
+.shell .composer-foot-unified .mode-dropdown-trigger:hover,
+.shell .composer-foot-unified .run-opt:hover,
+.shell .composer-foot-unified .select-pill:hover,
+.shell .composer-foot-unified .access-pill:hover,
+.shell .composer-foot-unified .comp-ghost-btn:hover,
+.shell .composer-foot-unified [data-state="open"] {
+  border: 0 !important;
+  background: var(--bg-hover) !important;
+  color: var(--ink) !important;
+}
+
+.shell.theme-dark .composer-foot-unified .model-pill:hover,
+.shell.theme-dark .composer-foot-unified .prov-pill-trigger:hover,
+.shell.theme-dark .composer-foot-unified .mode-dropdown-trigger:hover,
+.shell.theme-dark .composer-foot-unified .run-opt:hover,
+.shell.theme-dark .composer-foot-unified .select-pill:hover,
+.shell.theme-dark .composer-foot-unified .access-pill:hover,
+.shell.theme-dark .composer-foot-unified .comp-ghost-btn:hover,
+.shell.theme-dark .composer-foot-unified [data-state="open"] {
+  border: 0 !important;
+  background: var(--bg-hover) !important;
+  color: var(--ink) !important;
+}
+
+.shell .composer-foot-unified .prov-pill-trigger .prov-trigger-text {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.shell .composer-foot-unified .prov-pill-trigger .prov-pill-prefix {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
   flex-shrink: 0;
 }
+
+.shell .composer-foot-unified .prov-pill-trigger .prov-pill-name {
+  color: var(--ink);
+  font-weight: 500;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mode-dropdown-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mode-trigger-label {
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.mode-menu {
+  width: 268px;
+  max-width: 90vw;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mode-menu-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.mode-menu-ico {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.mode-menu-item.on .mode-menu-ico,
+.mode-menu-item:hover .mode-menu-ico {
+  color: var(--ink);
+}
+
+.mode-menu-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mode-menu-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.mode-menu-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.3;
+}
+
+.mode-menu-check {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--ink);
+}
+
 

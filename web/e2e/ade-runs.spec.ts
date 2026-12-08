@@ -11,12 +11,16 @@ test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Lo
   });
 
   await openFixture("/runs/new");
+  const modePicker = page.getByTestId("mode-picker");
+  await expect(modePicker).toBeVisible();
+  await modePicker.click();
   await expect(page.getByTestId("mode-agent")).toBeVisible();
   await expect(page.getByTestId("mode-code")).toContainText("Swarm");
   await expect(page.getByTestId("workspace-picker")).toBeVisible();
 
-  // Switching to Direct Agent hides the Auto-approve plan gate and replaces Master+Workers with single Agent picker.
+  // Switching to Direct Agent hides the Auto-approve plan gate and swaps Model for Agent picker.
   await page.getByTestId("mode-agent").click();
+  await expect(modePicker).toHaveAttribute("data-mode", "agent");
   await expect(page.getByTestId("direct-mode-note")).toBeVisible();
   await expect(page.getByTestId("agent-model-picker")).toBeVisible();
   await expect(page.getByTestId("master-model-picker")).toHaveCount(0);
@@ -40,6 +44,7 @@ test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Lo
 
   // Reset global mode back to Auto for sibling specs.
   await openFixture("/runs/new");
+  await page.getByTestId("mode-picker").click();
   await page.getByTestId("mode-auto").click();
 });
 

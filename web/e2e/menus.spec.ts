@@ -87,8 +87,34 @@ test("composer model pills align horizontally, hold steady height, and resist di
   });
 
   await openFixture("/runs/new");
-  // Default Auto mode shows one clean Model pill and hides Master/Workers split until explicit Swarm mode is chosen.
+  // Default Auto mode shows one borderless Logo+Model dropdown and hides Master/Workers split until explicit Swarm mode is chosen.
   await expect(page.getByTestId("master-model-picker")).toHaveCount(0);
+  const modePicker = page.getByTestId("mode-picker");
+  const layoutCheck = await page.evaluate(() => {
+    const modeEl = document.querySelector('[data-testid="mode-picker"]');
+    const modelEl = document.querySelector('[data-testid="agent-model-picker"]');
+    if (!modeEl || !modelEl) return null;
+    const mStyle = getComputedStyle(modelEl);
+    const modeStyle = getComputedStyle(modeEl);
+    const mr = modeEl.getBoundingClientRect();
+    const ar = modelEl.getBoundingClientRect();
+    const overlapX = Math.min(mr.right, ar.right) - Math.max(mr.left, ar.left);
+    const overlapY = Math.min(mr.bottom, ar.bottom) - Math.max(mr.top, ar.top);
+    return {
+      hasLogo: !!modelEl.querySelector("svg"),
+      modelBorder: mStyle.borderTopWidth,
+      modeBorder: modeStyle.borderTopWidth,
+      overlaps: overlapX > 0 && overlapY > 0,
+    };
+  });
+  expect(layoutCheck).toEqual({
+    hasLogo: true,
+    modelBorder: "0px",
+    modeBorder: "0px",
+    overlaps: false,
+  });
+  await modePicker.click();
+  await expect(page.getByTestId("mode-menu")).toBeVisible();
   await page.getByTestId("mode-code").click();
   const master = page.getByTestId("master-model-picker");
   await expect(master.locator(".prov-pill-name")).toBeVisible();

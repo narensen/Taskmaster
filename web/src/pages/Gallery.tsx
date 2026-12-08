@@ -718,12 +718,10 @@ export function Gallery() {
                     }}
                   />
                   <ModePicker value={runMode} onChange={setRunMode} />
-                  <span className="composer-pill-sep" aria-hidden />
                   {runMode !== "code" ? (
                     <ProviderPicker
                       label={runMode === "agent" ? "Direct agent provider" : "Model provider"}
                       variant="pill"
-                      prefix={runMode === "agent" ? "Agent" : "Model"}
                       side="bottom"
                       providers={providerList}
                       loading={providers.isLoading}

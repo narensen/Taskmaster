@@ -50,12 +50,13 @@ test("an outside agent gets a token and a setup that works", async ({ open, page
 });
 
 test("a prompt link fills New Run without sending, and drops hidden characters", async ({ open, page }) => {
-  await open(`/runs/new?prompt=${encodeURIComponent("Build a clock​ page")}&mode=agent`);
+  await open(`/runs/new?prompt=${encodeURIComponent("Build a clock\u200b page")}&mode=agent`);
   await expect(page.locator(".composer-input")).toHaveText("Build a clock page");
-  await expect(page.getByTestId("mode-agent")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("mode-picker")).toHaveAttribute("data-mode", "agent");
   await expect(page.getByText("Hidden characters removed")).toBeVisible();
   expect(new URL(page.url()).search).toBe("");
   // Restore the default mode for the other tests in this browser.
+  await page.getByTestId("mode-picker").click();
   await page.getByTestId("mode-auto").click();
 });
 

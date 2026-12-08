@@ -1846,17 +1846,19 @@ export function RunView({ id }: { id: string }) {
                   }}
                   review={settled && !!detail.branch}
                   label="Who takes the next turn"
+                  side="top"
                 />
                 {!detail.active && <SwitchProviders id={id} detail={detail} onSwitched={() => void data.reload()} />}
                 {(runMode === "code" || swarmWorkers.length > 0) && (
                   <button
                     type="button"
-                    className="ghost small"
+                    className="model-pill comp-ghost-btn"
                     onClick={() => setLens("swarm")}
                     title="Manage parallel swarm workers on this run"
                     data-testid="composer-swarm-btn"
                   >
-                    <Network size={12} aria-hidden /> Swarm{swarmWorkers.length > 0 ? ` (${swarmWorkers.length})` : ""}
+                    <Network size={12} aria-hidden />
+                    <span>Swarm{swarmWorkers.length > 0 ? ` (${swarmWorkers.length})` : ""}</span>
                   </button>
                 )}
               </div>

@@ -25,9 +25,7 @@ test("the composer sends a run's permission mode and goal, and the run header sh
   await page.getByTestId("goal-save").click();
   await expect(page.getByTestId("goal-button")).toContainText("`true` passes");
 
-  // A new browser has not chosen how many pages run at once.
-  await page.getByRole("button", { name: "Options" }).click();
-  await page.getByRole("radiogroup", { name: "Pages at once" }).getByRole("radio", { name: "1" }).click();
+  // Start directly without manual page count pickers.
   await page.getByRole("checkbox", { name: "Build without asking me to approve the plan" }).check();
   const sent = page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/runs");
   await page.locator(".composer-input").click();
@@ -66,8 +64,6 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
 
-  await page.getByRole("button", { name: "Options" }).click();
-  await page.getByRole("radiogroup", { name: "Pages at once" }).getByRole("radio", { name: "1" }).click();
   await page.getByRole("checkbox", { name: "Build without asking me to approve the plan" }).check();
   const sent = page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/runs");
   await page.locator(".composer-input").click();

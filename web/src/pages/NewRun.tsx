@@ -32,12 +32,10 @@ import {
   type StagedAttachment,
 } from "../components/RunOptions";
 import { promptLink, readPromptLink } from "../promptLink";
-import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
 import { StarterRecipes, type StarterRecipe } from "../components/StarterRecipes";
 import { afterStart, problemWith, SEATS, seatChoice, suggestLineup, toRequest, useChoice } from "../rolechoice";
-import { prefs, setPrefs } from "../prefs";
 import { useProviders, useSettings } from "../query";
 import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
 import { runStarted } from "../notify";
@@ -57,12 +55,6 @@ export function NewRun() {
   const [doctorOpen, setDoctorOpen] = useState(false);
   const [template, setTemplate] = useState("");
   const settings = useSettings();
-  const max = settings.data?.machine?.max_parallel ?? null;
-  const [pages, setPagesState] = useState<Pages | null>(() => prefs().parallel);
-  const setPages = (v: Pages) => {
-    setPagesState(v);
-    setPrefs({ parallel: v });
-  };
   const [yes, setYes] = useState(false);
   const [runMode, setRunMode] = useRunMode();
   const [workspace, setWorkspace] = useState<WorkspaceMode>("worktree");
@@ -193,7 +185,6 @@ export function NewRun() {
           providers: race,
           mode: runMode,
           yes: runMode === "agent" ? true : yes,
-          parallel: pages == null ? undefined : resolvePages(pages, max ?? 32),
           max_cost_usd: parsed && Number.isFinite(parsed) && parsed > 0 ? parsed : undefined,
           permission_mode: permission ?? undefined,
           computer_use: computerAccess,
@@ -209,11 +200,21 @@ export function NewRun() {
         navigate(`/races/${encodeURIComponent(made.id)}`);
         return;
       }
-      if (runMode === "agent") {
+      let effectiveChoice = choice;
+      if (runMode !== "code") {
         const workerProblem = problemWith(list, worker);
         if (!worker || workerProblem) {
           setAdvanced(true);
-          throw new Error(worker ? `Agent: ${workerProblem}` : "Choose a provider for the agent.");
+          throw new Error(worker ? `Model: ${workerProblem}` : "Choose a provider for the model.");
+        }
+        if (runMode === "auto" && missing.length > 0) {
+          effectiveChoice = {
+            master: choice.master ?? worker,
+            mid: choice.mid ?? worker,
+            worker,
+            reviewer: choice.reviewer ?? worker,
+            verifier: choice.verifier ?? worker,
+          };
         }
       } else {
         if (missing.length) {
@@ -224,13 +225,9 @@ export function NewRun() {
           const problem = problemWith(list, seatChoice(choice, seat.id));
           if (problem) throw new Error(`${seat.label}: ${problem}`);
         }
-        if (pages == null) {
-          setAdvanced(true);
-          throw new Error("Choose how many pages to run at once.");
-        }
       }
-      const { roles, models } = toRequest(choice);
-      const parallel = runMode === "agent" ? 1 : resolvePages(pages!, max ?? 32);
+      const { roles, models } = toRequest(effectiveChoice);
+      const parallel = runMode === "agent" ? 1 : undefined;
       const parsedCap = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
       const max_cost_usd = parsedCap && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : undefined;
       const { id } = await api.createRun({
@@ -251,7 +248,7 @@ export function NewRun() {
         attachments: stagedFiles.map((f) => ({ name: f.name, mime: f.mime, data_base64: f.data_base64 })),
       });
       setStagedFiles([]);
-      void afterStart(choice, settings.data, remember);
+      void afterStart(effectiveChoice, settings.data, remember);
       runStarted(id);
       composer.current?.clear();
       navigate(`/runs/${encodeURIComponent(id)}`);
@@ -325,11 +322,11 @@ export function NewRun() {
               <div className="composer-group composer-models">
                 <ModePicker value={runMode} onChange={setRunMode} />
                 <span className="composer-pill-sep" aria-hidden />
-                {runMode === "agent" ? (
+                {runMode !== "code" ? (
                   <ProviderPicker
-                    label="Direct agent provider"
+                    label={runMode === "agent" ? "Direct agent provider" : "Model provider"}
                     variant="pill"
-                    prefix="Agent"
+                    prefix={runMode === "agent" ? "Agent" : "Model"}
                     side="bottom"
                     providers={list}
                     loading={providers.isLoading}
@@ -357,9 +354,6 @@ export function NewRun() {
                       loading={providers.isLoading}
                       value={worker}
                       onChange={(pick) => setSeat("worker", pick)}
-                      pages={pages}
-                      onPages={setPages}
-                      max={max}
                       side="bottom"
                       onMoreRoles={() => setAdvanced(true)}
                     />
@@ -519,10 +513,10 @@ export function NewRun() {
           </div>
         </div>
         <Problem error={action.error} />
-        {!noneInstalled(providers.data) && (missing.length > 0 || pages == null) && (
+        {!noneInstalled(providers.data) && (runMode === "code" ? missing.length > 0 : !worker) && (
           <p className="home-choose">
             <button type="button" className="link" onClick={() => setAdvanced(true)}>
-              {missing.length ? "Choose providers" : "Choose pages at once"}
+              Choose providers
             </button>
             {list.some((pr) => pr.installed) && (
               <>
@@ -541,7 +535,6 @@ export function NewRun() {
                       reviewer: suggested.checker.pick,
                       verifier: suggested.checker.pick,
                     });
-                    if (pages == null) setPages(Math.min(2, max ?? 2));
                     toast("Balanced lineup selected", "Ready to start run.", 2000);
                   }}
                 >
@@ -576,7 +569,6 @@ export function NewRun() {
                 reviewer: suggested.checker.pick,
                 verifier: suggested.checker.pick,
               });
-              if (pages == null) setPages(Math.min(2, max ?? 2));
             }}
           />
         )}
@@ -592,10 +584,10 @@ export function NewRun() {
               className="ask-advanced roles-popup roles-modal"
               role="dialog"
               aria-modal="true"
-              aria-label="Roles and pages"
+              aria-label="Models & options"
             >
               <div className="row between">
-                <h2 className="section-title">Roles and pages</h2>
+                <h2 className="section-title">Models &amp; options</h2>
                 <button type="button" className="icon" aria-label="Close options" onClick={() => setAdvanced(false)}>
                   <X size={15} />
                 </button>
@@ -611,7 +603,6 @@ export function NewRun() {
                 fresh={fresh}
                 missing={missing}
               />
-              <PagesPicker value={pages} onChange={setPages} max={max} />
               <div className="grid two">
                 <Field label="Start from" hint="Template or folder for a new project.">
                   <input list="templates" value={template} onChange={(e) => setTemplate(e.target.value)} placeholder="current project" spellCheck={false} />

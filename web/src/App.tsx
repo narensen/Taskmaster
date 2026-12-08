@@ -41,6 +41,7 @@ import { BootScreenLoader, RouteLoader } from "./components/LaunchLoader";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
 import { UsageButton } from "./components/UsageControl";
+import { RunInteractionPopup, useWaitingRunInteractions } from "./components/RunInteractionPopup";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./components/BotAvatar";
 import type { BotModel3D, BotMood } from "./components/BotScene3D";
 import type { PaletteState } from "./palette";
@@ -1274,6 +1275,8 @@ export function App() {
   const settings = useSettings();
   const { waiting: waitingComputer, clearWaiting: clearWaitingComputer } = useWaitingComputerSession(signedIn);
   const [dismissedHandoffId, setDismissedHandoffId] = useState<string | null>(null);
+  const { interactions: waitingInteractions, refreshInteractions } = useWaitingRunInteractions(signedIn, runs.data, path);
+  const [dismissedInteractionIds, setDismissedInteractionIds] = useState<Set<string>>(() => new Set());
   usePrefetchScreens();
 
   useEffect(() => {
@@ -1790,6 +1793,28 @@ export function App() {
                 onDismiss={setDismissedHandoffId}
               />
             )}
+            {(() => {
+              const runMatch = path.match(/^\/runs\/([^/?#]+)/);
+              const currentRunId = runMatch ? decodeURIComponent(runMatch[1]!) : undefined;
+              const candidate =
+                waitingInteractions.find((it) => !dismissedInteractionIds.has(it.id) && it.kind === "secret") ??
+                waitingInteractions.find((it) => !dismissedInteractionIds.has(it.id) && it.run !== currentRunId);
+              if (!candidate) return null;
+              return (
+                <RunInteractionPopup
+                  item={candidate}
+                  currentRunId={currentRunId}
+                  onResolved={() => refreshInteractions()}
+                  onDismiss={(dismissId) =>
+                    setDismissedInteractionIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(dismissId);
+                      return next;
+                    })
+                  }
+                />
+              );
+            })()}
             <Toasts theme={p.theme} />
           </div>
         </RunsContext.Provider>

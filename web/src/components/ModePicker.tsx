@@ -11,19 +11,19 @@ export const MODES: { id: RunMode; label: string; icon: typeof Bot; title: strin
     id: "auto",
     label: "Auto",
     icon: Wand2,
-    title: "Auto: focused tasks run in a direct agent thread; multi-module builds escalate to Swarm orchestrator.",
+    title: "Auto: model executes directly and decides itself whether heavy workload volume warrants parallel workers.",
   },
   {
     id: "agent",
     label: "Agent",
     icon: Bot,
-    title: "Direct Agent: one interactive agent starts immediately (no plan gate) with Local or Worktree checkout and optional Swarm anytime.",
+    title: "Direct Agent: one interactive agent starts immediately (no plan gate) in Local or Worktree checkout.",
   },
   {
     id: "code",
     label: "Swarm",
     icon: Network,
-    title: "Swarm (Orchestrator): master plans locked contracts and parallel isolated-worktree workers build and verify together.",
+    title: "Swarm (Orchestrator): master plans upfront contracts and parallel isolated-worktree workers build and verify together.",
   },
 ];
 

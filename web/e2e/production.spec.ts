@@ -14,12 +14,12 @@ async function restore(url: string, token: string, project: string) {
 }
 
 async function pickIfNeeded(page: Page) {
-  const choose = page.getByRole("button", { name: /Choose providers|Choose pages at once/ });
-  if (await choose.count()) {
-    const first = choose.first();
-    if (await first.isVisible()) await first.click();
+  const choose = page.getByRole("button", { name: /Choose providers/ });
+  if (!(await choose.count()) || !(await choose.first().isVisible())) {
+    return;
   }
-  await expect(page.getByRole("radiogroup", { name: "Pages at once" })).toBeVisible();
+  await choose.first().click();
+  await expect(page.getByRole("dialog", { name: "Models & options" })).toBeVisible();
   for (const seat of ["Master", "Mid", "Worker", "Reviewer"]) {
     const button = page.getByRole("button", { name: new RegExp(`^${seat} provider`) });
     if (!(await button.isVisible())) continue;
@@ -30,11 +30,6 @@ async function pickIfNeeded(page: Page) {
     await pop.getByRole("listbox", { name: "Providers" }).getByRole("option", { name: /Grok/ }).click();
     await pop.getByRole("option", { name: /Provider default/ }).click();
     await expect(pop).toBeHidden();
-  }
-  const pages = page.getByRole("radiogroup", { name: "Pages at once" });
-  if (await pages.isVisible()) {
-    const one = pages.getByRole("radio", { name: "1", exact: true });
-    if ((await one.getAttribute("aria-checked")) !== "true") await one.click();
   }
 }
 

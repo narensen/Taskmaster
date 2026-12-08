@@ -2,10 +2,8 @@
 // 1. Live Execution DAG (Contracts -> layered parallel dependency Units -> Verification gate)
 //    with rich semantic visual coding, SVG bezier dependency edges, live diff stats, and status pulses.
 // 2. Node Focus Drawer with Targeted Soft-Steer (notes straight to `page:<id>`), Restart, Diff, and Stream jump.
-// 3. Interactive Plan Workbench during `awaiting_approval` so humans can edit briefs, globs,
-//    difficulty tiers, dependencies, and contracts inline before approving!
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -13,33 +11,26 @@ import {
   CheckCircle2,
   Circle,
   CircleDot,
-  Edit3,
   FileCode2,
   GitBranch,
   Layers,
-  Plus,
   RotateCw,
-  Save,
   Send,
   ShieldCheck,
   Sparkles,
   Square,
-  Trash2,
   X,
 } from "lucide-react";
 import {
   api,
-  type ContractFile,
   type DiffStats,
   type PagePlan,
   type PageState,
   type PageView,
-  type Plan,
   type RunDetail,
 } from "../api";
 import { usd } from "../format";
 import { toast } from "../overlay";
-import { SelectMenu } from "../components/SelectMenu";
 import { GlobFiles } from "./GlobFiles";
 import { shownPageState, type Surface } from "./model";
 
@@ -102,10 +93,6 @@ function StateGlyph({ state }: { state: ShownState }) {
   return <Circle size={13} className="dag-ico queued" aria-hidden />;
 }
 
-function clonePlan(plan: Plan): Plan {
-  return JSON.parse(JSON.stringify(plan)) as Plan;
-}
-
 export function MissionLens({
   id,
   detail,
@@ -132,32 +119,13 @@ export function MissionLens({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [steerText, setSteerText] = useState("");
   const [steering, setSteering] = useState(false);
-
-  // Interactive Plan Workbench state
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState<Plan | null>(null);
-  const [savingPlan, setSavingPlan] = useState(false);
   const [approving, setApproving] = useState(false);
   const [rfcPath, setRfcPath] = useState<string | null>(null);
   const [rfcContent, setRfcContent] = useState("");
   const [rfcResult, setRfcResult] = useState<{ compatible: boolean; breaking_changes?: string[]; summary?: string } | null>(null);
   const [testingRfc, setTestingRfc] = useState(false);
 
-  useEffect(() => {
-    if (!awaiting) {
-      setEditing(false);
-      setDraft(null);
-    }
-  }, [awaiting]);
-
-  const startEdit = () => {
-    if (!plan) return;
-    setDraft(clonePlan(plan));
-    setEditing(true);
-    setSelectedId(null);
-  };
-
-  const activePlan = editing && draft ? draft : plan;
+  const activePlan = plan;
 
   // Build DAG geometry
   const graph = useMemo(() => {
@@ -291,30 +259,9 @@ export function MissionLens({
     }
   };
 
-  const savePlanChanges = async () => {
-    if (!draft) return;
-    setSavingPlan(true);
-    try {
-      await api.updatePlan(id, draft);
-      setEditing(false);
-      setDraft(null);
-      toast("Plan updated", "Saved edited units and dependency graph", 2500);
-      onReload();
-    } catch (err) {
-      toast("Plan validation failed", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingPlan(false);
-    }
-  };
-
   const approveAndBuild = async () => {
     setApproving(true);
     try {
-      if (editing && draft) {
-        await api.updatePlan(id, draft);
-        setEditing(false);
-        setDraft(null);
-      }
       await api.approve(id);
       onApproved();
     } catch (err) {
@@ -400,28 +347,6 @@ export function MissionLens({
           {activePlan.summary && <p className="mission-summary">{activePlan.summary}</p>}
         </div>
         <div className="mission-header-actions">
-          {awaiting && !editing && (
-            <button type="button" className="small" onClick={startEdit} data-testid="edit-plan-btn">
-              <Edit3 size={13} aria-hidden /> Edit plan
-            </button>
-          )}
-          {awaiting && editing && (
-            <>
-              <button
-                type="button"
-                className="ghost small"
-                onClick={() => {
-                  setEditing(false);
-                  setDraft(null);
-                }}
-              >
-                Cancel edits
-              </button>
-              <button type="button" className="small" disabled={savingPlan} onClick={() => void savePlanChanges()}>
-                <Save size={13} aria-hidden /> {savingPlan ? "Saving…" : "Save plan"}
-              </button>
-            </>
-          )}
           {awaiting && (
             <button
               type="button"
@@ -430,7 +355,7 @@ export function MissionLens({
               onClick={() => void approveAndBuild()}
               data-testid="mission-approve-btn"
             >
-              <Check size={13} aria-hidden /> {approving ? "Starting…" : editing ? "Save & Approve" : "Approve & Build"}
+              <Check size={13} aria-hidden /> {approving ? "Starting…" : "Approve & Build"}
             </button>
           )}
         </div>
@@ -574,7 +499,7 @@ export function MissionLens({
       </div>
 
       {/* Node Focus Drawer (Inspect + Targeted Soft-Steer) */}
-      {selected && !editing && (
+      {selected && (
         <section className="mission-drawer" aria-label={`Unit ${selected.page.id} details`}>
           <header className="mission-drawer-head">
             <div className="row gap">
@@ -672,7 +597,7 @@ export function MissionLens({
       )}
 
       {/* Mid-flight Contract RFC compatibility checker */}
-      {!editing && activePlan.contracts.length > 0 && (
+      {activePlan.contracts.length > 0 && (
         <section className="studio-card mission-rfc" aria-label="Contract compatibility">
           <div className="row between gap wrap">
             <div className="row gap">
@@ -721,166 +646,6 @@ export function MissionLens({
                   </span>
                 )}
               </div>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Interactive Plan Workbench (during awaiting_approval) */}
-      {awaiting && editing && draft && (
-        <section className="plan-workbench" aria-label="Interactive plan workbench" data-testid="plan-workbench">
-          <div className="plan-workbench-head">
-            <div>
-              <h3>Interactive Plan Workbench</h3>
-              <p className="muted small">
-                Adjust unit scope, owned globs, difficulty tier, dependencies, or contracts. The DAG above updates live.
-              </p>
-            </div>
-            <button
-              type="button"
-              className="small"
-              onClick={() => {
-                const nextNum = draft.pages.length + 1;
-                const newPage: PagePlan = {
-                  id: `unit-${nextNum}`,
-                  route: "",
-                  owned_glob: `src/unit_${nextNum}/**`,
-                  cites: [],
-                  brief: "Describe what this unit should implement.",
-                  done: "",
-                  depends_on: [],
-                  difficulty: "normal",
-                };
-                setDraft({ ...draft, pages: [...draft.pages, newPage] });
-              }}
-            >
-              <Plus size={13} aria-hidden /> Add unit
-            </button>
-          </div>
-
-          <div className="workbench-units">
-            {draft.pages.map((p, idx) => {
-              const otherIds = draft.pages.filter((_, j) => j !== idx).map((x) => x.id);
-              const updatePage = (patch: Partial<PagePlan>) => {
-                const next = draft.pages.map((item, j) => (j === idx ? { ...item, ...patch } : item));
-                setDraft({ ...draft, pages: next });
-              };
-              const toggleDep = (depId: string) => {
-                const cur = p.depends_on ?? [];
-                const nextDeps = cur.includes(depId) ? cur.filter((x) => x !== depId) : [...cur, depId];
-                updatePage({ depends_on: nextDeps });
-              };
-              return (
-                <div key={idx} className="workbench-unit-card">
-                  <div className="workbench-unit-row">
-                    <label className="workbench-field">
-                      <span>Unit ID</span>
-                      <input
-                        className="mono"
-                        value={p.id}
-                        onChange={(e) => updatePage({ id: e.target.value })}
-                      />
-                    </label>
-                    <label className="workbench-field grow">
-                      <span>Owned Glob</span>
-                      <input
-                        className="mono"
-                        value={p.owned_glob}
-                        onChange={(e) => updatePage({ owned_glob: e.target.value })}
-                      />
-                    </label>
-                    <div className="workbench-field">
-                      <span>Difficulty</span>
-                      <SelectMenu
-                        ariaLabel="Difficulty"
-                        value={p.difficulty ?? "normal"}
-                        onChange={(v) => updatePage({ difficulty: v })}
-                        options={[
-                          { value: "easy", label: "easy (low effort)" },
-                          { value: "normal", label: "normal (default)" },
-                          { value: "hard", label: "hard (mid tier / high effort)" },
-                        ]}
-                      />
-                    </div>
-                    {draft.pages.length > 1 && (
-                      <button
-                        type="button"
-                        className="icon danger-ico"
-                        title="Remove unit"
-                        onClick={() => {
-                          const removedId = p.id;
-                          const next = draft.pages
-                            .filter((_, j) => j !== idx)
-                            .map((item) => ({
-                              ...item,
-                              depends_on: (item.depends_on ?? []).filter((d) => d !== removedId),
-                            }));
-                          setDraft({ ...draft, pages: next });
-                        }}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    )}
-                  </div>
-                  <label className="workbench-field">
-                    <span>Brief</span>
-                    <textarea
-                      rows={2}
-                      value={p.brief}
-                      onChange={(e) => updatePage({ brief: e.target.value })}
-                    />
-                  </label>
-                  <label className="workbench-field">
-                    <span>Done criteria</span>
-                    <input
-                      value={p.done ?? ""}
-                      onChange={(e) => updatePage({ done: e.target.value })}
-                      placeholder="What must exist and pass?"
-                    />
-                  </label>
-                  {otherIds.length > 0 && (
-                    <div className="workbench-deps">
-                      <span className="muted small">Depends on:</span>
-                      {otherIds.map((oid) => {
-                        const checked = (p.depends_on ?? []).includes(oid);
-                        return (
-                          <label key={oid} className={`toggle-chip small ${checked ? "on" : ""}`}>
-                            <input type="checkbox" checked={checked} onChange={() => toggleDep(oid)} />
-                            {oid}
-                          </label>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-
-          {draft.contracts.length > 0 && (
-            <div className="workbench-contracts">
-              <h4>Shared Contracts ({draft.contracts.length})</h4>
-              {draft.contracts.map((c: ContractFile, cIdx: number) => (
-                <div key={cIdx} className="workbench-contract-card">
-                  <input
-                    className="mono"
-                    value={c.path}
-                    onChange={(e) => {
-                      const next = draft.contracts.map((item, j) => (j === cIdx ? { ...item, path: e.target.value } : item));
-                      setDraft({ ...draft, contracts: next });
-                    }}
-                  />
-                  <textarea
-                    className="mono"
-                    rows={4}
-                    value={c.content}
-                    onChange={(e) => {
-                      const next = draft.contracts.map((item, j) => (j === cIdx ? { ...item, content: e.target.value } : item));
-                      setDraft({ ...draft, contracts: next });
-                    }}
-                  />
-                </div>
-              ))}
             </div>
           )}
         </section>

@@ -186,6 +186,10 @@ export interface RunSummary {
   amendments: number;
   /** Risky tool calls waiting for a person. */
   pending_approvals?: number;
+  /** Open agent questions or secret/sudo prompts waiting for a person. */
+  pending_interactions?: number;
+  /** Open MCP URL/form elicitations waiting for a person. */
+  pending_elicitations?: number;
   /** The first line of the prompt, sent with the list so a card need not fetch the run. */
   prompt_head?: string | null;
   /** First and last ledger timestamps, for the sidebar's clocks. */
@@ -273,6 +277,28 @@ export interface RunLimit {
 export type CancelMode = "graceful" | "force";
 export type WorkspaceMode = "worktree" | "local";
 
+export interface RunCheckRecord {
+  name: string;
+  status: "passed" | "failed" | "skipped" | "waived" | string;
+  duration_ms?: number | null;
+  detail?: string | null;
+}
+
+export interface RunPendingItem {
+  kind: string;
+  title: string;
+  detail?: string | null;
+  action?: string | null;
+}
+
+export interface RunSummaryReport {
+  takeaway: string;
+  files: string[];
+  checks: RunCheckRecord[];
+  pending: RunPendingItem[];
+  generated_at: string;
+}
+
 export interface RunDetail extends RunSummary {
   plan: Plan | null;
   /** The phase being built, from 0, and the one being planned after it passed. */
@@ -299,6 +325,8 @@ export interface RunDetail extends RunSummary {
   suggestion?: { text: string; at: string } | null;
   /** Whether coding agents in this run may use Computer & Virtual Chrome CDP tools. */
   computer_use?: boolean;
+  /** Structured run handoff report (`takeaway`, `files`, `checks`, `pending`). */
+  report?: RunSummaryReport | null;
 }
 
 export interface Flag {
@@ -2359,8 +2387,11 @@ export const api = {
       `/api/runs/${enc(id)}/contracts/propose`,
       { path, proposed_content },
     ),
-  approvals: (run: string) =>
-    call<{ approvals: ToolApproval[]; mode: ApprovalMode; timeout_secs: number }>("GET", `/api/approvals?run=${enc(run)}`),
+  approvals: (run?: string) =>
+    call<{ approvals: ToolApproval[]; mode: ApprovalMode; timeout_secs: number }>(
+      "GET",
+      run ? `/api/approvals?run=${enc(run)}` : "/api/approvals",
+    ),
   approveTool: (id: string) => call<{ id: string; allowed: boolean }>("POST", `/api/approvals/${enc(id)}/approve`, {}),
   denyTool: (id: string) => call<{ id: string; allowed: boolean }>("POST", `/api/approvals/${enc(id)}/deny`, {}),
   /** Save role choices. Roles left out keep what was saved; an empty string forgets one. */

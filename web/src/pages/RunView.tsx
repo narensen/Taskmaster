@@ -3,7 +3,7 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowDown, ArrowUp, Bookmark, Check, Code2, Crosshair, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
+import { Activity, AlertCircle, AlertTriangle, ArrowDown, ArrowUp, Bookmark, Check, CheckCircle2, Circle, Code2, Crosshair, FileCode2, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
 import { takeAttachments } from "../App";
@@ -239,10 +239,52 @@ function ReviewAsk({ id, started }: { id: string; started: number }) {
   );
 }
 
-function EndLine({ detail, onDiff, onPreview, onRetry }: { detail: RunDetail; onDiff: () => void; onPreview: () => void; onRetry: () => void }) {
+function EndLine({
+  detail,
+  diffStats,
+  onDiff,
+  onPreview,
+  onRetry,
+  onLens,
+  onFocusComposer,
+}: {
+  detail: RunDetail;
+  diffStats: DiffStats | null;
+  onDiff: () => void;
+  onPreview: () => void;
+  onRetry: () => void;
+  onLens: (lens: Lens) => void;
+  onFocusComposer: () => void;
+}) {
+  const [showAllFiles, setShowAllFiles] = useState(false);
   const ok = detail.phase === "done";
   const passed = detail.pages.filter((p) => p.state === "passed").length;
-  const word = detail.cancelled ? "Cancelled" : ok ? (detail.merged && detail.merge_commit ? `Merged into ${detail.base || "the project"}` : "Done") : "Failed";
+  const word = detail.cancelled
+    ? "Cancelled"
+    : ok
+      ? detail.merged && detail.merge_commit
+        ? `Merged into ${detail.base || "the project"}`
+        : "Done"
+      : "Failed";
+  const report = detail.report;
+  const takeaway = report?.takeaway?.trim() || detail.plan?.summary?.trim() || "";
+  const files = report?.files ?? [];
+  const visibleFiles = showAllFiles ? files : files.slice(0, 8);
+  const checks = report?.checks ?? [];
+  const pending = report?.pending ?? [];
+
+  const handlePendingAction = (action?: string | null) => {
+    if (action === "review") {
+      onDiff();
+    } else if (action === "swarm") {
+      onLens("swarm");
+    } else if (action === "stream" || action === "interaction") {
+      onLens("stream");
+    } else {
+      onFocusComposer();
+    }
+  };
+
   return (
     <section className="flow-end" data-testid="done-summary" aria-label="Run result">
       <header className="flow-role">
@@ -250,7 +292,13 @@ function EndLine({ detail, onDiff, onPreview, onRetry }: { detail: RunDetail; on
         <span className="flow-state">
           {passed} of {detail.pages.length} page{detail.pages.length === 1 ? "" : "s"} passed
         </span>
+        {diffStats && diffStats.total.files > 0 && (
+          <span className="flow-diff-badge mono">
+            {diffStats.total.files} file{diffStats.total.files === 1 ? "" : "s"} · +{diffStats.total.added} -{diffStats.total.removed}
+          </span>
+        )}
       </header>
+
       {detail.limit && detail.error ? (
         <LimitNotice id={detail.id} limit={detail.limit} message={detail.error} onDone={onRetry} />
       ) : (
@@ -260,9 +308,96 @@ function EndLine({ detail, onDiff, onPreview, onRetry }: { detail: RunDetail; on
           </p>
         )
       )}
+
+      {takeaway && (
+        <div className="flow-summary-body" data-testid="done-takeaway">
+          <Rich text={takeaway} />
+        </div>
+      )}
+
+      {files.length > 0 && (
+        <div className="flow-files-strip">
+          {visibleFiles.map((file) => (
+            <button key={file} type="button" className="flow-file-chip mono" onClick={onDiff} title={`Inspect ${file}`}>
+              <FileCode2 size={11} aria-hidden /> {file}
+            </button>
+          ))}
+          {files.length > 8 && !showAllFiles && (
+            <button type="button" className="link small" onClick={() => setShowAllFiles(true)}>
+              +{files.length - 8} more
+            </button>
+          )}
+        </div>
+      )}
+
+      {checks.length > 0 && (
+        <div className="flow-checks-row" data-testid="done-checks" aria-label="Verification checks">
+          {checks.map((chk) => {
+            const st = chk.status;
+            return (
+              <span
+                key={chk.name}
+                className={`flow-check-pill st-${st}`}
+                title={chk.detail || `${chk.name}: ${st}`}
+              >
+                {st === "passed" ? (
+                  <CheckCircle2 size={12} aria-hidden />
+                ) : st === "failed" ? (
+                  <XCircle size={12} aria-hidden />
+                ) : st === "waived" ? (
+                  <AlertTriangle size={12} aria-hidden />
+                ) : (
+                  <Circle size={11} aria-hidden />
+                )}
+                <span className="mono">{chk.name}</span>
+                {typeof chk.duration_ms === "number" && chk.duration_ms > 0 && (
+                  <span className="flow-check-ms mono">{(chk.duration_ms / 1000).toFixed(1)}s</span>
+                )}
+                {st !== "passed" && <span className="flow-check-st">{st}</span>}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {pending.length > 0 ? (
+        <div className="flow-pending-box" data-testid="done-pending" aria-label="Pending items">
+          <div className="flow-pending-head">
+            <AlertTriangle size={13} aria-hidden />
+            <span>Pending &amp; next ({pending.length})</span>
+          </div>
+          <ul className="flow-pending-list">
+            {pending.map((item, idx) => (
+              <li key={`${item.kind}-${idx}`} className="flow-pending-item">
+                <div className="flow-pending-copy">
+                  <span className="flow-pending-title">{item.title}</span>
+                  {item.detail && <span className="flow-pending-detail">{item.detail}</span>}
+                </div>
+                {item.action && (
+                  <button type="button" className="ghost small" onClick={() => handlePendingAction(item.action)}>
+                    {item.action === "review"
+                      ? "Review"
+                      : item.action === "swarm"
+                        ? "Swarm"
+                        : item.action === "followup"
+                          ? "Run"
+                          : "Open"}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : ok && detail.merged ? (
+        <p className="flow-life" data-testid="done-pending">
+          Nothing pending — all checks passed and changes merged cleanly.
+        </p>
+      ) : null}
+
       {detail.phase === "failed" && !detail.cancelled && !detail.limit && (
         <RsiPrompt kind="run" run={detail.id} error={detail.error ?? undefined} compact />
       )}
+
       <p className="flow-life">
         {detail.pages.map((p) => `${p.id} ${p.state}`).join("  ·  ")}
       </p>
@@ -328,7 +463,10 @@ export function RunView({ id }: { id: string }) {
   }, [id]);
   useEffect(() => {
     loadElicitations();
-  }, [loadElicitations, detail?.phase]);
+    if (!detail?.active && elicitations.length === 0) return;
+    const timer = window.setInterval(loadElicitations, 3000);
+    return () => window.clearInterval(timer);
+  }, [loadElicitations, detail?.phase, detail?.active, elicitations.length]);
   const [pr, setPr] = useState<string | null>(null);
   useEffect(() => {
     setDesignCaptures([]);
@@ -1457,7 +1595,20 @@ export function RunView({ id }: { id: string }) {
                 </p>
               )
             )}
-            {settled && <EndLine detail={detail} onDiff={() => setLens("review")} onPreview={() => openLivePreview()} onRetry={() => { void data.reload(); data.refollow(); }} />}
+            {settled && (
+              <EndLine
+                detail={detail}
+                diffStats={diffStats}
+                onDiff={() => setLens("review")}
+                onPreview={() => openLivePreview()}
+                onRetry={() => {
+                  void data.reload();
+                  data.refollow();
+                }}
+                onLens={setLens}
+                onFocusComposer={() => composer.current?.focus()}
+              />
+            )}
             {settled && detail.branch && <ReviewAsk id={id} started={reviewStarted} />}
 
             {(pending.length > 0 || delivered.length > 0) && (
@@ -1697,15 +1848,17 @@ export function RunView({ id }: { id: string }) {
                   label="Who takes the next turn"
                 />
                 {!detail.active && <SwitchProviders id={id} detail={detail} onSwitched={() => void data.reload()} />}
-                <button
-                  type="button"
-                  className="ghost small"
-                  onClick={() => setLens("swarm")}
-                  title="Spawn or manage parallel swarm workers on this run"
-                  data-testid="composer-swarm-btn"
-                >
-                  <Network size={12} aria-hidden /> Swarm{swarmWorkers.length > 0 ? ` (${swarmWorkers.length})` : ""}
-                </button>
+                {(runMode === "code" || swarmWorkers.length > 0) && (
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => setLens("swarm")}
+                    title="Manage parallel swarm workers on this run"
+                    data-testid="composer-swarm-btn"
+                  >
+                    <Network size={12} aria-hidden /> Swarm{swarmWorkers.length > 0 ? ` (${swarmWorkers.length})` : ""}
+                  </button>
+                )}
               </div>
               <div className="composer-group composer-end-actions">
                 <span className="muted small run-composer-hint">

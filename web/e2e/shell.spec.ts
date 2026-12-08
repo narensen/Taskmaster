@@ -42,10 +42,11 @@ test("gallery and computer omit project crumbs and git chip, while new run keeps
   await expect(page.locator(".runlist")).toBeVisible();
 });
 
-test("a fresh install chooses no provider and asks for each role", async ({ open, page, daemon }) => {
+test("a fresh install chooses no provider and opens Models & options when requested", async ({ open, page, daemon }) => {
   const settings = await (await fetch(`${daemon.url}/api/settings`, { headers: { authorization: `Bearer ${daemon.token}` } })).json();
   expect(settings.roles).toEqual({});
   await open("/runs/new");
+  await page.getByRole("button", { name: "Choose providers" }).click();
   const deck = page.getByRole("region", { name: "Who plays each role" });
   await expect(deck).toContainText("only do this once");
   for (const seat of ["Master", "Mid", "Worker", "Reviewer"]) {
@@ -54,14 +55,12 @@ test("a fresh install chooses no provider and asks for each role", async ({ open
   await expect(deck.getByText("Remember for this project")).toBeVisible();
 });
 
-test("pages at once is one click, and Max is what this machine runs", async ({ open, page, daemon }) => {
-  const { machine } = await (await fetch(`${daemon.url}/api/settings`, { headers: { authorization: `Bearer ${daemon.token}` } })).json();
+test("pages control is hidden from the user so the model decides slice count automatically", async ({ open, page }) => {
   await open("/runs/new");
-  const group = page.getByRole("radiogroup", { name: "Pages at once" });
-  await group.getByRole("radio", { name: "2" }).click();
-  await expect(group.getByRole("radio", { name: "2" })).toHaveAttribute("aria-checked", "true");
-  await group.getByRole("radio", { name: "Max" }).click();
-  await expect(page.getByText(`${machine.max_parallel} on this machine`)).toBeVisible();
+  await expect(page.getByRole("radiogroup", { name: "Pages at once" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Options" }).click();
+  await expect(page.getByRole("dialog", { name: "Models & options" })).toBeVisible();
+  await expect(page.getByRole("radiogroup", { name: "Pages at once" })).toHaveCount(0);
 });
 
 test("a provider and model are picked in place, and the first run saves them", async ({ openFixture, page, daemon }) => {
@@ -74,6 +73,7 @@ test("a provider and model are picked in place, and the first run saves them", a
     body: JSON.stringify({ roles: none }),
   });
   await openFixture("/runs/new");
+  await page.getByRole("button", { name: "Choose providers" }).click();
   for (const seat of ["Master", "Mid", "Worker", "Reviewer"]) {
     await page.getByRole("button", { name: new RegExp(`^${seat} provider`) }).click();
     const pop = page.locator(".prov-pop").last();
@@ -82,7 +82,7 @@ test("a provider and model are picked in place, and the first run saves them", a
     await pop.getByRole("option", { name: /Provider default/ }).click();
   }
   await expect(page.getByRole("button", { name: /^Master provider: Grok/ })).toBeVisible();
-  await page.getByRole("radiogroup", { name: "Pages at once" }).getByRole("radio", { name: "2" }).click();
+  await page.getByRole("button", { name: "Close options" }).click();
   await page.locator(".composer-input").click();
   await page.keyboard.type("A one page site");
   await page.keyboard.press("Enter");

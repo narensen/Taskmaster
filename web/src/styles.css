@@ -25121,3 +25121,153 @@ a,
   opacity: 0.55;
   cursor: default;
 }
+
+/* Global sudo/secret popup & RunView T3-style handoff summary + pending exposure */
+.run-interact-popup {
+  z-index: 140;
+}
+
+.flow-diff-badge {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+}
+
+.flow-summary-body {
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+
+.flow-files-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.flow-file-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--line-strong);
+}
+
+.flow-checks-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.flow-check-pill.st-passed {
+  color: var(--ok);
+}
+
+.flow-check-pill.st-failed {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.flow-check-pill.st-waived {
+  color: var(--ask);
+  border-color: var(--ask);
+}
+
+.flow-check-pill.st-skipped {
+  color: var(--muted);
+}
+
+.flow-check-ms,
+.flow-check-st {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.flow-pending-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-soft);
+}
+
+.flow-pending-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.flow-pending-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flow-pending-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.flow-pending-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.flow-pending-title {
+  font-size: 12.5px;
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.flow-pending-detail {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.shell .pop,
+.shell .prov-pop,
+.shell .select-pop,
+[data-radix-popper-content-wrapper] {
+  z-index: 160 !important;
+}

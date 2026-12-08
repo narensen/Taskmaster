@@ -156,3 +156,89 @@ test("RunView wires interactive agent questions, Swarm lens, and checkpoint-back
   await page.getByTestId("fork-run-btn").click();
   await expect.poll(() => forkPayload).toMatchObject({ checkpoint_sha: "1234567890abcdef1234567890abcdef12345678" });
 });
+
+test("Global Sudo/Secret popup captures password securely and finished RunView renders Summary, Checks, and Pending items", async ({ openFixture, page, daemon }) => {
+  test.setTimeout(90_000);
+  const fixture = daemon.fixture!;
+  await finishedRun(fixture, "ade-handoff-run", "Plan this small product quickly. A small billing UI.");
+
+  let secretSubmitted: { id: string; value: string } | null = null;
+  await page.route(/\/api\/interactions(?:\/|\?|$)/, async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (req.method() === "POST") {
+      const body = req.postDataJSON() as { value: string };
+      secretSubmitted = { id: url.pathname.split("/").pop() || "", value: body.value };
+      return route.fulfill({ json: { ok: true, id: secretSubmitted.id, kind: "secret", run: "ade-handoff-run" } });
+    }
+    return route.fulfill({
+      json: {
+        interactions: secretSubmitted
+          ? []
+          : [
+              {
+                id: "int-sudo-1",
+                run: "ade-handoff-run",
+                kind: "secret",
+                prompt: "Sudo password: Required to install Playwright dependencies",
+                options: [],
+                secret_name: "SUDO_PASSWORD",
+              },
+            ],
+      },
+    });
+  });
+
+  await page.route("**/api/runs/ade-handoff-run", async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as Record<string, unknown>;
+    await route.fulfill({
+      response: res,
+      json: {
+        ...body,
+        report: {
+          takeaway: "Implemented the billing summary card and wired live webhook retries cleanly.",
+          files: ["src/billing.tsx", "tests/billing.spec.ts"],
+          checks: [
+            { name: "tsc", status: "passed", duration_ms: 800 },
+            { name: "e2e", status: "skipped", detail: "Playwright config detected; E2E suite has not run yet" },
+          ],
+          pending: [
+            { kind: "branch", title: "Branch `tm/billing` not merged yet", detail: "Review diff or open PR", action: "review" },
+            { kind: "e2e", title: "Playwright E2E tests not yet run", detail: "Run `npx playwright test` before merging", action: "followup" },
+          ],
+          generated_at: new Date().toISOString(),
+        },
+      },
+    });
+  });
+
+  // 1. Default Auto mode hides Swarm footer button when unused and has no user page controls.
+  await openFixture("/runs/new");
+  await expect(page.getByRole("radiogroup", { name: "Pages at once" })).toHaveCount(0);
+
+  // 2. Sudo password popup appears globally over /runs/new with masked input and delivers value securely.
+  const popup = page.getByTestId("run-interaction-popup");
+  await expect(popup).toBeVisible();
+  await expect(popup).toContainText("Sudo authentication needed");
+  await expect(popup).toContainText("SUDO_PASSWORD");
+  const pwInput = page.getByTestId("run-popup-input");
+  await expect(pwInput).toHaveAttribute("type", "password");
+  await pwInput.fill("hunter2-secret");
+  await page.getByTestId("run-popup-submit").click();
+  await expect.poll(() => secretSubmitted).toEqual({ id: "int-sudo-1", value: "hunter2-secret" });
+  await expect(popup).toHaveCount(0);
+
+  // 3. RunView shows crisp Summary ("building body"), Verification checks, changed files, and Pending items.
+  await openFixture("/runs/ade-handoff-run");
+  await expect(page.getByTestId("composer-swarm-btn")).toHaveCount(0);
+  await expect(page.getByTestId("done-takeaway")).toContainText("Implemented the billing summary card");
+  const checks = page.getByTestId("done-checks");
+  await expect(checks).toContainText("tsc");
+  await expect(checks).toContainText("e2e");
+  await expect(checks).toContainText("skipped");
+  const pendingBox = page.getByTestId("done-pending");
+  await expect(pendingBox).toContainText("Branch `tm/billing` not merged yet");
+  await expect(pendingBox).toContainText("Playwright E2E tests not yet run");
+});
+

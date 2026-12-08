@@ -8,7 +8,6 @@ import { useEffect, useRef, useState } from "react";
 import type { Provider } from "../api";
 import type { RoleDefault } from "../prefs";
 import { ProviderLogo, providerName } from "../providers/logos";
-import { STEPS, type Pages } from "./PagesPicker";
 import { rove } from "./roving";
 
 export function modelLabel(providers: Provider[], pick: RoleDefault | null): string {
@@ -315,9 +314,6 @@ export function WorkersPicker({
   loading,
   value,
   onChange,
-  pages,
-  onPages,
-  max,
   side = "top",
   align = "start",
   onMoreRoles,
@@ -326,9 +322,6 @@ export function WorkersPicker({
   loading?: boolean;
   value: RoleDefault | null;
   onChange: (pick: RoleDefault) => void;
-  pages: Pages | null;
-  onPages: (v: Pages) => void;
-  max: number | null;
   side?: "top" | "bottom";
   align?: "start" | "end";
   onMoreRoles?: () => void;
@@ -352,32 +345,21 @@ export function WorkersPicker({
   const chosen = value ? providers.find((p) => p.id === value.harness) : undefined;
   const workerName = value ? (chosen?.name ?? providerName(value.harness)) : null;
   const mLabel = modelLabel(providers, value);
-  const countLabel =
-    pages == null
-      ? "Workers"
-      : pages === "max"
-        ? `Max (${max ?? "…"})`
-        : `${pages} worker${pages === 1 ? "" : "s"}`;
-
-  const stepOptions: { v: Pages; label: string; off: boolean }[] = [
-    ...STEPS.map((n) => ({ v: n as Pages, label: String(n), off: max !== null && n > max })),
-    { v: "max", label: "Max", off: false },
-  ];
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen} modal={false}>
       <Popover.Trigger asChild>
         <button
           type="button"
-          className={`model-pill prov-pill-trigger composer-worker-pill ${open ? "on" : ""} ${!value || pages == null ? "empty" : ""}`}
-          aria-label={`Workers: ${countLabel}${workerName ? `, ${workerName}${value?.model ? `, ${mLabel}` : ""}` : ""}`}
-          title={workerName ? `Workers: ${countLabel} · ${workerName} · ${mLabel}` : "Worker provider, model, and parallel count"}
+          className={`model-pill prov-pill-trigger composer-worker-pill ${open ? "on" : ""} ${!value ? "empty" : ""}`}
+          aria-label={`Workers${workerName ? `: ${workerName}${value?.model ? `, ${mLabel}` : ""}` : ": not chosen"}`}
+          title={workerName ? `Workers: ${workerName} · ${mLabel}` : "Worker provider and model (parallelism decided by model)"}
           data-testid="workers-picker"
         >
           <Users size={13} aria-hidden />
           {value?.harness && <ProviderLogo id={value.harness} size={13} />}
           <span className="prov-trigger-text">
-            <span className="prov-pill-name">{countLabel}</span>
+            <span className="prov-pill-name">Workers</span>
             {workerName && (
               <span className="prov-trigger-model">
                 · {workerName}
@@ -401,30 +383,6 @@ export function WorkersPicker({
             onOpenAutoFocus={preventScrollFocus}
           >
             <div className="pop prov-pop workers-pop">
-              <div className="workers-count-bar">
-                <div className="workers-count-label">
-                  <span>Parallel workers</span>
-                  {pages === "max" && max !== null && <span className="muted">{max} on this machine</span>}
-                </div>
-                <div className="workers-count-seg" role="radiogroup" aria-label="Parallel workers">
-                  {stepOptions.map((o) => {
-                    const on = pages === o.v;
-                    return (
-                      <button
-                        key={String(o.v)}
-                        type="button"
-                        role="radio"
-                        aria-checked={on}
-                        disabled={o.off}
-                        className={on ? "on" : ""}
-                        onClick={() => onPages(o.v)}
-                      >
-                        {o.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
               <ProviderColumns
                 providers={providers}
                 loading={loading}

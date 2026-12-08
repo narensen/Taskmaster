@@ -87,6 +87,9 @@ test("composer model pills align horizontally, hold steady height, and resist di
   });
 
   await openFixture("/runs/new");
+  // Default Auto mode shows one clean Model pill and hides Master/Workers split until explicit Swarm mode is chosen.
+  await expect(page.getByTestId("master-model-picker")).toHaveCount(0);
+  await page.getByTestId("mode-code").click();
   const master = page.getByTestId("master-model-picker");
   await expect(master.locator(".prov-pill-name")).toBeVisible();
 
@@ -129,15 +132,14 @@ test("composer model pills align horizontally, hold steady height, and resist di
   await expect(pop).toBeHidden();
   await expect(master).toHaveAttribute("aria-label", /Grok, Grok 4/);
 
-  // WorkersPicker shows count bar and lets you set count + specific worker model.
+  // WorkersPicker lets you pick specific worker model without exposing manual page/worker counts.
   const workers = page.getByTestId("workers-picker");
   await workers.click();
   const wpop = page.locator(".workers-pop");
   await expect(wpop).toBeVisible();
-  await wpop.getByRole("radio", { name: "2" }).click();
+  await expect(wpop.getByRole("radiogroup", { name: "Parallel workers" })).toHaveCount(0);
   await wpop.getByRole("listbox", { name: "Providers" }).getByRole("option", { name: /Codex/ }).click();
   await wpop.getByRole("option", { name: "GPT-5.1 Codex Mini" }).click();
   await expect(wpop).toBeHidden();
-  await expect(workers).toContainText("2 workers");
   await expect(workers).toContainText("GPT-5.1 Codex Mini");
 });

@@ -25,7 +25,6 @@ import {
 } from "lucide-react";
 import { api, callAt, type DoctorReport, type PermissionMode, type RunSummary, type WorkspaceMode } from "../api";
 import { RoleDeck } from "../components/RoleDeck";
-import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
 import { StarterRecipes, type StarterRecipe } from "../components/StarterRecipes";
@@ -38,7 +37,7 @@ import { Loading } from "../ui";
 import { Link, navigate } from "../router";
 import { ExternalLink } from "../paths";
 import { approvalLabel, isUnpriced, phaseLabel, tokens, usd } from "../format";
-import { isRunUnread, markRunSeen, motionOn, prefs, setPrefs, usePrefs } from "../prefs";
+import { isRunUnread, markRunSeen, motionOn, setPrefs, usePrefs } from "../prefs";
 import { byRecent, flagsOf, ordered, toggleFlag, useRuns } from "../runs";
 import { dropOnRun } from "../App";
 import { consumeCloneRequest } from "../commands";
@@ -407,12 +406,6 @@ export function Gallery() {
       window.removeEventListener("keydown", onKey);
     };
   }, [rolesOpen]);
-  const max = settings.data?.machine?.max_parallel ?? null;
-  const [pages, setPagesState] = useState<Pages | null>(() => prefs().parallel);
-  const setPages = (v: Pages) => {
-    setPagesState(v);
-    setPrefs({ parallel: v });
-  };
   const masterPick = seatChoice(choice, "master");
   const workerPick = seatChoice(choice, "worker");
   const providerList = providers.data ?? [];
@@ -459,7 +452,6 @@ export function Gallery() {
       verifier: suggested.checker.pick,
     };
     applyChoice(next);
-    if (pages == null) setPages(Math.min(2, max ?? 2));
     return true;
   };
 
@@ -469,7 +461,7 @@ export function Gallery() {
     if (recipe.mode) setRunMode(recipe.mode);
     composer.current?.setText(recipe.prompt);
     composer.current?.focus();
-    if (missing.length > 0 || pages == null) {
+    if (missing.length > 0) {
       autoFillDefaults(providerList);
     }
   };
@@ -541,11 +533,21 @@ export function Gallery() {
     const prompt = messageText(m);
     void action.run("create", async () => {
       if (!prompt) throw new Error("Write what to build first.");
-      if (runMode === "agent") {
+      let effectiveChoice = choice;
+      if (runMode !== "code") {
         const wProblem = problemWith(providerList, workerPick);
         if (!workerPick || wProblem) {
           setRolesOpen(true);
-          throw new Error(workerPick ? `Agent: ${wProblem}` : "Choose a provider for the agent.");
+          throw new Error(workerPick ? `Model: ${wProblem}` : "Choose a provider for the model.");
+        }
+        if (runMode === "auto" && missing.length > 0) {
+          effectiveChoice = {
+            master: choice.master ?? workerPick,
+            mid: choice.mid ?? workerPick,
+            worker: workerPick,
+            reviewer: choice.reviewer ?? workerPick,
+            verifier: choice.verifier ?? workerPick,
+          };
         }
       } else {
         if (missing.length) {
@@ -559,13 +561,9 @@ export function Gallery() {
             throw new Error(`${seat.label}: ${problem}`);
           }
         }
-        if (pages == null) {
-          setRolesOpen(true);
-          throw new Error("Choose how many pages to run at once.");
-        }
       }
-      const { roles, models: chosen } = toRequest(choice);
-      const parallel = runMode === "agent" ? 1 : resolvePages(pages!, max ?? 32);
+      const { roles, models: chosen } = toRequest(effectiveChoice);
+      const parallel = runMode === "agent" ? 1 : undefined;
       const parsedCap = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
       const max_cost_usd = parsedCap && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : undefined;
       // The folder is named for the description unless a name was given; a taken name gets a number.
@@ -602,7 +600,7 @@ export function Gallery() {
       if (!created.id) throw new Error("The project was created, but the first run did not start.");
       setStagedFiles([]);
       setSelectedTemplate("");
-      void afterStart(choice, settings.data, true);
+      void afterStart(effectiveChoice, settings.data, true);
       runStarted(created.id);
       composer.current?.clear();
       setNewName("");
@@ -721,11 +719,11 @@ export function Gallery() {
                   />
                   <ModePicker value={runMode} onChange={setRunMode} />
                   <span className="composer-pill-sep" aria-hidden />
-                  {runMode === "agent" ? (
+                  {runMode !== "code" ? (
                     <ProviderPicker
-                      label="Direct agent provider"
+                      label={runMode === "agent" ? "Direct agent provider" : "Model provider"}
                       variant="pill"
-                      prefix="Agent"
+                      prefix={runMode === "agent" ? "Agent" : "Model"}
                       side="bottom"
                       providers={providerList}
                       loading={providers.isLoading}
@@ -753,9 +751,6 @@ export function Gallery() {
                         loading={providers.isLoading}
                         value={workerPick}
                         onChange={(pick) => setSeat("worker", pick)}
-                        pages={pages}
-                        onPages={setPages}
-                        max={max}
                         side="bottom"
                         onMoreRoles={() => setRolesOpen((v) => !v)}
                       />
@@ -886,16 +881,12 @@ export function Gallery() {
         {mode === "new" &&
           !firstRun &&
           !rolesOpen &&
-          (runMode === "agent" ? missing.includes("worker") : missing.length > 0 || pages == null) && (
+          (runMode === "code" ? missing.length > 0 : !workerPick) && (
           <p className="home-choose">
             <button type="button" className="link" onClick={() => setRolesOpen(true)}>
-              {missing.length ? "Choose providers" : "Choose pages at once"}
+              Choose providers
             </button>
-            {runMode !== "agent" && missing.length > 0 && pages == null
-              ? " and how many pages to run at once"
-              : missing.length > 0
-                ? " for each role, then you only do this once"
-                : ""}
+            {runMode === "code" ? " for each role, then you only do this once" : ""}
             {providerList.some((pr) => pr.installed) && (
               <>
                 {" · "}
@@ -932,9 +923,9 @@ export function Gallery() {
         )}
         <div className="roles-pop-anchor">
           {rolesOpen && (
-            <div ref={rolesPopRef} className="home-roles ask-advanced roles-popup" role="dialog" aria-label="Roles and pages">
+            <div ref={rolesPopRef} className="home-roles ask-advanced roles-popup" role="dialog" aria-label="Models & options">
               <div className="row between">
-                <h2 className="section-title">Roles and pages</h2>
+                <h2 className="section-title">Models &amp; options</h2>
                 <button type="button" className="icon" aria-label="Close roles" onClick={() => setRolesOpen(false)}>
                   <X size={14} />
                 </button>
@@ -949,7 +940,6 @@ export function Gallery() {
                 fresh={fresh}
                 missing={missing}
               />
-              <PagesPicker value={pages} onChange={setPages} max={max} />
               <div className="home-run-extras">
                 <SelectMenu
                   ariaLabel="Run budget cap"

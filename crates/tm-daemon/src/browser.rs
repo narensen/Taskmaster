@@ -235,7 +235,7 @@ pub struct PageBrowsers {
     sites: Mutex<HashMap<String, Arc<Site>>>,
 }
 
-const TOOL_NAMES: [&str; 14] = [
+const TOOL_NAMES: [&str; 15] = [
     "browser_open",
     "browser_snapshot",
     "browser_click",
@@ -250,6 +250,7 @@ const TOOL_NAMES: [&str; 14] = [
     "browser_screenshot",
     "browser_console",
     "browser_audit",
+    "browser_devtools",
 ];
 
 impl PageBrowsers {
@@ -540,6 +541,14 @@ impl PageBrowsers {
                         Ok(Err(err)) => issues.push(format!("[audit] UI audit error: {err:#}")),
                         Err(_) => issues.push("[audit] UI audit timed out after 30s".to_string()),
                     }
+                    if let Ok(vitals) = evaluate(browser, &session, DEVTOOLS_PROBE_JS).await
+                        && vitals["cls"].as_f64().is_some_and(|c| c > 0.25)
+                    {
+                        issues.push(format!(
+                            "[devtools] cumulative layout shift is {:.2} (> 0.25); reserve image/container dimensions",
+                            vitals["cls"].as_f64().unwrap_or(0.0)
+                        ));
+                    }
                 }
                 if issues.is_empty() {
                     Ok(text(format!("AUDIT_OK: 0 errors, 0 DOM/UI defects on {url}.")))
@@ -684,10 +693,46 @@ impl PageBrowsers {
                     .await?;
                 Ok(text(format!("prefers-color-scheme set to {scheme}")))
             }
+            "browser_devtools" => {
+                let url = site.last.lock().unwrap().clone();
+                let vitals = evaluate(browser, &session, DEVTOOLS_PROBE_JS).await?;
+                let failed = collect_problems(browser, &session, &url);
+                Ok(text(serde_json::to_string_pretty(&json!({
+                    "url": url,
+                    "vitals": vitals,
+                    "problems": failed,
+                }))?))
+            }
             other => bail!("unknown browser tool `{other}`"),
         }
     }
 }
+
+const DEVTOOLS_PROBE_JS: &str = r#"(() => {
+  let cls = 0;
+  for (const e of (performance.getEntriesByType("layout-shift") || [])) {
+    if (!e.hadRecentInput) cls += (e.value || 0);
+  }
+  const nav = performance.getEntriesByType("navigation")[0];
+  const slow = (performance.getEntriesByType("resource") || [])
+    .filter((r) => r.duration > 1000)
+    .slice(0, 10)
+    .map((r) => ({ name: r.name, ms: Math.round(r.duration), kind: r.initiatorType }));
+  const headings = [...document.querySelectorAll("h1,h2,h3,h4,h5,h6")].map((h) => Number(h.tagName.slice(1)));
+  let skippedHeadings = 0;
+  for (let i = 1; i < headings.length; i++) if (headings[i] - headings[i - 1] > 1) skippedHeadings++;
+  const clickableDivs = [...document.querySelectorAll("div[onclick],span[onclick]")].filter((el) => !el.getAttribute("role")).length;
+  return {
+    cls: Math.round(cls * 1000) / 1000,
+    dcl_ms: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
+    load_ms: nav ? Math.round(nav.loadEventEnd) : null,
+    has_main_landmark: !!document.querySelector("main,[role=main]"),
+    skipped_headings: skippedHeadings,
+    clickable_divs_without_role: clickableDivs,
+    slow_resources: slow,
+    dom_nodes: document.querySelectorAll("*").length
+  };
+})()"#;
 
 fn collect_problems(browser: &Browser, session: &str, url: &str) -> Vec<String> {
     let mut found = problems(&browser.events, session, url, false);
@@ -888,6 +933,7 @@ impl Extension for PageBrowsers {
             json!({ "name": "browser_screenshot", "description": "A screenshot of the open page, to check how it looks.", "inputSchema": { "type": "object", "properties": { "full_page": { "type": "boolean" } } } }),
             json!({ "name": "browser_console", "description": "Console errors, uncaught exceptions, failed loads, broken images/blank DOM, and blocked requests since the page was opened.", "inputSchema": { "type": "object", "properties": {} } }),
             json!({ "name": "browser_audit", "description": format!("Run the full runtime, DOM, and UI quality audit on the open page (or an optional path) in a real browser: console errors, broken images, blank page, h1, labels, control styling, :focus-visible, 360px overflow, form probe, and localStorage corruption recovery. Loop fixes until it reports AUDIT_OK. {on}"), "inputSchema": optional_path }),
+            json!({ "name": "browser_devtools", "description": "Inspect Core Web Vitals (CLS, DOMContentLoaded, load timing), slow resources (>1s), ARIA landmarks, heading hierarchy, and failed network/console events on the open preview page.", "inputSchema": { "type": "object", "properties": {} } }),
         ]
     }
 
@@ -943,7 +989,7 @@ mod tests {
         let other = Grant { run: "r".into(), page: "elsewhere".into(), unit: String::new() };
         let origin = browsers.attach("pantry", &dir).unwrap();
         assert!(browsers.attached("pantry"));
-        assert_eq!(browsers.tools(&mine).len(), 14);
+        assert_eq!(browsers.tools(&mine).len(), TOOL_NAMES.len());
         assert!(browsers.tools(&other).is_empty(), "a page with no preview gets no browser");
         assert!(browsers.call(&mine, "cite", &json!({})).await.is_none(), "not a browser tool");
 
@@ -968,6 +1014,8 @@ mod tests {
         let audited = text_of(&browsers.call(&mine, "browser_audit", &json!({ "path": "/index.html" })).await.unwrap());
         assert!(audited.contains("AUDIT_FAILED:"), "{audited}");
         assert!(audited.contains("BROKEN_IMAGE") && audited.contains("[label]"), "{audited}");
+        let dev = text_of(&browsers.call(&mine, "browser_devtools", &json!({})).await.unwrap());
+        assert!(dev.contains("\"cls\"") && dev.contains("\"dom_nodes\""), "{dev}");
 
         let shot = browsers.call(&mine, "browser_screenshot", &json!({})).await.unwrap();
         assert_eq!(shot["content"][0]["mimeType"], "image/jpeg");

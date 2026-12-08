@@ -454,45 +454,62 @@ const WAIT_MAX: Duration = Duration::from_secs(600);
 
 fn tools() -> Value {
     let run = json!({ "type": "string", "description": "The run id, such as run-1a2b3c4d" });
+    let ro = json!({ "readOnlyHint": true, "destructiveHint": false });
+    let rw = json!({ "readOnlyHint": false, "destructiveHint": false });
+    let ui_run = json!({ "ui": { "resourceUri": "ui://taskmaster/run" } });
     json!([
         { "name": "taskmaster_list_runs",
           "description": "List this project's recent Taskmaster runs: id, phase, whether it is working or needs a person, and the first line of its request.",
+          "annotations": ro,
           "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer", "minimum": 1, "maximum": 50 } } } },
         { "name": "taskmaster_start_run",
           "description": "Start a Taskmaster run in the open project with the person's saved providers. mode: `agent` (one agent does it all), `code` (a master plans and parallel workers build), or `auto` (Taskmaster picks). With approve=false a planned run waits for approval; call taskmaster_approve or let the person approve in the app.",
+          "annotations": rw,
+          "_meta": ui_run,
           "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
               "prompt": { "type": "string" },
               "mode": { "type": "string", "enum": ["auto", "code", "agent"] },
               "approve": { "type": "boolean", "description": "Build as soon as the plan is ready. Default false." } } } },
         { "name": "taskmaster_run_status",
           "description": "One run's phase, pages, spend, error and its link in the Taskmaster app.",
+          "annotations": ro,
+          "_meta": ui_run,
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run } } },
         { "name": "taskmaster_wait",
           "description": "Wait until a run stops working: done, failed, cancelled, or waiting on a person (a plan to approve or a risky tool call). Returns its status. timeout_secs defaults to 60, at most 600.",
+          "annotations": ro,
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run, "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 600 } } } },
         { "name": "taskmaster_read_run",
           "description": "What a run did, kept short: the request, the plan, each agent's latest words and edited files, errors, and notes. max_chars defaults to 6000.",
+          "annotations": ro,
+          "_meta": ui_run,
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run, "max_chars": { "type": "integer", "minimum": 500, "maximum": 40000 } } } },
         { "name": "taskmaster_send_note",
           "description": "Send a note to a run. While it works, the master reads it before the next worker. On a finished run it starts a new turn below the last one; mode picks who takes it (agent, code or auto).",
+          "annotations": rw,
           "inputSchema": { "type": "object", "required": ["run", "text"], "properties": {
               "run": run, "text": { "type": "string" },
               "to": { "type": "string", "description": "master (default), workers, page:<id>, reviewer or verifier" },
               "mode": { "type": "string", "enum": ["auto", "code", "agent"] } } } },
         { "name": "taskmaster_approve",
           "description": "Approve a run's plan so its workers start building.",
+          "annotations": rw,
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run } } },
         { "name": "taskmaster_cancel",
           "description": "Stop a run now. Pages that passed stay; it can be resumed in the app.",
+          "annotations": { "readOnlyHint": false, "destructiveHint": true },
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run } } },
         { "name": "taskmaster_preview",
           "description": "Start a run's live preview (its dev server, or the project's files) and return its address.",
+          "annotations": ro,
           "inputSchema": { "type": "object", "required": ["run"], "properties": { "run": run } } },
         { "name": "taskmaster_list_bots",
           "description": "List Taskmaster's configured AI bots (built-in Chad and custom bots) with id, name, role, harness, model, and skills.",
+          "annotations": ro,
           "inputSchema": { "type": "object", "properties": {} } },
         { "name": "taskmaster_ask_bot",
           "description": "Send a message to one Taskmaster bot (by bot_id, defaults to 'chad'), optionally continuing session_id, and optionally wait for its reply.",
+          "annotations": rw,
           "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
               "bot_id": { "type": "string", "description": "Bot id (default 'chad')" },
               "prompt": { "type": "string" },
@@ -500,6 +517,113 @@ fn tools() -> Value {
               "wait": { "type": "boolean", "description": "Wait until the turn completes (default true)" },
               "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 } } } },
     ])
+}
+
+const MCP_APP_RUN_HTML: &str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Taskmaster Run</title>
+<style>
+  :root{color-scheme:dark light;--bg:#0a0a0c;--card:#141418;--ink:#fafafa;--muted:#a1a1aa;--line:#27272a}
+  @media(prefers-color-scheme:light){:root{--bg:#f8f8fa;--card:#fff;--ink:#111;--muted:#52525b;--line:#e4e4e7}}
+  body{margin:0;padding:12px;font:13px/1.45 Inter,system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+  .card{border:1px solid var(--line);background:var(--card);border-radius:10px;padding:12px}
+  .head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+  .pill{font-size:11px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;color:var(--muted)}
+  .pages{display:grid;gap:6px;margin-top:8px}.page{display:flex;justify-content:space-between;padding:6px 8px;border:1px solid var(--line);border-radius:6px}
+  .actions{display:flex;gap:8px;margin-top:10px}
+  button{background:var(--ink);color:var(--bg);border:0;border-radius:6px;padding:6px 10px;font-weight:600;cursor:pointer}
+  button.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+</style></head><body><div class="card"><div class="head"><strong class="mono" id="rid">Taskmaster</strong><span class="pill" id="phase">ready</span></div>
+<div id="state" style="color:var(--muted)">Waiting for run payload…</div><div class="pages" id="pages"></div>
+<div class="actions"><button id="approve" hidden>Approve &amp; Build</button><button class="ghost" id="refresh" hidden>Refresh</button></div></div>
+<script>
+const post=(m,p)=>parent.postMessage({jsonrpc:"2.0",id:Date.now(),method:m,params:p},"*");
+let curId="";
+function draw(d){
+  const s=d&&d.status?d.status:d; if(!s||!s.id)return; curId=s.id;
+  document.getElementById("rid").textContent=s.id;
+  document.getElementById("phase").textContent=s.phase||s.state||"ready";
+  document.getElementById("state").textContent=s.state||"";
+  document.getElementById("approve").hidden=(s.phase!=="awaiting_approval");
+  document.getElementById("refresh").hidden=false;
+  const wrap=document.getElementById("pages"); wrap.innerHTML="";
+  (s.pages||[]).forEach(p=>{const row=document.createElement("div");row.className="page";const l=document.createElement("span");l.className="mono";l.textContent=p.id;const r=document.createElement("span");r.textContent=p.state;row.append(l,r);wrap.appendChild(row);});
+}
+window.addEventListener("message",ev=>{
+  const m=ev.data; if(!m||m.jsonrpc!=="2.0")return;
+  if(m.method==="ui/notifications/tool-result"&&m.params)draw(m.params.structuredContent||m.params);
+});
+document.getElementById("approve").onclick=()=>curId&&post("tools/call",{name:"taskmaster_approve",arguments:{run:curId}});
+document.getElementById("refresh").onclick=()=>curId&&post("tools/call",{name:"taskmaster_run_status",arguments:{run:curId}});
+post("ui/initialize",{appInfo:{name:"taskmaster-run",version:"1.0.0"}});
+</script></body></html>"#;
+
+fn mcp_resources() -> Value {
+    json!([
+        { "uri": "taskmaster://project/repomap", "name": "Repository Symbol Map", "description": "Compact AST/symbol map and scripts for the active workspace.", "mimeType": "text/markdown" },
+        { "uri": "taskmaster://project/architecture", "name": "Architecture Summary", "description": "Cached .flow architectural graph summary.", "mimeType": "text/markdown" },
+        { "uri": "taskmaster://project/errorography", "name": "Errorography Lessons", "description": "Recorded model failure signatures and verified fixes.", "mimeType": "application/json" },
+        { "uri": "ui://taskmaster/run", "name": "Taskmaster Run Widget", "description": "Interactive MCP App UI for run status and plan approval.", "mimeType": "text/html;profile=mcp-app" }
+    ])
+}
+
+fn read_mcp_resource(app: &App, uri: &str) -> Result<Value, String> {
+    let project = app.project();
+    match uri {
+        "taskmaster://project/repomap" => {
+            let text = crate::repomap::render(&project);
+            Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }] }))
+        }
+        "taskmaster://project/architecture" => {
+            let text = std::fs::read_to_string(project.join(".flow").join("architecture.md"))
+                .unwrap_or_else(|_| "No .flow/architecture.md generated yet.".into());
+            Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }] }))
+        }
+        "taskmaster://project/errorography" => {
+            let raw = std::fs::read_to_string(project.join(".taskmaster").join("errorography.json"))
+                .unwrap_or_else(|_| "[]".into());
+            Ok(json!({ "contents": [{ "uri": uri, "mimeType": "application/json", "text": raw }] }))
+        }
+        "ui://taskmaster/run" => {
+            Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/html;profile=mcp-app", "text": MCP_APP_RUN_HTML }] }))
+        }
+        other => Err(format!("unknown resource URI `{other}`")),
+    }
+}
+
+fn mcp_prompts() -> Value {
+    json!([
+        { "name": "plan-feature", "description": "Plan an isolated multi-worktree build with explicit contracts.", "arguments": [{ "name": "goal", "required": true }] },
+        { "name": "review-branch", "description": "Cross-model review of recent edits, taint flow, and tests.", "arguments": [{ "name": "focus", "required": false }] },
+        { "name": "fix-ci", "description": "Diagnose failing checks cleanly and propose a targeted repair.", "arguments": [{ "name": "error", "required": true }] }
+    ])
+}
+
+fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "plan-feature" => {
+            let goal = args["goal"].as_str().unwrap_or("the requested feature");
+            Ok(json!({
+                "description": "Plan an isolated multi-worktree build",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": format!("Plan and build cleanly in isolated worktrees with locked interfaces and Red/Green tests: {goal}") } }]
+            }))
+        }
+        "review-branch" => {
+            let focus = args["focus"].as_str().unwrap_or("diff correctness, security boundaries, and tests");
+            Ok(json!({
+                "description": "Review recent repository changes",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": format!("Review the current branch changes focusing on {focus}. Report concise, verified findings.") } }]
+            }))
+        }
+        "fix-ci" => {
+            let err = args["error"].as_str().unwrap_or("failing test or build step");
+            Ok(json!({
+                "description": "Triage and fix a failing CI check",
+                "messages": [{ "role": "user", "content": { "type": "text", "text": format!("Inspect the failure root cause and apply the minimal fix with regression coverage:\n{err}") } }]
+            }))
+        }
+        other => Err(format!("unknown prompt `{other}`")),
+    }
 }
 
 /// The JSON body of a handler's reply, or its error sentence.
@@ -780,7 +904,12 @@ pub async fn mcp(State(app): State<Arc<App>>, body: String) -> Response {
     let result = match message["method"].as_str().unwrap_or_default() {
         "initialize" => Ok(json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL),
-            "capabilities": { "tools": {} },
+            "capabilities": {
+                "tools": {},
+                "resources": { "subscribe": false, "listChanged": false },
+                "prompts": { "listChanged": false },
+                "experimental": { "io.modelcontextprotocol/ui": {} }
+            },
             "serverInfo": { "name": "taskmaster", "version": env!("CARGO_PKG_VERSION") },
             "instructions": "Taskmaster builds software with coding agents on this machine. Start a run with taskmaster_start_run, \
                 follow it with taskmaster_wait, read it with taskmaster_read_run, and steer it with taskmaster_send_note. \
@@ -788,6 +917,16 @@ pub async fn mcp(State(app): State<Arc<App>>, body: String) -> Response {
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
+        "resources/list" => Ok(json!({ "resources": mcp_resources() })),
+        "resources/read" => {
+            let uri = params["uri"].as_str().unwrap_or_default();
+            read_mcp_resource(&app, uri).map_err(|msg| (-32602, msg))
+        }
+        "prompts/list" => Ok(json!({ "prompts": mcp_prompts() })),
+        "prompts/get" => {
+            let name = params["name"].as_str().unwrap_or_default();
+            render_mcp_prompt(name, &params["arguments"]).map_err(|msg| (-32602, msg))
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let called = call_tool(&app, name, &params["arguments"]).await;

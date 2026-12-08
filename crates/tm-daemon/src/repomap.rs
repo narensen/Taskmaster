@@ -392,6 +392,139 @@ fn render_uncached(tree: &Path) -> String {
     out
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RuleFileStatus {
+    pub path: String,
+    pub present: bool,
+    pub bytes: usize,
+    pub hash: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RulesSyncStatus {
+    pub files: Vec<RuleFileStatus>,
+    pub in_sync: bool,
+    pub primary: Option<String>,
+}
+
+const RULE_FILES: [&str; 4] = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+];
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Inspect presence & drift across agent instruction files (`AGENTS.md`, `CLAUDE.md`,
+/// `.cursorrules`, `.github/copilot-instructions.md`).
+pub fn rules_status(project: &Path) -> RulesSyncStatus {
+    let mut files = Vec::new();
+    let mut first_hash: Option<String> = None;
+    let mut all_present_match = true;
+    let mut primary = None;
+    for rel in RULE_FILES {
+        let p = project.join(rel);
+        if let Ok(raw) = std::fs::read(&p) {
+            let h = hash_bytes(&raw);
+            if primary.is_none() {
+                primary = Some(rel.to_string());
+            }
+            match &first_hash {
+                None => first_hash = Some(h.clone()),
+                Some(prev) if prev != &h => all_present_match = false,
+                _ => {}
+            }
+            files.push(RuleFileStatus {
+                path: rel.to_string(),
+                present: true,
+                bytes: raw.len(),
+                hash: h,
+            });
+        } else {
+            files.push(RuleFileStatus {
+                path: rel.to_string(),
+                present: false,
+                bytes: 0,
+                hash: String::new(),
+            });
+        }
+    }
+    RulesSyncStatus {
+        files,
+        in_sync: first_hash.is_some() && all_present_match,
+        primary,
+    }
+}
+
+/// Copy rules from `source` (`AGENTS.md` or `CLAUDE.md`) to sibling agent instruction targets
+/// inside `project`, returning written relative paths.
+pub fn sync_rules(project: &Path, source: &str, targets: &[String]) -> anyhow::Result<Vec<String>> {
+    let clean_src = RULE_FILES
+        .iter()
+        .copied()
+        .find(|f| *f == source.trim())
+        .ok_or_else(|| anyhow::anyhow!("unsupported rule source `{source}`"))?;
+    let content = std::fs::read_to_string(project.join(clean_src))
+        .map_err(|_| anyhow::anyhow!("rule source `{clean_src}` does not exist in project"))?;
+    let mut written = Vec::new();
+    let dests: Vec<&str> = if targets.is_empty() {
+        vec!["AGENTS.md", "CLAUDE.md", ".cursorrules"]
+    } else {
+        targets
+            .iter()
+            .filter_map(|t| RULE_FILES.iter().copied().find(|f| *f == t.trim()))
+            .collect()
+    };
+    for rel in dests {
+        if rel == clean_src {
+            continue;
+        }
+        let dest = project.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dest, &content)?;
+        written.push(rel.to_string());
+    }
+    Ok(written)
+}
+
+/// Compact token-budgeted context bundle combining repository symbol map and architecture summary.
+pub fn build_context_pack(project: &Path) -> serde_json::Value {
+    let map = render(project);
+    let arch = std::fs::read_to_string(project.join(".flow").join("architecture.md")).unwrap_or_default();
+    let arch_clip: String = arch.chars().take(4000).collect();
+    let rules = std::fs::read_to_string(project.join("AGENTS.md"))
+        .or_else(|_| std::fs::read_to_string(project.join("CLAUDE.md")))
+        .unwrap_or_default();
+    let rules_clip: String = rules.chars().take(2000).collect();
+    let mut combined = String::new();
+    if !rules_clip.trim().is_empty() {
+        combined.push_str("# Project Rules\n");
+        combined.push_str(rules_clip.trim());
+        combined.push_str("\n\n");
+    }
+    if !arch_clip.trim().is_empty() {
+        combined.push_str("# Flow Architecture\n");
+        combined.push_str(arch_clip.trim());
+        combined.push_str("\n\n");
+    }
+    combined.push_str("# Codebase Map\n");
+    combined.push_str(map.trim());
+    combined.push('\n');
+    let est_tokens = combined.len().div_ceil(4);
+    serde_json::json!({
+        "content": combined,
+        "bytes": combined.len(),
+        "estimated_tokens": est_tokens,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -382,6 +382,12 @@ pub(super) struct McpBody {
     roles: Vec<String>,
     enabled: Option<bool>,
     require_approval: Option<bool>,
+    lazy: Option<bool>,
+    pooled: Option<bool>,
+    #[serde(default)]
+    pinned_schema_hash: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 fn default_mcp_transport() -> String {
@@ -408,6 +414,10 @@ pub(super) async fn upsert_mcp(State(app): State<Arc<App>>, Json(body): Json<Mcp
         roles: body.roles,
         enabled: body.enabled.unwrap_or(true),
         require_approval: body.require_approval.unwrap_or(true),
+        lazy: body.lazy.unwrap_or(false),
+        pooled: body.pooled.unwrap_or(false),
+        pinned_schema_hash: body.pinned_schema_hash,
+        description: body.description,
     };
     let saved = crate::mcp_user::upsert_with_client_secret(
         &app.project(),
@@ -478,39 +488,39 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
     ok(json!({ "removed": removed }))
 }
 
-/// `POST /api/mcp/{name}/probe` — probe a Streamable HTTP MCP server and list its tools.
+/// `POST /api/mcp/{name}/probe` — probe a Streamable HTTP or stdio MCP server, returning tools + schema fingerprint.
 pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
-    let project = app.project();
-    let servers = crate::mcp_user::list(&project);
-    let Some(srv) = servers.into_iter().find(|s| s.name == name) else {
-        return Err(fail(StatusCode::NOT_FOUND, format!("MCP server `{name}` not found")));
-    };
-    if srv.transport != "http" {
-        return Err(fail(StatusCode::BAD_REQUEST, "probe is supported for Streamable HTTP MCP servers"));
-    }
-    let tools = tokio::task::spawn_blocking(move || {
+    let srv = find_mcp_server(&app, &name)?;
+    let outcome = tokio::task::spawn_blocking(move || {
         let vault = crate::mesh::default_vault();
-        crate::mcp_http::probe_http_server(&srv, &vault)
+        crate::mcp_http::probe_server(&srv, &vault)
     })
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-    ok(json!({ "server": name, "tools": tools }))
+    ok(json!({
+        "server": name,
+        "tools": outcome.tools,
+        "schema_hash": outcome.schema_hash,
+        "rug_pull_changed": outcome.rug_pull_changed,
+    }))
 }
 
-/// `POST /api/mcp/{name}/oauth/start` — begin OAuth 2.1 PKCE login for a Streamable HTTP MCP server.
+/// `POST /api/mcp/{name}/oauth/start` — begin OAuth 2.1 PKCE login (with RFC 7591 DCR/CIMD discovery).
 pub(super) async fn mcp_oauth_start(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
-    let servers = crate::mcp_user::list(&app.project());
-    let Some(srv) = servers.into_iter().find(|s| s.name == name) else {
-        return Err(fail(StatusCode::NOT_FOUND, format!("MCP server `{name}` not found")));
-    };
+    let srv = find_mcp_server(&app, &name)?;
+    let project = app.project();
     let base = app
         .owner_auth
         .public_url()
         .unwrap_or_else(|| format!("http://{}", app.addr));
-    let redirect_uri = format!("{}/api/mcp/oauth/callback", base.trim_end_matches('/'));
-    let (authorize_url, state) = crate::mcp_http::start_oauth(&srv, &redirect_uri)
-        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let (authorize_url, state, redirect_uri) = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::start_oauth_auto(&project, &srv, &vault, &base)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     ok(json!({ "authorize_url": authorize_url, "state": state, "redirect_uri": redirect_uri }))
 }
 
@@ -2700,6 +2710,375 @@ pub(crate) async fn models_catalog(
         "count": models.len(),
         "models": models,
     }))
+}
+
+fn find_mcp_server(app: &App, name: &str) -> Result<crate::mcp_user::UserMcpServer, super::ApiError> {
+    crate::mcp_user::list(&app.project())
+        .into_iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("MCP server `{name}` not found")))
+}
+
+/// Public `GET /api/mcp/oauth/client-metadata.json` — OAuth Client ID Metadata Document (CIMD).
+pub(super) async fn mcp_client_metadata(State(app): State<Arc<App>>) -> Reply {
+    let base = app
+        .owner_auth
+        .public_url()
+        .unwrap_or_else(|| format!("http://{}", app.addr));
+    ok(crate::mcp_http::client_metadata_document(&base))
+}
+
+/// `GET /api/mcp/presets` — curated 2025/2026 official developer MCP catalog and starter packs.
+pub(super) async fn mcp_presets() -> Reply {
+    ok(json!({
+        "presets": crate::mcp_registry::curated_presets(),
+        "packs": crate::mcp_registry::starter_packs(),
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct InstallPresetBody {
+    preset_id: Option<String>,
+    pack_id: Option<String>,
+    secret_env: BTreeMap<String, String>,
+    lazy: Option<bool>,
+    pooled: Option<bool>,
+}
+
+/// `POST /api/mcp/preset` — install one curated preset or starter pack into `.taskmaster/mcp_servers.json`.
+pub(super) async fn install_mcp_preset(State(app): State<Arc<App>>, Json(body): Json<InstallPresetBody>) -> Reply {
+    let project = app.project();
+    let vault = crate::mesh::default_vault();
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(pack_id) = body.pack_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(pack) = crate::mcp_registry::starter_packs().into_iter().find(|p| p.id == pack_id) else {
+            return Err(fail(StatusCode::NOT_FOUND, format!("starter pack `{pack_id}` not found")));
+        };
+        ids.extend(pack.preset_ids.iter().map(|s| s.to_string()));
+    } else if let Some(pid) = body.preset_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ids.push(pid.to_string());
+    } else {
+        return Err(fail(StatusCode::BAD_REQUEST, "`preset_id` or `pack_id` is required"));
+    }
+
+    let mut installed = Vec::new();
+    for pid in ids {
+        let Some(preset) = crate::mcp_registry::preset_by_id(&pid) else {
+            return Err(fail(StatusCode::NOT_FOUND, format!("preset `{pid}` not found")));
+        };
+        let mut srv = crate::mcp_registry::preset_to_user_server(&preset);
+        if let Some(l) = body.lazy {
+            srv.lazy = l;
+        }
+        if let Some(p) = body.pooled {
+            srv.pooled = p;
+        }
+        let saved = crate::mcp_user::upsert(&project, &vault, srv, &body.secret_env)
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        installed.push(saved);
+    }
+    ok(json!({ "installed": installed }))
+}
+
+/// `GET /api/mcp/registry?q=...&cursor=...` — proxy search against official `registry.modelcontextprotocol.io`.
+pub(super) async fn mcp_registry_search(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    if app.offline || crate::settings::offline_env_enabled() {
+        return Err(fail(StatusCode::SERVICE_UNAVAILABLE, "MCP Registry search disabled in offline mode"));
+    }
+    let q = query.get("q").cloned().unwrap_or_default();
+    let cursor = query.get("cursor").cloned();
+    let res = tokio::task::spawn_blocking(move || crate::mcp_registry::search_registry(&q, cursor.as_deref()))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!(res))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct PinSchemaBody {
+    schema_hash: Option<String>,
+}
+
+/// `POST /api/mcp/{name}/pin` — pin the approved SHA-256 `tools/list` schema hash.
+pub(super) async fn pin_mcp_schema(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<PinSchemaBody>,
+) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let hash = match body.schema_hash.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(h) => h,
+        None => {
+            let outcome = tokio::task::spawn_blocking(move || {
+                let vault = crate::mesh::default_vault();
+                crate::mcp_http::probe_server(&srv, &vault)
+            })
+            .await
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+            outcome.schema_hash
+        }
+    };
+    let updated = crate::mcp_user::pin_schema_hash(&app.project(), &name, Some(hash))
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    ok(json!({ "server": updated }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct CallMcpToolBody {
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+/// `POST /api/mcp/{name}/tools/call` — invoke an upstream MCP tool from Studio UI / MCP App frames.
+pub(super) async fn call_mcp_tool_api(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<CallMcpToolBody>,
+) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    if !srv.enabled {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("MCP server `{name}` is disabled")));
+    }
+    let tool = body.tool.trim().to_string();
+    if tool.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`tool` is required"));
+    }
+    let args = body.arguments;
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::call_http_tool(&srv, &vault, &tool, args)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "server": name, "result": res }))
+}
+
+/// `GET /api/mcp/{name}/resources` — list MCP resources exposed by an upstream server.
+pub(super) async fn list_mcp_resources(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let resources = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::list_resources(&srv, &vault)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "server": name, "resources": resources }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ReadResourceBody {
+    uri: String,
+}
+
+/// `POST /api/mcp/{name}/resources/read` — fetch one MCP resource (including `ui://` MCP App HTML).
+pub(super) async fn read_mcp_resource(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<ReadResourceBody>,
+) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let uri = body.uri.trim().to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::read_resource(&srv, &vault, &uri)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(res)
+}
+
+/// `GET /api/mcp/{name}/prompts` — list slash prompt templates exposed by an upstream server.
+pub(super) async fn list_mcp_prompts(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let prompts = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::list_prompts(&srv, &vault)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(json!({ "server": name, "prompts": prompts }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct GetPromptBody {
+    name: String,
+    #[serde(default)]
+    arguments: BTreeMap<String, String>,
+}
+
+/// `POST /api/mcp/{name}/prompts/get` — materialize an upstream MCP prompt template.
+pub(super) async fn get_mcp_prompt(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<GetPromptBody>,
+) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let pname = body.name.trim().to_string();
+    let args = body.arguments;
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::get_prompt(&srv, &vault, &pname, args)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(res)
+}
+
+#[derive(Deserialize)]
+pub(super) struct McpTaskBody {
+    #[serde(rename = "taskId", alias = "task_id")]
+    task_id: String,
+}
+
+/// `POST /api/mcp/{name}/tasks/get` — poll an async upstream MCP task (`resultType: "task"`).
+pub(super) async fn get_mcp_task(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<McpTaskBody>,
+) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let tid = body.task_id;
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::poll_task(&srv, &vault, &tid)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(res)
+}
+
+/// `POST /api/mcp/{name}/tasks/cancel` — cancel an async upstream MCP task.
+pub(super) async fn cancel_mcp_task(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<McpTaskBody>,
+) -> Reply {
+    let srv = find_mcp_server(&app, &name)?;
+    let tid = body.task_id;
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::cancel_task(&srv, &vault, &tid)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(res)
+}
+
+/// `GET /api/mcp/elicitations` — list unresolved MCP form/URL elicitations waiting for human input.
+pub(super) async fn list_mcp_elicitations(Query(query): Query<HashMap<String, String>>) -> Reply {
+    let run_id = query.get("run_id").map(String::as_str);
+    ok(json!({ "elicitations": crate::mcp_http::list_elicitations(run_id) }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ElicitationReplyBody {
+    action: String,
+    #[serde(default)]
+    content: Option<Value>,
+}
+
+/// `POST /api/mcp/elicitations/{id}/respond` — answer or decline a pending MCP elicitation.
+pub(super) async fn respond_mcp_elicitation(
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ElicitationReplyBody>,
+) -> Reply {
+    let resolved = crate::mcp_http::respond_elicitation(&id, &body.action, body.content)
+        .map_err(|err| fail(StatusCode::NOT_FOUND, format!("{err:#}")))?;
+    ok(json!({ "elicitation": resolved }))
+}
+
+/// `GET /api/rules` — compare `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and `.github/copilot-instructions.md`.
+pub(super) async fn get_rules_status(State(app): State<Arc<App>>) -> Reply {
+    ok(json!(crate::repomap::rules_status(&app.project())))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct SyncRulesBody {
+    source: Option<String>,
+    targets: Vec<String>,
+}
+
+/// `POST /api/rules/sync` — synchronize project rules from one canonical source file.
+pub(super) async fn sync_rules_files(State(app): State<Arc<App>>, Json(body): Json<SyncRulesBody>) -> Reply {
+    let project = app.project();
+    let status = crate::repomap::rules_status(&project);
+    let source = body
+        .source
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(status.primary)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "no AGENTS.md or CLAUDE.md found to sync from"))?;
+    let written = crate::repomap::sync_rules(&project, &source, &body.targets)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "written": written, "status": crate::repomap::rules_status(&project) }))
+}
+
+/// `GET /api/rules/context-pack` — build compact token-budgeted `.flow` + AST symbol context bundle.
+pub(super) async fn get_context_pack(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let pack = tokio::task::spawn_blocking(move || crate::repomap::build_context_pack(&project))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(pack)
+}
+
+/// `GET /api/runs/{id}/otel` — download opt-in OpenTelemetry GenAI OTLP/JSON trace for a run.
+pub(super) async fn export_run_otel(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let run = app.known(&id)?;
+    let entries = app.records().ledger(&id).unwrap_or_default();
+    let phase = serde_json::to_value(run.phase)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into());
+    ok(crate::telemetry::export_otel_trace(&id, &phase, &entries))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct PrWatchBody {
+    enabled: bool,
+    sync_now: bool,
+}
+
+/// `GET /api/runs/{id}/pr/watch` — inspect background PR CI watch status for a run.
+pub(super) async fn get_pr_watch(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    app.known(&id)?;
+    ok(json!({ "watch": crate::pr_loop::get_watch(&id) }))
+}
+
+/// `POST /api/runs/{id}/pr/watch` — toggle background PR CI check watch (with optional immediate sync).
+pub(super) async fn set_pr_watch(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<PrWatchBody>,
+) -> Reply {
+    let mut watch = crate::pr_loop::set_watch(&id, body.enabled);
+    if body.enabled && body.sync_now {
+        let sync_reply = pr_sync(State(app), UrlPath(id.clone()), None).await?;
+        let bytes = axum::body::to_bytes(sync_reply.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let failing = parsed["sync"]["failing_checks"].as_u64().unwrap_or(0) as usize;
+        let queued = parsed["sync"]["queued_notes"].as_array().map_or(0, Vec::len);
+        watch = crate::pr_loop::record_watch_sync(&id, failing, queued);
+    }
+    ok(json!({ "watch": watch }))
 }
 
 

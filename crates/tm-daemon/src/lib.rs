@@ -57,6 +57,7 @@ pub mod jobs;
 pub mod live;
 pub mod lsp;
 pub mod mcp_http;
+pub mod mcp_registry;
 pub mod mcp_user;
 pub mod meet;
 pub mod memory;

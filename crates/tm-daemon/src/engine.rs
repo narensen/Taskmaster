@@ -865,7 +865,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     extensions.push(crate::scheduler::ScheduleTools::for_coding(project.clone()));
     extensions.push(plan_tools.clone());
     let mcp_hub = Arc::new(crate::mcp_http::McpHubExtension::new(project.clone()));
-    if crate::mcp_user::list(&project).iter().any(|s| s.enabled && s.transport == "http") {
+    if crate::mcp_user::list(&project).iter().any(|s| s.enabled && (s.transport == "http" || s.pooled)) {
         let hub_bg = mcp_hub.clone();
         let _ = tokio::time::timeout(
             Duration::from_secs(4),

@@ -64,6 +64,18 @@ pub struct UserMcpServer {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub require_approval: bool,
+    /// When true, tools stay deferred behind `mcp_search_tools` / `mcp_call_tool` (Context Diet).
+    #[serde(default)]
+    pub lazy: bool,
+    /// When true on a `stdio` server, route tool calls through `tm-daemon`'s Hub instead of spawning per-worker processes.
+    #[serde(default)]
+    pub pooled: bool,
+    /// Optional SHA-256 fingerprint of the last approved `tools/list` schema for rug-pull detection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_schema_hash: Option<String>,
+    /// Optional preset or server note shown in Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -183,6 +195,12 @@ pub fn upsert_with_client_secret(
         }
         server.secret_env_keys.sort();
         server.secret_env_keys.dedup();
+        if server.pinned_schema_hash.is_none() {
+            server.pinned_schema_hash = existing.pinned_schema_hash.clone();
+        }
+        if server.description.is_none() {
+            server.description = existing.description.clone();
+        }
         *existing = server.clone();
     } else {
         list.push(server.clone());
@@ -204,6 +222,56 @@ pub fn remove(project: &Path, vault: &dyn SecretVault, name: &str) -> anyhow::Re
     servers.retain(|s| s.name != name);
     save_all(project, &servers)?;
     Ok(servers.len() != before)
+}
+
+/// Pin (or clear) the approved `tools/list` SHA-256 fingerprint for an MCP server.
+pub fn pin_schema_hash(project: &Path, name: &str, hash: Option<String>) -> anyhow::Result<Option<UserMcpServer>> {
+    let mut servers = list(project);
+    let Some(srv) = servers.iter_mut().find(|s| s.name == name) else {
+        return Ok(None);
+    };
+    srv.pinned_schema_hash = hash.map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+    let updated = srv.clone();
+    save_all(project, &servers)?;
+    Ok(Some(updated))
+}
+
+/// Persist an auto-registered OAuth `client_id` (from RFC 7591 DCR or CIMD) alongside any client secret.
+pub fn save_registered_oauth(
+    project: &Path,
+    vault: &dyn SecretVault,
+    name: &str,
+    auth_url: &str,
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut servers = list(project);
+    let Some(srv) = servers.iter_mut().find(|s| s.name == name) else {
+        anyhow::bail!("MCP server `{name}` not found");
+    };
+    let mut oauth = srv.oauth.clone().unwrap_or(McpOAuthConfig {
+        authorization_url: auth_url.to_string(),
+        token_url: token_url.to_string(),
+        client_id: String::new(),
+        has_client_secret: false,
+        scopes: vec![],
+    });
+    if oauth.authorization_url.trim().is_empty() {
+        oauth.authorization_url = auth_url.to_string();
+    }
+    if oauth.token_url.trim().is_empty() {
+        oauth.token_url = token_url.to_string();
+    }
+    oauth.client_id = client_id.trim().to_string();
+    if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::secrets::register_secret(sec);
+        vault.set("taskmaster-mcp-oauth-client", name, sec)?;
+        oauth.has_client_secret = true;
+    }
+    srv.oauth = Some(oauth);
+    save_all(project, &servers)?;
+    Ok(())
 }
 
 /// Filter enabled MCP servers permitted for `role`.
@@ -281,7 +349,7 @@ pub fn resolved_servers_for_role(
 ) -> Vec<tm_harness::UserMcpSpec> {
     servers_for_role(project, role)
         .into_iter()
-        .filter(|srv| srv.transport != "http")
+        .filter(|srv| srv.transport != "http" && !srv.pooled)
         .filter_map(|srv| {
             let command = match expand_env_refs(&srv.command) {
                 Ok(c) => c,
@@ -621,6 +689,10 @@ pub fn import_agent_mcp_from(
         roles: vec![],
         enabled: true,
         require_approval: true,
+        lazy: false,
+        pooled: false,
+        pinned_schema_hash: None,
+        description: None,
     };
     upsert(project, vault, srv, &secret_env)
 }
@@ -651,6 +723,10 @@ mod tests {
             roles: vec!["planner".into(), "reviewer".into()],
             enabled: true,
             require_approval: true,
+            lazy: false,
+            pooled: false,
+            pinned_schema_hash: None,
+            description: None,
         };
         let secrets = BTreeMap::from([("SENTRY_AUTH_TOKEN".into(), "sntrys_fake_secret_999".into())]);
         let saved = upsert(&dir, &vault, srv, &secrets).unwrap();

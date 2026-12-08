@@ -994,6 +994,10 @@ impl AgentTools {
             roles,
             enabled,
             require_approval,
+            lazy: existing.as_ref().is_some_and(|e| e.lazy),
+            pooled: existing.as_ref().is_some_and(|e| e.pooled),
+            pinned_schema_hash: existing.as_ref().and_then(|e| e.pinned_schema_hash.clone()),
+            description: existing.as_ref().and_then(|e| e.description.clone()),
         };
         match crate::mcp_user::upsert(&root, &vault, srv, &secret_env) {
             Ok(saved) => mcp_ok(&json!({ "ok": true, "server": saved }).to_string()),

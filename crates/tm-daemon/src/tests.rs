@@ -2776,6 +2776,31 @@ mod http {
         let (status, local) = client.get("/api/setup/local-llms").await;
         assert_eq!(status, 200, "{local}");
         assert!(local["endpoints"].is_array() && local["active_base_url"].is_string(), "{local}");
+
+        let (status, presets) = client.get("/api/mcp/presets").await;
+        assert_eq!(status, 200, "{presets}");
+        assert!(presets["presets"].as_array().unwrap().len() >= 12);
+        assert_eq!(client.get("/api/mcp/elicitations").await.0, 200);
+        let (status, cimd) = client.get("/api/mcp/oauth/client-metadata.json").await;
+        assert_eq!(status, 200, "{cimd}");
+        assert_eq!(cimd["client_name"], "Taskmaster Studio");
+        let (status, installed) = client.post("/api/mcp/preset", json!({ "preset_id": "context7" })).await;
+        assert_eq!(status, 200, "{installed}");
+        assert_eq!(installed["installed"][0]["name"], "context7");
+
+        let (status, rules) = client.get("/api/rules").await;
+        assert_eq!(status, 200, "{rules}");
+        assert!(rules["files"].as_array().unwrap().len() >= 4);
+        let (status, pack) = client.get("/api/rules/context-pack").await;
+        assert_eq!(status, 200, "{pack}");
+        assert!(pack["estimated_tokens"].as_u64().is_some());
+
+        let (status, otel) = client.get("/api/runs/web/otel").await;
+        assert_eq!(status, 200, "{otel}");
+        assert!(otel["resourceSpans"].is_array());
+        let (status, watch) = client.post("/api/runs/web/pr/watch", json!({ "enabled": true })).await;
+        assert_eq!(status, 200, "{watch}");
+        assert_eq!(watch["watch"]["enabled"], true);
     }
 
     #[tokio::test]

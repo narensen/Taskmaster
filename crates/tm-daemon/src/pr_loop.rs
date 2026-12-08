@@ -4,10 +4,70 @@
 //! failures and inline review comments to the owning plan page by its glob, and turns
 //! them into follow-up notes addressed to `page:<id>` (or `master` for shared files).
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tm_core::Plan;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PrWatchState {
+    pub run_id: String,
+    pub enabled: bool,
+    pub failing_checks: usize,
+    pub synced_notes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<String>,
+}
+
+fn pr_watches() -> &'static Mutex<HashMap<String, PrWatchState>> {
+    static MAP: OnceLock<Mutex<HashMap<String, PrWatchState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn set_watch(run_id: &str, enabled: bool) -> PrWatchState {
+    let mut map = pr_watches().lock().unwrap();
+    let entry = map.entry(run_id.to_string()).or_insert_with(|| PrWatchState {
+        run_id: run_id.to_string(),
+        enabled,
+        failing_checks: 0,
+        synced_notes: 0,
+        last_checked_at: None,
+    });
+    entry.enabled = enabled;
+    entry.clone()
+}
+
+pub fn get_watch(run_id: &str) -> PrWatchState {
+    pr_watches()
+        .lock()
+        .unwrap()
+        .get(run_id)
+        .cloned()
+        .unwrap_or(PrWatchState {
+            run_id: run_id.to_string(),
+            enabled: false,
+            failing_checks: 0,
+            synced_notes: 0,
+            last_checked_at: None,
+        })
+}
+
+pub fn record_watch_sync(run_id: &str, failing_checks: usize, synced_notes: usize) -> PrWatchState {
+    let mut map = pr_watches().lock().unwrap();
+    let entry = map.entry(run_id.to_string()).or_insert_with(|| PrWatchState {
+        run_id: run_id.to_string(),
+        enabled: true,
+        failing_checks: 0,
+        synced_notes: 0,
+        last_checked_at: None,
+    });
+    entry.failing_checks = failing_checks;
+    entry.synced_notes += synced_notes;
+    entry.last_checked_at = Some(crate::time::rfc3339_now());
+    entry.clone()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CiCheck {

@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tm_dictionary::{Extension, Grant};
@@ -136,6 +137,11 @@ const check = () => call("check", {});
 const browser = (action, args = {}) => call("browser", { action, args });
 const status = (text) => call("status", { text: String(text ?? "") });
 const wait = (opts) => call("wait", opts && typeof opts === "object" ? opts : {});
+const subagent = (opts) => call("delegateTask", opts && typeof opts === "object" ? opts : { task: String(opts ?? "") });
+const delegate = subagent;
+const subagents = (tasks, maxConcurrency) => call("delegateTasks", { tasks: Array.isArray(tasks) ? tasks : [tasks], ...(maxConcurrency ? { max_concurrency: maxConcurrency } : {}) });
+const askUser = (question, options) => call("askUser", question && typeof question === "object" ? question : { question: String(question ?? ""), options: Array.isArray(options) ? options : [] });
+const requestSecret = (name, label, reason, delivery = "file") => call("requestSecret", name && typeof name === "object" ? name : { name, ...(label ? { label } : {}), ...(reason ? { reason } : {}), delivery });
 
 async function runBody(code) {
   const logs = [];
@@ -147,7 +153,7 @@ async function runBody(code) {
     fn = new AsyncFunction(
       "read", "write", "writeFile", "edit", "patch", "applyPatch", "tryPatch", "grep", "ls", "diff", "symbols", "flow",
       "readMany", "test", "testAffected", "e2e", "probe", "diagnostics", "outline", "definition", "references",
-      "sh", "check", "browser", "status", "wait", "console", "require",
+      "sh", "check", "browser", "status", "wait", "subagent", "delegate", "subagents", "askUser", "requestSecret", "console", "require",
       `return (async () => {\n${code}\n})();`
     );
   } catch (err) {
@@ -160,7 +166,7 @@ async function runBody(code) {
     const result = await fn(
       read, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow,
       readMany, test, testAffected, e2e, probe, diagnostics, outline, definition, references,
-      sh, check, browser, status, wait, scopedConsole, require
+      sh, check, browser, status, wait, subagent, delegate, subagents, askUser, requestSecret, scopedConsole, require
     );
     if (state.pending.length > 0) {
       await Promise.all(state.pending);
@@ -534,6 +540,7 @@ pub struct CodeTools {
     scopes: Mutex<HashMap<String, Arc<Scope>>>,
     browsers: Option<Arc<crate::browser::PageBrowsers>>,
     runtime: Mutex<Option<CodeRuntimeCtx>>,
+    agent_tools: Mutex<Option<Arc<crate::agent_tools::AgentTools>>>,
     flow_root: Mutex<Option<PathBuf>>,
     project_root: Mutex<Option<PathBuf>>,
     /// How long one script may run.
@@ -553,6 +560,7 @@ impl CodeTools {
             scopes: Mutex::new(HashMap::new()),
             browsers,
             runtime: Mutex::new(None),
+            agent_tools: Mutex::new(None),
             flow_root: Mutex::new(None),
             project_root: Mutex::new(None),
             script_limit: Duration::from_secs(SCRIPT_SECS),
@@ -573,6 +581,11 @@ impl CodeTools {
     /// Attach run-scoped `Live`, `Records`, and `StatusTools` so `status()` and `wait()` work.
     pub fn attach_runtime(&self, live: Arc<crate::live::Live>, records: crate::store::Records, status: Arc<StatusTools>) {
         *self.runtime.lock().unwrap() = Some(CodeRuntimeCtx { live, records, status });
+    }
+
+    /// Attach [`AgentTools`] so `run_code` scripts can call `subagent`/`subagents`, `askUser`, and `requestSecret` directly.
+    pub fn attach_agent_tools(&self, tools: Arc<crate::agent_tools::AgentTools>) {
+        *self.agent_tools.lock().unwrap() = Some(tools);
     }
 
     /// [`CodeTools::new`] with the time limits from the settings (seconds; 0 keeps the default).
@@ -677,56 +690,88 @@ impl CodeTools {
         let mut calls = 0usize;
         let mut applied: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
-        while let Some(line) = worker.out.next_line().await.map_err(|e| DriveError::Broken(e.into()))? {
-            let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-            if message["done"] == true {
-                if let Some(syntax) = message["syntaxError"].as_str() {
-                    return Err(DriveError::Syntax(syntax.to_string()));
-                }
-                let mut text = summary(&message);
-                if message["error"].as_str().is_some() {
-                    if !applied.is_empty() {
-                        text.push_str(&format!(
-                            "\nPartial edits already applied on disk: {}. Inspect/continue from those edits and retry `run_code` rather than ending.",
-                            applied.join(", ")
-                        ));
-                    } else {
-                        text.push_str(
-                            "\nNo file edits were applied by this call. Fix the script error and retry `run_code` (always `await` every helper call) rather than ending.",
-                        );
-                    }
-                    text = tail(&text, MAX_REPLY);
-                }
-                return Ok(text);
-            }
-            calls += 1;
-            let id = message["id"].clone();
-            let op_name = message["op"].as_str().unwrap_or("");
-            let op_args = &message["args"];
-            let reply = if calls > MAX_CALLS {
-                let msg = format!("more than {MAX_CALLS} calls in one script");
-                failed.push(format!("{op_name}: {msg}"));
-                json!({ "id": id, "error": msg })
-            } else {
-                match self.op(grant, scope, op_name, op_args).await {
-                    Ok(result) => {
-                        record_applied_op(&mut applied, op_name, op_args, &result);
-                        json!({ "id": id, "result": result })
-                    }
-                    Err(err) => {
-                        let target = op_args["path"].as_str().map(|p| format!(" {p}")).unwrap_or_default();
-                        failed.push(format!("{op_name}{target}: {err:#}"));
-                        json!({ "id": id, "error": format!("{err:#}") })
+        let mut in_flight = FuturesUnordered::new();
+        let mut eof = false;
+        loop {
+            tokio::select! {
+                Some(done) = in_flight.next(), if !in_flight.is_empty() => {
+                    let (id, op_name, op_args, op_res): (Value, String, Value, anyhow::Result<Value>) = done;
+                    let reply = match op_res {
+                        Ok(result) => {
+                            record_applied_op(&mut applied, &op_name, &op_args, &result);
+                            json!({ "id": id, "result": result })
+                        }
+                        Err(err) => {
+                            let target = op_args["path"].as_str().map(|p| format!(" {p}")).unwrap_or_default();
+                            failed.push(format!("{op_name}{target}: {err:#}"));
+                            json!({ "id": id, "error": format!("{err:#}") })
+                        }
+                    };
+                    if let Err(err) = worker.stdin.write_all(format!("{reply}\n").as_bytes()).await {
+                        return Err(DriveError::Broken(format_aborted_run_code(
+                            worker,
+                            &applied,
+                            &failed,
+                            Some(&format!("worker stopped accepting replies ({err})")),
+                        ).await));
                     }
                 }
-            };
-            if let Err(err) = worker.stdin.write_all(format!("{reply}\n").as_bytes()).await {
-                return Err(DriveError::Broken(format_aborted_run_code(
-                    worker,
-                    &applied,
-                    &failed,
-                    Some(&format!("worker stopped accepting replies ({err})")),
-                ).await));
+                line_res = worker.out.next_line(), if !eof => {
+                    match line_res.map_err(|e| DriveError::Broken(e.into()))? {
+                        None => {
+                            eof = true;
+                            if in_flight.is_empty() {
+                                break;
+                            }
+                        }
+                        Some(line) => {
+                            let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+                            if message["done"] == true {
+                                if let Some(syntax) = message["syntaxError"].as_str() {
+                                    return Err(DriveError::Syntax(syntax.to_string()));
+                                }
+                                let mut text = summary(&message);
+                                if message["error"].as_str().is_some() {
+                                    if !applied.is_empty() {
+                                        text.push_str(&format!(
+                                            "\nPartial edits already applied on disk: {}. Inspect/continue from those edits and retry `run_code` rather than ending.",
+                                            applied.join(", ")
+                                        ));
+                                    } else {
+                                        text.push_str(
+                                            "\nNo file edits were applied by this call. Fix the script error and retry `run_code` (always `await` every helper call) rather than ending.",
+                                        );
+                                    }
+                                    text = tail(&text, MAX_REPLY);
+                                }
+                                return Ok(text);
+                            }
+                            calls += 1;
+                            let id = message["id"].clone();
+                            let op_name = message["op"].as_str().unwrap_or("").to_string();
+                            let op_args = message["args"].clone();
+                            if calls > MAX_CALLS {
+                                let msg = format!("more than {MAX_CALLS} calls in one script");
+                                failed.push(format!("{op_name}: {msg}"));
+                                let reply = json!({ "id": id, "error": msg });
+                                if let Err(err) = worker.stdin.write_all(format!("{reply}\n").as_bytes()).await {
+                                    return Err(DriveError::Broken(format_aborted_run_code(
+                                        worker,
+                                        &applied,
+                                        &failed,
+                                        Some(&format!("worker stopped accepting replies ({err})")),
+                                    ).await));
+                                }
+                            } else {
+                                in_flight.push(async move {
+                                    let res = self.op(grant, scope, &op_name, &op_args).await;
+                                    (id, op_name, op_args, res)
+                                });
+                            }
+                        }
+                    }
+                }
+                else => break,
             }
         }
         Err(DriveError::Broken(format_aborted_run_code(worker, &applied, &failed, None).await))
@@ -1352,8 +1397,30 @@ impl CodeTools {
                 Ok(json!({ "ok": true, "status": set }))
             }
             "wait" => self.wait_op(grant, scope, args).await,
+            "delegateTask" => self.call_agent_tool(grant, "delegate_task", args).await,
+            "delegateTasks" => self.call_agent_tool(grant, "delegate_tasks", args).await,
+            "askUser" => self.call_agent_tool(grant, "ask_user", args).await,
+            "requestSecret" => self.call_agent_tool(grant, "request_secret", args).await,
             other => bail!("no function `{other}`"),
         }
+    }
+
+    async fn call_agent_tool(&self, grant: &Grant, tool: &str, args: &Value) -> anyhow::Result<Value> {
+        let tools = self
+            .agent_tools
+            .lock()
+            .unwrap()
+            .clone()
+            .context(format!("`{tool}` requires AgentTools attached to this run"))?;
+        let reply = tools
+            .call(grant, tool, args)
+            .await
+            .context(format!("`{tool}` is not available for this role"))?;
+        let text = reply["content"][0]["text"].as_str().unwrap_or("");
+        if reply["isError"] == true {
+            bail!("{}", if text.is_empty() { "subagent or interaction call failed" } else { text });
+        }
+        Ok(serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text)))
     }
 
     /// H4: `wait({ url, port, log, agent, timeout })` — poll a local dev server, TCP port,
@@ -2196,9 +2263,9 @@ impl Extension for CodeTools {
             return Vec::new();
         };
         let description = if scope.read_only {
-            "Async JS body over repo (relative paths). Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, status, wait, console.log."
+            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, status, wait, subagent, subagents, askUser, requestSecret, console.log."
         } else {
-            "Async JS body over worktree (relative paths; await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test(paths?), testAffected(paths?), check, browser(action, args), status, wait, console.log. Use `files`/`writeFile` for raw multi-line files; end with `return await test(...)` (or `browser(\"audit\")` for UI)."
+            "Async JS over worktree (relative paths; await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, status, wait, subagent, subagents, askUser, requestSecret, console.log. Use files/writeFile for raw files; end with return await test() or e2e()."
         };
         let properties = if scope.read_only {
             json!({
@@ -3520,6 +3587,81 @@ mod tests {
             "test_command must prepend absolute PYTHONPATH while preserving existing PYTHONPATH: {cmd_str}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_code_executes_promise_all_subagents_in_parallel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tm_harness::{Harness, HarnessEvent, PermissionGate, WorkerTask, WorktreeGate};
+        use tokio::sync::mpsc;
+
+        struct FakeCodeSubagentHarness {
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Harness for FakeCodeSubagentHarness {
+            fn id(&self) -> &'static str {
+                "fake-sub"
+            }
+
+            async fn run(
+                &self,
+                task: WorkerTask,
+                _gate: Arc<dyn PermissionGate>,
+                events: mpsc::Sender<HarnessEvent>,
+            ) -> anyhow::Result<tm_harness::RunSummary> {
+                let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(n, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let tag = if task.brief.contains("Backend") { "rust-ok" } else { "ui-ok" };
+                let _ = events.send(HarnessEvent::Text { text: tag.into() }).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(tm_harness::RunSummary {
+                    ok: true,
+                    usage: tm_harness::Usage { input: 5, output: 5, cache_read: 0, cache_write: 0 },
+                    cost_usd: None,
+                    denied: 0,
+                    freed: None,
+                    requests: Some(1),
+                })
+            }
+        }
+
+        let Some(code) = CodeTools::new(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tm-code-sub-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.clone()));
+        let live = Arc::new(crate::live::Live::new(store));
+        let harness = Arc::new(FakeCodeSubagentHarness {
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let agent_tools = crate::agent_tools::AgentTools::new(dir.clone(), live, harness.clone(), None);
+        code.attach_agent_tools(agent_tools);
+        code.attach("agent", &dir, Arc::new(WorktreeGate::new(&dir, vec![])), None);
+
+        let grant = Grant { run: "r-code-sub".into(), page: "agent".into(), unit: String::new() };
+        let out = code
+            .run(
+                &grant,
+                r#"
+                const [a, b] = await Promise.all([
+                    subagent({ role: "Backend Researcher", task: "Backend check" }),
+                    subagent({ role: "UI Researcher", task: "Frontend check" })
+                ]);
+                return { a: a.reply, b: b.reply };
+                "#,
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("rust-ok") && out.contains("ui-ok"), "unexpected out: {out}");
+        assert!(harness.peak.load(Ordering::SeqCst) >= 2, "Promise.all subagents should overlap, peak={}", harness.peak.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

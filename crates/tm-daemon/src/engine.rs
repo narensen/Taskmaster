@@ -829,6 +829,10 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         config.models.master.clone(),
     );
     agent_tools.attach_dev_tools(dev_tools.clone());
+    agent_tools.attach_status_tools(status_tools.clone());
+    if let Some(code) = &code {
+        code.attach_agent_tools(agent_tools.clone());
+    }
     let swarm_tools = crate::swarm::SwarmTools::new(
         project.clone(),
         live.clone(),
@@ -9714,8 +9718,8 @@ fn leading_quoted_ident(text: &str) -> Option<String> {
 const CODE_MODE_GUIDE: &str = "\nCode Mode is on — use run_code for ALL reads, writes, edits, and tests:\n\
 - Native file tools see a read-only worktree (`read_file`/`write_file`/`edit_file`/`run_command` fail or are refused); use run_code instead.\n\
 - Write + test (1-2 calls): batch owned files via `files` (`{\"path\":\"content\"}`, `writeFile`, or `String.raw` + `write(path, { raw })`) in 1-2 write calls ending with `return await test(\"tests/test_<unit>.py\")` or `return await test()`. For web UI, also loop `await e2e()` and `await browser(\"audit\", { path: \"/\" })`. Always `await` calls. Skip probing Python/venv or listing files.\n\
-- Fix + re-test (only if failing): batch `readMany`/`edit`/`patch`/`applyPatch` (no whole-file rewrites), loop `test()`, `e2e()`, `browser(\"audit\")` until `AUDIT_OK`. For sudo/password call `request_secret(delivery=\"file\")` and `sudo -S -p '' <cmd> < \"<file>\"`.\n\
-- Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, grep, ls, diff, symbols, sh, test(paths?), testAffected(paths?), e2e(paths?), check, browser(action, args), `await flow(\"find\",{query})`, `await flow(\"neighbors\",{id,k:1,dir:\"in\"})`, `await flow(\"source\",{id})`. Stop once passing.\n";
+- Fix + re-test (only if failing): batch `readMany`/`edit`/`patch`/`applyPatch` (no whole-file rewrites), loop `test()`, `e2e()`, `browser(\"audit\")` until `AUDIT_OK`. Parallel research: `await Promise.all([subagent({role,task}), ...])` or `await subagents([...])`. For sudo/password call `requestSecret(...)` or `request_secret(delivery=\"file\")` and `sudo -S -p '' <cmd> < \"<file>\"`.\n\
+- Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, grep, ls, diff, symbols, sh, test(paths?), testAffected(paths?), e2e(paths?), check, browser(action, args), subagent, subagents, askUser, requestSecret, `await flow(\"find\",{query})`, `await flow(\"neighbors\",{id,k:1,dir:\"in\"})`, `await flow(\"source\",{id})`. Stop once passing.\n";
 
 /// Expand an `owned_glob` (including `{a,b}` brace groups) into worktree-absolute path strings
 /// so harnesses whose native file tools require absolute paths (e.g. Antigravity) can write

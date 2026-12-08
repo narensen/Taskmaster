@@ -82,11 +82,11 @@ pub fn turn_mode(notes: &[Note], run_mode: RunMode) -> RunMode {
 }
 
 const CONTEXT: &str = "You are the only agent starting this direct turn (no blocking master planning gate), and you own the project cleanly. \
-Decide for yourself whether to finish directly or parallelize: handle focused or medium workloads in one coherent loop; only spawn `delegate_task` subagents or a `swarm` team when genuine high-volume parallel workloads warrant it, dividing slices by substantive work volume (subsystems + tests), never 1 worker per file. \
+Decide for yourself whether to finish directly or parallelize: handle focused or medium workloads in one coherent loop; when exploring multi-subsystem codebases in parallel, launch orthogonal read-only specialist subagents concurrently via `subagents([...])` / `Promise.all([subagent({role,task}), ...])` inside `run_code` (or `delegate_tasks` / parallel `delegate_task` via MCP) while you inspect locally, and reserve `swarm` teams or `isolation:\"worktree\"` subagents for genuine high-volume parallel write workloads divided by substantive work volume (subsystems + tests), never 1 worker per file. \
 Follow a tight engineering loop: (1) inspect minimally via `run_code` (`ls`, `readMany`, `grep`, `symbols`, `flow`) before editing; \
 (2) implement root-cause edits cleanly (`edit`, `patch`, `applyPatch`, `writeFile`); \
 (3) verify iteratively via `check()`, `test()`, `e2e()` (run Playwright E2E tests when configured), and `browser(\"audit\", { path: \"/\" })` / `browser_audit` for web previews, looping fixes until all run checks pass cleanly (`ok: true`, `AUDIT_OK`); \
-(4) if any command needs `sudo` or credentials, call `request_secret(delivery=\"file\")` and pass stdin via `sudo -S -p '' <cmd> < \"$file\"` without logging secrets. \
+(4) if any command needs `sudo` or credentials, call `requestSecret(...)` / `request_secret(delivery=\"file\")` and pass stdin via `sudo -S -p '' <cmd> < \"$file\"` without logging secrets. \
 Finish with a concise, natural engineering handoff (not robotic boilerplate): state what changed, exact checks/E2E that ran and passed or failed, and explicitly list anything still pending, unverified, or blocked.";
 
 /// The one unit of an agent's plan. A `route` makes it a page a browser shows.

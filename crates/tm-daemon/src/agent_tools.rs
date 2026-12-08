@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tm_dictionary::{Extension, Grant, McpState};
@@ -180,6 +181,7 @@ pub struct AgentTools {
     interaction_timeout: Duration,
     mcp_ctx: RwLock<Option<(Arc<McpState>, String)>>,
     dev_tools: RwLock<Option<Arc<crate::dev_tools::DevTools>>>,
+    status_tools: RwLock<Option<Arc<crate::code::StatusTools>>>,
     max_depth: usize,
     delegate_seq: AtomicU64,
     expected_schemas: Mutex<HashMap<String, Value>>,
@@ -202,6 +204,7 @@ impl AgentTools {
             interaction_timeout: Duration::from_secs(300),
             mcp_ctx: RwLock::new(None),
             dev_tools: RwLock::new(None),
+            status_tools: RwLock::new(None),
             max_depth: 3,
             delegate_seq: AtomicU64::new(1),
             expected_schemas: Mutex::new(HashMap::new()),
@@ -215,6 +218,20 @@ impl AgentTools {
 
     pub fn attach_dev_tools(&self, dev: Arc<crate::dev_tools::DevTools>) {
         *self.dev_tools.write().unwrap() = Some(dev);
+    }
+
+    pub fn attach_status_tools(&self, status: Arc<crate::code::StatusTools>) {
+        *self.status_tools.write().unwrap() = Some(status);
+    }
+
+    fn parent_tag(&self, grant: &Grant) -> Value {
+        if let Some(child_id) = grant.unit.strip_prefix("delegate:").and_then(|rest| rest.split(':').nth(1)) {
+            return json!({ "id": format!("delegate/{child_id}"), "role": "subagent" });
+        }
+        if let Some(status) = self.status_tools.read().unwrap().as_ref() {
+            return status.tag_for(grant);
+        }
+        WebRole::agent_tag(grant)
     }
 
     fn current_depth(grant: &Grant) -> usize {
@@ -339,18 +356,69 @@ impl AgentTools {
     }
 
     async fn handle_delegate_task(&self, grant: &Grant, args: &Value) -> Value {
-        let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            return mcp_err("`task` is required");
+        if args.get("tasks").and_then(Value::as_array).is_some() {
+            return self.handle_delegate_tasks(grant, args).await;
+        }
+        match self.run_one_delegate(grant, args).await {
+            Ok(payload) => mcp_ok(&payload.to_string()),
+            Err(err) => mcp_err(&err),
+        }
+    }
+
+    async fn handle_delegate_tasks(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(items) = args.get("tasks").and_then(Value::as_array).filter(|arr| !arr.is_empty()) else {
+            return mcp_err("`tasks` must be a non-empty array of subagent task specs");
         };
         let depth = Self::current_depth(grant);
         if depth >= self.max_depth {
-            return mcp_err("maximum recursion depth reached for delegate_task; perform this check or edit directly instead of delegating further");
+            return mcp_err("maximum recursion depth reached for delegate_tasks; perform this check or edit directly instead of delegating further");
+        }
+        if items.len() > 8 {
+            return mcp_err("at most 8 subagents may be launched per `delegate_tasks` batch");
+        }
+        let max_conc = args
+            .get("max_concurrency")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 6) as usize;
+        let specs: Vec<Value> = items
+            .iter()
+            .map(|item| match item {
+                Value::String(s) => json!({ "task": s }),
+                other => other.clone(),
+            })
+            .collect();
+        let mut results: Vec<(usize, Value)> = stream::iter(specs.into_iter().enumerate())
+            .map(|(idx, spec)| async move {
+                let outcome = match self.run_one_delegate(grant, &spec).await {
+                    Ok(payload) => payload,
+                    Err(err) => json!({ "ok": false, "error": err }),
+                };
+                (idx, outcome)
+            })
+            .buffer_unordered(max_conc)
+            .collect()
+            .await;
+        results.sort_by_key(|(idx, _)| *idx);
+        let ordered: Vec<Value> = results.into_iter().map(|(_, v)| v).collect();
+        let all_ok = ordered.iter().all(|v| v["ok"].as_bool() == Some(true));
+        mcp_ok(&json!({
+            "ok": all_ok,
+            "count": ordered.len(),
+            "results": ordered,
+        }).to_string())
+    }
+
+    async fn run_one_delegate(&self, grant: &Grant, args: &Value) -> Result<Value, String> {
+        let Some(task_brief) = args.get("task").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err("`task` is required".into());
+        };
+        let depth = Self::current_depth(grant);
+        if depth >= self.max_depth {
+            return Err("maximum recursion depth reached for delegate_task; perform this check or edit directly instead of delegating further".into());
         }
         let harness = match args.get("harness").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-            Some(id) => match tm_harness::harness(id) {
-                Ok(h) => h,
-                Err(err) => return mcp_err(&format!("{err:#}")),
-            },
+            Some(id) => tm_harness::harness(id).map_err(|err| format!("{err:#}"))?,
             None => self.default_harness.clone(),
         };
         let model = args
@@ -360,13 +428,32 @@ impl AgentTools {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| self.default_model.clone());
-        let role = args
+        let raw_role = args
             .get("role")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("research")
-            .to_string();
+            .unwrap_or("research");
+        let explicit_title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_type = args
+            .get("type")
+            .or_else(|| args.get("type_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let kind_label = explicit_type
+            .unwrap_or_else(|| match raw_role.to_ascii_lowercase().as_str() {
+                "research" | "review" | "design" | "test" | "implementation" | "general" => raw_role,
+                _ => "research",
+            })
+            .to_ascii_lowercase();
+        let display_title = explicit_title
+            .map(str::to_string)
+            .unwrap_or_else(|| format_subagent_title(raw_role));
         let writable = args.get("writable").and_then(Value::as_bool).unwrap_or(false);
         let isolation = args
             .get("isolation")
@@ -375,10 +462,7 @@ impl AgentTools {
             .trim()
             .to_ascii_lowercase();
         let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(180).clamp(15, 600);
-        let output_schema = match parse_optional_schema(args.get("output_schema")) {
-            Ok(s) => s,
-            Err(err) => return mcp_err(&err),
-        };
+        let output_schema = parse_optional_schema(args.get("output_schema"))?;
         let root = self.root.read().unwrap().clone();
 
         let child_id = format!("d{}-{}", depth + 1, self.delegate_seq.fetch_add(1, Ordering::Relaxed));
@@ -429,20 +513,52 @@ impl AgentTools {
             }
         });
 
-        let parent_tag = WebRole::agent_tag(grant);
-        let child_tag = format!("delegate/{child_id}");
+        let parent_tag = self.parent_tag(grant);
+        let parent_id = parent_tag["id"].as_str().unwrap_or("master").to_string();
+        let child_tag_id = format!("delegate/{child_id}");
+        let iso_label = if worktree_dir.is_some() { "worktree" } else { "inherit" };
+        let mut child_tag = json!({
+            "id": child_tag_id,
+            "role": "subagent",
+            "title": display_title,
+            "kind": kind_label,
+            "parent": parent_id,
+            "depth": depth + 1,
+            "harness": harness.id(),
+            "isolation": iso_label,
+            "writable": writable,
+            "call": 1,
+        });
+        if let Some(ref m) = model {
+            child_tag["model"] = json!(m);
+        }
         self.live.push(
             &grant.run,
             &parent_tag,
             "delegate_start",
             json!({
-                "child": child_tag,
+                "child": child_tag_id,
+                "title": display_title,
+                "kind": kind_label,
                 "depth": depth + 1,
-                "role": role,
                 "harness": harness.id(),
-                "isolation": if worktree_dir.is_some() { "worktree" } else { "inherit" },
+                "model": model,
+                "isolation": iso_label,
                 "writable": writable,
                 "task": task_brief.chars().take(180).collect::<String>(),
+            }),
+        );
+        self.live.push(
+            &grant.run,
+            &child_tag,
+            "start",
+            json!({
+                "brief": task_brief,
+                "title": display_title,
+                "kind": kind_label,
+                "parent": parent_id,
+                "isolation": iso_label,
+                "writable": writable,
             }),
         );
 
@@ -455,8 +571,8 @@ impl AgentTools {
             String::new()
         };
         let brief = format!(
-            "[Subagent {child_id} | role: {role} | depth: {}/{}]\n\
-             Focus strictly on the assigned task below using `.flow` (`flow_query`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report.\n\n\
+            "[Subagent {child_id} | role: {display_title} ({kind_label}) | depth: {}/{}]\n\
+             Focus strictly on the assigned task below using `.flow` (`flow_query`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names.\n\n\
              Task:\n{task_brief}{schema_note}",
             depth + 1,
             self.max_depth
@@ -465,7 +581,7 @@ impl AgentTools {
         let worker_task = WorkerTask {
             brief,
             cwd: cwd.clone(),
-            model,
+            model: model.clone(),
             effort: None,
             dictionary: child_dict,
             timeout: Duration::from_secs(timeout_secs),
@@ -496,15 +612,90 @@ impl AgentTools {
         let (tx, mut rx) = mpsc::channel::<HarnessEvent>(128);
         let live_stream = self.live.clone();
         let run_stream = grant.run.clone();
-        let tag_val = json!(child_tag);
+        let tag_stream = child_tag.clone();
         let harness_id = harness.id().to_string();
         let collector = tokio::spawn(async move {
             let mut text = String::new();
+            let mut model_used: Option<String> = None;
+            let mut merging: Option<(&'static str, String)> = None;
+            let flush = |m: &mut Option<(&'static str, String)>| {
+                if let Some((kind, buf)) = m.take()
+                    && !buf.is_empty()
+                {
+                    live_stream.push(&run_stream, &tag_stream, kind, json!({ "text": buf }));
+                }
+            };
             while let Some(ev) = rx.recv().await {
                 match ev {
-                    HarnessEvent::Text { text: chunk } => text.push_str(&chunk),
-                    HarnessEvent::ToolCall { name, .. } => {
-                        live_stream.push(&run_stream, &tag_val, "tool_call", json!({ "tool": name }));
+                    HarnessEvent::Text { text: chunk } => {
+                        text.push_str(&chunk);
+                        match &mut merging {
+                            Some(("text", buf)) => buf.push_str(&chunk),
+                            _ => {
+                                flush(&mut merging);
+                                merging = Some(("text", chunk));
+                            }
+                        }
+                    }
+                    HarnessEvent::Thought { text: chunk } => match &mut merging {
+                        Some(("thought", buf)) => buf.push_str(&chunk),
+                        _ => {
+                            flush(&mut merging);
+                            merging = Some(("thought", chunk));
+                        }
+                    },
+                    HarnessEvent::ToolCall { id, name, input } => {
+                        flush(&mut merging);
+                        live_stream.push(
+                            &run_stream,
+                            &tag_stream,
+                            "tool_call",
+                            json!({
+                                "id": id,
+                                "name": name,
+                                "target": crate::live::tool_target(&input),
+                                "input": input,
+                            }),
+                        );
+                    }
+                    HarnessEvent::ToolResult { id, text: out, diff } => {
+                        flush(&mut merging);
+                        let mut fields = json!({ "id": id, "text": out });
+                        if let Some(d) = diff {
+                            fields["diff"] = json!(d);
+                        }
+                        live_stream.push(&run_stream, &tag_stream, "output", fields);
+                    }
+                    HarnessEvent::ToolDiff { id, diff, synthetic } => {
+                        flush(&mut merging);
+                        live_stream.push(
+                            &run_stream,
+                            &tag_stream,
+                            "tool_diff",
+                            json!({
+                                "id": id,
+                                "diff": diff,
+                                "synthetic": synthetic,
+                                "diff_bytes": diff.len(),
+                            }),
+                        );
+                    }
+                    HarnessEvent::PermissionDecided { tool, allowed } => {
+                        flush(&mut merging);
+                        live_stream.push(&run_stream, &tag_stream, "permission", json!({ "tool": tool, "allowed": allowed }));
+                    }
+                    HarnessEvent::ModelSelected { requested, used } if !used.is_empty() => {
+                        flush(&mut merging);
+                        model_used = Some(used.clone());
+                        let mut fields = json!({ "model_used": used });
+                        if let Some(req) = requested.as_ref().filter(|s| !s.is_empty()) {
+                            fields["model_requested"] = json!(req);
+                        }
+                        live_stream.push(&run_stream, &tag_stream, "model", fields);
+                    }
+                    HarnessEvent::SessionStarted { session_id } if !session_id.is_empty() => {
+                        flush(&mut merging);
+                        live_stream.push(&run_stream, &tag_stream, "session", json!({ "session_id": session_id }));
                     }
                     HarnessEvent::RateLimit(ref report) => {
                         live_stream.usage.record_report(&harness_id, report);
@@ -512,10 +703,13 @@ impl AgentTools {
                     _ => {}
                 }
             }
-            text
+            flush(&mut merging);
+            (text, model_used)
         });
+        let started_at = std::time::Instant::now();
         let run_res = harness.run(worker_task, gate, tx).await;
-        let reply = collector.await.unwrap_or_default();
+        let (reply, reported_model) = collector.await.unwrap_or_default();
+        let elapsed_secs = started_at.elapsed().as_secs();
 
         let diff_stat = if writable {
             std::process::Command::new("git")
@@ -531,18 +725,45 @@ impl AgentTools {
             None
         };
 
-        if let Some(wt) = worktree_dir
+        if let Some(wt) = worktree_dir.as_ref()
             && !writable
         {
             let _ = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&root)
                 .args(["worktree", "remove", "--force"])
-                .arg(&wt)
+                .arg(wt)
                 .status();
         }
 
         self.expected_schemas.lock().unwrap().remove(&schema_key);
+        let finish_child = |ok: bool, err: Option<&str>, usage: Option<Value>, cost_usd: Option<f64>| {
+            let mut end_fields = json!({
+                "ok": ok,
+                "seconds": elapsed_secs,
+                "cost_usd": cost_usd,
+            });
+            if let Some(u) = usage {
+                end_fields["usage"] = u;
+            }
+            if let Some(e) = err {
+                end_fields["error"] = json!(e);
+            }
+            self.live.push(&grant.run, &child_tag, "end", end_fields);
+            self.live.push(
+                &grant.run,
+                &parent_tag,
+                "delegate_done",
+                json!({
+                    "child": child_tag_id,
+                    "title": display_title,
+                    "ok": ok,
+                    "cost_usd": cost_usd,
+                    "error": err,
+                }),
+            );
+        };
+
         let structured_output = if let Some(ref schema) = output_schema {
             let candidate = self
                 .structured_outputs
@@ -554,11 +775,15 @@ impl AgentTools {
                 Some(val) => match validate_json_schema(schema, &val, "$") {
                     Ok(()) => Some(val),
                     Err(reason) => {
-                        return mcp_err(&format!("delegated subagent structured output failed schema validation: {reason}"));
+                        let msg = format!("delegated subagent structured output failed schema validation: {reason}");
+                        finish_child(false, Some(&msg), None, None);
+                        return Err(msg);
                     }
                 },
                 None => {
-                    return mcp_err("delegated subagent finished without calling `submit_output` matching `output_schema`");
+                    let msg = "delegated subagent finished without calling `submit_output` matching `output_schema`";
+                    finish_child(false, Some(msg), None, None);
+                    return Err(msg.into());
                 }
             }
         } else {
@@ -567,33 +792,38 @@ impl AgentTools {
 
         match run_res {
             Ok(summary) => {
-                self.live.push(
-                    &grant.run,
-                    &parent_tag,
-                    "delegate_done",
-                    json!({
-                        "child": child_tag,
-                        "ok": summary.ok,
-                        "tokens": summary.usage.total(),
-                        "cost_usd": summary.cost_usd,
-                    }),
-                );
+                let usage_json = json!({
+                    "input": summary.usage.input,
+                    "output": summary.usage.output,
+                    "cache_read": summary.usage.cache_read,
+                    "cache_write": summary.usage.cache_write,
+                });
+                let err_str = (!summary.ok).then_some("subagent exited with non-zero status");
+                finish_child(summary.ok, err_str, Some(usage_json), summary.cost_usd);
                 let mut payload = json!({
                     "ok": summary.ok,
                     "child_id": child_id,
+                    "role": display_title,
+                    "type": kind_label,
                     "depth": depth + 1,
                     "harness": harness.id(),
+                    "model": reported_model.or(model),
                     "tokens": summary.usage.total(),
                     "cost_usd": summary.cost_usd,
                     "changes": diff_stat,
+                    "worktree": worktree_dir.filter(|_| writable).map(|p| p.display().to_string()),
                     "reply": reply,
                 });
                 if let Some(so) = structured_output {
                     payload["structured_output"] = so;
                 }
-                mcp_ok(&payload.to_string())
+                Ok(payload)
             }
-            Err(err) => mcp_err(&format!("delegated task failed: {err:#}")),
+            Err(err) => {
+                let msg = format!("delegated task failed: {err:#}");
+                finish_child(false, Some(&msg), None, None);
+                Err(msg)
+            }
         }
     }
 
@@ -1224,21 +1454,41 @@ impl Extension for AgentTools {
             }),
         ];
         if Self::current_depth(grant) < self.max_depth {
+            let single_task_schema = json!({
+                "type": "object",
+                "required": ["task"],
+                "properties": {
+                    "task": { "type": "string", "description": "Self-contained brief for the subagent" },
+                    "role": { "type": "string", "description": "Job-title role (e.g. 'Rust Architecture Researcher', 'Frontend UX Researcher')" },
+                    "title": { "type": "string", "description": "Optional display title overriding role label" },
+                    "type": { "type": "string", "enum": ["research", "review", "design", "test", "implementation", "general"], "description": "Specialist subagent type" },
+                    "harness": { "type": "string", "description": "Optional provider id (defaults to active harness)" },
+                    "model": { "type": "string", "description": "Optional model id" },
+                    "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Run in inherited workspace or isolated git worktree" },
+                    "writable": { "type": "boolean", "description": "Grant file write permissions inside worktree/workspace (default false)" },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (15-600, default 180)" },
+                    "output_schema": { "type": "string", "description": "Optional JSON Schema string requiring child to submit validated JSON via submit_output" }
+                }
+            });
             tools.push(json!({
                 "name": "delegate_task",
-                "description": "Delegate a focused subtask to a specialist recursive subagent (inherits .flow code-graph, LSP, git/PR, web, and sub-delegation tools) on any configured harness/model, optionally isolated in its own git worktree.",
+                "description": "Spawn a specialist child subagent (streams live inside the run thread, inherits .flow code-graph, LSP, git/PR, web, and sub-delegation tools) on the current or another configured harness/model.",
+                "inputSchema": single_task_schema
+            }));
+            tools.push(json!({
+                "name": "delegate_tasks",
+                "description": "Spawn multiple orthogonal specialist subagents concurrently in parallel (up to 6 at once) and return all synthesized reports together.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["task"],
+                    "required": ["tasks"],
                     "properties": {
-                        "task": { "type": "string", "description": "Self-contained brief for the subagent" },
-                        "role": { "type": "string", "enum": ["research", "review", "design", "test", "implementation", "general"], "description": "Specialist role" },
-                        "harness": { "type": "string", "description": "Optional provider id (defaults to active harness)" },
-                        "model": { "type": "string", "description": "Optional model id" },
-                        "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Run in inherited workspace or isolated git worktree" },
-                        "writable": { "type": "boolean", "description": "Grant file write permissions inside worktree/workspace (default false)" },
-                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (15-600, default 180)" },
-                        "output_schema": { "type": "string", "description": "Optional JSON Schema string requiring child to submit validated JSON via submit_output" }
+                        "tasks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 8,
+                            "items": single_task_schema
+                        },
+                        "max_concurrency": { "type": "integer", "description": "Max subagents to run simultaneously (1-6, default 4)" }
                     }
                 }
             }));
@@ -1256,6 +1506,7 @@ impl Extension for AgentTools {
             "request_secret" => Some(self.handle_request_secret(grant, args).await),
             "render_ui_preview" => Some(self.handle_render_ui_preview(grant, args)),
             "delegate_task" => Some(self.handle_delegate_task(grant, args).await),
+            "delegate_tasks" => Some(self.handle_delegate_tasks(grant, args).await),
             "submit_output" => Some(self.handle_submit_output(grant, args)),
             "thread_read" => Some(self.handle_thread_read(grant, args)),
             "thread_send" => Some(self.handle_thread_send(grant, args)),
@@ -1264,6 +1515,30 @@ impl Extension for AgentTools {
             "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
             "mcp_server_update" => Some(self.handle_mcp_server_update(args)),
             _ => None,
+        }
+    }
+}
+
+fn format_subagent_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Subagent".into();
+    }
+    if trimmed.chars().any(char::is_uppercase) || trimmed.contains(' ') {
+        return trimmed.to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "research" => "Researcher".into(),
+        "review" => "Reviewer".into(),
+        "design" => "Designer".into(),
+        "test" => "Tester".into(),
+        "implementation" => "Implementer".into(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Subagent".into(),
+            }
         }
     }
 }
@@ -1320,5 +1595,109 @@ mod tests {
         assert!(validate_json_schema(&schema, &json!({ "ok": true, "count": 3 }), "$").is_ok());
         assert!(validate_json_schema(&schema, &json!({ "ok": true }), "$").is_err());
         assert!(validate_json_schema(&schema, &json!({ "ok": "yes", "count": 3 }), "$").is_err());
+    }
+
+    #[test]
+    fn subagent_title_formats_single_word_and_preserves_custom_roles() {
+        assert_eq!(format_subagent_title("research"), "Researcher");
+        assert_eq!(format_subagent_title("Rust Architecture Researcher"), "Rust Architecture Researcher");
+        assert_eq!(format_subagent_title("  "), "Subagent");
+    }
+
+    #[tokio::test]
+    async fn delegate_tasks_runs_parallel_children_and_streams_full_lifecycle() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FakeParallelHarness {
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Harness for FakeParallelHarness {
+            fn id(&self) -> &'static str {
+                "fake"
+            }
+
+            async fn run(
+                &self,
+                task: WorkerTask,
+                _gate: Arc<dyn PermissionGate>,
+                events: mpsc::Sender<HarnessEvent>,
+            ) -> anyhow::Result<tm_harness::RunSummary> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = events.send(HarnessEvent::Thought { text: "Checking module map".into() }).await;
+                let _ = events
+                    .send(HarnessEvent::ToolCall {
+                        id: "tc-1".into(),
+                        name: "read_file".into(),
+                        input: json!({ "file_path": "src/lib.rs" }),
+                    })
+                    .await;
+                let _ = events
+                    .send(HarnessEvent::ToolResult {
+                        id: "tc-1".into(),
+                        text: "ok".into(),
+                        diff: None,
+                    })
+                    .await;
+                let tag = if task.brief.contains("Rust Architecture") { "rust-ok" } else { "ui-ok" };
+                let _ = events.send(HarnessEvent::Text { text: format!("Found {tag}") }).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(tm_harness::RunSummary {
+                    ok: true,
+                    usage: tm_harness::Usage { input: 10, output: 5, cache_read: 0, cache_write: 0 },
+                    cost_usd: Some(0.001),
+                    denied: 0,
+                    freed: None,
+                    requests: Some(1),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tm-del-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.clone()));
+        let live = Arc::new(Live::new(store));
+        let harness = Arc::new(FakeParallelHarness {
+            in_flight: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness.clone(), Some("mock-1".into()));
+        let grant = Grant { run: "r-del".into(), page: "master".into(), unit: String::new() };
+        let res = tools
+            .call(
+                &grant,
+                "delegate_tasks",
+                &json!({
+                    "tasks": [
+                        { "role": "Rust Architecture Researcher", "type": "research", "task": "Inspect Rust crates" },
+                        { "role": "Frontend UX Researcher", "type": "research", "task": "Inspect React pages" }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(res["isError"], true, "{res}");
+        assert!(harness.peak.load(Ordering::SeqCst) >= 2, "expected parallel execution, peak={}", harness.peak.load(Ordering::SeqCst));
+        let text = res["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["results"][0]["role"], "Rust Architecture Researcher");
+        assert_eq!(parsed["results"][0]["reply"], "Found rust-ok");
+        assert_eq!(parsed["results"][1]["role"], "Frontend UX Researcher");
+        assert_eq!(parsed["results"][1]["reply"], "Found ui-ok");
+
+        let (_, entries) = live.read("r-del", 0);
+        assert!(entries.iter().any(|e| e["kind"] == "delegate_start"));
+        assert!(entries.iter().any(|e| e["kind"] == "delegate_done"));
+        assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "start"));
+        assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "thought"));
+        assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "tool_call"));
+        assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "end" && e["ok"] == true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

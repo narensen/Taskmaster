@@ -83,6 +83,12 @@ export interface Surface {
   title: string;
   role: string;
   page: string | null;
+  /** Set when this surface is a spawned specialist subagent (`delegate/*`). */
+  parent?: string;
+  depth?: number;
+  subagentKind?: string;
+  isolation?: string;
+  writable?: boolean;
   calls: Call[];
   tag: AgentTag | null;
   /** `stopped`: a call was still open when the run was cancelled or ended. */
@@ -132,7 +138,9 @@ export function unitPrefix(plan: Plan | null | undefined, page: PagePlan | undef
 export function surfaceOf(entry: LedgerEntry): string {
   if (["planner", "master", "arbiter"].includes(entry.role)) return "master";
   if ((entry.role === "worker" || entry.role === "mid") && entry.page) return entry.agent && workerPart(entry.agent) ? entry.agent : `page:${entry.page}`;
-  if (entry.agent && (entry.agent.startsWith("swarm/") || entry.agent.startsWith("delegate:"))) return entry.agent;
+  if (entry.agent && (entry.agent.startsWith("swarm/") || entry.agent.startsWith("delegate/") || entry.agent.startsWith("delegate:"))) {
+    return entry.agent;
+  }
   if (entry.role === "security" || entry.role === "reviewer") return "reviewer";
   return entry.role;
 }
@@ -158,6 +166,8 @@ const CALL_KINDS = new Set<string>([
   "swarm_post",
   "swarm_worker_start",
   "swarm_worker_done",
+  "delegate_start",
+  "delegate_done",
   "structured_output",
   "worktree_handoff",
   "thread_forked",
@@ -339,6 +349,8 @@ function computeSummary(s: Surface, detail: RunDetail | null): SurfaceSummary {
       headline = "Reviewing changes";
     } else if (s.id === "verifier") {
       headline = "Verifying findings";
+    } else if (s.role === "subagent") {
+      headline = s.subagentKind === "research" ? "Researching subsystem" : "Running delegated task";
     } else {
       headline = "Working on assigned unit";
     }
@@ -395,6 +407,24 @@ const EMPTY_SUMMARY: SurfaceSummary = {
 };
 
 function blankSurface(id: string): Surface {
+  if (id.startsWith("delegate/") || id.startsWith("delegate:")) {
+    const shortId = id.replace(/^delegate[:/]/, "");
+    return {
+      id,
+      title: `Subagent · ${shortId}`,
+      role: "subagent",
+      page: null,
+      calls: [],
+      tag: null,
+      state: "waiting",
+      summary: EMPTY_SUMMARY,
+      tokens: 0,
+      split: { input: 0, output: 0, cache_read: 0, cache_write: 0 },
+      usage: false,
+      cost: 0,
+      calls_billed: 0,
+    };
+  }
   const raw = workerPart(id);
   const page = raw ? raw.split("/")[0]! : null;
   const role = page ? "worker" : id;
@@ -467,7 +497,21 @@ export class SurfaceBuilder {
         this.tags.set(key, incoming);
         return incoming;
       }
-      if (incoming.role || incoming.harness || incoming.model || incoming.page || incoming.unit || incoming.worktree || incoming.owned_glob) {
+      if (
+        incoming.role ||
+        incoming.title ||
+        incoming.kind ||
+        incoming.parent ||
+        incoming.depth !== undefined ||
+        incoming.isolation ||
+        incoming.writable !== undefined ||
+        incoming.harness ||
+        incoming.model ||
+        incoming.page ||
+        incoming.unit ||
+        incoming.worktree ||
+        incoming.owned_glob
+      ) {
         const merged = { ...prev, ...incoming };
         this.tags.set(key, merged);
         return merged;
@@ -534,6 +578,15 @@ export class SurfaceBuilder {
       const s = surface(surfaceId);
       const call = callOf(s, key, e, tag);
       s.tag = tag;
+      if (tag.role === "subagent" || surfaceId.startsWith("delegate/") || surfaceId.startsWith("delegate:")) {
+        s.role = "subagent";
+        if (tag.title) s.title = tag.title;
+        if (tag.parent) s.parent = tag.parent;
+        if (tag.depth !== undefined) s.depth = tag.depth;
+        if (tag.kind) s.subagentKind = tag.kind;
+        if (tag.isolation) s.isolation = tag.isolation;
+        if (tag.writable !== undefined) s.writable = tag.writable;
+      }
       const last = call.items[call.items.length - 1];
       switch (e.kind) {
         case "start":
@@ -631,6 +684,20 @@ export class SurfaceBuilder {
           call.items.push({
             t: "life",
             text: `Swarm worker @${e.worker ?? ""} ${e.ok === false ? "failed" : typeof (e as { state?: string }).state === "string" ? (e as { state?: string }).state : "finished"}`,
+            at: e.at,
+          });
+          break;
+        case "delegate_start":
+          call.items.push({
+            t: "life",
+            text: `Opened subagent ${e.title ?? e.child ?? ""}${e.isolation === "worktree" ? " (worktree)" : ""}`,
+            at: e.at,
+          });
+          break;
+        case "delegate_done":
+          call.items.push({
+            t: "life",
+            text: `Subagent ${e.title ?? e.child ?? ""} ${e.ok === false ? "failed" : "finished"}`,
             at: e.at,
           });
           break;

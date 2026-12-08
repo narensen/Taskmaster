@@ -1005,6 +1005,7 @@ const AgentBlock = memo(function AgentBlock({
   ask?: ReactNode;
 }) {
   const master = surface.id === "master";
+  const subagent = surface.role === "subagent";
   const state = statusWord(surface, detail.phase);
   const openCall = surface.calls.length ? surface.calls[surface.calls.length - 1] : undefined;
   // A call left open by a cancel is not running: no spinner, no ticking clock.
@@ -1037,9 +1038,10 @@ const AgentBlock = memo(function AgentBlock({
 
   return (
     <section
-      className={`agent-card ${master ? "is-master" : "is-worker"} ${expanded ? "is-open" : ""} ${focused ? "focused" : ""}`}
+      className={`agent-card ${master ? "is-master" : subagent ? "is-subagent" : "is-worker"} ${expanded ? "is-open" : ""} ${focused ? "focused" : ""}`}
       id={`agent-${idPrefix}${surface.id}`}
       data-agent={idPrefix ? undefined : surface.id}
+      data-role={subagent ? "subagent" : surface.role}
       data-state={state}
       tabIndex={-1}
     >
@@ -1053,6 +1055,8 @@ const AgentBlock = memo(function AgentBlock({
         >
           <StatusGlyph state={state} />
           <span className="agent-name">{label}</span>
+          {subagent && surface.subagentKind && <span className="agent-subagent-pill mono">{surface.subagentKind}</span>}
+          {subagent && surface.isolation === "worktree" && <span className="agent-subagent-pill mono">worktree</span>}
           <span className="agent-headline-text clip" title={displayHeadline}>
             {displayHeadline}
           </span>
@@ -1204,11 +1208,25 @@ export function Flow({
 
   const master = shown.find((s) => s.id === "master");
   const workers = shown.filter((s) => s.role === "worker");
-  const others = shown.filter((s) => s.id !== "master" && s.role !== "worker");
+  const subagents = shown.filter((s) => s.role === "subagent");
+  const others = shown.filter((s) => s.id !== "master" && s.role !== "worker" && s.role !== "subagent");
   const activeWorkers = workers.filter((w) => w.state === "working").length;
   const doneWorkers = workers.filter((w) => w.state === "done").length;
   // One agent owns the turn: no worker pool to count.
   const solo = workers.length === 1 && isAgentUnit(workers[0]!.page);
+
+  const subagentsByParent = useMemo(() => {
+    const shownSet = new Set(shown.map((s) => s.id));
+    const fallbackParent = master ? "master" : workers[0]?.id ?? "root";
+    const map = new Map<string, Surface[]>();
+    for (const sub of subagents) {
+      const parentKey = sub.parent && shownSet.has(sub.parent) ? sub.parent : fallbackParent;
+      const bucket = map.get(parentKey) ?? [];
+      bucket.push(sub);
+      map.set(parentKey, bucket);
+    }
+    return map;
+  }, [shown, subagents, master, workers]);
 
   const renderAgent = (surface: Surface) => {
     const mine = onTool ? pending.filter((a) => ownerOf(a, list) === surface.id) : [];
@@ -1243,6 +1261,32 @@ export function Flow({
           ) : undefined
         }
       />
+    );
+  };
+
+  const renderSubagentGroup = (kids: Surface[]): ReactNode => {
+    const activeCount = kids.filter((k) => k.state === "working").length;
+    const doneCount = kids.filter((k) => k.state === "done").length;
+    return (
+      <div className="subagents-group" data-testid="subagents-group">
+        <div className="subagents-group-head">
+          <span>
+            Subagents ({doneCount}/{kids.length} done{activeCount > 0 ? ` · ${activeCount} active` : ""})
+          </span>
+        </div>
+        <div className="subagents-stack">{kids.map((kid) => renderBranch(kid))}</div>
+      </div>
+    );
+  };
+
+  const renderBranch = (surface: Surface): ReactNode => {
+    const kids = subagentsByParent.get(surface.id);
+    if (!kids?.length) return renderAgent(surface);
+    return (
+      <div key={`${surface.id}-branch`} className="agent-branch">
+        {renderAgent(surface)}
+        {renderSubagentGroup(kids)}
+      </div>
     );
   };
 
@@ -1324,9 +1368,9 @@ export function Flow({
         </section>
       )}
 
-      {master && renderAgent(master)}
+      {master && renderBranch(master)}
 
-      {solo && <div className="workers-stack solo">{workers.map(renderAgent)}</div>}
+      {solo && <div className="workers-stack solo">{workers.map(renderBranch)}</div>}
 
       {workers.length > 0 && !solo && (
         <div className="workers-group" data-testid="workers-group">
@@ -1338,11 +1382,13 @@ export function Flow({
               <span className="mono muted">pool: {detail.parallel} parallel</span>
             )}
           </div>
-          <div className="workers-stack">{workers.map(renderAgent)}</div>
+          <div className="workers-stack">{workers.map(renderBranch)}</div>
         </div>
       )}
 
-      {others.map(renderAgent)}
+      {subagentsByParent.get("root") && renderSubagentGroup(subagentsByParent.get("root")!)}
+
+      {others.map(renderBranch)}
 
       {!turn?.past && pendingInteractions.length > 0 && onAnswerInteraction && (
         <div className="flow-interactions" data-testid="flow-interactions">

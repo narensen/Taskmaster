@@ -565,11 +565,11 @@ export function RunView({ id }: { id: string }) {
   const activeWorkers = useMemo<ActiveWorkerItem[]>(
     () =>
       list
-        .filter((s) => s.state === "working" && s.page)
+        .filter((s) => s.state === "working" && (s.page || s.role === "subagent"))
         .map((s) => ({
           id: s.id,
-          page: s.page!,
-          label: s.title || s.page!,
+          page: s.role === "subagent" ? s.title : s.page!,
+          label: s.title || s.page || "Subagent",
           headline: s.summary.headline || undefined,
         })),
     [list],

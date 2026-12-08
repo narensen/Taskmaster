@@ -25271,3 +25271,52 @@ a,
 [data-radix-popper-content-wrapper] {
   z-index: 160 !important;
 }
+
+.agent-branch {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagents-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: 16px;
+  padding-left: 12px;
+  border-left: 1px solid var(--line-strong);
+}
+
+.subagents-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.subagents-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-card.is-subagent {
+  border-color: var(--line);
+  background: var(--bg-soft);
+}
+
+.agent-subagent-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  color: var(--muted);
+  background: var(--bg-elev);
+  flex-shrink: 0;
+}
+

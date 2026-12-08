@@ -242,3 +242,148 @@ test("Global Sudo/Secret popup captures password securely and finished RunView r
   await expect(pendingBox).toContainText("Playwright E2E tests not yet run");
 });
 
+test("RunView nests parallel child subagents under their parent with live bar and expandable activity", async ({ openFixture, page, daemon }) => {
+  test.setTimeout(90_000);
+  const fixture = daemon.fixture!;
+  await finishedRun(fixture, "ade-subagents-run", "Inspect Rust backend and React frontend in parallel.");
+
+  const now = new Date().toISOString();
+  const entries = [
+    { at: now, agent: { id: "master", role: "planner", harness: "antigravity", model: "gemini", call: 1 }, kind: "start", brief: "Coordinate research" },
+    { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-1", title: "Rust Architecture Researcher", isolation: "inherit" },
+    { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-2", title: "Frontend UX Researcher", isolation: "inherit" },
+    {
+      at: now,
+      agent: {
+        id: "delegate/d1-1",
+        role: "subagent",
+        title: "Rust Architecture Researcher",
+        kind: "research",
+        parent: "master",
+        depth: 1,
+        harness: "claude",
+        model: "sonnet",
+        isolation: "inherit",
+        writable: false,
+        call: 1,
+      },
+      kind: "start",
+      brief: "Inspect agent_tools and code mode",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-1", role: "subagent", title: "Rust Architecture Researcher", kind: "research", parent: "master", call: 1 },
+      kind: "thought",
+      text: "Mapping agent_tools and code mode pipelines",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-1", role: "subagent", title: "Rust Architecture Researcher", kind: "research", parent: "master", call: 1 },
+      kind: "tool_call",
+      id: "tc-r1",
+      name: "read_file",
+      target: "crates/tm-daemon/src/agent_tools.rs",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-1", role: "subagent", title: "Rust Architecture Researcher", kind: "research", parent: "master", call: 1 },
+      kind: "output",
+      id: "tc-r1",
+      text: "ok",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-1", role: "subagent", title: "Rust Architecture Researcher", kind: "research", parent: "master", call: 1 },
+      kind: "end",
+      ok: true,
+      seconds: 3,
+      usage: { input: 120, output: 45, cache_read: 0, cache_write: 0 },
+      cost_usd: 0.002,
+    },
+    {
+      at: now,
+      agent: {
+        id: "delegate/d1-2",
+        role: "subagent",
+        title: "Frontend UX Researcher",
+        kind: "research",
+        parent: "master",
+        depth: 1,
+        harness: "codex",
+        model: "gpt-5",
+        isolation: "worktree",
+        writable: false,
+        call: 1,
+      },
+      kind: "start",
+      brief: "Inspect Flow subagent grouping",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-2", role: "subagent", title: "Frontend UX Researcher", kind: "research", parent: "master", call: 1 },
+      kind: "tool_call",
+      id: "tc-u1",
+      name: "read_file",
+      target: "web/src/run/Flow.tsx",
+    },
+  ];
+
+  await page.route("**/api/runs/ade-subagents-run", async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as Record<string, unknown>;
+    await route.fulfill({
+      response: res,
+      json: { ...body, active: true, phase: "building" },
+    });
+  });
+
+  await page.route(/\/api\/runs\/ade-subagents-run\/agents(?:\?|$)/, async (route) => {
+    return route.fulfill({
+      json: {
+        next: entries.length,
+        entries,
+        window_start: 0,
+        window_end: entries.length,
+        has_older: false,
+        older_calls: [],
+      },
+    });
+  });
+
+  await page.route(/\/api\/runs\/ade-subagents-run\/stream(?:\?|$)/, async (route) => {
+    return route.fulfill({
+      status: 200,
+      contentType: "text/event-stream",
+      body: ": keepalive\n\n",
+    });
+  });
+
+  await openFixture("/runs/ade-subagents-run");
+
+  // 1. Live subagent chip renders above the composer while Frontend UX Researcher is active.
+  const liveBar = page.getByTestId("subagent-live-bar");
+  await expect(liveBar).toBeVisible();
+  await expect(liveBar).toContainText("Frontend UX Researcher");
+
+  // 2. Nested subagents group renders right inside Master's branch with both roles, pills, and state counts.
+  const subGroup = page.getByTestId("subagents-group");
+  await expect(subGroup).toBeVisible();
+  await expect(subGroup).toContainText("Subagents (1/2 done · 1 active)");
+  await expect(subGroup).toContainText("Rust Architecture Researcher");
+  await expect(subGroup).toContainText("Frontend UX Researcher");
+  await expect(subGroup).toContainText("research");
+  await expect(subGroup).toContainText("worktree");
+
+  // 3. Expanding a child subagent opens its own thoughts, tool calls, accessed files, and usage breakdown.
+  const rustCard = page.locator("[data-agent='delegate/d1-1']");
+  await expect(rustCard).toHaveAttribute("data-role", "subagent");
+  await rustCard.getByTestId("agent-headline").click();
+  await expect(rustCard.getByTestId("agent-headline")).toHaveAttribute("aria-expanded", "true");
+  const activity = rustCard.getByTestId("agent-activity");
+  await expect(activity).toBeVisible();
+  await expect(activity).toContainText("Mapping agent_tools and code mode pipelines");
+  await expect(activity.getByTestId("agent-files")).toContainText("agent_tools.rs");
+  await expect(activity.getByTestId("agent-usage")).toContainText("45 out");
+});
+
+

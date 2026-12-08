@@ -654,6 +654,15 @@ export interface NewReview {
 export interface AgentTag {
   id: string;
   role: string;
+  /** Optional display title for spawned specialist subagents. */
+  title?: string;
+  /** Optional specialist kind (`research`, `review`, `design`, `test`, etc.). */
+  kind?: string;
+  /** Parent agent id that spawned this child subagent. */
+  parent?: string;
+  depth?: number;
+  isolation?: string;
+  writable?: boolean;
   page?: string | null;
   harness?: string;
   model?: string | null;
@@ -699,6 +708,8 @@ export interface AgentEntry {
     | "swarm_post"
     | "swarm_worker_start"
     | "swarm_worker_done"
+    | "delegate_start"
+    | "delegate_done"
     | "structured_output"
     | "worktree_handoff"
     | "thread_forked"
@@ -736,6 +747,9 @@ export interface AgentEntry {
   worktree?: string;
   message?: string;
   worker?: string;
+  child?: string;
+  isolation?: string;
+  task?: string;
   fork_id?: string;
   /** On a person's `turn`: which turn of the run it opens (the first is 1), and who takes it. */
   turn?: number;

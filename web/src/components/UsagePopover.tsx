@@ -4,6 +4,7 @@ import {
   api,
   type ProviderUsageEntry,
   type ProviderUsageSnapshot,
+  type ProviderUsageWindow,
   type UsageProviderActivity,
   type UsageWindowActivity,
 } from "../api";
@@ -72,34 +73,141 @@ function compactModel(raw?: string | null): string | null {
   return parts[parts.length - 1] || trimmed;
 }
 
+function formatRemainingBalance(q?: ProviderUsageEntry): string | null {
+  if (!q) return null;
+  if (q.remaining_label && q.remaining_label.trim()) {
+    return q.remaining_label.trim();
+  }
+  if (typeof q.remaining_usd === "number") {
+    if (typeof q.limit_usd === "number" && q.limit_usd > 0) {
+      return `${formatUsd(q.remaining_usd)} left of ${formatUsd(q.limit_usd)}`;
+    }
+    return `${formatUsd(q.remaining_usd)} left`;
+  }
+  return null;
+}
+
+function hasAnyQuotaData(res: ProviderUsageSnapshot): boolean {
+  return (res.usage ?? []).some((u) =>
+    Boolean(
+      u.window_5h ||
+        u.window_7d ||
+        typeof u.remaining_usd === "number" ||
+        u.remaining_label,
+    ),
+  );
+}
+
+function computeRemainingSummary(usage: ProviderUsageEntry[]): {
+  value: string;
+  sub: string;
+  warn: boolean;
+} {
+  let lowest: {
+    remainingPct: number;
+    provider: string;
+    windowLabel: string;
+    reset: string | null;
+  } | null = null;
+  let usdEntry: ProviderUsageEntry | null = null;
+  let labelEntry: ProviderUsageEntry | null = null;
+
+  for (const u of usage) {
+    for (const [win, windowLabel] of [
+      [u.window_5h, "5h"],
+      [u.window_7d, u.provider === "openrouter" ? "cap" : "7d"],
+    ] as const) {
+      if (!win) continue;
+      const pct = Math.max(0, Math.min(100, win.pct));
+      const remainingPct = Math.max(0, Math.min(100, win.remaining_pct ?? 100 - pct));
+      if (!lowest || remainingPct < lowest.remainingPct) {
+        lowest = {
+          remainingPct,
+          provider: u.provider,
+          windowLabel,
+          reset: formatReset(win.resets_at),
+        };
+      }
+    }
+    if (!usdEntry && typeof u.remaining_usd === "number") {
+      usdEntry = u;
+    }
+    if (!labelEntry && u.remaining_label) {
+      labelEntry = u;
+    }
+  }
+
+  if (lowest) {
+    const pName = providerName(lowest.provider, lowest.provider);
+    return {
+      value: `${Math.round(lowest.remainingPct)}% left`,
+      sub: lowest.reset ? `${pName} ${lowest.windowLabel} · ${lowest.reset}` : `${pName} · ${lowest.windowLabel}`,
+      warn: lowest.remainingPct <= 20,
+    };
+  }
+  if (usdEntry && typeof usdEntry.remaining_usd === "number") {
+    const pName = providerName(usdEntry.provider, usdEntry.provider);
+    const ratio =
+      typeof usdEntry.limit_usd === "number" && usdEntry.limit_usd > 0
+        ? usdEntry.remaining_usd / usdEntry.limit_usd
+        : 1;
+    return {
+      value: `${formatUsd(usdEntry.remaining_usd)} left`,
+      sub:
+        typeof usdEntry.limit_usd === "number" && usdEntry.limit_usd > 0
+          ? `${pName} of ${formatUsd(usdEntry.limit_usd)}`
+          : pName,
+      warn: ratio <= 0.2,
+    };
+  }
+  if (labelEntry?.remaining_label) {
+    const pName = providerName(labelEntry.provider, labelEntry.provider);
+    const unlimited = labelEntry.remaining_label.toLowerCase().includes("unlimited");
+    return {
+      value: unlimited ? "Unlimited" : labelEntry.remaining_label,
+      sub: pName,
+      warn: false,
+    };
+  }
+  return { value: "—", sub: "not polled", warn: false };
+}
+
 function UsageWindow({
   label,
   win,
 }: {
   label: string;
-  win?: { pct: number; resets_at?: string };
+  win?: ProviderUsageWindow;
 }) {
   if (!win) return null;
   const pct = Math.max(0, Math.min(100, win.pct));
+  const remainingPct = Math.max(0, Math.min(100, win.remaining_pct ?? 100 - pct));
   const reset = formatReset(win.resets_at);
+  const resetText = reset ? (reset === "resetting soon" ? reset : `resets ${reset}`) : null;
+  const low = remainingPct <= 20 || pct >= 80;
   return (
-    <div className="usage-window">
+    <div className={`usage-window${low ? " is-low" : ""}`}>
       <div className="usage-window-top">
         <span>{label}</span>
-        <span className="mono">
-          {Math.round(pct)}%
-          {reset ? <span className="usage-window-reset"> · {reset}</span> : null}
+        <span className="mono usage-window-stats">
+          <strong className="usage-window-remaining" data-testid="usage-window-remaining">
+            {Math.round(remainingPct)}% left
+          </strong>
+          <span className="usage-window-used">
+            {" "}
+            ({Math.round(pct)}% used{resetText ? ` · ${resetText}` : ""})
+          </span>
         </span>
       </div>
       <div
         className="usage-bar"
         role="meter"
-        aria-label={label}
+        aria-label={`${label} remaining`}
         aria-valuemin={0}
         aria-valuemax={100}
-        aria-valuenow={Math.round(pct)}
+        aria-valuenow={Math.round(remainingPct)}
       >
-        <span style={{ width: `${pct}%` }} />
+        <span style={{ width: `${remainingPct}%` }} />
       </div>
     </div>
   );
@@ -111,11 +219,31 @@ interface MergedProvider {
   activity?: UsageProviderActivity;
 }
 
+let lastAutoProbeAt = 0;
+
 export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boolean }) {
   const [data, setData] = useState<ProviderUsageSnapshot | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [timeframe, setTimeframe] = useState<Timeframe>("7d");
   const autoAdjustedRef = useRef(false);
+  const autoProbedRef = useRef(false);
+
+  const adjustTimeframeIfNeeded = useCallback((res: ProviderUsageSnapshot) => {
+    if (!autoAdjustedRef.current && res.activity?.windows) {
+      autoAdjustedRef.current = true;
+      const w7 = res.activity.windows["7d"];
+      const wAll = res.activity.windows.all;
+      if (
+        w7 &&
+        wAll &&
+        (w7.turns ?? 0) === 0 &&
+        w7.tokens === 0 &&
+        ((wAll.turns ?? 0) > 0 || wAll.tokens > 0)
+      ) {
+        setTimeframe("all");
+      }
+    }
+  }, []);
 
   const load = useCallback(
     (refresh = false) => {
@@ -125,64 +253,48 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
       req
         .then((res) => {
           setData(res);
-          if (!autoAdjustedRef.current && res.activity?.windows) {
-            autoAdjustedRef.current = true;
-            const w7 = res.activity.windows["7d"];
-            const wAll = res.activity.windows.all;
-            if (
-              w7 &&
-              wAll &&
-              (w7.turns ?? 0) === 0 &&
-              w7.tokens === 0 &&
-              ((wAll.turns ?? 0) > 0 || wAll.tokens > 0)
-            ) {
-              setTimeframe("all");
-            }
-          }
+          adjustTimeframeIfNeeded(res);
         })
         .catch(() => {})
         .finally(() => {
           if (refresh) setRefreshing(false);
         });
     },
-    [signedIn],
+    [signedIn, adjustTimeframeIfNeeded],
   );
 
   useEffect(() => {
     if (!signedIn) return;
     let alive = true;
-    const poll = () => {
+    const poll = (isInitial: boolean) => {
       if (document.visibilityState !== "visible") return;
       api
         .providerUsage()
         .then((res) => {
           if (!alive) return;
           setData(res);
-          if (!autoAdjustedRef.current && res.activity?.windows) {
-            autoAdjustedRef.current = true;
-            const w7 = res.activity.windows["7d"];
-            const wAll = res.activity.windows.all;
-            if (
-              w7 &&
-              wAll &&
-              (w7.turns ?? 0) === 0 &&
-              w7.tokens === 0 &&
-              ((wAll.turns ?? 0) > 0 || wAll.tokens > 0)
-            ) {
-              setTimeframe("all");
-            }
+          adjustTimeframeIfNeeded(res);
+          if (
+            isInitial &&
+            !autoProbedRef.current &&
+            !hasAnyQuotaData(res) &&
+            Date.now() - lastAutoProbeAt > 60_000
+          ) {
+            autoProbedRef.current = true;
+            lastAutoProbeAt = Date.now();
+            load(true);
           }
         })
         .catch(() => {});
     };
-    const initial = window.setTimeout(poll, 0);
-    const interval = window.setInterval(poll, 30_000);
+    const initial = window.setTimeout(() => poll(true), 0);
+    const interval = window.setInterval(() => poll(false), 30_000);
     return () => {
       alive = false;
       window.clearTimeout(initial);
       window.clearInterval(interval);
     };
-  }, [signedIn]);
+  }, [signedIn, adjustTimeframeIfNeeded, load]);
 
   const activeWindow: UsageWindowActivity | undefined = useMemo(() => {
     if (!data?.activity) return undefined;
@@ -229,6 +341,10 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
     (activeWindow ? activeWindow.coding_runs + activeWindow.computer_sessions : 0);
   const runsCount = activeWindow?.coding_runs ?? 0;
   const chatsCount = activeWindow?.computer_sessions ?? 0;
+  const remainingSummary = useMemo(
+    () => computeRemainingSummary(data?.usage ?? []),
+    [data],
+  );
 
   return (
     <div className="usage-meter" aria-label="Provider usage limits">
@@ -265,7 +381,14 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
         </div>
       </div>
 
-      <div className="usage-kpi-row">
+      <div className="usage-kpi-row usage-kpi-row-4">
+        <div className={`usage-kpi${remainingSummary.warn ? " is-low" : ""}`}>
+          <span className="usage-kpi-label">Remaining</span>
+          <span className="usage-kpi-val mono" data-testid="usage-kpi-remaining">
+            {remainingSummary.value}
+          </span>
+          <span className="usage-kpi-sub mono">{remainingSummary.sub}</span>
+        </div>
         <div className="usage-kpi">
           <span className="usage-kpi-label">Tokens</span>
           <span className="usage-kpi-val mono">
@@ -307,10 +430,13 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
             const topModel = compactModel(activity?.top_model);
             const lastUsed = formatRelativeAgo(activity?.last_used_at);
             const hasBars = Boolean(quota?.window_5h || quota?.window_7d);
+            const balanceText = formatRemainingBalance(quota);
             const isOpenRouter = id === "openrouter" || quota?.source === "openrouter-api";
+            const isQuotaProbeable = id === "claude" || id === "codex" || isOpenRouter;
             const planTag = quota?.plan || (isOpenRouter ? "API" : null);
             const showFallbackNote =
               Boolean(quota?.note) &&
+              quota?.note !== balanceText &&
               !(
                 activity &&
                 activity.turns > 0 &&
@@ -343,6 +469,32 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
                     />
                   </div>
                 )}
+
+                {balanceText ? (
+                  <div className="usage-remaining-row mono" data-testid="usage-remaining-balance">
+                    <span className="usage-remaining-val">{balanceText}</span>
+                  </div>
+                ) : !hasBars ? (
+                  <div className="usage-remaining-row">
+                    <span className="usage-remaining-muted">
+                      {isQuotaProbeable
+                        ? refreshing
+                          ? "Checking remaining quota…"
+                          : "Remaining quota not polled yet"
+                        : "Provider CLI does not report limit %"}
+                    </span>
+                    {isQuotaProbeable && (
+                      <button
+                        type="button"
+                        className="usage-check-btn"
+                        disabled={refreshing}
+                        onClick={() => load(true)}
+                      >
+                        Check limit
+                      </button>
+                    )}
+                  </div>
+                ) : null}
 
                 {activity && (activity.turns > 0 || activity.tokens > 0 || activity.cost_usd > 0) && (
                   <div className="usage-card-metrics mono">

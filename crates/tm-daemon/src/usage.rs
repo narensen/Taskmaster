@@ -38,9 +38,24 @@ pub fn canonical_provider(id: &str) -> String {
 pub struct WindowUsage {
     /// Utilization percentage 0.0..=100.0.
     pub pct: f64,
+    /// Remaining capacity percentage 0.0..=100.0 (`100.0 - pct`).
+    #[serde(default)]
+    pub remaining_pct: f64,
     /// Reset timestamp or CLI-reported label, if available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
+}
+
+impl WindowUsage {
+    pub fn from_used(pct: f64, resets_at: Option<String>) -> Self {
+        let clamped = pct.clamp(0.0, 100.0);
+        let rem = ((100.0 - clamped) * 10.0).round() / 10.0;
+        Self {
+            pct: clamped,
+            remaining_pct: rem,
+            resets_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -50,6 +65,15 @@ pub struct ProviderUsage {
     pub window_5h: Option<WindowUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_7d: Option<WindowUsage>,
+    /// Optional remaining credit/spend balance in USD (e.g. OpenRouter credits, Codex credits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_usd: Option<f64>,
+    /// Optional total spend/credit cap in USD when capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
+    /// Short human-readable remaining limit summary (never contains secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_label: Option<String>,
     /// Optional subscription / tier label (e.g. `"max"`, `"pro"`, `"plus"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
@@ -73,6 +97,16 @@ impl ProviderUsage {
     pub fn is_near_limit(&self) -> bool {
         self.max_pct() >= WARNING_THRESHOLD_PCT
     }
+}
+
+/// Balance / credit-limit snapshot to merge into a [`ProviderUsage`] entry.
+#[derive(Debug, Clone, Default)]
+pub struct BalanceReport {
+    pub remaining_usd: Option<f64>,
+    pub limit_usd: Option<f64>,
+    pub remaining_label: Option<String>,
+    pub plan: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -106,9 +140,15 @@ impl UsageTracker {
         if let Ok(bytes) = std::fs::read(&path)
             && let Ok(items) = serde_json::from_slice::<Vec<ProviderUsage>>(&bytes)
         {
-            for item in items {
+            for mut item in items {
                 let key = canonical_provider(&item.provider);
                 if !key.is_empty() {
+                    if let Some(ref mut w5) = item.window_5h {
+                        *w5 = WindowUsage::from_used(w5.pct, w5.resets_at.clone());
+                    }
+                    if let Some(ref mut w7) = item.window_7d {
+                        *w7 = WindowUsage::from_used(w7.pct, w7.resets_at.clone());
+                    }
                     map.insert(key, item);
                 }
             }
@@ -158,6 +198,9 @@ impl UsageTracker {
             provider: key,
             window_5h: None,
             window_7d: None,
+            remaining_usd: None,
+            limit_usd: None,
+            remaining_label: None,
             plan: None,
             note: None,
             source: "cli".into(),
@@ -166,29 +209,72 @@ impl UsageTracker {
         });
         let now_secs = unix_now_secs();
         if let Some(pct) = report.window_5h_pct {
-            entry.window_5h = Some(WindowUsage {
-                pct: pct.clamp(0.0, 100.0),
-                resets_at: report
+            entry.window_5h = Some(WindowUsage::from_used(
+                pct,
+                report
                     .reset_5h
                     .as_deref()
                     .map(|r| normalize_reset_timestamp(r, now_secs))
                     .or_else(|| entry.window_5h.as_ref().and_then(|w| w.resets_at.clone())),
-            });
+            ));
         }
         if let Some(pct) = report.window_7d_pct {
-            entry.window_7d = Some(WindowUsage {
-                pct: pct.clamp(0.0, 100.0),
-                resets_at: report
+            entry.window_7d = Some(WindowUsage::from_used(
+                pct,
+                report
                     .reset_7d
                     .as_deref()
                     .map(|r| normalize_reset_timestamp(r, now_secs))
                     .or_else(|| entry.window_7d.as_ref().and_then(|w| w.resets_at.clone())),
-            });
+            ));
         }
         if let Some(src) = &report.source {
             entry.source = src.clone();
         }
         entry.note = None;
+        entry.updated_at = rfc3339_now();
+        entry.warning = entry.is_near_limit();
+        Self::persist_locked(&state);
+    }
+
+    /// Record explicit remaining dollar balance / credit cap for a provider.
+    pub fn record_balance(&self, provider: &str, report: BalanceReport, source: &str) {
+        let key = canonical_provider(provider);
+        if key.is_empty() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap();
+        let entry = state.map.entry(key.clone()).or_insert_with(|| ProviderUsage {
+            provider: key,
+            window_5h: None,
+            window_7d: None,
+            remaining_usd: None,
+            limit_usd: None,
+            remaining_label: None,
+            plan: None,
+            note: None,
+            source: source.to_string(),
+            updated_at: String::new(),
+            warning: false,
+        });
+        if report.remaining_usd.is_some() {
+            entry.remaining_usd = report.remaining_usd;
+        }
+        if report.limit_usd.is_some() {
+            entry.limit_usd = report.limit_usd;
+        }
+        if let Some(lbl) = report.remaining_label.filter(|s| !s.trim().is_empty()) {
+            entry.remaining_label = Some(lbl);
+        }
+        if let Some(p) = report.plan.filter(|s| !s.trim().is_empty()) {
+            entry.plan = Some(p);
+        }
+        if report.note.is_some() {
+            entry.note = report.note;
+        }
+        if !source.is_empty() {
+            entry.source = source.to_string();
+        }
         entry.updated_at = rfc3339_now();
         entry.warning = entry.is_near_limit();
         Self::persist_locked(&state);
@@ -211,6 +297,9 @@ impl UsageTracker {
             provider: key,
             window_5h: None,
             window_7d: None,
+            remaining_usd: None,
+            limit_usd: None,
+            remaining_label: None,
             plan: None,
             note: None,
             source: source.to_string(),
@@ -240,6 +329,9 @@ impl UsageTracker {
             provider: key,
             window_5h: None,
             window_7d: None,
+            remaining_usd: None,
+            limit_usd: None,
+            remaining_label: None,
             plan: account.clone(),
             note: Some(note.clone()),
             source: "cli".into(),
@@ -372,8 +464,15 @@ impl UsageTracker {
     /// Probe local session logs, expire stale windows, and query live provider usage APIs
     /// (OpenRouter `/api/v1/key`, plus Claude & Codex OAuth endpoints when `allow_oauth` is true).
     pub fn refresh(&self, allow_oauth: bool) {
+        self.refresh_with_network(allow_oauth, !crate::settings::offline_env_enabled());
+    }
+
+    pub fn refresh_with_network(&self, allow_oauth: bool, allow_network: bool) {
         self.prune_expired();
         self.probe_local_sessions();
+        if !allow_network {
+            return;
+        }
         probe_openrouter_usage(self);
         if !allow_oauth {
             return;
@@ -488,7 +587,27 @@ pub(crate) fn parse_claude_oauth_usage_body(body: &Value) -> Option<RateLimitRep
         report.window_7d_pct = Some(normalized.clamp(0.0, 100.0));
         report.reset_7d = parse_reset_field(w7);
     }
+    if report.window_7d_pct.is_none()
+        && let Some(extra) = body.get("extra_usage").filter(|v| v.get("is_enabled").and_then(Value::as_bool) == Some(true))
+        && let Some(pct) = extra.get("utilization").and_then(Value::as_f64)
+    {
+        report.window_7d_pct = Some(pct.clamp(0.0, 100.0));
+    }
     (!report.is_empty()).then_some(report)
+}
+
+pub(crate) fn parse_codex_wham_credits(body: &Value) -> (Option<f64>, Option<String>) {
+    let Some(credits) = body.get("credits").filter(|v| v.is_object()) else {
+        return (None, None);
+    };
+    if credits.get("unlimited").and_then(Value::as_bool) == Some(true) {
+        return (None, Some("Unlimited credits".into()));
+    }
+    let bal = credits
+        .get("balance")
+        .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())));
+    let label = bal.map(|b| format!("${b:.2} credits left"));
+    (bal, label)
 }
 
 pub(crate) fn parse_codex_wham_usage_body(body: &Value) -> Option<(RateLimitReport, Option<String>)> {
@@ -617,12 +736,20 @@ fn probe_codex_oauth(tracker: &UsageTracker, auth_path: &Path) {
 
     match resp {
         Ok(ok_resp) => {
-            if let Ok(body) = ok_resp.into_json::<Value>()
-                && let Some((report, plan)) = parse_codex_wham_usage_body(&body)
-            {
-                tracker.record_report("codex", &report);
-                if plan.is_some() {
-                    tracker.record_meta("codex", plan, None, "codex-oauth");
+            if let Ok(body) = ok_resp.into_json::<Value>() {
+                let (bal, bal_label) = parse_codex_wham_credits(&body);
+                if let Some((report, plan)) = parse_codex_wham_usage_body(&body) {
+                    tracker.record_report("codex", &report);
+                    tracker.record_balance(
+                        "codex",
+                        BalanceReport {
+                            remaining_usd: bal,
+                            remaining_label: bal_label,
+                            plan,
+                            ..Default::default()
+                        },
+                        "codex-oauth",
+                    );
                 }
             }
         }
@@ -638,7 +765,40 @@ fn probe_codex_oauth(tracker: &UsageTracker, auth_path: &Path) {
     }
 }
 
-pub(crate) fn parse_openrouter_key_usage_body(body: &Value) -> Option<(Option<f64>, Option<String>, String)> {
+#[derive(Debug, Clone)]
+pub(crate) struct OpenRouterCredits {
+    pub pct: Option<f64>,
+    pub limit_usd: Option<f64>,
+    pub remaining_usd: Option<f64>,
+    pub label: String,
+}
+
+pub(crate) fn parse_openrouter_credits_body(body: &Value) -> Option<OpenRouterCredits> {
+    let data = body.get("data").unwrap_or(body);
+    let total_credits = data.get("total_credits").and_then(Value::as_f64)?;
+    let total_usage = data.get("total_usage").and_then(Value::as_f64).unwrap_or(0.0);
+    let remaining = (total_credits - total_usage).max(0.0);
+    let pct = (total_credits > 0.0).then(|| (total_usage / total_credits * 100.0).clamp(0.0, 100.0));
+    let label = format!("${remaining:.2} left of ${total_credits:.2} credits");
+    Some(OpenRouterCredits {
+        pct,
+        limit_usd: Some(total_credits),
+        remaining_usd: Some(remaining),
+        label,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct OpenRouterKeyInfo {
+    pub pct: Option<f64>,
+    pub limit_usd: Option<f64>,
+    pub remaining_usd: Option<f64>,
+    pub remaining_label: Option<String>,
+    pub plan: Option<String>,
+    pub note: String,
+}
+
+pub(crate) fn parse_openrouter_key_info(body: &Value) -> Option<OpenRouterKeyInfo> {
     let data = body.get("data").unwrap_or(body);
     let usage_total = data.get("usage").and_then(Value::as_f64);
     let usage_daily = data.get("usage_daily").and_then(Value::as_f64);
@@ -657,6 +817,11 @@ pub(crate) fn parse_openrouter_key_usage_body(body: &Value) -> Option<(Option<f6
             .map(|u| (u / lim * 100.0).clamp(0.0, 100.0))
             .or_else(|| remaining.map(|r| ((lim - r) / lim * 100.0).clamp(0.0, 100.0)))
     });
+    let remaining_label = match (remaining, limit) {
+        (Some(rem), Some(lim)) => Some(format!("${rem:.2} left of ${lim:.2} key limit")),
+        (Some(rem), None) => Some(format!("${rem:.2} remaining")),
+        _ => None,
+    };
     let plan = Some(if is_free { "Free tier".into() } else { "Credits".into() });
     let mut parts = Vec::new();
     if let Some(d) = usage_daily {
@@ -677,11 +842,32 @@ pub(crate) fn parse_openrouter_key_usage_body(body: &Value) -> Option<(Option<f6
     } else {
         parts.join(" · ")
     };
-    Some((pct, plan, note))
+    Some(OpenRouterKeyInfo {
+        pct,
+        limit_usd: limit,
+        remaining_usd: remaining,
+        remaining_label,
+        plan,
+        note,
+    })
 }
 
 fn probe_openrouter_usage(tracker: &UsageTracker) {
     if cfg!(test) {
+        return;
+    }
+    let base_url = tm_harness::openrouter::load_base_url();
+    if tm_harness::openrouter::is_local_endpoint(&base_url) {
+        tracker.record_balance(
+            "openrouter",
+            BalanceReport {
+                remaining_label: Some("Unlimited (local endpoint)".into()),
+                plan: Some("Local".into()),
+                note: Some(format!("Connected to {base_url}")),
+                ..Default::default()
+            },
+            "local-llm",
+        );
         return;
     }
     let Some(key) = tm_harness::openrouter::load_api_key() else {
@@ -707,11 +893,44 @@ fn probe_openrouter_usage(tracker: &UsageTracker) {
         .set("Authorization", &format!("Bearer {key}"))
         .set("Accept", "application/json")
         .call();
-    if let Ok(ok_resp) = resp
+    let mut info = if let Ok(ok_resp) = resp
         && let Ok(body) = ok_resp.into_json::<Value>()
-        && let Some((pct, plan, note)) = parse_openrouter_key_usage_body(&body)
     {
-        if let Some(p) = pct {
+        parse_openrouter_key_info(&body)
+    } else {
+        None
+    };
+
+    // When key limit is null (default unlimited OpenRouter API keys), fetch account credits balance.
+    if info.as_ref().is_none_or(|i| i.remaining_usd.is_none())
+        && let Ok(cred_resp) = agent
+            .get("https://openrouter.ai/api/v1/credits")
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("Accept", "application/json")
+            .call()
+        && let Ok(cbody) = cred_resp.into_json::<Value>()
+        && let Some(credits) = parse_openrouter_credits_body(&cbody)
+    {
+        if let Some(ref mut existing) = info {
+            existing.pct = existing.pct.or(credits.pct);
+            existing.limit_usd = existing.limit_usd.or(credits.limit_usd);
+            existing.remaining_usd = existing.remaining_usd.or(credits.remaining_usd);
+            existing.remaining_label = Some(credits.label.clone());
+            existing.note = format!("{} · {}", existing.note, credits.label);
+        } else {
+            info = Some(OpenRouterKeyInfo {
+                pct: credits.pct,
+                limit_usd: credits.limit_usd,
+                remaining_usd: credits.remaining_usd,
+                remaining_label: Some(credits.label.clone()),
+                plan: Some("Credits".into()),
+                note: credits.label,
+            });
+        }
+    }
+
+    if let Some(i) = info {
+        if let Some(p) = i.pct {
             tracker.record_report(
                 "openrouter",
                 &RateLimitReport {
@@ -723,7 +942,17 @@ fn probe_openrouter_usage(tracker: &UsageTracker) {
                 },
             );
         }
-        tracker.record_meta("openrouter", plan, Some(note), "openrouter-api");
+        tracker.record_balance(
+            "openrouter",
+            BalanceReport {
+                remaining_usd: i.remaining_usd,
+                limit_usd: i.limit_usd,
+                remaining_label: i.remaining_label,
+                plan: i.plan,
+                note: Some(i.note),
+            },
+            "openrouter-api",
+        );
     }
 }
 
@@ -1116,7 +1345,9 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].provider, "claude");
         assert_eq!(snap[0].window_5h.as_ref().unwrap().pct, 52.0);
+        assert_eq!(snap[0].window_5h.as_ref().unwrap().remaining_pct, 48.0);
         assert_eq!(snap[0].window_7d.as_ref().unwrap().pct, 85.0);
+        assert_eq!(snap[0].window_7d.as_ref().unwrap().remaining_pct, 15.0);
         assert!(snap[0].warning);
         assert!(tracker.near_limit().contains("claude"));
     }
@@ -1217,10 +1448,25 @@ mod tests {
                 "is_free_tier": false
             }
         });
-        let (pct, plan, note) = parse_openrouter_key_usage_body(&or_body).unwrap();
-        assert!((pct.unwrap() - 45.0).abs() < 0.01);
-        assert_eq!(plan.as_deref(), Some("Credits"));
-        assert!(note.contains("Today $0.75"));
-        assert!(note.contains("$5.50 left"));
+        let info = parse_openrouter_key_info(&or_body).unwrap();
+        assert!((info.pct.unwrap() - 45.0).abs() < 0.01);
+        assert_eq!(info.plan.as_deref(), Some("Credits"));
+        assert!(info.note.contains("Today $0.75"));
+        assert!(info.note.contains("$5.50 left"));
+
+        let credits_body = json!({ "data": { "total_credits": 20.0, "total_usage": 5.0 } });
+        let credits = parse_openrouter_credits_body(&credits_body).unwrap();
+        assert!((credits.pct.unwrap() - 25.0).abs() < 0.01);
+        assert_eq!(credits.limit_usd, Some(20.0));
+        assert_eq!(credits.remaining_usd, Some(15.0));
+        assert!(credits.label.contains("$15.00 left"));
+
+        let codex_credits = json!({
+            "plan_type": "plus",
+            "credits": { "has_credits": true, "unlimited": false, "balance": "12.50" }
+        });
+        let (bal, blab) = parse_codex_wham_credits(&codex_credits);
+        assert_eq!(bal, Some(12.5));
+        assert_eq!(blab.as_deref(), Some("$12.50 credits left"));
     }
 }

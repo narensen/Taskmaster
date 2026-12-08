@@ -1738,6 +1738,7 @@ export interface ScheduledRun {
 
 export interface ProviderUsageWindow {
   pct: number;
+  remaining_pct?: number;
   resets_at?: string;
 }
 
@@ -1745,6 +1746,9 @@ export interface ProviderUsageEntry {
   provider: string;
   window_5h?: ProviderUsageWindow;
   window_7d?: ProviderUsageWindow;
+  remaining_usd?: number | null;
+  limit_usd?: number | null;
+  remaining_label?: string | null;
   plan?: string;
   note?: string;
   source: string;

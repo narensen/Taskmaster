@@ -1079,4 +1079,133 @@ test("hides Virtual Chrome Sign-In button in My Screen (host) mode and shows it 
   await expect(page.getByTestId("virtual-chrome-signin-btn")).toBeVisible();
 });
 
+test("Provider usage dialog displays remaining limits, credit balances, and on-demand refresh", async ({ open, page }) => {
+  const futureReset = new Date(Date.now() + 2 * 3600_000).toISOString();
+  const nowIso = new Date().toISOString();
+  const baseActivity = {
+    input: 12000,
+    output: 3400,
+    cache_read: 0,
+    cache_write: 0,
+    tokens: 15400,
+    cost_usd: 0.42,
+    turns: 4,
+    coding_runs: 1,
+    computer_sessions: 1,
+    providers: [
+      { provider: "claude", input: 8000, output: 2000, cache_read: 0, cache_write: 0, tokens: 10000, cost_usd: 0.3, turns: 2, top_model: "claude-sonnet-4-6" },
+      { provider: "openrouter", input: 4000, output: 1400, cache_read: 0, cache_write: 0, tokens: 5400, cost_usd: 0.12, turns: 2, top_model: "deepseek-r1" },
+    ],
+  };
+
+  await page.route("**/api/providers/usage", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        oauth_polling: false,
+        warning_threshold_pct: 80,
+        usage: [
+          {
+            provider: "claude",
+            window_5h: { pct: 85, remaining_pct: 15, resets_at: futureReset },
+            window_7d: { pct: 40, remaining_pct: 60 },
+            plan: "max",
+            source: "claude-oauth",
+            updated_at: nowIso,
+            warning: true,
+          },
+          {
+            provider: "openrouter",
+            window_7d: { pct: 45, remaining_pct: 55 },
+            remaining_usd: 5.5,
+            limit_usd: 10.0,
+            remaining_label: "$5.50 left of $10.00 key limit",
+            plan: "Credits",
+            source: "openrouter-api",
+            updated_at: nowIso,
+            warning: false,
+          },
+          {
+            provider: "codex",
+            plan: "plus",
+            note: "Signed in · live turns tracked locally",
+            source: "cli",
+            updated_at: nowIso,
+            warning: false,
+          },
+        ],
+        activity: {
+          ...baseActivity,
+          windows: { "7d": baseActivity, all: baseActivity },
+        },
+      }),
+    });
+  });
+
+  await page.route("**/api/providers/usage/refresh", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        oauth_polling: false,
+        warning_threshold_pct: 80,
+        usage: [
+          {
+            provider: "claude",
+            window_5h: { pct: 85, remaining_pct: 15, resets_at: futureReset },
+            window_7d: { pct: 40, remaining_pct: 60 },
+            plan: "max",
+            source: "claude-oauth",
+            updated_at: nowIso,
+            warning: true,
+          },
+          {
+            provider: "openrouter",
+            window_7d: { pct: 45, remaining_pct: 55 },
+            remaining_usd: 5.5,
+            limit_usd: 10.0,
+            remaining_label: "$5.50 left of $10.00 key limit",
+            plan: "Credits",
+            source: "openrouter-api",
+            updated_at: nowIso,
+            warning: false,
+          },
+          {
+            provider: "codex",
+            window_5h: { pct: 25, remaining_pct: 75, resets_at: futureReset },
+            remaining_usd: 12.5,
+            remaining_label: "$12.50 credits left",
+            plan: "plus",
+            source: "codex-oauth",
+            updated_at: nowIso,
+            warning: false,
+          },
+        ],
+        activity: {
+          ...baseActivity,
+          windows: { "7d": baseActivity, all: baseActivity },
+        },
+      }),
+    });
+  });
+
+  await open("/runs/new");
+  await page.getByRole("banner").getByRole("button", { name: "Provider usage" }).click();
+  const dialog = page.getByRole("dialog", { name: "Provider usage limits" });
+  await expect(dialog).toBeVisible();
+
+  await expect(dialog.getByTestId("usage-kpi-remaining")).toHaveText("15% left");
+  await expect(dialog).toContainText("15% left");
+  await expect(dialog).toContainText("(85% used");
+  await expect(dialog).toContainText("60% left");
+  await expect(dialog).toContainText("$5.50 left of $10.00 key limit");
+  await expect(dialog).toContainText("Remaining quota not polled yet");
+
+  await dialog.getByRole("button", { name: "Check limit" }).click();
+  await expect(dialog).toContainText("75% left");
+  await expect(dialog).toContainText("$12.50 credits left");
+});
+
+
 

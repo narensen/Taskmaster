@@ -2966,8 +2966,9 @@ pub(crate) async fn provider_usage(State(app): State<Arc<App>>) -> Reply {
     let live = app.live();
     let usage = live.usage.clone();
     let oauth_polling = saved.usage.oauth_polling;
+    let allow_network = !app.offline && !crate::settings::offline_env_enabled();
     let _ = tokio::task::spawn_blocking(move || {
-        usage.refresh(oauth_polling);
+        usage.refresh_with_network(oauth_polling, allow_network);
     })
     .await;
     let activity = crate::usage::summarize_activity(&app.records(), &app.computer_team.list_full());
@@ -2983,8 +2984,9 @@ async fn provider_usage_refresh(State(app): State<Arc<App>>) -> Reply {
     let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
     let live = app.live();
     let usage = live.usage.clone();
+    let allow_network = !app.offline && !crate::settings::offline_env_enabled();
     let _ = tokio::task::spawn_blocking(move || {
-        usage.refresh(true);
+        usage.refresh_with_network(allow_network, allow_network);
     })
     .await;
     for st in tm_harness::setup::provider_statuses().await {

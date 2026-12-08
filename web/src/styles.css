@@ -25030,3 +25030,94 @@ a,
   max-height: 360px;
   overflow: auto;
 }
+
+/* Provider remaining usage & limit breakdown */
+.shell .usage-pop {
+  width: 416px;
+}
+
+.shell .usage-kpi-row.usage-kpi-row-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.shell .usage-kpi-row.usage-kpi-row-4 .usage-kpi {
+  padding: 10px 10px;
+}
+
+.shell .usage-kpi-row.usage-kpi-row-4 .usage-kpi-val {
+  font-size: 14.5px;
+}
+
+.shell .usage-kpi.is-low .usage-kpi-val {
+  color: var(--ask);
+}
+
+.shell .usage-window-stats {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.shell .usage-window-remaining {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.shell .usage-window.is-low .usage-window-remaining {
+  color: var(--ask);
+}
+
+.shell .usage-window-used {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.shell .usage-window.is-low .usage-bar > span {
+  background: var(--ask);
+}
+
+.shell .usage-remaining-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  font-size: 11.5px;
+}
+
+.shell .usage-remaining-val {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.shell .usage-remaining-muted {
+  color: var(--muted);
+}
+
+.shell .usage-check-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.shell .usage-check-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.shell .usage-check-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

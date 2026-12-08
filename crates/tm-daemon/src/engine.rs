@@ -1725,7 +1725,6 @@ impl Driver {
         let scratch = cwd != self.tree;
         let token = self.master_token.clone();
         self.small = self.small_pass(prompt);
-        let quick = !self.small && self.quick_edit_pass(prompt);
         let single_phase = !self.small && self.single_phase_pass(prompt);
         let fresh = self.fresh_project(prompt)?;
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
@@ -1758,16 +1757,17 @@ impl Driver {
         }
         // Antigravity planners stay at the configured model (typically `-high`) so planning
         // quality is never downgraded when effort routing maps `low`/`medium` to smaller variants.
+        // Only greenfield tiny/single-phase prompts cap reasoning effort; brownfield edits deliberate fully.
         request.effort = if !self.config.effort_routing || self.harnesses.master.id() == "antigravity" {
             None
-        } else if self.small || quick || single_phase {
+        } else if self.small || single_phase {
             Some(crate::small::SMALL_EFFORT.to_string())
         } else if fresh {
             Some(FRESH_EFFORT.to_string())
         } else {
             None
         };
-        request.commit = Some(self.commit_budget(self.small || fresh || quick || single_phase));
+        request.commit = Some(self.commit_budget(self.small || fresh || single_phase));
         self.tag(&mut request, "master", "planner", None, None);
         let bill = request.bill(Role::Planner, None);
         let mut asked = ask(request).await;
@@ -2510,7 +2510,8 @@ impl Driver {
             }
         } else if has_flow_summary {
             "The `.flow` repository summary and touched-symbol map above already cover the existing codebase and target symbols. \
-             Plan directly from it without reading repo files (`read_file`, `ls`, `grep`, and `readMany` are disabled for planning). \
+             Plan directly from it without reading repo files (`read_file`, `ls`, `grep`, and `readMany` are disabled for planning); \
+             before locking the plan, deliberate thoroughly and verify any uncertain implementation, caller, or edge case via `flow_query` (`source`, `neighbors`, `impact`, `find`) or parallel read-only `delegate_tasks`. \
              Search the Dictionary before inventing a key."
         } else {
             "Search the Dictionary before inventing a key."

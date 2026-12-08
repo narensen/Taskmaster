@@ -45,11 +45,11 @@ a visible `:focus-visible` style; no sideways scroll at 360px wide; the empty st
 blank input adds nothing; user text is escaped (`textContent`); corrupted localStorage does not break the page; \
 every `<img>` actually loads (`naturalWidth > 0` with zero 404/network errors — never guess image URLs from memory, use verified working URLs or local assets).\n";
 
-/// How decisive a planner is told to be. A planner that works out every file in its head
-/// spends the whole time limit and never writes the plan.
-pub const DECIDE_RULE: &str = "Decide quickly: settle the pages, the shared contracts and the design system, then write the plan at once. \
-Do not work out each file's code or every CSS rule in your head; the workers write those from the design system, and the free \
-checks catch what they miss. A plan written now beats a perfect plan that is never written.\n";
+/// How a planner deliberates before writing a plan: verify interfaces, edge cases, and
+/// checks thoroughly so workers never guess.
+pub const DECIDE_RULE: &str = "Decide quickly after proper deliberation: verify symbols, callers, and edge cases \
+(`flow_query` or parallel `delegate_tasks` when available; `ask_user` only if ambiguous), \
+settle contracts, error states, and test/E2E commands up front, then write the plan cleanly.\n";
 
 /// Maximum units recommended for a single-phase plan (one parallel wave).
 pub const SINGLE_PHASE_MAX_UNITS: usize = 4;

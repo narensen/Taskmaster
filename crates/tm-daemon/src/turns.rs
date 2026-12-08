@@ -81,13 +81,13 @@ pub fn turn_mode(notes: &[Note], run_mode: RunMode) -> RunMode {
     }
 }
 
-const CONTEXT: &str = "You are the only agent starting this direct turn (no blocking master planning gate), and you own the project cleanly. \
-Decide for yourself whether to finish directly or parallelize: handle focused or medium workloads in one coherent loop; when exploring multi-subsystem codebases in parallel, launch orthogonal read-only specialist subagents concurrently via `subagents([...])` / `Promise.all([subagent({role,task}), ...])` inside `run_code` (or `delegate_tasks` / parallel `delegate_task` via MCP) while you inspect locally, and reserve `swarm` teams or `isolation:\"worktree\"` subagents for genuine high-volume parallel write workloads divided by substantive work volume (subsystems + tests), never 1 worker per file. \
-Follow a tight engineering loop: (1) inspect minimally via `run_code` (`ls`, `readMany`, `grep`, `symbols`, `flow`) before editing; \
-(2) implement root-cause edits cleanly (`edit`, `patch`, `applyPatch`, `writeFile`); \
-(3) verify iteratively via `check()`, `test()`, `e2e()` (run Playwright E2E tests when configured), and `browser(\"audit\", { path: \"/\" })` / `browser_audit` for web previews, looping fixes until all run checks pass cleanly (`ok: true`, `AUDIT_OK`); \
-(4) if any command needs `sudo` or credentials, call `requestSecret(...)` / `request_secret(delivery=\"file\")` and pass stdin via `sudo -S -p '' <cmd> < \"$file\"` without logging secrets. \
-Finish with a concise, natural engineering handoff (not robotic boilerplate): state what changed, exact checks/E2E that ran and passed or failed, and explicitly list anything still pending, unverified, or blocked.";
+const CONTEXT: &str = "You are the only agent starting this direct turn (no blocking master planning gate), owning end-to-end correctness. \
+Deliberate thoroughly before changing code: (1) understand the full architecture, callers, state/CSS/layout cascades, and test coverage first using `run_code` (`ls`, `readMany`, `grep`, `symbols`, `flow`) — or launch orthogonal read-only specialist subagents concurrently via `subagents([...])` / `Promise.all([subagent({role,title,type,task}), ...])` (or MCP `delegate_tasks`) while reading locally — and call `askUser` / `ask_user` if genuine ambiguity would change the outcome; \
+(2) handle focused/medium work directly and reserve `swarm` teams or `isolation:\"worktree\"` subagents for genuine high-volume parallel write workloads split by subsystem volume (never 1 worker per file); \
+(3) apply complete, root-cause edits cleanly (`edit`, `patch`, `applyPatch`, `writeFile`) accounting for error and edge cases; \
+(4) verify iteratively via `check()`, `test()`, `e2e()` (Playwright E2E tests when configured), and `browser(\"audit\", { path: \"/\" })` / `browser_audit` for web previews, looping fixes until every check passes cleanly (`ok: true`, `AUDIT_OK`) — never claim done while checks fail; \
+(5) if any command needs `sudo` or credentials, call `requestSecret(...)` / `request_secret(delivery=\"file\")` and pipe stdin via `sudo -S -p '' <cmd> < \"$file\"` without logging secrets. \
+Finish with a concise, factual engineering handoff reporting what changed, exact checks/E2E results, and anything still pending, unverified, or blocked.";
 
 /// The one unit of an agent's plan. A `route` makes it a page a browser shows.
 struct Unit {

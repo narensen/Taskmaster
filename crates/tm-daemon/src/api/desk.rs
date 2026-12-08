@@ -3334,6 +3334,187 @@ fn free_memory_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+pub async fn get_trackers(State(app): State<Arc<App>>) -> Reply {
+    ok(crate::issues::trackers_status(&app.project()))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct TrackerConnectBody {
+    kind: String,
+    api_key: Option<String>,
+    base_url: Option<String>,
+    email: Option<String>,
+    api_token: Option<String>,
+}
+
+pub async fn save_tracker(State(app): State<Arc<App>>, Json(body): Json<TrackerConnectBody>) -> Reply {
+    let mut store = crate::issues::load_trackers();
+    match body.kind.trim().to_ascii_lowercase().as_str() {
+        "linear" => {
+            let key = body.api_key.or(body.api_token).unwrap_or_default().trim().to_string();
+            if key.is_empty() {
+                return Err(fail(StatusCode::BAD_REQUEST, "Linear `api_key` is required"));
+            }
+            store.linear = Some(crate::issues::LinearConfig { api_key: key });
+        }
+        "jira" => {
+            let base = body.base_url.unwrap_or_default().trim().trim_end_matches('/').to_string();
+            let tok = body.api_token.or(body.api_key).unwrap_or_default().trim().to_string();
+            if !base.starts_with("https://") || tok.is_empty() {
+                return Err(fail(StatusCode::BAD_REQUEST, "Jira requires `https://...` `base_url` and `api_token`"));
+            }
+            store.jira = Some(crate::issues::JiraConfig {
+                base_url: base,
+                email: body.email.unwrap_or_default().trim().to_string(),
+                api_token: tok,
+            });
+        }
+        other => return Err(fail(StatusCode::BAD_REQUEST, format!("unknown tracker `{other}`"))),
+    }
+    crate::issues::save_trackers(&store)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(crate::issues::trackers_status(&app.project()))
+}
+
+pub async fn delete_tracker(State(app): State<Arc<App>>, UrlPath(kind): UrlPath<String>) -> Reply {
+    let mut store = crate::issues::load_trackers();
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "linear" => store.linear = None,
+        "jira" => store.jira = None,
+        other => return Err(fail(StatusCode::BAD_REQUEST, format!("unknown tracker `{other}`"))),
+    }
+    crate::issues::save_trackers(&store)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(crate::issues::trackers_status(&app.project()))
+}
+
+pub async fn list_tracker_issues(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let tracker = query.get("tracker").map(String::as_str).filter(|s| !s.is_empty());
+    let state = query.get("state").map(String::as_str).filter(|s| !s.is_empty());
+    let q = query.get("q").map(String::as_str).filter(|s| !s.is_empty());
+    let limit = query.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(25);
+    match crate::issues::list_issues(&app.project(), tracker, state, q, limit).await {
+        Ok(items) => ok(json!({ "issues": items })),
+        Err(err) => Err(fail(StatusCode::BAD_GATEWAY, format!("{err:#}"))),
+    }
+}
+
+pub async fn read_tracker_issue(Query(query): Query<HashMap<String, String>>) -> Reply {
+    let raw = query.get("url").or_else(|| query.get("key")).map(String::as_str).unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`url` or `key` is required"));
+    }
+    match crate::issues::fetch_issue(raw).await {
+        Ok(details) => {
+            let prompt = crate::issues::issue_to_prompt(&details);
+            ok(json!({ "details": details, "prompt": prompt }))
+        }
+        Err(err) => Err(fail(StatusCode::BAD_GATEWAY, format!("{err:#}"))),
+    }
+}
+
+pub async fn run_links(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    app.known(&id)?;
+    ok(json!(crate::issues::load_links(&app.project(), &id)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct LinkIssueBody {
+    url: String,
+}
+
+pub async fn link_run_issue(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkIssueBody>,
+) -> Reply {
+    app.known(&id)?;
+    let raw = body.url.trim();
+    if raw.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`url` is required"));
+    }
+    let parsed = crate::issues::parse_issue_url(raw).map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let fetched = crate::issues::fetch_issue(raw).await.ok();
+    let linked = crate::issues::LinkedIssue {
+        url: fetched.as_ref().map(|d| d.issue.url.clone()).unwrap_or(parsed.url),
+        key: fetched.as_ref().and_then(|d| d.issue.key.clone()).or(parsed.key).unwrap_or_else(|| format!("#{}", parsed.number)),
+        host: parsed.host.as_str().to_string(),
+        title: fetched.as_ref().map(|d| d.title.clone()),
+        state: fetched.and_then(|d| d.state),
+    };
+    let links = crate::issues::link_issue_to_run(&app.project(), &id, linked)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
+pub async fn unlink_run_issue(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkIssueBody>,
+) -> Reply {
+    app.known(&id)?;
+    let (_, links) = crate::issues::unlink_issue_from_run(&app.project(), &id, body.url.trim())
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct LinkPrBody {
+    url: Option<String>,
+    number: Option<u64>,
+    title: Option<String>,
+    state: Option<String>,
+}
+
+pub async fn link_run_pr(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkPrBody>,
+) -> Reply {
+    app.known(&id)?;
+    let raw_url = body.url.clone().unwrap_or_default().trim().to_string();
+    let num = body.number.unwrap_or_else(|| {
+        raw_url.trim_end_matches('/').rsplit('/').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0)
+    });
+    if raw_url.is_empty() && num == 0 {
+        return Err(fail(StatusCode::BAD_REQUEST, "`url` or `number` is required"));
+    }
+    let linked = crate::issues::LinkedPullRequest {
+        url: if raw_url.is_empty() { format!("pr:{num}") } else { raw_url },
+        number: num,
+        host: None,
+        repository: None,
+        title: body.title,
+        state: body.state,
+        base: None,
+        head: None,
+        stack_order: 0,
+        watching: false,
+        until: None,
+    };
+    let links = crate::issues::link_pr_to_run(&app.project(), &id, linked)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
+pub async fn unlink_run_pr(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkPrBody>,
+) -> Reply {
+    app.known(&id)?;
+    let key = body.url.unwrap_or_else(|| body.number.map(|n| n.to_string()).unwrap_or_default());
+    let (_, links) = crate::issues::unlink_pr_from_run(&app.project(), &id, &key)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

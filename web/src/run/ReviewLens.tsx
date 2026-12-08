@@ -37,6 +37,7 @@ import {
   type ReviewJob,
   type ReviewTour,
   type RunDetail,
+  type RunLinksPayload,
   type StackLayerPlan,
 } from "../api";
 import { toast } from "../overlay";
@@ -113,6 +114,14 @@ export function ReviewLens({
   const [reviewJob, setReviewJob] = useState<ReviewJob | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [prWatch, setPrWatch] = useState(false);
+  const [runLinks, setRunLinks] = useState<RunLinksPayload | null>(null);
+  const [linkInput, setLinkInput] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    api.runLinks(id).then((res) => { if (alive) setRunLinks(res); }).catch(() => null);
+    return () => { alive = false; };
+  }, [id]);
 
   useEffect(() => {
     const knownUrl = detail.pr_url ?? detail.flags?.pr_url;
@@ -597,6 +606,68 @@ export function ReviewLens({
           </button>
         </div>
       )}
+
+      <div className="review-banner" style={{ flexWrap: "wrap", gap: 8 }} data-testid="run-links-bar">
+        <span className="small muted">Linked</span>
+        {(runLinks?.pull_requests ?? []).map((pr) => (
+          <span key={pr.url} className="chip small">
+            <ExternalLink href={pr.url}>
+              PR #{pr.number || "?"}
+              {pr.watching ? " · watching" : ""}
+            </ExternalLink>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Unlink PR #${pr.number}`}
+              onClick={() => void api.unlinkRunPr(id, { url: pr.url }).then(setRunLinks).catch(() => null)}
+            >
+              <X size={11} />
+            </button>
+          </span>
+        ))}
+        {(runLinks?.issues ?? []).map((iss) => (
+          <span key={iss.url} className="chip small">
+            <ExternalLink href={iss.url}>
+              {iss.key}
+              {iss.state ? ` (${iss.state})` : ""}
+            </ExternalLink>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Unlink issue ${iss.key}`}
+              onClick={() => void api.unlinkRunIssue(id, iss.url).then(setRunLinks).catch(() => null)}
+            >
+              <X size={11} />
+            </button>
+          </span>
+        ))}
+        <form
+          className="row"
+          style={{ gap: 6, marginLeft: "auto" }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const raw = linkInput.trim();
+            if (!raw) return;
+            const isPr = /\/pull\/|\/merge_requests\/|\/pull-requests\/|\/pulls\//i.test(raw);
+            const p = isPr ? api.linkRunPr(id, { url: raw }) : api.linkRunIssue(id, raw);
+            void p
+              .then((res) => {
+                setRunLinks(res);
+                setLinkInput("");
+                toast(isPr ? "Linked pull request" : "Linked issue");
+              })
+              .catch((err) => toast("Link failed", err instanceof Error ? err.message : String(err)));
+          }}
+        >
+          <input
+            value={linkInput}
+            onChange={(e) => setLinkInput(e.target.value)}
+            placeholder="Link issue URL/key or PR URL…"
+            style={{ width: 220 }}
+          />
+          <button type="submit" className="ghost small">Link</button>
+        </form>
+      </div>
 
       {stackPreview && (
         <div className="review-banner review-stack-banner" data-testid="stack-prs-banner">

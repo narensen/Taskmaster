@@ -199,7 +199,7 @@ pub fn account_of(kind: Kind, body: &str) -> Option<String> {
     (!account.is_empty()).then(|| account.to_string())
 }
 
-fn auth_headers(kind: Kind, token: &str, user: &str) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn auth_headers(kind: Kind, token: &str, user: &str) -> Result<Vec<(String, String)>, String> {
     let mut headers = vec![("user-agent".into(), "taskmaster".into()), ("accept".into(), "application/json".into())];
     match kind {
         Kind::Github => {
@@ -316,7 +316,7 @@ pub fn git_user(kind: Kind, account: &str) -> String {
     }
 }
 
-fn load(path: &Path) -> Result<Vec<Saved>, String> {
+pub(crate) fn load(path: &Path) -> Result<Vec<Saved>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }

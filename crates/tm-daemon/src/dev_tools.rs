@@ -158,6 +158,14 @@ impl DevTools {
     }
 
     async fn handle_pr_read(&self, args: &Value) -> Value {
+        if let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            && !url.contains("github.com")
+        {
+            return match crate::pr_loop::fetch_forge_pr_by_url(url).await {
+                Ok(val) => mcp_ok(&val.to_string()),
+                Err(err) => mcp_err(&format!("pr_read failed: {err:#}")),
+            };
+        }
         let mut gh_args = vec![
             "pr",
             "view",
@@ -199,22 +207,192 @@ impl DevTools {
     }
 
     async fn handle_issue_read(&self, args: &Value) -> Value {
-        let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
-            return mcp_err("`url` is required");
+        let Some(raw) = args
+            .get("url")
+            .or_else(|| args.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`url` or `key` is required");
         };
-        let issue = match crate::issues::parse_issue_url(url) {
+        match crate::issues::fetch_issue(raw).await {
+            Ok(details) => mcp_ok(&serde_json::to_string_pretty(&details).unwrap_or_default()),
+            Err(err) => mcp_err(&format!("issue_read failed: {err:#}")),
+        }
+    }
+
+    async fn handle_issue_list(&self, args: &Value) -> Value {
+        let tracker = args.get("tracker").and_then(Value::as_str);
+        let state = args.get("state").and_then(Value::as_str);
+        let query = args.get("query").and_then(Value::as_str);
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+        let root = self.active_root();
+        match crate::issues::list_issues(&root, tracker, state, query, limit).await {
+            Ok(items) => mcp_ok(&json!({ "issues": items }).to_string()),
+            Err(err) => mcp_err(&format!("issue_list failed: {err:#}")),
+        }
+    }
+
+    async fn handle_link_issue(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(raw) = args
+            .get("url")
+            .or_else(|| args.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`url` or `key` is required");
+        };
+        let parsed = match crate::issues::parse_issue_url(raw) {
             Ok(r) => r,
             Err(err) => return mcp_err(&format!("{err:#}")),
         };
-        let num = issue.number.to_string();
-        let repo = format!("{}/{}", issue.owner, issue.repo);
-        match self
-            .run_gh(&["issue", "view", &num, "--repo", &repo, "--json", "number,title,state,body,labels,comments,url"])
-            .await
-        {
-            Ok(out) => mcp_ok(&out),
-            Err(err) => mcp_err(&format!("issue_read failed: {err:#}")),
+        let fetched = crate::issues::fetch_issue(raw).await.ok();
+        let linked = crate::issues::LinkedIssue {
+            url: fetched.as_ref().map(|d| d.issue.url.clone()).unwrap_or(parsed.url),
+            key: fetched
+                .as_ref()
+                .and_then(|d| d.issue.key.clone())
+                .or(parsed.key)
+                .unwrap_or_else(|| format!("#{}", parsed.number)),
+            host: parsed.host.as_str().to_string(),
+            title: fetched.as_ref().map(|d| d.title.clone()),
+            state: fetched.and_then(|d| d.state),
+        };
+        let root = self.active_root();
+        match crate::issues::link_issue_to_run(&root, &grant.run, linked.clone()) {
+            Ok(links) => mcp_ok(&json!({ "ok": true, "issue": linked, "count": links.issues.len() }).to_string()),
+            Err(err) => mcp_err(&format!("link_issue failed: {err:#}")),
         }
+    }
+
+    fn handle_unlink_issue(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(raw) = args
+            .get("url")
+            .or_else(|| args.get("key"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`url` or `key` is required");
+        };
+        let root = self.active_root();
+        match crate::issues::unlink_issue_from_run(&root, &grant.run, raw) {
+            Ok((removed, links)) => mcp_ok(&json!({ "ok": true, "removed": removed, "count": links.issues.len() }).to_string()),
+            Err(err) => mcp_err(&format!("unlink_issue failed: {err:#}")),
+        }
+    }
+
+    fn handle_list_run_issues(&self, grant: &Grant) -> Value {
+        let links = crate::issues::load_links(&self.active_root(), &grant.run);
+        mcp_ok(&json!({ "issues": links.issues }).to_string())
+    }
+
+    async fn handle_link_pr(&self, grant: &Grant, args: &Value) -> Value {
+        let num = args.get("number").and_then(Value::as_u64).unwrap_or(0);
+        let raw_url = args.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if num == 0 && raw_url.is_empty() {
+            return mcp_err("`url` or `number` is required");
+        }
+        let parsed_num = if num > 0 {
+            num
+        } else {
+            raw_url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let linked = crate::issues::LinkedPullRequest {
+            url: if raw_url.is_empty() { format!("pr:{parsed_num}") } else { raw_url.to_string() },
+            number: parsed_num,
+            host: args.get("host").and_then(Value::as_str).map(str::to_string),
+            repository: args.get("repository").and_then(Value::as_str).map(str::to_string),
+            title: args.get("title").and_then(Value::as_str).map(str::to_string),
+            state: args.get("state").and_then(Value::as_str).map(str::to_string),
+            base: None,
+            head: None,
+            stack_order: 0,
+            watching: false,
+            until: None,
+        };
+        let root = self.active_root();
+        match crate::issues::link_pr_to_run(&root, &grant.run, linked.clone()) {
+            Ok(links) => mcp_ok(&json!({ "ok": true, "pull_request": linked, "count": links.pull_requests.len() }).to_string()),
+            Err(err) => mcp_err(&format!("link_pull_request failed: {err:#}")),
+        }
+    }
+
+    fn handle_unlink_pr(&self, grant: &Grant, args: &Value) -> Value {
+        let key = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| args.get("number").and_then(Value::as_u64).map(|n| n.to_string()))
+            .unwrap_or_default();
+        if key.is_empty() {
+            return mcp_err("`url` or `number` is required");
+        }
+        let root = self.active_root();
+        match crate::issues::unlink_pr_from_run(&root, &grant.run, &key) {
+            Ok((removed, links)) => mcp_ok(&json!({ "ok": true, "removed": removed, "count": links.pull_requests.len() }).to_string()),
+            Err(err) => mcp_err(&format!("unlink_pull_request failed: {err:#}")),
+        }
+    }
+
+    fn handle_list_run_prs(&self, grant: &Grant) -> Value {
+        let links = crate::issues::load_links(&self.active_root(), &grant.run);
+        mcp_ok(&json!({ "pull_requests": links.pull_requests }).to_string())
+    }
+
+    fn handle_write_pr_guide(&self, grant: &Grant, args: &Value) -> Value {
+        let root = self.active_root();
+        let diff_text = crate::git::working_diff(&root, false, None).unwrap_or_default();
+        let numstat = crate::git::git_readonly(&root, &["diff", "--numstat"]).unwrap_or_default();
+        let stats = crate::review_tour::parse_numstat(&numstat);
+        let tour = crate::review_tour::build_review_tour(&root, &diff_text, stats, None);
+        let key = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| args.get("number").and_then(Value::as_u64).map(|n| format!("pr:{n}")))
+            .unwrap_or_else(|| format!("run:{}", grant.run));
+        let summary = args
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Review tour covering {} file(s) across {} layers.", tour.files.len(), tour.layers.len()));
+        let mut links = crate::issues::load_links(&root, &grant.run);
+        links.pr_guides.retain(|g| g.key != key);
+        let rec = crate::issues::PrGuideRecord {
+            key,
+            url: args.get("url").and_then(Value::as_str).map(str::to_string),
+            number: args.get("number").and_then(Value::as_u64),
+            summary,
+            layers: serde_json::to_value(&tour).unwrap_or(Value::Null),
+            updated_at: crate::time::rfc3339_now(),
+        };
+        links.pr_guides.push(rec.clone());
+        match crate::issues::save_links(&root, &grant.run, &links) {
+            Ok(()) => mcp_ok(&json!({ "ok": true, "guide": rec }).to_string()),
+            Err(err) => mcp_err(&format!("write_pr_guide failed: {err:#}")),
+        }
+    }
+
+    fn handle_read_pr_guide(&self, grant: &Grant, args: &Value) -> Value {
+        let key = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| args.get("number").and_then(Value::as_u64).map(|n| format!("pr:{n}")));
+        let links = crate::issues::load_links(&self.active_root(), &grant.run);
+        let guide = match key {
+            Some(k) => links.pr_guides.into_iter().find(|g| g.key == k),
+            None => links.pr_guides.into_iter().last(),
+        };
+        mcp_ok(&json!({ "guide": guide }).to_string())
     }
 
     async fn handle_proc_start(&self, grant: &Grant, args: &Value) -> Value {
@@ -877,10 +1055,13 @@ impl Extension for DevTools {
             }),
             json!({
                 "name": "pr_read",
-                "description": "Read the current branch's (or numbered) pull request state, review decision, checks, and comments.",
+                "description": "Read the current branch's (or numbered/URL) pull request state, review decision, checks, and comments across GitHub/GitLab/Bitbucket/Gitea.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "number": { "type": "integer" } }
+                    "properties": {
+                        "number": { "type": "integer" },
+                        "url": { "type": "string" }
+                    }
                 }
             }),
             json!({
@@ -897,11 +1078,44 @@ impl Extension for DevTools {
             }),
             json!({
                 "name": "issue_read",
-                "description": "Read a GitHub or GitLab issue's title, body, labels, and comments from its HTTPS URL.",
+                "description": "Read a GitHub, GitLab, Linear, or Jira issue's title, body, labels, and comments from its HTTPS URL or key.",
                 "inputSchema": {
                     "type": "object",
-                    "required": ["url"],
-                    "properties": { "url": { "type": "string" } }
+                    "properties": {
+                        "url": { "type": "string" },
+                        "key": { "type": "string" }
+                    }
+                }
+            }),
+            json!({
+                "name": "issue_list",
+                "description": "List open/closed issues in the project's configured tracker (Linear, Jira, or GitHub).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tracker": { "type": "string", "enum": ["linear", "jira", "github"] },
+                        "state": { "type": "string", "enum": ["open", "closed", "all"] },
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
+                "name": "list_run_issues",
+                "description": "List all issues linked to this run.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "list_run_pull_requests",
+                "description": "List pull requests linked to this run in stack order.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "read_pr_guide",
+                "description": "Read a stored graph-backed PR change-stack review guide.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "number": { "type": "integer" }, "url": { "type": "string" } }
                 }
             }),
             json!({
@@ -1016,12 +1230,12 @@ impl Extension for DevTools {
                 }),
                 json!({
                     "name": "watch_pull_request",
-                    "description": "Watch an open GitHub PR in the background and push desktop/inbox alerts when checks fail, pass, merge, or new reviews arrive.",
+                    "description": "Watch an open PR in the background and wake the run (via follow-up note + live event) when checks fail, pass, merge, or new reviews arrive.",
                     "inputSchema": {
                         "type": "object",
-                        "required": ["number"],
                         "properties": {
                             "number": { "type": "integer" },
+                            "url": { "type": "string" },
                             "until": { "type": "string", "enum": ["checks", "merged"] }
                         }
                     }
@@ -1033,6 +1247,46 @@ impl Extension for DevTools {
                         "type": "object",
                         "required": ["number"],
                         "properties": { "number": { "type": "integer" } }
+                    }
+                }),
+                json!({
+                    "name": "link_issue",
+                    "description": "Link a GitHub, GitLab, Linear, or Jira issue to this run.",
+                    "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "key": { "type": "string" } } }
+                }),
+                json!({
+                    "name": "unlink_issue",
+                    "description": "Unlink an issue from this run.",
+                    "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "key": { "type": "string" } } }
+                }),
+                json!({
+                    "name": "link_pull_request",
+                    "description": "Link a pull request URL or number to this run.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "number": { "type": "integer" },
+                            "title": { "type": "string" },
+                            "state": { "type": "string" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "unlink_pull_request",
+                    "description": "Remove a pull request link from this run.",
+                    "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "number": { "type": "integer" } } }
+                }),
+                json!({
+                    "name": "write_pr_guide",
+                    "description": "Build and save a graph-backed PR change-stack review tour guide for this run.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "number": { "type": "integer" },
+                            "url": { "type": "string" },
+                            "summary": { "type": "string" }
+                        }
                     }
                 }),
                 json!({
@@ -1084,6 +1338,10 @@ impl Extension for DevTools {
             "pr_read" => Some(self.handle_pr_read(args).await),
             "ci_logs" => Some(self.handle_ci_logs(args).await),
             "issue_read" => Some(self.handle_issue_read(args).await),
+            "issue_list" => Some(self.handle_issue_list(args).await),
+            "list_run_issues" => Some(self.handle_list_run_issues(grant)),
+            "list_run_pull_requests" => Some(self.handle_list_run_prs(grant)),
+            "read_pr_guide" => Some(self.handle_read_pr_guide(grant, args)),
             "git_tool" => Some(self.handle_git_tool(args).await),
             "memory_tool" => Some(self.handle_memory_tool(args)),
             "pr_tool" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_pr_tool(args).await),
@@ -1099,19 +1357,58 @@ impl Extension for DevTools {
 }
 
 impl DevTools {
-    async fn handle_watch_pr(&self, args: &Value) -> Value {
-        let Some(num) = args.get("number").and_then(Value::as_u64) else {
-            return mcp_err("`number` (PR number) is required");
-        };
-        let key = num.to_string();
+    async fn handle_watch_pr(&self, grant: &Grant, args: &Value) -> Value {
+        let url_arg = args.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let num = args.get("number").and_then(Value::as_u64).unwrap_or_else(|| {
+            url_arg
+                .as_deref()
+                .and_then(|u| u.trim_end_matches('/').rsplit('/').next())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        if num == 0 && url_arg.is_none() {
+            return mcp_err("`number` or `url` is required");
+        }
+        let key = if num > 0 { num.to_string() } else { url_arg.clone().unwrap_or_default() };
         let until = args.get("until").and_then(Value::as_str).unwrap_or("checks").to_string();
         let root = self.active_root();
+        let live_opt = self.live.read().unwrap().clone();
+        let run_id = grant.run.clone();
+        let agent_tag = WebRole::agent_tag(grant);
+        let _ = crate::issues::link_pr_to_run(
+            &root,
+            &run_id,
+            crate::issues::LinkedPullRequest {
+                url: url_arg.clone().unwrap_or_else(|| format!("pr:{key}")),
+                number: num,
+                host: None,
+                repository: None,
+                title: None,
+                state: None,
+                base: None,
+                head: None,
+                stack_order: 0,
+                watching: true,
+                until: Some(until.clone()),
+            },
+        );
+        if let Some(ref live) = live_opt {
+            live.push(
+                &run_id,
+                &agent_tag,
+                "watch_pull_request",
+                json!({ "number": num, "url": url_arg, "until": until }),
+            );
+        }
+        let watch_target = url_arg.clone().unwrap_or_else(|| key.clone());
+        let watch_key = key.clone();
+        let watch_url = url_arg.clone();
         let handle = tokio::spawn(async move {
             let mut last_state = String::new();
             for _ in 0..120 {
                 let out = tokio::process::Command::new("gh")
                     .current_dir(&root)
-                    .args(["pr", "view", &key, "--json", "state,mergeStateStatus,statusCheckRollup,reviewDecision,url"])
+                    .args(["pr", "view", &watch_target, "--json", "state,mergeStateStatus,statusCheckRollup,reviewDecision,url"])
                     .output()
                     .await;
                 if let Ok(o) = out
@@ -1119,10 +1416,24 @@ impl DevTools {
                 {
                     let cur = String::from_utf8_lossy(&o.stdout).trim().to_string();
                     if !last_state.is_empty() && cur != last_state {
-                        crate::notify::send_desktop(
-                            &format!("PR #{key} update"),
-                            &cur.chars().take(240).collect::<String>(),
-                        );
+                        let summary: String = cur.chars().take(280).collect();
+                        crate::notify::send_desktop(&format!("PR #{watch_key} update"), &summary);
+                        if let Some(ref live) = live_opt {
+                            live.push(
+                                &run_id,
+                                &agent_tag,
+                                "pr_watch_wake",
+                                json!({ "number": num, "url": watch_url, "state": summary }),
+                            );
+                            let _ = live.add_note_full(
+                                &run_id,
+                                "master",
+                                &format!("PR #{watch_key} state updated: {summary}"),
+                                None,
+                                false,
+                            );
+                            live.notify_events(&run_id);
+                        }
                         if cur.contains("\"MERGED\"") || cur.contains("\"CLOSED\"") || until == "checks" {
                             break;
                         }
@@ -1132,10 +1443,10 @@ impl DevTools {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });
-        if let Some(prev) = self.pr_watches.lock().unwrap().insert(num.to_string(), handle.abort_handle()) {
+        if let Some(prev) = self.pr_watches.lock().unwrap().insert(key, handle.abort_handle()) {
             prev.abort();
         }
-        mcp_ok(&json!({ "watching": true, "number": num }).to_string())
+        mcp_ok(&json!({ "watching": true, "number": num, "url": url_arg }).to_string())
     }
 
     fn handle_unwatch_pr(&self, args: &Value) -> Value {
@@ -1251,8 +1562,13 @@ impl DevTools {
             return None;
         }
         match tm_dictionary::strip_dict_prefix(name) {
-            "watch_pull_request" => Some(self.handle_watch_pr(args).await),
+            "watch_pull_request" => Some(self.handle_watch_pr(grant, args).await),
             "unwatch_pull_request" => Some(self.handle_unwatch_pr(args)),
+            "link_issue" => Some(self.handle_link_issue(grant, args).await),
+            "unlink_issue" => Some(self.handle_unlink_issue(grant, args)),
+            "link_pull_request" => Some(self.handle_link_pr(grant, args).await),
+            "unlink_pull_request" => Some(self.handle_unlink_pr(grant, args)),
+            "write_pr_guide" => Some(self.handle_write_pr_guide(grant, args)),
             "device_list" => Some(self.handle_device_list().await),
             "device_screenshot" => Some(self.handle_device_screenshot(args).await),
             "device_act" => Some(self.handle_device_act(args).await),

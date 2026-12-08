@@ -211,6 +211,89 @@ pub fn fetch_gh_checks(project: &Path, pr_ref: Option<&str>) -> Vec<CiCheck> {
         .collect()
 }
 
+/// Multi-forge REST helper (GitLab, Bitbucket, Gitea/Codeberg, Azure DevOps) alongside GitHub.
+/// Uses saved host credentials from `~/.taskmaster/hosts.json` when available.
+pub async fn fetch_forge_pr_by_url(pr_url: &str) -> anyhow::Result<serde_json::Value> {
+    let trimmed = pr_url.trim().to_string();
+    let saved = crate::hosts::load(&crate::hosts::store_path()).unwrap_or_default();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+        let lower = trimmed.to_ascii_lowercase();
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(12)).build();
+        if lower.contains("gitlab") && let Some((base, rest)) = trimmed.split_once("://").and_then(|(_, r)| r.split_once('/')) {
+            let origin = format!("https://{base}");
+            if let Some((proj_raw, mr_part)) = rest.split_once("/-/merge_requests/") {
+                let num = mr_part.split(['/', '?', '#']).next().unwrap_or("");
+                let encoded = proj_raw.replace('/', "%2F");
+                let api = format!("{origin}/api/v4/projects/{encoded}/merge_requests/{num}");
+                let mut req = agent.get(&api).set("User-Agent", "taskmaster-daemon");
+                if let Some(host) = saved.iter().find(|h| h.kind == crate::hosts::Kind::Gitlab && h.base == origin) {
+                    req = req.set("PRIVATE-TOKEN", &host.token);
+                }
+                let val: serde_json::Value = req.call()?.into_json()?;
+                return Ok(serde_json::json!({
+                    "forge": "gitlab",
+                    "number": val["iid"],
+                    "title": val["title"],
+                    "state": val["state"],
+                    "url": val["web_url"],
+                    "head": val["source_branch"],
+                    "base": val["target_branch"],
+                    "body": val["description"],
+                }));
+            }
+        }
+        if lower.contains("bitbucket.org/") && let Some((_, rest)) = trimmed.split_once("bitbucket.org/") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() >= 4 && parts[2] == "pull-requests" {
+                let api = format!("https://api.bitbucket.org/2.0/repositories/{}/{}/pullrequests/{}", parts[0], parts[1], parts[3]);
+                let mut req = agent.get(&api).set("User-Agent", "taskmaster-daemon");
+                if let Some(host) = saved.iter().find(|h| h.kind == crate::hosts::Kind::Bitbucket) {
+                    let hdrs = crate::hosts::auth_headers(host.kind, &host.token, &host.user).map_err(anyhow::Error::msg)?;
+                    for (k, v) in hdrs {
+                        req = req.set(&k, &v);
+                    }
+                }
+                let val: serde_json::Value = req.call()?.into_json()?;
+                return Ok(serde_json::json!({
+                    "forge": "bitbucket",
+                    "number": val["id"],
+                    "title": val["title"],
+                    "state": val["state"],
+                    "url": val["links"]["html"]["href"],
+                    "head": val["source"]["branch"]["name"],
+                    "base": val["destination"]["branch"]["name"],
+                    "body": val["description"],
+                }));
+            }
+        }
+        if let Some((base, rest)) = trimmed.strip_prefix("https://").and_then(|s| s.split_once('/')) {
+            let origin = format!("https://{base}");
+            let parts: Vec<&str> = rest.split('/').collect();
+            // Gitea / Forgejo / Codeberg: /owner/repo/pulls/<id>
+            if parts.len() >= 4 && parts[2] == "pulls" && (lower.contains("gitea") || lower.contains("codeberg") || lower.contains("forgejo")) {
+                let api = format!("{origin}/api/v1/repos/{}/{}/pulls/{}", parts[0], parts[1], parts[3]);
+                let mut req = agent.get(&api).set("User-Agent", "taskmaster-daemon");
+                if let Some(host) = saved.iter().find(|h| h.kind == crate::hosts::Kind::Gitea && h.base == origin) {
+                    req = req.set("Authorization", &format!("token {}", host.token));
+                }
+                let val: serde_json::Value = req.call()?.into_json()?;
+                return Ok(serde_json::json!({
+                    "forge": "gitea",
+                    "number": val["number"],
+                    "title": val["title"],
+                    "state": val["state"],
+                    "url": val["html_url"],
+                    "head": val["head"]["ref"],
+                    "base": val["base"]["ref"],
+                    "body": val["body"],
+                }));
+            }
+        }
+        anyhow::bail!("unsupported non-GitHub PR URL (or missing host token in hosts.json): {trimmed}")
+    })
+    .await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1151,6 +1151,41 @@ export interface ProjectExtras {
   project_icon?: ProjectIcon | null;
 }
 
+export interface IssueSummaryItem {
+  key: string;
+  host: "github" | "gitlab" | "linear" | "jira" | string;
+  title: string;
+  state: string;
+  url: string;
+  labels: string[];
+  assignee?: string | null;
+  updated_at?: string | null;
+}
+
+export interface TrackerStatusPayload {
+  linear: { connected: boolean };
+  jira: { connected: boolean; base_url?: string | null; email?: string | null };
+  github: { available: boolean };
+}
+
+export interface RunLinksPayload {
+  issues: { url: string; key: string; host: string; title?: string | null; state?: string | null }[];
+  pull_requests: {
+    url: string;
+    number: number;
+    host?: string | null;
+    repository?: string | null;
+    title?: string | null;
+    state?: string | null;
+    base?: string | null;
+    head?: string | null;
+    stack_order: number;
+    watching: boolean;
+    until?: string | null;
+  }[];
+  pr_guides: { key: string; url?: string | null; number?: number | null; summary: string; layers: unknown; updated_at: string }[];
+}
+
 export interface ProjectConfigPayload {
   exists: boolean;
   path: string;
@@ -2551,6 +2586,32 @@ export const api = {
   importAllSkills: () => call<{ imported: string[]; count: number }>("POST", "/api/skills/import-all", {}),
   gh: () => call<GhStatus>("GET", "/api/gh"),
   ghPr: (n: number) => call<{ number: number; title: string; url: string; state: string }>("GET", `/api/gh/pr/${n}`),
+  trackers: () => call<TrackerStatusPayload>("GET", "/api/integrations/trackers"),
+  saveTracker: (body: { kind: "linear" | "jira"; api_key?: string; base_url?: string; email?: string; api_token?: string }) =>
+    call<TrackerStatusPayload>("POST", "/api/integrations/trackers", body),
+  deleteTracker: (kind: "linear" | "jira") =>
+    call<TrackerStatusPayload>("DELETE", `/api/integrations/trackers/${enc(kind)}`),
+  issues: (opts?: { tracker?: string; state?: string; q?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (opts?.tracker) qs.set("tracker", opts.tracker);
+    if (opts?.state) qs.set("state", opts.state);
+    if (opts?.q) qs.set("q", opts.q);
+    if (opts?.limit) qs.set("limit", String(opts.limit));
+    const tail = qs.toString();
+    return call<{ issues: IssueSummaryItem[] }>("GET", `/api/issues${tail ? `?${tail}` : ""}`).then((r) => r.issues);
+  },
+  readIssue: (url: string) =>
+    call<{ details: { issue: { key?: string; url: string; host: string }; title: string; body: string; labels: string[]; state?: string; assignee?: string; comments: { author: string; body: string; created_at?: string }[] }; prompt: string }>(
+      "GET",
+      `/api/issues/read?url=${enc(url)}`,
+    ),
+  runLinks: (id: string) => call<RunLinksPayload>("GET", `/api/runs/${enc(id)}/links`),
+  linkRunIssue: (id: string, url: string) => call<RunLinksPayload>("POST", `/api/runs/${enc(id)}/links/issue`, { url }),
+  unlinkRunIssue: (id: string, url: string) => call<RunLinksPayload>("DELETE", `/api/runs/${enc(id)}/links/issue`, { url }),
+  linkRunPr: (id: string, body: { url?: string; number?: number; title?: string; state?: string }) =>
+    call<RunLinksPayload>("POST", `/api/runs/${enc(id)}/links/pr`, body),
+  unlinkRunPr: (id: string, body: { url?: string; number?: number }) =>
+    call<RunLinksPayload>("DELETE", `/api/runs/${enc(id)}/links/pr`, body),
   hosts: () => call<{ hosts: HostConnection[] }>("GET", "/api/hosts").then((r) => r.hosts),
   connectHost: (body: { kind: string; token: string; base?: string; user?: string }) => call<HostConnection>("POST", "/api/hosts", body),
   forgetHost: (id: string) => call<{ ok: boolean }>("DELETE", `/api/hosts/${enc(id)}`),

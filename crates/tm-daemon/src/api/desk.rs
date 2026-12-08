@@ -46,11 +46,12 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::StatusCode;
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response, sse::{Event as SseEvent, KeepAlive, Sse}};
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tm_core::{RunPhase, valid_key};
 
 use super::{ApiError, App, Reply, accepted, fail, ok};
@@ -207,15 +208,62 @@ pub fn relative(project: &Path, full: &Path) -> String {
 
 /// Output bodies larger than this leave the wire as `{id, bytes}` and load on demand (P5).
 pub const LARGE_BODY_BYTES: usize = 2048;
+/// Settled `thought` bodies longer than this are preview-compacted on wire (`#48506` pattern).
+pub const THOUGHT_PREVIEW_BYTES: usize = 360;
+const THOUGHT_PREVIEW_CHARS: usize = 200;
 /// Target byte budget for `?window=recent` cold-open responses (never splits a call).
 const RECENT_WINDOW_BYTES: usize = 900 * 1024;
 /// Throttle interval for per-row live command output SSE frames.
 const CMD_OUTPUT_THROTTLE: Duration = Duration::from_millis(100);
 
-/// Replace oversized `output` bodies (`text` or `diff` > 2 KiB) with a stub pointing to
-/// `GET /api/runs/{id}/agents/{index}` so large command outputs never ride the main stream.
+fn json_etag_reply(headers: &HeaderMap, value: Value) -> Result<Response, ApiError> {
+    let bytes = serde_json::to_vec(&value).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let etag = format!("W/\"{hex}\"");
+    let cache_ctrl = "private, no-cache";
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+        && inm.split(',').map(str::trim).any(|tag| tag == etag || tag == "*")
+    {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, cache_ctrl.to_string())]).into_response());
+    }
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json".to_string()),
+            (header::ETAG, etag),
+            (header::CACHE_CONTROL, cache_ctrl.to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// Replace oversized `output`/`tool_diff` bodies (> 2 KiB) with a stub and preview-compact
+/// long `thought` entries (> 360 B -> <= 200-char headline), pointing to
+/// `GET /api/runs/{id}/agents/{index}` for on-demand hydration.
 pub fn stub_large_output(entry: &Value, index: usize) -> Value {
-    if !matches!(entry["kind"].as_str(), Some("output" | "tool_diff")) {
+    let kind = entry["kind"].as_str();
+    if kind == Some("thought") {
+        let raw = entry["text"].as_str().unwrap_or("");
+        if raw.len() <= THOUGHT_PREVIEW_BYTES {
+            return entry.clone();
+        }
+        let head: String = raw.chars().take(THOUGHT_PREVIEW_CHARS).collect();
+        let preview = format!("{}…", head.trim_end());
+        let mut out = entry.clone();
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("text".into(), json!(preview));
+            obj.insert("text_bytes".into(), json!(raw.len()));
+            obj.insert("bytes".into(), json!(raw.len()));
+            obj.insert("body_omitted".into(), json!(true));
+            obj.insert("body_index".into(), json!(index));
+        }
+        return out;
+    }
+    if !matches!(kind, Some("output" | "tool_diff")) {
         return entry.clone();
     }
     let text_len = entry["text"].as_str().map(str::len).unwrap_or(0);
@@ -348,17 +396,23 @@ fn bounded_window_start(entries: &[Value], end: usize, budget: usize) -> usize {
     start
 }
 
-pub async fn agents(
+pub async fn agents_cached(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
-) -> Reply {
-    app.known(&id)?;
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let val = agents_value(&app, &id, &query)?;
+    json_etag_reply(&headers, val)
+}
+
+fn agents_value(app: &Arc<App>, id: &str, query: &HashMap<String, String>) -> Result<Value, ApiError> {
+    app.known(id)?;
     let window = query.get("window").map(String::as_str);
     let before = query.get("before").and_then(|n| n.parse::<usize>().ok());
 
     if window == Some("recent") || before.is_some() {
-        let (next, all) = app.live().read(&id, 0);
+        let (next, all) = app.live().read(id, 0);
         let end = before.map(|b| b.min(all.len())).unwrap_or(all.len());
         let budget = query
             .get("bytes")
@@ -378,7 +432,7 @@ pub async fn agents(
             .skip(start)
             .map(|(idx, e)| stub_large_output(e, idx))
             .collect();
-        return ok(json!({
+        return Ok(json!({
             "next": next,
             "window_start": start,
             "window_end": end,
@@ -390,7 +444,7 @@ pub async fn agents(
 
     let after = query.get("after").and_then(|n| n.parse().ok()).unwrap_or(0);
     let stub = query.get("stub").map(String::as_str) == Some("1");
-    let (next, entries) = app.live().read(&id, after);
+    let (next, entries) = app.live().read(id, after);
     let entries = if stub {
         entries
             .iter()
@@ -400,7 +454,7 @@ pub async fn agents(
     } else {
         entries
     };
-    ok(json!({ "next": next, "entries": entries }))
+    Ok(json!({ "next": next, "entries": entries }))
 }
 
 /// On-demand full body of a single transcript entry (`GET /api/runs/{id}/agents/{index}`, P5).
@@ -930,20 +984,34 @@ pub async fn diff(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Reply {
-    app.known(&id)?;
-    let meta = app.records().meta(&id)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "this run has not started building"))?;
+    diff_value(&app, &id, &query).and_then(ok)
+}
+
+pub async fn diff_cached(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let val = diff_value(&app, &id, &query)?;
+    json_etag_reply(&headers, val)
+}
+
+fn diff_value(app: &Arc<App>, id: &str, query: &HashMap<String, String>) -> Result<Value, ApiError> {
+    app.known(id)?;
+    let meta = app.records().meta(id)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "this run has not started building"))?;
     let (Some(base), Some(branch)) = (meta.base.clone(), meta.branch.clone()) else {
         return Err(fail(StatusCode::CONFLICT, "this run built in the project's own working tree, so it has no branch to compare"));
     };
     let scope = query.get("scope").map(String::as_str).unwrap_or("run");
     // After a merge the branch is gone; its last commit was kept.
-    let head = run_head(&app, &id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
+    let head = run_head(app, id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
     let mut args: Vec<String> = vec!["diff".into(), "--no-color".into(), base.clone(), head];
     match scope {
         "run" => {}
         "page" => {
             let page = query.get("page").filter(|page| valid_key(page)).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "name a page"))?;
-            let mut files: Vec<String> = app.records().changes(&id)?
+            let mut files: Vec<String> = app.records().changes(id)?
                 .into_iter()
                 .filter(|change| change.page.as_deref() == Some(page.as_str()))
                 .flat_map(|change| change.files)
@@ -951,7 +1019,7 @@ pub async fn diff(
             files.sort();
             files.dedup();
             if files.is_empty() {
-                return ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": "" }));
+                return Ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": "" }));
             }
             args.push("--".into());
             args.extend(files);
@@ -961,7 +1029,7 @@ pub async fn diff(
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let text = git(&app.project(), &refs).map_err(|err| fail(StatusCode::CONFLICT, err))?;
     let text = crate::git::unroot_worktrees(&app.project(), &text);
-    ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": text }))
+    Ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": text }))
 }
 
 /// Fast per-page `+added / -removed` line counts for a run branch using `git diff --numstat`.
@@ -1934,10 +2002,18 @@ pub async fn save_file(State(app): State<Arc<App>>, Json(body): Json<SaveFileBod
     ok(json!({ "ok": true, "path": raw, "bytes": bytes_len }))
 }
 
-pub async fn files(State(app): State<Arc<App>>) -> Reply {
-    let text = git(&app.project(), &["ls-files", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
+fn files_value(app: &Arc<App>) -> Value {
+    let text = crate::git::git_readonly(&app.project(), &["ls-files", "--cached", "--others", "--exclude-standard"]).unwrap_or_default();
     let list: Vec<&str> = text.lines().take(20_000).collect();
-    ok(json!({ "files": list }))
+    json!({ "files": list })
+}
+
+pub async fn files(State(app): State<Arc<App>>) -> Reply {
+    ok(files_value(&app))
+}
+
+pub async fn files_cached(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    json_etag_reply(&headers, files_value(&app))
 }
 
 /// Search the text of the project's files: tracked and untracked, ignoring what git

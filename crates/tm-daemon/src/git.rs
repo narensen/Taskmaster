@@ -17,6 +17,41 @@ pub fn git_bytes(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// Passive read-only `git` invocation with `GIT_OPTIONAL_LOCKS=0` and `core.fsmonitor=false`
+/// so status polls never contend for `index.lock` with active agent/user git operations.
+pub fn git_readonly(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("failed to run git")?;
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Byte variant of [`git_readonly`].
+pub fn git_bytes_readonly(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("failed to run git")?;
+    if !out.status.success() {
+        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
 pub fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = Command::new("git")
         .arg("-C")
@@ -64,9 +99,105 @@ pub fn current_branch(repo: &Path) -> Option<String> {
     }
 }
 
+static INDEX_REFRESH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempIndexGuard(PathBuf);
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn index_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// Safely save Git's stat-cache refresh without acquiring `index.lock` during polling.
+/// Hard-links `.git/index`, runs `git update-index -q --ignore-submodules --refresh` against
+/// the link, and swaps it back only when no `index.lock` exists, the index did not change in
+/// the meantime, and the refreshed file kept the exact same byte length (preserving extensions).
+pub fn save_index_refresh(repo: &Path) -> bool {
+    let Ok(raw_index) = git_readonly(repo, &["rev-parse", "--git-path", "index"]) else {
+        return false;
+    };
+    let trimmed = raw_index.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let index_path = {
+        let p = PathBuf::from(trimmed);
+        if p.is_absolute() { p } else { repo.join(p) }
+    };
+    if !index_path.is_file() {
+        return false;
+    }
+    let lock_path = index_path.with_file_name("index.lock");
+    if lock_path.exists() {
+        return false;
+    }
+    let Some(before) = index_stamp(&index_path) else {
+        return false;
+    };
+    let seq = INDEX_REFRESH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = index_path.with_file_name(format!("index.tm-refresh-{}-{seq}", std::process::id()));
+    if std::fs::hard_link(&index_path, &tmp_path).is_err() {
+        return false;
+    }
+    let guard = TempIndexGuard(tmp_path.clone());
+    // Note: `--refresh` exits non-zero (1) when tracked files have real modifications, even though
+    // it still updates stat entries for unchanged files; only bail on lock/race/size mismatch.
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=keep",
+            "-c",
+            "splitIndex.sharedIndexExpire=never",
+            "update-index",
+            "-q",
+            "--ignore-submodules",
+            "--refresh",
+        ])
+        .env("GIT_INDEX_FILE", &tmp_path)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.is_err() || lock_path.exists() {
+        return false;
+    }
+    let Some(after_orig) = index_stamp(&index_path) else {
+        return false;
+    };
+    if after_orig != before {
+        return false;
+    }
+    let Ok(refreshed_meta) = std::fs::metadata(&tmp_path) else {
+        return false;
+    };
+    if refreshed_meta.len() != before.0 {
+        return false;
+    }
+    if refreshed_meta.modified().ok() == Some(before.1) {
+        return true;
+    }
+    if std::fs::rename(&tmp_path, &index_path).is_ok() {
+        std::mem::forget(guard);
+        true
+    } else {
+        false
+    }
+}
+
 /// Inspect current branch, detached-HEAD state, and dirty status in a single `git status` call.
 pub fn head_and_dirty(repo: &Path) -> Option<(Option<String>, bool, bool)> {
-    let out = git(repo, &["status", "--porcelain=v2", "--branch"]).ok()?;
+    let out = git_readonly(repo, &["status", "--porcelain=v2", "--branch"]).ok()?;
+    let _ = save_index_refresh(repo);
     let mut head_name: Option<String> = None;
     let mut oid: Option<String> = None;
     let mut dirty = false;
@@ -144,16 +275,16 @@ pub struct Change {
 
 /// Every file committed in the worktree's index, relative to its root.
 pub fn tracked_files(repo: &Path) -> anyhow::Result<Vec<String>> {
-    Ok(git(repo, &["ls-files", "-z"])?.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+    Ok(git_readonly(repo, &["ls-files", "-z"])?.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
 }
 
 /// Staged and unstaged edits plus untracked files, against the worktree's `HEAD`.
 pub fn worktree_changes(repo: &Path) -> anyhow::Result<Vec<Change>> {
-    let mut changes = parse_name_status(&git(repo, &["diff", "--no-renames", "--name-status", "-z", "HEAD"])?);
+    let mut changes = parse_name_status(&git_readonly(repo, &["diff", "--no-renames", "--name-status", "-z", "HEAD"])?);
     let mut args = vec!["ls-files".to_string(), "--others".into(), "--exclude-standard".into(), "-z".into()];
     args.extend(ARTIFACTS.iter().map(|pattern| format!("--exclude={pattern}")));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let untracked = git(repo, &refs)?;
+    let untracked = git_readonly(repo, &refs)?;
     for path in untracked.split('\0').filter(|p| !p.is_empty()) {
         if !changes.iter().any(|c| c.path == path) {
             changes.push(Change { status: 'A', path: path.into() });
@@ -852,7 +983,7 @@ pub fn check_branch_name(name: &str) -> Result<(), String> {
 
 /// `origin` and the rest, as `(name, url)`.
 pub fn remotes(repo: &Path) -> anyhow::Result<Vec<(String, String)>> {
-    let text = git(repo, &["remote", "-v"])?;
+    let text = git_readonly(repo, &["remote", "-v"])?;
     let mut out = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -869,7 +1000,7 @@ pub fn remotes(repo: &Path) -> anyhow::Result<Vec<(String, String)>> {
 }
 
 pub fn dirty(repo: &Path) -> bool {
-    git(repo, &["status", "--porcelain"]).ok().is_some_and(|text| !text.trim().is_empty())
+    git_readonly(repo, &["status", "--porcelain"]).ok().is_some_and(|text| !text.trim().is_empty())
 }
 
 /// Add `name` at `url`, or leave it when it already points there.
@@ -980,7 +1111,7 @@ fn git_dir(repo: &Path) -> PathBuf {
 /// Structured working-tree status splitting staged, unstaged, untracked, and conflicted files,
 /// plus upstream ahead/behind and merge/rebase state.
 pub fn detailed_status(repo: &Path) -> anyhow::Result<DetailedStatus> {
-    let raw = git_bytes(repo, &["status", "--porcelain=v2", "--branch", "-z"])?;
+    let raw = git_bytes_readonly(repo, &["status", "--porcelain=v2", "--branch", "-z"])?;
     let mut branch: Option<String> = None;
     let mut detached = false;
     let mut upstream: Option<String> = None;
@@ -1094,7 +1225,7 @@ pub fn detailed_status(repo: &Path) -> anyhow::Result<DetailedStatus> {
 
 pub fn list_branches(repo: &Path) -> anyhow::Result<Vec<BranchInfo>> {
     let fmt = "%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)\t%(objectname:short)\t%(contents:subject)";
-    let out = git(repo, &["for-each-ref", "--sort=-committerdate", &format!("--format={fmt}"), "refs/heads"])?;
+    let out = git_readonly(repo, &["for-each-ref", "--sort=-committerdate", &format!("--format={fmt}"), "refs/heads"])?;
     let mut list = Vec::new();
     for line in out.lines() {
         let parts: Vec<&str> = line.splitn(6, '\t').collect();
@@ -1655,6 +1786,37 @@ mod tests {
         checkout_branch(&root, "main", false).unwrap();
         delete_branch(&root, "feat/wb", true).unwrap();
         assert!(!list_branches(&root).unwrap().iter().any(|b| b.name == "feat/wb"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_index_refresh_updates_stat_cache_and_respects_index_lock() {
+        let root = std::env::temp_dir().join(format!("tm-git-idx-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&root).status().unwrap();
+        git(&root, &["config", "user.name", "Test"]).unwrap();
+        git(&root, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(root.join("a.txt"), "hello world\n").unwrap();
+        git(&root, &["add", "a.txt"]).unwrap();
+        git(&root, &["commit", "-q", "-m", "init"]).unwrap();
+
+        // Touch the tracked file so its mtime/inode stat differs while contents stay identical.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("a.txt"), "hello world\n").unwrap();
+
+        // When index.lock exists, refresh must abort without touching .git/index.
+        let lock = root.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        assert!(!save_index_refresh(&root));
+        std::fs::remove_file(&lock).unwrap();
+
+        // With no lock, refresh updates the stat cache cleanly and leaves `diff-files` empty.
+        assert!(save_index_refresh(&root));
+        let stale = git_readonly(&root, &["diff-files", "--name-only"]).unwrap();
+        assert!(stale.trim().is_empty(), "expected clean stat cache after refresh, got {stale:?}");
+        assert_eq!(head_and_dirty(&root), Some((Some("main".into()), false, false)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

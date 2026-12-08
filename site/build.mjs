@@ -283,6 +283,45 @@ ${rows.map((r) => `<tr><th scope="row">${escape(r.title ?? `${r.name}: ${r.label
 </figure>
 </div></section>
 
+<section class="band" aria-labelledby="replay"><div class="wrap">
+<h2 id="replay">Inspect every stage of a run</h2>
+<div class="replay-shell" data-replay>
+<div class="replay-tabs" role="tablist" aria-label="Run stages">
+<button type="button" role="tab" aria-selected="true" class="replay-tab is-on" data-replay-tab="plan">1. Locked Plan</button>
+<button type="button" role="tab" aria-selected="false" class="replay-tab" data-replay-tab="worktrees">2. Parallel Worktrees</button>
+<button type="button" role="tab" aria-selected="false" class="replay-tab" data-replay-tab="review">3. Cross-Model Review</button>
+<button type="button" role="tab" aria-selected="false" class="replay-tab" data-replay-tab="preview">4. Live Preview</button>
+</div>
+<div class="replay-panels">
+<div class="replay-panel is-on" data-replay-panel="plan">
+<pre class="cmd"><code>contracts/api.ts   -> locked by master before build
+unit: auth         -> app/auth/**    (Claude / Codex)
+unit: billing      -> app/billing/** (Antigravity / Grok)
+unit: tests        -> tests/**       (Verified via Red/Green gate)</code></pre>
+<p class="note">Interfaces and acceptance tests lock upfront so parallel workers never collide on shared types.</p>
+</div>
+<div class="replay-panel" data-replay-panel="worktrees" hidden>
+<pre class="cmd"><code>worktree/auth      [bwrap sandbox] -> +142 -12 lines · 4 tests pass
+worktree/billing   [bwrap sandbox] -> +198 -24 lines · 6 tests pass
+merge-queue        -> fast-forward owned globs cleanly, 0 conflicts</code></pre>
+<p class="note">Up to 16 sandboxed git worktrees build concurrently and merge strictly by declared file ownership.</p>
+</div>
+<div class="replay-panel" data-replay-panel="review" hidden>
+<pre class="cmd"><code>Verdict: Verified &amp; scoped · 6 files (+340 -36)
+.flow blast radius: 2 downstream modules analyzed · 0 taint warnings
+Checks: 3/3 passed · Ready to open PR or deploy</code></pre>
+<p class="note">A different provider inspects the assembled diff with graph blast radius and security taint checks before shipping.</p>
+</div>
+<div class="replay-panel" data-replay-panel="preview" hidden>
+<pre class="cmd"><code>Preview server running -> http://127.0.0.1:4173
+Design Mode: Click any DOM element -> attaches selector, HTML &amp; computed CSS
+Deploy ready: Vercel, Cloudflare Pages, Netlify, or self-hosted LAN/Tailscale</code></pre>
+<p class="note">Click directly inside the live preview to refine elements without rewriting file paths or component names.</p>
+</div>
+</div>
+</div>
+</div></section>
+
 <section class="band" aria-labelledby="providers"><div class="wrap">
 <h2 id="providers">Whoever you already pay</h2>
 <ul class="providers">
@@ -431,6 +470,26 @@ const SITE_JS = `// Theme switch, and the download for this computer first. Noth
     show();
   });
   show();
+  document.querySelectorAll("[data-replay]").forEach(function (box) {
+    var tabs = box.querySelectorAll("[data-replay-tab]");
+    var panels = box.querySelectorAll("[data-replay-panel]");
+    tabs.forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        var target = tab.getAttribute("data-replay-tab");
+        tabs.forEach(function (t) {
+          var on = t === tab;
+          t.classList.toggle("is-on", on);
+          t.setAttribute("aria-selected", String(on));
+        });
+        panels.forEach(function (panel) {
+          var on = panel.getAttribute("data-replay-panel") === target;
+          panel.classList.toggle("is-on", on);
+          if (on) panel.removeAttribute("hidden");
+          else panel.setAttribute("hidden", "");
+        });
+      });
+    });
+  });
   var ua = navigator.userAgent, platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
   var os = /Win/i.test(platform) || /Windows/i.test(ua) ? "windows" : /Mac/i.test(platform) || /Mac OS X/i.test(ua) ? "mac" : /Linux|X11/i.test(platform + ua) && !/Android/i.test(ua) ? "linux" : null;
   if (!os) return;

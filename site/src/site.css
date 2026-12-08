@@ -202,3 +202,14 @@ footer .wrap { display: flex; gap: 18px; flex-wrap: wrap; }
 @media (prefers-reduced-motion: reduce) {
   .bar i { transition: none; }
 }
+
+.replay-shell { border: 1px solid var(--line-strong); background: var(--bg); }
+.replay-tabs { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.replay-tab {
+  appearance: none; background: transparent; border: 0; border-right: 1px solid var(--line);
+  color: var(--muted); font: inherit; font-size: 13px; padding: 10px 14px; cursor: pointer;
+}
+.replay-tab:hover { color: var(--ink); background: var(--bg-hover); }
+.replay-tab.is-on { color: var(--ink); background: var(--bg-hover); font-weight: 700; }
+.replay-panel { padding: 16px; }
+.replay-panel pre.cmd { border-color: var(--line); margin-bottom: 10px; }

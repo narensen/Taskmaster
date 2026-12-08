@@ -92,3 +92,10 @@ test("release notes keep their tables", () => {
   assert.match(html, /<\/table>\n<p>After\.<\/p>/);
   assert.doesNotMatch(html, /\|/);
 });
+
+test("landing page includes the interactive run stage replay switcher", () => {
+  const html = landing([], null);
+  assert.match(html, /data-replay/);
+  assert.match(html, /data-replay-tab="worktrees"/);
+  assert.match(html, /data-replay-panel="preview"/);
+});

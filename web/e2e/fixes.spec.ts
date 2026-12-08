@@ -179,3 +179,28 @@ test("Settings Tools renders discovered agent MCPs without leaking secrets and C
   await expect(discovered).toContainText("discovered-linear");
   await expect(discovered).toContainText("LINEAR_API_KEY");
 });
+
+test("App blocks Ctrl/Cmd+wheel and gesture pinch zoom while keeping normal wheel scroll intact", async ({ open, page }) => {
+  await open("/");
+  const check = await page.evaluate(() => {
+    const target = document.querySelector(".shell") ?? document.body;
+    const ctrlWheel = new WheelEvent("wheel", { deltaY: -120, ctrlKey: true, cancelable: true, bubbles: true });
+    target.dispatchEvent(ctrlWheel);
+    const normalWheel = new WheelEvent("wheel", { deltaY: 120, cancelable: true, bubbles: true });
+    target.dispatchEvent(normalWheel);
+    const gesture = new Event("gesturestart", { cancelable: true, bubbles: true });
+    target.dispatchEvent(gesture);
+    return {
+      ctrlPrevented: ctrlWheel.defaultPrevented,
+      normalPrevented: normalWheel.defaultPrevented,
+      gesturePrevented: gesture.defaultPrevented,
+      shellTouchAction: getComputedStyle(target).touchAction,
+    };
+  });
+  expect(check).toEqual({
+    ctrlPrevented: true,
+    normalPrevented: false,
+    gesturePrevented: true,
+    shellTouchAction: "pan-x pan-y",
+  });
+});

@@ -126,9 +126,39 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     let win = build_orb(true)
         .or_else(|_| build_orb(false))
         .map_err(|e| e.to_string())?;
+    lock_webview_zoom(&win);
     let _ = win.show();
     let _ = win.set_focus();
     Ok(true)
+}
+
+/// Lock native WebView magnification and zoom level across Linux WebKitGTK and macOS WKWebView.
+fn lock_webview_zoom(win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = win.with_webview(|wv| {
+            use webkit2gtk::WebViewExt;
+            let inner = wv.inner();
+            inner.set_zoom_level(1.0);
+            inner.connect_zoom_level_notify(|view| {
+                if (view.zoom_level() - 1.0).abs() > 0.001 {
+                    view.set_zoom_level(1.0);
+                }
+            });
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = win.with_webview(|wv| {
+            // SAFETY: `wv.inner()` is the window's `WKWebView` pointer on macOS.
+            unsafe {
+                let wk_webview: *mut objc2::runtime::AnyObject = wv.inner().cast();
+                let _: () = objc2::msg_send![wk_webview, setAllowsMagnification: false];
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = win;
 }
 
 fn open_route_in_main(app: &tauri::AppHandle, route: &str) -> Result<(), String> {
@@ -202,9 +232,19 @@ fn main() {
                 web: web.join("index.html").is_file().then_some(web.as_path()),
                 port: Some(PREFERRED_PORT),
             })?;
-            // The window opens signed in: the token goes where the app keeps it.
+            // The window opens signed in: the token goes where the app keeps it, and zoom
+            // triggers are blocked in capture phase before any page script runs.
             let script = format!(
-                "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}",
+                concat!(
+                    "try {{ localStorage.setItem('taskmaster.token', {}); localStorage.removeItem('taskmaster.server'); }} catch (e) {{}}\n",
+                    "if (!window.__tmZoomLocked) {{\n",
+                    "  window.__tmZoomLocked = true;\n",
+                    "  document.addEventListener('wheel', function(e) {{ if (e.ctrlKey || e.metaKey) e.preventDefault(); }}, {{ passive: false, capture: true }});\n",
+                    "  document.addEventListener('keydown', function(e) {{ if ((e.ctrlKey || e.metaKey) && (['+', '-', '=', '_', '0'].includes(e.key) || ['NumpadAdd', 'NumpadSubtract', 'Numpad0', 'Equal', 'Minus'].includes(e.code))) e.preventDefault(); }}, {{ capture: true }});\n",
+                    "  ['gesturestart','gesturechange','gestureend'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
+                    "  ['touchstart','touchmove'].forEach(function(ev){{ document.addEventListener(ev, function(e){{ if (e.touches && e.touches.length > 1 && e.cancelable) e.preventDefault(); }}, {{ passive: false, capture: true }}); }});\n",
+                    "}}"
+                ),
                 serde_json::to_string(&daemon.token)?
             );
             let url = format!("{}/", daemon.url).parse()?;
@@ -212,6 +252,7 @@ fn main() {
                 .title("Taskmaster")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(880.0, 600.0)
+                .zoom_hotkeys_enabled(false)
                 .initialization_script(&script);
             // The app draws its own title bar on the same surface as everything else. macOS
             // keeps its traffic lights, over the app; elsewhere the app draws the controls.
@@ -219,7 +260,8 @@ fn main() {
             let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
             #[cfg(not(target_os = "macos"))]
             let window = window.decorations(false);
-            let _built = window.build()?;
+            let built = window.build()?;
+            lock_webview_zoom(&built);
             {
                 let st = app.state::<AppState>();
                 *st.daemon_url.lock().unwrap() = daemon.url.clone();

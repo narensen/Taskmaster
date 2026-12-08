@@ -24354,3 +24354,29 @@ html.theme-dark {
   margin-left: 4px;
   white-space: nowrap;
 }
+
+/* App-wide touch, text-adjust, and mobile input auto-zoom prevention */
+html,
+body,
+#root,
+.shell {
+  touch-action: pan-x pan-y;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+button,
+a,
+[role="button"] {
+  touch-action: manipulation;
+}
+
+@media (pointer: coarse) {
+  input,
+  textarea,
+  select,
+  [contenteditable="true"] {
+    font-size: max(16px, 1em);
+  }
+}

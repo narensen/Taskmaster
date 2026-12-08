@@ -86,6 +86,8 @@ export function CodeView({
   line,
   query,
   current,
+  onLineComment,
+  commentedLines,
 }: {
   path: string;
   content: string;
@@ -94,6 +96,10 @@ export function CodeView({
   query: string;
   /** Which match of `query` is the current one. */
   current: number;
+  /** Optional handler invoked when clicking a line number in the gutter. */
+  onLineComment?: (lineNumber: number) => void;
+  /** Optional 1-based line numbers that currently have annotations. */
+  commentedLines?: Set<number>;
 }) {
   const lines = useMemo(() => content.split("\n"), [content]);
   const [tokens, setTokens] = useState<ThemedToken[][] | null>(null);
@@ -140,11 +146,28 @@ export function CodeView({
         {virtual.getVirtualItems().map((item) => {
           const i = item.index;
           const hit = byLine.get(i);
+          const lineNo = i + 1;
+          const hasNote = commentedLines?.has(lineNo) ?? false;
           return (
-            <div key={i} className={`cv-row ${line?.n === i + 1 ? "hl" : ""}`} style={{ transform: `translateY(${item.start}px)` }}>
-              <span className="cv-num" aria-hidden>
-                {i + 1}
-              </span>
+            <div key={i} className={`cv-row ${line?.n === lineNo ? "hl" : ""} ${hasNote ? "annotated" : ""}`} style={{ transform: `translateY(${item.start}px)` }}>
+              {onLineComment ? (
+                <button
+                  type="button"
+                  className={`cv-num cv-num-btn ${hasNote ? "has-note" : ""}`}
+                  title={`Comment on line ${lineNo}`}
+                  aria-label={`Comment on line ${lineNo}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onLineComment(lineNo);
+                  }}
+                >
+                  {lineNo}
+                </button>
+              ) : (
+                <span className="cv-num" aria-hidden>
+                  {lineNo}
+                </span>
+              )}
               <span className="cv-code">
                 <Line text={lines[i]!} tokens={tokens?.[i]} marks={hit?.list ?? []} current={hit ? current - hit.first : -1} />
               </span>

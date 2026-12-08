@@ -1948,6 +1948,87 @@ pub async fn file(State(app): State<Arc<App>>, Query(query): Query<HashMap<Strin
     }))
 }
 
+const RAW_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "pdf" => "application/pdf",
+        "epub" => "application/epub+zip",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
+        "ipynb" | "json" => "application/json; charset=utf-8",
+        "md" | "mdx" | "txt" | "mmd" | "mermaid" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// `GET /api/file/raw?path=<p>` — serves binary or rich media files safely for UI viewers.
+pub async fn file_raw(State(app): State<Arc<App>>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let raw = query.get("path").cloned().unwrap_or_default();
+    let Some(file) = resolve(&app.project(), &raw) else {
+        return fail(StatusCode::NOT_FOUND, format!("{} is not a file here", clip_text(&raw))).into_response();
+    };
+    if sensitive(&file) {
+        return fail(
+            StatusCode::FORBIDDEN,
+            "keys, credentials, environment files and .git are never previewed",
+        )
+        .into_response();
+    }
+    let meta = match std::fs::metadata(&file) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return fail(StatusCode::BAD_REQUEST, "path is not a file").into_response(),
+        Err(err) => return fail(StatusCode::NOT_FOUND, err.to_string()).into_response(),
+    };
+    if meta.len() > RAW_FILE_LIMIT {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "file exceeds 16 MiB raw preview limit").into_response();
+    }
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(err) => return fail(StatusCode::NOT_FOUND, err.to_string()).into_response(),
+    };
+    let mime = mime_for_path(&file);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 #[derive(Deserialize)]
 pub struct SaveFileBody {
     pub path: String,
@@ -3594,5 +3675,19 @@ mod tests {
         let scout = parsed.scout.expect("scout patch object");
         assert_eq!(scout.enabled, Some(false));
         assert_eq!(scout.min_files, Some(40));
+    }
+
+    #[test]
+    fn raw_file_mime_types_cover_rich_formats() {
+        assert_eq!(mime_for_path(Path::new("a.png")), "image/png");
+        assert_eq!(mime_for_path(Path::new("report.pdf")), "application/pdf");
+        assert_eq!(mime_for_path(Path::new("book.epub")), "application/epub+zip");
+        assert_eq!(
+            mime_for_path(Path::new("sheet.xlsx")),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(mime_for_path(Path::new("font.woff2")), "font/woff2");
+        assert_eq!(mime_for_path(Path::new("clip.mp4")), "video/mp4");
+        assert_eq!(mime_for_path(Path::new("blob.bin")), "application/octet-stream");
     }
 }

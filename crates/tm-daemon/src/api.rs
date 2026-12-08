@@ -134,6 +134,7 @@
 //! POST /api/runs/{id}/hunk        accept or revert a single diff hunk in ReviewLens 2.0
 //! POST /api/runs/{id}/pr/stack    push multi-phase/layer run as chained stacked PRs
 //! POST /api/file                  safe inline file edit inside the project root
+//! GET  /api/file/raw              serve raw bytes + MIME for images, PDFs, Office docs, audio/video, fonts
 //! GET  /api/git/status            detailed working-tree status (staged/unstaged/untracked/conflicted)
 //! GET  /api/git/branches          local branches with upstream ahead/behind
 //! POST /api/git/checkout          switch or create a branch
@@ -706,6 +707,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/open", post(desk::open))
         .route("/api/paths", post(desk::paths))
         .route("/api/file", get(desk::file).post(desk::save_file))
+        .route("/api/file/raw", get(desk::file_raw))
         .route("/api/files", get(desk::files_cached))
         .route("/api/grep", get(desk::grep))
         .route("/api/terminals", get(terms::list).post(terms::open))

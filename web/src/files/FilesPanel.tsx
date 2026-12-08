@@ -16,6 +16,8 @@ import { DiffStyleToggle, SingleFileDiff } from "../components/CodeDiff";
 import { Tip } from "../components/Tip";
 import { CodeView, findMatches } from "./CodeView";
 import { FileTree } from "./FileTree";
+import { RichFileView, extOf, isMarkdownExt, isRichBinaryExt, isRichTextExt } from "./RichFileView";
+import { useReviewComments } from "../run/reviewDrafts";
 
 interface Target {
   n: number;
@@ -56,7 +58,12 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
   const [goto, setGoto] = useState<string | null>(null);
   const [reveal, setReveal] = useState<{ path: string; n: number } | null>(null);
   const [selectedTabs, setSelectedTabs] = useState<string[]>([]);
+  const [rawOverrides, setRawOverrides] = useState<Record<string, boolean>>({});
+  const [commentLine, setCommentLine] = useState<number | null>(null);
+  const [commentText, setCommentText] = useState("");
+  const [issueCache, setIssueCache] = useState<{ ref: string; title: string }[]>([]);
   const lastClickedTab = useRef<string | null>(null);
+  const { comments, drafts, sending: sendingDrafts, addDraft, removeComment, sendDrafts } = useReviewComments(run ?? "__workspace__");
   const root = useRef<HTMLDivElement>(null);
   const layoutId = layout === "vertical" ? "taskmaster-files-run" : "taskmaster-files";
   const split = useDefaultLayout({ id: layoutId, storage: localStorage });
@@ -132,8 +139,57 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
   }, [runDiff.data]);
   const patch = active && runDiff.data ? patchesByFile(runDiff.data.diff).get(active)?.patch : undefined;
   const showDiff = !!run && p.fileDiff;
+  const activeExt = active ? extOf(active) : "";
+  const isRichBin = isRichBinaryExt(activeExt);
+  const isRichStruct = isRichTextExt(activeExt);
+  const isMd = isMarkdownExt(activeExt);
+  const isBinaryError = Boolean(
+    file.error && (file.error instanceof Error ? file.error.message : String(file.error)).toLowerCase().includes("binary"),
+  );
+  const wantRichView = Boolean(
+    active &&
+      !showDiff &&
+      (isRichBin ||
+        isBinaryError ||
+        (file.data && (isRichStruct ? !rawOverrides[active] : isMd ? !!rawOverrides[active] : false))),
+  );
   const lines = useMemo(() => (file.data ? file.data.content.split("\n") : []), [file.data]);
   const matchCount = useMemo(() => (find.q ? findMatches(lines, find.q).length : 0), [lines, find.q]);
+  const activeFileComments = useMemo(
+    () => (active ? comments.filter((c) => c.file === active && c.status !== "resolved") : []),
+    [comments, active],
+  );
+  const commentedLines = useMemo(() => new Set(activeFileComments.map((c) => c.line)), [activeFileComments]);
+
+  // Lazy-fetch issues once when typing `#` inside an inline annotation.
+  useEffect(() => {
+    if (!/(^|\s)#\S*$/.test(commentText) || issueCache.length > 0) return;
+    void api
+      .issues()
+      .then((res) => {
+        setIssueCache(res.slice(0, 40).map((it) => ({ ref: `${it.host}#${it.key}`, title: it.title })));
+      })
+      .catch(() => undefined);
+  }, [commentText, issueCache.length]);
+
+  const mentionToken = useMemo(() => {
+    const m = /(?:^|\s)([@#])([^\s]*)$/.exec(commentText);
+    return m ? { kind: m[1] as "@" | "#", q: m[2]!.toLowerCase() } : null;
+  }, [commentText]);
+
+  const mentionHits = useMemo(() => {
+    if (!mentionToken) return [];
+    if (mentionToken.kind === "@") {
+      return (files.data ?? [])
+        .filter((f) => f.toLowerCase().includes(mentionToken.q))
+        .slice(0, 6)
+        .map((f) => ({ insert: `@${f}`, label: f, sub: "" }));
+    }
+    return issueCache
+      .filter((it) => it.ref.toLowerCase().includes(mentionToken.q) || it.title.toLowerCase().includes(mentionToken.q))
+      .slice(0, 6)
+      .map((it) => ({ insert: `#${it.ref}`, label: `#${it.ref}`, sub: it.title }));
+  }, [mentionToken, files.data, issueCache]);
 
   // Keys work while focus is anywhere in the panel.
   useEffect(() => {
@@ -273,6 +329,31 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
                   {run && showDiff && (
                     <DiffStyleToggle value={p.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
                   )}
+                  {(isRichStruct || isMd) && active && !showDiff && (
+                    <button
+                      type="button"
+                      className={`chip small ${wantRichView ? "on" : ""}`}
+                      data-testid="files-rich-toggle"
+                      onClick={() => setRawOverrides((prev) => ({ ...prev, [active]: !prev[active] }))}
+                    >
+                      {isMd ? (rawOverrides[active] ? "Source" : "Preview") : rawOverrides[active] ? "Rich" : "Raw"}
+                    </button>
+                  )}
+                  {run && drafts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={sendingDrafts}
+                      data-testid="files-send-comments"
+                      onClick={() =>
+                        void sendDrafts().then((res) => {
+                          if (res.count > 0) toast(`Sent ${res.count} file comment${res.count === 1 ? "" : "s"}`);
+                        })
+                      }
+                    >
+                      Send {drafts.length} note{drafts.length === 1 ? "" : "s"}
+                    </button>
+                  )}
                   {run && (
                     <Tip label={showDiff ? "Show the file" : "Show this run's change"} keys="D">
                       <button
@@ -378,6 +459,68 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
                   )}
                 </div>
               )}
+              {commentLine !== null && (
+                <div className="fcomment-bar" data-testid="file-inline-comment">
+                  <form
+                    className="fcomment-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const txt = commentText.trim();
+                      if (!txt) return;
+                      if (run) {
+                        addDraft(active, commentLine, txt, "master");
+                        toast("Drafted comment", `${active}:${commentLine}`, 1800);
+                      } else {
+                        emit("chip", { kind: "file", label: `@${active.split("/").pop()}:${commentLine}`, value: `${active}:${commentLine} — ${txt}` });
+                        toast("Added annotated reference to prompt", `${active}:${commentLine}`, 1800);
+                      }
+                      setCommentLine(null);
+                      setCommentText("");
+                    }}
+                  >
+                    <span className="fcomment-loc mono">{active.split("/").pop()}:{commentLine}</span>
+                    <input
+                      autoFocus
+                      value={commentText}
+                      onChange={(e) => setCommentText(e.target.value)}
+                      placeholder={run ? "Note on this line… (@file or #issue)" : "Note for prompt… (@file or #issue)"}
+                      aria-label={`Comment on line ${commentLine}`}
+                    />
+                    <button type="submit" className="btn small" disabled={!commentText.trim()}>
+                      {run ? "Save draft" : "Add to prompt"}
+                    </button>
+                    <button type="button" className="ghost small" onClick={() => (setCommentLine(null), setCommentText(""))}>
+                      Cancel
+                    </button>
+                  </form>
+                  {mentionHits.length > 0 && (
+                    <div className="fcomment-suggest">
+                      {mentionHits.map((m) => (
+                        <button
+                          key={m.insert}
+                          type="button"
+                          className="chip small"
+                          onClick={() => setCommentText((prev) => prev.replace(/([@#])([^\s]*)$/, `${m.insert} `))}
+                        >
+                          <span className="mono">{m.label}</span>
+                          {m.sub && <span className="muted" style={{ marginLeft: 4 }}>{m.sub.slice(0, 32)}</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {activeFileComments.filter((c) => c.line === commentLine).map((c) => (
+                    <div key={c.id} className="fcomment-existing">
+                      <span className="small">{c.text}</span>
+                      <span className="muted small mono">({c.status})</span>
+                      {c.status === "draft" && (
+                        <button type="button" className="ghost small" onClick={() => removeComment(c.id)}>
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
               <div className="fview">
                 {showDiff ? (
                   runDiff.isLoading ? (
@@ -389,12 +532,27 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
                   ) : (
                     <div className="tab-empty">This run did not change {active.split("/").pop()}.</div>
                   )
+                ) : (isRichBin || isBinaryError) ? (
+                  <RichFileView path={active} />
                 ) : file.error ? (
                   <div className="pad error-line">{file.error instanceof Error ? file.error.message : String(file.error)}</div>
                 ) : !file.data ? (
                   <CodeSkeleton />
+                ) : wantRichView ? (
+                  <RichFileView path={active} textContent={file.data.content} />
                 ) : (
-                  <CodeView path={active} content={file.data.content} line={target[active] ?? null} query={find.open ? find.q : ""} current={find.i} />
+                  <CodeView
+                    path={active}
+                    content={file.data.content}
+                    line={target[active] ?? null}
+                    query={find.open ? find.q : ""}
+                    current={find.i}
+                    commentedLines={commentedLines}
+                    onLineComment={(ln) => {
+                      setCommentLine(ln);
+                      setCommentText("");
+                    }}
+                  />
                 )}
               </div>
               {file.data?.truncated && !showDiff && <div className="fnote">Showing the first 512 KiB, read-only.</div>}

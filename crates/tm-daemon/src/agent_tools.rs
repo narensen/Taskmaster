@@ -1104,15 +1104,15 @@ impl Extension for AgentTools {
             }),
             json!({
                 "name": "request_secret",
-                "description": "Request a private secret (API key, token, password) from the user via a masked card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs.",
+                "description": "Request a private secret (API key, token, or sudo/CLI password) via a secure popup card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs. For `sudo` commands: check `sudo -n <cmd>` first; if it needs a password, request `SUDO_PASSWORD` with `delivery='file'` and run `sudo -S -p '' <cmd> < \"<file>\"`.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name", "label", "reason"],
                     "properties": {
-                        "name": { "type": "string", "description": "Secret key name, e.g. STRIPE_API_KEY" },
+                        "name": { "type": "string", "description": "Secret key name, e.g. STRIPE_API_KEY or SUDO_PASSWORD" },
                         "label": { "type": "string" },
                         "reason": { "type": "string" },
-                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path for commands" }
+                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path (use 'file' for `sudo -S -p ''` stdin)" }
                     }
                 }
             }),

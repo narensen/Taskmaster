@@ -1494,7 +1494,11 @@ impl App {
         });
         let approvals = self.live().approvals.list(Some(id));
         let pending_approvals = approvals.len();
-        let blocked_agents: Vec<Value> = approvals
+        let pending_interactions_list = crate::agent_tools::InteractionBroker::global().pending(Some(id));
+        let pending_interactions = pending_interactions_list.len();
+        let pending_elicitations_list = crate::mcp_http::list_elicitations(Some(id));
+        let pending_elicitations = pending_elicitations_list.len();
+        let mut blocked_agents: Vec<Value> = approvals
             .iter()
             .map(|a| {
                 let tool = a["tool"].as_str().unwrap_or("tool");
@@ -1515,6 +1519,25 @@ impl App {
                 })
             })
             .collect();
+        for inter in &pending_interactions_list {
+            let what = if inter.kind == "secret" {
+                inter.secret_name.as_deref().unwrap_or("secret/password")
+            } else {
+                "answer"
+            };
+            blocked_agents.push(json!({
+                "id": inter.id,
+                "kind": inter.kind,
+                "reason": format!("waiting on {} ({what})", if inter.kind == "secret" { "secret" } else { "input" }),
+            }));
+        }
+        for el in &pending_elicitations_list {
+            blocked_agents.push(json!({
+                "id": el.id,
+                "kind": "elicitation",
+                "reason": format!("waiting on MCP input ({})", el.server),
+            }));
+        }
         let has_limit = status.get("limit").is_some_and(|v| !v.is_null());
         let (state, needs_you, state_reason) = if let Some(first) = blocked_agents.first() {
             (
@@ -1587,6 +1610,8 @@ impl App {
             "budget_usd": budget_usd,
             "active": is_active,
             "pending_approvals": pending_approvals,
+            "pending_interactions": pending_interactions,
+            "pending_elicitations": pending_elicitations,
             "error": status.get("error"),
             "limit": status.get("limit"),
             "branch": branch_val,
@@ -2256,12 +2281,17 @@ pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<New
     let workspace = workspace_of(body.workspace.as_deref())?;
     let base_ref = body.base_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let has_custom_plan = body.plan.is_some();
+    let auto_parallel = body.parallel.or_else(|| {
+        crate::api::desk::machine()["max_parallel"]
+            .as_u64()
+            .map(|n| (n as usize).clamp(1, 6))
+    });
     let request = RunRequest {
         prompt,
         plan: body.plan,
         roles,
         models,
-        parallel: body.parallel,
+        parallel: auto_parallel,
         timeout_secs: body.timeout_secs,
         template: body.template,
         max_cost_usd: body.max_cost_usd,
@@ -2341,6 +2371,23 @@ pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
     view["computer_use"] = json!(
         request.computer_use.unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
     );
+    let status = app.records().status(&id).ok().flatten().unwrap_or(Value::Null);
+    let base_report = app
+        .records()
+        .run_report(&id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| crate::report::compile_run_summary(&app.project(), &app.records(), &id, &run, &[]));
+    let enriched_report = crate::report::enrich_live_pending(
+        &app.project(),
+        &app.records(),
+        &app.live(),
+        &id,
+        &run,
+        &status,
+        base_report,
+    );
+    view["report"] = json!(enriched_report);
     ok(view)
 }
 

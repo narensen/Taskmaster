@@ -1033,6 +1033,87 @@ pub fn filter_test_steps(steps: &mut [Step], targets: &[String]) {
     }
 }
 
+/// True when the project (root or `web/`/`frontend/`) declares a Playwright configuration or dependency.
+pub fn has_playwright(tree: &Path) -> bool {
+    const CFGS: [&str; 4] = [
+        "playwright.config.ts",
+        "playwright.config.js",
+        "playwright.config.mjs",
+        "playwright.config.cjs",
+    ];
+    for sub in ["", "web", "frontend"] {
+        let dir = if sub.is_empty() { tree.to_path_buf() } else { tree.join(sub) };
+        if CFGS.iter().any(|c| dir.join(c).is_file()) {
+            return true;
+        }
+        if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+            && (text.contains("\"@playwright/test\"") || text.contains("\"playwright\""))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Playwright / E2E verification commands available in `tree` (root or `web/`/`frontend/`),
+/// optionally scoped to specific spec files in `targets`.
+pub fn e2e_steps(tree: &Path, targets: &[String]) -> Vec<Step> {
+    let mut out = Vec::new();
+    let unique: Vec<String> = targets
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    for sub in ["", "web", "frontend"] {
+        let dir = if sub.is_empty() { tree.to_path_buf() } else { tree.join(sub) };
+        let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else { continue };
+        let Ok(pkg) = serde_json::from_str::<Value>(&text) else { continue };
+        let has_pw = dir.join("node_modules/@playwright/test").exists()
+            || ["playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs"]
+                .iter()
+                .any(|c| dir.join(c).is_file());
+        if !has_pw {
+            continue;
+        }
+        let pw_bin = dir.join("node_modules/.bin/playwright");
+        let prefix = if sub.is_empty() {
+            String::new()
+        } else {
+            format!("cd {sub} && ")
+        };
+        if !unique.is_empty() && pw_bin.exists() {
+            let quoted: Vec<String> = unique
+                .iter()
+                .map(|t| format!("'{}'", t.replace('\'', "'\\''")))
+                .collect();
+            let cmd = format!("{prefix}./node_modules/.bin/playwright test {}", quoted.join(" "));
+            out.push(Step::new("e2e", "sh", &["-c", &cmd]));
+            return out;
+        }
+        for script in ["e2e:only", "test:e2e", "e2e"] {
+            if pkg["scripts"][script].as_str().is_some() && on_path("npm") {
+                let mut cmd = format!("{prefix}npm run {script}");
+                if !unique.is_empty() {
+                    let quoted: Vec<String> = unique
+                        .iter()
+                        .map(|t| format!("'{}'", t.replace('\'', "'\\''")))
+                        .collect();
+                    cmd.push_str(" -- ");
+                    cmd.push_str(&quoted.join(" "));
+                }
+                out.push(Step::new("e2e", "sh", &["-c", &cmd]));
+                return out;
+            }
+        }
+        if pw_bin.exists() {
+            let cmd = format!("{prefix}./node_modules/.bin/playwright test");
+            out.push(Step::new("e2e", "sh", &["-c", &cmd]));
+            return out;
+        }
+    }
+    out
+}
+
 /// Why a project with tests has nothing to run them with, when that is so.
 pub fn missing_runner(tree: &Path) -> Option<String> {
     if python_tests(tree) && !on_path("python3") && !on_path("python") {
@@ -2689,6 +2770,28 @@ if __name__ == '__main__':\n\
                 ("missing".into(), "/missing".into()),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e2e_steps_detects_playwright_config_and_targets() {
+        let dir = std::env::temp_dir().join(format!("tm-e2e-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("web/node_modules/@playwright/test")).unwrap();
+        std::fs::create_dir_all(dir.join("web/node_modules/.bin")).unwrap();
+        std::fs::write(dir.join("web/node_modules/.bin/playwright"), "").unwrap();
+        std::fs::write(dir.join("web/playwright.config.ts"), "export default {};").unwrap();
+        std::fs::write(
+            dir.join("web/package.json"),
+            r#"{"name":"web","scripts":{"e2e":"playwright test"}}"#,
+        )
+        .unwrap();
+
+        assert!(has_playwright(&dir));
+        let targeted = e2e_steps(&dir, &["e2e/login.spec.ts".into()]);
+        assert_eq!(targeted.len(), 1);
+        assert!(targeted[0].line().contains("e2e/login.spec.ts"), "{}", targeted[0].line());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

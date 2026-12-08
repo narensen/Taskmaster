@@ -60,8 +60,8 @@ pub fn single_phase_wave_cap(slots: usize) -> usize {
     slots.clamp(2, SINGLE_PHASE_MAX_UNITS)
 }
 
-/// Tell the master model upfront exactly how many parallel workers it can call upon and how
-/// to delegate work to them in JSON with self-contained context for each worker.
+/// Tell the master model upfront how many parallel workers it can call upon, letting the
+/// model itself choose concurrency based on total workload volume rather than splitting per file.
 pub fn worker_pool_rule(slots: usize, worker_label: Option<&str>) -> String {
     let who = worker_label
         .map(str::trim)
@@ -78,11 +78,11 @@ pub fn worker_pool_rule(slots: usize, worker_label: Option<&str>) -> String {
     }
     let wave_cap = single_phase_wave_cap(cap);
     format!(
-        "Worker pool: you can call upon up to {cap} parallel worker agents{who} simultaneously in this run. \
-         Each unit launches a fresh worker session with cold-start context overhead, so split into cohesive modules that fit in one parallel wave \
-         (typically 2-{wave_cap} units for a multi-module project, at most {wave_cap} for a single-phase plan). \
-         Merge closely coupled small files (for example tokenizer+parser or btree+storage) into one cohesive unit rather than spawning tiny units, \
-         and do not collapse a multi-module project into a single mega-unit. \
+        "Worker pool: you can call upon up to {cap} parallel worker agents{who} simultaneously in this run, \
+         and you choose the split yourself based on total workload volume (never divide 1 worker per file). \
+         Each worker launches a fresh session with cold-start overhead: keep small or moderate workloads as 1 cohesive unit, \
+         and divide into parallel units (up to {wave_cap} balanced-volume units in one wave) ONLY when genuine implementation volume \
+         spans heavy independent subsystems. Group closely coupled modules and their tests together by workload volume. \
          Only use `depends_on: [\"id\"]` for concrete implementation imports (never for locked `contracts`), with chains no deeper than 2 for <=6 units. \
          Include a concise `summary`. Every worker runs in isolation and only sees its `brief`, `context`, `done`, locked `contracts`, `design`, and cited Dictionary entries: \
          give each worker concise, non-redundant `brief` + `context` (only unit-specific notes and sibling boundaries not already stated in locked `contracts` or cited `dictionary` entries).\n"
@@ -90,7 +90,7 @@ pub fn worker_pool_rule(slots: usize, worker_label: Option<&str>) -> String {
 }
 
 /// How a plan may split a page into work units, given the run's `slots` parallel workers.
-/// More units than slots would queue behind each other, so the cap is the slot count.
+/// Splits are justified only by substantial workload volume, never per file.
 pub fn units_rule(slots: usize) -> String {
     let most = slots.min(tm_core::MAX_UNITS);
     if most < 2 {
@@ -98,10 +98,10 @@ pub fn units_rule(slots: usize) -> String {
     }
     let range = if most == 2 { "2".to_string() } else { format!("2-{most}") };
     format!(
-        "Only split a single oversized page/unit (>400 lines or clearly independent large files) into `parts` ({range} work units, up to {most} parallel workers), \
+        "Only split a truly massive unit (>400 lines or heavy independent workloads — divided by volume, never per file) into `parts` ({range} work units, up to {most} parallel workers), \
          each {{\"id\",\"owned_glob\",\"brief\",\"context\",\"done\"}}, one worker agent per part. \
          Part globs must be disjoint and inside the unit glob (braces list files: `{{app/index.html,app/styles.css}}`); the unit `owned_glob` must cover them all. \
-         Leave ordinary modules unsplit so you do not pay extra cold-session overhead.\n"
+         Leave normal-volume units unsplit so you do not pay extra cold-session overhead.\n"
     )
 }
 
@@ -135,15 +135,14 @@ until the one before it has been built and tested. With `phases`, `units` and `c
 is planned, with its own units, once the phases before it have locked their interfaces. A single-package or small job \
 has no `phases`: plan it whole across 2-4 cohesive units in one wave. Do not over-split small modules into tiny units, and do not collapse a multi-module job into one mega-unit.\n";
 
-/// Slot-aware single-phase planning rule: at most `slots` units in one wave (max 4), without collapsing to one mega-unit.
+/// Slot-aware single-phase planning rule: choose 1 unit for light/medium volume or up to `cap` balanced-volume units.
 pub fn single_phase_rule(slots: usize) -> String {
     let cap = single_phase_wave_cap(slots);
-    let range = if cap == 2 { "2".to_string() } else { format!("2-{cap}") };
     format!(
         "Plan this whole job in a single phase (`\"phases\": []`): put at most {cap} cohesive units in `units` \
-         (one parallel wave, {range} units when the job spans multiple distinct modules; never exceed {cap}, and do not collapse a multi-module project into one mega-unit) \
+         (choose 1 cohesive unit when the workload volume fits cleanly in one pass, or up to {cap} balanced-volume units in one parallel wave when volume clearly spans heavy subsystems — never divide 1 unit per file) \
          with disjoint `owned_glob` patterns and shared `contracts` so every worker starts immediately with no phase barrier and no second planning pass. \
-         Merge closely coupled small modules (such as tokenizer+parser or btree+storage) into one cohesive unit rather than spawning tiny units.\n"
+         Merge closely coupled modules and their tests into the same unit.\n"
     )
 }
 
@@ -328,9 +327,9 @@ pub fn small_brief(prompt: &str, entries: &[String], template: &str, slots: usiz
     brief.push_str(template);
     let wave_cap = single_phase_wave_cap(slots);
     let unit_guidance = if slots >= 2 {
-        format!("Use at most {wave_cap} cohesive `units` in one parallel wave (2-{wave_cap} when there are multiple distinct modules; do not over-split small files, and do not collapse a multi-module project into one mega-unit).")
+        format!("Use 1 cohesive unit by default, or up to {wave_cap} balanced-volume `units` only when workload volume genuinely warrants parallel slices (never split per file).")
     } else {
-        "Use 1-2 cohesive units (never over-split tiny files).".to_string()
+        "Use 1 cohesive unit (or split only if truly heavy distinct volume requires it).".to_string()
     };
     brief.push_str(&format!(
         "\n{JSON_AND_CONTRACT_LIMIT_RULE}Do not edit files. {unit_guidance} \
@@ -445,7 +444,8 @@ pub fn lite_edit_plan(prompt: &str) -> tm_core::Plan {
             ),
             context: "Direct fast-path edit in an existing repository: use `run_code` (`readMany`/`symbols`/`grep`) \
                       to inspect only the target files, apply minimal edits (`edit`/`patch`/`applyPatch`), \
-                      and verify with `test()` / `check()`."
+                      run `test()`, `check()`, `e2e()` (if Playwright/E2E tests apply), and `browser(\"audit\")` (if UI), \
+                      and end with a concise engineering handoff stating what changed, checks run/passed, and anything still pending or unverified."
                 .into(),
             done: "The requested edit is applied cleanly and the project's deterministic checks and tests pass.".into(),
             ..Default::default()
@@ -578,8 +578,8 @@ mod tests {
         let multi = worker_pool_rule(4, Some("codex / gpt-5"));
         assert!(multi.contains("up to 4 parallel worker agents (codex / gpt-5)"));
         assert!(!multi.contains("ALWAYS delegate across multiple parallel workers"));
-        assert!(multi.contains("cohesive modules"));
-        assert!(multi.contains("do not collapse a multi-module project into a single mega-unit"));
+        assert!(multi.contains("workload volume"));
+        assert!(multi.contains("never divide 1 worker per file"));
         assert!(multi.contains("`context`"));
         let single = worker_pool_rule(1, Some("claude"));
         assert!(single.contains("1 worker agent (claude)"));
@@ -596,7 +596,7 @@ mod tests {
 
         let r3 = single_phase_rule(3);
         assert!(r3.contains("at most 3 cohesive units"));
-        assert!(r3.contains("do not collapse a multi-module project into one mega-unit"));
+        assert!(r3.contains("balanced-volume units"));
         let r8 = single_phase_rule(8);
         assert!(r8.contains("at most 4 cohesive units"));
         assert!(!units_rule(4).contains("Only omit `parts` when a unit is truly one tightly coupled file"));

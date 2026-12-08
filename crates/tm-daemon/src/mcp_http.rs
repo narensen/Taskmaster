@@ -1057,6 +1057,17 @@ pub fn call_http_tool(
     tool_name: &str,
     arguments: Value,
 ) -> anyhow::Result<Value> {
+    call_http_tool_for_run(server, vault, tool_name, arguments, None)
+}
+
+/// Variant of [`call_http_tool`] that tags captured Elicitation prompts with `run_id`.
+pub fn call_http_tool_for_run(
+    server: &UserMcpServer,
+    vault: &dyn SecretVault,
+    tool_name: &str,
+    arguments: Value,
+    run_id: Option<String>,
+) -> anyhow::Result<Value> {
     let res = dispatch_jsonrpc(
         server,
         vault,
@@ -1074,7 +1085,7 @@ pub fn call_http_tool(
         let schema = elicit.get("requestedSchema").cloned();
         let url = elicit["url"].as_str().map(str::to_string);
         let eid = elicit["elicitationId"].as_str().map(str::to_string);
-        let pending = record_elicitation(&server.name, None, mode, msg, schema, url, eid);
+        let pending = record_elicitation(&server.name, run_id, mode, msg, schema, url, eid);
         let mut enriched = res.clone();
         if let Some(obj) = enriched.as_object_mut() {
             obj.insert("pendingElicitation".into(), json!(pending));
@@ -1325,6 +1336,7 @@ impl tm_dictionary::mcp::Extension for McpHubExtension {
         let tool_name = tool_name.to_string();
         let project = self.project.clone();
         let role_owned = role.to_string();
+        let run_id = grant.run.clone();
         let res = tokio::task::spawn_blocking(move || {
             let vault = crate::mesh::default_vault();
             let servers = crate::mcp_user::servers_for_role(&project, &role_owned);
@@ -1332,7 +1344,8 @@ impl tm_dictionary::mcp::Extension for McpHubExtension {
                 .into_iter()
                 .find(|s| s.name == srv_name && s.enabled && (s.transport == "http" || s.pooled))
                 .ok_or_else(|| format!("MCP server `{srv_name}` not found or not allowed for role `{role_owned}`"))?;
-            call_http_tool(&srv, &vault, &tool_name, call_args).map_err(|e| format!("{e:#}"))
+            call_http_tool_for_run(&srv, &vault, &tool_name, call_args, Some(run_id))
+                .map_err(|e| format!("{e:#}"))
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));

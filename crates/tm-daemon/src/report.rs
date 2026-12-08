@@ -5,13 +5,16 @@
 //! worked out from when calls ran, so overlapping calls are not counted twice, and the
 //! time no call and no check covers is shown as idle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tm_core::{LedgerEntry, Role, totals};
+use tm_core::{ChangeKind, LedgerEntry, PageState, Role, Run, totals};
 
+use crate::checks::Timing;
+use crate::live::Live;
 use crate::store::Records;
 
 /// Threshold (in seconds) above which a divergence between wall-clock duration and
@@ -353,6 +356,532 @@ mod tests {
         let rendered_ok = render(&built_ok);
         assert!(rendered_ok.contains("Timing: wall 130.0s, monotonic 100.0s"), "{rendered_ok}");
         assert!(!rendered_ok.contains("WARNING: clock skew detected"), "{rendered_ok}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// One verification check recorded during a run (`passed | failed | skipped | waived`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordedCheck {
+    pub name: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One actionable pending item remaining after agents finish (or while blocked).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingItem {
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+}
+
+/// T3-style structured run summary & handoff persisted at run completion and enriched live by the API.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunSummaryReport {
+    pub takeaway: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<RecordedCheck>,
+    #[serde(default)]
+    pub pending: Vec<PendingItem>,
+    pub generated_at: String,
+}
+
+fn clean_agent_closing_text(raw: &str) -> String {
+    let mut kept = Vec::new();
+    let mut in_plan = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("<tm_plan") {
+            in_plan = true;
+            continue;
+        }
+        if in_plan {
+            if trimmed.contains("</tm_plan>") {
+                in_plan = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("RELEASE ") {
+            continue;
+        }
+        if trimmed.starts_with("{\"flag\"") {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
+fn extract_agent_takeaway_and_notes(transcript: &[Value], plan_summary: &str, files: &[String]) -> (String, Vec<PendingItem>) {
+    let mut agent_replies: Vec<(String, String)> = Vec::new();
+    let mut cur_id = String::new();
+    let mut cur_buf = String::new();
+
+    for entry in transcript {
+        let kind = entry["kind"].as_str().unwrap_or("");
+        if kind != "text" && kind != "turn" {
+            continue;
+        }
+        if kind == "turn" {
+            if !cur_buf.trim().is_empty() {
+                agent_replies.push((cur_id.clone(), std::mem::take(&mut cur_buf)));
+            }
+            cur_id.clear();
+            continue;
+        }
+        let aid = entry["agent"]["id"].as_str().unwrap_or("").to_string();
+        let role = entry["agent"]["role"].as_str().unwrap_or("");
+        if matches!(role, "runtime" | "person") {
+            continue;
+        }
+        let chunk = entry["text"].as_str().unwrap_or("");
+        if chunk.is_empty() {
+            continue;
+        }
+        if aid != cur_id && !cur_buf.trim().is_empty() {
+            agent_replies.push((cur_id.clone(), std::mem::take(&mut cur_buf)));
+        }
+        cur_id = aid;
+        cur_buf.push_str(chunk);
+    }
+    if !cur_buf.trim().is_empty() {
+        agent_replies.push((cur_id, cur_buf));
+    }
+
+    let mut pending_bullets = Vec::new();
+    let mut best_reply = String::new();
+    for (_aid, raw) in agent_replies.iter().rev() {
+        let cleaned = clean_agent_closing_text(raw);
+        if cleaned.is_empty() || cleaned.starts_with('{') && cleaned.ends_with('}') {
+            continue;
+        }
+        if best_reply.is_empty() {
+            best_reply = cleaned.clone();
+        }
+        let mut capture_pending = false;
+        for line in cleaned.lines() {
+            let low = line.trim().to_ascii_lowercase();
+            let heading = low.trim_start_matches(['#', '*', ' ']).trim_end_matches(':');
+            if matches!(
+                heading,
+                "pending" | "what's pending" | "what is pending" | "remaining" | "next" | "next steps" | "unverified" | "not run" | "blockers" | "caveats"
+            ) || low.starts_with("pending:")
+                || low.starts_with("remaining:")
+                || low.starts_with("not run:")
+                || low.starts_with("blocked:")
+                || low.starts_with("next:")
+            {
+                capture_pending = true;
+                if let Some((_, after)) = line.split_once(':') {
+                    let item = after.trim().trim_start_matches(['-', '*', ' ']).trim();
+                    if !item.is_empty() && !item.eq_ignore_ascii_case("none") && pending_bullets.len() < 4 {
+                        pending_bullets.push(PendingItem {
+                            kind: "followup".into(),
+                            title: item.chars().take(160).collect(),
+                            detail: None,
+                            action: None,
+                        });
+                    }
+                }
+                continue;
+            }
+            if capture_pending {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    capture_pending = false;
+                    continue;
+                }
+                if let Some(bullet) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+                    let b = bullet.trim();
+                    if !b.is_empty() && !b.eq_ignore_ascii_case("none") && pending_bullets.len() < 4 {
+                        pending_bullets.push(PendingItem {
+                            kind: "followup".into(),
+                            title: b.chars().take(160).collect(),
+                            detail: None,
+                            action: None,
+                        });
+                    }
+                }
+            }
+        }
+        if !best_reply.is_empty() && !pending_bullets.is_empty() {
+            break;
+        }
+    }
+
+    let mut takeaway = String::new();
+    let ps = plan_summary.trim();
+    if !best_reply.is_empty() {
+        let mut snippet: String = best_reply.chars().take(650).collect();
+        if best_reply.chars().count() > 650 {
+            snippet.push('…');
+        }
+        takeaway = snippet;
+    } else if !ps.is_empty() {
+        takeaway = ps.to_string();
+    } else if !files.is_empty() {
+        takeaway = format!("Modified {} file{}.", files.len(), if files.len() == 1 { "" } else { "s" });
+    }
+    (takeaway, pending_bullets)
+}
+
+fn checks_from_timings_and_transcript(
+    tree: &Path,
+    timings: &[Timing],
+    transcript: &[Value],
+    waived_count: usize,
+) -> Vec<RecordedCheck> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for t in timings {
+        let status = match t.status {
+            "ok" => "passed",
+            "failed" | "timeout" => "failed",
+            _ => "skipped",
+        };
+        seen.insert(t.name.clone());
+        out.push(RecordedCheck {
+            name: t.name.clone(),
+            status: status.to_string(),
+            duration_ms: Some(t.took.as_millis() as u64),
+            detail: t.reason.clone(),
+        });
+    }
+
+    if out.is_empty() {
+        // Reconstruct check summary from the runtime `verify:` output lines when reopening an older run.
+        for entry in transcript.iter().rev() {
+            if entry["agent"]["id"] != "runtime" || entry["kind"] != "output" {
+                continue;
+            }
+            let Some(text) = entry["text"].as_str() else { continue };
+            let first = text.lines().next().unwrap_or("").trim();
+            if let Some(rest) = first.strip_prefix("verify:") {
+                for part in rest.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    let tokens: Vec<&str> = part.split_whitespace().collect();
+                    let name = tokens.first().copied().unwrap_or("verify").to_string();
+                    let status = if part.contains("failed") || part.contains("timeout") {
+                        "failed"
+                    } else if part.contains("skipped") {
+                        "skipped"
+                    } else {
+                        "passed"
+                    };
+                    if seen.insert(name.clone()) {
+                        out.push(RecordedCheck {
+                            name,
+                            status: status.to_string(),
+                            duration_ms: None,
+                            detail: None,
+                        });
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    // Detect Playwright E2E execution by agents in `run_code` / `tool_result` outputs.
+    let mut e2e_ran: Option<bool> = None;
+    for entry in transcript {
+        let kind = entry["kind"].as_str().unwrap_or("");
+        if kind == "tool_call" {
+            let input = entry["input"].to_string();
+            if input.contains("e2e(") || input.contains("playwright test") {
+                e2e_ran.get_or_insert(true);
+            }
+        } else if kind == "tool_result" {
+            let out_str = entry["output"].to_string();
+            if out_str.contains("playwright test") || out_str.contains("\"e2e\"") {
+                let failed = out_str.contains("\"ok\":false") || out_str.contains("\"ok\": false");
+                e2e_ran = Some(!failed);
+            }
+        }
+    }
+    if let Some(passed) = e2e_ran {
+        if seen.insert("e2e".into()) {
+            out.push(RecordedCheck {
+                name: "e2e".into(),
+                status: if passed { "passed" } else { "failed" }.into(),
+                duration_ms: None,
+                detail: Some("Playwright E2E run inside agent verification loop".into()),
+            });
+        }
+    } else if crate::runtime::has_playwright(tree) && seen.insert("e2e".into()) {
+        out.push(RecordedCheck {
+            name: "e2e".into(),
+            status: "skipped".into(),
+            duration_ms: None,
+            detail: Some("Playwright config detected; E2E suite has not run yet".into()),
+        });
+    }
+
+    if waived_count > 0 && seen.insert("gates".into()) {
+        out.push(RecordedCheck {
+            name: "gates".into(),
+            status: "waived".into(),
+            duration_ms: None,
+            detail: Some(format!("{waived_count} repeated verification warning(s) waived")),
+        });
+    }
+    out
+}
+
+/// Build the persisted end-of-run [`RunSummaryReport`].
+pub fn compile_run_summary(
+    tree: &Path,
+    records: &Records,
+    run_id: &str,
+    run: &Run,
+    timings: &[Timing],
+) -> RunSummaryReport {
+    let changes = records.changes(run_id).unwrap_or_default();
+    let mut files = Vec::new();
+    let mut file_seen = BTreeSet::new();
+    let mut waived_count = 0usize;
+    for ch in &changes {
+        if ch.kind == ChangeKind::GateWarning {
+            waived_count += 1;
+        }
+        if matches!(ch.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired | ChangeKind::SharedRepaired) {
+            for f in &ch.files {
+                if !f.starts_with(".taskmaster") && f != "CHANGES.md" && f != "ARCHITECTURE.md" && file_seen.insert(f.clone()) {
+                    files.push(f.clone());
+                }
+            }
+        }
+    }
+    files.truncate(30);
+
+    let transcript = records.transcript(run_id).unwrap_or_default();
+    let plan_summary = run.plan.as_ref().map(|p| p.summary.as_str()).unwrap_or("");
+    let (takeaway, pending) = extract_agent_takeaway_and_notes(&transcript, plan_summary, &files);
+    let checks = checks_from_timings_and_transcript(tree, timings, &transcript, waived_count);
+
+    RunSummaryReport {
+        takeaway,
+        files,
+        checks,
+        pending,
+        generated_at: crate::time::rfc3339_now(),
+    }
+}
+
+/// Enrich a [`RunSummaryReport`] with live pending items (unmerged branches, swarm workers,
+/// approvals, interactions, elicitations, queued notes, unmet goals, skipped E2E, failed checks).
+pub fn enrich_live_pending(
+    project: &Path,
+    records: &Records,
+    live: &Live,
+    run_id: &str,
+    run: &Run,
+    status: &Value,
+    mut base: RunSummaryReport,
+) -> RunSummaryReport {
+    let mut live_pending = Vec::new();
+
+    for (pid, pstate) in &run.pages {
+        if matches!(pstate.state, PageState::Failed | PageState::Flagged) {
+            live_pending.push(PendingItem {
+                kind: "unit".into(),
+                title: format!("Unit `{pid}` {}", if pstate.state == PageState::Failed { "failed" } else { "flagged" }),
+                detail: Some("Inspect transcript or retry/steer this unit.".into()),
+                action: Some("stream".into()),
+            });
+        }
+    }
+
+    for chk in &base.checks {
+        if chk.status == "failed" {
+            live_pending.push(PendingItem {
+                kind: "check".into(),
+                title: format!("`{}` check failed", chk.name),
+                detail: chk.detail.clone(),
+                action: Some("review".into()),
+            });
+        } else if chk.status == "waived" {
+            live_pending.push(PendingItem {
+                kind: "check".into(),
+                title: "Waived gate warnings remain".into(),
+                detail: chk.detail.clone(),
+                action: Some("review".into()),
+            });
+        } else if chk.name == "e2e" && chk.status == "skipped" {
+            live_pending.push(PendingItem {
+                kind: "e2e".into(),
+                title: "Playwright E2E tests not yet run".into(),
+                detail: chk.detail.clone(),
+                action: Some("followup".into()),
+            });
+        }
+    }
+
+    if let Some(branch) = status.get("branch").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+        let merged = status.get("merged").and_then(Value::as_bool).unwrap_or(false);
+        let undone = status.get("undone").and_then(Value::as_bool).unwrap_or(false);
+        if !merged && !undone {
+            live_pending.push(PendingItem {
+                kind: "branch".into(),
+                title: format!("Branch `{branch}` not merged yet"),
+                detail: Some("Review changes, open a pull request, or merge into base.".into()),
+                action: Some("review".into()),
+            });
+        }
+    }
+
+    let board = crate::swarm::load_board(project, run_id);
+    for w in board.workers.values() {
+        if matches!(w.state.as_str(), "working" | "waiting") {
+            live_pending.push(PendingItem {
+                kind: "swarm".into(),
+                title: format!("Swarm worker `@{}` still {}", w.name, w.state),
+                detail: w.summary.clone(),
+                action: Some("swarm".into()),
+            });
+        } else if w.state != "killed" && !w.merged && w.branch.is_some() {
+            live_pending.push(PendingItem {
+                kind: "swarm".into(),
+                title: format!("Swarm branch for `@{}` unmerged", w.name),
+                detail: w.branch.clone(),
+                action: Some("swarm".into()),
+            });
+        }
+    }
+
+    let approvals = live.approvals.list(Some(run_id));
+    if !approvals.is_empty() {
+        live_pending.push(PendingItem {
+            kind: "approval".into(),
+            title: format!("{} tool approval(s) waiting", approvals.len()),
+            detail: None,
+            action: Some("stream".into()),
+        });
+    }
+
+    let interactions = crate::agent_tools::InteractionBroker::global().pending(Some(run_id));
+    if !interactions.is_empty() {
+        live_pending.push(PendingItem {
+            kind: "interaction".into(),
+            title: format!("{} agent question / secret request waiting", interactions.len()),
+            detail: interactions.first().map(|i| i.prompt.chars().take(120).collect()),
+            action: Some("interaction".into()),
+        });
+    }
+
+    let elicitations = crate::mcp_http::list_elicitations(Some(run_id));
+    if !elicitations.is_empty() {
+        live_pending.push(PendingItem {
+            kind: "elicitation".into(),
+            title: format!("{} MCP confirmation / form waiting", elicitations.len()),
+            detail: elicitations.first().map(|e| e.message.chars().take(120).collect()),
+            action: Some("interaction".into()),
+        });
+    }
+
+    let undelivered: Vec<_> = live.notes(run_id).into_iter().filter(|n| !n.delivered).collect();
+    if !undelivered.is_empty() {
+        live_pending.push(PendingItem {
+            kind: "note".into(),
+            title: format!("{} follow-up note(s) queued", undelivered.len()),
+            detail: undelivered.first().map(|n| n.text.chars().take(120).collect()),
+            action: None,
+        });
+    }
+
+    if let Ok(Some(goal)) = records.goal(run_id)
+        && goal.state != "met"
+    {
+        live_pending.push(PendingItem {
+            kind: "goal".into(),
+            title: format!("Goal `{}` is `{}`", goal.condition, goal.state),
+            detail: goal.last_check,
+            action: None,
+        });
+    }
+
+    // Preserve model-reported follow-up items while avoiding duplicate titles.
+    let mut seen_titles: BTreeSet<String> = live_pending.iter().map(|i| i.title.clone()).collect();
+    for item in base.pending.drain(..) {
+        if item.kind == "followup" && seen_titles.insert(item.title.clone()) {
+            live_pending.push(item);
+        }
+    }
+    base.pending = live_pending;
+    base
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use std::sync::Arc;
+    use serde_json::json;
+    use tm_core::ChangeEntry;
+
+    #[test]
+    fn compile_and_enrich_report_surfaces_takeaway_checks_and_live_pending() {
+        let dir = std::env::temp_dir().join(format!("tm-report-summary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("playwright.config.ts"), "export default {};").unwrap();
+        let store = Arc::new(crate::store::FileStore::in_project(&dir));
+        let records = Records::new(store.clone());
+        let live = Live::new(store);
+
+        let run_id = "rep-1";
+        records
+            .save_changes(
+                run_id,
+                &[ChangeEntry {
+                    at: "2026-12-08T10:00:00Z".into(),
+                    kind: ChangeKind::PageBuilt,
+                    page: Some("agent".into()),
+                    commit: None,
+                    model: None,
+                    files: vec!["src/app.tsx".into()],
+                    keys: vec![],
+                    summary: "Built app".into(),
+                }],
+            )
+            .unwrap();
+
+        live.push(
+            run_id,
+            &json!({ "id": "agent", "role": "worker" }),
+            "text",
+            json!({
+                "text": "Updated the checkout summary card.\n\nPending:\n- Verify webhook retries against staging\nRELEASE unit:agent"
+            }),
+        );
+        live.flush(run_id);
+
+        let run = Run::new(2);
+        let timings = vec![Timing::new("test", Duration::from_millis(450), "ok")];
+        let base = compile_run_summary(&dir, &records, run_id, &run, &timings);
+        assert!(base.takeaway.contains("Updated the checkout summary card"), "{}", base.takeaway);
+        assert!(!base.takeaway.contains("RELEASE unit:agent"));
+        assert_eq!(base.files, vec!["src/app.tsx"]);
+        assert!(base.checks.iter().any(|c| c.name == "test" && c.status == "passed"));
+        assert!(base.checks.iter().any(|c| c.name == "e2e" && c.status == "skipped"));
+        assert!(base.pending.iter().any(|p| p.title.contains("Verify webhook retries")));
+
+        let _ = live.add_note(run_id, "master", "Check mobile viewport");
+        let status = json!({ "branch": "tm/checkout", "merged": false });
+        let enriched = enrich_live_pending(&dir, &records, &live, run_id, &run, &status, base);
+        assert!(enriched.pending.iter().any(|p| p.kind == "branch"));
+        assert!(enriched.pending.iter().any(|p| p.kind == "e2e"));
+        assert!(enriched.pending.iter().any(|p| p.kind == "note"));
+        assert!(enriched.pending.iter().any(|p| p.kind == "followup"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

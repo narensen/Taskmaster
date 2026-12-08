@@ -595,6 +595,8 @@ struct Driver {
     brownfield_scope: Option<crate::scout::BrownfieldScope>,
     /// Deterministically hydrated planner prompt section built from `brownfield_scope` + `.flow`.
     brownfield_scope_brief: String,
+    /// Check timings from the latest verification barrier pass, saved into `report.json`.
+    last_timings: Vec<Timing>,
 }
 
 /// Context token guard above which a warm worker session is retired rather than reused for a
@@ -1001,6 +1003,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         computer_use_enabled: computer_enabled,
         brownfield_scope: None,
         brownfield_scope_brief: String::new(),
+        last_timings: Vec::new(),
     };
     driver.open_tree(meta.base.as_deref())?;
     driver.flow_tools.set_flow_root(driver.tree.clone());
@@ -2762,6 +2765,8 @@ impl Driver {
             self.refresh_flow_and_commit();
         }
         self.write_status(ok)?;
+        let summary_report = crate::report::compile_run_summary(&self.tree, &self.records, &self.id, &self.run, &self.last_timings);
+        let _ = self.records.save_run_report(&self.id, &summary_report);
         self.persist()?;
         Ok(())
     }
@@ -5370,6 +5375,7 @@ impl Driver {
             }
         }
         eprintln!("taskmaster: {text}");
+        self.last_timings = timings;
         self.terminal("output", serde_json::json!({ "ok": matches!(&verdict, Ok((true, _))), "text": text }));
         verdict
     }
@@ -7674,8 +7680,8 @@ impl Driver {
         brief.push_str(&self.todo(&page, errors.is_some()));
         let agent = self.agent_id(&page.id, split.as_ref().map(|mine| mine.id.as_str()));
         brief.push_str(&format!(
-            "Then stop: end your reply with the line `{RELEASE} {agent}` to report done and ask Taskmaster to release \
-             you and anything you started. Leave nothing running.\n"
+            "Close with a concise engineering handoff (what changed, which checks/E2E ran and their result, and any still-pending/unverified items or caveats), \
+             then end your reply with the line `{RELEASE} {agent}` to release you and anything you started. Leave nothing running.\n"
         ));
         let tier_harness_id = self.harness_for(tier).id();
         let tier_flow_tool = tm_harness::mcp_tool_name(tier_harness_id, "dictionary", "flow_query");
@@ -9706,10 +9712,10 @@ fn leading_quoted_ident(text: &str) -> Option<String> {
 
 /// How an agent with Code Mode is told to work, in the shared prefix.
 const CODE_MODE_GUIDE: &str = "\nCode Mode is on — use run_code for ALL reads, writes, edits, and tests:\n\
-- Your worktree is mounted read-only to native file tools (`write_file`/`edit_file` fail with `read-only file system`, and native shell is blocked). Do NOT call native `read_file`, `write_file`, `edit_file`, or `run_command`; if any native tool errors or is refused, immediately use run_code instead of ending your turn.\n\
-- Write + test (1-2 calls): batch related owned files via `files` (`{\"path\":\"content\"}`, or `writeFile`, or `String.raw` with `write(path, { raw })`) in 1-2 write calls (combine small units in 1 call, or write implementation then concise unit tests in call 2), and end the last write call with `return await test(\"tests/test_<unit>.py\")` (or `return await test()` for full verification). For web UI units with a live preview, also run `await browser(\"audit\", { path: \"/\" })` inside `run_code`. Always `await` every helper call. Skip probing Python/venv or listing files.\n\
-- Fix + re-test (only if tests or preview fail): batch targeted `readMany`/`edit`/`patch`/`applyPatch` (no whole-file rewrites), run `await test()` and (for UI units) `await browser(\"audit\", { path: \"/\" })`, and loop fixes until tests pass and `audit` reports `AUDIT_OK`. On any run_code error, inspect partial edits, fix the script, and retry run_code.\n\
-- Helpers inside `code`: read, readMany, write, writeFile, edit, patch, applyPatch, grep, ls, diff, symbols, sh, test(paths?), testAffected(paths?), check, browser(action, args) [open|audit|console|click|type|screenshot], and `.flow` (`await flow(\"find\", { query })`, `await flow(\"neighbors\", { id, k: 1, dir: \"in\" })`, `await flow(\"source\", { id })`, `await flow(\"batch\", { queries })`). Stop once checks pass (no `update_steps` or trailing `git status`).\n";
+- Native file tools see a read-only worktree (`read_file`/`write_file`/`edit_file`/`run_command` fail or are refused); use run_code instead.\n\
+- Write + test (1-2 calls): batch owned files via `files` (`{\"path\":\"content\"}`, `writeFile`, or `String.raw` + `write(path, { raw })`) in 1-2 write calls ending with `return await test(\"tests/test_<unit>.py\")` or `return await test()`. For web UI, also loop `await e2e()` and `await browser(\"audit\", { path: \"/\" })`. Always `await` calls. Skip probing Python/venv or listing files.\n\
+- Fix + re-test (only if failing): batch `readMany`/`edit`/`patch`/`applyPatch` (no whole-file rewrites), loop `test()`, `e2e()`, `browser(\"audit\")` until `AUDIT_OK`. For sudo/password call `request_secret(delivery=\"file\")` and `sudo -S -p '' <cmd> < \"<file>\"`.\n\
+- Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, grep, ls, diff, symbols, sh, test(paths?), testAffected(paths?), e2e(paths?), check, browser(action, args), `await flow(\"find\",{query})`, `await flow(\"neighbors\",{id,k:1,dir:\"in\"})`, `await flow(\"source\",{id})`. Stop once passing.\n";
 
 /// Expand an `owned_glob` (including `{a,b}` brace groups) into worktree-absolute path strings
 /// so harnesses whose native file tools require absolute paths (e.g. Antigravity) can write

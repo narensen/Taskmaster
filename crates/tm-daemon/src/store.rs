@@ -516,6 +516,14 @@ impl Records {
         self.save(&format!("runs/{run}/mutation-cache.json"), cache)
     }
 
+    pub fn run_report(&self, run: &str) -> anyhow::Result<Option<crate::report::RunSummaryReport>> {
+        self.load(&format!("runs/{run}/report.json"))
+    }
+
+    pub fn save_run_report(&self, run: &str, report: &crate::report::RunSummaryReport) -> anyhow::Result<()> {
+        self.save(&format!("runs/{run}/report.json"), report)
+    }
+
     /// A damaged line is skipped: losing one price must not stop a run from resuming.
     pub fn ledger(&self, run: &str) -> anyhow::Result<Vec<LedgerEntry>> {
         let Some(bytes) = self.store.read(&format!("runs/{run}/ledger.jsonl"))? else { return Ok(Vec::new()) };

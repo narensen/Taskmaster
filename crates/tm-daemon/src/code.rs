@@ -120,6 +120,10 @@ const testAffected = (...paths) => {
   const flat = paths.flat().filter((p) => p !== undefined && p !== null && String(p).trim() !== "").map(String);
   return call("testAffected", { files: flat });
 };
+const e2e = (...paths) => {
+  const flat = paths.flat().filter((p) => p !== undefined && p !== null && String(p).trim() !== "").map(String);
+  return call("e2e", flat.length ? { files: flat } : {});
+};
 const probe = {
   ast: (path) => call("probeAst", { path }),
 };
@@ -142,7 +146,7 @@ async function runBody(code) {
   try {
     fn = new AsyncFunction(
       "read", "write", "writeFile", "edit", "patch", "applyPatch", "tryPatch", "grep", "ls", "diff", "symbols", "flow",
-      "readMany", "test", "testAffected", "probe", "diagnostics", "outline", "definition", "references",
+      "readMany", "test", "testAffected", "e2e", "probe", "diagnostics", "outline", "definition", "references",
       "sh", "check", "browser", "status", "wait", "console", "require",
       `return (async () => {\n${code}\n})();`
     );
@@ -155,7 +159,7 @@ async function runBody(code) {
   try {
     const result = await fn(
       read, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow,
-      readMany, test, testAffected, probe, diagnostics, outline, definition, references,
+      readMany, test, testAffected, e2e, probe, diagnostics, outline, definition, references,
       sh, check, browser, status, wait, scopedConsole, require
     );
     if (state.pending.length > 0) {
@@ -744,6 +748,10 @@ impl CodeTools {
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let sandbox = tm_harness::sandbox::Sandbox { home, state_dirs: vec![] };
         let mut shell = shell.clone();
+        let secret_dir = std::env::temp_dir().join("taskmaster-secrets");
+        if secret_dir.is_dir() && !shell.readable.contains(&secret_dir) {
+            shell.readable.push(secret_dir);
+        }
         crate::runtime::prepend_pythonpath(&mut shell.env, &scope.cwd);
         let args = sandbox.bwrap_args_with(&sh, &["-c".to_string(), command.to_string()], &scope.cwd, false, Some(&shell));
         let mut cmd = tokio::process::Command::new("bwrap");
@@ -753,6 +761,19 @@ impl CodeTools {
             .map_err(|_| anyhow::anyhow!("`{command}` ran longer than {}s", self.sh_limit.as_secs()))??;
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if output.status.code() != Some(0) {
+            let lower = text.to_ascii_lowercase();
+            let sudo_blocked = crate::computer_access::output_requests_password(command, &text, "")
+                || (command.to_ascii_lowercase().contains("sudo")
+                    && (lower.contains("effective uid is not 0")
+                        || lower.contains("no new privileges")
+                        || lower.contains("permission denied")));
+            if sudo_blocked {
+                text.push_str(
+                    "\n[sudo/auth hint] Interactive password or privilege escalation needed. Call `request_secret(name=\"SUDO_PASSWORD\", label=\"Sudo password\", reason=..., delivery=\"file\")` and retry `sudo -S -p '' <cmd> < \"<file>\"`, or avoid root inside the sandbox.",
+                );
+            }
+        }
         Ok((output.status.code(), text))
     }
 
@@ -1056,6 +1077,30 @@ impl CodeTools {
                 let targets = parse_test_targets(args)?;
                 let res = self.execute_test_steps(scope, &targets, true).await?;
                 Ok(res)
+            }
+            "e2e" => {
+                self.allowed(scope, op, ToolKind::Execute, None, Some("Playwright / E2E tests")).await?;
+                let targets = parse_test_targets(args)?;
+                let steps = crate::runtime::e2e_steps(&scope.cwd, &targets);
+                if steps.is_empty() {
+                    return Ok(json!({
+                        "ok": true,
+                        "ran": false,
+                        "targets": targets,
+                        "failed": [],
+                        "output": "no Playwright / E2E test runner found"
+                    }));
+                }
+                let command = test_command(&steps);
+                let (code, text) = self.sandboxed(scope, &command).await?;
+                Ok(json!({
+                    "ok": code == Some(0),
+                    "ran": true,
+                    "command": command,
+                    "targets": targets,
+                    "failed": failed_tests(&text),
+                    "output": tail(&text, MAX_TOOL_OUTPUT)
+                }))
             }
             "readMany" => {
                 self.allowed(scope, op, ToolKind::Read, Some(&scope.cwd), None).await?;

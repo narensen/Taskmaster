@@ -332,7 +332,9 @@ impl SwarmTools {
 
         let full_brief = format!(
             "[Swarm worker @{name} | workspace: {}]\n\
-             Read/edit only what your brief owns. Post concise completion findings via `swarm(action='post', message=...)` or return them cleanly in your final reply.\n\n\
+             Own your assigned volume slice cohesively (implementation + related tests), read/edit only what belongs to your slice, \
+             verify with relevant tests before stopping, and post a crisp handoff via `swarm(action='post', message=...)` or your final reply \
+             noting what changed, what checks passed/failed, and anything still pending.\n\n\
              Assignment:\n{brief}",
             if wt_path.is_some() { "isolated-worktree" } else { "shared-root" }
         );
@@ -880,7 +882,7 @@ impl Extension for SwarmTools {
         vec![
             json!({
                 "name": "swarm",
-                "description": "Coordinate a multi-agent swarm on a shared message board (title | add | status | post | model | merge | kill) with optional worktree isolation and sharded tasks.",
+                "description": "Optional multi-agent swarm coordination (title | add | status | post | model | merge | kill). Use ONLY when high workload volume justifies parallel isolated worktrees — shard by substantive work volume (subsystems + tests), never 1 worker per file.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["action"],
@@ -889,8 +891,8 @@ impl Extension for SwarmTools {
                         "title": { "type": "string", "description": "Swarm title when action=title" },
                         "name": { "type": "string", "description": "Worker roster name (or base name with n/tasks)" },
                         "brief": { "type": "string", "description": "Assignment brief when action=add" },
-                        "n": { "type": "integer", "description": "Spawn n workers <name>-1..<name>-n" },
-                        "tasks": { "type": "array", "items": { "type": "string" }, "description": "Shard targets across <name>-1..<name>-k" },
+                        "n": { "type": "integer", "description": "Spawn n workers <name>-1..<name>-n based on workload volume" },
+                        "tasks": { "type": "array", "items": { "type": "string" }, "description": "Substantive volume-based slices across <name>-1..<name>-k (avoid per-file slicing)" },
                         "workspace": { "type": "string", "enum": ["inherit", "worktree"], "description": "inherit root or create isolated worktree per worker" },
                         "harness": { "type": "string" },
                         "model": { "type": "string" },

@@ -31,6 +31,12 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      # The daemon's contract-mutation tests run a real pytest, which the runner does not
+      # ship. setup-python puts one python3 first on PATH, so pip can install into it.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: python3 -m pip install pytest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: bash deploy/commons/lib/test-load-env.sh

@@ -151,9 +151,7 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     if base.is_empty() {
         return Err("daemon URL not ready".into());
     }
-    let url: tauri::Url = format!("{}/orb", base.trim_end_matches('/'))
-        .parse()
-        .map_err(|e: tauri::url::ParseError| e.to_string())?;
+    let url = tauri::Url::parse(&format!("{}/orb", base.trim_end_matches('/'))).map_err(|e| e.to_string())?;
     let build_orb = |transparent: bool| {
         let mut b = WebviewWindowBuilder::new(app, "orb", WebviewUrl::External(url.clone()))
             .title("Taskmaster Orb")

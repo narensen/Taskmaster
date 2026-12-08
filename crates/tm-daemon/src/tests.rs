@@ -7111,9 +7111,9 @@ async fn o4_provider_reporting_85_pct_shows_warning_and_is_skipped_by_auto() {
             let _ = events
                 .send(HarnessEvent::RateLimit(tm_harness::RateLimitReport {
                     window_5h_pct: Some(85.0),
-                    reset_5h: Some("2026-11-22T23:00:00Z".into()),
+                    reset_5h: Some("2099-01-01T05:00:00Z".into()),
                     window_7d_pct: Some(40.0),
-                    reset_7d: Some("2026-11-28T00:00:00Z".into()),
+                    reset_7d: Some("2099-01-08T00:00:00Z".into()),
                     source: Some("claude-cli".into()),
                 }))
                 .await;
@@ -16506,6 +16506,263 @@ async fn phase4_auth_mesh_portals_shares_tree_hooks_plugins_mcp_eval_and_errorog
     .await;
     assert_eq!(st, 200, "{err_sync_raw}");
 
+    drop(server);
+}
+
+#[tokio::test]
+async fn t3_inspired_etag_thought_preview_pressure_and_mcp_gateway_round_trip() {
+    use tm_dictionary::{Extension, Grant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> (u16, Option<String>, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let etag = head.lines().skip(1).find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("etag").then(|| v.trim().to_string())
+        });
+        (code, etag, body_out.to_string())
+    }
+
+    let tmp = seeded("t3-perf-mcp");
+    let head_sha = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["branch", "taskmaster/t3-perf"]);
+    let records = Records::files(&tmp.0);
+    records.save_events("t3-perf", &[tm_core::Event::PlanReady(plan(&[("a", &[])]))]).unwrap();
+    records
+        .save_meta(
+            "t3-perf",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: Some("taskmaster/t3-perf".into()),
+                base: Some(head_sha),
+                template: None,
+                focused: false,
+            },
+        )
+        .unwrap();
+
+    // Seed a long `thought` entry (> 1200 bytes) in the live transcript.
+    let live = Arc::new(crate::live::Live::new(Arc::new(crate::store::FileStore::in_project(&tmp.0))));
+    let tag = serde_json::json!({ "id": "page:a", "role": "worker", "page": "a", "call": 1, "harness": "fixture" });
+    let long_thought = "Reasoning step ".repeat(90);
+    live.push("t3-perf", &tag, "start", serde_json::json!({}));
+    live.push("t3-perf", &tag, "thought", serde_json::json!({ "text": long_thought }));
+    live.push("t3-perf", &tag, "end", serde_json::json!({ "ok": true }));
+    live.flush("t3-perf");
+
+    // Seed a local `.mcp.json` containing a secret literal to test discovery & import vaulting.
+    std::fs::write(
+        tmp.0.join(".mcp.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "proj-sentry": {
+                    "command": "npx",
+                    "args": ["-y", "@acme/mcp-sentry"],
+                    "env": {
+                        "SENTRY_TOKEN": "sntrys-top-secret-import-test",
+                        "ENV_TEMPLATE": "${MCP_HOST_VAR:-default-host}"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, _, paired_raw) = call_http(&addr, None, "POST", "/api/pair", &[], Some(serde_json::json!({ "code": code }))).await;
+    let tok = serde_json::from_str::<serde_json::Value>(&paired_raw).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Thought preview compaction + full hydration + ETag 304 on agents, diff, and files.
+    let (st, etag_agents, agents_raw) = call_http(&addr, Some(&tok), "GET", "/api/runs/t3-perf/agents?window=recent", &[], None).await;
+    assert_eq!(st, 200, "{agents_raw}");
+    let etag_agents = etag_agents.expect("agents must include ETag");
+    assert!(etag_agents.starts_with("W/\""), "{etag_agents}");
+    let agents_json: serde_json::Value = serde_json::from_str(&agents_raw).unwrap();
+    let thought = agents_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "thought")
+        .expect("compacted thought entry");
+    assert_eq!(thought["body_omitted"], true);
+    assert!(thought["text_bytes"].as_u64().unwrap() > 1000);
+    assert!(thought["text"].as_str().unwrap().chars().count() <= 365);
+    let body_idx = thought["body_index"].as_u64().unwrap();
+
+    let (st304, _, empty_body) = call_http(
+        &addr,
+        Some(&tok),
+        "GET",
+        "/api/runs/t3-perf/agents?window=recent",
+        &[("If-None-Match", &etag_agents)],
+        None,
+    )
+    .await;
+    assert_eq!(st304, 304);
+    assert!(empty_body.is_empty());
+
+    let (st, _, hydrated_raw) = call_http(&addr, Some(&tok), "GET", &format!("/api/runs/t3-perf/agents/{body_idx}"), &[], None).await;
+    assert_eq!(st, 200, "{hydrated_raw}");
+    let hydrated: serde_json::Value = serde_json::from_str(&hydrated_raw).unwrap();
+    assert_eq!(hydrated["text"].as_str().unwrap().len(), long_thought.len());
+
+    for path in ["/api/runs/t3-perf/diff", "/api/files"] {
+        let (st, etag, body) = call_http(&addr, Some(&tok), "GET", path, &[], None).await;
+        assert_eq!(st, 200, "{path}: {body}");
+        let etag = etag.unwrap_or_else(|| panic!("{path} missing ETag"));
+        let (st_not_mod, _, cached_body) = call_http(&addr, Some(&tok), "GET", path, &[("If-None-Match", &etag)], None).await;
+        assert_eq!(st_not_mod, 304, "{path} did not return 304 on matching ETag");
+        assert!(cached_body.is_empty());
+    }
+
+    // 2. Host pressure endpoint returns structured CPU/memory/disk summary.
+    let (st, _, pressure_raw) = call_http(&addr, Some(&tok), "GET", "/api/ops/pressure", &[], None).await;
+    assert_eq!(st, 200, "{pressure_raw}");
+    let pressure_json: serde_json::Value = serde_json::from_str(&pressure_raw).unwrap();
+    let p = &pressure_json["pressure"];
+    assert!(p["overall"].is_string(), "{pressure_raw}");
+    assert!(p["cpu"].is_string(), "{pressure_raw}");
+    assert!(p["memory"].is_string(), "{pressure_raw}");
+    assert!(p["disk"].is_string(), "{pressure_raw}");
+
+    // 3. Project MCP discovery hides raw secret values; import vaults secret and saves server.
+    let (st, _, disc_raw) = call_http(&addr, Some(&tok), "GET", "/api/mcp/discover", &[], None).await;
+    assert_eq!(st, 200, "{disc_raw}");
+    assert!(!disc_raw.contains("sntrys-top-secret-import-test"));
+    let disc_json: serde_json::Value = serde_json::from_str(&disc_raw).unwrap();
+    let discovered = disc_json["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "proj-sentry")
+        .expect("proj-sentry discovered from .mcp.json");
+    assert!(discovered["env_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|k| k == "SENTRY_TOKEN"));
+
+    let (st, _, imp_raw) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/mcp/import",
+        &[],
+        Some(serde_json::json!({ "source": discovered["source"], "name": "proj-sentry" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{imp_raw}");
+    assert!(!imp_raw.contains("sntrys-top-secret-import-test"));
+    let (st, _, list_raw) = call_http(&addr, Some(&tok), "GET", "/api/mcp", &[], None).await;
+    assert_eq!(st, 200, "{list_raw}");
+    assert!(list_raw.contains("proj-sentry"));
+    assert!(!list_raw.contains("sntrys-top-secret-import-test"));
+
+    // 4. Local /mcp/up/{name} JSON-RPC gateway + AgentTools mcp_servers_read / mcp_server_update.
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_srv = tokio::spawn(async move {
+        if let Ok((mut conn, _)) = mock_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let n = conn.read(&mut buf).await.unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let saw_header = req_text.to_ascii_lowercase().contains("x-gateway-check: from-default");
+            let resp_body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "ok": true, "sawHeader": saw_header }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = conn.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let tools = crate::agent_tools::AgentTools::new(
+        tmp.0.clone(),
+        live.clone(),
+        tm_harness::harness("claude").unwrap(),
+        None,
+    );
+    let worker = Grant { run: "t3-perf".into(), page: "a".into(), unit: String::new() };
+    let up = tools
+        .call(
+            &worker,
+            "mcp_server_update",
+            &serde_json::json!({
+                "name": "local-echo",
+                "transport": "http",
+                "url": format!("http://127.0.0.1:{mock_port}/rpc"),
+                "headers": { "X-Gateway-Check": "${TM_MISSING_TEST_HDR:-from-default}" }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_ne!(up["isError"], true, "{up:?}");
+
+    let read_res = tools.call(&worker, "mcp_servers_read", &serde_json::json!({})).await.unwrap();
+    let read_text = read_res["content"][0]["text"].as_str().unwrap();
+    assert!(read_text.contains("local-echo"), "{read_text}");
+    assert!(read_text.contains(&format!("http://127.0.0.1:{mock_port}/rpc")), "{read_text}");
+    assert!(!read_text.contains("X-Gateway-Check"), "{read_text}");
+
+    let (st, _, gw_raw) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/mcp/up/local-echo",
+        &[],
+        Some(serde_json::json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/list", "params": {} })),
+    )
+    .await;
+    assert_eq!(st, 200, "{gw_raw}");
+    let gw_json: serde_json::Value = serde_json::from_str(&gw_raw).unwrap();
+    assert_eq!(gw_json["result"]["ok"], true);
+    assert_eq!(gw_json["result"]["sawHeader"], true);
+
+    let _ = mock_srv.await;
     drop(server);
 }
 

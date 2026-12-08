@@ -70,6 +70,7 @@ export function TelemetryLens({
   const [forkBudget, setForkBudget] = useState("");
   const [forking, setForking] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportingOtel, setExportingOtel] = useState(false);
   const [treeData, setTreeData] = useState<SessionTreePayload | null>(null);
   const [compacting, setCompacting] = useState(false);
   const [lastCompaction, setLastCompaction] = useState<CompactionSnapshot | null>(null);
@@ -206,6 +207,20 @@ export function TelemetryLens({
     return { lanes, spanSecs: span / 1000 };
   }, [entries]);
 
+  const mcpActivity = useMemo(() => {
+    let calls = 0;
+    let bytes = 0;
+    let activeAgents = 0;
+    for (const e of entries) {
+      if ((e.mcp_calls ?? 0) > 0) {
+        calls += e.mcp_calls ?? 0;
+        bytes += e.mcp_reply_bytes ?? 0;
+        activeAgents += 1;
+      }
+    }
+    return { calls, bytes, activeAgents };
+  }, [entries]);
+
   const exportBundle = async () => {
     setExporting(true);
     try {
@@ -224,6 +239,27 @@ export function TelemetryLens({
       toast("Export failed", err instanceof Error ? err.message : String(err));
     } finally {
       setExporting(false);
+    }
+  };
+
+  const exportOtelTrace = async () => {
+    setExportingOtel(true);
+    try {
+      const trace = await api.runOtel(id);
+      const blob = new Blob([JSON.stringify(trace, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${id}.otel.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      toast("OTel GenAI trace exported", `Saved ${id}.otel.json (local export only)`, 3000);
+    } catch (err) {
+      toast("OTel export failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingOtel(false);
     }
   };
 
@@ -304,15 +340,31 @@ export function TelemetryLens({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            className="primary small"
-            disabled={exporting}
-            onClick={() => void exportBundle()}
-            data-testid="export-bundle-btn"
-          >
-            <Download size={13} aria-hidden /> {exporting ? "Exporting…" : "Export .tmrun.json"}
-          </button>
+          <div className="row gap wrap">
+            <button
+              type="button"
+              className="primary small"
+              disabled={exporting}
+              onClick={() => void exportBundle()}
+              data-testid="export-bundle-btn"
+            >
+              <Download size={13} aria-hidden /> {exporting ? "Exporting…" : "Export .tmrun.json"}
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              disabled={exportingOtel}
+              onClick={() => void exportOtelTrace()}
+              data-testid="export-otel-btn"
+            >
+              <Download size={13} aria-hidden /> {exportingOtel ? "Exporting…" : "Export OTel JSON"}
+            </button>
+          </div>
+          {mcpActivity.calls > 0 && (
+            <div className="muted small mono" data-testid="telemetry-mcp-summary">
+              MCP Hub activity: {mcpActivity.calls} call(s) across {mcpActivity.activeAgents} step(s) · {Math.round(mcpActivity.bytes / 1024 * 10) / 10} KB payload
+            </div>
+          )}
         </div>
       </div>
 

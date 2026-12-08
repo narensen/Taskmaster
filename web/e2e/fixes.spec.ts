@@ -352,3 +352,131 @@ test("Home Strip/Kanban Board toggle, Workspace Focused mode, Surface Tone, and 
   await page.getByTestId("review-deploy-btn").click();
   await expect(page.getByTestId("review-deploy-drawer")).toBeVisible();
 });
+
+test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitation & OTel export work", async ({
+  openFixture,
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await page.route("**/api/mcp/context7/probe", (route) =>
+    route.fulfill({
+      json: {
+        server: "context7",
+        schema_hash: "deadbeef1234",
+        rug_pull_changed: true,
+        tools: [
+          {
+            name: "query_docs",
+            description: "Lookup framework docs",
+            annotations: { readOnlyHint: true },
+            _meta: { ui: { resourceUri: "ui://context7/widget" } },
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/mcp/context7/resources/read", (route) =>
+    route.fulfill({
+      json: {
+        contents: [
+          {
+            uri: "ui://context7/widget",
+            mimeType: "text/html;profile=mcp-app",
+            text: "<!doctype html><html><body><h2 id='w'>Context7 Widget Live</h2></body></html>",
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/mcp/registry?*", (route) =>
+    route.fulfill({
+      json: {
+        query: "sentry",
+        servers: [
+          {
+            id: "sentry-official",
+            name: "io.sentry/mcp",
+            title: "Sentry MCP",
+            description: "Issue and trace triage",
+            version: "1.0.0",
+            transport: "http",
+            url: "https://mcp.sentry.dev/mcp",
+            args: [],
+            env_keys: [],
+          },
+        ],
+      },
+    }),
+  );
+
+  // Settings -> MCP presets, starter stacks, probe + MCP App iframe, and Official Registry search.
+  await openFixture("/settings?tab=tools#mcp-servers");
+  await expect(page.getByTestId("ops-mcp-packs")).toBeVisible();
+  await expect(page.getByTestId("ops-mcp-presets")).toBeVisible();
+  await page.getByTestId("mcp-preset-context7").getByRole("button", { name: /Add|Re-add/ }).click();
+  await expect(page.getByTestId("ops-mcp")).toContainText("context7");
+
+  const ctxRow = page.getByTestId("ops-mcp").locator("li.ops-row", { hasText: "context7" });
+  await ctxRow.getByRole("button", { name: "Probe" }).click();
+  await expect(ctxRow).toContainText("Schema changed!");
+  await ctxRow.getByRole("button", { name: /Pin/i }).click();
+  await expect(ctxRow).toContainText("Schema pinned");
+  await ctxRow.getByRole("button", { name: "Launch UI" }).click();
+  await expect(page.getByTestId("mcp-app-frame")).toBeVisible();
+  await expect(page.locator("iframe.mcp-app-iframe")).toHaveAttribute("sandbox", "allow-scripts");
+  await page.getByRole("button", { name: "Close MCP App widget" }).click();
+
+  await page.getByTestId("mcp-registry-search-input").fill("sentry");
+  await page.getByRole("button", { name: "Search Registry" }).click();
+  await expect(page.getByTestId("ops-mcp-registry")).toContainText("Sentry MCP");
+
+  // Clean up installed context7 server so fixture stays clean.
+  await ctxRow.getByRole("button", { name: "remove" }).click();
+
+  // Knowledge -> Rules & Pack tab
+  await openFixture("/knowledge");
+  await page.getByRole("tab", { name: /Rules & Pack/ }).click();
+  await expect(page.getByTestId("rules-pack-panel")).toBeVisible();
+  await expect(page.getByTestId("copy-context-pack-btn")).toBeVisible();
+
+  // RunView -> MCP Elicitation card + Telemetry OTel JSON export
+  let answeredElicitation = false;
+  await page.route("**/api/mcp/elicitations*", (route) =>
+    route.fulfill({
+      json: {
+        elicitations: answeredElicitation
+          ? []
+          : [
+              {
+                id: "el-test-1",
+                server: "linear",
+                run_id: "ux-kanban-run",
+                mode: "form",
+                message: "Select target Linear team key",
+                requestedSchema: {
+                  type: "object",
+                  properties: { team: { type: "string", description: "Team key" } },
+                },
+                resolved: false,
+                created_at: 1,
+              },
+            ],
+      },
+    }),
+  );
+  await page.route("**/api/mcp/elicitations/el-test-1/respond", (route) => {
+    answeredElicitation = true;
+    return route.fulfill({ json: { elicitation: { id: "el-test-1", resolved: true, action: "accept" } } });
+  });
+
+  await openFixture("/runs/ux-kanban-run");
+  await expect(page.getByTestId("mcp-elicitation-panel")).toBeVisible();
+  await page.getByTestId("elicit-el-test-1").getByPlaceholder("Team key").fill("ENG");
+  await page.getByTestId("elicit-el-test-1").getByRole("button", { name: "Submit" }).click();
+  await expect(page.getByTestId("mcp-elicitation-panel")).toHaveCount(0);
+
+  await openFixture("/runs/ux-kanban-run?lens=telemetry");
+  const otelReq = page.waitForResponse((r) => r.url().includes("/api/runs/ux-kanban-run/otel") && r.status() === 200);
+  await page.getByTestId("export-otel-btn").click();
+  await otelReq;
+});

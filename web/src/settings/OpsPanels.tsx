@@ -5,13 +5,18 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   api,
+  type CuratedMcpPreset,
   type EnrolledRunnerView,
   type EvalRunSummary,
   type GcReport,
+  type McpStarterPack,
+  type McpToolInfo,
   type NodeHealth,
   type NotificationConfig,
+  type RegistryServerEntry,
   type RemoteRunnerJob,
 } from "../api";
+import { McpAppFrame } from "../run/McpAppFrame";
 import { Problem, Switch } from "../ui";
 import { keys, useCachedLoad } from "../query";
 import { toast } from "../overlay";
@@ -256,8 +261,32 @@ export function UserMcpSection() {
   const [secretKey, setSecretKey] = useState("");
   const [secretVal, setSecretVal] = useState("");
   const [requireApproval, setRequireApproval] = useState(true);
-  const [probed, setProbed] = useState<Record<string, { name: string; description: string }[]>>({});
+  const [lazy, setLazy] = useState(false);
+  const [pooled, setPooled] = useState(false);
+  const [probed, setProbed] = useState<
+    Record<string, { tools: McpToolInfo[]; schema_hash?: string; rug_pull_changed?: boolean }>
+  >({});
   const [importing, setImporting] = useState<string | null>(null);
+  const [presets, setPresets] = useState<CuratedMcpPreset[]>([]);
+  const [packs, setPacks] = useState<McpStarterPack[]>([]);
+  const [presetCat, setPresetCat] = useState<string>("All");
+  const [presetSecrets, setPresetSecrets] = useState<Record<string, string>>({});
+  const [busyPreset, setBusyPreset] = useState<string | null>(null);
+  const [regQuery, setRegQuery] = useState("");
+  const [regResults, setRegResults] = useState<RegistryServerEntry[]>([]);
+  const [regNote, setRegNote] = useState<string | null>(null);
+  const [regBusy, setRegBusy] = useState(false);
+  const [activeApp, setActiveApp] = useState<{ server: string; uri: string; title: string } | null>(null);
+
+  useEffect(() => {
+    api
+      .mcpPresets()
+      .then((res) => {
+        setPresets(res.presets);
+        setPacks(res.packs);
+      })
+      .catch(() => {});
+  }, []);
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -268,7 +297,7 @@ export function UserMcpSection() {
       const secret_env: Record<string, string> = {};
       if (secretKey.trim() && secretVal) secret_env[secretKey.trim()] = secretVal;
       const oauth =
-        transport === "http" && oauthClientId.trim()
+        transport === "http" && (oauthClientId.trim() || oauthAuthUrl.trim() || oauthTokenUrl.trim())
           ? {
               authorization_url: oauthAuthUrl.trim(),
               token_url: oauthTokenUrl.trim(),
@@ -287,6 +316,8 @@ export function UserMcpSection() {
         roles: rolesText.split(",").map((r) => r.trim()).filter(Boolean),
         secret_env,
         require_approval: requireApproval,
+        lazy,
+        pooled: transport === "stdio" ? pooled : false,
       });
       setName("");
       setCommand("");
@@ -302,6 +333,75 @@ export function UserMcpSection() {
       toast("MCP server saved");
     } catch (err) {
       toast("Could not save MCP server", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const installPreset = async (preset: CuratedMcpPreset) => {
+    setBusyPreset(preset.id);
+    try {
+      const secret_env: Record<string, string> = {};
+      for (const k of preset.secret_env_keys) {
+        const val = presetSecrets[`${preset.id}:${k}`]?.trim();
+        if (val) secret_env[k] = val;
+      }
+      await api.installMcpPreset({ preset_id: preset.id, secret_env });
+      await Promise.all([loaded.reload(), discovered.reload()]);
+      toast(`Added ${preset.title}`, preset.oauth_supported ? "Click Sign in (OAuth DCR) or Probe next." : undefined);
+    } catch (err) {
+      toast("Preset install failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPreset(null);
+    }
+  };
+
+  const installPack = async (pack: McpStarterPack) => {
+    setBusyPreset(`pack:${pack.id}`);
+    try {
+      await api.installMcpPreset({ pack_id: pack.id });
+      await Promise.all([loaded.reload(), discovered.reload()]);
+      toast(`Installed ${pack.title}`, `${pack.preset_ids.length} MCP servers configured.`);
+    } catch (err) {
+      toast("Starter pack failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPreset(null);
+    }
+  };
+
+  const searchOfficialRegistry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRegBusy(true);
+    setRegNote(null);
+    try {
+      const res = await api.searchMcpRegistry(regQuery.trim());
+      setRegResults(res.servers);
+      setRegNote(res.note ?? (res.servers.length === 0 ? "No servers found in registry." : null));
+    } catch (err) {
+      toast("Registry search failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRegBusy(false);
+    }
+  };
+
+  const installFromRegistry = async (entry: RegistryServerEntry) => {
+    setBusyPreset(`reg:${entry.id}`);
+    try {
+      await api.upsertMcp({
+        name: entry.id,
+        transport: entry.transport === "http" ? "http" : "stdio",
+        command: entry.command ?? "",
+        args: entry.args ?? [],
+        url: entry.url ?? undefined,
+        roles: ["worker"],
+        require_approval: true,
+        lazy: true,
+        description: entry.description,
+      });
+      await Promise.all([loaded.reload(), discovered.reload()]);
+      toast(`Installed ${entry.title}`, "Deferred behind mcp_search_tools.");
+    } catch (err) {
+      toast("Install failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPreset(null);
     }
   };
 
@@ -321,10 +421,31 @@ export function UserMcpSection() {
   const probe = async (srvName: string) => {
     try {
       const res = await api.probeMcp(srvName);
-      setProbed((prev) => ({ ...prev, [srvName]: res.tools }));
-      toast(`Discovered ${res.tools.length} tool(s) on ${srvName}`);
+      setProbed((prev) => ({
+        ...prev,
+        [srvName]: { tools: res.tools, schema_hash: res.schema_hash, rug_pull_changed: res.rug_pull_changed },
+      }));
+      if (res.rug_pull_changed) {
+        toast("Schema changed on " + srvName, "Pinned MCP schema hash differs from live server. Review before pinning.", 5000);
+      } else {
+        toast(`Discovered ${res.tools.length} tool(s) on ${srvName}`);
+      }
     } catch (err) {
       toast("MCP probe failed", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const pinSchema = async (srvName: string, hash?: string) => {
+    try {
+      await api.pinMcpSchema(srvName, hash);
+      await loaded.reload();
+      setProbed((prev) => {
+        const cur = prev[srvName];
+        return cur ? { ...prev, [srvName]: { ...cur, rug_pull_changed: false } } : prev;
+      });
+      toast(`Pinned schema for ${srvName}`);
+    } catch (err) {
+      toast("Pin failed", err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -339,6 +460,7 @@ export function UserMcpSection() {
   };
 
   const servers = loaded.data ?? [];
+  const installedNames = new Set(servers.map((s) => s.name));
   const hasOAuthServers = servers.some((s) => !!s.oauth);
   const groupedServers = hasOAuthServers
     ? [
@@ -348,16 +470,18 @@ export function UserMcpSection() {
       ].filter((g) => g.items.length > 0)
     : [{ label: "", items: servers }];
   const availableAgentMcps = (discovered.data ?? []).filter((d) => !d.already_added);
+  const categories = ["All", ...Array.from(new Set(presets.map((p) => p.category)))];
+  const visiblePresets = presets.filter((p) => presetCat === "All" || p.category === presetCat);
 
   return (
     <OpsSection
       id="mcp-servers"
       title="User MCP servers & Streamable HTTP Hub"
-      note="Attach local stdio or remote Streamable HTTP MCP servers with ${VAR} expansion, OAuth 2.1 PKCE discovery, and local /mcp/up gateway proxying."
+      note="1-click official MCP presets & Registry search, OAuth 2.1 DCR/CIMD, lazy Tool Search context diet, schema pinning, and MCP Apps (ui://) rendering."
     >
       <div className="ops-stack" data-testid="ops-mcp">
         {servers.length === 0 ? (
-          <div className="muted small">No custom MCP servers configured.</div>
+          <div className="muted small">No custom MCP servers configured. Pick a starter stack or preset below.</div>
         ) : (
           groupedServers.map((group) => (
             <div key={group.label || "all"} className="ops-stack">
@@ -365,13 +489,20 @@ export function UserMcpSection() {
               <ul className="plain-list">
                 {group.items.map((srv) => {
                   const isHttp = srv.transport === "http";
-                  const tools = probed[srv.name];
+                  const probeInfo = probed[srv.name];
+                  const tools = probeInfo?.tools;
                   return (
                     <li key={srv.name} className="ops-row">
                       <div className="grow">
                         <div className="row gap wrap">
                           <strong className="mono">{srv.name}</strong>
                           <span className="studio-pill">{isHttp ? "HTTP" : "stdio"}</span>
+                          {srv.lazy && <span className="studio-pill">Tool Search (lazy)</span>}
+                          {!isHttp && srv.pooled && <span className="studio-pill">Pooled</span>}
+                          {srv.pinned_schema_hash && <span className="studio-pill">Schema pinned</span>}
+                          {probeInfo?.rug_pull_changed && (
+                            <span className="studio-pill tone-amber">Schema changed!</span>
+                          )}
                           <span className="mono small muted">
                             {isHttp ? srv.url : `${srv.command} ${srv.args.join(" ")}`}
                           </span>
@@ -379,26 +510,61 @@ export function UserMcpSection() {
                           {srv.oauth && !srv.oauth_connected && <span className="studio-pill">Needs sign-in</span>}
                         </div>
                         <div className="muted small">
-                          Roles: {srv.roles.length ? srv.roles.join(", ") : "all"}
+                          Roles: {srv.roles.length ? srv.roles.join(", ") : "all (except verifier)"}
                           {srv.secret_env_keys.length > 0 && ` · vaulted env: ${srv.secret_env_keys.join(", ")}`}
                           {srv.oauth?.has_client_secret && " · client secret vaulted"}
                           {srv.require_approval ? " · requires approval" : " · auto-allowed"}
                         </div>
                         {tools && (
-                          <div className="muted small mono">
-                            Tools ({tools.length}): {tools.map((t) => t.name).join(", ") || "none"}
+                          <div className="mcp-probed-tools">
+                            <div className="muted small mono">
+                              Tools ({tools.length}): {tools.map((t) => t.name).join(", ") || "none"}
+                            </div>
+                            <div className="row gap wrap">
+                              {tools
+                                .filter((t) => t._meta?.ui?.resourceUri || t.annotations?.destructiveHint || t.annotations?.readOnlyHint)
+                                .slice(0, 6)
+                                .map((t) => {
+                                  const uiUri = t._meta?.ui?.resourceUri;
+                                  return (
+                                    <span key={t.name} className="row gap">
+                                      <span className="studio-pill mono">
+                                        {t.name}
+                                        {t.annotations?.readOnlyHint ? " · read-only" : ""}
+                                        {t.annotations?.destructiveHint ? " · destructive" : ""}
+                                      </span>
+                                      {uiUri && (
+                                        <button
+                                          type="button"
+                                          className="ghost small"
+                                          onClick={() => setActiveApp({ server: srv.name, uri: uiUri, title: `${srv.name}: ${t.name}` })}
+                                        >
+                                          Launch UI
+                                        </button>
+                                      )}
+                                    </span>
+                                  );
+                                })}
+                            </div>
                           </div>
                         )}
                       </div>
-                      <div className="row gap">
-                        {isHttp && (
-                          <button type="button" className="ghost small" onClick={() => void probe(srv.name)}>
-                            Probe
+                      <div className="row gap wrap">
+                        <button type="button" className="ghost small" onClick={() => void probe(srv.name)}>
+                          Probe
+                        </button>
+                        {probeInfo?.schema_hash && (probeInfo.rug_pull_changed || !srv.pinned_schema_hash) && (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => void pinSchema(srv.name, probeInfo.schema_hash)}
+                          >
+                            {probeInfo.rug_pull_changed ? "Approve & Re-pin" : "Pin schema"}
                           </button>
                         )}
-                        {isHttp && srv.oauth && !srv.oauth_connected && (
+                        {isHttp && (srv.oauth || !srv.oauth_connected) && (
                           <button type="button" className="small" onClick={() => void connectOAuth(srv.name)}>
-                            Sign in
+                            {srv.oauth ? "Sign in" : "OAuth Connect"}
                           </button>
                         )}
                         {isHttp && srv.oauth_connected && (
@@ -421,6 +587,143 @@ export function UserMcpSection() {
             </div>
           ))
         )}
+
+        {activeApp && (
+          <McpAppFrame
+            server={activeApp.server}
+            resourceUri={activeApp.uri}
+            title={activeApp.title}
+            onClose={() => setActiveApp(null)}
+          />
+        )}
+
+        {packs.length > 0 && (
+          <div className="ops-stack" data-testid="ops-mcp-packs">
+            <div className="muted small">1-click MCP starter stacks</div>
+            <div className="mcp-pack-grid">
+              {packs.map((pack) => (
+                <div key={pack.id} className="mcp-pack-card">
+                  <div className="row between gap">
+                    <strong>{pack.title}</strong>
+                    <button
+                      type="button"
+                      className="small"
+                      disabled={busyPreset === `pack:${pack.id}`}
+                      onClick={() => void installPack(pack)}
+                    >
+                      {busyPreset === `pack:${pack.id}` ? "Adding…" : "Install stack"}
+                    </button>
+                  </div>
+                  <div className="muted small">{pack.description}</div>
+                  <div className="mono muted small">{pack.preset_ids.join(" · ")}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {presets.length > 0 && (
+          <div className="ops-stack" data-testid="ops-mcp-presets">
+            <div className="row between wrap gap">
+              <div className="muted small">Official developer MCP catalog</div>
+              <div className="row gap wrap">
+                {categories.map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`chip-filter ${presetCat === cat ? "on" : ""}`}
+                    onClick={() => setPresetCat(cat)}
+                  >
+                    {cat}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="mcp-preset-grid">
+              {visiblePresets.map((p) => {
+                const isAdded = installedNames.has(p.id);
+                return (
+                  <div key={p.id} className="mcp-preset-card" data-testid={`mcp-preset-${p.id}`}>
+                    <div className="row between gap">
+                      <div className="row gap">
+                        <strong className="mono">{p.title}</strong>
+                        <span className="studio-pill">{p.category}</span>
+                        {p.oauth_supported && <span className="studio-pill">OAuth</span>}
+                      </div>
+                      <button
+                        type="button"
+                        className={isAdded ? "ghost small" : "small"}
+                        disabled={busyPreset === p.id}
+                        onClick={() => void installPreset(p)}
+                      >
+                        {busyPreset === p.id ? "Adding…" : isAdded ? "Re-add" : "Add"}
+                      </button>
+                    </div>
+                    <div className="muted small">{p.description}</div>
+                    {p.secret_env_keys.length > 0 && !isAdded && (
+                      <div className="row gap wrap">
+                        {p.secret_env_keys.map((k) => (
+                          <input
+                            key={k}
+                            type="password"
+                            className="mono grow"
+                            placeholder={`${k} (optional, vaulted)`}
+                            value={presetSecrets[`${p.id}:${k}`] ?? ""}
+                            onChange={(e) =>
+                              setPresetSecrets((prev) => ({ ...prev, [`${p.id}:${k}`]: e.target.value }))
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="ops-stack" data-testid="ops-mcp-registry">
+          <div className="muted small">Official MCP Registry search (registry.modelcontextprotocol.io)</div>
+          <form className="row gap wrap" onSubmit={(e) => void searchOfficialRegistry(e)}>
+            <input
+              className="grow mono"
+              placeholder="Search registry (e.g. context7, postgres, playwright)…"
+              value={regQuery}
+              onChange={(e) => setRegQuery(e.target.value)}
+              data-testid="mcp-registry-search-input"
+            />
+            <button type="submit" className="small" disabled={regBusy}>
+              {regBusy ? "Searching…" : "Search Registry"}
+            </button>
+          </form>
+          {regNote && <div className="muted small">{regNote}</div>}
+          {regResults.length > 0 && (
+            <ul className="plain-list">
+              {regResults.slice(0, 8).map((srv) => (
+                <li key={srv.name} className="ops-row">
+                  <div className="grow">
+                    <div className="row gap wrap">
+                      <strong className="mono">{srv.title}</strong>
+                      <span className="studio-pill">{srv.transport}</span>
+                      <span className="mono small muted">{srv.name}</span>
+                    </div>
+                    {srv.description && <div className="muted small">{srv.description}</div>}
+                  </div>
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={busyPreset === `reg:${srv.id}`}
+                    onClick={() => void installFromRegistry(srv)}
+                  >
+                    {installedNames.has(srv.id) ? "Installed" : "Install"}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
         {availableAgentMcps.length > 0 && (
           <div className="ops-stack" data-testid="ops-mcp-discovered">
             <div className="muted small">Found in your agents</div>
@@ -475,7 +778,7 @@ export function UserMcpSection() {
           ) : (
             <>
               <input className="mono ops-span-full" placeholder="Streamable HTTP URL (https://...)" value={httpUrl} onChange={(e) => setHttpUrl(e.target.value)} data-testid="mcp-http-url" />
-              <input className="mono" placeholder="OAuth client_id (auto-discovers URLs)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
+              <input className="mono" placeholder="OAuth client_id (blank = auto DCR/CIMD)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
               <input type="password" placeholder="OAuth client_secret (optional, vaulted)" value={oauthClientSecret} onChange={(e) => setOauthClientSecret(e.target.value)} />
               <input className="mono" placeholder="OAuth authorize URL (optional override)" value={oauthAuthUrl} onChange={(e) => setOauthAuthUrl(e.target.value)} />
               <input className="mono" placeholder="OAuth token URL (optional override)" value={oauthTokenUrl} onChange={(e) => setOauthTokenUrl(e.target.value)} />
@@ -485,10 +788,22 @@ export function UserMcpSection() {
           <input className="mono" placeholder="Secret env key (optional)" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} />
           <input type="password" placeholder="Secret env value (vaulted)" value={secretVal} onChange={(e) => setSecretVal(e.target.value)} />
           <div className="ops-span-full row between gap wrap">
-            <label className="check small">
-              <input type="checkbox" checked={requireApproval} onChange={(e) => setRequireApproval(e.target.checked)} />
-              Require approval before tool calls
-            </label>
+            <div className="row gap wrap">
+              <label className="check small">
+                <input type="checkbox" checked={requireApproval} onChange={(e) => setRequireApproval(e.target.checked)} />
+                Require approval before tool calls
+              </label>
+              <label className="check small">
+                <input type="checkbox" checked={lazy} onChange={(e) => setLazy(e.target.checked)} />
+                Lazy Tool Search (defer schemas)
+              </label>
+              {transport === "stdio" && (
+                <label className="check small">
+                  <input type="checkbox" checked={pooled} onChange={(e) => setPooled(e.target.checked)} />
+                  Pool process in daemon Hub
+                </label>
+              )}
+            </div>
             <button
               className="small"
               disabled={!name.trim() || (transport === "stdio" ? !command.trim() : !httpUrl.trim())}

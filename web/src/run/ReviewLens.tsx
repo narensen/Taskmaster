@@ -112,6 +112,7 @@ export function ReviewLens({
   const [prSyncReport, setPrSyncReport] = useState<PrSyncReport | null>(null);
   const [reviewJob, setReviewJob] = useState<ReviewJob | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [prWatch, setPrWatch] = useState(false);
 
   useEffect(() => {
     const knownUrl = detail.pr_url ?? detail.flags?.pr_url;
@@ -133,6 +134,14 @@ export function ReviewLens({
       alive = false;
     };
   }, [id, ghReady, detail.branch, detail.phase]);
+
+  useEffect(() => {
+    if (!detail.branch) return;
+    api
+      .prWatch(id)
+      .then((res) => setPrWatch(res.watch.enabled))
+      .catch(() => undefined);
+  }, [id, detail.branch]);
 
   useEffect(() => {
     if (reviewJob?.status !== "running") return;
@@ -297,6 +306,27 @@ export function ReviewLens({
       if (report.queued_notes.length > 0) onReload();
     } catch (err) {
       toast("PR sync failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const togglePrWatch = async () => {
+    setBusyAction("pr-watch");
+    const next = !prWatch;
+    try {
+      const res = await api.setPrWatch(id, next, next);
+      setPrWatch(res.watch.enabled);
+      toast(
+        res.watch.enabled ? "PR CI Watch enabled" : "PR CI Watch paused",
+        res.watch.enabled && res.watch.failing_checks > 0
+          ? `${res.watch.failing_checks} failing check(s) queued for repair`
+          : undefined,
+        2800,
+      );
+      if (res.watch.synced_notes > 0) onReload();
+    } catch (err) {
+      toast("PR watch update failed", err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(null);
     }
@@ -471,9 +501,20 @@ export function ReviewLens({
             <ShieldCheck size={13} aria-hidden /> {busyAction === "review" ? "Starting…" : "AI Review"}
           </button>
           {detail.branch && (
-            <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void syncPr()}>
-              <RefreshCw size={13} aria-hidden /> {busyAction === "pr-sync" ? "Syncing…" : "Sync PR CI"}
-            </button>
+            <>
+              <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void syncPr()}>
+                <RefreshCw size={13} aria-hidden /> {busyAction === "pr-sync" ? "Syncing…" : "Sync PR CI"}
+              </button>
+              <button
+                type="button"
+                className={`ghost small ${prWatch ? "on" : ""}`}
+                disabled={busyAction !== null}
+                onClick={() => void togglePrWatch()}
+                data-testid="pr-watch-btn"
+              >
+                <RefreshCw size={13} aria-hidden /> {prWatch ? "Watching PR" : "Watch PR"}
+              </button>
+            </>
           )}
           <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void forkRun()}>
             <GitFork size={13} aria-hidden /> Fork

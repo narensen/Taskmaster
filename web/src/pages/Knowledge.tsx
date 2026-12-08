@@ -17,13 +17,13 @@ import {
   Save,
   Shield,
 } from "lucide-react";
-import { api, type Atlas, type Policy } from "../api";
+import { api, type Atlas, type Policy, type RulesSyncStatus } from "../api";
 import { toast } from "../overlay";
 import { Dictionary } from "./Dictionary";
 import { Errorography } from "./Errorography";
 import { Skills } from "./Skills";
 
-type Tab = "atlas" | "policy" | "dictionary" | "errorography" | "skills";
+type Tab = "atlas" | "policy" | "rules" | "dictionary" | "errorography" | "skills";
 
 const LANG_COLORS: Record<string, string> = {
   Rust: "#d4d4d8",
@@ -353,12 +353,111 @@ function PolicyPanel() {
   );
 }
 
+function RulesPackPanel() {
+  const [status, setStatus] = useState<RulesSyncStatus | null>(null);
+  const [pack, setPack] = useState<{ content: string; bytes: number; estimated_tokens: number } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+
+  const loadAll = () => {
+    api.rulesStatus().then(setStatus).catch(() => {});
+    api.contextPack().then(setPack).catch(() => {});
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const syncFromPrimary = async () => {
+    setSyncing(true);
+    try {
+      const res = await api.syncRules(status?.primary ?? undefined);
+      setStatus(res.status);
+      toast("Agent rules synced", `Updated: ${res.written.join(", ") || "already in sync"}`);
+    } catch (e) {
+      toast("Sync failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const copyPack = async () => {
+    if (!pack) return;
+    try {
+      await navigator.clipboard.writeText(pack.content);
+      toast("Repo Context Pack copied", `~${pack.estimated_tokens} tokens ready to paste`);
+    } catch {
+      toast("Copy failed");
+    }
+  };
+
+  return (
+    <div className="ops-stack" data-testid="rules-pack-panel">
+      <section className="studio-card">
+        <div className="row between wrap gap">
+          <div>
+            <h3>Unified Agent Instructions Sync</h3>
+            <p className="muted small">
+              Keep <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.cursorrules</code>, and Copilot instructions identical across coding CLIs.
+            </p>
+          </div>
+          <div className="row gap">
+            <span className="studio-pill">
+              {status?.in_sync ? "In sync" : status?.primary ? `Primary: ${status.primary}` : "No rule file yet"}
+            </span>
+            <button
+              type="button"
+              className="primary small"
+              disabled={syncing || !status?.primary}
+              onClick={() => void syncFromPrimary()}
+              data-testid="sync-rules-btn"
+            >
+              <RefreshCw size={12} aria-hidden /> {syncing ? "Syncing…" : "Sync across agents"}
+            </button>
+          </div>
+        </div>
+        {status && (
+          <ul className="plain-list">
+            {status.files.map((f) => (
+              <li key={f.path} className="ops-row">
+                <div className="row gap">
+                  <strong className="mono">{f.path}</strong>
+                  <span className="studio-pill">{f.present ? `${f.bytes} B` : "missing"}</span>
+                </div>
+                {f.hash && <span className="mono small muted">{f.hash}</span>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="studio-card">
+        <div className="row between wrap gap">
+          <div>
+            <h3>Compact Repo Context Pack (.flow + AST Map)</h3>
+            <p className="muted small">
+              Deterministic token-budgeted codebase skeleton for sharing with any external model or MCP client.
+            </p>
+          </div>
+          <div className="row gap">
+            {pack && <span className="studio-pill mono">~{pack.estimated_tokens} tokens</span>}
+            <button type="button" className="small" disabled={!pack} onClick={() => void copyPack()} data-testid="copy-context-pack-btn">
+              Copy Context Pack
+            </button>
+          </div>
+        </div>
+        {pack && <pre className="policy-toml mono context-pack-pre">{pack.content}</pre>}
+      </section>
+    </div>
+  );
+}
+
 export function Knowledge() {
   const [tab, setTab] = useState<Tab>("atlas");
 
   const tabs: { id: Tab; label: string; icon: typeof MapIcon }[] = [
     { id: "atlas", label: "Codebase Atlas", icon: MapIcon },
     { id: "policy", label: "Policy-as-Code", icon: Shield },
+    { id: "rules", label: "Rules & Pack", icon: Layers },
     { id: "dictionary", label: "Dictionary", icon: BookOpen },
     { id: "errorography", label: "Errorography", icon: Bug },
     { id: "skills", label: "Skills", icon: Puzzle },
@@ -393,6 +492,7 @@ export function Knowledge() {
       <div className="knowledge-body">
         {tab === "atlas" && <AtlasPanel />}
         {tab === "policy" && <PolicyPanel />}
+        {tab === "rules" && <RulesPackPanel />}
         {tab === "dictionary" && <Dictionary />}
         {tab === "errorography" && <Errorography />}
         {tab === "skills" && <Skills />}

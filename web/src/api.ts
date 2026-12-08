@@ -351,6 +351,8 @@ export interface LedgerEntry {
   /** The agent that made the call (`page:<id>`, `unit:<id>/<part>`), on rows that have it. */
   agent?: string | null;
   unit?: string | null;
+  mcp_calls?: number | null;
+  mcp_reply_bytes?: number | null;
 }
 
 export type ChangeKind =
@@ -1600,6 +1602,101 @@ export interface UserMcpServer {
   roles: string[];
   enabled: boolean;
   require_approval: boolean;
+  lazy?: boolean;
+  pooled?: boolean;
+  pinned_schema_hash?: string | null;
+  description?: string | null;
+}
+
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+  _meta?: { ui?: { resourceUri?: string; csp?: Record<string, unknown> } };
+}
+
+export interface CuratedMcpPreset {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  transport: "http" | "stdio" | string;
+  url?: string | null;
+  command?: string | null;
+  args: string[];
+  oauth_supported: boolean;
+  oauth_scopes: string[];
+  secret_env_keys: string[];
+  default_roles: string[];
+  lazy_recommended: boolean;
+  pooled_recommended: boolean;
+  official: boolean;
+  docs_url?: string | null;
+}
+
+export interface McpStarterPack {
+  id: string;
+  title: string;
+  description: string;
+  preset_ids: string[];
+}
+
+export interface RegistryServerEntry {
+  id: string;
+  name: string;
+  title: string;
+  description: string;
+  version: string;
+  transport: "http" | "stdio" | string;
+  url?: string | null;
+  command?: string | null;
+  args: string[];
+  env_keys: string[];
+  website_url?: string | null;
+  registry_type?: string | null;
+}
+
+export interface PendingElicitation {
+  id: string;
+  server: string;
+  run_id?: string | null;
+  mode: "form" | "url" | string;
+  message: string;
+  requestedSchema?: Record<string, unknown> | null;
+  url?: string | null;
+  resolved: boolean;
+  action?: string | null;
+  content?: unknown;
+  created_at: number;
+}
+
+export interface RuleFileStatus {
+  path: string;
+  present: boolean;
+  bytes: number;
+  hash: string;
+}
+
+export interface RulesSyncStatus {
+  files: RuleFileStatus[];
+  in_sync: boolean;
+  primary?: string | null;
+}
+
+export interface PrWatchState {
+  run_id: string;
+  enabled: boolean;
+  failing_checks: number;
+  synced_notes: number;
+  last_checked_at?: string | null;
 }
 
 export interface InboxNotification {
@@ -2417,13 +2514,70 @@ export const api = {
     roles?: string[];
     enabled?: boolean;
     require_approval?: boolean;
+    lazy?: boolean;
+    pooled?: boolean;
+    description?: string;
+    pinned_schema_hash?: string;
   }) => call<{ server: UserMcpServer }>("POST", "/api/mcp", body).then((r) => r.server),
   discoverMcp: () => call<{ servers: DiscoveredAgentMcp[] }>("GET", "/api/mcp/discover").then((r) => r.servers),
   importMcp: (name: string, source?: string) =>
     call<{ server: UserMcpServer }>("POST", "/api/mcp/import", { name, source }).then((r) => r.server),
+  mcpPresets: () => call<{ presets: CuratedMcpPreset[]; packs: McpStarterPack[] }>("GET", "/api/mcp/presets"),
+  installMcpPreset: (body: { preset_id?: string; pack_id?: string; secret_env?: Record<string, string>; lazy?: boolean; pooled?: boolean }) =>
+    call<{ installed: UserMcpServer[] }>("POST", "/api/mcp/preset", body).then((r) => r.installed),
+  searchMcpRegistry: (q: string, cursor?: string) => {
+    const p = new URLSearchParams();
+    if (q) p.set("q", q);
+    if (cursor) p.set("cursor", cursor);
+    return call<{ query: string; servers: RegistryServerEntry[]; next_cursor?: string | null; note?: string | null }>(
+      "GET",
+      `/api/mcp/registry?${p.toString()}`,
+    );
+  },
   removeMcp: (name: string) => call<{ removed: boolean }>("POST", `/api/mcp/${enc(name)}/remove`, {}),
   probeMcp: (name: string) =>
-    call<{ server: string; tools: { name: string; description: string }[] }>("POST", `/api/mcp/${enc(name)}/probe`, {}),
+    call<{ server: string; tools: McpToolInfo[]; schema_hash?: string; rug_pull_changed?: boolean }>(
+      "POST",
+      `/api/mcp/${enc(name)}/probe`,
+      {},
+    ),
+  pinMcpSchema: (name: string, schema_hash?: string) =>
+    call<{ server?: UserMcpServer | null }>("POST", `/api/mcp/${enc(name)}/pin`, schema_hash ? { schema_hash } : {}),
+  callMcpTool: (name: string, tool: string, argumentsObj: Record<string, unknown> = {}) =>
+    call<{ server: string; result: unknown }>("POST", `/api/mcp/${enc(name)}/tools/call`, { tool, arguments: argumentsObj }),
+  mcpResources: (name: string) =>
+    call<{ server: string; resources: { uri: string; name: string; description: string; mimeType?: string }[] }>(
+      "GET",
+      `/api/mcp/${enc(name)}/resources`,
+    ),
+  readMcpResource: (name: string, uri: string) =>
+    call<{ contents?: { uri: string; mimeType?: string; text?: string }[] }>(
+      "POST",
+      `/api/mcp/${enc(name)}/resources/read`,
+      { uri },
+    ),
+  mcpPrompts: (name: string) =>
+    call<{ server: string; prompts: { name: string; description: string; arguments?: unknown[] }[] }>(
+      "GET",
+      `/api/mcp/${enc(name)}/prompts`,
+    ),
+  getMcpPrompt: (name: string, promptName: string, args: Record<string, string> = {}) =>
+    call<Record<string, unknown>>("POST", `/api/mcp/${enc(name)}/prompts/get`, { name: promptName, arguments: args }),
+  mcpElicitations: (runId?: string) =>
+    call<{ elicitations: PendingElicitation[] }>(
+      "GET",
+      runId ? `/api/mcp/elicitations?run_id=${enc(runId)}` : "/api/mcp/elicitations",
+    ),
+  respondMcpElicitation: (id: string, action: "accept" | "decline" | "cancel", content?: Record<string, unknown>) =>
+    call<{ elicitation: PendingElicitation }>("POST", `/api/mcp/elicitations/${enc(id)}/respond`, { action, content }),
+  rulesStatus: () => call<RulesSyncStatus>("GET", "/api/rules"),
+  syncRules: (source?: string, targets?: string[]) =>
+    call<{ written: string[]; status: RulesSyncStatus }>("POST", "/api/rules/sync", { source, targets }),
+  contextPack: () => call<{ content: string; bytes: number; estimated_tokens: number }>("GET", "/api/rules/context-pack"),
+  runOtel: (id: string) => call<Record<string, unknown>>("GET", `/api/runs/${enc(id)}/otel`),
+  prWatch: (id: string) => call<{ watch: PrWatchState }>("GET", `/api/runs/${enc(id)}/pr/watch`),
+  setPrWatch: (id: string, enabled: boolean, sync_now = false) =>
+    call<{ watch: PrWatchState }>("POST", `/api/runs/${enc(id)}/pr/watch`, { enabled, sync_now }),
   startMcpOAuth: (name: string) =>
     call<{ authorize_url: string; state: string; redirect_uri: string }>("POST", `/api/mcp/${enc(name)}/oauth/start`, {}),
   disconnectMcpOAuth: (name: string) =>

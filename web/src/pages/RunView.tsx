@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertCircle, ArrowDown, ArrowUp, Bookmark, Check, Code2, Crosshair, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
-import { api, type DiffStats, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
+import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
 import { takeAttachments } from "../App";
 import { setRunContext } from "../commands";
 import { CancelControl, type ActiveWorkerItem } from "../components/CancelControl";
@@ -26,6 +26,7 @@ import { Flow, FlowSkeleton, fileTarget } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
 import { LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
+import { ElicitationPanel } from "../run/McpAppFrame";
 import { MissionLens } from "../run/MissionLens";
 import { ReviewLens } from "../run/ReviewLens";
 import { RunMilestones } from "../run/RunMilestones";
@@ -318,6 +319,16 @@ export function RunView({ id }: { id: string }) {
     }
   });
   const [swarmBoard, setSwarmBoard] = useState<SwarmBoard | null>(null);
+  const [elicitations, setElicitations] = useState<PendingElicitation[]>([]);
+  const loadElicitations = useCallback(() => {
+    api
+      .mcpElicitations(id)
+      .then((res) => setElicitations(res.elicitations))
+      .catch(() => {});
+  }, [id]);
+  useEffect(() => {
+    loadElicitations();
+  }, [loadElicitations, detail?.phase]);
   const [pr, setPr] = useState<string | null>(null);
   useEffect(() => {
     setDesignCaptures([]);
@@ -1435,6 +1446,7 @@ export function RunView({ id }: { id: string }) {
             />
 
             <WebSources runId={id} entries={entries} research={detail.plan?.research} />
+            <ElicitationPanel elicitations={elicitations} onResolved={loadElicitations} />
 
             {detail.limit && detail.error && phase !== "done" && phase !== "failed" ? (
               <LimitNotice id={id} limit={detail.limit} message={detail.error} onDone={() => { void data.reload(); data.refollow(); }} />

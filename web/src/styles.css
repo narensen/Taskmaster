@@ -24950,3 +24950,83 @@ a,
   border-radius: var(--r-sm);
   background: var(--bg);
 }
+
+/* --- Pillar 1–3: MCP Registry, Presets, MCP Apps (ui://), Elicitation & Rules Sync --- */
+.mcp-pack-grid,
+.mcp-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+}
+
+.mcp-pack-card,
+.mcp-preset-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-2, transparent);
+}
+
+.chip-filter {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip-filter.on {
+  color: var(--ink);
+  border-color: var(--ink);
+}
+
+.mcp-probed-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mcp-app-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-2, rgba(255, 255, 255, 0.02));
+}
+
+.mcp-app-iframe {
+  width: 100%;
+  min-height: 240px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+}
+
+.elicit-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 8px 0 12px;
+}
+
+.elicit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--ink);
+  border-radius: 10px;
+}
+
+.context-pack-pre {
+  max-height: 360px;
+  overflow: auto;
+}

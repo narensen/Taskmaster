@@ -62,12 +62,16 @@ export default async function setup() {
     const fixtureProject = join(base, "fixture");
     execFileSync("sh", ["-c", `mkdir -p "${fixtureProject}" && cd "${fixtureProject}" && git init -q && git config user.email e2e@example.invalid && git config user.name e2e && echo '# shop' > README.md && git add . && git commit -qm init`]);
     // The scripted harnesses do not need a real CLI, but the providers API only offers
-    // what is installed. A stub Grok lets the shell e2e pick it on a bare runner.
+    // what is installed. Stub Grok and Codex CLIs let the shell and race e2e pick them on a bare runner.
     const bins = join(base, "bin");
     mkdirSync(bins, { recursive: true });
     const grok = join(bins, "grok");
     writeFileSync(grok, "#!/bin/sh\nif [ \"$1\" = models ]; then echo '* grok-4 (default)'; fi\nexit 0\n");
     chmodSync(grok, 0o755);
+    // The race spec needs a second installed provider to pick against Grok.
+    const codex = join(bins, "codex");
+    writeFileSync(codex, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.0.0'; fi\nexit 0\n");
+    chmodSync(codex, 0o755);
     const f = spawn(fixtureBin, [fixtureProject, "0", dist], {
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, FIXTURE_DELAY_MS: "5", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: `${bins}${delimiter}${process.env.PATH ?? ""}` },

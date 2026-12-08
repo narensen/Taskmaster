@@ -35,7 +35,8 @@ import { promptLink, readPromptLink } from "../promptLink";
 import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
-import { afterStart, problemWith, SEATS, seatChoice, toRequest, useChoice } from "../rolechoice";
+import { StarterRecipes, type StarterRecipe } from "../components/StarterRecipes";
+import { afterStart, problemWith, SEATS, seatChoice, suggestLineup, toRequest, useChoice } from "../rolechoice";
 import { prefs, setPrefs } from "../prefs";
 import { useProviders, useSettings } from "../query";
 import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
@@ -83,7 +84,7 @@ export function NewRun() {
   const [importingIssue, setImportingIssue] = useState(false);
   const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
   const fileInput = useRef<HTMLInputElement>(null);
-  const { choice, setSeat, missing, fresh } = useChoice(settings.data);
+  const { choice, setSeat, applyChoice, missing, fresh } = useChoice(settings.data);
   const composer = useRef<ComposerHandle>(null);
   const action = useAction();
   const [advanced, setAdvanced] = useState(false);
@@ -518,7 +519,67 @@ export function NewRun() {
           </div>
         </div>
         <Problem error={action.error} />
-        {noneInstalled(providers.data) && <ProviderSetup providers={list} checking={providers.isFetching} />}
+        {!noneInstalled(providers.data) && (missing.length > 0 || pages == null) && (
+          <p className="home-choose">
+            <button type="button" className="link" onClick={() => setAdvanced(true)}>
+              {missing.length ? "Choose providers" : "Choose pages at once"}
+            </button>
+            {list.some((pr) => pr.installed) && (
+              <>
+                {" · "}
+                <button
+                  type="button"
+                  className="link strong"
+                  data-testid="newrun-auto-pick"
+                  onClick={() => {
+                    const suggested = suggestLineup(list);
+                    if (!suggested) return;
+                    applyChoice({
+                      master: suggested.master.pick,
+                      mid: suggested.mid.pick,
+                      worker: suggested.worker.pick,
+                      reviewer: suggested.checker.pick,
+                      verifier: suggested.checker.pick,
+                    });
+                    if (pages == null) setPages(Math.min(2, max ?? 2));
+                    toast("Balanced lineup selected", "Ready to start run.", 2000);
+                  }}
+                >
+                  Auto-pick best lineup
+                </button>
+              </>
+            )}
+          </p>
+        )}
+        {!noneInstalled(providers.data) && (
+          <StarterRecipes
+            activeTemplate={template}
+            onPick={(recipe: StarterRecipe) => {
+              setTemplate((cur) => (cur === recipe.template ? "" : recipe.template));
+              if (recipe.mode) setRunMode(recipe.mode);
+              composer.current?.setText(recipe.prompt);
+              composer.current?.focus();
+            }}
+          />
+        )}
+        {noneInstalled(providers.data) && (
+          <ProviderSetup
+            providers={list}
+            checking={providers.isFetching}
+            onConfigured={(freshProviders) => {
+              const suggested = suggestLineup(freshProviders);
+              if (!suggested) return;
+              applyChoice({
+                master: suggested.master.pick,
+                mid: suggested.mid.pick,
+                worker: suggested.worker.pick,
+                reviewer: suggested.checker.pick,
+                verifier: suggested.checker.pick,
+              });
+              if (pages == null) setPages(Math.min(2, max ?? 2));
+            }}
+          />
+        )}
         {advanced && (
           <div
             className="roles-modal-backdrop"

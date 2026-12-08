@@ -1142,6 +1142,46 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
   );
 }
 
+function IntegrationsCard() {
+  const ghSnippet = `name: Taskmaster Review\non:\n  pull_request:\njobs:\n  review:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: tm-review --sarif --post-pr`;
+  return (
+    <Card
+      id="workflows"
+      icon={<Link2 size={15} aria-hidden />}
+      title="GitHub, Chat & Automation Bridges"
+      note="Trigger reviews on PRs, connect webhooks, or run tasks from Slack/Discord bots."
+    >
+      <div className="stack">
+        <div className="ops-row">
+          <div className="grow">
+            <strong>Headless PR Review Action</strong>
+            <p className="muted small">Drop into <code>.github/workflows/taskmaster-review.yml</code> for cross-model PR review.</p>
+          </div>
+          <CopyButton text={ghSnippet} what="GitHub Action workflow" testId="copy-gh-action" />
+        </div>
+        <div className="ops-row">
+          <div className="grow">
+            <strong>Webhook &amp; Chat Notifications</strong>
+            <p className="muted small">Send completion, approval, and failure alerts to Slack, Discord, or custom HTTPS webhooks.</p>
+          </div>
+          <a className="button small ghost" href="/settings?tab=alerts">
+            Configure webhooks
+          </a>
+        </div>
+        <div className="ops-row">
+          <div className="grow">
+            <strong>Chrome &amp; Computer Sessions</strong>
+            <p className="muted small">Reuse authenticated browser profiles or enable isolated Virtual Desktop mode in Settings.</p>
+          </div>
+          <a className="button small ghost" href="/computer">
+            Open Computer
+          </a>
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 export function Connect() {
   const view = useLoad(api.connect, []);
   const devices = useLoad(api.devices, [], 5000);
@@ -1171,6 +1211,7 @@ export function Connect() {
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
         <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
         <MachinesCard />
+        <IntegrationsCard />
       </div>
     </div>
   );

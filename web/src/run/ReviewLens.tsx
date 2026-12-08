@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Copy,
   Eye,
   FileDiff,
   GitFork,
@@ -17,6 +18,7 @@ import {
   Network,
   Pencil,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Save,
   Search,
@@ -97,6 +99,7 @@ export function ReviewLens({
   const [editLoading, setEditLoading] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
   const [stackPreview, setStackPreview] = useState<StackLayerPlan[] | null>(null);
+  const [deployOpen, setDeployOpen] = useState(false);
 
   // Inline comment composer anchored to a clicked diff line (O3 batched drafts)
   const [commentAt, setCommentAt] = useState<{ file: string; line: number } | null>(null);
@@ -491,6 +494,17 @@ export function ReviewLens({
               <Layers size={13} aria-hidden /> Stack PRs
             </button>
           )}
+          {detail.phase === "done" && (
+            <button
+              type="button"
+              className={`ghost small ${deployOpen ? "on" : ""}`}
+              data-testid="review-deploy-btn"
+              onClick={() => setDeployOpen((v) => !v)}
+              title="Deploy or publish this build"
+            >
+              <Rocket size={13} aria-hidden /> Deploy
+            </button>
+          )}
           {detail.phase === "done" && ghReady && detail.branch && !prUrl && (
             <button type="button" className="primary small" disabled={busyAction !== null} onClick={() => void draftPr()}>
               <GitPullRequest size={13} aria-hidden /> {busyAction === "pr" ? "Drafting…" : "Draft PR"}
@@ -575,6 +589,87 @@ export function ReviewLens({
             <X size={13} />
           </button>
         </div>
+      )}
+
+      {deployOpen && (
+        <section className="review-deploy-drawer" data-testid="review-deploy-drawer" aria-label="Deploy options">
+          <div className="row between gap">
+            <div className="row gap">
+              <Rocket size={14} aria-hidden />
+              <strong className="small">Ship this build</strong>
+              <span className="muted small">Copy a 1-command publish recipe or launch preview portal</span>
+            </div>
+            <button type="button" className="icon" aria-label="Close deploy options" onClick={() => setDeployOpen(false)}>
+              <X size={13} />
+            </button>
+          </div>
+          <div className="review-deploy-grid">
+            {[
+              { id: "vercel", label: "Vercel Production", cmd: "npx vercel --prod" },
+              { id: "cloudflare", label: "Cloudflare Pages", cmd: "npx wrangler pages deploy dist" },
+              { id: "netlify", label: "Netlify Drop / Prod", cmd: "npx netlify deploy --prod" },
+              { id: "selfhost", label: "Self-Host LAN / Tunnel", cmd: "taskmaster serve . --lan" },
+            ].map((target) => (
+              <div key={target.id} className="review-deploy-card">
+                <div className="row between gap">
+                  <span className="small strong">{target.label}</span>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(target.cmd).then(
+                        () => toast("Deploy command copied", target.cmd, 2400),
+                        () => toast("Could not copy command"),
+                      );
+                    }}
+                  >
+                    <Copy size={11} aria-hidden /> Copy
+                  </button>
+                </div>
+                <code className="mono small">{target.cmd}</code>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {!loading && files.length > 0 && (
+        <section className="review-confidence-card" data-testid="review-confidence-card" aria-label="Change confidence summary">
+          {(() => {
+            const passed = detail.pages.filter((pg) => pg.state === "passed").length;
+            const totalPages = detail.pages.length;
+            const taintCount = tour?.taint_findings.length ?? 0;
+            const supplyBlocked = tour ? !tour.supply_chain.allowed : false;
+            const highRisk = taintCount > 0 || supplyBlocked || detail.phase === "failed";
+            const verdict = highRisk
+              ? "Attention recommended"
+              : detail.phase === "done" && (totalPages === 0 || passed === totalPages)
+                ? "Verified & scoped"
+                : "In review";
+            const tone = highRisk ? "ask" : detail.phase === "done" ? "good" : "neutral";
+            return (
+              <div className="review-confidence-row">
+                <span className={`review-verdict-pill tone-${tone}`}>
+                  {highRisk ? <AlertTriangle size={12} aria-hidden /> : <CheckCircle2 size={12} aria-hidden />}
+                  {verdict}
+                </span>
+                <span className="small">
+                  <strong>{files.length}</strong> file{files.length === 1 ? "" : "s"} changed
+                  {totalStat ? (
+                    <>
+                      {" "}
+                      (<span className="diff-add">+{totalStat.added}</span>{" "}
+                      <span className="diff-del">-{totalStat.removed}</span>)
+                    </>
+                  ) : null}
+                  {totalPages > 0 ? ` · ${passed}/${totalPages} checks passed` : ""}
+                  {tour ? ` · ${tour.summary.total_impacted_files} impacted by .flow` : ""}
+                  {tour ? ` · ${taintCount === 0 && !supplyBlocked ? "security & supply-chain clean" : `${taintCount} taint / supply warning`}` : ""}
+                </span>
+              </div>
+            );
+          })()}
+        </section>
       )}
 
       {showBlastGraph && tour && (

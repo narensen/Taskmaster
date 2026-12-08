@@ -24465,3 +24465,488 @@ a,
 .shell.no-motion .tm-boot-sweep {
   animation: none !important;
 }
+
+/* Monochrome Slate dark surface preset (stays strictly monochrome per AGENTS.md) */
+.shell.theme-dark.surface-slate {
+  --bg: #111216;
+  --bg-side: #0d0e12;
+  --bg-elev: #17181d;
+  --bg-elev-2: #202129;
+  --bg-sunken: #0b0c0f;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.1);
+}
+
+/* Quick zero-CLI onboarding (OpenRouter key + Local Ollama / LM Studio) */
+.setup-quick-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-lg);
+  background: var(--bg-elev);
+}
+
+.setup-quick-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-quick-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.setup-quick-form input {
+  flex: 1 1 220px;
+  min-width: 180px;
+}
+
+.setup-local-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Starter Recipes strip below composer */
+.starter-recipes {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.starter-recipes-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.starter-recipes-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.starter-recipes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(156px, 1fr));
+  gap: 8px;
+}
+
+.recipe-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  text-align: left;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink);
+  transition: border-color var(--t-fast) var(--ease), background var(--t-fast) var(--ease);
+}
+
+.recipe-card:hover {
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+}
+
+.recipe-card.is-picked {
+  border-color: var(--ink-2);
+  background: var(--bg-active);
+}
+
+.recipe-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.recipe-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.recipe-card-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+/* Actionable empty springboard */
+.home-empty-springboard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--bg-elev);
+}
+
+.home-empty-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Compact segmented switches & sidebar workspace mode toggle */
+.seg-compact button {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.side-mode-row {
+  padding: 6px 12px 4px;
+}
+
+.side-mode-seg {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+/* Home 4-column Kanban Mission Board */
+.kanban-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.kanban-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--bg-elev);
+  min-height: 160px;
+}
+
+.kanban-col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.kanban-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.kanban-dot.tone-ask {
+  background: var(--ask);
+}
+
+.kanban-dot.tone-live {
+  background: var(--ink);
+}
+
+.kanban-dot.tone-ready {
+  background: var(--good);
+}
+
+.kanban-col-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  flex: 1;
+}
+
+.kanban-col-count {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.kanban-col-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kanban-empty {
+  padding: 12px 6px;
+  text-align: center;
+}
+
+.kanban-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+
+.kanban-card:hover {
+  border-color: var(--line-strong);
+}
+
+.kanban-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.kanban-card-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.kanban-state-ico.ask {
+  color: var(--ask);
+}
+
+.kanban-state-ico.good {
+  color: var(--good);
+}
+
+.kanban-card-prompt {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.kanban-card-meta {
+  font-size: 11px;
+  color: var(--muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.kanban-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.kanban-branch {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.kanban-card-acts {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* RunView Milestone Track & Checkpoints Drawer */
+.run-milestones-wrap {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.run-milestones {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+}
+
+.run-stage-track {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.run-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.run-stage-pill.is-done {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.run-stage-pill.is-active {
+  color: var(--ink);
+  border-color: var(--ink-2);
+  background: var(--bg-hover);
+}
+
+.run-stage-pill.is-fail {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.run-milestone-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.run-cp-drawer {
+  margin: 0 18px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.run-cp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.run-cp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.run-cp-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+}
+
+.run-cp-row:first-child {
+  border-top: 0;
+}
+
+/* Floating Lovable-style toolbar inside Live Preview stage */
+.lp-frame-stage {
+  position: relative;
+}
+
+.lp-float-toolbar {
+  position: sticky;
+  bottom: 10px;
+  width: fit-content;
+  margin: -42px auto 8px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+}
+
+.lp-float-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.lp-float-btn:hover,
+.lp-float-btn.on {
+  background: var(--bg-active);
+  color: var(--ink);
+}
+
+/* ReviewLens Confidence Summary & 1-Click Deploy Drawer */
+.review-confidence-card {
+  margin: 10px 0 4px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--bg-elev);
+}
+
+.review-confidence-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.review-verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.review-verdict-pill.tone-good {
+  color: var(--good);
+}
+
+.review-verdict-pill.tone-ask {
+  color: var(--ask);
+}
+
+.review-deploy-drawer {
+  margin: 10px 0 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--bg-elev);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.review-deploy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.review-deploy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--bg);
+}

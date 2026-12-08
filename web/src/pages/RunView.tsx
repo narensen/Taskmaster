@@ -28,6 +28,7 @@ import { LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
 import { MissionLens } from "../run/MissionLens";
 import { ReviewLens } from "../run/ReviewLens";
+import { RunMilestones } from "../run/RunMilestones";
 import { SwarmLens } from "../run/SwarmLens";
 import { TelemetryLens } from "../run/TelemetryLens";
 import { useRun, useSurfaces, useTurns } from "../run/model";
@@ -292,7 +293,13 @@ export function RunView({ id }: { id: string }) {
   const toolApprovals = useToolApprovals(id, detail?.pending_approvals, data.entries, () => void data.reload());
   const interactions = useRunInteractions(id, entries, !!detail?.active, () => void data.reload());
   const gh = useLoadGh();
-  const [lens, setLens] = useState<Lens>("stream");
+  const [lens, setLens] = useState<Lens>(() => {
+    const req = new URLSearchParams(window.location.search).get("lens");
+    if (req === "mission" || req === "stream" || req === "swarm" || req === "review" || req === "telemetry") {
+      return req;
+    }
+    return "stream";
+  });
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
   const [focus, setFocus] = useState<string | null>(null);
   const [blown, setBlown] = useState<Set<string>>(() => new Set());
@@ -348,6 +355,7 @@ export function RunView({ id }: { id: string }) {
   const [diffStats, setDiffStats] = useState<DiffStats | null>(null);
   // Defer mounting the side panel body until the stream has painted (P6).
   const [panelReady, setPanelReady] = useState(false);
+  const autoOpenedBuilderPreview = useRef<string | null>(null);
   useEffect(() => {
     setPanelReady(false);
     const go = () => setPanelReady(true);
@@ -358,6 +366,17 @@ export function RunView({ id }: { id: string }) {
     const t = globalThis.setTimeout(go, 40);
     return () => globalThis.clearTimeout(t);
   }, [id]);
+  useEffect(() => {
+    if ((p.workspaceMode ?? "studio") !== "focused") return;
+    if (autoOpenedBuilderPreview.current === id) return;
+    if (prefs().panelTab[id]) return;
+    const hasWebUi = Boolean(detail?.plan?.pages.some((pg) => pg.ui !== false && Boolean(pg.route)));
+    if (!hasWebUi) return;
+    autoOpenedBuilderPreview.current = id;
+    setTabState("preview");
+    setPanelReady(true);
+    if (!narrow) setPanelOpen(true);
+  }, [p.workspaceMode, id, detail?.plan, narrow, setPanelOpen]);
   const setTab = useCallback(
     (t: string) => {
       const next = panelTab(t);
@@ -1290,6 +1309,15 @@ export function RunView({ id }: { id: string }) {
           setPinned((prev) => (prev === nearBottom ? prev : nearBottom));
         }}
       >
+        {(lens === "stream" || lens === "mission") && (
+          <RunMilestones
+            id={id}
+            detail={detail}
+            onApprove={() => void approveNow()}
+            onOpenReview={() => setLens("review")}
+            onReload={() => void data.reload()}
+          />
+        )}
         {lens === "mission" && (
           <MissionLens
             id={id}

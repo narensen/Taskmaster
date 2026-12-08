@@ -28,7 +28,9 @@ import { RoleDeck } from "../components/RoleDeck";
 import { PagesPicker, resolvePages, type Pages } from "../components/PagesPicker";
 import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
-import { afterStart, problemWith, SEATS, seatChoice, toRequest, useChoice } from "../rolechoice";
+import { StarterRecipes, type StarterRecipe } from "../components/StarterRecipes";
+import { RunKanbanBoard } from "../components/RunKanbanBoard";
+import { afterStart, problemWith, SEATS, seatChoice, suggestLineup, toRequest, useChoice, type Choice } from "../rolechoice";
 import { prefetchRun, useProviders, useSettings } from "../query";
 import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
 import { runStarted } from "../notify";
@@ -389,7 +391,7 @@ export function Gallery() {
   const name = project ? project.split(/[/\\]/).filter(Boolean).pop() ?? project : null;
   const workspace = settings.data?.workspace?.replace(/[/\\]$/, "") ?? null;
   const access = approvalLabel(settings.data?.approvals?.mode);
-  const { choice, setSeat, missing, fresh } = useChoice(settings.data);
+  const { choice, setSeat, applyChoice, missing, fresh } = useChoice(settings.data);
   const [remember, setRemember] = useState(false);
   const [rolesOpen, setRolesOpen] = useState(false);
   const rolesPopRef = useRef<HTMLDivElement>(null);
@@ -443,7 +445,34 @@ export function Gallery() {
   const [issueUrl, setIssueUrl] = useState("");
   const [importingIssue, setImportingIssue] = useState(false);
   const [budgetCap, setBudgetCap] = useState("");
+  const [selectedTemplate, setSelectedTemplate] = useState("");
   const [autoApprove, setAutoApprove] = useState(false);
+
+  const autoFillDefaults = (list: typeof providerList) => {
+    const suggested = suggestLineup(list);
+    if (!suggested) return false;
+    const next: Choice = {
+      master: suggested.master.pick,
+      mid: suggested.mid.pick,
+      worker: suggested.worker.pick,
+      reviewer: suggested.checker.pick,
+      verifier: suggested.checker.pick,
+    };
+    applyChoice(next);
+    if (pages == null) setPages(Math.min(2, max ?? 2));
+    return true;
+  };
+
+  const applyRecipe = (recipe: StarterRecipe) => {
+    setMode("new");
+    setSelectedTemplate((cur) => (cur === recipe.template ? "" : recipe.template));
+    if (recipe.mode) setRunMode(recipe.mode);
+    composer.current?.setText(recipe.prompt);
+    composer.current?.focus();
+    if (missing.length > 0 || pages == null) {
+      autoFillDefaults(providerList);
+    }
+  };
   const doctor = useLoad(api.doctor, []);
   const doctorReport: DoctorReport | null = doctor.data ?? null;
   const doctorTone = useMemo(() => {
@@ -554,6 +583,7 @@ export function Gallery() {
             parallel,
             yes: runMode === "agent" ? true : autoApprove,
             max_cost_usd,
+            template: selectedTemplate || undefined,
             mode: runMode,
             permission_mode: permission ?? undefined,
             goal: goal?.condition,
@@ -571,6 +601,7 @@ export function Gallery() {
       if (!created) throw new Error(`Folders named ${base} already exist. Give the project a name.`);
       if (!created.id) throw new Error("The project was created, but the first run did not start.");
       setStagedFiles([]);
+      setSelectedTemplate("");
       void afterStart(choice, settings.data, true);
       runStarted(created.id);
       composer.current?.clear();
@@ -861,15 +892,44 @@ export function Gallery() {
               {missing.length ? "Choose providers" : "Choose pages at once"}
             </button>
             {runMode !== "agent" && missing.length > 0 && pages == null
-              ? " and how many pages to run at once."
+              ? " and how many pages to run at once"
               : missing.length > 0
-                ? " for each role, then you only do this once."
-                : "."}
+                ? " for each role, then you only do this once"
+                : ""}
+            {providerList.some((pr) => pr.installed) && (
+              <>
+                {" · "}
+                <button
+                  type="button"
+                  className="link strong"
+                  data-testid="home-auto-pick"
+                  onClick={() => {
+                    if (autoFillDefaults(providerList)) {
+                      toast("Balanced lineup selected", "Every role is set and ready to run.", 2200);
+                    }
+                  }}
+                >
+                  Auto-pick best lineup
+                </button>
+              </>
+            )}
+            .
           </p>
+        )}
+        {mode === "new" && !firstRun && (
+          <StarterRecipes activeTemplate={selectedTemplate} onPick={applyRecipe} />
         )}
       </div>
       <div className="home-below">
-        {firstRun && <ProviderSetup providers={providerList} checking={providers.isFetching} />}
+        {firstRun && (
+          <ProviderSetup
+            providers={providerList}
+            checking={providers.isFetching}
+            onConfigured={(freshProviders) => {
+              autoFillDefaults(freshProviders);
+            }}
+          />
+        )}
         <div className="roles-pop-anchor">
           {rolesOpen && (
             <div ref={rolesPopRef} className="home-roles ask-advanced roles-popup" role="dialog" aria-label="Roles and pages">
@@ -958,8 +1018,28 @@ export function Gallery() {
       )}
       {!settings.data && runs.length === 0 && <Loading rows={2} tall label="Loading the gallery" />}
       {settings.data && list.length === 0 && (
-        <section className="home-empty" aria-label="No runs yet">
-          <p>{name ? <>No runs in {name} yet. <Link to="/runs/new">Start one inside it</Link>, or describe a new project above.</> : "No projects yet. Describe one above and Taskmaster builds it."}</p>
+        <section className="home-empty home-empty-springboard" aria-label="No runs yet">
+          <p>
+            {name ? (
+              <>
+                No runs in <strong>{name}</strong> yet. <Link to="/runs/new">Start one inside it</Link>, pick a recipe above, or describe a new project.
+              </>
+            ) : (
+              "No projects yet. Pick a recipe above or describe what you want to build."
+            )}
+          </p>
+          <div className="home-empty-actions">
+            {name && (
+              <Link to="/runs/new" className="button small">
+                Start run in {name}
+              </Link>
+            )}
+            {mode !== "clone" && (
+              <button type="button" className="ghost small" onClick={() => setMode("clone")}>
+                Import from Git
+              </button>
+            )}
+          </div>
         </section>
       )}
       {list.length > 0 && (
@@ -967,33 +1047,63 @@ export function Gallery() {
           <div className="home-recent-head">
             <h2>Recent runs{name ? <> in <span className="mono">{name}</span></> : null}</h2>
             <div className="home-recent-actions">
-              <button type="button" className="icon" aria-label="Previous runs" onClick={() => scrollStrip(strip.current, -1)}>
-                <ArrowLeft size={16} />
-              </button>
-              <button type="button" className="icon" aria-label="Next runs" onClick={() => scrollStrip(strip.current, 1)}>
-                <ArrowRight size={16} />
-              </button>
+              <div className="seg seg-compact" role="tablist" aria-label="Runs layout" data-testid="home-view-toggle">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={p.homeView !== "board"}
+                  className={p.homeView !== "board" ? "on" : ""}
+                  onClick={() => setPrefs({ homeView: "strip" })}
+                  data-testid="home-view-strip"
+                >
+                  Strip
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={p.homeView === "board"}
+                  className={p.homeView === "board" ? "on" : ""}
+                  onClick={() => setPrefs({ homeView: "board" })}
+                  data-testid="home-view-board"
+                >
+                  Board
+                </button>
+              </div>
+              {p.homeView !== "board" && (
+                <>
+                  <button type="button" className="icon" aria-label="Previous runs" onClick={() => scrollStrip(strip.current, -1)}>
+                    <ArrowLeft size={16} />
+                  </button>
+                  <button type="button" className="icon" aria-label="Next runs" onClick={() => scrollStrip(strip.current, 1)}>
+                    <ArrowRight size={16} />
+                  </button>
+                </>
+              )}
               <button ref={showAllBtn} type="button" className="ghost small" data-testid="show-all" onClick={() => setAllOpen(true)}>
                 Show all
                 <ChevronRight size={14} aria-hidden />
               </button>
             </div>
           </div>
-          <div
-            ref={strip}
-            className="home-strip"
-            data-testid="run-strip"
-            tabIndex={0}
-            aria-label="Recently used runs"
-            onKeyDown={onStripKey}
-          >
-            {list.map(({ run, group }, i) => (
-              <RunCard key={run.id} run={run} group={group} index={i} folder={name} />
-            ))}
-            {daemons.map((d, i) => (
-              <DaemonCard key={d.url} {...d} index={list.length + i} />
-            ))}
-          </div>
+          {p.homeView === "board" ? (
+            <RunKanbanBoard list={list} folder={name} />
+          ) : (
+            <div
+              ref={strip}
+              className="home-strip"
+              data-testid="run-strip"
+              tabIndex={0}
+              aria-label="Recently used runs"
+              onKeyDown={onStripKey}
+            >
+              {list.map(({ run, group }, i) => (
+                <RunCard key={run.id} run={run} group={group} index={i} folder={name} />
+              ))}
+              {daemons.map((d, i) => (
+                <DaemonCard key={d.url} {...d} index={list.length + i} />
+              ))}
+            </div>
+          )}
         </section>
       )}
 

@@ -331,8 +331,24 @@ function ProviderCard({
   const [confirming, setConfirming] = useState(false);
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [endpointOpen, setEndpointOpen] = useState(false);
+  const [endpointDraft, setEndpointDraft] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const isApiKeyProvider = id === "openrouter";
+  const saveEndpoint = async (baseUrl: string) => {
+    setSavingKey(true);
+    try {
+      const res = await api.setProviderEndpoint(id, { base_url: baseUrl.trim() });
+      setEndpointOpen(false);
+      setEndpointDraft("");
+      toast(`${name}: endpoint set to ${res.base_url}`);
+      onChanged();
+    } catch (err) {
+      toast("Could not save endpoint", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingKey(false);
+    }
+  };
   const saveKey = async (value: string) => {
     setSavingKey(true);
     try {
@@ -382,6 +398,14 @@ function ProviderCard({
                 onClick={() => setApiKeyOpen((v) => !v)}
               >
                 {status?.signed_in ? "Update API key" : "Set API key"}
+              </button>
+              <button
+                className="ghost small"
+                disabled={savingKey}
+                onClick={() => setEndpointOpen((v) => !v)}
+                title="Use OpenRouter Cloud, local Ollama, LM Studio, or another OpenAI-compatible URL"
+              >
+                Endpoint
               </button>
               {status?.signed_in && (
                 <button className="ghost small" disabled={savingKey} onClick={() => void saveKey("")}>
@@ -437,6 +461,33 @@ function ProviderCard({
           </button>
           <button type="button" className="small ghost" onClick={() => (setApiKeyOpen(false), setApiKeyDraft(""))}>
             Cancel
+          </button>
+        </form>
+      )}
+      {isApiKeyProvider && endpointOpen && (
+        <form
+          className="confirm-line small"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveEndpoint(endpointDraft);
+          }}
+        >
+          <input
+            type="url"
+            className="grow"
+            placeholder="https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1"
+            value={endpointDraft}
+            onChange={(e) => setEndpointDraft(e.target.value)}
+            aria-label="OpenAI-compatible base URL"
+          />
+          <button type="button" className="small ghost" disabled={savingKey} onClick={() => void saveEndpoint("http://127.0.0.1:11434/v1")}>
+            Ollama
+          </button>
+          <button type="button" className="small ghost" disabled={savingKey} onClick={() => void saveEndpoint("")}>
+            OpenRouter Cloud
+          </button>
+          <button type="submit" className="small primary" disabled={savingKey}>
+            Save URL
           </button>
         </form>
       )}

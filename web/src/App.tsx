@@ -1551,7 +1551,7 @@ export function App() {
     <TipProvider>
       <StudioContext.Provider value={studioState}>
         <RunsContext.Provider value={runsState}>
-          <div className={`shell theme-${p.theme} density-${p.density} ${motionOn ? "" : "no-motion"} ${term ? "term-open" : ""} ${isDesktop() && isMac ? "desktop-mac" : ""}`}>
+          <div className={`shell theme-${p.theme} surface-${p.surfaceTone ?? "obsidian"} mode-${p.workspaceMode ?? "studio"} density-${p.density} ${motionOn ? "" : "no-motion"} ${term ? "term-open" : ""} ${isDesktop() && isMac ? "desktop-mac" : ""}`}>
             <TitleBar
               crumbs={crumbs}
               onPalette={() => setPalette({ open: true, mode: "all" })}
@@ -1606,23 +1606,53 @@ export function App() {
                   path={path}
                   onPick={closeDrawer}
                 />
-                <SidebarGroup
-                  label="Knowledge"
-                  items={KNOWLEDGE_NAV}
-                  open={knowledgeOpen}
-                  onToggle={() => setKnowledgeOpen((v) => !v)}
-                  path={path}
-                  onPick={closeDrawer}
-                />
+                {(p.workspaceMode ?? "studio") !== "focused" && (
+                  <SidebarGroup
+                    label="Knowledge"
+                    items={KNOWLEDGE_NAV}
+                    open={knowledgeOpen}
+                    onToggle={() => setKnowledgeOpen((v) => !v)}
+                    path={path}
+                    onPick={closeDrawer}
+                  />
+                )}
                 <SidebarGroup
                   label="System"
-                  items={SYSTEM_NAV}
+                  items={
+                    (p.workspaceMode ?? "studio") === "focused"
+                      ? SYSTEM_NAV.filter((item) => item.to !== "/connect")
+                      : SYSTEM_NAV
+                  }
                   open={systemOpen}
                   onToggle={() => setSystemOpen((v) => !v)}
                   path={path}
                   onPick={closeDrawer}
                 />
               </nav>
+              <div className="side-mode-row">
+                <div className="seg seg-compact side-mode-seg" role="tablist" aria-label="Workspace mode" data-testid="workspace-mode-toggle">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={(p.workspaceMode ?? "studio") === "studio"}
+                    className={(p.workspaceMode ?? "studio") === "studio" ? "on" : ""}
+                    onClick={() => setPrefs({ workspaceMode: "studio" })}
+                    title="Full Studio view with Knowledge, Swarm & Telemetry"
+                  >
+                    Studio
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={(p.workspaceMode ?? "studio") === "focused"}
+                    className={(p.workspaceMode ?? "studio") === "focused" ? "on" : ""}
+                    onClick={() => setPrefs({ workspaceMode: "focused" })}
+                    title="Streamlined Builder mode with preview-first focus"
+                  >
+                    Focused
+                  </button>
+                </div>
+              </div>
               <RunList runs={runs.data} path={path} onPick={closeDrawer} />
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>

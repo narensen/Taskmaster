@@ -262,3 +262,93 @@ test("Lazy route transition shows styled route loader while chunk loads", async 
   releaseSettings();
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
 });
+
+test("Zero-CLI quick onboarding connects local endpoint and starter recipes pre-fill Home composer", async ({ open, page }) => {
+  const emptyProviders = [
+    { id: "claude", name: "Claude Code", installed: false, install: "curl claude", login: "claude login", models: [], error: null },
+    { id: "codex", name: "Codex", installed: false, install: "curl codex", login: "codex login", models: [], error: null },
+    { id: "grok", name: "Grok Build", installed: false, install: "curl grok", login: "grok login", models: [], error: null },
+    { id: "agy", name: "Antigravity", installed: false, install: "curl agy", login: "agy", models: [], error: null },
+    { id: "opencode", name: "OpenCode", installed: false, install: "curl opencode", login: "opencode login", models: [], error: null },
+    { id: "openrouter", name: "OpenRouter", installed: false, install: "echo openrouter", login: "openrouter key", models: [], error: null },
+  ];
+  const configuredProviders = emptyProviders.map((p) =>
+    p.id === "openrouter"
+      ? { ...p, installed: true, models: [{ id: "qwen2.5-coder", name: "qwen2.5-coder", default: true }] }
+      : p,
+  );
+  let connectedLocal = false;
+
+  await page.route("**/api/setup/local-llms", (route) =>
+    route.fulfill({
+      json: {
+        active_base_url: "https://openrouter.ai/api/v1",
+        endpoints: [{ id: "ollama", name: "Ollama (Local)", base_url: "http://127.0.0.1:11434/v1" }],
+      },
+    }),
+  );
+  await page.route("**/api/setup/providers/openrouter/endpoint", (route) => {
+    connectedLocal = true;
+    return route.fulfill({ json: { ok: true, base_url: "http://127.0.0.1:11434/v1", configured: true } });
+  });
+  await page.route("**/api/providers*", (route) =>
+    route.fulfill({ json: { providers: connectedLocal ? configuredProviders : emptyProviders } }),
+  );
+
+  await open("/");
+  await expect(page.getByTestId("quick-key-setup")).toBeVisible();
+  await page.getByTestId("connect-local-ollama").click();
+  await expect(page.getByTestId("starter-recipes")).toBeVisible();
+
+  await page.getByTestId("recipe-react-spa").click();
+  await expect(page.locator(".home-composer .composer-input")).toContainText("React + TypeScript dashboard");
+});
+
+test("Home Strip/Kanban Board toggle, Workspace Focused mode, Surface Tone, and RunView milestones/confidence/deploy work", async ({
+  openFixture,
+  page,
+  daemon,
+}) => {
+  test.setTimeout(90_000);
+  const f = daemon.fixture!;
+  const headers = { "content-type": "application/json", authorization: `Bearer ${f.token}` };
+  await fetch(`${f.url}/api/runs`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ id: "ux-kanban-run", prompt: "Plan this small product quickly. A tiny shop.", yes: true, roles: { master: "grok", mid: "grok", worker: "grok", reviewer: "grok", verifier: "grok" } }),
+  });
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const r = (await (await fetch(`${f.url}/api/runs/ux-kanban-run`, { headers })).json()) as { active: boolean };
+    if (!r.active) break;
+    await new Promise((res) => setTimeout(res, 100));
+  }
+
+  await openFixture("/");
+  await page.getByTestId("home-view-board").click();
+  await expect(page.getByTestId("run-kanban-board")).toBeVisible();
+  await expect(page.getByTestId("kanban-card-ux-kanban-run")).toBeVisible();
+  await page.getByTestId("home-view-strip").click();
+
+  // Workspace Focused mode hides Knowledge group while Studio restores it.
+  await page.getByTestId("workspace-mode-toggle").getByRole("tab", { name: "Focused" }).click();
+  await expect(page.locator("aside.side")).not.toContainText("Knowledge");
+  await page.getByTestId("workspace-mode-toggle").getByRole("tab", { name: "Studio" }).click();
+  await expect(page.locator("aside.side")).toContainText("Knowledge");
+
+  // Settings Soft Slate monochrome surface tone
+  await openFixture("/settings?tab=appearance");
+  await page.getByTestId("surface-tone-picker").getByRole("radio", { name: /Soft Slate/ }).click();
+  await expect(page.locator(".shell")).toHaveClass(/surface-slate/);
+  await page.getByTestId("surface-tone-picker").getByRole("radio", { name: /Obsidian/ }).click();
+
+  // RunView milestones, checkpoints drawer, confidence review card & deploy options
+  await openFixture("/runs/ux-kanban-run");
+  await expect(page.getByTestId("run-milestones")).toBeVisible();
+  await page.getByTestId("run-checkpoints-btn").click();
+  await expect(page.getByTestId("run-checkpoints-drawer")).toBeVisible();
+  await page.getByTestId("milestone-review-btn").click();
+  await expect(page.getByTestId("review-confidence-card")).toBeVisible();
+  await page.getByTestId("review-deploy-btn").click();
+  await expect(page.getByTestId("review-deploy-drawer")).toBeVisible();
+});

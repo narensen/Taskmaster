@@ -7,6 +7,9 @@ import type { RoleName } from "./api";
 
 export type Density = "comfortable" | "compact";
 export type ThemeName = "dark" | "light";
+export type SurfaceTone = "obsidian" | "slate";
+export type WorkspaceModePref = "studio" | "focused";
+export type HomeViewPref = "strip" | "board";
 export type DiffStylePref = "unified" | "split";
 export type FontScalePref = 13 | 14 | 15 | 16;
 
@@ -72,6 +75,12 @@ export interface Prefs {
   fontScale: FontScalePref;
   /** Show Personal Assistant, Bots, Routines, and Floating Orb controls in the shell. */
   showBots: boolean;
+  /** Dark surface tone: pure monochrome obsidian (#070709) or softer charcoal slate (#111216). */
+  surfaceTone: SurfaceTone;
+  /** Workspace complexity preset: full Studio vs streamlined Builder/Focused view. */
+  workspaceMode: WorkspaceModePref;
+  /** Gallery run layout: scrollable horizontal strip or 4-column Kanban mission board. */
+  homeView: HomeViewPref;
 }
 
 const KEY = "taskmaster.prefs";
@@ -105,6 +114,9 @@ const DEFAULTS: Prefs = {
   diffStyle: "unified",
   fontScale: 14,
   showBots: true,
+  surfaceTone: "obsidian",
+  workspaceMode: "studio",
+  homeView: "strip",
 };
 
 /** Stable key representing a run's latest finished state, or null while still running/idle (H1). */

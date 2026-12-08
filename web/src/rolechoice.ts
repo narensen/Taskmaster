@@ -221,7 +221,11 @@ export function useChoice(settings: DaemonSettings | null | undefined) {
       return next;
     });
   }, []);
+  const applyChoice = useCallback((next: Choice) => {
+    setTouched(true);
+    setChoice(next);
+  }, []);
   const missing = useMemo(() => missingSeats(choice), [choice]);
   const fresh = ALL_ROLES.every((r) => !settings?.roles?.[r]) && !Object.keys(prefs().lastRoles[settings?.project ?? ""] ?? {}).length;
-  return { choice, setSeat, missing, fresh, touched };
+  return { choice, setSeat, applyChoice, missing, fresh, touched };
 }

@@ -922,11 +922,49 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Theme" note="Dark is the default. Dark uses ink and graphite only — no colour except status. Light keeps verdigris.">
+      <Section title="Theme" note="Dark is the default. Dark stays strictly monochrome; Light uses warm editorial paper.">
         <div className="seg" role="radiogroup" aria-label="Theme">
           {(["dark", "light"] as const).map((t) => (
             <button key={t} role="radio" aria-checked={p.theme === t} className={p.theme === t ? "on" : ""} onClick={() => setPrefs({ theme: t })}>
               {t}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section title="Dark surface tone" note="Pure obsidian black or softer charcoal slate (both monochrome).">
+        <div className="seg" role="radiogroup" aria-label="Dark surface tone" data-testid="surface-tone-picker">
+          {([
+            ["obsidian", "Obsidian (#070709)"],
+            ["slate", "Soft Slate (#111216)"],
+          ] as const).map(([tone, label]) => (
+            <button
+              key={tone}
+              role="radio"
+              aria-checked={(p.surfaceTone ?? "obsidian") === tone}
+              className={(p.surfaceTone ?? "obsidian") === tone ? "on" : ""}
+              onClick={() => setPrefs({ surfaceTone: tone })}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </Section>
+
+      <Section title="Workspace complexity" note="Focused hides advanced internals and emphasizes live preview; Studio shows everything.">
+        <div className="seg" role="radiogroup" aria-label="Workspace complexity" data-testid="workspace-mode-picker">
+          {([
+            ["studio", "Studio (Full)"],
+            ["focused", "Focused (Builder)"],
+          ] as const).map(([wm, label]) => (
+            <button
+              key={wm}
+              role="radio"
+              aria-checked={(p.workspaceMode ?? "studio") === wm}
+              className={(p.workspaceMode ?? "studio") === wm ? "on" : ""}
+              onClick={() => setPrefs({ workspaceMode: wm })}
+            >
+              {label}
             </button>
           ))}
         </div>

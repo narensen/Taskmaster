@@ -1964,8 +1964,19 @@ export const api = {
   refreshProviderUsage: () =>
     call<ProviderUsageSnapshot>("POST", "/api/providers/usage/refresh", {}),
   setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup"),
+  localLlms: () =>
+    call<{ active_base_url: string; endpoints: { id: string; name: string; base_url: string }[] }>(
+      "GET",
+      "/api/setup/local-llms",
+    ),
   setProviderKey: (id: string, api_key: string) =>
     call<{ ok: boolean; configured: boolean }>("POST", `/api/setup/providers/${enc(id)}/key`, { api_key }),
+  setProviderEndpoint: (id: string, body: { base_url: string; api_key?: string }) =>
+    call<{ ok: boolean; base_url: string; configured: boolean }>(
+      "POST",
+      `/api/setup/providers/${enc(id)}/endpoint`,
+      body,
+    ),
   checkUpdate: (params?: { repo?: string; prerelease?: boolean }) => {
     const q = new URLSearchParams();
     if (params?.repo?.trim()) q.set("repo", params.repo.trim());

@@ -535,6 +535,37 @@ export function LivePreview({
               if (designMode) attachDesignListeners();
             }}
           />
+          <div className="lp-float-toolbar" data-testid="live-preview-toolbar" role="toolbar" aria-label="Visual editor actions">
+            <button
+              type="button"
+              className={`lp-float-btn ${designMode ? "on" : ""}`}
+              onClick={toggleDesignMode}
+              disabled={capturing}
+              aria-pressed={designMode}
+            >
+              <Crosshair size={12} aria-hidden />
+              <span>{designMode ? "Click element…" : "Edit Element"}</span>
+            </button>
+            <button
+              type="button"
+              className="lp-float-btn"
+              onClick={() => setViewport((v) => (v === "desktop" ? "mobile" : "desktop"))}
+              title="Toggle Desktop / Mobile viewport"
+            >
+              {viewport === "desktop" ? <Smartphone size={12} aria-hidden /> : <Monitor size={12} aria-hidden />}
+              <span>{viewport === "desktop" ? "Mobile" : "Desktop"}</span>
+            </button>
+            <button type="button" className="lp-float-btn" onClick={() => setReloadNonce((n) => n + 1)} title="Refresh preview">
+              <RotateCw size={12} aria-hidden />
+              <span>Reload</span>
+            </button>
+            {openUrl && (
+              <a className="lp-float-btn" href={openUrl} target="_blank" rel="noreferrer noopener">
+                <Out size={12} aria-hidden />
+                <span>Open</span>
+              </a>
+            )}
+          </div>
         </div>
       )}
     </section>

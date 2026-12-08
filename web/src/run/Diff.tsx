@@ -108,10 +108,12 @@ export function DiffTab({
   run,
   detail,
   request,
+  visible = true,
 }: {
   run: string;
   detail: RunDetail | null;
   request: { scope: Scope; page?: string; attempt?: number; n: number } | null;
+  visible?: boolean;
 }) {
   const pages = detail?.plan?.pages ?? [];
   const [scope, setScope] = useState<Scope>(request?.scope ?? "run");
@@ -146,11 +148,12 @@ export function DiffTab({
   }, [pages, page]);
 
   useEffect(() => {
-    if (!page) return;
+    if (!visible || !page) return;
     api.attempts(run, page).then(setAttempts).catch(() => setAttempts([]));
-  }, [run, page]);
+  }, [visible, run, page]);
 
   useEffect(() => {
+    if (!visible) return;
     setError(null);
     if (scope === "attempt") {
       const a = attempts[attempt];
@@ -166,7 +169,7 @@ export function DiffTab({
         setText("");
         setError(err instanceof Error ? err.message : String(err));
       });
-  }, [run, scope, page, attempt, attempts, detail?.phase]);
+  }, [visible, run, scope, page, attempt, attempts, detail?.phase]);
 
   const files = useMemo(() => parseDiff(text), [text]);
   const totalLines = useMemo(() => files.reduce((n, f) => n + f.lines.length, 0), [files]);

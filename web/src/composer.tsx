@@ -5,7 +5,7 @@
 
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from "react";
 import { navigate } from "./router";
-import { api, type Skill } from "./api";
+import { api, type ProjectEntry, type Skill } from "./api";
 import { commands, type Command } from "./commands";
 import { MOD } from "./desktop";
 import { emit, toast, useOn, type Chip } from "./overlay";
@@ -55,6 +55,7 @@ export function messageText(message: Message): string {
 let fileCache: Promise<string[]> | null = null;
 let keyCache: Promise<string[]> | null = null;
 let skillCache: Promise<Skill[]> | null = null;
+let projectCache: Promise<ProjectEntry[]> | null = null;
 
 function files() {
   return (fileCache ??= api.files().catch(() => ((fileCache = null), [])));
@@ -64,6 +65,12 @@ function keys() {
     .dictionary("")
     .then((e) => e.map((x) => x.key))
     .catch(() => ((keyCache = null), [])));
+}
+function siblingProjects() {
+  return (projectCache ??= api
+    .projects()
+    .then((r) => r.projects.filter((p) => !p.current))
+    .catch(() => ((projectCache = null), [])));
 }
 export function skills() {
   return (skillCache ??= api.skills().catch(() => ((skillCache = null), [])));
@@ -197,7 +204,17 @@ function takeStash(): Stash | null {
   return stash;
 }
 
-export function readFile(file: File): Promise<Chip> {
+const MAX_INLINE_ATTACH_BYTES = 2 * 1024 * 1024;
+
+export function readFile(file: File): Promise<Chip | null> {
+  const localPath = (file as File & { path?: string }).path;
+  if (file.size > MAX_INLINE_ATTACH_BYTES) {
+    if (localPath) {
+      return Promise.resolve({ kind: "file", label: `@${file.name}`, value: localPath });
+    }
+    toast(`“${file.name}” exceeds the 2 MB attachment limit`, "Reference its workspace path with @ instead.");
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     const reader = new FileReader();
     if (file.type.startsWith("image/")) {
@@ -290,8 +307,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     read,
     attach: (chips) => setAttachments((a) => [...a, ...chips]),
     addFiles: async (files) => {
-      const chips = await Promise.all([...files].map(readFile));
-      setAttachments((a) => [...a, ...chips]);
+      const results = await Promise.all([...files].map(readFile));
+      const pathChips = results.filter((c): c is Chip => !!c && c.kind === "file");
+      const attChips = results.filter((c): c is Chip => !!c && c.kind === "attachment");
+      for (const c of pathChips) insert(c);
+      if (attChips.length) setAttachments((a) => [...a, ...attChips]);
     },
     setText: (text) => {
       if (!ref.current) return;
@@ -347,7 +367,15 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           if (page.toLowerCase().includes(q))
             list.push({ id: `p:${page}`, label: page, group: "Page", pick: () => insert({ kind: "page", label: `@${page}`, value: page }, len) });
         }
-        const [fs, ks] = await Promise.all([files(), keys()]);
+        const [fs, ks, projs] = await Promise.all([files(), keys(), siblingProjects()]);
+        for (const pr of projs.filter((p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)).slice(0, 5)) {
+          list.push({
+            id: `proj:${pr.path}`,
+            label: `${pr.name} (${pr.path})`,
+            group: "Project",
+            pick: () => insert({ kind: "file", label: `@${pr.name}`, value: pr.path }, len),
+          });
+        }
         for (const f of fs.filter((f) => f.toLowerCase().includes(q)).slice(0, 8)) {
           list.push({
             id: `f:${f}`,
@@ -578,8 +606,11 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   };
 
   const attach = async (list: FileList | File[]) => {
-    const read = await Promise.all([...list].map(readFile));
-    setAttachments((a) => [...a, ...read]);
+    const results = await Promise.all([...list].map(readFile));
+    const pathChips = results.filter((c): c is Chip => !!c && c.kind === "file");
+    const attChips = results.filter((c): c is Chip => !!c && c.kind === "attachment");
+    for (const c of pathChips) insert(c);
+    if (attChips.length) setAttachments((a) => [...a, ...attChips]);
   };
 
   const onPaste = (e: React.ClipboardEvent) => {

@@ -7,6 +7,7 @@ import { toast } from "../overlay";
 import type { RoleDefault } from "../prefs";
 import { useProviders, useSettings } from "../query";
 import { rememberChoice, savedChoice } from "../rolechoice";
+import { Link } from "../router";
 
 const ROLES: Record<string, RoleName> = {
   master: "master",
@@ -59,6 +60,11 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
         </p>
       )}
       <div className="limit-actions">
+        {/not installed|not set up|sign in|logged in|unauthorized|authentication/i.test(message) && (
+          <Link to="/providers" className="button small">
+            Set up / Sign in
+          </Link>
+        )}
         <button type="button" className="small" onClick={() => setSwitching((open) => !open)}>
           Switch provider for this role
         </button>

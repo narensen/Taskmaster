@@ -810,7 +810,9 @@ export function RunView({ id }: { id: string }) {
       if (!box) return;
       const to = box.dataset.agentText || "master";
       const rect = sel.getRangeAt(0).getBoundingClientRect();
-      setCite({ x: rect.left + rect.width / 2, y: rect.top, text, to: to === "you" ? "master" : to });
+      const boxRect = box.getBoundingClientRect();
+      const anchorX = Math.max(8, Math.min(boxRect.left, window.innerWidth - 320));
+      setCite({ x: anchorX, y: rect.top, text, to: to === "you" ? "master" : to });
       setCiteNote("");
     };
     document.addEventListener("mouseup", onUp);
@@ -978,8 +980,8 @@ export function RunView({ id }: { id: string }) {
         ))}
       </div>
       <div className="panel-body">
-        {panelReady && tab === "files" && <FilesPanel run={id} open={fileOpen} layout="vertical" />}
-        {panelReady && tab === "diff" && <DiffTab run={id} detail={detail} request={diffRequest} />}
+        {panelReady && tab === "files" && <FilesPanel run={id} open={fileOpen} layout="vertical" visible={sideVisible} />}
+        {panelReady && tab === "diff" && <DiffTab run={id} detail={detail} request={diffRequest} visible={sideVisible} />}
         {panelReady && tab === "preview" && (
           <div className="preview-stack">
             <LivePreview
@@ -1756,7 +1758,7 @@ export function RunView({ id }: { id: string }) {
         </Group>
       )}
       {cite && (
-        <div className="cite-pop" style={{ left: Math.max(8, cite.x - 120), top: Math.max(8, cite.y - 76) }} onMouseUp={(e) => e.stopPropagation()}>
+        <div className="cite-pop" style={{ left: cite.x, top: Math.max(8, cite.y - 76) }} onMouseUp={(e) => e.stopPropagation()} data-testid="cite-pop">
           <input placeholder="Optional comment" value={citeNote} onChange={(e) => setCiteNote(e.target.value)} />
           <div className="row gap">
             <button
@@ -1776,7 +1778,20 @@ export function RunView({ id }: { id: string }) {
             >
               Cite
             </button>
-            <button type="button" className="ghost small" onClick={() => setCite(null)}>
+            <button
+              type="button"
+              className="small"
+              title="Open a separate run with this passage quoted (keeps your current draft intact)"
+              onClick={() => {
+                const quote = `> ${cite.text.split("\n").join("\n> ")}\n${citeNote ? `\n${citeNote}\n` : ""}`;
+                setCite(null);
+                window.getSelection()?.removeAllRanges();
+                navigate(`/runs/new?prompt=${encodeURIComponent(quote)}&mode=agent`);
+              }}
+            >
+              Ask in new run
+            </button>
+            <button type="button" className="ghost small" aria-label="Dismiss cite" onClick={() => setCite(null)}>
               ×
             </button>
           </div>
@@ -1860,6 +1875,7 @@ function markWords(root: HTMLElement | null, q: string): boolean {
     }
   }
   if (!ranges.length) return false;
+  document.documentElement.setAttribute("data-run-find-highlights", "1");
   const registry = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
   const HighlightCtor = (window as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight;
   if (registry && HighlightCtor) registry.set("run-hit", new HighlightCtor(...ranges));
@@ -1868,5 +1884,6 @@ function markWords(root: HTMLElement | null, q: string): boolean {
 }
 
 function clearMarks() {
+  document.documentElement.removeAttribute("data-run-find-highlights");
   (CSS as unknown as { highlights?: Map<string, unknown> }).highlights?.delete("run-hit");
 }

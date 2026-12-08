@@ -2,12 +2,13 @@
 // a line (⌘G), search every file (⌘⇧F), and for a run, show the run's change to the open
 // file as a diff (D). Open tabs, the active one and the split are remembered.
 
-import { ChevronDown, ChevronUp, FileDiff as DiffIcon, ExternalLink, Search, X } from "lucide-react";
+import { ChevronDown, ChevronUp, FileDiff as DiffIcon, ExternalLink, Paperclip, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { api, type GrepHit } from "../api";
 import { typing } from "../keys";
 import { MOD } from "../desktop";
+import { emit, toast } from "../overlay";
 import { openPathMenu } from "../paths";
 import { setPrefs, prefs, usePrefs } from "../prefs";
 import { useFile, useProjectFiles, useRunDiff, useSettings, prefetchFile } from "../query";
@@ -39,12 +40,12 @@ function relative(path: string, project: string): string {
   return path.replace(/^\.\//, "");
 }
 
-export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { run?: string; open?: { path: string; line?: number; n: number } | null; layout?: "horizontal" | "vertical" }) {
+export function FilesPanel({ run, open: openRequest, layout = "horizontal", visible = true }: { run?: string; open?: { path: string; line?: number; n: number } | null; layout?: "horizontal" | "vertical"; visible?: boolean }) {
   const p = usePrefs();
   const settings = useSettings();
   const project = settings.data?.project ?? "";
   const files = useProjectFiles();
-  const runDiff = useRunDiff(run ?? null);
+  const runDiff = useRunDiff(run ?? null, visible);
   const saved = p.openFiles[project] ?? { tabs: [], active: null };
   const [tabs, setTabsState] = useState<string[]>(saved.tabs);
   const [active, setActiveState] = useState<string | null>(saved.active);
@@ -54,6 +55,8 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
   const [find, setFind] = useState<{ open: boolean; q: string; i: number }>({ open: false, q: "", i: 0 });
   const [goto, setGoto] = useState<string | null>(null);
   const [reveal, setReveal] = useState<{ path: string; n: number } | null>(null);
+  const [selectedTabs, setSelectedTabs] = useState<string[]>([]);
+  const lastClickedTab = useRef<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const layoutId = layout === "vertical" ? "taskmaster-files-run" : "taskmaster-files";
   const split = useDefaultLayout({ id: layoutId, storage: localStorage });
@@ -97,10 +100,24 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
   }, [openRequest?.n]);
 
   const closeTab = (path: string) => {
+    setSelectedTabs((sel) => sel.filter((s) => s !== path));
     setTabsState((all) => {
       const i = all.indexOf(path);
       const next = all.filter((t) => t !== path);
       const nextActive = active === path ? (next[Math.min(i, next.length - 1)] ?? null) : active;
+      setActiveState(nextActive);
+      persist(next, nextActive);
+      return next;
+    });
+  };
+
+  const closeSelectedTabs = () => {
+    if (!selectedTabs.length) return;
+    const drop = new Set(selectedTabs);
+    setSelectedTabs([]);
+    setTabsState((all) => {
+      const next = all.filter((t) => !drop.has(t));
+      const nextActive = active && !drop.has(active) ? active : (next[0] ?? null);
       setActiveState(nextActive);
       persist(next, nextActive);
       return next;
@@ -185,28 +202,50 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
         <Panel id="viewer" minSize={layout === "vertical" ? "30%" : "40%"} className="files-main">
           {tabs.length > 0 && (
             <div className="ftabs" role="tablist" aria-label="Open files">
-              {tabs.map((t) => (
-                <div key={t} className={`ftab ${t === active ? "on" : ""}`} onMouseEnter={() => prefetchFile(t)}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={t === active}
-                    className="ftab-name"
-                    title={t}
-                    onClick={() => {
-                      setActiveState(t);
-                      persist(tabs, t);
-                    }}
-                    onAuxClick={(e) => e.button === 1 && closeTab(t)}
-                  >
-                    {t.split("/").pop()}
-                    {changed.has(t) && <span className="tree-mark">{changed.get(t)}</span>}
-                  </button>
-                  <button type="button" className="ftab-x" aria-label={`Close ${t}`} onClick={() => closeTab(t)}>
-                    <X size={11} />
-                  </button>
-                </div>
-              ))}
+              {tabs.map((t) => {
+                const selected = selectedTabs.includes(t);
+                return (
+                  <div key={t} className={`ftab ${t === active ? "on" : ""} ${selected ? "selected" : ""}`} onMouseEnter={() => prefetchFile(t)}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={t === active}
+                      className="ftab-name"
+                      title={t}
+                      onClick={(e) => {
+                        if (e.shiftKey && lastClickedTab.current && tabs.includes(lastClickedTab.current)) {
+                          const a = tabs.indexOf(lastClickedTab.current);
+                          const b = tabs.indexOf(t);
+                          const [lo, hi] = a <= b ? [a, b] : [b, a];
+                          setSelectedTabs(tabs.slice(lo, hi + 1));
+                        } else {
+                          setSelectedTabs([]);
+                          lastClickedTab.current = t;
+                        }
+                        setActiveState(t);
+                        persist(tabs, t);
+                      }}
+                      onAuxClick={(e) => e.button === 1 && closeTab(t)}
+                    >
+                      {t.split("/").pop()}
+                      {changed.has(t) && <span className="tree-mark">{changed.get(t)}</span>}
+                    </button>
+                    <button type="button" className="ftab-x" aria-label={`Close ${t}`} onClick={() => closeTab(t)}>
+                      <X size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+              {selectedTabs.length > 1 && (
+                <button
+                  type="button"
+                  className="ghost small ftab-close-sel"
+                  data-testid="files-close-selected"
+                  onClick={closeSelectedTabs}
+                >
+                  Close {selectedTabs.length}
+                </button>
+              )}
             </div>
           )}
           {active ? (
@@ -250,6 +289,20 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal" }: { 
                   <Tip label="Find in file" keys={`${MOD} F`}>
                     <button type="button" className="tb-btn" aria-label="Find in file" onClick={() => (setFind((f) => ({ ...f, open: true })), requestAnimationFrame(() => findInput.current?.select()))}>
                       <Search size={14} />
+                    </button>
+                  </Tip>
+                  <Tip label="Add file to prompt">
+                    <button
+                      type="button"
+                      className="tb-btn"
+                      aria-label="Add file to prompt"
+                      data-testid="files-add-to-prompt"
+                      onClick={() => {
+                        emit("chip", { kind: "file", label: `@${active.split("/").pop()}`, value: active });
+                        toast("Added to prompt", active, 2000);
+                      }}
+                    >
+                      <Paperclip size={14} />
                     </button>
                   </Tip>
                   <Tip label="Open in your editor">

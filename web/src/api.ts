@@ -1554,10 +1554,36 @@ export interface NodeHealth {
 }
 
 export interface McpOAuthConfig {
-  authorization_url: string;
-  token_url: string;
+  authorization_url?: string;
+  token_url?: string;
   client_id: string;
+  has_client_secret?: boolean;
   scopes: string[];
+}
+
+export interface HostPressure {
+  overall: "none" | "elevated" | "severe";
+  memory: "none" | "elevated" | "severe";
+  cpu: "none" | "elevated" | "severe";
+  io: "none" | "elevated" | "severe";
+  disk: "none" | "elevated" | "severe";
+  memory_used_pct?: number | null;
+  cpu_psi_avg60?: number | null;
+  io_psi_avg60?: number | null;
+  disk_free_bytes?: number | null;
+  disk_total_bytes?: number | null;
+  warning?: string | null;
+}
+
+export interface DiscoveredAgentMcp {
+  name: string;
+  source: string;
+  transport: string;
+  command?: string | null;
+  args: string[];
+  url?: string | null;
+  env_keys: string[];
+  already_added: boolean;
 }
 
 export interface UserMcpServer {
@@ -2351,6 +2377,7 @@ export const api = {
   // Phase 2-5 operations & workflow endpoints
   monthlySpend: (threshold?: number) =>
     call<{ spend: MonthlySpendReport }>("GET", `/api/metrics/spend${threshold != null ? `?threshold=${threshold}` : ""}`).then((r) => r.spend),
+  hostPressure: () => call<{ pressure: HostPressure }>("GET", "/api/ops/pressure").then((r) => r.pressure),
   egressLog: (limit = 100) =>
     call<{ entries: EgressEntry[] }>("GET", `/api/egress?limit=${limit}`).then((r) => r.entries),
   runGc: (body?: { max_runs?: number; max_age_days?: number; prune_worktrees?: boolean }) =>
@@ -2373,12 +2400,16 @@ export const api = {
     url?: string;
     headers?: Record<string, string>;
     oauth?: McpOAuthConfig;
+    oauth_client_secret?: string;
     env?: Record<string, string>;
     secret_env?: Record<string, string>;
     roles?: string[];
     enabled?: boolean;
     require_approval?: boolean;
   }) => call<{ server: UserMcpServer }>("POST", "/api/mcp", body).then((r) => r.server),
+  discoverMcp: () => call<{ servers: DiscoveredAgentMcp[] }>("GET", "/api/mcp/discover").then((r) => r.servers),
+  importMcp: (name: string, source?: string) =>
+    call<{ server: UserMcpServer }>("POST", "/api/mcp/import", { name, source }).then((r) => r.server),
   removeMcp: (name: string) => call<{ removed: boolean }>("POST", `/api/mcp/${enc(name)}/remove`, {}),
   probeMcp: (name: string) =>
     call<{ server: string; tools: { name: string; description: string }[] }>("POST", `/api/mcp/${enc(name)}/probe`, {}),

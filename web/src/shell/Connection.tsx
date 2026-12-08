@@ -5,8 +5,8 @@
 // probes at once. When the daemon answers, cached data is refetched and the line goes.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw, WifiOff } from "lucide-react";
-import { api, daemonReachable, server } from "../api";
+import { RefreshCw, WifiOff, X } from "lucide-react";
+import { api, daemonReachable, server, type HostPressure } from "../api";
 import { queryClient } from "../query";
 import { toast } from "../overlay";
 
@@ -17,6 +17,8 @@ export function ConnectionBanner() {
   const [down, setDown] = useState(() => !daemonReachable());
   const [next, setNext] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [pressure, setPressure] = useState<HostPressure | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(null);
   const delay = useRef(FIRST);
   const timer = useRef(0);
 
@@ -66,6 +68,26 @@ export function ConnectionBanner() {
     };
   }, [probe]);
 
+  useEffect(() => {
+    if (down) return;
+    let alive = true;
+    const poll = () => {
+      if (document.visibilityState !== "visible") return;
+      api
+        .hostPressure()
+        .then((p) => {
+          if (alive) setPressure(p);
+        })
+        .catch(() => undefined);
+    };
+    poll();
+    const id = window.setInterval(poll, 30_000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [down]);
+
   // Only the countdown ticks, and only while the line shows.
   useEffect(() => {
     if (!down) return;
@@ -73,7 +95,24 @@ export function ConnectionBanner() {
     return () => window.clearInterval(tick);
   }, [down]);
 
-  if (!down) return null;
+  if (!down) {
+    if (pressure && pressure.overall !== "none" && pressure.warning && dismissed !== pressure.warning) {
+      return (
+        <div className="connection-banner" role="status" data-testid="pressure-banner">
+          <span>{pressure.warning}</span>
+          <button
+            type="button"
+            className="ghost small icon-btn"
+            aria-label="Dismiss resource warning"
+            onClick={() => setDismissed(pressure.warning ?? null)}
+          >
+            <X size={12} aria-hidden />
+          </button>
+        </div>
+      );
+    }
+    return null;
+  }
   const where = server() || window.location.origin;
   const left = next ? Math.max(0, Math.ceil((next - now) / 1000)) : 0;
   return (

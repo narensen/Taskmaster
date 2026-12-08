@@ -29,6 +29,7 @@ export const keys = {
   notifications: ["notifications"] as const,
   schedules: ["schedules"] as const,
   mcpServers: ["mcp-servers"] as const,
+  mcpDiscover: ["mcp-discover"] as const,
   runners: ["runners"] as const,
   environments: ["environments"] as const,
   monthlySpend: ["monthly-spend"] as const,
@@ -111,8 +112,8 @@ export function useFile(path: string | null) {
   return useQuery({ queryKey: keys.file(path ?? ""), queryFn: () => api.file(path!), enabled: !!path, staleTime: 10_000 });
 }
 
-export function useRunDiff(id: string | null) {
-  return useQuery({ queryKey: keys.diff(id ?? ""), queryFn: () => api.diff(id!, "run"), enabled: !!id, staleTime: 15_000 });
+export function useRunDiff(id: string | null, enabled = true) {
+  return useQuery({ queryKey: keys.diff(id ?? ""), queryFn: () => api.diff(id!, "run"), enabled: !!id && enabled, staleTime: 15_000 });
 }
 
 export function prefetchRun(id: string) {

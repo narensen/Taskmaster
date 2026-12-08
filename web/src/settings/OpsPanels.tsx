@@ -242,6 +242,7 @@ export function SchedulesSection() {
 
 export function UserMcpSection() {
   const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
+  const discovered = useCachedLoad(keys.mcpDiscover, api.discoverMcp, 60_000);
   const [name, setName] = useState("");
   const [transport, setTransport] = useState<"stdio" | "http">("stdio");
   const [command, setCommand] = useState("");
@@ -250,11 +251,13 @@ export function UserMcpSection() {
   const [oauthAuthUrl, setOauthAuthUrl] = useState("");
   const [oauthTokenUrl, setOauthTokenUrl] = useState("");
   const [oauthClientId, setOauthClientId] = useState("");
+  const [oauthClientSecret, setOauthClientSecret] = useState("");
   const [rolesText, setRolesText] = useState("worker");
   const [secretKey, setSecretKey] = useState("");
   const [secretVal, setSecretVal] = useState("");
   const [requireApproval, setRequireApproval] = useState(true);
   const [probed, setProbed] = useState<Record<string, { name: string; description: string }[]>>({});
+  const [importing, setImporting] = useState<string | null>(null);
 
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,7 +268,7 @@ export function UserMcpSection() {
       const secret_env: Record<string, string> = {};
       if (secretKey.trim() && secretVal) secret_env[secretKey.trim()] = secretVal;
       const oauth =
-        transport === "http" && oauthAuthUrl.trim() && oauthTokenUrl.trim() && oauthClientId.trim()
+        transport === "http" && oauthClientId.trim()
           ? {
               authorization_url: oauthAuthUrl.trim(),
               token_url: oauthTokenUrl.trim(),
@@ -280,6 +283,7 @@ export function UserMcpSection() {
         args: transport === "stdio" && argsText.trim() ? argsText.trim().split(/\s+/) : [],
         url: transport === "http" ? httpUrl.trim() : undefined,
         oauth,
+        oauth_client_secret: oauthClientSecret.trim() || undefined,
         roles: rolesText.split(",").map((r) => r.trim()).filter(Boolean),
         secret_env,
         require_approval: requireApproval,
@@ -291,12 +295,26 @@ export function UserMcpSection() {
       setOauthAuthUrl("");
       setOauthTokenUrl("");
       setOauthClientId("");
+      setOauthClientSecret("");
       setSecretKey("");
       setSecretVal("");
-      await loaded.reload();
+      await Promise.all([loaded.reload(), discovered.reload()]);
       toast("MCP server saved");
     } catch (err) {
       toast("Could not save MCP server", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const importDiscovered = async (srvName: string, source: string) => {
+    setImporting(`${source}:${srvName}`);
+    try {
+      await api.importMcp(srvName, source);
+      await Promise.all([loaded.reload(), discovered.reload()]);
+      toast(`Imported ${srvName}`, `From ${source} into OS keychain & project MCP config.`);
+    } catch (err) {
+      toast("Import failed", err instanceof Error ? err.message : String(err));
+    } finally {
+      setImporting(null);
     }
   };
 
@@ -320,70 +338,122 @@ export function UserMcpSection() {
     }
   };
 
+  const servers = loaded.data ?? [];
+  const hasOAuthServers = servers.some((s) => !!s.oauth);
+  const groupedServers = hasOAuthServers
+    ? [
+        { label: "Signed in", items: servers.filter((s) => s.oauth && s.oauth_connected) },
+        { label: "Needs sign-in", items: servers.filter((s) => s.oauth && !s.oauth_connected) },
+        { label: "Local & header servers", items: servers.filter((s) => !s.oauth) },
+      ].filter((g) => g.items.length > 0)
+    : [{ label: "", items: servers }];
+  const availableAgentMcps = (discovered.data ?? []).filter((d) => !d.already_added);
+
   return (
     <OpsSection
       id="mcp-servers"
       title="User MCP servers & Streamable HTTP Hub"
-      note="Attach local stdio or remote Streamable HTTP MCP servers with OAuth 2.1 PKCE. Tokens and secret env values live in the OS keychain."
+      note="Attach local stdio or remote Streamable HTTP MCP servers with ${VAR} expansion, OAuth 2.1 PKCE discovery, and local /mcp/up gateway proxying."
     >
       <div className="ops-stack" data-testid="ops-mcp">
-        {(loaded.data ?? []).length === 0 ? (
+        {servers.length === 0 ? (
           <div className="muted small">No custom MCP servers configured.</div>
         ) : (
-          <ul className="plain-list">
-            {(loaded.data ?? []).map((srv) => {
-              const isHttp = srv.transport === "http";
-              const tools = probed[srv.name];
-              return (
-                <li key={srv.name} className="ops-row">
-                  <div className="grow">
-                    <div className="row gap wrap">
-                      <strong className="mono">{srv.name}</strong>
-                      <span className="studio-pill">{isHttp ? "HTTP" : "stdio"}</span>
-                      <span className="mono small muted">
-                        {isHttp ? srv.url : `${srv.command} ${srv.args.join(" ")}`}
-                      </span>
-                      {srv.oauth_connected && <span className="studio-pill">OAuth connected</span>}
-                    </div>
-                    <div className="muted small">
-                      Roles: {srv.roles.length ? srv.roles.join(", ") : "all"}
-                      {srv.secret_env_keys.length > 0 && ` · vaulted env: ${srv.secret_env_keys.join(", ")}`}
-                      {srv.require_approval ? " · requires approval" : " · auto-allowed"}
-                    </div>
-                    {tools && (
-                      <div className="muted small mono">
-                        Tools ({tools.length}): {tools.map((t) => t.name).join(", ") || "none"}
+          groupedServers.map((group) => (
+            <div key={group.label || "all"} className="ops-stack">
+              {group.label && <div className="muted small">{group.label}</div>}
+              <ul className="plain-list">
+                {group.items.map((srv) => {
+                  const isHttp = srv.transport === "http";
+                  const tools = probed[srv.name];
+                  return (
+                    <li key={srv.name} className="ops-row">
+                      <div className="grow">
+                        <div className="row gap wrap">
+                          <strong className="mono">{srv.name}</strong>
+                          <span className="studio-pill">{isHttp ? "HTTP" : "stdio"}</span>
+                          <span className="mono small muted">
+                            {isHttp ? srv.url : `${srv.command} ${srv.args.join(" ")}`}
+                          </span>
+                          {srv.oauth_connected && <span className="studio-pill">Signed in</span>}
+                          {srv.oauth && !srv.oauth_connected && <span className="studio-pill">Needs sign-in</span>}
+                        </div>
+                        <div className="muted small">
+                          Roles: {srv.roles.length ? srv.roles.join(", ") : "all"}
+                          {srv.secret_env_keys.length > 0 && ` · vaulted env: ${srv.secret_env_keys.join(", ")}`}
+                          {srv.oauth?.has_client_secret && " · client secret vaulted"}
+                          {srv.require_approval ? " · requires approval" : " · auto-allowed"}
+                        </div>
+                        {tools && (
+                          <div className="muted small mono">
+                            Tools ({tools.length}): {tools.map((t) => t.name).join(", ") || "none"}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                  <div className="row gap">
-                    {isHttp && (
-                      <button type="button" className="ghost small" onClick={() => void probe(srv.name)}>
-                        Probe
-                      </button>
-                    )}
-                    {isHttp && srv.oauth && !srv.oauth_connected && (
-                      <button type="button" className="small" onClick={() => void connectOAuth(srv.name)}>
-                        Connect OAuth
-                      </button>
-                    )}
-                    {isHttp && srv.oauth_connected && (
-                      <button
-                        type="button"
-                        className="ghost small"
-                        onClick={() => void api.disconnectMcpOAuth(srv.name).then(() => loaded.reload())}
-                      >
-                        Disconnect
-                      </button>
-                    )}
-                    <button type="button" className="icon" onClick={() => void api.removeMcp(srv.name).then(() => loaded.reload())}>
-                      remove
+                      <div className="row gap">
+                        {isHttp && (
+                          <button type="button" className="ghost small" onClick={() => void probe(srv.name)}>
+                            Probe
+                          </button>
+                        )}
+                        {isHttp && srv.oauth && !srv.oauth_connected && (
+                          <button type="button" className="small" onClick={() => void connectOAuth(srv.name)}>
+                            Sign in
+                          </button>
+                        )}
+                        {isHttp && srv.oauth_connected && (
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => void api.disconnectMcpOAuth(srv.name).then(() => loaded.reload())}
+                          >
+                            Disconnect
+                          </button>
+                        )}
+                        <button type="button" className="icon" onClick={() => void api.removeMcp(srv.name).then(() => Promise.all([loaded.reload(), discovered.reload()]))}>
+                          remove
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))
+        )}
+        {availableAgentMcps.length > 0 && (
+          <div className="ops-stack" data-testid="ops-mcp-discovered">
+            <div className="muted small">Found in your agents</div>
+            <ul className="plain-list">
+              {availableAgentMcps.map((item) => {
+                const key = `${item.source}:${item.name}`;
+                return (
+                  <li key={key} className="ops-row">
+                    <div className="grow">
+                      <div className="row gap wrap">
+                        <strong className="mono">{item.name}</strong>
+                        <span className="studio-pill">{item.source}</span>
+                        <span className="mono small muted">
+                          {item.url ?? `${item.command ?? ""} ${item.args.join(" ")}`.trim()}
+                        </span>
+                      </div>
+                      {item.env_keys.length > 0 && (
+                        <div className="muted small">Env keys: {item.env_keys.join(", ")}</div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="small"
+                      disabled={importing === key}
+                      onClick={() => void importDiscovered(item.name, item.source)}
+                    >
+                      {importing === key ? "Importing…" : "Add to Taskmaster"}
                     </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
         )}
         <form className="ops-form-grid" onSubmit={(e) => void add(e)}>
           <input className="mono" placeholder="Server name (e.g. postgres)" value={name} onChange={(e) => setName(e.target.value)} />
@@ -400,14 +470,15 @@ export function UserMcpSection() {
           {transport === "stdio" ? (
             <>
               <input className="mono" placeholder="Command (e.g. npx)" value={command} onChange={(e) => setCommand(e.target.value)} />
-              <input className="mono" placeholder="Args (space-separated)" value={argsText} onChange={(e) => setArgsText(e.target.value)} />
+              <input className="mono" placeholder="Args (space-separated, ${VAR} ok)" value={argsText} onChange={(e) => setArgsText(e.target.value)} />
             </>
           ) : (
             <>
               <input className="mono ops-span-full" placeholder="Streamable HTTP URL (https://...)" value={httpUrl} onChange={(e) => setHttpUrl(e.target.value)} data-testid="mcp-http-url" />
-              <input className="mono" placeholder="OAuth authorize URL (optional)" value={oauthAuthUrl} onChange={(e) => setOauthAuthUrl(e.target.value)} />
-              <input className="mono" placeholder="OAuth token URL (optional)" value={oauthTokenUrl} onChange={(e) => setOauthTokenUrl(e.target.value)} />
-              <input className="mono" placeholder="OAuth client_id (optional)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
+              <input className="mono" placeholder="OAuth client_id (auto-discovers URLs)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
+              <input type="password" placeholder="OAuth client_secret (optional, vaulted)" value={oauthClientSecret} onChange={(e) => setOauthClientSecret(e.target.value)} />
+              <input className="mono" placeholder="OAuth authorize URL (optional override)" value={oauthAuthUrl} onChange={(e) => setOauthAuthUrl(e.target.value)} />
+              <input className="mono" placeholder="OAuth token URL (optional override)" value={oauthTokenUrl} onChange={(e) => setOauthTokenUrl(e.target.value)} />
             </>
           )}
           <input className="mono" placeholder="Roles (worker,mid)" value={rolesText} onChange={(e) => setRolesText(e.target.value)} />

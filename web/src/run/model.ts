@@ -44,7 +44,7 @@ export interface ToolItem {
 /** A lifecycle line: the agent stalled and was replaced, or was released when done. */
 export type Item =
   | { t: "text"; text: string; at: string }
-  | { t: "thought"; text: string; at: string }
+  | { t: "thought"; text: string; bodyOmitted?: boolean; bodyIndex?: number; textBytes?: number; at: string }
   | { t: "life"; text: string; at: string }
   | { t: "html"; title: string; html: string; height: number; at: string }
   | ToolItem;
@@ -544,8 +544,20 @@ export class SurfaceBuilder {
           else call.items.push({ t: "text", text: e.text ?? "", at: e.at });
           break;
         case "thought":
-          if (last?.t === "thought") replace(call, last, { text: last.text + (e.text ?? "") });
-          else call.items.push({ t: "thought", text: e.text ?? "", at: e.at });
+          if (e.body_omitted) {
+            call.items.push({
+              t: "thought",
+              text: e.text ?? "",
+              bodyOmitted: true,
+              bodyIndex: e.body_index,
+              textBytes: e.text_bytes ?? e.bytes,
+              at: e.at,
+            });
+          } else if (last?.t === "thought" && !last.bodyOmitted) {
+            replace(call, last, { text: last.text + (e.text ?? "") });
+          } else {
+            call.items.push({ t: "thought", text: e.text ?? "", at: e.at });
+          }
           break;
         case "tool_call": {
           const toolName = e.name ?? "tool";

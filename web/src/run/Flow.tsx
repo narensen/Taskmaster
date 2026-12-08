@@ -397,17 +397,58 @@ const Step = memo(function Step({
   );
 });
 
-const ThoughtNote = memo(function ThoughtNote({ text, live }: { text: string; live: boolean }) {
+const ThoughtNote = memo(function ThoughtNote({
+  runId,
+  text,
+  bodyOmitted,
+  bodyIndex,
+  textBytes,
+  live,
+}: {
+  runId: string;
+  text: string;
+  bodyOmitted?: boolean;
+  bodyIndex?: number;
+  textBytes?: number;
+  live: boolean;
+}) {
   const [open, setOpen] = useState(false);
+  const [loaded, setLoaded] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!open || !bodyOmitted || bodyIndex === undefined || loaded !== null) return;
+    let cancelled = false;
+    setLoading(true);
+    api
+      .agentEntry(runId, bodyIndex)
+      .then((res) => {
+        if (!cancelled) setLoaded(res.text ?? text);
+      })
+      .catch(() => {
+        if (!cancelled) setLoaded(text);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, bodyOmitted, bodyIndex, loaded, runId, text]);
+
+  const fullText = loaded ?? text;
+  const sizeHint = bodyOmitted && loaded === null && textBytes ? `${Math.max(1, Math.round(textBytes / 1024))} KB` : null;
+
   return (
     <div className={`agent-thought-row ${open ? "open" : ""} ${live ? "live" : ""}`}>
       <button type="button" className="agent-thought-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <ChevronRight size={12} className={`agent-chev ${open ? "open" : ""}`} aria-hidden />
         <span className="clip">{thinkTitle(text)}</span>
+        {sizeHint && <span className="muted small mono">{sizeHint}</span>}
       </button>
       {open && (
         <div className="agent-thought-body">
-          <Rich text={text} />
+          {loading ? <p className="flow-life">Loading reasoning…</p> : <Rich text={fullText} />}
           {live && <span className="caret" aria-hidden />}
         </div>
       )}
@@ -537,7 +578,7 @@ const OverallPlan = memo(function OverallPlan({
   const parallelCap = detail.parallel ?? 0;
 
   return (
-    <div className="plan-card" data-testid="locked-plan">
+    <div className="plan-card" data-testid="locked-plan" data-agent-text="master">
       <div className="plan-card-head">
         <span className="plan-card-title">
           <Layers size={13} strokeWidth={1.7} aria-hidden />
@@ -774,7 +815,11 @@ const AgentActivity = memo(function AgentActivity({
     row.item.t === "thought" ? (
       <ThoughtNote
         key={row.key}
+        runId={runId}
         text={row.item.text}
+        bodyOmitted={row.item.bodyOmitted}
+        bodyIndex={row.item.bodyIndex}
+        textBytes={row.item.textBytes}
         live={!row.call.end && row.index === row.call.items.length - 1}
       />
     ) : row.item.t === "life" ? (
@@ -919,7 +964,7 @@ const AgentActivity = memo(function AgentActivity({
         >
           <summary>Raw model output ({rawOutputs.length})</summary>
           {rawOpen && (
-            <div className="agent-raw-body">
+            <div className="agent-raw-body" data-agent-text={surface.id}>
               {rawOutputs.map((r) => (
                 <pre key={r.key} className="step-io">
                   <Rich text={r.text} />

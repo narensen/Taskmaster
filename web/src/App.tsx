@@ -153,7 +153,7 @@ export function takeAttachments(run: string): Chip[] {
   return list;
 }
 export async function dropOnRun(run: string, files: FileList) {
-  const chips = await Promise.all([...files].map(readFile));
+  const chips = (await Promise.all([...files].map(readFile))).filter((c): c is Chip => c !== null);
   waiting.set(run, [...(waiting.get(run) ?? []), ...chips]);
   navigate(`/runs/${encodeURIComponent(run)}`);
 }

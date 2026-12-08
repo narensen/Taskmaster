@@ -257,6 +257,7 @@ test("RunView nests parallel child subagents under their parent with live bar an
     { at: now, agent: { id: "master", role: "planner", harness: "antigravity", model: "gemini", call: 1 }, kind: "start", brief: "Coordinate research" },
     { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-1", title: "Rust Architecture Researcher", isolation: "inherit" },
     { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-2", title: "Frontend UX Researcher", isolation: "inherit" },
+    { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-3", title: "Computer Operator", kind: "computer", isolation: "inherit" },
     {
       at: now,
       agent: {
@@ -331,6 +332,38 @@ test("RunView nests parallel child subagents under their parent with live bar an
       name: "read_file",
       target: "web/src/run/Flow.tsx",
     },
+    {
+      at: now,
+      agent: {
+        id: "delegate/d1-3",
+        role: "subagent",
+        title: "Computer Operator",
+        kind: "computer",
+        parent: "master",
+        depth: 1,
+        harness: "claude",
+        model: "sonnet",
+        isolation: "inherit",
+        writable: false,
+        call: 1,
+      },
+      kind: "start",
+      brief: "Configure dashboard via Virtual Chrome CDP",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-3", role: "subagent", title: "Computer Operator", kind: "computer", parent: "master", call: 1 },
+      kind: "tool_call",
+      id: "tc-c1",
+      name: "mcp_dictionary_browser_cdp_click",
+      target: "button[type='submit']",
+    },
+    {
+      at: now,
+      agent: { id: "delegate/d1-3", role: "subagent", title: "Computer Operator", kind: "computer", parent: "master", call: 1 },
+      kind: "computer_use",
+      action: "click",
+    },
   ];
 
   await page.route("**/api/runs/ade-subagents-run", async (route) => {
@@ -365,19 +398,27 @@ test("RunView nests parallel child subagents under their parent with live bar an
 
   await openFixture("/runs/ade-subagents-run");
 
-  // 1. Live subagent chip renders above the composer while Frontend UX Researcher is active.
+  // 1. Live subagent chip renders above the composer while Frontend UX Researcher & Computer Operator are active.
   const liveBar = page.getByTestId("subagent-live-bar");
   await expect(liveBar).toBeVisible();
   await expect(liveBar).toContainText("Frontend UX Researcher");
+  await expect(liveBar).toContainText("Computer Operator");
 
-  // 2. Nested subagents group renders right inside Master's branch with both roles, pills, and state counts.
+  // 2. Nested subagents group renders right inside Master's branch with all roles, pills, and state counts.
   const subGroup = page.getByTestId("subagents-group");
   await expect(subGroup).toBeVisible();
-  await expect(subGroup).toContainText("Subagents (1/2 done · 1 active)");
+  await expect(subGroup).toContainText("Subagents (1/3 done · 2 active)");
   await expect(subGroup).toContainText("Rust Architecture Researcher");
   await expect(subGroup).toContainText("Frontend UX Researcher");
+  await expect(subGroup).toContainText("Computer Operator");
   await expect(subGroup).toContainText("research");
+  await expect(subGroup).toContainText("computer");
   await expect(subGroup).toContainText("worktree");
+
+  const computerCard = page.locator("[data-agent='delegate/d1-3']");
+  await expect(computerCard).toHaveAttribute("data-role", "subagent");
+  await computerCard.getByTestId("agent-headline").click();
+  await expect(computerCard.getByTestId("agent-activity")).toContainText("Desktop action: click");
 
   // 3. Expanding a child subagent opens its own thoughts, tool calls, accessed files, and usage breakdown.
   const rustCard = page.locator("[data-agent='delegate/d1-1']");

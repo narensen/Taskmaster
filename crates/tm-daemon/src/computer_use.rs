@@ -348,6 +348,10 @@ impl ComputerTools {
         })
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     fn audit(&self, grant: &Grant, action: &str, detail: Value) {
         self.live.push(
             &grant.run,

@@ -174,6 +174,7 @@ const CALL_KINDS = new Set<string>([
   "thread_merged",
   "thread_sent",
   "watch_pull_request",
+  "computer_use",
   "interaction_requested",
   "interaction_resolved",
   "switch",
@@ -182,7 +183,8 @@ const CALL_KINDS = new Set<string>([
 const EDIT_TOOL_RE = /edit|write|patch|strreplace|apply_patch|create_file|replace/i;
 const RUN_TOOL_RE = /bash|shell|command|exec|terminal|run_code/i;
 const SEARCH_TOOL_RE = /search|grep|find|rg\b|glob/i;
-const COMPUTER_TOOL_RE = /(?:^|__|:)(?:computer_(?:screen|act)|browser_(?:tabs|dom|click|fill|eval))$/i;
+const COMPUTER_TOOL_RE =
+  /(?:^|__|_|::?)(?:computer_(?:screen|act)|browser_(?:tabs|dom|click|cdp_click|fill|batch|eval|extract|upload|download|record))$/i;
 const LOOK_TOOL_RE = /browser|preview|screenshot|navigate|computer_screen|computer_act/i;
 const READ_TOOL_RE = /read|cat\b|open|view|list/i;
 
@@ -273,8 +275,10 @@ export function toolHeadline(item: ToolItem): string {
   if (lower.endsWith("computer_act")) return target ? `Desktop ${target.slice(0, 58)}` : "Desktop action";
   if (lower.endsWith("browser_tabs")) return target ? `Browser tab ${target.slice(0, 54)}` : "Listing browser tabs";
   if (lower.endsWith("browser_dom")) return target ? `DOM ${target.slice(0, 54)}` : "Inspecting browser DOM";
-  if (lower.endsWith("browser_click")) return target ? `Browser click ${target.slice(0, 52)}` : "Clicking element";
+  if (lower.endsWith("browser_click") || lower.endsWith("browser_cdp_click")) return target ? `Browser click ${target.slice(0, 52)}` : "Clicking element";
   if (lower.endsWith("browser_fill")) return target ? `Browser fill ${target.slice(0, 52)}` : "Filling input";
+  if (lower.endsWith("browser_batch")) return "Running browser batch";
+  if (lower.endsWith("browser_extract")) return "Extracting browser data";
   if (lower.endsWith("browser_eval")) return "Evaluating browser script";
   if (EDIT_TOOL_RE.test(name)) return isPath ? `Editing ${shortName(firstToken)}` : target ? `Editing ${target.slice(0, 64)}` : "Editing files";
   if (RUN_TOOL_RE.test(name)) return target ? `Running ${target.slice(0, 68)}` : "Running command";
@@ -350,7 +354,12 @@ function computeSummary(s: Surface, detail: RunDetail | null): SurfaceSummary {
     } else if (s.id === "verifier") {
       headline = "Verifying findings";
     } else if (s.role === "subagent") {
-      headline = s.subagentKind === "research" ? "Researching subsystem" : "Running delegated task";
+      headline =
+        s.subagentKind === "computer"
+          ? "Running desktop & browser setup"
+          : s.subagentKind === "research"
+            ? "Researching subsystem"
+            : "Running delegated task";
     } else {
       headline = "Working on assigned unit";
     }
@@ -738,6 +747,11 @@ export class SurfaceBuilder {
         case "watch_pull_request":
           call.items.push({ t: "life", text: `PR watch started${e.url ? `: ${e.url}` : ""}`, at: e.at });
           break;
+        case "computer_use": {
+          const action = e.action ? e.action.trim() : "desktop";
+          call.items.push({ t: "life", text: `Desktop action: ${action}`, at: e.at });
+          break;
+        }
         case "device_screenshot":
           call.items.push({ t: "life", text: "Captured mobile simulator screenshot.", at: e.at });
           break;

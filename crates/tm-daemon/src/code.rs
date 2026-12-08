@@ -138,8 +138,10 @@ const browser = (action, args = {}) => call("browser", { action, args });
 const status = (text) => call("status", { text: String(text ?? "") });
 const wait = (opts) => call("wait", opts && typeof opts === "object" ? opts : {});
 const subagent = (opts) => call("delegateTask", opts && typeof opts === "object" ? opts : { task: String(opts ?? "") });
+const computerAgent = (opts) => call("delegateTask", { type: "computer", computer_use: true, ...(opts && typeof opts === "object" ? opts : { task: String(opts ?? "") }) });
 const delegate = subagent;
 const subagents = (tasks, maxConcurrency) => call("delegateTasks", { tasks: Array.isArray(tasks) ? tasks : [tasks], ...(maxConcurrency ? { max_concurrency: maxConcurrency } : {}) });
+const computer = (op, args = {}) => call("computer", { op, ...(args && typeof args === "object" ? args : {}) });
 const askUser = (question, options) => call("askUser", question && typeof question === "object" ? question : { question: String(question ?? ""), options: Array.isArray(options) ? options : [] });
 const requestSecret = (name, label, reason, delivery = "file") => call("requestSecret", name && typeof name === "object" ? name : { name, ...(label ? { label } : {}), ...(reason ? { reason } : {}), delivery });
 
@@ -153,7 +155,7 @@ async function runBody(code) {
     fn = new AsyncFunction(
       "read", "write", "writeFile", "edit", "patch", "applyPatch", "tryPatch", "grep", "ls", "diff", "symbols", "flow",
       "readMany", "test", "testAffected", "e2e", "probe", "diagnostics", "outline", "definition", "references",
-      "sh", "check", "browser", "status", "wait", "subagent", "delegate", "subagents", "askUser", "requestSecret", "console", "require",
+      "sh", "check", "browser", "computer", "status", "wait", "subagent", "computerAgent", "delegate", "subagents", "askUser", "requestSecret", "console", "require",
       `return (async () => {\n${code}\n})();`
     );
   } catch (err) {
@@ -166,7 +168,7 @@ async function runBody(code) {
     const result = await fn(
       read, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow,
       readMany, test, testAffected, e2e, probe, diagnostics, outline, definition, references,
-      sh, check, browser, status, wait, subagent, delegate, subagents, askUser, requestSecret, scopedConsole, require
+      sh, check, browser, computer, status, wait, subagent, computerAgent, delegate, subagents, askUser, requestSecret, scopedConsole, require
     );
     if (state.pending.length > 0) {
       await Promise.all(state.pending);
@@ -541,6 +543,8 @@ pub struct CodeTools {
     browsers: Option<Arc<crate::browser::PageBrowsers>>,
     runtime: Mutex<Option<CodeRuntimeCtx>>,
     agent_tools: Mutex<Option<Arc<crate::agent_tools::AgentTools>>>,
+    computer_tools: Mutex<Option<Arc<crate::computer_use::ComputerTools>>>,
+    browser_cdp: Mutex<Option<Arc<crate::browser_cdp::BrowserCdpTools>>>,
     flow_root: Mutex<Option<PathBuf>>,
     project_root: Mutex<Option<PathBuf>>,
     /// How long one script may run.
@@ -561,6 +565,8 @@ impl CodeTools {
             browsers,
             runtime: Mutex::new(None),
             agent_tools: Mutex::new(None),
+            computer_tools: Mutex::new(None),
+            browser_cdp: Mutex::new(None),
             flow_root: Mutex::new(None),
             project_root: Mutex::new(None),
             script_limit: Duration::from_secs(SCRIPT_SECS),
@@ -583,9 +589,19 @@ impl CodeTools {
         *self.runtime.lock().unwrap() = Some(CodeRuntimeCtx { live, records, status });
     }
 
-    /// Attach [`AgentTools`] so `run_code` scripts can call `subagent`/`subagents`, `askUser`, and `requestSecret` directly.
+    /// Attach [`AgentTools`] so `run_code` scripts can call `subagent`/`computerAgent`/`subagents`, `askUser`, and `requestSecret` directly.
     pub fn attach_agent_tools(&self, tools: Arc<crate::agent_tools::AgentTools>) {
         *self.agent_tools.lock().unwrap() = Some(tools);
+    }
+
+    /// Attach computer desktop & Virtual Chrome CDP tools so `run_code` scripts can drive `computer(op, args)`.
+    pub fn attach_computer_tools(
+        &self,
+        computer: Arc<crate::computer_use::ComputerTools>,
+        browser_cdp: Arc<crate::browser_cdp::BrowserCdpTools>,
+    ) {
+        *self.computer_tools.lock().unwrap() = Some(computer);
+        *self.browser_cdp.lock().unwrap() = Some(browser_cdp);
     }
 
     /// [`CodeTools::new`] with the time limits from the settings (seconds; 0 keeps the default).
@@ -1397,12 +1413,24 @@ impl CodeTools {
                 Ok(json!({ "ok": true, "status": set }))
             }
             "wait" => self.wait_op(grant, scope, args).await,
+            "computer" => self.call_computer_tool(grant, scope, args).await,
             "delegateTask" => self.call_agent_tool(grant, "delegate_task", args).await,
             "delegateTasks" => self.call_agent_tool(grant, "delegate_tasks", args).await,
             "askUser" => self.call_agent_tool(grant, "ask_user", args).await,
             "requestSecret" => self.call_agent_tool(grant, "request_secret", args).await,
             other => bail!("no function `{other}`"),
         }
+    }
+
+    fn unwrap_mcp_reply(reply: Value, fallback_err: &str) -> anyhow::Result<Value> {
+        let text = reply["content"][0]["text"].as_str().unwrap_or("");
+        if reply["isError"] == true {
+            bail!("{}", if text.is_empty() { fallback_err } else { text });
+        }
+        if !text.is_empty() {
+            return Ok(serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text)));
+        }
+        Ok(reply)
     }
 
     async fn call_agent_tool(&self, grant: &Grant, tool: &str, args: &Value) -> anyhow::Result<Value> {
@@ -1416,11 +1444,69 @@ impl CodeTools {
             .call(grant, tool, args)
             .await
             .context(format!("`{tool}` is not available for this role"))?;
-        let text = reply["content"][0]["text"].as_str().unwrap_or("");
-        if reply["isError"] == true {
-            bail!("{}", if text.is_empty() { "subagent or interaction call failed" } else { text });
+        Self::unwrap_mcp_reply(reply, "subagent or interaction call failed")
+    }
+
+    async fn call_computer_tool(&self, grant: &Grant, scope: &Scope, args: &Value) -> anyhow::Result<Value> {
+        let computer = self
+            .computer_tools
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|c| c.is_enabled())
+            .context("Computer access is disabled for this project/run; ask the user to enable Computer Access in Settings or the composer, or call askUser(...) instead.")?;
+        let raw_op = args["op"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("screen");
+        let cdp_tool = match raw_op {
+            "browser_tabs" | "tabs" => Some("browser_tabs"),
+            "browser_dom" | "dom" => Some("browser_dom"),
+            "browser_click" | "browser_cdp_click" => Some("browser_cdp_click"),
+            "browser_fill" | "fill" => Some("browser_fill"),
+            "browser_batch" => Some("browser_batch"),
+            "browser_eval" | "eval" => Some("browser_eval"),
+            "browser_upload" | "upload" => Some("browser_upload"),
+            "browser_download" | "download" => Some("browser_download"),
+            "browser_extract" | "extract" => Some("browser_extract"),
+            "browser_record" | "record" => Some("browser_record"),
+            _ => None,
+        };
+        if let Some(tool) = cdp_tool {
+            self.allowed(scope, tool, ToolKind::Browser, None, None).await?;
+            let cdp = self
+                .browser_cdp
+                .lock()
+                .unwrap()
+                .clone()
+                .context("Virtual Chrome CDP is not attached to this run")?;
+            let mut cdp_args = args.clone();
+            if let Some(map) = cdp_args.as_object_mut() {
+                map.remove("op");
+            }
+            let reply = cdp
+                .call(grant, tool, &cdp_args)
+                .await
+                .context(format!("`{tool}` is not available for this role"))?;
+            return Self::unwrap_mcp_reply(reply, "Virtual Chrome CDP call failed");
         }
-        Ok(serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text)))
+        let mcp_tool = if matches!(raw_op, "screen" | "computer_screen") {
+            "computer_screen"
+        } else {
+            "computer_act"
+        };
+        self.allowed(scope, mcp_tool, ToolKind::Browser, None, None).await?;
+        let mut call_args = args.clone();
+        if mcp_tool == "computer_act"
+            && let Some(map) = call_args.as_object_mut()
+        {
+            map.remove("op");
+            if !map.contains_key("action") && !matches!(raw_op, "act" | "computer_act") {
+                map.insert("action".into(), json!(raw_op));
+            }
+        }
+        let reply = computer
+            .call(grant, mcp_tool, &call_args)
+            .await
+            .context(format!("`{mcp_tool}` is not available for this role"))?;
+        Self::unwrap_mcp_reply(reply, "computer action failed")
     }
 
     /// H4: `wait({ url, port, log, agent, timeout })` — poll a local dev server, TCP port,
@@ -2263,9 +2349,9 @@ impl Extension for CodeTools {
             return Vec::new();
         };
         let description = if scope.read_only {
-            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, status, wait, subagent, subagents, askUser, requestSecret, console.log."
+            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, computer, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log."
         } else {
-            "Async JS over worktree (relative paths; await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, status, wait, subagent, subagents, askUser, requestSecret, console.log. Use files/writeFile for raw files; end with return await test() or e2e()."
+            "Async JS over worktree (await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, computer, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log. End with return await test() or e2e()."
         };
         let properties = if scope.read_only {
             json!({
@@ -3662,6 +3748,69 @@ mod tests {
             .unwrap();
         assert!(out.contains("rust-ok") && out.contains("ui-ok"), "unexpected out: {out}");
         assert!(harness.peak.load(Ordering::SeqCst) >= 2, "Promise.all subagents should overlap, peak={}", harness.peak.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn code_mode_computer_helpers_enforce_computer_access_and_delegate_computer_operator() {
+        use tm_harness::{Harness, HarnessEvent, WorkerTask};
+        use tokio::sync::mpsc;
+
+        struct FakeCompHarness;
+
+        #[async_trait::async_trait]
+        impl Harness for FakeCompHarness {
+            fn id(&self) -> &'static str {
+                "fake"
+            }
+
+            async fn run(
+                &self,
+                task: WorkerTask,
+                _gate: Arc<dyn PermissionGate>,
+                events: mpsc::Sender<HarnessEvent>,
+            ) -> anyhow::Result<tm_harness::RunSummary> {
+                let framed = task.framed_brief();
+                let is_comp = framed.starts_with("Rules: this is a Computer session");
+                let _ = events
+                    .send(HarnessEvent::Text {
+                        text: if is_comp { "computer-ready" } else { "not-computer" }.into(),
+                    })
+                    .await;
+                Ok(tm_harness::RunSummary { ok: true, ..Default::default() })
+            }
+        }
+
+        let Some(code) = CodeTools::new(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tm-code-comp-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.clone()));
+        let live = Arc::new(crate::live::Live::new(store));
+        let agent_tools = crate::agent_tools::AgentTools::new(dir.clone(), live.clone(), Arc::new(FakeCompHarness), None);
+        let disabled_comp = crate::computer_use::ComputerTools::new(false, live);
+        let cdp = crate::browser_cdp::BrowserCdpTools::for_coding_run(true);
+        code.attach_agent_tools(agent_tools.clone());
+        code.attach_computer_tools(disabled_comp, cdp);
+        let gate = Arc::new(WorktreeGate::new(&dir, vec![]).with_computer_browser());
+        code.attach("agent", &dir, gate, None);
+
+        let grant = Grant { run: "r-code-comp".into(), page: "agent".into(), unit: String::new() };
+        let denied = code.run(&grant, r#"return await computer("screen");"#).await.unwrap();
+        assert!(denied.contains("Computer access is disabled"), "expected computer() to reject when disabled, got {denied}");
+
+        agent_tools.set_computer_use(true);
+        let out = code
+            .run(&grant, r#"return await computerAgent({ task: "Check dashboard" });"#)
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&out).expect("JSON output from computerAgent");
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        assert_eq!(parsed["type"], "computer", "{parsed}");
+        assert_eq!(parsed["role"], "Computer Operator", "{parsed}");
+        assert_eq!(parsed["reply"], "computer-ready", "{parsed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -182,6 +182,7 @@ pub struct AgentTools {
     mcp_ctx: RwLock<Option<(Arc<McpState>, String)>>,
     dev_tools: RwLock<Option<Arc<crate::dev_tools::DevTools>>>,
     status_tools: RwLock<Option<Arc<crate::code::StatusTools>>>,
+    computer_use_enabled: RwLock<bool>,
     max_depth: usize,
     delegate_seq: AtomicU64,
     expected_schemas: Mutex<HashMap<String, Value>>,
@@ -205,6 +206,7 @@ impl AgentTools {
             mcp_ctx: RwLock::new(None),
             dev_tools: RwLock::new(None),
             status_tools: RwLock::new(None),
+            computer_use_enabled: RwLock::new(false),
             max_depth: 3,
             delegate_seq: AtomicU64::new(1),
             expected_schemas: Mutex::new(HashMap::new()),
@@ -222,6 +224,16 @@ impl AgentTools {
 
     pub fn attach_status_tools(&self, status: Arc<crate::code::StatusTools>) {
         *self.status_tools.write().unwrap() = Some(status);
+    }
+
+    /// Enable or disable delegating specialist Computer Operator subagents (`type="computer"`
+    /// or `computer_use=true`) for the active project or run.
+    pub fn set_computer_use(&self, enabled: bool) {
+        *self.computer_use_enabled.write().unwrap() = enabled;
+    }
+
+    pub fn has_computer_access(&self) -> bool {
+        *self.computer_use_enabled.read().unwrap() || crate::computer_use::computer_use_env_enabled()
     }
 
     fn parent_tag(&self, grant: &Grant) -> Value {
@@ -428,12 +440,6 @@ impl AgentTools {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| self.default_model.clone());
-        let raw_role = args
-            .get("role")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("research");
         let explicit_title = args
             .get("title")
             .and_then(Value::as_str)
@@ -445,12 +451,42 @@ impl AgentTools {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let explicit_computer = args.get("computer_use").and_then(Value::as_bool);
+        let default_role = if explicit_type.is_some_and(|t| t.eq_ignore_ascii_case("computer"))
+            || explicit_computer == Some(true)
+        {
+            "computer"
+        } else {
+            "research"
+        };
+        let raw_role = args
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_role);
+        let role_lower = raw_role.to_ascii_lowercase();
         let kind_label = explicit_type
-            .unwrap_or_else(|| match raw_role.to_ascii_lowercase().as_str() {
-                "research" | "review" | "design" | "test" | "implementation" | "general" => raw_role,
-                _ => "research",
-            })
-            .to_ascii_lowercase();
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| match role_lower.as_str() {
+                "research" | "review" | "design" | "test" | "implementation" | "computer" | "general" => {
+                    role_lower.clone()
+                }
+                r if explicit_computer == Some(true)
+                    || r.contains("computer")
+                    || r.contains("desktop") =>
+                {
+                    "computer".into()
+                }
+                _ => "research".into(),
+            });
+        let wants_computer = explicit_computer == Some(true) || kind_label == "computer";
+        if wants_computer && !self.has_computer_access() {
+            return Err(
+                "Computer access is disabled for this project/run; ask the user to enable Computer Access in Settings or the composer, or call `ask_user` instead."
+                    .into(),
+            );
+        }
         let display_title = explicit_title
             .map(str::to_string)
             .unwrap_or_else(|| format_subagent_title(raw_role));
@@ -527,6 +563,7 @@ impl AgentTools {
             "harness": harness.id(),
             "isolation": iso_label,
             "writable": writable,
+            "computer_use": wants_computer,
             "call": 1,
         });
         if let Some(ref m) = model {
@@ -545,6 +582,7 @@ impl AgentTools {
                 "model": model,
                 "isolation": iso_label,
                 "writable": writable,
+                "computer_use": wants_computer,
                 "task": task_brief.chars().take(180).collect::<String>(),
             }),
         );
@@ -559,6 +597,7 @@ impl AgentTools {
                 "parent": parent_id,
                 "isolation": iso_label,
                 "writable": writable,
+                "computer_use": wants_computer,
             }),
         );
 
@@ -570,15 +609,24 @@ impl AgentTools {
         } else {
             String::new()
         };
+        let role_instructions = if wants_computer {
+            if writable {
+                "Focus strictly on the assigned task below using workspace tools, `.flow` (`flow_query`), LSP/dev tools, Virtual Chrome CDP (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_cdp_click`, `browser_batch`, `browser_eval`, `browser_extract`), and desktop automation (`computer_screen`, `computer_act` with normalized 0–1000 coords). Call `ask_user` or `request_secret` if login, 2FA, CAPTCHA, or billing confirmation is needed, and never echo raw secrets in your report."
+            } else {
+                "Focus strictly on accomplishing this setup/verification task using Virtual Chrome CDP (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_cdp_click`, `browser_batch`, `browser_eval`, `browser_extract`) for web dashboards/OAuth portals and desktop automation (`computer_screen`, `computer_act` with normalized 0–1000 coords) for local desktop apps. Call `ask_user` or `request_secret` whenever login, 2FA, CAPTCHA, or billing confirmation is needed. Return a concise, factual report of actions verified and non-secret outputs (never echo raw secrets)."
+            }
+        } else {
+            "Focus strictly on the assigned task below using `.flow` (`flow_query`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names."
+        };
         let brief = format!(
             "[Subagent {child_id} | role: {display_title} ({kind_label}) | depth: {}/{}]\n\
-             Focus strictly on the assigned task below using `.flow` (`flow_query`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names.\n\n\
+             {role_instructions}\n\n\
              Task:\n{task_brief}{schema_note}",
             depth + 1,
             self.max_depth
         );
 
-        let worker_task = WorkerTask {
+        let mut worker_task = WorkerTask {
             brief,
             cwd: cwd.clone(),
             model: model.clone(),
@@ -595,6 +643,9 @@ impl AgentTools {
             output_schema: None,
             user_mcp_servers: Vec::new(),
         };
+        if wants_computer {
+            worker_task.allow_desktop_tools();
+        }
         let dict_prefixes = vec![
             "dictionary__".into(),
             "mcp__dictionary__".into(),
@@ -604,6 +655,9 @@ impl AgentTools {
         let mut wgate = WorktreeGate::new(&cwd, dict_prefixes).with_public_https_fetch();
         if !writable {
             wgate = wgate.read_only();
+        }
+        if wants_computer {
+            wgate = wgate.with_computer_browser();
         }
         if harness.has_native_search() {
             wgate = wgate.with_native_search();
@@ -1461,7 +1515,8 @@ impl Extension for AgentTools {
                     "task": { "type": "string", "description": "Self-contained brief for the subagent" },
                     "role": { "type": "string", "description": "Job-title role (e.g. 'Rust Architecture Researcher', 'Frontend UX Researcher')" },
                     "title": { "type": "string", "description": "Optional display title overriding role label" },
-                    "type": { "type": "string", "enum": ["research", "review", "design", "test", "implementation", "general"], "description": "Specialist subagent type" },
+                    "type": { "type": "string", "enum": ["research", "review", "design", "test", "implementation", "computer", "general"], "description": "Specialist subagent type ('computer' grants desktop & Virtual Chrome CDP tools)" },
+                    "computer_use": { "type": "boolean", "description": "Grant desktop (computer_screen/computer_act) and Virtual Chrome CDP browser tools (requires Computer Access enabled)" },
                     "harness": { "type": "string", "description": "Optional provider id (defaults to active harness)" },
                     "model": { "type": "string", "description": "Optional model id" },
                     "isolation": { "type": "string", "enum": ["inherit", "worktree"], "description": "Run in inherited workspace or isolated git worktree" },
@@ -1472,7 +1527,7 @@ impl Extension for AgentTools {
             });
             tools.push(json!({
                 "name": "delegate_task",
-                "description": "Spawn a specialist child subagent (streams live inside the run thread, inherits .flow code-graph, LSP, git/PR, web, and sub-delegation tools) on the current or another configured harness/model.",
+                "description": "Spawn a specialist child subagent (use type='computer' for desktop & Virtual Chrome CDP setup when Computer Access is enabled; streams live inside the run thread and inherits .flow, LSP, git/PR, web, and sub-delegation tools) on the current or another configured harness/model.",
                 "inputSchema": single_task_schema
             }));
             tools.push(json!({
@@ -1533,6 +1588,7 @@ fn format_subagent_title(raw: &str) -> String {
         "design" => "Designer".into(),
         "test" => "Tester".into(),
         "implementation" => "Implementer".into(),
+        "computer" => "Computer Operator".into(),
         _ => {
             let mut chars = trimmed.chars();
             match chars.next() {
@@ -1600,6 +1656,7 @@ mod tests {
     #[test]
     fn subagent_title_formats_single_word_and_preserves_custom_roles() {
         assert_eq!(format_subagent_title("research"), "Researcher");
+        assert_eq!(format_subagent_title("computer"), "Computer Operator");
         assert_eq!(format_subagent_title("Rust Architecture Researcher"), "Rust Architecture Researcher");
         assert_eq!(format_subagent_title("  "), "Subagent");
     }
@@ -1698,6 +1755,82 @@ mod tests {
         assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "thought"));
         assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "tool_call"));
         assert!(entries.iter().any(|e| e["agent"]["id"] == "delegate/d1-1" && e["kind"] == "end" && e["ok"] == true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_computer_grants_desktop_rules_and_respects_computer_use_flag() {
+        struct CaptureComputerHarness {
+            seen_framed: Mutex<Option<String>>,
+            browser_allowed: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl Harness for CaptureComputerHarness {
+            fn id(&self) -> &'static str {
+                "fake"
+            }
+
+            async fn run(
+                &self,
+                task: WorkerTask,
+                gate: Arc<dyn PermissionGate>,
+                events: mpsc::Sender<HarnessEvent>,
+            ) -> anyhow::Result<tm_harness::RunSummary> {
+                *self.seen_framed.lock().unwrap() = Some(task.framed_brief());
+                let decision = gate
+                    .decide_async(&tm_harness::PermissionRequest {
+                        tool: "mcp_dictionary_browser_cdp_click".into(),
+                        kind: tm_harness::ToolKind::Browser,
+                        paths: Vec::new(),
+                        command: None,
+                        url: None,
+                    })
+                    .await;
+                *self.browser_allowed.lock().unwrap() = decision == tm_harness::Decision::Allow;
+                let _ = events.send(HarnessEvent::Text { text: "Configured portal".into() }).await;
+                Ok(tm_harness::RunSummary::default())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("tm-del-comp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = Arc::new(CaptureComputerHarness {
+            seen_framed: Mutex::new(None),
+            browser_allowed: Mutex::new(false),
+        });
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness.clone(), Some("mock-1".into()));
+        let grant = Grant { run: "r-comp".into(), page: "master".into(), unit: String::new() };
+
+        // Disabled by default -> clear error telling agent to ask user or toggle Computer Access.
+        let denied = tools
+            .call(&grant, "delegate_task", &json!({ "type": "computer", "task": "Open dashboard" }))
+            .await
+            .unwrap();
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert!(denied["content"][0]["text"].as_str().unwrap_or("").contains("Computer access is disabled"));
+
+        // Enable Computer Access -> spawns Computer Operator with COMPUTER_SESSION_RULES & CDP gate.
+        tools.set_computer_use(true);
+        let ok_res = tools
+            .call(&grant, "delegate_task", &json!({ "type": "computer", "task": "Sign into console" }))
+            .await
+            .unwrap();
+        assert_ne!(ok_res["isError"], true, "{ok_res}");
+        let payload: Value = serde_json::from_str(ok_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["type"], "computer");
+        assert_eq!(payload["role"], "Computer Operator");
+
+        let framed = harness.seen_framed.lock().unwrap().clone().unwrap();
+        assert!(framed.starts_with("Rules: this is a Computer session"), "unexpected framed brief: {framed}");
+        assert!(*harness.browser_allowed.lock().unwrap(), "expected Virtual Chrome CDP browser_cdp_click allowed");
+
+        let del_grant = Grant { run: "r-comp".into(), page: "master".into(), unit: "delegate:1:d1-2".into() };
+        assert_eq!(WebRole::agent_tag(&del_grant), json!({ "id": "delegate/d1-2", "role": "subagent" }));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

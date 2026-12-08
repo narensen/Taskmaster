@@ -716,12 +716,15 @@ export interface AgentEntry {
     | "thread_merged"
     | "thread_sent"
     | "watch_pull_request"
+    | "computer_use"
     | "device_screenshot"
     | "meet_joined"
     | "meet_caption"
     | "meet_spoke"
     | "meet_chat"
     | "meet_left";
+  /** Desktop/browser audit action name for `computer_use` entries. */
+  action?: string;
   /** Tool call id, on a `tool_call` and on the `output` that belongs to it. */
   id?: string;
   text?: string;

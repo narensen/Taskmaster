@@ -1881,6 +1881,9 @@ impl WebRole {
     }
 
     pub(crate) fn agent_tag(grant: &Grant) -> Value {
+        if let Some(child_id) = grant.unit.strip_prefix("delegate:").and_then(|rest| rest.split(':').nth(1)) {
+            return json!({ "id": format!("delegate/{child_id}"), "role": "subagent" });
+        }
         match grant.page.as_str() {
             "master" | "planner" => json!({ "id": "master", "role": "planner" }),
             "reviewer" => json!({ "id": "reviewer", "role": "reviewer" }),

@@ -844,8 +844,12 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     // runs can set up local services, dashboards, or desktop dependencies while coding.
     let computer_enabled =
         config.computer_use.unwrap_or(loaded_settings.computer_use) || crate::computer_use::computer_use_env_enabled();
+    agent_tools.set_computer_use(computer_enabled);
     let computer_tools = crate::computer_use::ComputerTools::new(computer_enabled, live.clone());
     let browser_cdp_tools = crate::browser_cdp::BrowserCdpTools::for_coding_run(computer_enabled);
+    if let Some(code) = &code {
+        code.attach_computer_tools(computer_tools.clone(), browser_cdp_tools.clone());
+    }
     let meet_tools = crate::meet::MeetTools::new(Arc::clone(&browser_cdp_tools), live.clone(), project.clone());
     // Schema-enforced `submit_plan` MCP tool for the planner.
     let plan_tools = crate::plan_tools::PlanTools::new();
@@ -1728,7 +1732,8 @@ impl Driver {
         let single_phase = !self.small && self.single_phase_pass(prompt);
         let fresh = self.fresh_project(prompt)?;
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
-        let no_tools_plan = self.small || (fresh && !self.web_access.planner_can_research());
+        let no_tools_plan =
+            self.small || (fresh && !self.web_access.planner_can_research() && !self.computer_use_enabled);
         brief.push_str(
             "\n\nResponse format: write a concise explanation in normal markdown prose so the user can follow your architecture and decisions, \
              then emit the structured plan inside `<tm_plan>...</tm_plan>` tags — containing either one valid JSON plan object (without code fences) \
@@ -2368,8 +2373,8 @@ impl Driver {
         brief.push_str(&self.skills_offer(prompt));
         if self.computer_use_enabled {
             brief.push_str(
-                "\nComputer & Virtual Browser access is enabled for this run (`computer_screen`, `computer_act`, `browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_eval`). \
-                 If the build needs external dashboard/service setup, local desktop apps, OAuth/API key provisioning, or live interactive browser verification while coding, agents can use these tools directly (prefer CLI/shell when faster, and call `ask_user` or `request_secret` whenever credentials, 2FA, or billing confirmation are required).\n",
+                "\nComputer & Virtual Browser access is enabled for this run (`computer_screen`, `computer_act`, Virtual Chrome CDP `browser_tabs`/`browser_dom`/`browser_fill`/`browser_cdp_click`/`browser_batch`/`browser_eval`/`browser_extract`). \
+                 If planning or implementation requires external dashboard/service setup, OAuth/API key provisioning, installing/configuring desktop apps, or interactive browser verification, you can delegate immediately to a specialist Computer Operator subagent (`delegate_task(type=\"computer\", role=\"Computer Setup Operator\", task=...)` or in `run_code` `computerAgent(task)`) or assign setup steps to coding workers (prefer CLI/shell when faster, and call `ask_user` / `request_secret` whenever login, 2FA, CAPTCHA, or billing confirmation are needed).\n",
             );
         }
         Ok(brief)
@@ -7233,9 +7238,9 @@ impl Driver {
             let tabs_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_tabs");
             let dom_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_dom");
             let fill_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_fill");
-            let click_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_click");
+            let click_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_cdp_click");
             out.push_str(&format!(
-                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), and Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`) are available to configure local services, dashboards, or desktop apps while coding. Prefer shell/CLI first; use Virtual Chrome CDP for web dashboards/setup; call `ask_user` or `request_secret` for passwords, 2FA, or billing."
+                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `browser_batch`, `browser_eval`), and `run_code` helpers `computer(op, args)` / `computerAgent(task)` (or `delegate_task(type=\"computer\")` / `subagent({{type:\"computer\",role:\"Computer Setup Operator\",task}})`) are available to configure local services, dashboards, OAuth/API keys, or desktop apps while coding. Prefer shell/CLI first; delegate UI/dashboard setup to a `type=\"computer\"` subagent so coding stays focused; call `ask_user` or `request_secret` for login, 2FA, or billing."
             ));
         }
         out.push('\n');

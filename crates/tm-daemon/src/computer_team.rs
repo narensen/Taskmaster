@@ -1445,15 +1445,7 @@ impl ComputerTeamManager {
                     let mgr_c = Arc::clone(&mgr_term);
                     let sid_c = sid_term.clone();
                     Box::pin(async move {
-                        let (agent_id, agent_name) = if agent_page == "main" {
-                            ("main".to_string(), "Main Agent".to_string())
-                        } else if let Some(sess) = mgr_c.get(&sid_c)
-                            && let Some(active) = sess.agents.iter().rev().find(|a| a.id != "main" && a.status == "working")
-                        {
-                            (active.id.clone(), active.name.clone())
-                        } else {
-                            ("worker".to_string(), "Specialist Agent".to_string())
-                        };
+                        let (agent_id, agent_name) = resolve_handoff_agent(&mgr_c, &sid_c, &agent_page);
                         let decision = mgr_c
                             .wait_for_human(
                                 &sid_c,
@@ -1481,6 +1473,44 @@ impl ComputerTeamManager {
                         Ok(!declined)
                     })
                 });
+            let mgr_pw = Arc::clone(self);
+            let sid_pw = session_id.to_string();
+            let password_prompter: crate::computer_access::TerminalPasswordPrompter =
+                Arc::new(move |agent_page, why, cmd_preview| {
+                    let mgr_p = Arc::clone(&mgr_pw);
+                    let sid_p = sid_pw.clone();
+                    Box::pin(async move {
+                        let (agent_id, _) = resolve_handoff_agent(&mgr_p, &sid_p, &agent_page);
+                        let secret_key = format!("TERM_PWD_{}", sid_p.replace('-', "_"));
+                        let decision = mgr_p
+                            .wait_for_human(
+                                &sid_p,
+                                &agent_id,
+                                HumanHandoffPrompt {
+                                    agent_name: "Terminal Password".into(),
+                                    category: "secret".into(),
+                                    reason: secret_key.clone(),
+                                    instructions: format!(
+                                        "{why}:\n`{cmd_preview}`\n\nEnter the password so the command can continue (piped privately to stdin once and never logged or saved on disk)."
+                                    ),
+                                    options: Vec::new(),
+                                },
+                            )
+                            .await;
+                        use crate::secrets::SecretVault as _;
+                        let vault = crate::secrets::OsKeychain::new(crate::secrets::OsKeychain::default_path());
+                        let pw = if decision.resume {
+                            vault.get("taskmaster-secrets", &secret_key).ok().flatten()
+                        } else {
+                            None
+                        };
+                        let _ = vault.delete("taskmaster-secrets", &secret_key);
+                        if let Some(ref s) = pw {
+                            crate::secrets::register_secret(s);
+                        }
+                        Ok(pw.filter(|s| !s.is_empty()))
+                    })
+                });
             let default_cwd = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
@@ -1491,6 +1521,7 @@ impl ComputerTeamManager {
                 comp_settings.approval_mode.clone(),
                 Some(confirmer),
             )
+            .with_password_prompter(password_prompter)
         } else {
             crate::computer_access::TerminalConfig::disabled()
         };
@@ -2612,15 +2643,7 @@ impl Extension for TeamTools {
             if options.is_empty() && should_default_yes_no(&category, &reason) {
                 options = vec!["Yes".into(), "No".into()];
             }
-            let (agent_id, agent_name) = if grant.page == "main" {
-                ("main".to_string(), "Main Agent".to_string())
-            } else if let Some(sess) = self.manager.get(&self.session_id)
-                && let Some(active) = sess.agents.iter().rev().find(|a| a.id != "main" && a.status == "working")
-            {
-                (active.id.clone(), active.name.clone())
-            } else {
-                ("worker".to_string(), "Specialist Agent".to_string())
-            };
+            let (agent_id, agent_name) = resolve_handoff_agent(&self.manager, &self.session_id, &grant.page);
             let decision = self
                 .manager
                 .wait_for_human(
@@ -2889,6 +2912,18 @@ fn build_peer_bots_prompt_block(current_bot_id: &str, all_bots: &[crate::bots::B
         out.push_str(&format!("\n- @{} (\"{}\"){tag}{caps}", peer.id, peer.name));
     }
     out
+}
+
+fn resolve_handoff_agent(mgr: &ComputerTeamManager, sid: &str, agent_page: &str) -> (String, String) {
+    if agent_page == "main" {
+        ("main".to_string(), "Main Agent".to_string())
+    } else if let Some(sess) = mgr.get(sid)
+        && let Some(active) = sess.agents.iter().rev().find(|a| a.id != "main" && a.status == "working")
+    {
+        (active.id.clone(), active.name.clone())
+    } else {
+        ("worker".to_string(), "Specialist Agent".to_string())
+    }
 }
 
 fn normalize_tool_name(name: &str) -> &str {

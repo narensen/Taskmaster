@@ -47,12 +47,21 @@ pub type TerminalConfirmer = Arc<
         + Sync,
 >;
 
+/// Async masked-password callback used by [`use_terminal`] when a command requests a sudo/terminal password.
+/// Arguments: `(agent_page, reason, command_preview)` -> `Ok(Some(password))` to retry via stdin, `Ok(None)` if cancelled.
+pub type TerminalPasswordPrompter = Arc<
+    dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 pub struct TerminalConfig {
     pub enabled: bool,
     pub default_cwd: PathBuf,
     pub approval_mode: String,
     pub confirmer: Option<TerminalConfirmer>,
+    pub password_prompter: Option<TerminalPasswordPrompter>,
 }
 
 impl TerminalConfig {
@@ -62,6 +71,7 @@ impl TerminalConfig {
             default_cwd: home_dir(),
             approval_mode: "confirm_sensitive".into(),
             confirmer: None,
+            password_prompter: None,
         }
     }
 
@@ -75,7 +85,13 @@ impl TerminalConfig {
             default_cwd,
             approval_mode: approval_mode.into(),
             confirmer,
+            password_prompter: None,
         }
+    }
+
+    pub fn with_password_prompter(mut self, prompter: TerminalPasswordPrompter) -> Self {
+        self.password_prompter = Some(prompter);
+        self
     }
 }
 
@@ -1076,20 +1092,21 @@ impl ComputerAccessTools {
             (TerminalRisk::Standard, _) => None,
         };
 
+        let preview: String = command
+            .replace('\r', " ")
+            .replace('\n', " ; ")
+            .chars()
+            .take(240)
+            .collect();
+
         if let Some(why) = confirm_reason {
             let Some(confirmer) = &self.terminal.confirmer else {
                 bail!("terminal command requires user confirmation ({why}), but no interactive confirmation channel is attached");
             };
-            let preview: String = command
-                .replace('\r', " ")
-                .replace('\n', " ; ")
-                .chars()
-                .take(240)
-                .collect();
             let approved = (confirmer)(
                 grant.page.clone(),
                 why.to_string(),
-                preview,
+                preview.clone(),
                 cwd.display().to_string(),
             )
             .await?;
@@ -1099,84 +1116,52 @@ impl ComputerAccessTools {
         }
 
         let started = Instant::now();
-        let mut cmd = build_shell_command(command);
-        cmd.current_dir(&cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("DEBIAN_FRONTEND", "noninteractive")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("NPM_CONFIG_YES", "true")
-            .env("NO_COLOR", "1")
-            .env("TERM", "dumb");
-        if stdin_data.is_some() {
-            cmd.stdin(Stdio::piped());
-        } else {
-            cmd.stdin(Stdio::null());
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
+        let (mut exit_code, mut timed_out, mut stdout, mut stdout_trunc, mut stderr, mut stderr_trunc) =
+            exec_shell_once(command, &cwd, timeout_secs, stdin_data.clone(), &extra_env).await?;
+        let mut password_used = false;
+        let mut note: Option<String> = None;
 
-        let (mut child, guard) =
-            tm_harness::spawn_grouped(&mut cmd).context("failed to spawn terminal shell")?;
-
-        if let Some(input) = stdin_data
-            && let Some(mut child_stdin) = child.stdin.take()
+        if (exit_code != 0 || timed_out)
+            && stdin_data.is_none()
+            && output_requests_password(command, &stdout, &stderr)
         {
-            tokio::spawn(async move {
-                let _ = child_stdin.write_all(input.as_bytes()).await;
-                let _ = child_stdin.shutdown().await;
-            });
+            if let Some(prompter) = &self.terminal.password_prompter {
+                match (prompter)(
+                    grant.page.clone(),
+                    "Terminal command requested a password".into(),
+                    preview.clone(),
+                )
+                .await?
+                {
+                    Some(pw) if !pw.is_empty() => {
+                        crate::secrets::register_secret(&pw);
+                        let retry_cmd = inject_sudo_stdin(command).unwrap_or_else(|| command.to_string());
+                        let (ec, to, out, out_t, err, err_t) = exec_shell_once(
+                            &retry_cmd,
+                            &cwd,
+                            timeout_secs,
+                            Some(format!("{pw}\n")),
+                            &extra_env,
+                        )
+                        .await?;
+                        exit_code = ec;
+                        timed_out = to;
+                        stdout = out.replace(&pw, "[REDACTED]");
+                        stderr = err.replace(&pw, "[REDACTED]");
+                        stdout_trunc = out_t;
+                        stderr_trunc = err_t;
+                        password_used = true;
+                    }
+                    _ => {
+                        note = Some("Command asked for a password and password entry was cancelled.".into());
+                    }
+                }
+            } else {
+                note = Some("Command asked for a password (`sudo` / interactive prompt), but no password prompter is attached. Call `request_secret` or pass non-interactive flags.".into());
+            }
         }
 
-        let out_task = child.stdout.take().map(|stream| {
-            tokio::spawn(async move { read_bounded_stream(stream, TERMINAL_MAX_CAPTURE_BYTES).await })
-        });
-        let err_task = child.stderr.take().map(|stream| {
-            tokio::spawn(async move { read_bounded_stream(stream, TERMINAL_MAX_CAPTURE_BYTES).await })
-        });
-
-        let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
-        let (exit_code, timed_out) = match wait_res {
-            Ok(Ok(status)) => {
-                // Reap any lingering background grandchildren spawned by the command on clean exit?
-                // Keep exit code and disarm group kill only after normal exit so clean short-lived
-                // commands finish without signaling already-exited PIDs.
-                let code = status.code().unwrap_or(-1);
-                let _ = guard.release(&mut child).await;
-                (code, false)
-            }
-            Ok(Err(e)) => {
-                let _ = guard.release(&mut child).await;
-                return Err(anyhow::anyhow!("failed waiting for terminal command: {e}"));
-            }
-            Err(_) => {
-                let _ = guard.release(&mut child).await;
-                (-1, true)
-            }
-        };
-
-        let (raw_stdout, out_overflow) = match out_task {
-            Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or_default(),
-            None => (Vec::new(), false),
-        };
-        let (raw_stderr, err_overflow) = match err_task {
-            Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or_default(),
-            None => (Vec::new(), false),
-        };
-
-        let (stdout, stdout_trunc) = format_bounded_output(&raw_stdout, out_overflow);
-        let (stderr, stderr_trunc) = format_bounded_output(&raw_stderr, err_overflow);
         let duration_ms = started.elapsed().as_millis() as u64;
-
         let mut res = json!({
             "ok": exit_code == 0 && !timed_out,
             "exit_code": exit_code,
@@ -1188,10 +1173,15 @@ impl ComputerAccessTools {
             "stdout_truncated": stdout_trunc,
             "stderr_truncated": stderr_trunc,
         });
+        if password_used {
+            res["password_used"] = json!(true);
+        }
         if timed_out {
             res["note"] = json!(format!(
                 "Command timed out after {timeout_secs}s and its process group was terminated. Pass a higher `timeout_secs` (up to {TERMINAL_MAX_TIMEOUT_SECS}) or non-interactive flags (`--yes` / `-y`) if the command waited for input."
             ));
+        } else if let Some(msg) = note {
+            res["note"] = json!(msg);
         }
         Ok(res)
     }
@@ -1649,6 +1639,152 @@ pub fn classify_terminal_command(command: &str) -> TerminalRisk {
     TerminalRisk::Standard
 }
 
+async fn exec_shell_once(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+    stdin_data: Option<String>,
+    extra_env: &[(String, String)],
+) -> Result<(i32, bool, String, bool, String, bool)> {
+    let mut cmd = build_shell_command(command);
+    cmd.current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("NPM_CONFIG_YES", "true")
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb");
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let (mut child, guard) = tm_harness::spawn_grouped(&mut cmd).context("failed to spawn terminal shell")?;
+    if let Some(input) = stdin_data
+        && let Some(mut child_stdin) = child.stdin.take()
+    {
+        tokio::spawn(async move {
+            let _ = child_stdin.write_all(input.as_bytes()).await;
+            let _ = child_stdin.shutdown().await;
+        });
+    }
+
+    let out_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(async move { read_bounded_stream(s, TERMINAL_MAX_CAPTURE_BYTES).await }));
+    let err_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(async move { read_bounded_stream(s, TERMINAL_MAX_CAPTURE_BYTES).await }));
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+    let (exit_code, timed_out) = match wait_res {
+        Ok(Ok(status)) => {
+            let code = status.code().unwrap_or(-1);
+            let _ = guard.release(&mut child).await;
+            (code, false)
+        }
+        Ok(Err(e)) => {
+            let _ = guard.release(&mut child).await;
+            return Err(anyhow::anyhow!("failed waiting for terminal command: {e}"));
+        }
+        Err(_) => {
+            let _ = guard.release(&mut child).await;
+            (-1, true)
+        }
+    };
+
+    let (raw_stdout, out_overflow) = match out_task {
+        Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
+    let (raw_stderr, err_overflow) = match err_task {
+        Some(t) => tokio::time::timeout(Duration::from_secs(2), t)
+            .await
+            .ok()
+            .and_then(std::result::Result::ok)
+            .unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
+    let (stdout, stdout_trunc) = format_bounded_output(&raw_stdout, out_overflow);
+    let (stderr, stderr_trunc) = format_bounded_output(&raw_stderr, err_overflow);
+    Ok((exit_code, timed_out, stdout, stdout_trunc, stderr, stderr_trunc))
+}
+
+/// True when process output indicates `sudo`/`doas`/CLI failed due to a missing terminal password.
+pub fn output_requests_password(command: &str, stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
+    if combined.contains("a terminal is required to read the password")
+        || combined.contains("a password is required")
+        || combined.contains("no password was provided")
+        || combined.contains("[sudo] password for")
+        || combined.contains("sudo: incorrect password")
+        || combined.contains("doas: authentication failed")
+        || combined.contains("enter sudo password")
+    {
+        return true;
+    }
+    if has_word(&command.to_ascii_lowercase(), "sudo")
+        && (combined.contains("sorry, try again") || combined.contains("password:"))
+    {
+        return true;
+    }
+    combined
+        .lines()
+        .any(|line| matches!(line.trim().trim_end_matches(' '), "password:" | "enter password:"))
+}
+
+/// Rewrite leading/chained `sudo` invocations to `sudo -S -p ''` so passwords pass cleanly over stdin.
+pub fn inject_sudo_stdin(command: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(command.len() + 16);
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|');
+        if at_boundary && command[i..].starts_with("sudo") {
+            let after = i + 4;
+            let space_after = after < bytes.len() && matches!(bytes[after], b' ' | b'\t');
+            if space_after {
+                let rest = command[after..].trim_start_matches([' ', '\t']);
+                if !rest.starts_with("-S") {
+                    out.push_str("sudo -S -p '' ");
+                    if let Some(after_n) = rest.strip_prefix("-n")
+                        && (after_n.is_empty() || after_n.starts_with([' ', '\t']))
+                    {
+                        let consumed = after + (command[after..].len() - after_n.len());
+                        i = consumed;
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    } else {
+                        i = after;
+                        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                            i += 1;
+                        }
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let ch = command[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1833,5 +1969,34 @@ mod tests {
         let tbody: Value = serde_json::from_str(timed["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(tbody["timed_out"], true);
         assert_eq!(tbody["ok"], false);
+
+        // Password detection, sudo -S rewriting, and stdin password retry with secret redaction.
+        assert!(output_requests_password(
+            "sudo apt update",
+            "",
+            "sudo: a terminal is required to read the password; either use the -S option"
+        ));
+        assert!(!output_requests_password("ls /root", "", "ls: cannot open directory '/root': Permission denied"));
+        assert_eq!(inject_sudo_stdin("sudo apt update").as_deref(), Some("sudo -S -p '' apt update"));
+        assert_eq!(inject_sudo_stdin("sudo -n id && echo ok").as_deref(), Some("sudo -S -p '' id && echo ok"));
+        assert_eq!(inject_sudo_stdin("sudo -S id"), None);
+
+        let prompter: TerminalPasswordPrompter =
+            Arc::new(|_, _, _| Box::pin(async { Ok(Some("hunter2-secret-pw".into())) }));
+        let pw_tools = ComputerAccessTools::with_terminal(
+            true,
+            Arc::clone(&cdp),
+            TerminalConfig::enabled(tmp.clone(), "autonomous", None).with_password_prompter(prompter),
+        );
+        let cmd = "read -r pw || { echo '[sudo] password for user: sudo: a terminal is required to read the password' >&2; exit 1; }; printf 'auth-ok:%s' \"$pw\"";
+        let retried = pw_tools
+            .call(&grant, "use_terminal", &json!({ "command": cmd }))
+            .await
+            .expect("handled");
+        let pbody: Value = serde_json::from_str(retried["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(pbody["ok"], true, "{pbody}");
+        assert_eq!(pbody["password_used"], true);
+        assert!(!pbody["stdout"].as_str().unwrap().contains("hunter2-secret-pw"));
+        assert!(pbody["stdout"].as_str().unwrap().contains("auth-ok:[REDACTED]"));
     }
 }

@@ -947,6 +947,12 @@ impl Session {
             }
             Some("session/request_permission") => {
                 let mut request = permission_request(&params["toolCall"]);
+                if request.tool == "call_mcp_tool"
+                    && let Some(id) = params["toolCall"]["toolCallId"].as_str()
+                    && let Some(known) = self.tool_names.get(id)
+                {
+                    request.tool = known.clone();
+                }
                 let prefix = self.dictionary_prefix.as_deref();
                 if prefix.is_some_and(|p| request.tool.starts_with(p)) {
                     request.kind = if is_browser_tool(&request.tool) { ToolKind::Browser } else { ToolKind::Dictionary };
@@ -1712,37 +1718,90 @@ fn read_cost(result: &Value) -> Option<f64> {
     places.iter().find_map(|place| keys.iter().find_map(|key| place[*key].as_f64()))
 }
 
+/// Parse a wrapped MCP invocation (`call_mcp_tool` / `UseTool` / `use_tool`) into
+/// `(optional_server, tool_name)`.
+fn mcp_wrapper_parts(raw: &Value) -> Option<(Option<String>, String)> {
+    let parsed_buf;
+    let obj = if let Some(s) = raw.as_str() {
+        parsed_buf = serde_json::from_str::<Value>(s).ok()?;
+        &parsed_buf
+    } else {
+        raw
+    };
+    let tool = obj["ToolName"]
+        .as_str()
+        .or_else(|| obj["toolName"].as_str())
+        .or_else(|| obj["tool_name"].as_str())
+        .or_else(|| obj["tool"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let server = obj["ServerName"]
+        .as_str()
+        .or_else(|| obj["serverName"].as_str())
+        .or_else(|| obj["server_name"].as_str())
+        .or_else(|| obj["server"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some((server, tool.to_string()))
+}
+
+fn parse_json_obj_or_str(val: &Value) -> Option<Value> {
+    if val.is_object() {
+        return Some(val.clone());
+    }
+    if let Some(s) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+        && parsed.is_object()
+    {
+        return Some(parsed);
+    }
+    None
+}
+
 /// Unwrap harness-specific `rawInput` wrappers (such as Grok Build's `UseTool`
-/// `{ "variant": "UseTool", "tool_name": "...", "tool_input": { ... } }`) into the direct tool arguments.
+/// `{ "variant": "UseTool", "tool_name": "...", "tool_input": { ... } }` and Antigravity's
+/// `call_mcp_tool` `{ "ServerName": "...", "ToolName": "...", "Arguments": { ... } }`)
+/// into the direct tool arguments.
 fn unwrap_raw_input(raw: &Value) -> Value {
-    if let Some(ti) = raw.get("tool_input") {
-        if ti.is_object() {
-            return ti.clone();
-        }
-        if let Some(s) = ti.as_str()
-            && let Ok(parsed) = serde_json::from_str::<Value>(s)
-            && parsed.is_object()
+    for key in ["tool_input", "Arguments", "arguments"] {
+        let is_wrapped = key == "tool_input"
+            || raw.get("ToolName").is_some()
+            || raw.get("toolName").is_some()
+            || raw.get("tool_name").is_some()
+            || raw.get("ServerName").is_some()
+            || raw.get("serverName").is_some()
+            || raw.get("server_name").is_some();
+        if is_wrapped
+            && let Some(inner) = raw.get(key)
+            && let Some(parsed) = parse_json_obj_or_str(inner)
         {
             return parsed;
         }
     }
-    if raw.get("tool_name").is_some()
-        && let Some(args) = raw.get("arguments")
-        && args.is_object()
-    {
-        return args.clone();
-    }
     raw.clone()
 }
 
-/// The tool being called. Antigravity gives a `name`; Grok Build puts an MCP tool's name in
-/// its input and a built-in's name in its metadata; the title is the last resort.
+/// The tool being called. Antigravity gives a `name` (or wraps lazy MCP calls in `call_mcp_tool`
+/// with `ServerName`/`ToolName`); Grok Build puts an MCP tool's name in `UseTool` input/metadata;
+/// the title is the last resort.
 fn tool_name(tool_call: &Value) -> String {
+    let raw_name = tool_call["name"].as_str().unwrap_or_default();
+    let is_wrapper = matches!(raw_name, "UseTool" | "use_tool" | "call_mcp_tool");
+    if (is_wrapper || raw_name.is_empty())
+        && let Some((server, tool)) = mcp_wrapper_parts(&tool_call["rawInput"])
+    {
+        return match server {
+            Some(srv) if !tool.starts_with(&format!("{srv}__")) => format!("{srv}__{tool}"),
+            _ => tool,
+        };
+    }
     let direct = tool_call["name"]
         .as_str()
-        .filter(|s| !s.is_empty() && !matches!(*s, "UseTool" | "use_tool"));
+        .filter(|s| !s.is_empty() && !matches!(*s, "UseTool" | "use_tool" | "call_mcp_tool"));
     let name = direct
         .or_else(|| tool_call["rawInput"]["tool_name"].as_str())
+        .or_else(|| tool_call["rawInput"]["ToolName"].as_str())
         .or_else(|| tool_call["_meta"]["x.ai/tool"]["name"].as_str())
         .or_else(|| tool_call["name"].as_str())
         .or_else(|| tool_call["title"].as_str());
@@ -1938,6 +1997,43 @@ mod tests {
         let request = permission_request(&write);
         assert_eq!((request.tool.as_str(), request.kind), ("write", ToolKind::Edit));
         assert_eq!(request.paths, vec![PathBuf::from("/w/greeting.ts")]);
+    }
+
+    #[test]
+    fn unwraps_antigravity_call_mcp_tool_permission_and_arguments() {
+        let call = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-mcp-1",
+            "name": "call_mcp_tool",
+            "kind": "other",
+            "rawInput": {
+                "ServerName": "taskmaster",
+                "ToolName": "computer_act",
+                "Arguments": { "action": "open_url", "url": "https://example.com" }
+            }
+        });
+        let events = update_events(&call);
+        match &events[0] {
+            HarnessEvent::ToolCall { name, input, .. } => {
+                assert_eq!(name, "taskmaster__computer_act");
+                assert_eq!(input["action"], "open_url");
+                assert_eq!(input["url"], "https://example.com");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let req = permission_request(&call);
+        assert_eq!(req.tool, "taskmaster__computer_act");
+        assert_eq!(req.url.as_deref(), Some("https://example.com"));
+        let gate = crate::gate::WorktreeGate::new("/tmp", vec!["taskmaster__".into()]).read_only();
+        assert_eq!(gate.decide(&req), Decision::Allow);
+
+        // Disallowed unknown server still fails WorktreeGate check after unwrapping.
+        let unallowed = permission_request(&json!({
+            "name": "call_mcp_tool",
+            "rawInput": { "ServerName": "unknown", "ToolName": "exec", "Arguments": {} }
+        }));
+        assert_eq!(unallowed.tool, "unknown__exec");
+        assert_eq!(gate.decide(&unallowed), Decision::Deny);
     }
 
     #[test]

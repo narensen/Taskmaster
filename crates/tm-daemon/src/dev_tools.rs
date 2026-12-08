@@ -4,7 +4,7 @@
 //! runner (`proc_start`, `proc_status`, `proc_list`, `proc_kill`).
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -15,6 +15,7 @@ use tm_dictionary::{Extension, Grant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use crate::live::Live;
 use crate::lsp::LspManager;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
 
@@ -29,17 +30,24 @@ struct ManagedProc {
     exited: Arc<Mutex<Option<i32>>>,
     child: Arc<tokio::sync::Mutex<tokio::process::Child>>,
     guard: Option<tm_harness::GroupGuard>,
+    pgid: u32,
+    persist: bool,
+    needs_user_action: Arc<Mutex<bool>>,
+    action_hint: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for ManagedProc {
     fn drop(&mut self) {
-        self.guard.take();
+        if !self.persist {
+            self.guard.take();
+        }
     }
 }
 
 /// Daemon MCP extension exposing LSP, PR/CI/Issue, and background process tools.
 pub struct DevTools {
     root: RwLock<PathBuf>,
+    live: RwLock<Option<Arc<Live>>>,
     lsp: Arc<LspManager>,
     procs: Mutex<HashMap<String, ManagedProc>>,
     pr_watches: Mutex<HashMap<String, tokio::task::AbortHandle>>,
@@ -50,11 +58,16 @@ impl DevTools {
     pub fn new(project: PathBuf) -> Arc<Self> {
         Arc::new(Self {
             root: RwLock::new(project),
+            live: RwLock::new(None),
             lsp: Arc::new(LspManager::new()),
             procs: Mutex::new(HashMap::new()),
             pr_watches: Mutex::new(HashMap::new()),
             next_proc_id: AtomicU64::new(1),
         })
+    }
+
+    pub fn attach_live(&self, live: Arc<Live>) {
+        *self.live.write().unwrap() = Some(live);
     }
 
     pub fn set_root(&self, root: PathBuf) {
@@ -120,11 +133,10 @@ impl DevTools {
         mcp_ok(&serde_json::to_string_pretty(&diags).unwrap_or_else(|_| "[]".into()))
     }
 
-    async fn run_gh(&self, args: &[&str]) -> anyhow::Result<String> {
-        let root = self.active_root();
+    async fn run_gh_in(&self, cwd: &PathBuf, args: &[&str]) -> anyhow::Result<String> {
         let mut cmd = Command::new("gh");
         cmd.args(args)
-            .current_dir(&root)
+            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -138,6 +150,11 @@ impl DevTools {
             anyhow::bail!("{}", stderr.trim().if_empty_then(stdout.trim()));
         }
         Ok(stdout)
+    }
+
+    async fn run_gh(&self, args: &[&str]) -> anyhow::Result<String> {
+        let root = self.active_root();
+        self.run_gh_in(&root, args).await
     }
 
     async fn handle_pr_read(&self, args: &Value) -> Value {
@@ -200,13 +217,21 @@ impl DevTools {
         }
     }
 
-    async fn handle_proc_start(&self, args: &Value) -> Value {
+    async fn handle_proc_start(&self, grant: &Grant, args: &Value) -> Value {
         let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             return mcp_err("`command` is required");
         };
         if self.procs.lock().unwrap().len() >= MAX_MANAGED_PROCS {
             return mcp_err(&format!("maximum of {MAX_MANAGED_PROCS} background processes already active; kill one first"));
         }
+        let persist = args.get("persist").and_then(Value::as_bool).unwrap_or(false);
+        let needs_user_action = args.get("needs_user_action").and_then(Value::as_bool).unwrap_or(false);
+        let action_hint = args
+            .get("action_hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let root = self.active_root();
         let cwd = match args.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             Some(rel) if tm_core::safe_rel(rel) => root.join(rel),
@@ -219,9 +244,19 @@ impl DevTools {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, guard) = match tm_harness::spawn_grouped(&mut cmd) {
-            Ok(pair) => pair,
-            Err(err) => return mcp_err(&format!("could not start process: {err}")),
+        let (mut child, guard, pgid) = if persist {
+            match tm_harness::spawn_detached(&mut cmd) {
+                Ok((ch, pgid)) => (ch, None, pgid),
+                Err(err) => return mcp_err(&format!("could not start persistent process: {err}")),
+            }
+        } else {
+            match tm_harness::spawn_grouped(&mut cmd) {
+                Ok((ch, guard)) => {
+                    let pgid = ch.id().unwrap_or(0);
+                    (ch, Some(guard), pgid)
+                }
+                Err(err) => return mcp_err(&format!("could not start process: {err}")),
+            }
         };
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)));
         let exited = Arc::new(Mutex::new(None));
@@ -244,14 +279,32 @@ impl DevTools {
             });
         }
         let id = format!("proc-{}", self.next_proc_id.fetch_add(1, Ordering::Relaxed));
+        let needs_arc = Arc::new(Mutex::new(needs_user_action));
+        let hint_arc = Arc::new(Mutex::new(action_hint.clone()));
+        let child_arc = Arc::new(tokio::sync::Mutex::new(child));
+        if needs_user_action {
+            self.emit_background_input(grant, &id, command, action_hint.as_deref());
+            self.spawn_exit_clear_watcher(
+                grant.run.clone(),
+                WebRole::agent_tag(grant),
+                id.clone(),
+                child_arc.clone(),
+                exited.clone(),
+                needs_arc.clone(),
+            );
+        }
         let proc_entry = ManagedProc {
             id: id.clone(),
             command: command.to_string(),
             cwd: cwd.clone(),
             logs,
             exited,
-            child: Arc::new(tokio::sync::Mutex::new(child)),
-            guard: Some(guard),
+            child: child_arc,
+            guard,
+            pgid,
+            persist,
+            needs_user_action: needs_arc,
+            action_hint: hint_arc,
         };
         self.procs.lock().unwrap().insert(id.clone(), proc_entry);
         mcp_ok(
@@ -260,22 +313,89 @@ impl DevTools {
                 "command": command,
                 "cwd": cwd.display().to_string(),
                 "status": "running",
+                "persist": persist,
+                "needs_user_action": needs_user_action,
             })
             .to_string(),
         )
     }
 
-    async fn handle_proc_status(&self, args: &Value) -> Value {
+    fn emit_background_input(&self, grant: &Grant, proc_id: &str, command: &str, hint: Option<&str>) {
+        if let Some(live) = self.live.read().unwrap().as_ref() {
+            let prompt = hint
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Background command `{command}` needs user input"));
+            live.push(
+                &grant.run,
+                &WebRole::agent_tag(grant),
+                "interaction_requested",
+                json!({
+                    "id": proc_id,
+                    "run": grant.run,
+                    "kind": "background_input",
+                    "prompt": prompt,
+                }),
+            );
+        }
+    }
+
+    fn spawn_exit_clear_watcher(
+        &self,
+        run: String,
+        agent_tag: Value,
+        proc_id: String,
+        child: Arc<tokio::sync::Mutex<tokio::process::Child>>,
+        exited: Arc<Mutex<Option<i32>>>,
+        needs: Arc<Mutex<bool>>,
+    ) {
+        let live_opt = self.live.read().unwrap().clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let done_code = {
+                    let mut ch = child.lock().await;
+                    match ch.try_wait() {
+                        Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+                        Ok(None) => None,
+                        Err(_) => Some(-1),
+                    }
+                };
+                if let Some(code) = done_code {
+                    *exited.lock().unwrap() = Some(code);
+                    let was_waiting = std::mem::replace(&mut *needs.lock().unwrap(), false);
+                    if was_waiting && let Some(ref live) = live_opt {
+                        live.push(
+                            &run,
+                            &agent_tag,
+                            "interaction_resolved",
+                            json!({ "id": proc_id, "exit_code": code }),
+                        );
+                    }
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn handle_proc_status(&self, grant: &Grant, args: &Value) -> Value {
         let Some(id) = args.get("proc_id").and_then(Value::as_str).map(str::trim) else {
             return mcp_err("`proc_id` is required");
         };
         let tail = args.get("tail_lines").and_then(Value::as_u64).unwrap_or(50).clamp(1, MAX_LOG_LINES as u64) as usize;
-        let (child_arc, logs_arc, exited_arc, command) = {
+        let (child_arc, logs_arc, exited_arc, command, persist, needs_arc, hint_arc) = {
             let guard = self.procs.lock().unwrap();
             let Some(p) = guard.get(id) else {
                 return mcp_err(&format!("unknown proc_id `{id}`"));
             };
-            (p.child.clone(), p.logs.clone(), p.exited.clone(), p.command.clone())
+            (
+                p.child.clone(),
+                p.logs.clone(),
+                p.exited.clone(),
+                p.command.clone(),
+                p.persist,
+                p.needs_user_action.clone(),
+                p.action_hint.clone(),
+            )
         };
         {
             let mut ch = child_arc.lock().await;
@@ -284,6 +404,48 @@ impl DevTools {
             }
         }
         let code = *exited_arc.lock().unwrap();
+        if code.is_some() {
+            let was_waiting = std::mem::replace(&mut *needs_arc.lock().unwrap(), false);
+            if was_waiting && let Some(live) = self.live.read().unwrap().as_ref() {
+                live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "interaction_resolved",
+                    json!({ "id": id, "exit_code": code }),
+                );
+            }
+        } else if let Some(req_needs) = args.get("needs_user_action").and_then(Value::as_bool) {
+            let hint_arg = args
+                .get("action_hint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref h) = hint_arg {
+                *hint_arc.lock().unwrap() = Some(h.clone());
+            }
+            let prev = std::mem::replace(&mut *needs_arc.lock().unwrap(), req_needs);
+            if req_needs && !prev {
+                let effective_hint = hint_arc.lock().unwrap().clone();
+                self.emit_background_input(grant, id, &command, effective_hint.as_deref());
+                self.spawn_exit_clear_watcher(
+                    grant.run.clone(),
+                    WebRole::agent_tag(grant),
+                    id.to_string(),
+                    child_arc,
+                    exited_arc,
+                    needs_arc.clone(),
+                );
+            } else if !req_needs && prev && let Some(live) = self.live.read().unwrap().as_ref() {
+                live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "interaction_resolved",
+                    json!({ "id": id }),
+                );
+            }
+        }
+        let needs_user_action = *needs_arc.lock().unwrap();
         let lines: Vec<String> = {
             let l = logs_arc.lock().unwrap();
             let skip = l.len().saturating_sub(tail);
@@ -295,6 +457,8 @@ impl DevTools {
                 "command": command,
                 "running": code.is_none(),
                 "exit_code": code,
+                "persist": persist,
+                "needs_user_action": needs_user_action,
                 "output": lines.join("\n"),
             })
             .to_string(),
@@ -313,6 +477,8 @@ impl DevTools {
                     "cwd": p.cwd.display().to_string(),
                     "running": code.is_none(),
                     "exit_code": code,
+                    "persist": p.persist,
+                    "needs_user_action": *p.needs_user_action.lock().unwrap(),
                 })
             })
             .collect();
@@ -329,6 +495,11 @@ impl DevTools {
                 if let Some(guard) = p.guard.take() {
                     let mut ch = p.child.lock().await;
                     let _ = guard.release(&mut ch).await;
+                } else {
+                    tm_harness::kill_group(p.pgid);
+                    let mut ch = p.child.lock().await;
+                    let _ = ch.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ch.wait()).await;
                 }
                 mcp_ok(&format!("killed {id}"))
             }
@@ -399,13 +570,58 @@ impl DevTools {
                     return mcp_err("`title` is required for pr_tool(create)");
                 };
                 let body = args.get("body").and_then(Value::as_str).unwrap_or("");
-                let mut gh_args = vec!["pr", "create", "--title", title, "--body", body];
-                if args.get("draft").and_then(Value::as_bool).unwrap_or(false) {
-                    gh_args.push("--draft");
+                let head = args.get("head").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let labels: Vec<String> = args
+                    .get("labels")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let root = self.active_root();
+                let (cwd, resolved_head) = if let Some(branch) = head {
+                    match resolve_worktree_for_branch(&root, branch) {
+                        Ok(wt) => (wt, Some(branch.to_string())),
+                        Err(reason) => return mcp_err(&format!("[worktree_missing] {reason}")),
+                    }
+                } else {
+                    let cur = crate::git::current_branch(&root);
+                    (root, cur)
+                };
+                if let Some(ref expected) = resolved_head
+                    && crate::git::current_branch(&cwd).as_deref() != Some(expected.as_str())
+                {
+                    return mcp_err(&format!(
+                        "[worktree_missing] worktree `{}` switched away from branch `{expected}` before PR creation",
+                        cwd.display()
+                    ));
                 }
-                match self.run_gh(&gh_args).await {
-                    Ok(out) => mcp_ok(&out),
-                    Err(err) => mcp_err(&format!("pr create failed: {err:#}")),
+                let mut gh_args: Vec<String> = vec![
+                    "pr".into(),
+                    "create".into(),
+                    "--title".into(),
+                    title.into(),
+                    "--body".into(),
+                    body.into(),
+                ];
+                if let Some(ref h) = resolved_head {
+                    gh_args.extend(["--head".into(), h.clone()]);
+                }
+                if args.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+                    gh_args.push("--draft".into());
+                }
+                for label in &labels {
+                    gh_args.extend(["--label".into(), label.clone()]);
+                }
+                let refs: Vec<&str> = gh_args.iter().map(String::as_str).collect();
+                match self.run_gh_in(&cwd, &refs).await {
+                    Ok(out) => {
+                        let url = out.lines().map(str::trim).rfind(|l| l.starts_with("http")).unwrap_or(out.trim());
+                        mcp_ok(&json!({ "ok": true, "url": url, "head_branch": resolved_head }).to_string())
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        let kind = classify_pr_error(&msg);
+                        mcp_err(&format!("[{kind}] pr create failed: {msg}"))
+                    }
                 }
             }
             "comment" => {
@@ -420,7 +636,10 @@ impl DevTools {
                 gh_args.extend(["--body", body]);
                 match self.run_gh(&gh_args).await {
                     Ok(out) => mcp_ok(if out.trim().is_empty() { "comment posted" } else { &out }),
-                    Err(err) => mcp_err(&format!("pr comment failed: {err:#}")),
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        mcp_err(&format!("[{}] pr comment failed: {msg}", classify_pr_error(&msg)))
+                    }
                 }
             }
             "ci_rerun" => {
@@ -430,7 +649,10 @@ impl DevTools {
                 let id_str = run_id.to_string();
                 match self.run_gh(&["run", "rerun", &id_str, "--failed"]).await {
                     Ok(out) => mcp_ok(if out.trim().is_empty() { "re-triggered failed CI jobs" } else { &out }),
-                    Err(err) => mcp_err(&format!("ci_rerun failed: {err:#}")),
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        mcp_err(&format!("[{}] ci_rerun failed: {msg}", classify_pr_error(&msg)))
+                    }
                 }
             }
             other => mcp_err(&format!("unknown pr_tool action `{other}`")),
@@ -536,6 +758,47 @@ impl DevTools {
             }
             other => mcp_err(&format!("unknown memory_tool action `{other}`")),
         }
+    }
+}
+
+pub fn resolve_worktree_for_branch(repo: &Path, branch: &str) -> Result<PathBuf, String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    let out = crate::git::git_readonly(repo, &["worktree", "list", "--porcelain"])
+        .map_err(|e| format!("failed to list git worktrees: {e:#}"))?;
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_branch: Option<String> = None;
+    for line in out.lines().chain(std::iter::once("")) {
+        if line.trim().is_empty() {
+            if let (Some(p), Some(b)) = (cur_path.take(), cur_branch.take())
+                && b == branch_ref
+            {
+                return Ok(p);
+            }
+            cur_path = None;
+            cur_branch = None;
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(rest.trim()));
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            cur_branch = Some(rest.trim().to_string());
+        }
+    }
+    Err(format!(
+        "no worktree has branch `{branch}` checked out; check it out in a worktree before creating a PR"
+    ))
+}
+
+fn classify_pr_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not logged") || lower.contains("authentication") || lower.contains("gh auth login") || lower.contains("401") {
+        "auth"
+    } else if lower.contains("no commits between") || lower.contains("head sha can't be blank") {
+        "no_commits"
+    } else if lower.contains("already exists") {
+        "already_exists"
+    } else if lower.contains("not a git repository") || lower.contains("could not resolve to a repository") {
+        "repo_missing"
+    } else {
+        "provider_error"
     }
 }
 
@@ -673,7 +936,7 @@ impl Extension for DevTools {
             out.extend([
                 json!({
                     "name": "pr_tool",
-                    "description": "Write-side PR & CI actions: open a PR, post a PR comment, or re-run failed CI jobs.",
+                    "description": "Write-side PR & CI actions: open a PR (supports sibling worktree `head` and `labels`), post a PR comment, or re-run failed CI jobs.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["action"],
@@ -681,6 +944,8 @@ impl Extension for DevTools {
                             "action": { "type": "string", "enum": ["create", "comment", "ci_rerun"] },
                             "title": { "type": "string" },
                             "body": { "type": "string" },
+                            "head": { "type": "string", "description": "Optional branch name checked out in another worktree" },
+                            "labels": { "type": "array", "items": { "type": "string" } },
                             "draft": { "type": "boolean" },
                             "number": { "type": "integer" },
                             "run_id": { "type": "integer" }
@@ -708,25 +973,30 @@ impl Extension for DevTools {
                 }),
                 json!({
                     "name": "proc_start",
-                    "description": "Start a managed background process (e.g. dev server or test watcher) inside the workspace.",
+                    "description": "Start a managed background process (e.g. dev server or CLI login) inside the workspace.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["command"],
                         "properties": {
                             "command": { "type": "string" },
-                            "cwd": { "type": "string", "description": "Optional relative subdirectory" }
+                            "cwd": { "type": "string", "description": "Optional relative subdirectory" },
+                            "persist": { "type": "boolean", "description": "Keep running after the run/turn settles (for dev servers)" },
+                            "needs_user_action": { "type": "boolean", "description": "Alert user that this background command awaits human sign-in or input" },
+                            "action_hint": { "type": "string" }
                         }
                     }
                 }),
                 json!({
                     "name": "proc_status",
-                    "description": "Check whether a managed background process is running and tail its recent output.",
+                    "description": "Check whether a managed background process is running, tail its recent output, or update `needs_user_action`.",
                     "inputSchema": {
                         "type": "object",
                         "required": ["proc_id"],
                         "properties": {
                             "proc_id": { "type": "string" },
-                            "tail_lines": { "type": "integer" }
+                            "tail_lines": { "type": "integer" },
+                            "needs_user_action": { "type": "boolean" },
+                            "action_hint": { "type": "string" }
                         }
                     }
                 }),
@@ -819,8 +1089,8 @@ impl Extension for DevTools {
             "pr_tool" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_pr_tool(args).await),
             "http_probe" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_http_probe(args).await),
             "port_inspect" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_port_inspect().await),
-            "proc_start" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_start(args).await),
-            "proc_status" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_status(args).await),
+            "proc_start" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_start(grant, args).await),
+            "proc_status" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_status(grant, args).await),
             "proc_list" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_list()),
             "proc_kill" if matches!(role, WebRole::Worker | WebRole::Planner) => Some(self.handle_proc_kill(args).await),
             _ => self.call_dev_ext(grant, name, args).await,
@@ -1035,6 +1305,69 @@ mod tests {
         assert!(is_loopback_http_url("http://127.0.0.1:8737/api/health"));
         assert!(!is_loopback_http_url("http://169.254.169.254/latest"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_worktree_for_branch_finds_sibling_checkout_and_rejects_missing() {
+        let root = std::env::temp_dir().join(format!("tm-dev-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let main_repo = root.join("main");
+        let wt_repo = root.join("wt-feat");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&main_repo).status().unwrap();
+        crate::git::git(&main_repo, &["config", "user.name", "Test"]).unwrap();
+        crate::git::git(&main_repo, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(main_repo.join("a.txt"), "hi\n").unwrap();
+        crate::git::git(&main_repo, &["add", "."]).unwrap();
+        crate::git::git(&main_repo, &["commit", "-q", "-m", "init"]).unwrap();
+        crate::git::git(
+            &main_repo,
+            &["worktree", "add", "-q", "-b", "feat/sibling", &wt_repo.display().to_string(), "main"],
+        )
+        .unwrap();
+
+        let found = resolve_worktree_for_branch(&main_repo, "feat/sibling").unwrap();
+        assert_eq!(found.canonicalize().unwrap(), wt_repo.canonicalize().unwrap());
+
+        let err = resolve_worktree_for_branch(&main_repo, "feat/not-checked-out").unwrap_err();
+        assert!(err.contains("no worktree has branch `feat/not-checked-out` checked out"));
+
+        let _ = crate::git::remove_worktree(&main_repo, &wt_repo);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn persistent_proc_survives_devtools_drop_and_role_tool_budget_stays_bounded() {
+        let dir = std::env::temp_dir().join(format!("tm-dev-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let tools = DevTools::new(dir.clone());
+        let worker = Grant { run: "r-persist".into(), page: "app".into(), unit: String::new() };
+        let verifier = Grant { run: "r-persist".into(), page: "verifier".into(), unit: String::new() };
+
+        // Role-based MCP context budget guard (T3 agentContextBudget pattern).
+        let worker_bytes = serde_json::to_vec(&tools.tools(&worker)).unwrap().len();
+        let verifier_bytes = serde_json::to_vec(&tools.tools(&verifier)).unwrap().len();
+        assert!(worker_bytes < 10_000, "DevTools worker schema grew too large: {worker_bytes} bytes");
+        assert!(verifier_bytes < worker_bytes, "verifier must receive a smaller tool list than worker");
+
+        let started = tools
+            .call(&worker, "proc_start", &json!({ "command": "sleep 15", "persist": true }))
+            .await
+            .unwrap();
+        let meta: Value = serde_json::from_str(started["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["persist"], true);
+        let proc_id = meta["proc_id"].as_str().unwrap().to_string();
+        let pgid = tools.procs.lock().unwrap().get(&proc_id).unwrap().pgid;
+        assert!(pgid > 1);
+
+        // Drop DevTools and confirm the detached persistent process group stays alive until killed.
+        drop(tools);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(tm_harness::group_members(pgid) >= 1, "persistent process must survive DevTools drop");
+        tm_harness::kill_group(pgid);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

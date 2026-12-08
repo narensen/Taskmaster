@@ -179,6 +179,7 @@ pub struct AgentTools {
     broker: &'static InteractionBroker,
     interaction_timeout: Duration,
     mcp_ctx: RwLock<Option<(Arc<McpState>, String)>>,
+    dev_tools: RwLock<Option<Arc<crate::dev_tools::DevTools>>>,
     max_depth: usize,
     delegate_seq: AtomicU64,
     expected_schemas: Mutex<HashMap<String, Value>>,
@@ -200,6 +201,7 @@ impl AgentTools {
             broker: InteractionBroker::global(),
             interaction_timeout: Duration::from_secs(300),
             mcp_ctx: RwLock::new(None),
+            dev_tools: RwLock::new(None),
             max_depth: 3,
             delegate_seq: AtomicU64::new(1),
             expected_schemas: Mutex::new(HashMap::new()),
@@ -209,6 +211,10 @@ impl AgentTools {
 
     pub fn attach_mcp(&self, mcp: Arc<McpState>, url: String) {
         *self.mcp_ctx.write().unwrap() = Some((mcp, url));
+    }
+
+    pub fn attach_dev_tools(&self, dev: Arc<crate::dev_tools::DevTools>) {
+        *self.dev_tools.write().unwrap() = Some(dev);
     }
 
     fn current_depth(grant: &Grant) -> usize {
@@ -221,7 +227,10 @@ impl AgentTools {
     }
 
     pub fn set_root(&self, root: PathBuf) {
-        *self.root.write().unwrap() = root;
+        *self.root.write().unwrap() = root.clone();
+        if let Some(dev) = self.dev_tools.read().unwrap().as_ref() {
+            dev.set_root(root);
+        }
     }
 
     async fn handle_ask_user(&self, grant: &Grant, args: &Value) -> Value {
@@ -855,6 +864,142 @@ impl AgentTools {
             .to_string(),
         )
     }
+
+    fn handle_mcp_servers_read(&self) -> Value {
+        let root = self.root.read().unwrap().clone();
+        let servers = crate::mcp_user::list(&root);
+        let view: Vec<Value> = servers
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "transport": s.transport,
+                    "command": s.command,
+                    "args": s.args,
+                    "url": s.url,
+                    "env": s.env,
+                    "secret_env_keys": s.secret_env_keys,
+                    "roles": s.roles,
+                    "enabled": s.enabled,
+                    "oauth_connected": s.oauth_connected,
+                    "require_approval": s.require_approval,
+                })
+            })
+            .collect();
+        mcp_ok(&json!({ "servers": view }).to_string())
+    }
+
+    fn handle_mcp_server_update(&self, args: &Value) -> Value {
+        let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`name` is required");
+        };
+        let root = self.root.read().unwrap().clone();
+        let vault = crate::web_access::default_vault();
+        if args.get("remove").and_then(Value::as_bool).unwrap_or(false) {
+            return match crate::mcp_user::remove(&root, &vault, name) {
+                Ok(removed) => mcp_ok(&json!({ "ok": true, "removed": removed, "name": name }).to_string()),
+                Err(e) => mcp_err(&format!("failed to remove MCP server `{name}`: {e:#}")),
+            };
+        }
+        let existing = crate::mcp_user::list(&root).into_iter().find(|s| s.name == name);
+        let transport = args
+            .get("transport")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| existing.as_ref().map(|e| e.transport.clone()))
+            .unwrap_or_else(|| if args.get("url").is_some() { "http".into() } else { "stdio".into() });
+        let command = args
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().map(|e| e.command.clone()))
+            .unwrap_or_default();
+        let cmd_args = args
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .or_else(|| existing.as_ref().map(|e| e.args.clone()))
+            .unwrap_or_default();
+        let url = args
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| existing.as_ref().and_then(|e| e.url.clone()));
+        let env = args
+            .get("env")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .or_else(|| existing.as_ref().map(|e| e.env.clone()))
+            .unwrap_or_default();
+        let headers = args
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .or_else(|| existing.as_ref().map(|e| e.headers.clone()))
+            .unwrap_or_default();
+        let roles = args
+            .get("roles")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .or_else(|| existing.as_ref().map(|e| e.roles.clone()))
+            .unwrap_or_default();
+        let enabled = args
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.as_ref().map(|e| e.enabled))
+            .unwrap_or(true);
+        let require_approval = args
+            .get("require_approval")
+            .and_then(Value::as_bool)
+            .or_else(|| existing.as_ref().map(|e| e.require_approval))
+            .unwrap_or(true);
+
+        let mut secret_env = std::collections::BTreeMap::new();
+        if let Some(refs) = args.get("secret_refs").and_then(Value::as_object) {
+            for (env_key, ref_val) in refs {
+                let Some(secret_name) = ref_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err(&format!("`secret_refs.{env_key}` must name a secret stored via `request_secret`"));
+                };
+                match vault.get("taskmaster-secrets", secret_name) {
+                    Ok(Some(val)) if !val.trim().is_empty() => {
+                        secret_env.insert(env_key.clone(), val);
+                    }
+                    _ => {
+                        return mcp_err(&format!(
+                            "secret `{secret_name}` is not in the keychain yet; call `request_secret` with name `{secret_name}` first"
+                        ));
+                    }
+                }
+            }
+        }
+        let srv = crate::mcp_user::UserMcpServer {
+            name: name.to_string(),
+            transport,
+            command,
+            args: cmd_args,
+            url,
+            headers,
+            oauth: existing.as_ref().and_then(|e| e.oauth.clone()),
+            oauth_connected: existing.as_ref().is_some_and(|e| e.oauth_connected),
+            env,
+            secret_env_keys: existing.as_ref().map(|e| e.secret_env_keys.clone()).unwrap_or_default(),
+            roles,
+            enabled,
+            require_approval,
+        };
+        match crate::mcp_user::upsert(&root, &vault, srv, &secret_env) {
+            Ok(saved) => mcp_ok(&json!({ "ok": true, "server": saved }).to_string()),
+            Err(e) => mcp_err(&format!("failed to update MCP server `{name}`: {e:#}")),
+        }
+    }
 }
 
 fn parse_optional_schema(raw: Option<&Value>) -> Result<Option<Value>, String> {
@@ -1046,6 +1191,33 @@ impl Extension for AgentTools {
                     }
                 }
             }),
+            json!({
+                "name": "mcp_servers_read",
+                "description": "List configured project MCP servers (secret keys appear only as names, never values).",
+                "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "mcp_server_update",
+                "description": "Add, update, toggle, or remove a project MCP server without putting raw secrets in JSON. Use `${VAR}` in `env`/`headers` or pass `secret_refs` naming keys already captured with `request_secret`.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "transport": { "type": "string", "enum": ["stdio", "http"] },
+                        "command": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "url": { "type": "string" },
+                        "headers": { "type": "object" },
+                        "env": { "type": "object" },
+                        "secret_refs": { "type": "object", "description": "Map of ENV_VAR -> secret name previously saved via `request_secret`" },
+                        "roles": { "type": "array", "items": { "type": "string" } },
+                        "enabled": { "type": "boolean" },
+                        "require_approval": { "type": "boolean" },
+                        "remove": { "type": "boolean" }
+                    }
+                }
+            }),
         ];
         if Self::current_depth(grant) < self.max_depth {
             tools.push(json!({
@@ -1085,6 +1257,8 @@ impl Extension for AgentTools {
             "thread_send" => Some(self.handle_thread_send(grant, args)),
             "thread_transfer" => Some(self.handle_thread_transfer(grant, args)),
             "worktree_handoff" => Some(self.handle_worktree_handoff(grant, args)),
+            "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
+            "mcp_server_update" => Some(self.handle_mcp_server_update(args)),
             _ => None,
         }
     }

@@ -13,9 +13,13 @@ use crate::secrets::SecretVault;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpOAuthConfig {
+    #[serde(default)]
     pub authorization_url: String,
+    #[serde(default)]
     pub token_url: String,
     pub client_id: String,
+    #[serde(default)]
+    pub has_client_secret: bool,
     #[serde(default)]
     pub scopes: Vec<String>,
 }
@@ -83,6 +87,13 @@ pub fn list(project: &Path) -> Vec<UserMcpServer> {
             .ok()
             .flatten()
             .is_some_and(|v| !v.trim().is_empty());
+        if let Some(ref mut oauth) = srv.oauth {
+            oauth.has_client_secret = vault
+                .get("taskmaster-mcp-oauth-client", &srv.name)
+                .ok()
+                .flatten()
+                .is_some_and(|v| !v.trim().is_empty());
+        }
     }
     servers
 }
@@ -102,8 +113,18 @@ fn save_all(project: &Path, servers: &[UserMcpServer]) -> anyhow::Result<()> {
 pub fn upsert(
     project: &Path,
     vault: &dyn SecretVault,
+    server: UserMcpServer,
+    secret_env: &BTreeMap<String, String>,
+) -> anyhow::Result<UserMcpServer> {
+    upsert_with_client_secret(project, vault, server, secret_env, None)
+}
+
+pub fn upsert_with_client_secret(
+    project: &Path,
+    vault: &dyn SecretVault,
     mut server: UserMcpServer,
     secret_env: &BTreeMap<String, String>,
+    oauth_client_secret: Option<&str>,
 ) -> anyhow::Result<UserMcpServer> {
     let name = server.name.trim().to_string();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
@@ -125,6 +146,17 @@ pub fn upsert(
     } else if server.command.trim().is_empty() {
         anyhow::bail!("MCP server command cannot be empty");
     }
+    if let Some(sec) = oauth_client_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::secrets::register_secret(sec);
+        vault.set("taskmaster-mcp-oauth-client", &name, sec)?;
+    }
+    if let Some(ref mut oauth) = server.oauth {
+        oauth.has_client_secret = vault
+            .get("taskmaster-mcp-oauth-client", &name)
+            .ok()
+            .flatten()
+            .is_some_and(|v| !v.trim().is_empty());
+    }
     server.oauth_connected = vault
         .get("taskmaster-mcp-oauth", &name)
         .ok()
@@ -133,6 +165,7 @@ pub fn upsert(
     server.name = name.clone();
     for (k, v) in secret_env {
         if !v.trim().is_empty() {
+            crate::secrets::register_secret(v);
             vault.set("taskmaster-mcp", &format!("{name}:{k}"), v)?;
             if !server.secret_env_keys.contains(k) {
                 server.secret_env_keys.push(k.clone());
@@ -143,6 +176,13 @@ pub fn upsert(
     server.secret_env_keys.dedup();
     let mut list = list(project);
     if let Some(existing) = list.iter_mut().find(|s| s.name == server.name) {
+        for k in &existing.secret_env_keys {
+            if !server.secret_env_keys.contains(k) {
+                server.secret_env_keys.push(k.clone());
+            }
+        }
+        server.secret_env_keys.sort();
+        server.secret_env_keys.dedup();
         *existing = server.clone();
     } else {
         list.push(server.clone());
@@ -159,6 +199,7 @@ pub fn remove(project: &Path, vault: &dyn SecretVault, name: &str) -> anyhow::Re
             let _ = vault.delete("taskmaster-mcp", &format!("{name}:{k}"));
         }
         let _ = vault.delete("taskmaster-mcp-oauth", name);
+        let _ = vault.delete("taskmaster-mcp-oauth-client", name);
     }
     servers.retain(|s| s.name != name);
     save_all(project, &servers)?;
@@ -183,8 +224,56 @@ pub fn servers_for_role(project: &Path, role: &str) -> Vec<UserMcpServer> {
         .collect()
 }
 
+/// Expand `${NAME}`, `${NAME:-default}`, and `${env:NAME}` references without mutating the
+/// stored JSON template. Returns `Err(missing_var_name)` if a referenced variable is unset and
+/// has no fallback default.
+pub fn expand_env_refs_with<F>(input: &str, lookup: &F) -> Result<String, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after_open = &rest[idx + 2..];
+        let Some(end) = after_open.find('}') else {
+            out.push_str(&rest[idx..]);
+            return Ok(out);
+        };
+        let expr = &after_open[..end];
+        let (var_name, default_val) = if let Some(stripped) = expr.strip_prefix("env:") {
+            (stripped.trim(), None)
+        } else if let Some((name, def)) = expr.split_once(":-") {
+            (name.trim(), Some(def))
+        } else {
+            (expr.trim(), None)
+        };
+        let valid_name = !var_name.is_empty()
+            && var_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid_name {
+            out.push_str(&rest[idx..idx + 2 + end + 1]);
+        } else if let Some(val) = lookup(var_name).filter(|v| !v.is_empty()) {
+            out.push_str(&val);
+        } else if let Some(def) = default_val {
+            out.push_str(def);
+        } else {
+            return Err(var_name.to_string());
+        }
+        rest = &after_open[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+pub fn expand_env_refs(input: &str) -> Result<String, String> {
+    expand_env_refs_with(input, &|k| std::env::var(k).ok())
+}
+
 /// Resolve enabled user MCP servers for `role` into harness-ready specs, hydrating any
-/// secret environment variables from `vault` and registering them for log redaction.
+/// secret environment variables from `vault`, expanding `${VAR}` / `${env:VAR}` / `${VAR:-default}`
+/// references, and registering resolved secrets for log redaction.
 pub fn resolved_servers_for_role(
     project: &Path,
     vault: &dyn SecretVault,
@@ -193,9 +282,34 @@ pub fn resolved_servers_for_role(
     servers_for_role(project, role)
         .into_iter()
         .filter(|srv| srv.transport != "http")
-        .map(|srv| {
-            let mut env: Vec<(String, String)> =
-                srv.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        .filter_map(|srv| {
+            let command = match expand_env_refs(&srv.command) {
+                Ok(c) => c,
+                Err(missing) => {
+                    eprintln!("taskmaster: skipping MCP server `{}` (unset env `{missing}`)", srv.name);
+                    return None;
+                }
+            };
+            let mut args = Vec::with_capacity(srv.args.len());
+            for a in &srv.args {
+                match expand_env_refs(a) {
+                    Ok(v) => args.push(v),
+                    Err(missing) => {
+                        eprintln!("taskmaster: skipping MCP server `{}` (unset env `{missing}`)", srv.name);
+                        return None;
+                    }
+                }
+            }
+            let mut env: Vec<(String, String)> = Vec::new();
+            for (k, raw_v) in &srv.env {
+                match expand_env_refs(raw_v) {
+                    Ok(v) => env.push((k.clone(), v)),
+                    Err(missing) => {
+                        eprintln!("taskmaster: skipping MCP server `{}` (unset env `{missing}`)", srv.name);
+                        return None;
+                    }
+                }
+            }
             for key in &srv.secret_env_keys {
                 if let Ok(Some(val)) = vault.get("taskmaster-mcp", &format!("{}:{key}", srv.name))
                     && !val.trim().is_empty()
@@ -204,14 +318,311 @@ pub fn resolved_servers_for_role(
                     env.push((key.clone(), val));
                 }
             }
-            tm_harness::UserMcpSpec {
+            Some(tm_harness::UserMcpSpec {
                 name: srv.name,
-                command: srv.command,
-                args: srv.args,
+                command,
+                args,
                 env,
-            }
+            })
         })
         .collect()
+}
+
+/// Summary of an MCP server found in another local coding agent's configuration (never exposes
+/// secret values to HTTP callers).
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredAgentMcp {
+    pub name: String,
+    pub source: String,
+    pub transport: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    pub already_added: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RawDiscoveredMcp {
+    meta: DiscoveredAgentMcp,
+    env: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
+}
+
+fn looks_secret_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("pass")
+        || lower.contains("auth")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn collect_json_mcp_map(
+    map: &serde_json::Map<String, serde_json::Value>,
+    source: &str,
+    existing: &std::collections::HashSet<String>,
+    out: &mut Vec<RawDiscoveredMcp>,
+) {
+    for (name, val) in map {
+        let Some(obj) = val.as_object() else { continue };
+        let url = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let command = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if url.is_none() && command.is_none() {
+            continue;
+        }
+        let transport = if url.is_some() { "http" } else { "stdio" }.to_string();
+        let args: Vec<String> = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mut env = BTreeMap::new();
+        if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+            for (k, v) in env_obj {
+                if let Some(s) = v.as_str() {
+                    env.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let mut headers = BTreeMap::new();
+        if let Some(hdr_obj) = obj.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in hdr_obj {
+                if let Some(s) = v.as_str() {
+                    headers.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let env_keys: Vec<String> = env.keys().cloned().collect();
+        out.push(RawDiscoveredMcp {
+            meta: DiscoveredAgentMcp {
+                name: name.clone(),
+                source: source.to_string(),
+                transport,
+                command,
+                args,
+                url,
+                env_keys,
+                already_added: existing.contains(name),
+            },
+            env,
+            headers,
+        });
+    }
+}
+
+fn scan_agent_mcps(project: &Path, home: Option<&Path>) -> Vec<RawDiscoveredMcp> {
+    let existing: std::collections::HashSet<String> = list(project).into_iter().map(|s| s.name).collect();
+    let mut found = Vec::new();
+    let mut json_sources: Vec<(&str, PathBuf)> = vec![("project .mcp.json", project.join(".mcp.json"))];
+    if let Some(h) = home {
+        json_sources.push(("Claude Code", h.join(".claude.json")));
+        json_sources.push(("Cursor", h.join(".cursor").join("mcp.json")));
+        json_sources.push(("Antigravity", h.join(".gemini").join("antigravity").join("mcp_config.json")));
+    }
+    for (label, path) in json_sources {
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+        if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
+            collect_json_mcp_map(map, label, &existing, &mut found);
+        }
+        if label == "Claude Code"
+            && let Some(projects) = val.get("projects").and_then(|v| v.as_object())
+        {
+            for pval in projects.values() {
+                if let Some(map) = pval.get("mcpServers").and_then(|v| v.as_object()) {
+                    collect_json_mcp_map(map, "Claude Code", &existing, &mut found);
+                }
+            }
+        }
+    }
+    if let Some(h) = home {
+        let codex_path = h.join(".codex").join("config.toml");
+        if let Ok(raw) = std::fs::read_to_string(&codex_path) {
+            parse_codex_toml_mcps(&raw, &existing, &mut found);
+        }
+    }
+    // Deduplicate by (source, name) keeping first match.
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|item| seen.insert((item.meta.source.clone(), item.meta.name.clone())));
+    found
+}
+
+fn parse_codex_toml_mcps(
+    toml_text: &str,
+    existing: &std::collections::HashSet<String>,
+    out: &mut Vec<RawDiscoveredMcp>,
+) {
+    let mut cur_name: Option<String> = None;
+    let mut cur_in_env = false;
+    let mut cur_cmd: Option<String> = None;
+    let mut cur_url: Option<String> = None;
+    let mut cur_args: Vec<String> = Vec::new();
+    let mut cur_env = BTreeMap::new();
+    let flush = |name_opt: &mut Option<String>,
+                 cmd: &mut Option<String>,
+                 url: &mut Option<String>,
+                 args: &mut Vec<String>,
+                 env: &mut BTreeMap<String, String>,
+                 out: &mut Vec<RawDiscoveredMcp>| {
+        if let Some(name) = name_opt.take()
+            && (cmd.is_some() || url.is_some())
+        {
+            let transport = if url.is_some() { "http" } else { "stdio" }.to_string();
+            let env_keys = env.keys().cloned().collect();
+            out.push(RawDiscoveredMcp {
+                meta: DiscoveredAgentMcp {
+                    name: name.clone(),
+                    source: "Codex".into(),
+                    transport,
+                    command: cmd.take(),
+                    args: std::mem::take(args),
+                    url: url.take(),
+                    env_keys,
+                    already_added: existing.contains(&name),
+                },
+                env: std::mem::take(env),
+                headers: BTreeMap::new(),
+            });
+        }
+        *cmd = None;
+        *url = None;
+        args.clear();
+        env.clear();
+    };
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let section = trimmed[1..trimmed.len() - 1].trim();
+            if let Some(rest) = section.strip_prefix("mcp_servers.") {
+                if let Some((srv, sub)) = rest.split_once('.') {
+                    if cur_name.as_deref() != Some(srv) {
+                        flush(&mut cur_name, &mut cur_cmd, &mut cur_url, &mut cur_args, &mut cur_env, out);
+                        cur_name = Some(srv.trim_matches('"').to_string());
+                    }
+                    cur_in_env = sub.trim() == "env";
+                } else {
+                    flush(&mut cur_name, &mut cur_cmd, &mut cur_url, &mut cur_args, &mut cur_env, out);
+                    cur_name = Some(rest.trim_matches('"').to_string());
+                    cur_in_env = false;
+                }
+            } else {
+                flush(&mut cur_name, &mut cur_cmd, &mut cur_url, &mut cur_args, &mut cur_env, out);
+                cur_in_env = false;
+            }
+            continue;
+        }
+        if cur_name.is_none() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().trim_matches('"');
+            let val = v.trim();
+            if cur_in_env {
+                cur_env.insert(key.to_string(), val.trim_matches('"').to_string());
+            } else if key == "command" {
+                cur_cmd = Some(val.trim_matches('"').to_string());
+            } else if key == "url" {
+                cur_url = Some(val.trim_matches('"').to_string());
+            } else if key == "args"
+                && val.starts_with('[')
+                && val.ends_with(']')
+                && let Ok(arr) = serde_json::from_str::<Vec<String>>(val)
+            {
+                cur_args = arr;
+            }
+        }
+    }
+    flush(&mut cur_name, &mut cur_cmd, &mut cur_url, &mut cur_args, &mut cur_env, out);
+}
+
+/// List MCP servers discovered in installed coding CLIs without exposing secret values.
+pub fn discover_agent_mcps(project: &Path) -> Vec<DiscoveredAgentMcp> {
+    scan_agent_mcps(project, home_dir().as_deref())
+        .into_iter()
+        .map(|raw| raw.meta)
+        .collect()
+}
+
+/// Import one discovered agent MCP server on the daemon side, moving any literal secret env/header
+/// values straight into `vault` while keeping `${VAR}` templates intact.
+pub fn import_agent_mcp(
+    project: &Path,
+    vault: &dyn SecretVault,
+    name: &str,
+    source: Option<&str>,
+) -> anyhow::Result<UserMcpServer> {
+    import_agent_mcp_from(project, home_dir().as_deref(), vault, name, source)
+}
+
+pub fn import_agent_mcp_from(
+    project: &Path,
+    home: Option<&Path>,
+    vault: &dyn SecretVault,
+    name: &str,
+    source: Option<&str>,
+) -> anyhow::Result<UserMcpServer> {
+    let raw = scan_agent_mcps(project, home)
+        .into_iter()
+        .find(|item| item.meta.name == name && source.is_none_or(|s| item.meta.source == s))
+        .ok_or_else(|| anyhow::anyhow!("MCP server `{name}` not found in agent configs"))?;
+
+    let mut plain_env = BTreeMap::new();
+    let mut secret_env = BTreeMap::new();
+    for (k, v) in raw.env {
+        if v.contains("${") || !looks_secret_key(&k) {
+            plain_env.insert(k, v);
+        } else {
+            secret_env.insert(k, v);
+        }
+    }
+    let mut headers = BTreeMap::new();
+    for (k, v) in raw.headers {
+        if looks_secret_key(&k) && !v.contains("${") {
+            let trimmed = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).unwrap_or(&v);
+            secret_env.insert(k, trimmed.to_string());
+        } else {
+            headers.insert(k, v);
+        }
+    }
+    let srv = UserMcpServer {
+        name: raw.meta.name,
+        transport: raw.meta.transport,
+        command: raw.meta.command.unwrap_or_default(),
+        args: raw.meta.args,
+        url: raw.meta.url,
+        headers,
+        oauth: None,
+        oauth_connected: false,
+        env: plain_env,
+        secret_env_keys: vec![],
+        roles: vec![],
+        enabled: true,
+        require_approval: true,
+    };
+    upsert(project, vault, srv, &secret_env)
 }
 
 #[cfg(test)]
@@ -250,5 +661,48 @@ mod tests {
         assert_eq!(servers_for_role(&dir, "planner").len(), 1);
         assert_eq!(servers_for_role(&dir, "worker").len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expand_env_refs_supports_default_and_env_prefix_and_rejects_unset() {
+        let lookup = |k: &str| match k {
+            "API_HOST" => Some("mcp.internal".into()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_refs_with("https://${API_HOST}/v1/${env:API_HOST}/${PORT:-8443}", &lookup).unwrap(),
+            "https://mcp.internal/v1/mcp.internal/8443"
+        );
+        assert_eq!(expand_env_refs_with("${MISSING_VAR}", &lookup).unwrap_err(), "MISSING_VAR");
+    }
+
+    #[test]
+    fn discover_and_import_agent_mcp_vaults_literals_and_keeps_templates() {
+        let root = std::env::temp_dir().join(format!("tm-mcp-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let home = root.join("home");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::write(
+            home.join(".cursor/mcp.json"),
+            r#"{"mcpServers":{"linear":{"command":"npx","args":["-y","@linear/mcp"],"env":{"LINEAR_API_KEY":"lin_secret_xyz","WORKSPACE":"${LINEAR_WS:-eng}"}}}}"#,
+        )
+        .unwrap();
+        let vault = OsKeychain::new(root.join("vault.json"));
+
+        let discovered = scan_agent_mcps(&proj, Some(&home));
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].meta.name, "linear");
+        assert!(!discovered[0].meta.already_added);
+
+        let imported = import_agent_mcp_from(&proj, Some(&home), &vault, "linear", Some("Cursor")).unwrap();
+        assert_eq!(imported.secret_env_keys, vec!["LINEAR_API_KEY"]);
+        assert_eq!(imported.env.get("WORKSPACE").map(String::as_str), Some("${LINEAR_WS:-eng}"));
+        let raw = std::fs::read_to_string(proj.join(".taskmaster/mcp_servers.json")).unwrap();
+        assert!(!raw.contains("lin_secret_xyz"));
+        assert_eq!(vault.get("taskmaster-mcp", "linear:LINEAR_API_KEY").unwrap().as_deref(), Some("lin_secret_xyz"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

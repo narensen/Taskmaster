@@ -664,7 +664,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/reviews/{id}/cancel", post(cancel_review))
         .route("/api/runs/{id}/review", post(review_run))
         .route("/api/commons/entries", get(commons_entries).post(commons_add))
-        .route("/api/runs/{id}/agents", get(desk::agents))
+        .route("/api/runs/{id}/agents", get(desk::agents_cached))
         .route("/api/runs/{id}/agents/{index}", get(desk::agent_entry))
         .route("/api/runs/{id}/output/stream", get(desk::command_output_stream))
         .route("/api/runs/{id}/notes", get(desk::notes).post(desk::add_note))
@@ -674,7 +674,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/swarm", get(desk::get_swarm).post(desk::post_swarm))
         .route("/api/runs/{id}/rewind", post(rewind_run))
         .route("/api/runs/{id}/terminal", post(desk::terminal))
-        .route("/api/runs/{id}/diff", get(desk::diff))
+        .route("/api/runs/{id}/diff", get(desk::diff_cached))
         .route("/api/runs/{id}/diff-stats", get(desk::diff_stats))
         .route("/api/runs/{id}/tour", get(desk::review_tour))
         .route("/api/runs/{id}/hunk", post(desk::apply_run_hunk))
@@ -695,7 +695,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/open", post(desk::open))
         .route("/api/paths", post(desk::paths))
         .route("/api/file", get(desk::file).post(desk::save_file))
-        .route("/api/files", get(desk::files))
+        .route("/api/files", get(desk::files_cached))
         .route("/api/grep", get(desk::grep))
         .route("/api/terminals", get(terms::list).post(terms::open))
         .route("/api/terminals/{id}/input", post(terms::input))
@@ -806,6 +806,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/environments", get(ops::list_environments).post(ops::upsert_environment))
         .route("/api/environments/{id}/remove", post(ops::remove_environment))
         .route("/api/mcp", get(ops::list_mcp).post(ops::upsert_mcp))
+        .route("/api/mcp/discover", get(ops::discover_mcp))
+        .route("/api/mcp/import", post(ops::import_mcp))
         .route("/api/mcp/{name}/remove", post(ops::remove_mcp))
         .route("/api/mcp/{name}/probe", post(ops::probe_mcp))
         .route("/api/mcp/{name}/oauth/start", post(ops::mcp_oauth_start))
@@ -846,6 +848,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/pr/sync", post(ops::pr_sync))
         .route("/api/runs/{id}/contracts/propose", post(ops::propose_contract))
         .route("/api/scorecard/stratified", get(ops::stratified_scorecard))
+        .route("/api/ops/pressure", get(ops::host_pressure))
         .route("/api/eval/suite", get(ops::eval_suite))
         .route("/api/eval/runs", get(ops::list_eval_runs))
         .route("/api/eval/run", post(ops::run_eval))
@@ -881,6 +884,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/auth/sessions/{id}/revoke", post(auth_api::revoke_session))
         .route("/api/auth/public-url", post(auth_api::set_public_url))
         .route("/mcp", post(connect::mcp).get(connect::mcp_no_stream))
+        .route("/mcp/up/{name}", post(ops::mcp_gateway_up))
         .route("/api/runs/{id}/web", get(ops::run_web_activity))
         .route("/api/search/runs", get(search_runs))
         .route_layer(middleware::from_fn_with_state(app.clone(), idempotency_guard))
@@ -927,7 +931,11 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     match auth_api::identify_request(&app, request.headers()) {
         // An outside agent's token is for the MCP server only: it cannot pair devices,
         // revoke them, or read the rest of the API.
-        Some((principal, _)) if principal.is_agent() && request.uri().path() != "/mcp" => {
+        Some((principal, _))
+            if principal.is_agent()
+                && request.uri().path() != "/mcp"
+                && !request.uri().path().starts_with("/mcp/up/") =>
+        {
             fail(StatusCode::FORBIDDEN, "an agent token works only on /mcp").into_response()
         }
         Some((_, Some(id)))

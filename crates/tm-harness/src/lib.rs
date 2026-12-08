@@ -139,6 +139,26 @@ pub fn spawn_grouped(cmd: &mut tokio::process::Command) -> std::io::Result<(toki
     Ok((child, guard))
 }
 
+/// Spawn `cmd` in its own detached process group with `kill_on_drop(false)` so long-lived
+/// agent-started dev servers can survive session/turn release until explicitly stopped.
+pub fn spawn_detached(cmd: &mut tokio::process::Command) -> std::io::Result<(tokio::process::Child, u32)> {
+    #[cfg(unix)]
+    cmd.process_group(0).kill_on_drop(false);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .kill_on_drop(false);
+    }
+    for name in parent_session_vars() {
+        cmd.env_remove(name);
+    }
+    let child = cmd.spawn()?;
+    let pgid = child.id().unwrap_or(0);
+    Ok((child, pgid))
+}
+
 /// Whether an environment variable belongs to a Claude Code session this process was
 /// started from. An agent must not inherit them: they tie it to that session (a nested
 /// session keeps no transcript) and carry its messaging token.

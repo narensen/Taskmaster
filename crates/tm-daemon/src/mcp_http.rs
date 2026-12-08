@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::mcp_user::{UserMcpServer, list as list_mcp_servers};
+use crate::mcp_user::{McpOAuthConfig, UserMcpServer, expand_env_refs, list as list_mcp_servers};
 use crate::secret::{random_bytes, random_hex};
 use crate::secrets::SecretVault;
 
@@ -44,6 +44,91 @@ pub struct OAuthTokenBundle {
     pub token_type: Option<String>,
     #[serde(default)]
     pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+}
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn url_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase()))
+}
+
+/// Discover OAuth 2.1 authorization/token endpoints via `.well-known/oauth-protected-resource`
+/// and `.well-known/oauth-authorization-server` while verifying issuer/resource origin consistency.
+pub fn discover_oauth_endpoints(mcp_url: &str) -> anyhow::Result<(String, String)> {
+    let Some(origin) = url_origin(mcp_url) else {
+        bail!("invalid MCP URL `{mcp_url}`");
+    };
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let mut auth_base = origin.clone();
+    if let Ok(resp) = agent.get(&format!("{origin}/.well-known/oauth-protected-resource")).call()
+        && let Ok(meta) = resp.into_json::<Value>()
+    {
+        if let Some(res) = meta.get("resource").and_then(Value::as_str)
+            && url_origin(res).as_deref() != Some(origin.as_str())
+        {
+            bail!("protected-resource metadata `resource` `{res}` does not match `{origin}`");
+        }
+        if let Some(first_as) = meta
+            .get("authorization_servers")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| crate::mesh::is_allowed_node_url(s))
+        {
+            auth_base = first_as.trim_end_matches('/').to_string();
+        }
+    }
+    let as_meta_url = format!("{auth_base}/.well-known/oauth-authorization-server");
+    let resp = agent
+        .get(&as_meta_url)
+        .call()
+        .with_context(|| format!("fetching OAuth metadata from {as_meta_url}"))?;
+    let meta: Value = resp.into_json().context("parsing OAuth authorization server metadata")?;
+    if let Some(issuer) = meta.get("issuer").and_then(Value::as_str)
+        && url_origin(issuer) != url_origin(&auth_base)
+    {
+        bail!("OAuth metadata issuer `{issuer}` does not match `{auth_base}`");
+    }
+    let auth_url = meta
+        .get("authorization_endpoint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| crate::mesh::is_allowed_node_url(u))
+        .ok_or_else(|| anyhow::anyhow!("OAuth metadata missing valid authorization_endpoint"))?;
+    let token_url = meta
+        .get("token_endpoint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| crate::mesh::is_allowed_node_url(u))
+        .ok_or_else(|| anyhow::anyhow!("OAuth metadata missing valid token_endpoint"))?;
+    Ok((auth_url.to_string(), token_url.to_string()))
+}
+
+fn resolve_oauth_endpoints(server: &UserMcpServer, cfg: &McpOAuthConfig) -> anyhow::Result<(String, String)> {
+    let auth = cfg.authorization_url.trim();
+    let token = cfg.token_url.trim();
+    if !auth.is_empty() && !token.is_empty() {
+        return Ok((auth.to_string(), token.to_string()));
+    }
+    let Some(mcp_url) = server.url.as_deref() else {
+        bail!("MCP server `{}` requires `url` or explicit OAuth endpoints", server.name);
+    };
+    let expanded = expand_env_refs(mcp_url).map_err(|v| anyhow::anyhow!("unset env `{v}`"))?;
+    discover_oauth_endpoints(&expanded)
 }
 
 /// Start an OAuth 2.1 Authorization Code + PKCE (S256) flow for an HTTP MCP server.
@@ -51,8 +136,9 @@ pub fn start_oauth(server: &UserMcpServer, redirect_uri: &str) -> anyhow::Result
     let Some(ref cfg) = server.oauth else {
         bail!("MCP server `{}` does not have OAuth configuration", server.name);
     };
-    if !crate::mesh::is_allowed_node_url(&cfg.authorization_url)
-        || !crate::mesh::is_allowed_node_url(&cfg.token_url)
+    let (auth_url, token_url) = resolve_oauth_endpoints(server, cfg)?;
+    if !crate::mesh::is_allowed_node_url(&auth_url)
+        || !crate::mesh::is_allowed_node_url(&token_url)
     {
         bail!("OAuth authorization_url and token_url must use https:// or localhost");
     }
@@ -76,8 +162,8 @@ pub fn start_oauth(server: &UserMcpServer, redirect_uri: &str) -> anyhow::Result
         .map(|(k, v)| format!("{}={}", url_encode(&k), url_encode(&v)))
         .collect::<Vec<_>>()
         .join("&");
-    let sep = if cfg.authorization_url.contains('?') { '&' } else { '?' };
-    let authorize_url = format!("{}{sep}{qs}", cfg.authorization_url);
+    let sep = if auth_url.contains('?') { '&' } else { '?' };
+    let authorize_url = format!("{auth_url}{sep}{qs}");
 
     let mut map = oauth_states().lock().unwrap();
     map.retain(|_, p| p.created.elapsed() < Duration::from_secs(900));
@@ -85,7 +171,7 @@ pub fn start_oauth(server: &UserMcpServer, redirect_uri: &str) -> anyhow::Result
         state.clone(),
         PendingOAuth {
             server_name: server.name.clone(),
-            token_url: cfg.token_url.clone(),
+            token_url,
             client_id: cfg.client_id.clone(),
             redirect_uri: redirect_uri.to_string(),
             code_verifier: verifier,
@@ -111,23 +197,36 @@ pub fn complete_oauth(
         bail!("OAuth login session expired; start again");
     }
 
+    let client_secret = vault
+        .get("taskmaster-mcp-oauth-client", &pending.server_name)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", &pending.redirect_uri),
+        ("client_id", &pending.client_id),
+        ("code_verifier", &pending.code_verifier),
+    ];
+    if let Some(ref sec) = client_secret {
+        crate::secrets::register_secret(sec);
+        form.push(("client_secret", sec.as_str()));
+    }
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
     let resp = agent
         .post(&pending.token_url)
         .set("Accept", "application/json")
-        .send_form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", &pending.redirect_uri),
-            ("client_id", &pending.client_id),
-            ("code_verifier", &pending.code_verifier),
-        ])
+        .send_form(&form)
         .with_context(|| format!("exchanging OAuth token at {}", pending.token_url))?;
-    let bundle: OAuthTokenBundle = resp
+    let mut bundle: OAuthTokenBundle = resp
         .into_json()
         .context("parsing OAuth token response")?;
     if bundle.access_token.trim().is_empty() {
         bail!("OAuth server returned empty access_token");
+    }
+    if let Some(ttl) = bundle.expires_in {
+        bundle.expires_at = Some(epoch_secs().saturating_add(ttl));
     }
     crate::secrets::register_secret(&bundle.access_token);
     if let Some(ref rt) = bundle.refresh_token {
@@ -142,11 +241,64 @@ pub fn disconnect_oauth(name: &str, vault: &dyn SecretVault) -> anyhow::Result<(
     vault.delete("taskmaster-mcp-oauth", name)
 }
 
+fn try_refresh_oauth(
+    server: &UserMcpServer,
+    bundle: &OAuthTokenBundle,
+    vault: &dyn SecretVault,
+) -> Option<String> {
+    let refresh_tok = bundle.refresh_token.as_deref().filter(|s| !s.trim().is_empty())?;
+    let cfg = server.oauth.as_ref()?;
+    let (_, token_url) = resolve_oauth_endpoints(server, cfg).ok()?;
+    let client_secret = vault
+        .get("taskmaster-mcp-oauth-client", &server.name)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_tok),
+        ("client_id", &cfg.client_id),
+    ];
+    if let Some(ref sec) = client_secret {
+        crate::secrets::register_secret(sec);
+        form.push(("client_secret", sec.as_str()));
+    }
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).build();
+    let resp = agent
+        .post(&token_url)
+        .set("Accept", "application/json")
+        .send_form(&form)
+        .ok()?;
+    let mut next: OAuthTokenBundle = resp.into_json().ok()?;
+    if next.access_token.trim().is_empty() {
+        return None;
+    }
+    if next.refresh_token.is_none() {
+        next.refresh_token = Some(refresh_tok.to_string());
+    }
+    if let Some(ttl) = next.expires_in {
+        next.expires_at = Some(epoch_secs().saturating_add(ttl));
+    }
+    crate::secrets::register_secret(&next.access_token);
+    if let Ok(raw) = serde_json::to_string(&next) {
+        let _ = vault.set("taskmaster-mcp-oauth", &server.name, &raw);
+    }
+    Some(next.access_token)
+}
+
 fn bearer_for_server(server: &UserMcpServer, vault: &dyn SecretVault) -> Option<String> {
     if let Ok(Some(raw)) = vault.get("taskmaster-mcp-oauth", &server.name) {
         if let Ok(bundle) = serde_json::from_str::<OAuthTokenBundle>(&raw)
             && !bundle.access_token.trim().is_empty()
         {
+            let expiring_soon = bundle
+                .expires_at
+                .is_some_and(|exp| exp <= epoch_secs().saturating_add(60));
+            if expiring_soon
+                && let Some(refreshed) = try_refresh_oauth(server, &bundle, vault)
+            {
+                return Some(refreshed);
+            }
             crate::secrets::register_secret(&bundle.access_token);
             return Some(bundle.access_token);
         }
@@ -177,42 +329,41 @@ pub struct RemoteMcpTool {
     pub input_schema: Value,
 }
 
-fn post_jsonrpc(
+/// Forward an entire JSON-RPC payload to an upstream Streamable HTTP MCP server, expanding
+/// `${VAR}` references and injecting vaulted bearer/OAuth tokens only on the last hop.
+pub fn proxy_jsonrpc_raw(
     server: &UserMcpServer,
     vault: &dyn SecretVault,
-    method: &str,
-    params: Value,
+    body: Value,
 ) -> anyhow::Result<Value> {
-    let Some(url) = server.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+    let Some(raw_url) = server.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
         bail!("MCP server `{}` has no HTTP URL", server.name);
     };
-    if !crate::mesh::is_allowed_node_url(url) {
+    let url = expand_env_refs(raw_url).map_err(|v| anyhow::anyhow!("MCP server `{}` references unset env `{v}`", server.name))?;
+    if !crate::mesh::is_allowed_node_url(&url) {
         bail!("HTTP MCP URL `{url}` is not allowed");
     }
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).build();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
     let mut req = agent
-        .post(url)
+        .post(&url)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json, text/event-stream");
-    for (k, v) in &server.headers {
-        req = req.set(k, v);
+    for (k, raw_v) in &server.headers {
+        let v = expand_env_refs(raw_v).map_err(|var| anyhow::anyhow!("MCP header `{k}` references unset env `{var}`"))?;
+        if looks_secret_header(k) {
+            crate::secrets::register_secret(&v);
+        }
+        req = req.set(k, &v);
     }
     if let Some(tok) = bearer_for_server(server, vault) {
         req = req.set("Authorization", &format!("Bearer {tok}"));
     }
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    });
     let resp = req
         .send_json(body)
-        .with_context(|| format!("Streamable HTTP MCP call `{method}` to {}", server.name))?;
+        .with_context(|| format!("Streamable HTTP MCP call to {}", server.name))?;
     let ct = resp.content_type().to_ascii_lowercase();
     let text = resp.into_string().unwrap_or_default();
     let parsed: Value = if ct.contains("text/event-stream") {
-        // Parse Streamable HTTP SSE envelope (`data: {...}`).
         text.lines()
             .filter_map(|l| l.strip_prefix("data:"))
             .map(str::trim)
@@ -223,6 +374,27 @@ fn post_jsonrpc(
     } else {
         serde_json::from_str(&text).unwrap_or(Value::Null)
     };
+    Ok(parsed)
+}
+
+fn looks_secret_header(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    lower.contains("auth") || lower.contains("token") || lower.contains("key") || lower.contains("secret")
+}
+
+fn post_jsonrpc(
+    server: &UserMcpServer,
+    vault: &dyn SecretVault,
+    method: &str,
+    params: Value,
+) -> anyhow::Result<Value> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let parsed = proxy_jsonrpc_raw(server, vault, body)?;
     if let Some(err) = parsed.get("error") {
         bail!("MCP error from `{}`: {}", server.name, err);
     }
@@ -389,6 +561,7 @@ mod tests {
                 authorization_url: "https://linear.app/oauth/authorize".into(),
                 token_url: "https://api.linear.app/oauth/token".into(),
                 client_id: "tm-cli".into(),
+                has_client_secret: false,
                 scopes: vec!["read".into(), "write".into()],
             }),
             oauth_connected: false,

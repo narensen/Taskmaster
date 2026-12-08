@@ -43,6 +43,15 @@ pub(crate) async fn monthly_spend(
     ok(json!({ "spend": report }))
 }
 
+/// `GET /api/ops/pressure` — host memory, CPU, I/O PSI, and disk pressure snapshot.
+pub(crate) async fn host_pressure(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let pressure = tokio::task::spawn_blocking(move || crate::metrics::sample_host_pressure(&project))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "pressure": pressure }))
+}
+
 /// `GET /api/egress?limit=100` — recent daemon-side network egress audit entries (Item 3.2).
 pub(super) async fn egress_log(
     State(app): State<Arc<App>>,
@@ -364,6 +373,8 @@ pub(super) struct McpBody {
     #[serde(default)]
     oauth: Option<crate::mcp_user::McpOAuthConfig>,
     #[serde(default)]
+    oauth_client_secret: Option<String>,
+    #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
     secret_env: BTreeMap<String, String>,
@@ -398,9 +409,66 @@ pub(super) async fn upsert_mcp(State(app): State<Arc<App>>, Json(body): Json<Mcp
         enabled: body.enabled.unwrap_or(true),
         require_approval: body.require_approval.unwrap_or(true),
     };
-    let saved = crate::mcp_user::upsert(&app.project(), &vault, srv, &body.secret_env)
+    let saved = crate::mcp_user::upsert_with_client_secret(
+        &app.project(),
+        &vault,
+        srv,
+        &body.secret_env,
+        body.oauth_client_secret.as_deref(),
+    )
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     ok(json!({ "server": saved }))
+}
+
+pub(super) async fn discover_mcp(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let servers = tokio::task::spawn_blocking(move || crate::mcp_user::discover_agent_mcps(&project))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "servers": servers }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct ImportMcpBody {
+    name: String,
+    #[serde(default)]
+    source: Option<String>,
+}
+
+pub(super) async fn import_mcp(State(app): State<Arc<App>>, Json(body): Json<ImportMcpBody>) -> Reply {
+    let project = app.project();
+    let name = body.name.trim().to_string();
+    let source = body.source.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let saved = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_user::import_agent_mcp(&project, &vault, &name, source.as_deref())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "server": saved }))
+}
+
+/// `POST /mcp/up/{name}` — local MCP gateway proxying to an enabled HTTP MCP server with
+/// daemon-managed OAuth/bearer tokens injected solely on the upstream hop.
+pub(crate) async fn mcp_gateway_up(
+    State(app): State<Arc<App>>,
+    UrlPath(name): UrlPath<String>,
+    Json(payload): Json<Value>,
+) -> Reply {
+    let project = app.project();
+    let servers = crate::mcp_user::list(&project);
+    let Some(srv) = servers.into_iter().find(|s| s.name == name && s.enabled && s.transport == "http") else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("enabled HTTP MCP server `{name}` not found")));
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::proxy_jsonrpc_raw(&srv, &vault, payload)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    ok(res)
 }
 
 pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {

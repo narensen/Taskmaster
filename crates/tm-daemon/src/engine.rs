@@ -818,6 +818,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     let flow_tools = crate::flow_tools::FlowTools::new(project.clone(), live.clone());
     // LSP, PR/CI/Issue, and managed background process MCP tools.
     let dev_tools = crate::dev_tools::DevTools::new(project.clone());
+    dev_tools.attach_live(live.clone());
     // Interactive `ask_user`, `request_secret`, `render_ui_preview`, and `delegate_task` MCP tools.
     let agent_tools = crate::agent_tools::AgentTools::new(
         project.clone(),
@@ -825,6 +826,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         harnesses.master.clone(),
         config.models.master.clone(),
     );
+    agent_tools.attach_dev_tools(dev_tools.clone());
     let swarm_tools = crate::swarm::SwarmTools::new(
         project.clone(),
         live.clone(),
@@ -865,7 +867,11 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     let mcp_hub = Arc::new(crate::mcp_http::McpHubExtension::new(project.clone()));
     if crate::mcp_user::list(&project).iter().any(|s| s.enabled && s.transport == "http") {
         let hub_bg = mcp_hub.clone();
-        tokio::task::spawn_blocking(move || hub_bg.refresh());
+        let _ = tokio::time::timeout(
+            Duration::from_secs(4),
+            tokio::task::spawn_blocking(move || hub_bg.refresh()),
+        )
+        .await;
     }
     extensions.push(mcp_hub);
     mcp.extend(Arc::new(crate::code::Extensions(extensions)));

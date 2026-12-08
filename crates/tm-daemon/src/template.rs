@@ -35,16 +35,61 @@ const NEXT: [(&str, &str); 7] = [
     ("app/globals.css", include_str!("../templates/next/app/globals.css")),
 ];
 
+const VITE_REACT: [(&str, &str); 7] = [
+    ("package.json", include_str!("../templates/vite-react/package.json")),
+    ("tsconfig.json", include_str!("../templates/vite-react/tsconfig.json")),
+    ("index.html", include_str!("../templates/vite-react/index.html")),
+    (".gitignore", include_str!("../templates/vite-react/gitignore")),
+    ("src/main.tsx", include_str!("../templates/vite-react/src/main.tsx")),
+    ("src/App.tsx", include_str!("../templates/vite-react/src/App.tsx")),
+    ("src/styles.css", include_str!("../templates/vite-react/src/styles.css")),
+];
+
+const LANDING: [(&str, &str); 3] = [
+    ("index.html", include_str!("../templates/landing/index.html")),
+    ("styles.css", include_str!("../templates/landing/styles.css")),
+    ("app.js", include_str!("../templates/landing/app.js")),
+];
+
+const FASTAPI: [(&str, &str); 3] = [
+    ("pyproject.toml", include_str!("../templates/fastapi/pyproject.toml")),
+    ("app/main.py", include_str!("../templates/fastapi/app/main.py")),
+    ("tests/test_health.py", include_str!("../templates/fastapi/tests/test_health.py")),
+];
+
+const EXTENSION: [(&str, &str); 4] = [
+    ("manifest.json", include_str!("../templates/extension/manifest.json")),
+    ("popup.html", include_str!("../templates/extension/popup.html")),
+    ("popup.css", include_str!("../templates/extension/popup.css")),
+    ("popup.js", include_str!("../templates/extension/popup.js")),
+];
+
 /// The templates every daemon has. Any directory with the same layout works too.
-pub const BUILT_IN: [&str; 1] = ["next"];
+pub const BUILT_IN: [&str; 5] = ["next", "vite-react", "landing", "fastapi", "extension"];
+
+fn builtin(name: &str, guide: &str, pairs: &[(&str, &str)]) -> Template {
+    Template {
+        name: name.into(),
+        guide: guide.trim().to_string(),
+        files: pairs
+            .iter()
+            .map(|(path, content)| ContractFile {
+                path: (*path).into(),
+                content: (*content).into(),
+                phase: 0,
+            })
+            .collect(),
+    }
+}
 
 pub fn load(name: &str) -> anyhow::Result<Template> {
-    if name == "next" {
-        return Ok(Template {
-            name: name.into(),
-            guide: include_str!("../templates/next/TEMPLATE.md").trim().to_string(),
-            files: NEXT.iter().map(|(path, content)| ContractFile { path: (*path).into(), content: (*content).into(), phase: 0 }).collect(),
-        });
+    match name {
+        "next" => return Ok(builtin(name, include_str!("../templates/next/TEMPLATE.md"), &NEXT)),
+        "vite-react" => return Ok(builtin(name, include_str!("../templates/vite-react/TEMPLATE.md"), &VITE_REACT)),
+        "landing" => return Ok(builtin(name, include_str!("../templates/landing/TEMPLATE.md"), &LANDING)),
+        "fastapi" => return Ok(builtin(name, include_str!("../templates/fastapi/TEMPLATE.md"), &FASTAPI)),
+        "extension" => return Ok(builtin(name, include_str!("../templates/extension/TEMPLATE.md"), &EXTENSION)),
+        _ => {}
     }
     let root = Path::new(name);
     if !root.is_dir() {
@@ -117,6 +162,16 @@ mod tests {
         let brief = next.brief();
         assert!(brief.contains("`app/layout.tsx`") && brief.contains("app/<page id>/page.tsx"), "{brief}");
         assert!(load("no-such-template").is_err());
+    }
+
+    #[test]
+    fn all_builtin_templates_load_cleanly() {
+        for name in BUILT_IN {
+            let tpl = load(name).unwrap();
+            assert_eq!(tpl.name, name);
+            assert!(!tpl.files.is_empty(), "{name} should have files");
+            assert!(!tpl.guide.is_empty(), "{name} should have TEMPLATE.md guide");
+        }
     }
 
     #[test]

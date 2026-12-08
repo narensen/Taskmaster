@@ -94,9 +94,79 @@ fn candidate_key_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// True when an OpenRouter API key is configured in the environment or key file.
+/// Path where a custom OpenAI-compatible base URL (such as Ollama or LM Studio) is persisted.
+pub fn base_url_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("taskmaster").join("openrouter.url"));
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".taskmaster").join("openrouter.url"))
+}
+
+fn candidate_url_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(p) = base_url_path() {
+        paths.push(p);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let legacy = PathBuf::from(home).join(".taskmaster").join("openrouter.url");
+        if !paths.contains(&legacy) {
+            paths.push(legacy);
+        }
+    }
+    paths
+}
+
+/// True when `base_url` points to loopback (Ollama, LM Studio, local vLLM), where no cloud key is required.
+pub fn is_local_endpoint(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+/// Read the active OpenAI-compatible base URL (`OPENROUTER_BASE_URL`, saved file, or OpenRouter default).
+pub fn load_base_url() -> String {
+    if let Ok(url) = std::env::var("OPENROUTER_BASE_URL") {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for path in candidate_url_paths() {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let trimmed = text.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    DEFAULT_BASE_URL.to_string()
+}
+
+/// Persist (or reset to default when empty) the custom OpenAI-compatible base URL.
+pub fn save_base_url(url: &str) -> anyhow::Result<()> {
+    let path = base_url_path().context("could not determine config directory for endpoint URL")?;
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == DEFAULT_BASE_URL {
+        for p in candidate_url_paths() {
+            let _ = std::fs::remove_file(p);
+        }
+        return Ok(());
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        bail!("endpoint URL must start with http:// or https://");
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, format!("{trimmed}\n"))?;
+    Ok(())
+}
+
+/// True when an OpenRouter API key is configured or a local loopback endpoint is selected.
 pub fn has_api_key() -> bool {
-    load_api_key().is_some()
+    load_api_key().is_some() || is_local_endpoint(&load_base_url())
 }
 
 /// Persist (or clear, when empty) the OpenRouter API key with `0600` permissions.
@@ -180,11 +250,7 @@ pub struct OpenRouter {
 
 impl Default for OpenRouter {
     fn default() -> Self {
-        let base_url = std::env::var("OPENROUTER_BASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-        Self { base_url, api_key: None }
+        Self { base_url: load_base_url(), api_key: None }
     }
 }
 
@@ -195,8 +261,14 @@ impl OpenRouter {
         {
             return Ok(k.trim().to_string());
         }
-        load_api_key().context(
-            "OpenRouter API key is not configured. Set OPENROUTER_API_KEY or add your key in Providers -> OpenRouter.",
+        if is_local_endpoint(&self.base_url) {
+            return Ok("local".into());
+        }
+        if let Some(k) = load_api_key() {
+            return Ok(k);
+        }
+        bail!(
+            "OpenRouter API key is not configured. Set OPENROUTER_API_KEY or add your key in Providers -> OpenRouter."
         )
     }
 }
@@ -1353,5 +1425,15 @@ mod tests {
         }
         assert_eq!(thoughts.concat(), "secret plan");
         assert_eq!(texts.concat(), "Final answer");
+    }
+
+    #[test]
+    fn recognizes_local_endpoints_without_cloud_key() {
+        assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_local_endpoint("http://localhost:1234/v1"));
+        assert!(!is_local_endpoint("https://openrouter.ai/api/v1"));
+
+        let local = OpenRouter { base_url: "http://127.0.0.1:11434/v1".into(), api_key: None };
+        assert_eq!(local.resolve_key().unwrap(), "local");
     }
 }

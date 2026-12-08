@@ -1,0 +1,19 @@
+body {
+  width: 320px;
+  margin: 0;
+  padding: 14px;
+  font-family: system-ui, -apple-system, sans-serif;
+  background: #0e0e12;
+  color: #f4f4f6;
+}
+
+.popup h1 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+
+.popup p {
+  margin: 0;
+  font-size: 13px;
+  color: #9a9aa6;
+}

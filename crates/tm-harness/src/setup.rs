@@ -305,10 +305,12 @@ pub enum AuthProbe {
 
 async fn auth_status(spec: &Provider, program: &str) -> anyhow::Result<Auth> {
     if spec.auth == AuthProbe::OpenRouterKey {
+        let base = crate::openrouter::load_base_url();
+        let is_local = crate::openrouter::is_local_endpoint(&base);
         let has_key = crate::openrouter::has_api_key();
         return Ok(Auth {
             signed_in: Some(has_key),
-            account: has_key.then(|| "API key configured".into()),
+            account: has_key.then(|| if is_local { format!("Local ({base})") } else { "API key configured".into() }),
         });
     }
     let text = probe_any(program, spec.status).await;

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Taskmaster Extension",
+  "version": "0.1.0",
+  "description": "Browser extension built with Taskmaster.",
+  "permissions": ["activeTab", "storage"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Taskmaster Extension"
+  }
+}

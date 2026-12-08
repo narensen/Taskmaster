@@ -2754,8 +2754,28 @@ mod http {
         assert_eq!(client.get("/api/dictionary/nope").await.0, 404);
         assert_eq!(client.get("/api/runs/nope").await.0, 404);
         assert_eq!(client.get("/api/errorography").await.0, 200);
-        assert_eq!(client.get("/api/templates").await.1, json!({ "templates": ["next"] }));
+        assert_eq!(
+            client.get("/api/templates").await.1,
+            json!({ "templates": ["next", "vite-react", "landing", "fastapi", "extension"] })
+        );
         assert_eq!(client.get("/api/providers?harness=nope").await.0, 400);
+        assert_eq!(
+            client
+                .post("/api/setup/providers/nope/endpoint", json!({ "base_url": "http://127.0.0.1:11434/v1" }))
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            client
+                .post("/api/setup/providers/openrouter/endpoint", json!({ "base_url": "ftp://invalid" }))
+                .await
+                .0,
+            400
+        );
+        let (status, local) = client.get("/api/setup/local-llms").await;
+        assert_eq!(status, 200, "{local}");
+        assert!(local["endpoints"].is_array() && local["active_base_url"].is_string(), "{local}");
     }
 
     #[tokio::test]

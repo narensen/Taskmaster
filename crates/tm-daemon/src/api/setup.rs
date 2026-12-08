@@ -80,6 +80,61 @@ pub async fn set_provider_key(
     ok(json!({ "ok": true, "configured": tm_harness::openrouter::has_api_key() }))
 }
 
+#[derive(Deserialize)]
+pub struct EndpointBody {
+    base_url: String,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+/// Configure a custom OpenAI-compatible base URL (such as local Ollama or LM Studio)
+/// and optionally persist an API key alongside it.
+pub async fn set_provider_endpoint(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<EndpointBody>,
+) -> Reply {
+    if id != "openrouter" {
+        return Err(fail(StatusCode::NOT_FOUND, format!("provider `{id}` does not use a custom endpoint")));
+    }
+    tm_harness::openrouter::save_base_url(&body.base_url)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    if let Some(key) = body.api_key {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            crate::secrets::register_secret(trimmed);
+        }
+        tm_harness::openrouter::save_api_key(trimmed)
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    }
+    app.forget_provider(&id);
+    ok(json!({
+        "ok": true,
+        "base_url": tm_harness::openrouter::load_base_url(),
+        "configured": tm_harness::openrouter::has_api_key(),
+    }))
+}
+
+/// Probe localhost ports for popular zero-CLI local LLM servers (Ollama & LM Studio)
+/// with a tight 150ms TCP timeout so offline machines never block.
+pub async fn local_llms() -> Reply {
+    async fn reachable(addr: &str) -> bool {
+        tokio::time::timeout(Duration::from_millis(150), tokio::net::TcpStream::connect(addr)).await.is_ok_and(|r| r.is_ok())
+    }
+    let (ollama, lm_studio) = tokio::join!(reachable("127.0.0.1:11434"), reachable("127.0.0.1:1234"));
+    let mut endpoints = Vec::new();
+    if ollama {
+        endpoints.push(json!({ "id": "ollama", "name": "Ollama (Local)", "base_url": "http://127.0.0.1:11434/v1" }));
+    }
+    if lm_studio {
+        endpoints.push(json!({ "id": "lmstudio", "name": "LM Studio (Local)", "base_url": "http://127.0.0.1:1234/v1" }));
+    }
+    ok(json!({
+        "active_base_url": tm_harness::openrouter::load_base_url(),
+        "endpoints": endpoints,
+    }))
+}
+
 pub async fn runtime_install(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     if tm_harness::setup::runtime(&id).is_none() {
         return Err(fail(StatusCode::NOT_FOUND, format!("no runtime `{id}`")));

@@ -242,10 +242,7 @@ async fn list_models(spec: &Provider) -> anyhow::Result<(Vec<ModelChoice>, Optio
         "codex" => list_codex().await,
         "opencode" => list_text(spec.binary, &["models"], parse_opencode_models).await,
         "openrouter" => {
-            let base = std::env::var("OPENROUTER_BASE_URL")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| crate::openrouter::DEFAULT_BASE_URL.to_string());
+            let base = crate::openrouter::load_base_url();
             let models = crate::openrouter::fetch_models(&base).await?;
             let note = (!crate::openrouter::has_api_key())
                 .then(|| "Set OPENROUTER_API_KEY or paste your API key in Providers to run OpenRouter models".to_string());

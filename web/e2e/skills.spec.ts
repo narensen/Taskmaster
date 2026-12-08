@@ -44,7 +44,7 @@ test("$ in the composer opens the skill picker and inserts a skill chip", async 
   await page.keyboard.type("Build a notes app with $");
   const picker = page.getByRole("listbox");
   await expect(picker.getByRole("option", { name: /tidy-css/ })).toBeVisible();
-  await expect(picker.getByRole("option", { name: /Find more skills/ })).toBeVisible();
+  await expect(picker.getByRole("option", { name: /find more skills/i })).toBeVisible();
   await page.keyboard.type("tid");
   await page.keyboard.press("Enter");
   await expect(box.locator(".chip-skill")).toHaveText("$tidy-css");

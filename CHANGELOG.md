@@ -3,6 +3,48 @@
 What changed in each release, for the people who use Taskmaster. The section for a version is
 also its GitHub release notes (`scripts/release-notes.sh` takes it from here).
 
+## 2.2.0
+
+### Studio
+
+- A new monochrome Studio shell with a dual Home composer, a monochrome launch screen and a lighter boot.
+- Bot Store with the Chad PA built in, per-bot chats, live SSE turns, webhook and watch triggers,
+  and cloud sync. User memory and phone pairing.
+- Kanban board, starter recipes, onboarding with no CLI required, and post-run summary reports with checks.
+- Provider quota and credit percentages, borderless logo-first model dropdowns, and rich file
+  viewers with inline annotations.
+- Timed run snooze and unread state; watch wakeups.
+
+### Agents
+
+- Parallel child subagents with full live streaming and batch `delegate_tasks`, shown as nested
+  cards in the run view.
+- The planner reasons more and verifies symbols on existing codebases; models decide how to split
+  Swarm work by volume.
+- Agents can ask clarification questions, and Taskmaster prompts for terminal sudo passwords.
+
+### Computer use, voice and meetings
+
+- Computer use works across operating systems, the desktop overlay can steer a session, and
+  computer tools work inside coding runs.
+- Voice mode and the 3D Orb companion with tray controls.
+- Live meetings over Jitsi or Meet with a virtual camera and saved transcripts.
+- An ACP editor agent.
+
+### Integrations
+
+- MCP registry with presets, OAuth dynamic client registration, lazy tool search, sandboxed
+  MCP App widgets, elicitation forms and rules sync.
+- Linear and Jira trackers, and pull requests on more than one forge.
+- Local LLM endpoints through OpenRouter.
+- Owner sign-in, shared runs, and mobile and SDK clients.
+- ARM installers (Apple silicon and Linux ARM).
+
+### Performance
+
+- Cached git status, ETag 304 responses, lazy hydration of panels and thoughts, less idle
+  polling, and a host pressure banner.
+
 ## 2.1.0
 
 ### Computer access

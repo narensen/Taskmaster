@@ -45,9 +45,23 @@ struct Slot {
     failed: bool,
 }
 
+struct InflightGuard {
+    inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    id: String,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.inflight.lock().unwrap().remove(&self.id);
+        self.notify.notify_waiters();
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ProviderCache {
     slots: Arc<Mutex<HashMap<String, Slot>>>,
+    inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
 }
 
 impl ProviderCache {
@@ -71,12 +85,48 @@ impl ProviderCache {
                     let me = self.clone();
                     let id = id.to_string();
                     tokio::spawn(async move {
-                        me.fetch(&id).await;
+                        let _ = me.fetch_coalesced(&id).await;
                     });
                 }
                 report
             }
-            None => self.fetch(id).await,
+            None => self.fetch_coalesced(id).await,
+        }
+    }
+
+    /// Fetch a cold/stale harness probe while coalescing concurrent callers for the same id.
+    async fn fetch_coalesced(&self, id: &str) -> ProviderReport {
+        loop {
+            let guard_or_waiter = {
+                if let Some(slot) = self.slots.lock().unwrap().get(id)
+                    && slot.at.elapsed() < if slot.failed { FAIL_FRESH } else { FRESH }
+                {
+                    return slot.report.clone();
+                }
+                let mut map = self.inflight.lock().unwrap();
+                if let Some(existing) = map.get(id) {
+                    Err(existing.clone())
+                } else {
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    map.insert(id.to_string(), notify.clone());
+                    Ok(InflightGuard {
+                        inflight: self.inflight.clone(),
+                        id: id.to_string(),
+                        notify,
+                    })
+                }
+            };
+            match guard_or_waiter {
+                Ok(_guard) => return self.fetch(id).await,
+                Err(notify) => {
+                    notify.notified().await;
+                    if let Some(slot) = self.slots.lock().unwrap().get(id)
+                        && slot.at.elapsed() < KEEP
+                    {
+                        return slot.report.clone();
+                    }
+                }
+            }
         }
     }
 
@@ -181,5 +231,23 @@ mod tests {
         assert_eq!(provider_id_for("antigravity"), "agy");
         assert!(same_provider("grok-build", "grok"));
         assert!(!same_provider("grok", "agy"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_reports_join_inflight_slot() {
+        let cache = ProviderCache::default();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        cache.inflight.lock().unwrap().insert("nope-harness".into(), notify.clone());
+        let waiter = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.report("nope-harness").await })
+        };
+        tokio::task::yield_now().await;
+        cache.put(fake("nope-harness", "warm-m1"), Duration::from_secs(0));
+        cache.inflight.lock().unwrap().remove("nope-harness");
+        notify.notify_waiters();
+        let report = waiter.await.unwrap();
+        assert_eq!(report.models.len(), 1);
+        assert_eq!(report.models[0].id, "warm-m1");
     }
 }

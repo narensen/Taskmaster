@@ -7,6 +7,7 @@ import { ExternalLink, Rich } from "../paths";
 import { emit, openMenu, toast } from "../overlay";
 import { usePrefs } from "../prefs";
 import { SelectMenu } from "../components/SelectMenu";
+import { DevicePanel } from "../components/DevicePanel";
 
 // Browser.
 
@@ -36,6 +37,7 @@ export function BrowserTab({
   const [base, setBase] = useState(() => localStorage.getItem(key) ?? "");
   const [customOpen, setCustomOpen] = useState(() => Boolean(localStorage.getItem(key)));
   const [pane, setPane] = useState<string | null>(null);
+  const [showDevices, setShowDevices] = useState(false);
   const checks = entries.filter((e) => e.kind === "preview");
 
   useEffect(() => {
@@ -126,7 +128,20 @@ export function BrowserTab({
             Custom URL
           </button>
         )}
+        <button
+          type="button"
+          className={`ghost small ${showDevices ? "on" : ""}`}
+          onClick={() => setShowDevices((s) => !s)}
+          data-testid="toggle-device-panel"
+        >
+          {showDevices ? "Hide simulators" : "Simulators"}
+        </button>
       </div>
+      {showDevices && (
+        <div className="pad-x" style={{ paddingBottom: 10 }}>
+          <DevicePanel />
+        </div>
+      )}
       <div className="muted small pad-x">
         {checks.length
           ? `Verification opened ${checks[checks.length - 1]!.routes?.length ?? 0} route(s); captures appear below.`

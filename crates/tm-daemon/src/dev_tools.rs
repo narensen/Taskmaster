@@ -1290,6 +1290,28 @@ impl Extension for DevTools {
                     }
                 }),
                 json!({
+                    "name": "device_open",
+                    "description": "Boot an Android AVD emulator or iOS Simulator (or inspect available simulators).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "platform": { "type": "string", "enum": ["android", "ios"] },
+                            "target": { "type": "string", "description": "AVD name (Android) or simulator UDID/name (iOS)" }
+                        }
+                    }
+                }),
+                json!({
+                    "name": "device_close",
+                    "description": "Stop a running Android emulator or iOS simulator.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "platform": { "type": "string", "enum": ["android", "ios"] },
+                            "device_id": { "type": "string" }
+                        }
+                    }
+                }),
+                json!({
                     "name": "device_list",
                     "description": "List connected Android (adb) devices/emulators and iOS simulators.",
                     "inputSchema": { "type": "object", "properties": {} }
@@ -1458,15 +1480,27 @@ impl DevTools {
         mcp_ok(&json!({ "unwatched": removed, "number": key }).to_string())
     }
 
-    async fn handle_device_list(&self) -> Value {
+    pub async fn list_devices_json() -> Value {
         let mut devices = Vec::new();
+        let mut available = Vec::new();
         if let Ok(out) = tokio::process::Command::new("adb").args(["devices", "-l"]).output().await
             && out.status.success()
         {
             for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
                 let t = line.trim();
                 if !t.is_empty() {
-                    devices.push(json!({ "platform": "android", "raw": t }));
+                    let id = t.split_whitespace().next().unwrap_or("").to_string();
+                    devices.push(json!({ "platform": "android", "id": id, "raw": t }));
+                }
+            }
+        }
+        if let Ok(out) = tokio::process::Command::new("emulator").arg("-list-avds").output().await
+            && out.status.success()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    available.push(json!({ "platform": "android", "name": t }));
                 }
             }
         }
@@ -1477,53 +1511,120 @@ impl DevTools {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let t = line.trim();
                 if t.contains("(Booted)") {
-                    devices.push(json!({ "platform": "ios", "raw": t }));
+                    devices.push(json!({ "platform": "ios", "id": t, "raw": t }));
                 }
             }
         }
-        mcp_ok(&json!({ "devices": devices }).to_string())
+        json!({ "devices": devices, "available": available })
     }
 
-    async fn handle_device_screenshot(&self, args: &Value) -> Value {
+    pub async fn open_device_json(platform: &str, target: Option<&str>) -> Result<Value, String> {
+        let target = target.map(str::trim).filter(|s| !s.is_empty());
+        if platform == "ios" {
+            let Some(dev) = target else {
+                return Err("`target` simulator UDID or name is required for iOS".into());
+            };
+            let out = tokio::process::Command::new("xcrun")
+                .args(["simctl", "boot", dev])
+                .output()
+                .await
+                .map_err(|e| format!("xcrun failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            return Ok(json!({ "ok": true, "platform": "ios", "target": dev }));
+        }
+        let Some(avd) = target else {
+            return Err("`target` AVD name is required to boot Android emulator".into());
+        };
+        let mut cmd = tokio::process::Command::new("emulator");
+        cmd.args(["-avd", avd, "-no-snapshot-save"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map_err(|e| format!("emulator launch failed: {e}"))?;
+        Ok(json!({ "ok": true, "platform": "android", "target": avd, "booting": true }))
+    }
+
+    pub async fn close_device_json(platform: &str, dev_id: Option<&str>) -> Result<Value, String> {
+        let dev_id = dev_id.map(str::trim).filter(|s| !s.is_empty());
+        if platform == "ios" {
+            let out = tokio::process::Command::new("xcrun")
+                .args(["simctl", "shutdown", dev_id.unwrap_or("booted")])
+                .output()
+                .await
+                .map_err(|e| format!("xcrun failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+            }
+            return Ok(json!({ "ok": true, "platform": "ios" }));
+        }
+        let mut cmd = tokio::process::Command::new("adb");
+        if let Some(id) = dev_id {
+            cmd.args(["-s", id]);
+        }
+        cmd.args(["emu", "kill"]);
+        let out = cmd.output().await.map_err(|e| format!("adb failed: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(json!({ "ok": true, "platform": "android" }))
+    }
+
+    pub async fn screenshot_device_json(platform: &str, dev_id: Option<&str>) -> Result<Value, String> {
+        use base64::Engine as _;
         let dir = std::env::temp_dir().join("tm-devices");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!(
             "dev-{}.png",
             crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())
         ));
-        let platform = args.get("platform").and_then(Value::as_str).unwrap_or("android");
-        let dev_id = args.get("device_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let dev_id = dev_id.map(str::trim).filter(|s| !s.is_empty());
         if platform == "ios" {
             let mut cmd = tokio::process::Command::new("xcrun");
             cmd.args(["simctl", "io", dev_id.unwrap_or("booted"), "screenshot"]).arg(&path);
-            match cmd.output().await {
-                Ok(o) if o.status.success() => return mcp_ok(&json!({ "ok": true, "path": path.display().to_string() }).to_string()),
-                Ok(o) => return mcp_err(&String::from_utf8_lossy(&o.stderr)),
-                Err(e) => return mcp_err(&format!("xcrun failed: {e}")),
+            let out = cmd.output().await.map_err(|e| format!("xcrun failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return Ok(json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "bytes": bytes.len(),
+                "data_url": format!("data:image/png;base64,{b64}")
+            }));
         }
         let mut cmd = tokio::process::Command::new("adb");
         if let Some(id) = dev_id {
             cmd.args(["-s", id]);
         }
         cmd.args(["exec-out", "screencap", "-p"]);
-        match cmd.output().await {
-            Ok(o) if o.status.success() => {
-                if let Err(e) = std::fs::write(&path, &o.stdout) {
-                    return mcp_err(&format!("failed to write screenshot: {e}"));
-                }
-                mcp_ok(&json!({ "ok": true, "path": path.display().to_string(), "bytes": o.stdout.len() }).to_string())
-            }
-            Ok(o) => mcp_err(&format!("adb screencap failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
-            Err(e) => mcp_err(&format!("adb not found or failed: {e}")),
+        let out = cmd.output().await.map_err(|e| format!("adb not found or failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("adb screencap failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
+        std::fs::write(&path, &out.stdout).map_err(|e| format!("failed to write screenshot: {e}"))?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&out.stdout);
+        Ok(json!({
+            "ok": true,
+            "path": path.display().to_string(),
+            "bytes": out.stdout.len(),
+            "data_url": format!("data:image/png;base64,{b64}")
+        }))
     }
 
-    async fn handle_device_act(&self, args: &Value) -> Value {
-        let Some(action) = args.get("action").and_then(Value::as_str) else {
-            return mcp_err("`action` is required");
-        };
-        let dev_id = args.get("device_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    pub async fn act_device_json(
+        action: &str,
+        dev_id: Option<&str>,
+        x: Option<i64>,
+        y: Option<i64>,
+        text: Option<&str>,
+        key: Option<&str>,
+        url: Option<&str>,
+    ) -> Result<Value, String> {
+        let dev_id = dev_id.map(str::trim).filter(|s| !s.is_empty());
         let mut cmd = tokio::process::Command::new("adb");
         if let Some(id) = dev_id {
             cmd.args(["-s", id]);
@@ -1531,28 +1632,76 @@ impl DevTools {
         cmd.arg("shell");
         match action {
             "tap" => {
-                let x = args.get("x").and_then(Value::as_i64).unwrap_or(0).to_string();
-                let y = args.get("y").and_then(Value::as_i64).unwrap_or(0).to_string();
+                let x = x.unwrap_or(0).to_string();
+                let y = y.unwrap_or(0).to_string();
                 cmd.args(["input", "tap", &x, &y]);
             }
             "type" => {
-                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
-                cmd.args(["input", "text", text]);
+                cmd.args(["input", "text", text.unwrap_or("")]);
             }
             "key" => {
-                let key = args.get("key").and_then(Value::as_str).unwrap_or("KEYCODE_ENTER");
-                cmd.args(["input", "keyevent", key]);
+                cmd.args(["input", "keyevent", key.unwrap_or("KEYCODE_ENTER")]);
             }
             "open_url" => {
-                let url = args.get("url").and_then(Value::as_str).unwrap_or("");
-                cmd.args(["am", "start", "-a", "android.intent.action.VIEW", "-d", url]);
+                cmd.args(["am", "start", "-a", "android.intent.action.VIEW", "-d", url.unwrap_or("")]);
             }
-            other => return mcp_err(&format!("unknown device_act `{other}`")),
+            other => return Err(format!("unknown device_act `{other}`")),
         }
-        match cmd.output().await {
-            Ok(o) if o.status.success() => mcp_ok(&json!({ "ok": true, "action": action }).to_string()),
-            Ok(o) => mcp_err(&format!("adb action failed: {}", String::from_utf8_lossy(&o.stderr).trim())),
-            Err(e) => mcp_err(&format!("adb failed: {e}")),
+        let out = cmd.output().await.map_err(|e| format!("adb failed: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("adb action failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(json!({ "ok": true, "action": action }))
+    }
+
+    async fn handle_device_list(&self) -> Value {
+        mcp_ok(&Self::list_devices_json().await.to_string())
+    }
+
+    async fn handle_device_open(&self, args: &Value) -> Value {
+        let platform = args.get("platform").and_then(Value::as_str).unwrap_or("android");
+        let target = args.get("target").and_then(Value::as_str);
+        match Self::open_device_json(platform, target).await {
+            Ok(v) => mcp_ok(&v.to_string()),
+            Err(e) => mcp_err(&e),
+        }
+    }
+
+    async fn handle_device_close(&self, args: &Value) -> Value {
+        let platform = args.get("platform").and_then(Value::as_str).unwrap_or("android");
+        let dev_id = args.get("device_id").and_then(Value::as_str);
+        match Self::close_device_json(platform, dev_id).await {
+            Ok(v) => mcp_ok(&v.to_string()),
+            Err(e) => mcp_err(&e),
+        }
+    }
+
+    async fn handle_device_screenshot(&self, args: &Value) -> Value {
+        let platform = args.get("platform").and_then(Value::as_str).unwrap_or("android");
+        let dev_id = args.get("device_id").and_then(Value::as_str);
+        match Self::screenshot_device_json(platform, dev_id).await {
+            Ok(v) => mcp_ok(&v.to_string()),
+            Err(e) => mcp_err(&e),
+        }
+    }
+
+    async fn handle_device_act(&self, args: &Value) -> Value {
+        let Some(action) = args.get("action").and_then(Value::as_str) else {
+            return mcp_err("`action` is required");
+        };
+        match Self::act_device_json(
+            action,
+            args.get("device_id").and_then(Value::as_str),
+            args.get("x").and_then(Value::as_i64),
+            args.get("y").and_then(Value::as_i64),
+            args.get("text").and_then(Value::as_str),
+            args.get("key").and_then(Value::as_str),
+            args.get("url").and_then(Value::as_str),
+        )
+        .await
+        {
+            Ok(v) => mcp_ok(&v.to_string()),
+            Err(e) => mcp_err(&e),
         }
     }
 
@@ -1569,6 +1718,8 @@ impl DevTools {
             "link_pull_request" => Some(self.handle_link_pr(grant, args).await),
             "unlink_pull_request" => Some(self.handle_unlink_pr(grant, args)),
             "write_pr_guide" => Some(self.handle_write_pr_guide(grant, args)),
+            "device_open" => Some(self.handle_device_open(args).await),
+            "device_close" => Some(self.handle_device_close(args).await),
             "device_list" => Some(self.handle_device_list().await),
             "device_screenshot" => Some(self.handle_device_screenshot(args).await),
             "device_act" => Some(self.handle_device_act(args).await),

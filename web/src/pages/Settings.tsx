@@ -21,9 +21,10 @@ import { ROLES } from "../roles";
 import { RoleMark } from "../marks";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
+import { DiagnosticsStorageSection } from "../components/DiagnosticsStorageSection";
 import { ALL_ROLES, rememberChoice, savedChoice } from "../rolechoice";
 import { useCachedLoad, useHealth, useProviders, useSettings, queryClient, keys as qk } from "../query";
-import { allowNotifications, tick } from "../notify";
+import { allowNotifications, chime, tick } from "../notify";
 import { SHORTCUTS } from "../shell/Shortcuts";
 import type { RoleDefault } from "../prefs";
 import { Hosts } from "../settings/Hosts";
@@ -1048,6 +1049,7 @@ const OperationsTab = memo(function OperationsTab() {
       <ModelScorecardSection />
       <SchedulesSection />
       <RemoteMeshSection />
+      <DiagnosticsStorageSection />
       <OperationsSection />
     </>
   );
@@ -1192,6 +1194,37 @@ const AppearanceTab = memo(function AppearanceTab() {
   );
 });
 
+function VoiceSection() {
+  const [status, setStatus] = useState<import("../api").VoiceStatusView | null>(null);
+  useEffect(() => {
+    void api.voiceStatus().then(setStatus).catch(() => setStatus(null));
+  }, []);
+  return (
+    <Section title="Voice" note="Dictation uses a cloud key when one is set, then a local whisper.cpp or faster-whisper. Replies can be read aloud.">
+      {!status ? (
+        <p className="muted small">Checking this machine…</p>
+      ) : (
+        <div className="stack small" style={{ gap: 4 }} data-testid="voice-status">
+          <div>
+            Offline speech-to-text:{" "}
+            <strong>{status.ready ? `ready (${status.engine})` : status.engine ? `${status.engine} found, no model` : "not installed"}</strong>
+          </div>
+          {!status.ready && (
+            <div className="muted">
+              Install whisper.cpp and put a <code>ggml-*.bin</code> model in <code className="mono">{status.models_dir}</code>.
+            </div>
+          )}
+          {status.models.length > 0 && <div className="muted mono">{status.models.join(", ")}</div>}
+          <div>
+            Read-aloud voice: <strong>{status.tts ?? "browser speech"}</strong>
+            {!status.ffmpeg && <span className="muted"> · ffmpeg missing, so recordings are sent to whisper unconverted</span>}
+          </div>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 const AlertsTab = memo(function AlertsTab() {
   const p = usePrefs();
   return (
@@ -1212,17 +1245,37 @@ const AlertsTab = memo(function AlertsTab() {
 
       <WebhookNotificationsSection />
 
-      <Section title="Sound" note="A very soft tick when a run finishes. Off unless you turn it on.">
+      <Section title="Sound" note="Quiet chimes made in the browser. Off unless you turn them on.">
         <div className="row between gap">
-          <span>Completion tick</span>
+          <span>Completion chime</span>
           <span className="row gap">
             <button type="button" className="ghost small" onClick={tick}>
               Play it
             </button>
-            <Switch on={p.sound} label="Completion tick" onChange={(on) => (setPrefs({ sound: on }), on && tick())} />
+            <Switch on={p.sound} label="Completion chime" onChange={(on) => (setPrefs({ sound: on }), on && tick())} />
           </span>
         </div>
+        <div className="row between gap" style={{ marginTop: 8 }}>
+          <span>Needs-you chime</span>
+          <Switch on={p.attentionSound} label="Needs-you chime" onChange={(on) => (setPrefs({ attentionSound: on }), on && chime("bell"))} />
+        </div>
+        <div className="seg" role="radiogroup" aria-label="Completion chime sound" style={{ marginTop: 8 }}>
+          {(["tick", "bell", "soft"] as const).map((name) => (
+            <button
+              key={name}
+              type="button"
+              role="radio"
+              aria-checked={p.chime === name}
+              className={p.chime === name ? "on" : ""}
+              onClick={() => (setPrefs({ chime: name }), chime(name))}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
       </Section>
+
+      <VoiceSection />
     </>
   );
 });

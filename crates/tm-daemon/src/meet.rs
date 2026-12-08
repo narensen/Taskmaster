@@ -819,6 +819,11 @@ pub(crate) fn transcribe_audio_bytes(
         }
     }
 
+    if !cfg!(test) {
+        // No cloud key answered: use a local whisper.cpp / faster-whisper when one is installed.
+        return Ok(crate::voice::transcribe_local(bytes, filename));
+    }
+
     Ok(None)
 }
 

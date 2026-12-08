@@ -831,6 +831,7 @@ export function RemoteMeshSection() {
   const [enrollLabel, setEnrollLabel] = useState("");
   const [joinCmd, setJoinCmd] = useState<string | null>(null);
   const [enrolling, setEnrolling] = useState(false);
+  const [found, setFound] = useState<import("../api").DiscoveredHost[] | null>(null);
 
   const loadEnrolled = () => {
     api
@@ -918,6 +919,36 @@ export function RemoteMeshSection() {
                 {enrolling ? "Generating…" : "Enroll Runner"}
               </button>
             </div>
+          </div>
+          <div className="row gap wrap" data-testid="host-discovery">
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() =>
+                void api
+                  .discoverHosts()
+                  .then(setFound)
+                  .catch(() => setFound([]))
+              }
+            >
+              Find SSH and WSL hosts
+            </button>
+            {found?.length === 0 && <span className="muted small">None found in ~/.ssh/config or WSL.</span>}
+            {found?.map((h) => (
+              <button
+                key={`${h.source}:${h.name}`}
+                type="button"
+                className="chip small"
+                title={`${h.user ? `${h.user}@` : ""}${h.address}${h.port ? `:${h.port}` : ""}`}
+                onClick={() => {
+                  setKind("runner");
+                  setName(h.name);
+                  setUrl(`http://${h.address}:47737`);
+                }}
+              >
+                {h.source} · {h.name}
+              </button>
+            ))}
           </div>
           {joinCmd && (
             <pre className="phase4-join-cmd mono small" data-testid="runner-join-command">

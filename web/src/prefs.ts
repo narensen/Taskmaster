@@ -51,6 +51,10 @@ export interface Prefs {
   parallel: number | "max" | null;
   /** A soft tick when a run finishes. */
   sound: boolean;
+  /** Which Web Audio chime plays for finished runs and for runs that need the person. */
+  chime: "tick" | "bell" | "soft";
+  /** Chime when a run needs approval or an answer, separate from the completion tick. */
+  attentionSound: boolean;
   /** Desktop notifications when a run finishes, fails or waits on the person. */
   notify: boolean;
   /** The quick terminal's height in pixels, and whether it was open. */
@@ -102,6 +106,8 @@ const DEFAULTS: Prefs = {
   lastRoles: {},
   parallel: null,
   sound: false,
+  chime: "tick",
+  attentionSound: false,
   notify: true,
   termHeight: 280,
   lastProject: null,

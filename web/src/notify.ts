@@ -27,24 +27,47 @@ export function checksFailed(run: string, page: string, detail?: string) {
 
 // The tick: a short, quiet sine with a fast fall, made here so no sound file ships.
 let audio: AudioContext | null = null;
-export function tick() {
+export type ChimeName = "tick" | "bell" | "soft";
+
+// Each chime is a few sine notes: [frequency, start, length] in Hz and seconds.
+const CHIMES: Record<ChimeName, { notes: [number, number, number][]; peak: number }> = {
+  tick: { notes: [[1320, 0, 0.16]], peak: 0.05 },
+  bell: { notes: [[988, 0, 0.5], [1480, 0.12, 0.6]], peak: 0.045 },
+  soft: { notes: [[523, 0, 0.35], [659, 0.14, 0.45]], peak: 0.04 },
+};
+
+/** Play one of the chimes, made here with Web Audio so no sound file ships. */
+export function chime(name: ChimeName = "tick") {
   try {
     audio ??= new AudioContext();
-    const now = audio.currentTime;
-    const osc = audio.createOscillator();
-    const gain = audio.createGain();
-    osc.type = "sine";
-    osc.frequency.setValueAtTime(1320, now);
-    osc.frequency.exponentialRampToValueAtTime(880, now + 0.08);
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.05, now + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
-    osc.connect(gain).connect(audio.destination);
-    osc.start(now);
-    osc.stop(now + 0.18);
+    const ctx = audio;
+    const now = ctx.currentTime;
+    const { notes, peak } = CHIMES[name] ?? CHIMES.tick;
+    for (const [freq, at, len] of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(name === "tick" ? 1320 : freq, now + at);
+      if (name === "tick") osc.frequency.exponentialRampToValueAtTime(880, now + at + 0.08);
+      gain.gain.setValueAtTime(0.0001, now + at);
+      gain.gain.exponentialRampToValueAtTime(peak, now + at + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + at + len);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(now + at);
+      osc.stop(now + at + len + 0.02);
+    }
   } catch {
     // No audio device: nothing to play.
   }
+}
+
+export function tick() {
+  chime(prefs().chime);
+}
+
+/** The attention chime for a run waiting on the person, when that is turned on. */
+function attention() {
+  if (prefs().attentionSound) chime("bell");
 }
 
 interface TauriNotification {
@@ -113,9 +136,11 @@ export function watchRuns(runs: RunSummary[]) {
       } else if (run.phase === "failed" && WORKING.has(was.phase) && !run.cancelled) {
         void desktop("Run failed", `${run.id}${run.error ? `: ${run.error.slice(0, 120)}` : ""}`, `taskmaster-${run.id}`, route);
       } else if (run.phase === "awaiting_approval") {
+        attention();
         void desktop("A plan is waiting for you", `${run.id} needs your approval to build`, `taskmaster-${run.id}`, route);
       }
     } else if (asks > was.asks) {
+      attention();
       void desktop("A tool call is waiting for you", `${run.id} asks before running a risky tool`, `taskmaster-${run.id}`, route);
     }
   }
@@ -134,7 +159,8 @@ export function watchComputerHandoff(
   }
   if (lastComputerHandoffId === ho.id) return;
   lastComputerHandoffId = ho.id;
-  if (prefs().sound) tick();
+  if (prefs().attentionSound) chime("bell");
+  else if (prefs().sound) tick();
   void desktop(
     ho.reason || "Bot needs your input",
     ho.instructions.slice(0, 180),

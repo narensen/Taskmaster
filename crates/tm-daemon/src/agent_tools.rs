@@ -367,6 +367,105 @@ impl AgentTools {
         mcp_ok(&format!("Rendered `{title}` inline in the run stream ({height}px)."))
     }
 
+    /// Headlessly render self-contained HTML in Chromium (`--headless=new --screenshot`) to verify
+    /// visual output, layout, and PNG dimensions before or alongside `render_ui_preview`.
+    async fn handle_html_preview(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(html) = args.get("html").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`html` is required");
+        };
+        if html.len() > 256 * 1024 {
+            return mcp_err("`html` exceeds 256 KB limit");
+        }
+        let width = args.get("width").and_then(Value::as_u64).unwrap_or(960).clamp(240, 2560);
+        let height = args.get("height").and_then(Value::as_u64).unwrap_or(640).clamp(160, 2400);
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HTML Preview");
+
+        let dir = std::env::temp_dir().join("tm-html-preview");
+        let _ = std::fs::create_dir_all(&dir);
+        let nonce = crate::secret::random_hex(4).unwrap_or_else(|_| "0".into());
+        let html_path = dir.join(format!("{nonce}.html"));
+        let png_path = dir.join(format!("{nonce}.png"));
+        if let Err(e) = std::fs::write(&html_path, html) {
+            return mcp_err(&format!("failed to write temporary html: {e}"));
+        }
+
+        let mut rendered = false;
+        let mut stderr_tail = String::new();
+        if let Some(chrome) = crate::computer_platform::find_chrome_binary() {
+            let file_url = format!("file://{}", html_path.display());
+            let win_size = format!("--window-size={width},{height}");
+            let shot_arg = format!("--screenshot={}", png_path.display());
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(&chrome)
+                    .args([
+                        "--headless=new",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        "--hide-scrollbars",
+                        &win_size,
+                        &shot_arg,
+                        &file_url,
+                    ])
+                    .output(),
+            )
+            .await
+            {
+                rendered = out.status.success() && png_path.exists();
+                stderr_tail = String::from_utf8_lossy(&out.stderr).chars().take(400).collect();
+            }
+        }
+
+        let png_bytes = std::fs::read(&png_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&html_path);
+
+        if rendered && !png_bytes.is_empty() {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+            if args.get("emit_stream").and_then(Value::as_bool).unwrap_or(false) {
+                self.live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "html_render",
+                    json!({ "title": title, "html": html, "height": height }),
+                );
+            }
+            return mcp_ok(
+                &json!({
+                    "ok": true,
+                    "title": title,
+                    "width": width,
+                    "height": height,
+                    "screenshot_path": png_path.display().to_string(),
+                    "bytes": png_bytes.len(),
+                    "data_url": format!("data:image/png;base64,{b64}"),
+                })
+                .to_string(),
+            );
+        }
+
+        // Graceful fallback validation if Chrome headless isn't available in container.
+        let unclosed_script = html.matches("<script").count() != html.matches("</script>").count();
+        mcp_ok(
+            &json!({
+                "ok": !unclosed_script,
+                "title": title,
+                "width": width,
+                "height": height,
+                "headless_rendered": false,
+                "unclosed_script": unclosed_script,
+                "note": "Headless Chromium screenshot unavailable; structural check only.",
+                "stderr": stderr_tail,
+            })
+            .to_string(),
+        )
+    }
+
     async fn handle_delegate_task(&self, grant: &Grant, args: &Value) -> Value {
         if args.get("tasks").and_then(Value::as_array).is_some() {
             return self.handle_delegate_tasks(grant, args).await;
@@ -1501,6 +1600,21 @@ impl Extension for AgentTools {
                 }
             }),
             json!({
+                "name": "html_preview",
+                "description": "Verify and render self-contained HTML in headless Chromium into a PNG screenshot before calling `render_ui_preview`.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["html"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "html": { "type": "string" },
+                        "width": { "type": "integer", "description": "Viewport width in px (default 960)" },
+                        "height": { "type": "integer", "description": "Viewport height in px (default 640)" },
+                        "emit_stream": { "type": "boolean", "description": "Also emit directly to the run UI stream if valid" }
+                    }
+                }
+            }),
+            json!({
                 "name": "render_ui_preview",
                 "description": "Render an interactive self-contained HTML UI mockup, component preview, diagram, or chart inline in the run stream so the user can visually inspect it immediately.",
                 "inputSchema": {
@@ -1674,6 +1788,7 @@ impl Extension for AgentTools {
         match tm_dictionary::strip_dict_prefix(name) {
             "ask_user" => Some(self.handle_ask_user(grant, args).await),
             "request_secret" => Some(self.handle_request_secret(grant, args).await),
+            "html_preview" => Some(self.handle_html_preview(grant, args).await),
             "render_ui_preview" => Some(self.handle_render_ui_preview(grant, args)),
             "delegate_task" => Some(self.handle_delegate_task(grant, args).await),
             "delegate_tasks" => Some(self.handle_delegate_tasks(grant, args).await),

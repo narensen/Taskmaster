@@ -3596,6 +3596,241 @@ pub async fn unlink_run_pr(
     ok(json!(links))
 }
 
+// ---------------------------------------------------------------------------
+// Mobile Simulators / Devices HTTP endpoints (shared logic with DevTools)
+// ---------------------------------------------------------------------------
+
+pub async fn simulators_list() -> Reply {
+    ok(crate::dev_tools::DevTools::list_devices_json().await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SimulatorOpenBody {
+    platform: String,
+    target: Option<String>,
+}
+
+pub async fn simulators_open(Json(body): Json<SimulatorOpenBody>) -> Reply {
+    let platform = if body.platform.is_empty() { "android" } else { &body.platform };
+    let res = crate::dev_tools::DevTools::open_device_json(platform, body.target.as_deref())
+        .await
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(res)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SimulatorCloseBody {
+    platform: String,
+    device_id: Option<String>,
+}
+
+pub async fn simulators_close(Json(body): Json<SimulatorCloseBody>) -> Reply {
+    let platform = if body.platform.is_empty() { "android" } else { &body.platform };
+    let res = crate::dev_tools::DevTools::close_device_json(platform, body.device_id.as_deref())
+        .await
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(res)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SimulatorShotBody {
+    platform: String,
+    device_id: Option<String>,
+}
+
+pub async fn simulators_screenshot(Json(body): Json<SimulatorShotBody>) -> Reply {
+    let platform = if body.platform.is_empty() { "android" } else { &body.platform };
+    let res = crate::dev_tools::DevTools::screenshot_device_json(platform, body.device_id.as_deref())
+        .await
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(res)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SimulatorActBody {
+    action: String,
+    device_id: Option<String>,
+    x: Option<i64>,
+    y: Option<i64>,
+    text: Option<String>,
+    key: Option<String>,
+    url: Option<String>,
+}
+
+pub async fn simulators_act(Json(body): Json<SimulatorActBody>) -> Reply {
+    let res = crate::dev_tools::DevTools::act_device_json(
+        &body.action,
+        body.device_id.as_deref(),
+        body.x,
+        body.y,
+        body.text.as_deref(),
+        body.key.as_deref(),
+        body.url.as_deref(),
+    )
+    .await
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Live Preview Enhancements: Recording, Cookie Injection, & SSH Port Forwards
+// ---------------------------------------------------------------------------
+
+static PREVIEW_RECORDER: std::sync::OnceLock<Arc<crate::browser_cdp::BrowserCdpTools>> =
+    std::sync::OnceLock::new();
+
+fn preview_recorder() -> &'static Arc<crate::browser_cdp::BrowserCdpTools> {
+    PREVIEW_RECORDER.get_or_init(crate::browser_cdp::BrowserCdpTools::new)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PreviewRecordBody {
+    action: String,
+    fps: Option<u64>,
+}
+
+pub async fn preview_record(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<PreviewRecordBody>,
+) -> Reply {
+    app.known(&id)?;
+    let action = if body.action.is_empty() { "start" } else { body.action.as_str() };
+    let args = json!({ "action": action, "fps": body.fps.unwrap_or(2) });
+    match preview_recorder().record_action(&args).await {
+        Ok(val) => ok(val),
+        Err(err) => Err(fail(StatusCode::BAD_REQUEST, format!("{err:#}"))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PreviewCookiesBody {
+    cookies: Vec<Value>,
+}
+
+pub async fn preview_cookies(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<PreviewCookiesBody>,
+) -> Reply {
+    app.known(&id)?;
+    let dir = crate::run_directory(&app.project(), &id);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("preview-cookies.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&body.cookies).unwrap_or_else(|_| "[]".into()),
+    )
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let cdp_injected = if crate::browser_cdp::is_cdp_reachable(crate::virtual_desktop::VIRTUAL_CDP_PORT) {
+        preview_recorder().inject_cookies(&body.cookies).await.unwrap_or(0)
+    } else {
+        0
+    };
+    ok(json!({
+        "ok": true,
+        "saved": body.cookies.len(),
+        "cdp_injected": cdp_injected,
+    }))
+}
+
+#[derive(Clone, serde::Serialize)]
+struct SshForwardRecord {
+    id: String,
+    run: String,
+    host: String,
+    local_port: u16,
+    remote_port: u16,
+    pid: u32,
+}
+
+static SSH_FORWARDS: std::sync::Mutex<Vec<SshForwardRecord>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PreviewForwardBody {
+    host: String,
+    local_port: u16,
+    remote_port: u16,
+}
+
+pub async fn preview_forwards_list(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    app.known(&id)?;
+    let list: Vec<SshForwardRecord> = SSH_FORWARDS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f.run == id)
+        .cloned()
+        .collect();
+    ok(json!({ "forwards": list }))
+}
+
+pub async fn preview_forwards_start(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<PreviewForwardBody>,
+) -> Reply {
+    app.known(&id)?;
+    let host = body.host.trim();
+    if host.is_empty()
+        || host.starts_with('-')
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid SSH host specification"));
+    }
+    if body.local_port == 0 || body.remote_port == 0 {
+        return Err(fail(StatusCode::BAD_REQUEST, "local_port and remote_port must be > 0"));
+    }
+    let spec = format!("127.0.0.1:{}:127.0.0.1:{}", body.local_port, body.remote_port);
+    let child = std::process::Command::new("ssh")
+        .args(["-N", "-o", "ExitOnForwardFailure=yes", "-o", "BatchMode=yes", "-L", &spec, host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("ssh forward failed: {e}")))?;
+
+    let fid = format!("fwd-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0".into()));
+    let rec = SshForwardRecord {
+        id: fid,
+        run: id,
+        host: host.to_string(),
+        local_port: body.local_port,
+        remote_port: body.remote_port,
+        pid: child.id(),
+    };
+    std::mem::forget(child);
+    SSH_FORWARDS.lock().unwrap().push(rec.clone());
+    ok(json!({ "forward": rec }))
+}
+
+pub async fn preview_forwards_stop(
+    State(app): State<Arc<App>>,
+    UrlPath((id, fid)): UrlPath<(String, String)>,
+) -> Reply {
+    app.known(&id)?;
+    let mut guard = SSH_FORWARDS.lock().unwrap();
+    let Some(pos) = guard.iter().position(|f| f.run == id && f.id == fid) else {
+        return Err(fail(StatusCode::NOT_FOUND, "unknown forward id"));
+    };
+    let rec = guard.remove(pos);
+    let _ = crate::desktop_capture::signal_process(rec.pid, "TERM");
+    ok(json!({ "stopped": fid }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

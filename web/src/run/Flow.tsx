@@ -26,6 +26,7 @@ import { api, followCommandOutput, type DiffStat, type DiffStats, type PendingIn
 import { tokens, usd } from "../format";
 import { KnownPath, Rich, looksLikePath } from "../paths";
 import { GlobFiles } from "./GlobFiles";
+import { ReadAloudButton } from "../components/ReadAloudButton";
 import { InteractionCard } from "./InteractionCard";
 import { isAgentUnit, unitPrefix, type Call, type Item, type Surface, type ToolItem } from "./model";
 
@@ -450,6 +451,7 @@ const ThoughtNote = memo(function ThoughtNote({
         <div className="agent-thought-body">
           {loading ? <p className="flow-life">Loading reasoning…</p> : <Rich text={fullText} />}
           {live && <span className="caret" aria-hidden />}
+          {!live && !loading && fullText.trim().length > 40 && <ReadAloudButton text={fullText} />}
         </div>
       )}
     </div>

@@ -5,17 +5,23 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Cookie,
   Crosshair,
   ExternalLink as Out,
   Monitor,
   MonitorPlay,
+  Moon,
+  Network,
+  PictureInPicture2,
   Play,
   RefreshCw,
   RotateCw,
   Smartphone,
   Square,
+  Tablet,
+  Video,
 } from "lucide-react";
-import { api, type PreviewCapture, type PreviewView, type RunDetail } from "../api";
+import { api, type PreviewCapture, type PreviewView, type RunDetail, type SshForwardView } from "../api";
 import { toast } from "../overlay";
 
 const TONE: Record<PreviewView["state"], string> = { none: "quiet", starting: "ask", running: "good", stopped: "quiet", failed: "bad" };
@@ -132,7 +138,16 @@ export function LivePreview({
   const [frame, setFrame] = useState(true);
   const [designMode, setDesignMode] = useState(false);
   const [capturing, setCapturing] = useState(false);
-  const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
+  const [viewport, setViewport] = useState<"desktop" | "tablet" | "mobile">("desktop");
+  const [pip, setPip] = useState(false);
+  const [darkFilter, setDarkFilter] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [panelTool, setPanelTool] = useState<"none" | "cookies" | "forwards">("none");
+  const [cookieJson, setCookieJson] = useState("[]");
+  const [forwards, setForwards] = useState<SshForwardView[]>([]);
+  const [fwdHost, setFwdHost] = useState("");
+  const [fwdLocal, setFwdLocal] = useState("3000");
+  const [fwdRemote, setFwdRemote] = useState("3000");
   const [reloadNonce, setReloadNonce] = useState(0);
   const [internalRoute, setInternalRoute] = useState("/");
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -414,6 +429,15 @@ export function LivePreview({
                 </button>
                 <button
                   type="button"
+                  className={viewport === "tablet" ? "on" : ""}
+                  onClick={() => setViewport("tablet")}
+                  title="Tablet preview (768px)"
+                  aria-label="Tablet viewport"
+                >
+                  <Tablet size={12} aria-hidden />
+                </button>
+                <button
+                  type="button"
                   className={viewport === "mobile" ? "on" : ""}
                   onClick={() => setViewport("mobile")}
                   title="Mobile preview (360px)"
@@ -422,6 +446,61 @@ export function LivePreview({
                   <Smartphone size={12} aria-hidden />
                 </button>
               </div>
+              <button
+                type="button"
+                className={`ghost small ${darkFilter ? "on" : ""}`}
+                onClick={() => setDarkFilter((d) => !d)}
+                title="Invert light previews to inspect dark contrast"
+                aria-pressed={darkFilter}
+              >
+                <Moon size={12} aria-hidden /> Dark
+              </button>
+              <button
+                type="button"
+                className={`ghost small ${pip ? "on" : ""}`}
+                onClick={() => setPip((p) => !p)}
+                title="Dock preview as floating Picture-in-Picture corner window"
+                aria-pressed={pip}
+              >
+                <PictureInPicture2 size={12} aria-hidden /> {pip ? "Unpin PiP" : "PiP"}
+              </button>
+              <button
+                type="button"
+                className={`ghost small ${recording ? "on" : ""}`}
+                onClick={() => {
+                  const action = recording ? "stop" : "start";
+                  void api
+                    .previewRecord(id, { action })
+                    .then((res) => {
+                      setRecording(res.recording);
+                      toast(res.recording ? "Recording preview…" : "Saved preview recording", res.path ?? "");
+                    })
+                    .catch((e) => toast("Recording unavailable", e instanceof Error ? e.message : String(e)));
+                }}
+                title="Start or stop browser video recording"
+              >
+                <Video size={12} aria-hidden /> {recording ? "Stop rec" : "Record"}
+              </button>
+              <button
+                type="button"
+                className={`ghost small ${panelTool === "cookies" ? "on" : ""}`}
+                onClick={() => setPanelTool((t) => (t === "cookies" ? "none" : "cookies"))}
+                title="Import browser cookies JSON into preview session"
+              >
+                <Cookie size={12} aria-hidden /> Cookies
+              </button>
+              <button
+                type="button"
+                className={`ghost small ${panelTool === "forwards" ? "on" : ""}`}
+                onClick={() => {
+                  const next = panelTool === "forwards" ? "none" : "forwards";
+                  setPanelTool(next);
+                  if (next === "forwards") void api.previewForwards(id).then(setForwards).catch(() => {});
+                }}
+                title="Manage SSH port forwards for remote preview servers"
+              >
+                <Network size={12} aria-hidden /> Forward
+              </button>
               <button
                 type="button"
                 className="ghost small"
@@ -514,6 +593,80 @@ export function LivePreview({
           {view.reason}
         </div>
       )}
+      {panelTool === "cookies" && (
+        <div className="card stack" style={{ marginTop: 8, gap: 6 }} data-testid="preview-cookies-panel">
+          <div className="row between">
+            <strong className="small">Import Session Cookies (JSON)</strong>
+            <button type="button" className="ghost small" onClick={() => setPanelTool("none")}>Close</button>
+          </div>
+          <textarea
+            rows={3}
+            className="mono small"
+            value={cookieJson}
+            onChange={(e) => setCookieJson(e.target.value)}
+            placeholder='[{"name":"session","value":"...","domain":"127.0.0.1"}]'
+          />
+          <div className="row gap">
+            <button
+              type="button"
+              className="btn small"
+              onClick={() => {
+                try {
+                  const parsed = JSON.parse(cookieJson) as unknown[];
+                  void api
+                    .previewCookies(id, Array.isArray(parsed) ? parsed : [])
+                    .then((r) => toast("Imported cookies", `Saved ${r.saved} (${r.cdp_injected} injected via CDP)`))
+                    .catch((e) => toast("Import failed", String(e)));
+                } catch {
+                  toast("Invalid JSON", "Provide a JSON array of cookie objects");
+                }
+              }}
+            >
+              Apply cookies
+            </button>
+          </div>
+        </div>
+      )}
+      {panelTool === "forwards" && (
+        <div className="card stack" style={{ marginTop: 8, gap: 6 }} data-testid="preview-forwards-panel">
+          <div className="row between">
+            <strong className="small">SSH Port Forwards</strong>
+            <button type="button" className="ghost small" onClick={() => setPanelTool("none")}>Close</button>
+          </div>
+          <form
+            className="row gap wrap"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void api
+                .startPreviewForward(id, { host: fwdHost.trim(), local_port: Number(fwdLocal), remote_port: Number(fwdRemote) })
+                .then((fwd) => {
+                  setForwards((prev) => [...prev, fwd]);
+                  toast("SSH tunnel active", `127.0.0.1:${fwd.local_port} -> ${fwd.host}:${fwd.remote_port}`);
+                })
+                .catch((err) => toast("Forward failed", err instanceof Error ? err.message : String(err)));
+            }}
+          >
+            <input placeholder="user@host" value={fwdHost} onChange={(e) => setFwdHost(e.target.value)} style={{ flex: 1, minWidth: 120 }} />
+            <input placeholder="Local port" value={fwdLocal} onChange={(e) => setFwdLocal(e.target.value)} style={{ width: 82 }} />
+            <input placeholder="Remote port" value={fwdRemote} onChange={(e) => setFwdRemote(e.target.value)} style={{ width: 82 }} />
+            <button type="submit" className="btn small" disabled={!fwdHost.trim()}>Forward</button>
+          </form>
+          {forwards.map((f) => (
+            <div key={f.id} className="row between small">
+              <span className="mono">127.0.0.1:{f.local_port} → {f.host}:{f.remote_port}</span>
+              <button
+                type="button"
+                className="ghost small"
+                onClick={() =>
+                  void api.stopPreviewForward(id, f.id).then(() => setForwards((prev) => prev.filter((x) => x.id !== f.id)))
+                }
+              >
+                Stop
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {view.command && <div className="muted small clip mono lp-cmd">$ {view.command}</div>}
       {view.state === "failed" && (
         <div className="live-preview-fail small" data-testid="live-preview-failure">
@@ -523,11 +676,11 @@ export function LivePreview({
       )}
       {/* Only once it answers: a frame loaded while the server is starting stays broken. */}
       {frame && view.state === "running" && frameSrc && (
-        <div className={`lp-frame-stage ${viewport === "mobile" ? "is-mobile" : ""}`}>
+        <div className={`lp-frame-stage ${viewport === "mobile" ? "is-mobile" : viewport === "tablet" ? "is-tablet" : ""} ${pip ? "is-pip" : ""}`}>
           <iframe
             ref={iframeRef}
             key={`${useProxy ? "proxy" : "direct"}:${activeRoute}:${view.url}:${view.started ?? ""}:${reloadNonce}`}
-            className={`live-preview-frame ${designMode ? "is-design-mode" : ""}`}
+            className={`live-preview-frame ${designMode ? "is-design-mode" : ""} ${darkFilter ? "is-dark-filter" : ""}`}
             title="Live preview"
             src={frameSrc}
             data-testid="live-preview-frame"

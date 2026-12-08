@@ -25692,3 +25692,72 @@ a,
   align-items: center;
   gap: 8px;
 }
+
+
+/* LivePreview tablet / PiP / dark-filter + DevicePanel + Diagnostics */
+.lp-frame-stage.is-tablet {
+  max-width: 768px;
+  margin-inline: auto;
+}
+
+.lp-frame-stage.is-pip {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  width: min(440px, calc(100vw - 36px));
+  height: 300px;
+  z-index: 60;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+}
+
+.live-preview-frame.is-dark-filter {
+  filter: invert(0.92) hue-rotate(180deg);
+}
+
+.device-panel {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.device-screen-stage {
+  display: flex;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px;
+  overflow: auto;
+}
+
+.device-screen-stage img {
+  max-width: 100%;
+  max-height: 460px;
+  cursor: crosshair;
+  border-radius: 4px;
+}
+
+.diag-proc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.diag-proc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Read aloud */
+.read-aloud {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  color: var(--muted);
+}

@@ -2173,6 +2173,46 @@ fn mcp_err(text: &str) -> Value {
 }
 
 impl BrowserCdpTools {
+    /// Start or stop a live browser video/frame recording session via Chrome CDP.
+    pub async fn record_action(&self, args: &Value) -> anyhow::Result<Value> {
+        self.handle_record(args).await
+    }
+
+    /// Inject cookies into Virtual Chrome via CDP `Network.setCookie`.
+    pub async fn inject_cookies(&self, cookies: &[Value]) -> anyhow::Result<usize> {
+        let port = self.port;
+        let preferred = self.active_tab_id.lock().unwrap().clone();
+        let target = tokio::task::spawn_blocking(move || {
+            let targets = list_page_targets(port)?;
+            pick_active_target(&targets, preferred.as_deref())
+        })
+        .await??;
+        let mut page = CdpPage::connect(&target.ws_url).await?;
+        let mut count = 0usize;
+        for cookie in cookies {
+            if let Some(name) = cookie.get("name").and_then(Value::as_str)
+                && let Some(value) = cookie.get("value").and_then(Value::as_str)
+            {
+                let mut params = json!({
+                    "name": name,
+                    "value": value,
+                    "path": cookie.get("path").and_then(Value::as_str).unwrap_or("/"),
+                });
+                if let Some(domain) = cookie.get("domain").and_then(Value::as_str) {
+                    params["domain"] = json!(domain);
+                } else if let Some(url) = cookie.get("url").and_then(Value::as_str) {
+                    params["url"] = json!(url);
+                } else if !target.url.is_empty() {
+                    params["url"] = json!(target.url);
+                }
+                if page.call("Network.setCookie", params).await.is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     async fn handle_record(&self, args: &Value) -> anyhow::Result<Value> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {

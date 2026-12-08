@@ -2956,6 +2956,55 @@ export const api = {
       "/api/errorography/sync",
       body ?? {},
     ),
+
+  osWindows: () => call<{ windows: OsWindowInfo[] }>("GET", "/api/ops/snapshot/windows").then((r) => r.windows),
+  osSnapshot: (body?: { mode?: string; window_id?: string; title_query?: string; attach_data_url?: boolean }) =>
+    call<{ snapshot: OsSnapshotResult }>("POST", "/api/ops/snapshot", body ?? {}).then((r) => r.snapshot),
+  processes: (q?: string, limit = 80) =>
+    call<{ processes: ProcessEntryView[] }>(
+      "GET",
+      `/api/ops/processes?q=${enc(q ?? "")}&limit=${limit}`,
+    ).then((r) => r.processes),
+  signalProcess: (pid: number, signal: string) =>
+    call<{ ok: boolean }>("POST", `/api/ops/processes/${pid}/signal`, { signal }),
+  storageReport: () => call<{ storage: StorageReportView }>("GET", "/api/ops/storage").then((r) => r.storage),
+  storageCleanup: (actions: string[]) =>
+    call<{ cleanup: { pruned_worktrees: number; vacuumed_dbs: number; trimmed_logs: number; reclaimed_bytes: number } }>(
+      "POST",
+      "/api/ops/storage/cleanup",
+      { actions },
+    ).then((r) => r.cleanup),
+
+  discoverHosts: () => call<{ hosts: DiscoveredHost[] }>("GET", "/api/hosts/discover").then((r) => r.hosts),
+  voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status").then((r) => r.voice),
+  simulators: () => call<SimulatorListPayload>("GET", "/api/simulators"),
+  simulatorOpen: (body: { platform: string; target: string }) =>
+    call<{ ok: boolean }>("POST", "/api/simulators/open", body),
+  simulatorClose: (body: { platform: string; device_id?: string }) =>
+    call<{ ok: boolean }>("POST", "/api/simulators/close", body),
+  simulatorScreenshot: (body: { platform: string; device_id?: string }) =>
+    call<{ ok: boolean; path?: string; data_url?: string }>("POST", "/api/simulators/screenshot", body),
+  simulatorAct: (body: { action: string; device_id?: string; x?: number; y?: number; text?: string; key?: string; url?: string }) =>
+    call<{ ok: boolean }>("POST", "/api/simulators/act", body),
+
+  previewRecord: (id: string, body: { action: "start" | "stop"; fps?: number }) =>
+    call<{ ok: boolean; recording: boolean; path?: string; frames_dir?: string }>(
+      "POST",
+      `/api/runs/${enc(id)}/preview/record`,
+      body,
+    ),
+  previewCookies: (id: string, cookies: unknown[]) =>
+    call<{ ok: boolean; saved: number; cdp_injected: number }>(
+      "POST",
+      `/api/runs/${enc(id)}/preview/cookies`,
+      { cookies },
+    ),
+  previewForwards: (id: string) =>
+    call<{ forwards: SshForwardView[] }>("GET", `/api/runs/${enc(id)}/preview/forwards`).then((r) => r.forwards),
+  startPreviewForward: (id: string, body: { host: string; local_port: number; remote_port: number }) =>
+    call<{ forward: SshForwardView }>("POST", `/api/runs/${enc(id)}/preview/forwards`, body).then((r) => r.forward),
+  stopPreviewForward: (id: string, fid: string) =>
+    call<{ stopped: string }>("POST", `/api/runs/${enc(id)}/preview/forwards/${enc(fid)}/stop`, {}),
 };
 
 export interface RsiDraft {
@@ -3532,6 +3581,83 @@ export interface ClaudePluginView {
   commands: { name: string; path: string }[];
   has_hooks: boolean;
   mcp_servers: string[];
+}
+
+export interface OsWindowInfo {
+  id: string;
+  desktop: string;
+  pid: number;
+  host: string;
+  title: string;
+}
+
+export interface OsSnapshotResult {
+  ok: boolean;
+  mode: string;
+  path?: string | null;
+  relative?: string | null;
+  bytes: number;
+  window_title?: string | null;
+  captured_at: string;
+  data_url?: string | null;
+  windows: OsWindowInfo[];
+  note?: string | null;
+}
+
+export interface ProcessEntryView {
+  pid: number;
+  ppid: number;
+  name: string;
+  state: string;
+  command: string;
+  rss_kb: number;
+  threads: number;
+  read_bytes: number;
+  write_bytes: number;
+  related: boolean;
+}
+
+export interface StorageReportView {
+  worktrees_bytes: number;
+  runs_bytes: number;
+  logs_bytes: number;
+  db_bytes: number;
+  snapshots_bytes: number;
+  total_bytes: number;
+  orphaned_worktrees: string[];
+  items: { kind: string; name: string; path: string; bytes: number; orphaned: boolean }[];
+}
+
+export interface DiscoveredHost {
+  source: "ssh" | "wsl";
+  name: string;
+  address: string;
+  user?: string | null;
+  port?: number | null;
+}
+
+export interface VoiceStatusView {
+  engine: string | null;
+  model: string | null;
+  models_dir: string;
+  models: string[];
+  ffmpeg: boolean;
+  tts: string | null;
+  ready: boolean;
+}
+
+export interface SimulatorListPayload {
+  devices: { platform: string; id: string; raw: string }[];
+  available: { platform: string; name: string }[];
+}
+
+export interface SshForwardView {
+  id: string;
+  run: string;
+  host: string;
+  local_port: number;
+  remote_port: number;
+  pid: number;
 }
 
 export interface EvalRunSummary {

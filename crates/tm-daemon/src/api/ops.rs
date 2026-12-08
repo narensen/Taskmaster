@@ -3081,4 +3081,119 @@ pub(super) async fn set_pr_watch(
     ok(json!({ "watch": watch }))
 }
 
+/// `GET /api/hosts/discover` — `~/.ssh/config` hosts and WSL distributions on this machine.
+pub(super) async fn discover_hosts() -> Reply {
+    let hosts = tokio::task::spawn_blocking(crate::host_discovery::discover)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "hosts": hosts }))
+}
 
+/// `GET /api/voice/status` — which offline speech-to-text engine, model and TTS this machine has.
+pub(super) async fn voice_status() -> Reply {
+    let voice = tokio::task::spawn_blocking(crate::voice::status)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "voice": voice }))
+}
+
+/// `GET /api/ops/snapshot/windows` — list visible OS windows for targeted snapshot capture.
+pub(super) async fn os_windows() -> Reply {
+    let windows = crate::desktop_capture::list_os_windows().await;
+    ok(json!({ "windows": windows }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct OsSnapshotBody {
+    mode: Option<String>,
+    window_id: Option<String>,
+    title_query: Option<String>,
+    attach_data_url: Option<bool>,
+}
+
+/// `POST /api/ops/snapshot` — capture screen or window screenshot + active window list.
+pub(super) async fn os_snapshot(
+    State(app): State<Arc<App>>,
+    body: Option<Json<OsSnapshotBody>>,
+) -> Reply {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let mode = req.mode.unwrap_or_else(|| "screen".into());
+    let snap = crate::desktop_capture::capture_os_snapshot(
+        &app.project(),
+        &mode,
+        req.window_id.as_deref(),
+        req.title_query.as_deref(),
+        req.attach_data_url.unwrap_or(true),
+    )
+    .await;
+    ok(json!({ "snapshot": snap }))
+}
+
+/// `GET /api/ops/processes?q=&limit=80` — live process tree & RSS/I/O stats.
+pub(super) async fn list_processes(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let project = app.project();
+    let q = query.get("q").cloned();
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(80);
+    let processes = tokio::task::spawn_blocking(move || {
+        crate::desktop_capture::list_processes(&project, q.as_deref(), limit)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "processes": processes }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct SignalProcessBody {
+    signal: String,
+}
+
+/// `POST /api/ops/processes/{pid}/signal` — safely signal a non-daemon user process.
+pub(super) async fn signal_process(
+    UrlPath(pid): UrlPath<u32>,
+    body: Option<Json<SignalProcessBody>>,
+) -> Reply {
+    let sig = body.map(|b| b.0.signal).unwrap_or_else(|| "TERM".into());
+    crate::desktop_capture::signal_process(pid, &sig)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, err))?;
+    ok(json!({ "ok": true, "pid": pid, "signal": sig }))
+}
+
+/// `GET /api/ops/storage` — inspect worktrees, SQLite DBs, logs, and snapshot disk usage.
+pub(super) async fn storage_report(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let active: BTreeSet<String> = app.ctx().active.lock().unwrap().keys().cloned().collect();
+    let report = tokio::task::spawn_blocking(move || crate::desktop_capture::inspect_storage(&project, &active))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "storage": report }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct StorageCleanupBody {
+    actions: Vec<String>,
+}
+
+/// `POST /api/ops/storage/cleanup` — prune orphaned worktrees, vacuum SQLite DBs, trim logs.
+pub(super) async fn storage_cleanup(
+    State(app): State<Arc<App>>,
+    body: Option<Json<StorageCleanupBody>>,
+) -> Reply {
+    let project = app.project();
+    let actions = body.map(|b| b.0.actions).unwrap_or_default();
+    let active: BTreeSet<String> = app.ctx().active.lock().unwrap().keys().cloned().collect();
+    let clean = tokio::task::spawn_blocking(move || {
+        crate::desktop_capture::cleanup_storage(&project, &active, &actions)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "cleanup": clean }))
+}

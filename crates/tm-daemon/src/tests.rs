@@ -10272,6 +10272,8 @@ async fn flow_env_json_records_after_verify_injects_stable_prefix_hint_and_share
         install_cmd: None,
     };
     tm_flow::write_env(&tmp.0, &seeded_facts).unwrap();
+    // The committed copy is portable; this machine's venv lives in the local copy.
+    tm_flow::write_env_file(&tmp.0.join(".taskmaster/env.local.json"), &seeded_facts).unwrap();
     let _ = crate::git::commit_paths(&tmp.0, "seed flow env fixture", &[".flow/env.json".into()]);
 
     let seen2 = Arc::new(Mutex::new(Vec::new()));
@@ -12977,6 +12979,7 @@ async fn tok12_dedupes_context_dict_contracts_uses_repo_relative_env_and_shorten
         install_cmd: None,
     };
     tm_flow::write_env(&tmp.0, &rel_facts).unwrap();
+    tm_flow::write_env_file(&tmp.0.join(".taskmaster/env.local.json"), &rel_facts).unwrap();
     git(&tmp.0, &["add", ".flow/env.json"]);
     git(&tmp.0, &["commit", "-q", "-m", "env"]);
 

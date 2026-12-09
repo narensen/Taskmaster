@@ -18,7 +18,7 @@ pub mod search;
 pub mod store;
 pub mod update;
 
-pub use env::{EnvFacts, read_env, write_env};
+pub use env::{EnvFacts, read_env, read_env_file, write_env, write_env_file};
 pub use eval::{
     FullBenchReport, MethodStats, RetrievalCase, SuiteEvalReport, bench_real_repo,
     format_bench_markdown, run_full_benchmark,

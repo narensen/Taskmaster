@@ -6746,10 +6746,7 @@ impl Driver {
         if verify_venv.is_dir() && verify_venv.join(".taskmaster-deps").is_file() {
             candidate_venvs.push(verify_venv);
         }
-        let loaded_env = tm_flow::read_env(&self.tree)
-            .ok()
-            .flatten()
-            .or_else(|| tm_flow::read_env(&self.project).ok().flatten());
+        let loaded_env = self.load_env_facts().map(|(facts, _)| facts);
         if let Some(facts) = loaded_env
             && let Some(raw_v) = facts.venv.as_deref().filter(|s| !s.is_empty())
         {
@@ -8458,10 +8455,7 @@ impl Driver {
     /// If a recorded venv path no longer exists on disk, drop the stale venv fields and keep
     /// only the runner/test command as a sensible fallback.
     fn refresh_env_hint(&mut self) {
-        let loaded = tm_flow::read_env(&self.tree)
-            .ok()
-            .flatten()
-            .or_else(|| tm_flow::read_env(&self.project).ok().flatten());
+        let loaded = self.load_env_facts().map(|(facts, _)| facts);
         let Some(raw_facts) = loaded else {
             self.env_hint.clear();
             return;
@@ -8511,14 +8505,12 @@ impl Driver {
             return;
         }
         // If `.flow/env.json` already exists with a valid resolved environment, reuse it as-is.
-        if let Some(existing) = tm_flow::read_env(&self.tree)
-            .ok()
-            .flatten()
-            .or_else(|| tm_flow::read_env(&self.project).ok().flatten())
-        {
+        if let Some((existing, local)) = self.load_env_facts() {
             let venv_ok = match existing.venv.as_deref().filter(|s| !s.is_empty()) {
                 Some(v) => resolve_env_path(v, &self.project, &self.tree).is_dir(),
-                None => !existing.test_cmd.trim().is_empty(),
+                // The committed copy carries no venv (it is portable); a pytest project still
+                // needs one built on this machine before it can be reused.
+                None => !existing.test_cmd.trim().is_empty() && (local || existing.runner != "pytest"),
             };
             if venv_ok {
                 self.refresh_env_hint();
@@ -8539,12 +8531,41 @@ impl Driver {
         )
         .await
         {
-            match tm_flow::write_env(&self.tree, &facts) {
-                Ok(true) => self.commit_flow_update(),
-                Ok(false) => {}
-                Err(err) => eprintln!("taskmaster: could not write .flow/env.json: {err:#}"),
-            }
+            self.write_env_facts(&facts);
             self.refresh_env_hint();
+        }
+    }
+
+    /// Machine-local environment facts (with this machine's venv paths). Lives in
+    /// `.taskmaster/env.local.json`, which git ignores; `.flow/env.json` holds the portable form.
+    fn local_env_path(&self) -> PathBuf {
+        self.project.join(".taskmaster").join("env.local.json")
+    }
+
+    /// Environment facts to use for this run: the machine-local copy first, then the committed
+    /// `.flow/env.json` from the run tree or project. The flag says whether they came from the
+    /// machine-local copy.
+    fn load_env_facts(&self) -> Option<(tm_flow::EnvFacts, bool)> {
+        if let Some(facts) = tm_flow::read_env_file(&self.local_env_path()).ok().flatten() {
+            return Some((facts, true));
+        }
+        tm_flow::read_env(&self.tree)
+            .ok()
+            .flatten()
+            .or_else(|| tm_flow::read_env(&self.project).ok().flatten())
+            .map(|facts| (facts, false))
+    }
+
+    /// Write environment facts: the portable form to `.flow/env.json` (committed) and the full
+    /// form to the machine-local copy.
+    fn write_env_facts(&self, facts: &tm_flow::EnvFacts) {
+        if let Err(err) = tm_flow::write_env_file(&self.local_env_path(), facts) {
+            eprintln!("taskmaster: could not write local env facts: {err:#}");
+        }
+        match tm_flow::write_env(&self.tree, facts) {
+            Ok(true) => self.commit_flow_update(),
+            Ok(false) => {}
+            Err(err) => eprintln!("taskmaster: could not write .flow/env.json: {err:#}"),
         }
     }
 
@@ -8554,11 +8575,7 @@ impl Driver {
         let Some(facts) = runtime::env_facts_from_steps_rel(steps, venv, &self.project) else {
             return;
         };
-        match tm_flow::write_env(&self.tree, &facts) {
-            Ok(true) => self.commit_flow_update(),
-            Ok(false) => {}
-            Err(err) => eprintln!("taskmaster: could not write .flow/env.json: {err:#}"),
-        }
+        self.write_env_facts(&facts);
     }
 
     /// Incrementally refresh `.flow/` against the current tree and commit if any shards/meta changed.

@@ -50,6 +50,7 @@ pub mod cli;
 mod git;
 pub mod goals;
 pub mod handoff;
+pub mod history_import;
 pub mod hooks;
 pub mod host_discovery;
 pub mod hosts;

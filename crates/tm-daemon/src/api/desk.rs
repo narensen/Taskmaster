@@ -3596,6 +3596,53 @@ pub async fn unlink_run_pr(
     ok(json!(links))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct LinkRunBody {
+    target_run: String,
+    relation: Option<String>,
+    title: Option<String>,
+}
+
+pub async fn link_run_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkRunBody>,
+) -> Reply {
+    app.known(&id)?;
+    let target = body.target_run.trim();
+    if target.is_empty() || !valid_key(target) {
+        return Err(fail(StatusCode::BAD_REQUEST, "valid `target_run` is required"));
+    }
+    app.known(target)?;
+    let linked = crate::issues::LinkedRun {
+        run_id: target.to_string(),
+        relation: body
+            .relation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("relates_to")
+            .to_string(),
+        title: body.title,
+        created_at: Some(crate::time::rfc3339_now()),
+    };
+    let links = crate::issues::link_run_to_run(&app.project(), &id, linked)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
+pub async fn unlink_run_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkRunBody>,
+) -> Reply {
+    app.known(&id)?;
+    let (_, links) = crate::issues::unlink_run_from_run(&app.project(), &id, body.target_run.trim())
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
 // ---------------------------------------------------------------------------
 // Mobile Simulators / Devices HTTP endpoints (shared logic with DevTools)
 // ---------------------------------------------------------------------------

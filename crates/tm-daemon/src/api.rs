@@ -674,6 +674,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/links", get(desk::run_links))
         .route("/api/runs/{id}/links/issue", post(desk::link_run_issue).delete(desk::unlink_run_issue))
         .route("/api/runs/{id}/links/pr", post(desk::link_run_pr).delete(desk::unlink_run_pr))
+        .route("/api/runs/{id}/links/run", post(desk::link_run_run).delete(desk::unlink_run_run))
         .route("/api/commons/entries", get(commons_entries).post(commons_add))
         .route("/api/runs/{id}/agents", get(desk::agents_cached))
         .route("/api/runs/{id}/agents/{index}", get(desk::agent_entry))
@@ -894,6 +895,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/ops/processes/{pid}/signal", post(ops::signal_process))
         .route("/api/ops/storage", get(ops::storage_report))
         .route("/api/ops/storage/cleanup", post(ops::storage_cleanup))
+        .route("/api/history/external", get(ops::list_external_sessions))
+        .route("/api/history/import", post(ops::import_external_session))
         .route("/api/simulators", get(desk::simulators_list))
         .route("/api/simulators/open", post(desk::simulators_open))
         .route("/api/simulators/close", post(desk::simulators_close))
@@ -928,6 +931,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/devices", get(connect::devices))
         .route("/api/devices/agent", post(connect::mint_agent))
         .route("/api/devices/{id}/rename", post(connect::rename_device))
+        .route("/api/devices/{id}/scopes", post(connect::set_device_scopes).patch(connect::set_device_scopes))
         .route("/api/devices/{id}/revoke", post(connect::revoke_device))
         .route("/api/auth/password", post(auth_api::change_password))
         .route("/api/auth/sessions", get(auth_api::list_sessions))
@@ -959,6 +963,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/auth/login", post(auth_api::login))
         .route("/api/auth/logout", post(auth_api::logout))
         .route("/api/share/{id}", get(studio::read_public_share))
+        .route("/api/share/{id}/comments", post(studio::post_public_share_comment))
         .route("/api/mcp/oauth/callback", get(ops::mcp_oauth_callback))
         .route("/api/mcp/oauth/client-metadata.json", get(ops::mcp_client_metadata))
         .route("/api/runners/register", post(ops::register_runner))
@@ -978,6 +983,24 @@ fn router(app: Arc<App>) -> Router {
 
 // Access.
 
+fn required_scope(method: &Method, path: &str) -> &'static str {
+    if *method == Method::GET || *method == Method::HEAD || path == "/api/auth/logout" {
+        return "read";
+    }
+    if path.starts_with("/api/approvals") || path.starts_with("/api/interactions") {
+        return "approve";
+    }
+    if path.starts_with("/api/devices")
+        || path == "/api/pairing"
+        || path.starts_with("/api/auth/")
+        || path.starts_with("/api/settings")
+        || path == "/api/policy"
+    {
+        return "admin";
+    }
+    "runs:write"
+}
+
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     match auth_api::identify_request(&app, request.headers()) {
         // An outside agent's token is for the MCP server only: it cannot pair devices,
@@ -988,6 +1011,16 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
                 && !request.uri().path().starts_with("/mcp/up/") =>
         {
             fail(StatusCode::FORBIDDEN, "an agent token works only on /mcp").into_response()
+        }
+        Some((principal, _))
+            if !principal.allows(required_scope(request.method(), request.uri().path())) =>
+        {
+            let scope = required_scope(request.method(), request.uri().path());
+            fail(
+                StatusCode::FORBIDDEN,
+                format!("token lacks `{scope}` permission scope for this action"),
+            )
+            .into_response()
         }
         Some((_, Some(id)))
             if request.method() == Method::POST && !auth_api::csrf_ok_for_cookie(request.headers(), &id) =>

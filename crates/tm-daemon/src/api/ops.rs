@@ -3197,3 +3197,44 @@ pub(super) async fn storage_cleanup(
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ok(json!({ "cleanup": clean }))
 }
+
+/// `GET /api/history/external` — discover external Claude Code and Codex CLI sessions on this machine.
+pub(super) async fn list_external_sessions(Query(query): Query<HashMap<String, String>>) -> Reply {
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(40);
+    let sessions = tokio::task::spawn_blocking(move || crate::history_import::discover_external_sessions(limit))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "sessions": sessions }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct ImportHistoryBody {
+    source: String,
+    id: String,
+}
+
+/// `POST /api/history/import` — import a Claude Code or Codex CLI session into Taskmaster runs.
+pub(super) async fn import_external_session(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ImportHistoryBody>,
+) -> Reply {
+    let source = body.source.trim().to_string();
+    let id = body.id.trim().to_string();
+    if id.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`id` is required"));
+    }
+    let project = app.project();
+    let records = app.records();
+    let run_id = tokio::task::spawn_blocking(move || {
+        crate::history_import::import_session_by_path(&project, &records, &source, &id, None)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "ok": true, "run_id": run_id }))
+}
+

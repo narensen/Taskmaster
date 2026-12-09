@@ -347,6 +347,44 @@ impl DevTools {
         mcp_ok(&json!({ "pull_requests": links.pull_requests }).to_string())
     }
 
+    fn handle_run_link(&self, grant: &Grant, args: &Value) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        let root = self.active_root();
+        match action {
+            "list" => {
+                let links = crate::issues::load_links(&root, &grant.run);
+                mcp_ok(&json!({ "runs": links.runs }).to_string())
+            }
+            "link" => {
+                let Some(target) = args.get("target_run").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`target_run` is required for action='link'");
+                };
+                let relation = args.get("relation").and_then(Value::as_str).unwrap_or("relates_to").to_string();
+                let title = args.get("title").and_then(Value::as_str).map(str::to_string);
+                let linked = crate::issues::LinkedRun {
+                    run_id: target.to_string(),
+                    relation,
+                    title,
+                    created_at: Some(crate::time::rfc3339_now()),
+                };
+                match crate::issues::link_run_to_run(&root, &grant.run, linked) {
+                    Ok(links) => mcp_ok(&json!({ "ok": true, "runs": links.runs }).to_string()),
+                    Err(err) => mcp_err(&format!("run_link failed: {err:#}")),
+                }
+            }
+            "unlink" => {
+                let Some(target) = args.get("target_run").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`target_run` is required for action='unlink'");
+                };
+                match crate::issues::unlink_run_from_run(&root, &grant.run, target) {
+                    Ok((removed, links)) => mcp_ok(&json!({ "ok": true, "removed": removed, "runs": links.runs }).to_string()),
+                    Err(err) => mcp_err(&format!("run_link unlink failed: {err:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown run_link action `{other}`")),
+        }
+    }
+
     fn handle_write_pr_guide(&self, grant: &Grant, args: &Value) -> Value {
         let root = self.active_root();
         let diff_text = crate::git::working_diff(&root, false, None).unwrap_or_default();
@@ -1278,6 +1316,19 @@ impl Extension for DevTools {
                     "inputSchema": { "type": "object", "properties": { "url": { "type": "string" }, "number": { "type": "integer" } } }
                 }),
                 json!({
+                    "name": "run_link",
+                    "description": "Link, unlink, or list cross-run dependencies and related runs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["list", "link", "unlink"] },
+                            "target_run": { "type": "string", "description": "Related run id" },
+                            "relation": { "type": "string", "enum": ["depends_on", "follows", "relates_to"] },
+                            "title": { "type": "string" }
+                        }
+                    }
+                }),
+                json!({
                     "name": "write_pr_guide",
                     "description": "Build and save a graph-backed PR change-stack review tour guide for this run.",
                     "inputSchema": {
@@ -1717,6 +1768,7 @@ impl DevTools {
             "unlink_issue" => Some(self.handle_unlink_issue(grant, args)),
             "link_pull_request" => Some(self.handle_link_pr(grant, args).await),
             "unlink_pull_request" => Some(self.handle_unlink_pr(grant, args)),
+            "run_link" => Some(self.handle_run_link(grant, args)),
             "write_pr_guide" => Some(self.handle_write_pr_guide(grant, args)),
             "device_open" => Some(self.handle_device_open(args).await),
             "device_close" => Some(self.handle_device_close(args).await),

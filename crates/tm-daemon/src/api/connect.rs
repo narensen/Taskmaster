@@ -428,16 +428,39 @@ pub async fn revoke_device(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Str
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+pub struct ScopesBody {
+    scopes: Vec<String>,
+}
+
+pub async fn set_device_scopes(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<ScopesBody>,
+) -> Reply {
+    if !app.auth.set_scopes(&id, &body.scopes)? {
+        return Err(fail(StatusCode::NOT_FOUND, "no such device"));
+    }
+    let clean = crate::auth::sanitize_scopes(&body.scopes);
+    ok(json!({ "ok": true, "id": id, "scopes": clean }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct AgentBody {
     label: String,
+    scopes: Vec<String>,
 }
 
 pub async fn mint_agent(State(app): State<Arc<App>>, body: Option<Json<AgentBody>>) -> Reply {
-    let label = body.map(|Json(body)| body.label).unwrap_or_default();
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let label = body.label;
     let Some(token) = app.auth.mint(&label, "agent")? else {
         return Err(fail(StatusCode::CONFLICT, "this daemon cannot make agent tokens"));
     };
     let id = app.auth.identify(&token).map(|principal| principal.id).unwrap_or_default();
+    if !body.scopes.is_empty() && !id.is_empty() {
+        let _ = app.auth.set_scopes(&id, &body.scopes);
+    }
     let (routes, _) = current_routes(&app).await;
     let base = routes.first().map(|route| route.url.clone()).unwrap_or_default();
     // The name the device list keeps, which has no control characters, not what was sent.

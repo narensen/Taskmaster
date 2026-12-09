@@ -1184,6 +1184,7 @@ export interface RunLinksPayload {
     until?: string | null;
   }[];
   pr_guides: { key: string; url?: string | null; number?: number | null; summary: string; layers: unknown; updated_at: string }[];
+  runs?: { run_id: string; relation: string; title?: string | null; created_at?: string | null }[];
 }
 
 export interface ProjectConfigPayload {
@@ -1289,6 +1290,7 @@ export interface Device {
   created: string;
   last_seen: string | null;
   current: boolean;
+  scopes?: string[];
 }
 
 export interface SupabasePhone {
@@ -2119,8 +2121,11 @@ export const api = {
   createPairing: (body: { label?: string; kind?: DeviceKind; ttl_secs?: number }) => call<PairingOffer>("POST", "/api/pairing", body),
   devices: () => call<{ devices: Device[] }>("GET", "/api/devices").then((r) => r.devices),
   renameDevice: (id: string, label: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/rename`, { label }),
+  setDeviceScopes: (id: string, scopes: string[]) =>
+    call<{ ok: boolean; scopes: string[] }>("POST", `/api/devices/${enc(id)}/scopes`, { scopes }),
   revokeDevice: (id: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/revoke`, {}),
-  mintAgent: (label: string) => call<{ token: string; id: string; mcp_url: string }>("POST", "/api/devices/agent", { label }),
+  mintAgent: (label: string, scopes?: string[]) =>
+    call<{ token: string; id: string; mcp_url: string }>("POST", "/api/devices/agent", { label, scopes: scopes ?? [] }),
 
   runs: () => call<{ runs: RunSummary[]; seq?: number }>("GET", "/api/runs").then((r) => r.runs),
   runsDelta: (since?: number) =>
@@ -2920,12 +2925,39 @@ export const api = {
   revokePreviewPortal: (runId: string, portalId: string) =>
     call<{ ok: boolean }>("POST", `/api/runs/${enc(runId)}/preview/portals/${enc(portalId)}/revoke`, {}),
 
-  createShareLink: (id: string, body?: { title?: string; ttl_secs?: number }) =>
+  createShareLink: (id: string, body?: { title?: string; ttl_secs?: number; interactive?: boolean }) =>
     call<{ share: ShareMeta; path: string; url: string }>("POST", `/api/runs/${enc(id)}/share`, body ?? {}),
   listShares: () => call<{ shares: ShareMeta[] }>("GET", "/api/shares").then((r) => r.shares),
   revokeShare: (id: string) => call<{ ok: boolean }>("POST", `/api/shares/${enc(id)}/revoke`, {}),
   readPublicShare: (id: string, sig: string) =>
-    call<{ meta: ShareMeta; bundle: Record<string, unknown> }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`),
+    call<{ meta: ShareMeta; bundle: Record<string, unknown>; comments?: ShareCommentView[] }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`),
+  postShareComment: (id: string, sig: string, body: { author: string; kind: "comment" | "prompt"; text: string }) =>
+    call<{ comment: ShareCommentView; comments: ShareCommentView[] }>("POST", `/api/share/${enc(id)}/comments?sig=${enc(sig)}`, body),
+
+  linkRunRun: (id: string, body: { target_run: string; relation?: string; title?: string }) =>
+    call<RunLinksPayload>("POST", `/api/runs/${enc(id)}/links/run`, body),
+  unlinkRunRun: (id: string, target_run: string) =>
+    call<RunLinksPayload>("DELETE", `/api/runs/${enc(id)}/links/run`, { target_run }),
+
+  externalSessions: (limit = 40) =>
+    call<{ sessions: ExternalSessionSummary[] }>("GET", `/api/history/external?limit=${limit}`).then((r) => r.sessions),
+  importExternalSession: (body: { source: string; id: string }) =>
+    call<{ ok: boolean; run_id: string }>("POST", "/api/history/import", body),
+
+  nativeProviders: (probeLocal = true) =>
+    call<{ providers: NativeProviderProfileView[] }>("GET", `/api/native-providers?probe_local=${probeLocal ? "1" : "0"}`).then((r) => r.providers),
+  upsertNativeProvider: (body: {
+    id: string;
+    name: string;
+    kind: "open_ai_compat" | "anthropic" | "gemini";
+    base_url: string;
+    default_model: string;
+    api_key?: string;
+    local?: boolean;
+    enabled?: boolean;
+  }) => call<{ ok: boolean; id: string; has_key: boolean }>("POST", "/api/native-providers", body),
+  deleteNativeProvider: (id: string) =>
+    call<{ ok: boolean; deleted: string }>("POST", "/api/native-providers/delete", { id }),
 
   enrollRunner: (body?: { label?: string; labels?: string[]; max_parallel?: number; ttl_secs?: number }) =>
     call<{ enrollment: { id: string; token: string; expires_at: string }; hub_url: string; join_command: string }>(
@@ -3516,12 +3548,46 @@ export interface PreviewPortalView {
   expires_at: string;
 }
 
+export interface ShareCommentView {
+  id: string;
+  author: string;
+  kind: "comment" | "prompt";
+  text: string;
+  created_at: string;
+}
+
+export interface ExternalSessionSummary {
+  source: string;
+  id: string;
+  title: string;
+  project?: string | null;
+  path: string;
+  message_count: number;
+  updated_at?: string | null;
+  preview: string;
+}
+
+export interface NativeProviderProfileView {
+  id: string;
+  name: string;
+  kind: "open_ai_compat" | "anthropic" | "gemini" | string;
+  base_url: string;
+  default_model: string;
+  models: string[];
+  local: boolean;
+  enabled: boolean;
+  has_key: boolean;
+  preset?: boolean;
+  local_models?: string[];
+}
+
 export interface ShareMeta {
   id: string;
   run_id: string;
   title: string;
   created_at: string;
   expires_at: string;
+  interactive?: boolean;
   signature: string;
 }
 

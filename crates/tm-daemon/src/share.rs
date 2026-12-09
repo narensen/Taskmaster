@@ -152,6 +152,10 @@ pub fn revoke_portal(project: &Path, id: &str) -> anyhow::Result<bool> {
 
 // ---------- `tm share` Signed Read-Only Trajectory Snapshots ----------
 
+fn default_interactive() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareMeta {
     pub id: String,
@@ -162,7 +166,18 @@ pub struct ShareMeta {
     pub expires_at_unix: u64,
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default = "default_interactive")]
+    pub interactive: bool,
     pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareComment {
+    pub id: String,
+    pub author: String,
+    pub kind: String,
+    pub text: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +242,7 @@ pub fn create_share(
         expires_at: rfc3339_after(Duration::from_secs(ttl)),
         expires_at_unix,
         revoked: false,
+        interactive: true,
         signature,
     };
     let snapshot = ShareSnapshot { meta: meta.clone(), bundle };
@@ -304,6 +320,89 @@ pub fn revoke_share(project: &Path, id: &str) -> anyhow::Result<bool> {
     std::fs::write(&tmp, serde_json::to_vec_pretty(&snap)?)?;
     std::fs::rename(&tmp, &path)?;
     Ok(true)
+}
+
+pub fn set_share_interactive(project: &Path, id: &str, interactive: bool) -> anyhow::Result<()> {
+    let Some(path) = share_file(project, id) else {
+        return Ok(());
+    };
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let mut snap: ShareSnapshot = serde_json::from_str(&text)?;
+    snap.meta.interactive = interactive;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&snap)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn comments_file(project: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(shares_dir(project).join(format!("{id}.comments.json")))
+}
+
+pub fn list_share_comments(project: &Path, id: &str) -> Vec<ShareComment> {
+    let Some(path) = comments_file(project, id) else {
+        return Vec::new();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn add_share_comment(
+    project: &Path,
+    owner_auth: &OwnerAuth,
+    id: &str,
+    sig: &str,
+    author: &str,
+    kind: &str,
+    text: &str,
+) -> anyhow::Result<Option<(ShareMeta, ShareComment)>> {
+    let Some(snap) = read_verified_share(project, owner_auth, id, sig) else {
+        return Ok(None);
+    };
+    if !snap.meta.interactive {
+        anyhow::bail!("comments are disabled for this shared run");
+    }
+    let policy = Policy::load(project);
+    let mut body_val = serde_json::json!({ "text": text.trim() });
+    redact_json(&mut body_val, &policy.redact_patterns);
+    let clean_text = body_val["text"].as_str().unwrap_or("").trim().to_string();
+    if clean_text.is_empty() {
+        anyhow::bail!("comment text is required");
+    }
+    let clean_author: String = author.chars().filter(|c| !c.is_control()).take(60).collect();
+    let comment = ShareComment {
+        id: format!("c_{}", random_hex(5)?),
+        author: if clean_author.trim().is_empty() { "Guest".into() } else { clean_author.trim().to_string() },
+        kind: if kind == "prompt" { "prompt".into() } else { "comment".into() },
+        text: clean_text,
+        created_at: rfc3339_now(),
+    };
+    let mut list = list_share_comments(project, id);
+    list.push(comment.clone());
+    if list.len() > 200 {
+        let drop = list.len() - 200;
+        list.drain(..drop);
+    }
+    if let Some(path) = comments_file(project, id) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(Some((snap.meta, comment)))
 }
 
 #[cfg(test)]

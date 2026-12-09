@@ -621,6 +621,7 @@ pub(super) async fn bundle(
 pub(super) struct CreateShareBody {
     title: Option<String>,
     ttl_secs: Option<u64>,
+    interactive: Option<bool>,
 }
 
 /// `POST /api/runs/{id}/share` — create a signed, read-only, secret-redacted trajectory link (`tm share`).
@@ -640,6 +641,13 @@ pub(super) async fn create_share_link(
         body.ttl_secs,
     )
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    if let Some(inter) = body.interactive {
+        let _ = crate::share::set_share_interactive(&app.project(), &meta.id, inter);
+    }
+    let mut meta = meta;
+    if let Some(inter) = body.interactive {
+        meta.interactive = inter;
+    }
     let path = format!("/share/{}?sig={}", meta.id, meta.signature);
     let base = app
         .owner_auth
@@ -679,7 +687,46 @@ pub(super) async fn read_public_share(
     let Some(snap) = crate::share::read_verified_share(&app.project(), &app.owner_auth, &id, sig) else {
         return Err(fail(StatusCode::NOT_FOUND, "share link is invalid, expired, or revoked"));
     };
-    ok(json!({ "meta": snap.meta, "bundle": snap.bundle }))
+    let comments = crate::share::list_share_comments(&app.project(), &id);
+    ok(json!({ "meta": snap.meta, "bundle": snap.bundle, "comments": comments }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct ShareCommentBody {
+    author: String,
+    kind: String,
+    text: String,
+}
+
+/// Public `POST /api/share/{id}/comments?sig=...` — post a guest comment or follow-up prompt on an interactive shared trajectory.
+pub(super) async fn post_public_share_comment(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+    Json(body): Json<ShareCommentBody>,
+) -> Reply {
+    let Some(sig) = query.get("sig").map(String::as_str).filter(|s| !s.is_empty()) else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "share signature `sig` is required"));
+    };
+    let added = crate::share::add_share_comment(
+        &app.project(),
+        &app.owner_auth,
+        &id,
+        sig,
+        &body.author,
+        &body.kind,
+        &body.text,
+    )
+    .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    let Some((meta, comment)) = added else {
+        return Err(fail(StatusCode::NOT_FOUND, "share link is invalid, expired, or revoked"));
+    };
+    if comment.kind == "prompt" {
+        let note = format!("[Guest share · {}]: {}", comment.author, comment.text);
+        let _ = app.ctx().live.add_note_full(&meta.run_id, "master", &note, None, false);
+    }
+    ok(json!({ "comment": comment, "comments": crate::share::list_share_comments(&app.project(), &id) }))
 }
 
 // ---------- Branching Session Tree & Smart Context Compaction ----------

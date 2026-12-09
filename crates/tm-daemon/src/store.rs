@@ -690,6 +690,7 @@ impl Records {
                     kind: "browser".into(),
                     created: String::new(),
                     last_seen: None,
+                    scopes: crate::auth::default_scopes(),
                 }),
                 other => {
                     if let Ok(record) = serde_json::from_value::<crate::auth::DeviceRecord>(other) {

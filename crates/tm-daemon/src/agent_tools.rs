@@ -1338,14 +1338,31 @@ impl AgentTools {
             "worktree_handoff",
             json!({ "branch": branch, "worktree": wt_path }),
         );
-        mcp_ok(
-            &json!({
-                "ok": true,
-                "branch": branch,
-                "worktree": wt_path,
-            })
-            .to_string(),
-        )
+        mcp_ok(&json!({ "ok": true, "branch": branch, "worktree": wt_path }).to_string())
+    }
+
+    fn handle_run_import(&self, args: &Value) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        match action {
+            "list" => {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let sessions = crate::history_import::discover_external_sessions(limit);
+                mcp_ok(&json!({ "sessions": sessions }).to_string())
+            }
+            "import" => {
+                let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+                let Some(session_id) = args.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`session_id` is required for action='import'");
+                };
+                let root = self.root.read().unwrap().clone();
+                let records = crate::store::Records::new(Arc::new(crate::store::FileStore::new(&root)));
+                match crate::history_import::import_session_by_path(&root, &records, source, session_id, None) {
+                    Ok(run_id) => mcp_ok(&json!({ "ok": true, "run_id": run_id }).to_string()),
+                    Err(e) => mcp_err(&format!("run_import failed: {e:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown run_import action `{other}`")),
+        }
     }
 
     fn handle_mcp_servers_read(&self) -> Value {
@@ -1714,6 +1731,19 @@ impl Extension for AgentTools {
                 "inputSchema": { "type": "object", "properties": {} }
             }),
             json!({
+                "name": "run_import",
+                "description": "List or import external Claude Code / Codex CLI session history into searchable Taskmaster runs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "import"] },
+                        "source": { "type": "string", "enum": ["claude", "codex"] },
+                        "session_id": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            }),
+            json!({
                 "name": "mcp_server_update",
                 "description": "Add, update, toggle, or remove a project MCP server without putting raw secrets in JSON. Use `${VAR}` in `env`/`headers` or pass `secret_refs` naming keys already captured with `request_secret`.",
                 "inputSchema": {
@@ -1800,6 +1830,7 @@ impl Extension for AgentTools {
             "worktree_handoff" => Some(self.handle_worktree_handoff(grant, args)),
             "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
             "mcp_server_update" => Some(self.handle_mcp_server_update(args)),
+            "run_import" => Some(self.handle_run_import(args)),
             _ => None,
         }
     }

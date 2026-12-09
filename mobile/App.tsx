@@ -31,8 +31,9 @@ import { MachinesScreen } from "./src/screens/MachinesScreen";
 import { RunsScreen } from "./src/screens/RunsScreen";
 import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
+import { IssuesScreen } from "./src/screens/IssuesScreen";
 
-type RootTab = "runs" | "files" | "machines";
+type RootTab = "runs" | "issues" | "files" | "machines";
 
 export default function App() {
   const scheme = useColorScheme();
@@ -328,6 +329,20 @@ export default function App() {
             onOpenRun={(id) => setSelectedRunId(id)}
             onRefresh={refreshActiveData}
           />
+        ) : tab === "issues" ? (
+          <IssuesScreen
+            theme={theme}
+            client={client}
+            onStartFixRun={async (iss) => {
+              const created = await client.createRun({
+                prompt: `Fix issue ${iss.key}: ${iss.title}\n${iss.url}`,
+                mode: "auto",
+              });
+              await refreshActiveData();
+              setTab("runs");
+              setSelectedRunId(created.id);
+            }}
+          />
         ) : tab === "files" ? (
           <FilesScreen
             theme={theme}
@@ -359,6 +374,7 @@ export default function App() {
           {(
             [
               { id: "runs", label: approvals.length > 0 ? `Runs (${approvals.length})` : "Runs" },
+              { id: "issues", label: "Issues" },
               { id: "files", label: "Files" },
               { id: "machines", label: "Machines" },
             ] as Array<{ id: RootTab; label: string }>

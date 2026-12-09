@@ -43,6 +43,8 @@ import { openRunInEditor } from "./paths";
 import { UsageButton } from "./components/UsageControl";
 import { RunInteractionPopup, useWaitingRunInteractions } from "./components/RunInteractionPopup";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./components/BotAvatar";
+import { applySavedCustomTheme } from "./components/ThemeEditorPanel";
+import { applyLocaleDocument, type LocaleCode } from "./i18n";
 import type { BotModel3D, BotMood } from "./components/BotScene3D";
 import type { PaletteState } from "./palette";
 import { openProject } from "./openProject";
@@ -1294,6 +1296,12 @@ export function App() {
   const onSystemRoute = SYSTEM_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
   const [studioOpen, setStudioOpen] = useState(true);
   const [workOpen, setWorkOpen] = useState(true);
+  useEffect(() => {
+    applySavedCustomTheme();
+  }, []);
+  useEffect(() => {
+    applyLocaleDocument((p.locale ?? "en") as LocaleCode);
+  }, [p.locale]);
   const [knowledgeOpen, setKnowledgeOpen] = useState(onKnowledgeRoute);
   const [systemOpen, setSystemOpen] = useState(onSystemRoute);
   useEffect(() => {

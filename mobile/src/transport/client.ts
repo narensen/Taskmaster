@@ -2,6 +2,7 @@ import type {
   AcpAgentInfo,
   AgentEntry,
   ApprovalItem,
+  IssueSummary,
   MachineProfile,
   NativeProviderInfo,
   PreviewStatus,
@@ -528,6 +529,25 @@ export class TaskmasterClient {
         })
     );
     return res.providers ?? [];
+  }
+
+  // ---- Issues, Snooze & Documents ----
+
+  async listIssues(): Promise<IssueSummary[]> {
+    const res = await this.directJson<{ issues: IssueSummary[] }>("/api/issues");
+    return res.issues ?? [];
+  }
+
+  async snoozeRun(runId: string, hours: number | null): Promise<void> {
+    await this.directJson(`/api/runs/${encodeURIComponent(runId)}/flags`, {
+      method: "POST",
+      body: hours === null ? { snoozed_until: null } : { snooze_hours: hours },
+    });
+  }
+
+  async listComputerDocs(): Promise<{ id: string; title: string; kind: string }[]> {
+    const res = await this.directJson<{ docs: { id: string; title: string; kind: string }[] }>("/api/computer/docs");
+    return res.docs ?? [];
   }
 
   // ---- Tier 1 SSE / Tier 2 Realtime Streaming ----

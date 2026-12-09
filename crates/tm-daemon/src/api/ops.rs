@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tm_core::Event;
 
 use super::{App, Reply, fail, ok};
+use crate::secrets::SecretVault;
 
 /// `GET /metrics` — Prometheus text format observability endpoint (Item 3.8).
 pub(super) async fn prometheus_metrics(State(app): State<Arc<App>>) -> Response {
@@ -3236,5 +3237,238 @@ pub(super) async fn import_external_session(
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     ok(json!({ "ok": true, "run_id": run_id }))
+}
+
+// ---------------------------------------------------------------------------
+// Durable Custom Workflows Engine + HMAC Webhook Triggers
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_workflows(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let workflows = crate::workflows::list_workflows(&project);
+    let logs = crate::workflows::list_workflow_logs(&project);
+    ok(json!({ "workflows": workflows, "logs": logs }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct UpsertWorkflowBody {
+    #[serde(flatten)]
+    workflow: crate::workflows::WorkflowDef,
+    webhook_secret: Option<String>,
+}
+
+pub(super) async fn upsert_workflow(
+    State(app): State<Arc<App>>,
+    Json(body): Json<UpsertWorkflowBody>,
+) -> Reply {
+    let wf = crate::workflows::upsert_workflow(
+        &app.project(),
+        body.workflow,
+        body.webhook_secret.as_deref(),
+    )
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "workflow": wf, "workflows": crate::workflows::list_workflows(&app.project()) }))
+}
+
+pub(super) async fn delete_workflow(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let deleted = crate::workflows::delete_workflow(&app.project(), &id)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !deleted {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow `{id}`")));
+    }
+    ok(json!({ "ok": true, "deleted": id }))
+}
+
+async fn run_workflow_steps(
+    app: &Arc<App>,
+    mut wf: crate::workflows::WorkflowDef,
+    trigger: &str,
+    payload: &Value,
+) -> Result<crate::workflows::WorkflowExecutionLog, super::ApiError> {
+    let project = app.project();
+    let started_at = crate::time::rfc3339_now();
+    let mut step_outputs = Vec::new();
+    let mut overall_ok = true;
+
+    for step in &wf.steps {
+        if !crate::workflows::condition_matches(step.condition.as_deref(), overall_ok, payload) {
+            step_outputs.push(json!({ "step": step.id, "skipped": true }));
+            continue;
+        }
+        let step_res = match step.kind.as_str() {
+            "shell" => crate::workflows::run_shell_step(&project, &step.command_or_prompt).await,
+            "notify" => {
+                crate::notify::push_inbox("workflow", &wf.name, &step.command_or_prompt, None);
+                json!({ "ok": true, "notified": true })
+            }
+            _ => {
+                let sched = crate::scheduler::ScheduledRun {
+                    name: wf.name.clone(),
+                    prompt: step.command_or_prompt.clone(),
+                    auto_approve: step.auto_approve,
+                    ..Default::default()
+                };
+                match app.launch_scheduled_run(sched).await {
+                    Ok(run_id) => json!({ "ok": true, "run_id": run_id }),
+                    Err(e) => json!({ "ok": false, "error": e.1 }),
+                }
+            }
+        };
+        let step_ok = step_res["ok"].as_bool().unwrap_or(false);
+        if !step_ok {
+            overall_ok = false;
+        }
+        step_outputs.push(json!({
+            "step": step.id,
+            "name": step.name,
+            "kind": step.kind,
+            "result": step_res,
+        }));
+    }
+
+    let finished_at = crate::time::rfc3339_now();
+    wf.run_count = wf.run_count.saturating_add(1);
+    wf.last_run_at = Some(finished_at.clone());
+    wf.last_status = Some(if overall_ok { "ok".into() } else { "failed".into() });
+    let _ = crate::workflows::upsert_workflow(&project, wf.clone(), None);
+
+    let log = crate::workflows::WorkflowExecutionLog {
+        id: format!("wfr-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())),
+        workflow_id: wf.id,
+        trigger: trigger.to_string(),
+        ok: overall_ok,
+        started_at,
+        finished_at,
+        step_outputs,
+    };
+    let _ = crate::workflows::record_workflow_log(&project, log.clone());
+    Ok(log)
+}
+
+pub(super) async fn trigger_workflow(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<Value>>,
+) -> Reply {
+    let list = crate::workflows::list_workflows(&app.project());
+    let Some(wf) = list.into_iter().find(|w| w.id == id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow `{id}`")));
+    };
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let log = run_workflow_steps(&app, wf, "manual", &payload).await?;
+    ok(json!({ "execution": log }))
+}
+
+/// Public `POST /api/workflows/{id}/webhook` — HMAC-SHA256 verified trigger.
+pub(super) async fn webhook_workflow(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
+    raw: axum::body::Bytes,
+) -> Reply {
+    let list = crate::workflows::list_workflows(&app.project());
+    let Some(wf) = list.into_iter().find(|w| w.id == id && w.enabled) else {
+        return Err(fail(StatusCode::NOT_FOUND, "workflow not found or disabled"));
+    };
+    let sig_hdr = headers
+        .get("x-hub-signature-256")
+        .or_else(|| headers.get("x-taskmaster-signature"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let secret = crate::web_access::default_vault()
+        .get("taskmaster-wf-webhook", &wf.id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if secret.is_empty() || !crate::workflows::verify_webhook_hmac(&secret, &raw, sig_hdr) {
+        return Err(fail(StatusCode::UNAUTHORIZED, "invalid or missing HMAC webhook signature"));
+    }
+    let payload: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let log = run_workflow_steps(&app, wf, "webhook", &payload).await?;
+    ok(json!({ "execution": log }))
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Credential Proxy
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_cred_rules(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "rules": crate::cred_proxy::list_rules(&app.project()) }))
+}
+
+pub(super) async fn upsert_cred_rule(
+    State(app): State<Arc<App>>,
+    Json(body): Json<crate::cred_proxy::CredRule>,
+) -> Reply {
+    let rule = crate::cred_proxy::upsert_rule(&app.project(), body)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "rule": rule, "rules": crate::cred_proxy::list_rules(&app.project()) }))
+}
+
+pub(super) async fn delete_cred_rule(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let ok_del = crate::cred_proxy::delete_rule(&app.project(), &id)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !ok_del {
+        return Err(fail(StatusCode::NOT_FOUND, "unknown credential rule"));
+    }
+    ok(json!({ "ok": true, "deleted": id }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct CredProxyRequestBody {
+    url: String,
+    method: Option<String>,
+    body: Option<Value>,
+}
+
+pub(super) async fn cred_proxy_request(
+    State(app): State<Arc<App>>,
+    Json(req): Json<CredProxyRequestBody>,
+) -> Reply {
+    let project = app.project();
+    let method = req.method.unwrap_or_else(|| "GET".into());
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cred_proxy::execute_proxied_request(&project, &req.url, &method, req.body.as_ref())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Custom Model Pricing & Alias Overrides
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_pricing(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "rules": crate::pricing::load_rules_for(&app.project()) }))
+}
+
+pub(super) async fn upsert_pricing(
+    State(app): State<Arc<App>>,
+    Json(rule): Json<crate::pricing::ModelPricingRule>,
+) -> Reply {
+    let path = crate::pricing::project_pricing_path(&app.project());
+    let rules = crate::pricing::upsert_rule_at(&path, rule)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "rules": rules }))
+}
+
+pub(super) async fn delete_pricing(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let path = crate::pricing::project_pricing_path(&app.project());
+    let rules = crate::pricing::delete_rule_at(&path, &id)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!({ "rules": rules }))
 }
 

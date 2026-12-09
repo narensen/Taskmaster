@@ -83,6 +83,19 @@ export interface RunSummary {
   } | null;
   pages?: PageStateSummary[];
   spent?: SpendTotals;
+  flags?: {
+    snoozed_until?: string | null;
+    unread?: boolean;
+  };
+}
+
+export interface IssueSummary {
+  key: string;
+  host: string;
+  title: string;
+  state: string;
+  url: string;
+  labels: string[];
 }
 
 export interface RunDetail extends RunSummary {

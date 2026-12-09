@@ -85,6 +85,8 @@ export interface Prefs {
   workspaceMode: WorkspaceModePref;
   /** Gallery run layout: scrollable horizontal strip or 4-column Kanban mission board. */
   homeView: HomeViewPref;
+  /** UI language locale (11 locales supported). */
+  locale: "en" | "es" | "fr" | "de" | "ja" | "zh" | "ko" | "pt" | "hi" | "ar" | "ru";
 }
 
 const KEY = "taskmaster.prefs";
@@ -123,6 +125,7 @@ const DEFAULTS: Prefs = {
   surfaceTone: "obsidian",
   workspaceMode: "studio",
   homeView: "strip",
+  locale: "en",
 };
 
 /** Stable key representing a run's latest finished state, or null while still running/idle (H1). */

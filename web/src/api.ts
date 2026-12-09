@@ -3037,6 +3037,25 @@ export const api = {
     call<{ forward: SshForwardView }>("POST", `/api/runs/${enc(id)}/preview/forwards`, body).then((r) => r.forward),
   stopPreviewForward: (id: string, fid: string) =>
     call<{ stopped: string }>("POST", `/api/runs/${enc(id)}/preview/forwards/${enc(fid)}/stop`, {}),
+
+  workflows: () => call<{ workflows: WorkflowDefView[]; logs: WorkflowExecutionView[] }>("GET", "/api/workflows"),
+  upsertWorkflow: (body: Partial<WorkflowDefView> & { name: string; webhook_secret?: string }) =>
+    call<{ workflow: WorkflowDefView; workflows: WorkflowDefView[] }>("POST", "/api/workflows", body),
+  deleteWorkflow: (id: string) => call<{ ok: boolean }>("DELETE", `/api/workflows/${enc(id)}`),
+  triggerWorkflow: (id: string, payload?: Record<string, unknown>) =>
+    call<{ execution: WorkflowExecutionView }>("POST", `/api/workflows/${enc(id)}/trigger`, payload ?? {}),
+
+  credProxyRules: () => call<{ rules: CredRuleView[] }>("GET", "/api/ops/cred-proxy/rules").then((r) => r.rules),
+  upsertCredProxyRule: (body: Partial<CredRuleView> & { host_pattern: string; secret_key: string }) =>
+    call<{ rule: CredRuleView; rules: CredRuleView[] }>("POST", "/api/ops/cred-proxy/rules", body),
+  deleteCredProxyRule: (id: string) =>
+    call<{ ok: boolean }>("DELETE", `/api/ops/cred-proxy/rules/${enc(id)}`),
+
+  pricingRules: () => call<{ rules: ModelPricingRuleView[] }>("GET", "/api/providers/pricing").then((r) => r.rules),
+  upsertPricingRule: (body: Partial<ModelPricingRuleView> & { model_pattern: string }) =>
+    call<{ rules: ModelPricingRuleView[] }>("POST", "/api/providers/pricing", body).then((r) => r.rules),
+  deletePricingRule: (id: string) =>
+    call<{ rules: ModelPricingRuleView[] }>("DELETE", `/api/providers/pricing/${enc(id)}`).then((r) => r.rules),
 };
 
 export interface RsiDraft {
@@ -3724,6 +3743,55 @@ export interface SshForwardView {
   local_port: number;
   remote_port: number;
   pid: number;
+}
+
+export interface WorkflowStepView {
+  id: string;
+  name: string;
+  kind: "run" | "shell" | "notify" | string;
+  command_or_prompt: string;
+  condition?: string | null;
+  auto_approve: boolean;
+}
+
+export interface WorkflowDefView {
+  id: string;
+  name: string;
+  trigger: "manual" | "webhook" | "run_done" | "pr_opened" | string;
+  enabled: boolean;
+  webhook_secret_hint?: string;
+  steps: WorkflowStepView[];
+  run_count: number;
+  last_run_at?: string | null;
+  last_status?: string | null;
+}
+
+export interface WorkflowExecutionView {
+  id: string;
+  workflow_id: string;
+  trigger: string;
+  ok: boolean;
+  started_at: string;
+  finished_at: string;
+  step_outputs: unknown[];
+}
+
+export interface CredRuleView {
+  id: string;
+  host_pattern: string;
+  header_name: string;
+  secret_key: string;
+  scheme_prefix: string;
+  enabled: boolean;
+}
+
+export interface ModelPricingRuleView {
+  id: string;
+  model_pattern: string;
+  alias?: string | null;
+  input_per_1m?: number | null;
+  output_per_1m?: number | null;
+  cache_read_per_1m?: number | null;
 }
 
 export interface EvalRunSummary {

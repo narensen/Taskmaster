@@ -22,6 +22,9 @@ import { RoleMark } from "../marks";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
 import { DiagnosticsStorageSection } from "../components/DiagnosticsStorageSection";
+import { CredProxyPricingSection } from "../components/CredProxyPricingSection";
+import { ThemeEditorPanel } from "../components/ThemeEditorPanel";
+import { SUPPORTED_LOCALES, type LocaleCode } from "../i18n";
 import { ALL_ROLES, rememberChoice, savedChoice } from "../rolechoice";
 import { useCachedLoad, useHealth, useProviders, useSettings, queryClient, keys as qk } from "../query";
 import { allowNotifications, chime, tick } from "../notify";
@@ -1050,6 +1053,7 @@ const OperationsTab = memo(function OperationsTab() {
       <SchedulesSection />
       <RemoteMeshSection />
       <DiagnosticsStorageSection />
+      <CredProxyPricingSection />
       <OperationsSection />
     </>
   );
@@ -1189,6 +1193,25 @@ const AppearanceTab = memo(function AppearanceTab() {
             onChange={(on) => setPrefs({ showBots: on })}
           />
         </div>
+      </Section>
+
+      <Section title="Theme Studio" note="Customize CSS surface tokens and syntax highlighting presets (pitch-black monochrome by default).">
+        <ThemeEditorPanel />
+      </Section>
+
+      <Section title="Language" note="Interface language and RTL direction (11 locales supported).">
+        <select
+          aria-label="Interface language"
+          data-testid="locale-selector"
+          value={p.locale ?? "en"}
+          onChange={(e) => setPrefs({ locale: e.target.value as LocaleCode })}
+        >
+          {SUPPORTED_LOCALES.map((loc) => (
+            <option key={loc.code} value={loc.code}>
+              {loc.label} ({loc.code}){loc.rtl ? " · RTL" : ""}
+            </option>
+          ))}
+        </select>
       </Section>
     </>
   );

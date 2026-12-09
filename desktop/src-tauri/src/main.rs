@@ -116,7 +116,7 @@ fn capture_os_snapshot(target_path: String) -> Result<String, String> {
             .status()
             .map_err(|e| e.to_string())?;
         if st.success() {
-            return Ok(target_path);
+            return Ok(target_path.clone());
         }
     } else {
         for (bin, args) in [
@@ -127,7 +127,7 @@ fn capture_os_snapshot(target_path: String) -> Result<String, String> {
             if let Ok(st) = std::process::Command::new(bin).args(&args).status()
                 && st.success()
             {
-                return Ok(target_path);
+                return Ok(target_path.clone());
             }
         }
     }

@@ -137,6 +137,8 @@ export function LivePreview({
   const [busy, setBusy] = useState(false);
   const [frame, setFrame] = useState(true);
   const [designMode, setDesignMode] = useState(false);
+  const [designNote, setDesignNote] = useState("");
+  const designNoteRef = useRef("");
   const [capturing, setCapturing] = useState(false);
   const [viewport, setViewport] = useState<"desktop" | "tablet" | "mobile">("desktop");
   const [pip, setPip] = useState(false);
@@ -298,9 +300,47 @@ export function LivePreview({
     overlay.style.display = "none";
     doc.body.appendChild(overlay);
 
+    const rectBox = doc.createElement("div");
+    rectBox.setAttribute("data-tm-design-region", "true");
+    rectBox.style.position = "fixed";
+    rectBox.style.pointerEvents = "none";
+    rectBox.style.zIndex = "2147483647";
+    rectBox.style.border = "2px dashed #38bdf8";
+    rectBox.style.background = "rgba(56, 189, 248, 0.14)";
+    rectBox.style.boxSizing = "border-box";
+    rectBox.style.display = "none";
+    doc.body.appendChild(rectBox);
+
+    let dragOrigin: { x: number; y: number } | null = null;
+    let draggedRegion = false;
+
+    const onDown = (e: MouseEvent) => {
+      if (e.button !== 0 || !e.shiftKey) return;
+      dragOrigin = { x: e.clientX, y: e.clientY };
+      draggedRegion = false;
+      rectBox.style.display = "block";
+      rectBox.style.left = `${e.clientX}px`;
+      rectBox.style.top = `${e.clientY}px`;
+      rectBox.style.width = "0px";
+      rectBox.style.height = "0px";
+      e.preventDefault();
+    };
+
     const onMove = (e: MouseEvent) => {
+      if (dragOrigin) {
+        const left = Math.min(dragOrigin.x, e.clientX);
+        const top = Math.min(dragOrigin.y, e.clientY);
+        const width = Math.abs(e.clientX - dragOrigin.x);
+        const height = Math.abs(e.clientY - dragOrigin.y);
+        rectBox.style.left = `${left}px`;
+        rectBox.style.top = `${top}px`;
+        rectBox.style.width = `${width}px`;
+        rectBox.style.height = `${height}px`;
+        if (width >= 14 || height >= 14) draggedRegion = true;
+        return;
+      }
       const target = e.target instanceof Element ? e.target : null;
-      if (!target || target === overlay || target === doc!.documentElement || target === doc!.body) {
+      if (!target || target === overlay || target === rectBox || target === doc!.documentElement || target === doc!.body) {
         overlay.style.display = "none";
         return;
       }
@@ -312,13 +352,63 @@ export function LivePreview({
       overlay.style.height = `${rect.height}px`;
     };
 
+    const onUp = (e: MouseEvent) => {
+      if (!dragOrigin) return;
+      const start = dragOrigin;
+      dragOrigin = null;
+      rectBox.style.display = "none";
+      const x = Math.round(Math.min(start.x, e.clientX));
+      const y = Math.round(Math.min(start.y, e.clientY));
+      const width = Math.round(Math.abs(e.clientX - start.x));
+      const height = Math.round(Math.abs(e.clientY - start.y));
+      if (width < 14 || height < 14) {
+        draggedRegion = false;
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      const target = doc!.elementFromPoint(x + width / 2, y + height / 2) ?? doc!.body;
+      const selector = `${buildCssSelector(target)} [region ${width}x${height}]`;
+      const path = previewRoutePath(id, doc!.location?.pathname || "/");
+      const source_file = sourceHint(target);
+      const note = designNoteRef.current.trim() || null;
+      setCapturing(true);
+      void api
+        .previewCapture(id, {
+          selector,
+          outer_html: (target.outerHTML || "").trim().slice(0, 1200),
+          styles: { width: `${width}px`, height: `${height}px` },
+          path,
+          source_file,
+          text: (target.textContent || "").trim().slice(0, 200) || null,
+          note,
+          region: { x, y, width, height },
+        })
+        .then((capture) => {
+          onCapture?.(capture);
+          setDesignNote("");
+          designNoteRef.current = "";
+          toast(`Captured region ${width}x${height}`, `Routed to ${capture.owner}`, 2500);
+        })
+        .catch((err) => {
+          toast("Could not capture region", err instanceof Error ? err.message : String(err));
+        })
+        .finally(() => setCapturing(false));
+    };
+
     const onLeave = () => {
       overlay.style.display = "none";
     };
 
     const onClick = (e: MouseEvent) => {
+      if (draggedRegion) {
+        draggedRegion = false;
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       const target = e.target instanceof Element ? e.target : null;
-      if (!target || target === overlay) return;
+      if (!target || target === overlay || target === rectBox) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -335,12 +425,15 @@ export function LivePreview({
       const path = previewRoutePath(id, doc!.location?.pathname || "/");
       const source_file = sourceHint(target);
       const text = (target.textContent || "").trim().slice(0, 200) || null;
+      const note = designNoteRef.current.trim() || null;
 
       setCapturing(true);
       void api
-        .previewCapture(id, { selector, outer_html, styles, path, source_file, text })
+        .previewCapture(id, { selector, outer_html, styles, path, source_file, text, note })
         .then((capture) => {
           onCapture?.(capture);
+          setDesignNote("");
+          designNoteRef.current = "";
           toast(`Captured ${capture.selector}`, `Routed to ${capture.owner}`, 2500);
         })
         .catch((err) => {
@@ -349,15 +442,20 @@ export function LivePreview({
         .finally(() => setCapturing(false));
     };
 
+    doc.addEventListener("mousedown", onDown, true);
     doc.addEventListener("mousemove", onMove, true);
+    doc.addEventListener("mouseup", onUp, true);
     doc.addEventListener("mouseleave", onLeave, true);
     doc.addEventListener("click", onClick, true);
 
     cleanupRef.current = () => {
+      doc?.removeEventListener("mousedown", onDown, true);
       doc?.removeEventListener("mousemove", onMove, true);
+      doc?.removeEventListener("mouseup", onUp, true);
       doc?.removeEventListener("mouseleave", onLeave, true);
       doc?.removeEventListener("click", onClick, true);
       overlay.remove();
+      rectBox.remove();
     };
   }, [designMode, detachDesignListeners, id, onCapture]);
 
@@ -582,8 +680,21 @@ export function LivePreview({
       )}
 
       {designMode && live && view.state === "running" && (
-        <div className="small muted" data-testid="design-mode-hint">
-          Click any element in the preview to attach its CSS selector, HTML, and styles to the composer.
+        <div className="lp-design-bar" data-testid="design-mode-hint">
+          <span className="small muted">
+            Click an element or <strong>Shift+Drag</strong> a region to route styles &amp; DOM context to the owning agent.
+          </span>
+          <input
+            type="text"
+            className="small"
+            value={designNote}
+            onChange={(e) => {
+              setDesignNote(e.target.value);
+              designNoteRef.current = e.target.value;
+            }}
+            placeholder="Optional instruction before click/drag (e.g. tighten spacing)"
+            aria-label="Design capture instruction"
+          />
         </div>
       )}
       {!live && reason && <div className="muted small">{reason}</div>}
@@ -606,7 +717,7 @@ export function LivePreview({
             onChange={(e) => setCookieJson(e.target.value)}
             placeholder='[{"name":"session","value":"...","domain":"127.0.0.1"}]'
           />
-          <div className="row gap">
+          <div className="row gap wrap">
             <button
               type="button"
               className="btn small"
@@ -623,6 +734,34 @@ export function LivePreview({
               }}
             >
               Apply cookies
+            </button>
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => {
+                const domain = window.location.hostname || "127.0.0.1";
+                const entries = document.cookie
+                  .split(";")
+                  .map((part) => part.trim())
+                  .filter(Boolean)
+                  .map((part) => {
+                    const eq = part.indexOf("=");
+                    if (eq <= 0) return null;
+                    return { name: part.slice(0, eq).trim(), value: part.slice(eq + 1).trim(), domain, path: "/" };
+                  })
+                  .filter(Boolean);
+                if (!entries.length) {
+                  toast("No readable document cookies on this origin", "HttpOnly cookies can still be pasted as JSON above.");
+                  return;
+                }
+                setCookieJson(JSON.stringify(entries, null, 2));
+                void api
+                  .previewCookies(id, entries as unknown[])
+                  .then((r) => toast("Synced browser session cookies", `Saved ${r.saved} (${r.cdp_injected} injected via CDP)`))
+                  .catch((e) => toast("Sync failed", String(e)));
+              }}
+            >
+              Sync browser session
             </button>
           </div>
         </div>

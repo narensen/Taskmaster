@@ -276,6 +276,10 @@ function EndLine({
   const handlePendingAction = (action?: string | null) => {
     if (action === "review") {
       onDiff();
+    } else if (action === "preview") {
+      onPreview();
+    } else if (action === "ship") {
+      window.dispatchEvent(new Event("taskmaster-open-server"));
     } else if (action === "swarm") {
       onLens("swarm");
     } else if (action === "stream" || action === "interaction") {
@@ -284,6 +288,10 @@ function EndLine({
       onFocusComposer();
     }
   };
+
+  const verifiedCount = checks.filter((c) => c.status === "passed").length;
+  const skippedCount = checks.filter((c) => c.status === "skipped").length;
+  const failedCount = checks.filter((c) => c.status === "failed").length;
 
   return (
     <section className="flow-end" data-testid="done-summary" aria-label="Run result">
@@ -311,6 +319,7 @@ function EndLine({
 
       {takeaway && (
         <div className="flow-summary-body" data-testid="done-takeaway">
+          <div className="flow-tldr-label mono">TL;DR</div>
           <Rich text={takeaway} />
         </div>
       )}
@@ -331,7 +340,13 @@ function EndLine({
       )}
 
       {checks.length > 0 && (
-        <div className="flow-checks-row" data-testid="done-checks" aria-label="Verification checks">
+        <div className="flow-checks-block">
+          <div className="flow-checks-meta muted small mono" data-testid="done-checks-meta">
+            Proof: {verifiedCount} verified
+            {skippedCount > 0 ? ` · ${skippedCount} skipped` : ""}
+            {failedCount > 0 ? ` · ${failedCount} failed` : ""}
+          </div>
+          <div className="flow-checks-row" data-testid="done-checks" aria-label="Verification checks">
           {checks.map((chk) => {
             const st = chk.status;
             return (
@@ -357,6 +372,7 @@ function EndLine({
               </span>
             );
           })}
+          </div>
         </div>
       )}
 
@@ -377,11 +393,15 @@ function EndLine({
                   <button type="button" className="ghost small" onClick={() => handlePendingAction(item.action)}>
                     {item.action === "review"
                       ? "Review"
-                      : item.action === "swarm"
-                        ? "Swarm"
-                        : item.action === "followup"
-                          ? "Run"
-                          : "Open"}
+                      : item.action === "preview"
+                        ? "Preview"
+                        : item.action === "ship"
+                          ? "Ship"
+                          : item.action === "swarm"
+                            ? "Swarm"
+                            : item.action === "followup"
+                              ? "Run"
+                              : "Open"}
                   </button>
                 )}
               </li>
@@ -1093,6 +1113,8 @@ export function RunView({ id }: { id: string }) {
               .join("; ");
             const lines = [
               `[Design capture] selector: \`${c.selector}\` (${c.path})`,
+              c.note ? `instruction: ${c.note}` : null,
+              c.region ? `region: x=${c.region.x}, y=${c.region.y}, ${c.region.width}x${c.region.height}` : null,
               c.source_file ? `source: ${c.source_file}` : null,
               stylePairs ? `styles: ${stylePairs}` : null,
               c.outer_html ? `html: ${c.outer_html.slice(0, 400)}` : null,

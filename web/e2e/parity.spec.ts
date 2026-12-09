@@ -178,3 +178,29 @@ test("Launch server launches/stops workspace dev server and sidebar layout has z
   expect(mobileAudit.width).toBeLessThan(mobileAudit.innerW);
   expect(mobileAudit.footBottom).toBeLessThanOrEqual(mobileAudit.innerH + 1);
 });
+
+test("Finished run shows TLDR proof matrix and Launch server exposes Ship & release section", async ({
+  open,
+  openFixture,
+  page,
+  daemon,
+}) => {
+  // Check Ship & release on the main daemon workspace before switching localStorage token via openFixture.
+  await open("/");
+  const srvBtn = page.getByTestId("launch-server-btn");
+  await expect(srvBtn).toBeVisible();
+  await srvBtn.click();
+  const pop = page.getByTestId("server-popover");
+  await expect(pop).toBeVisible();
+  await expect(pop.getByTestId("ship-section")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  const fixture = daemon.fixture!;
+  const runId = `ade-tldr-${Date.now().toString(36)}`;
+  await finishedRun(fixture, runId, "Verify TLDR summary, proof matrix, and ship readiness");
+
+  await openFixture(`/runs/${runId}`);
+  const summary = page.getByTestId("done-summary");
+  await expect(summary).toBeVisible();
+  await expect(page.getByTestId("done-takeaway")).toContainText("TL;DR");
+});

@@ -26324,3 +26324,48 @@ a,
     justify-content: center;
   }
 }
+
+/* ADE Waves 1-3: TLDR proof summary, Design Mode 2.0 bar, mobile screenshot frame, and Ship metadata */
+.flow-tldr-label {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.flow-checks-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.flow-checks-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.lp-design-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin-top: 6px;
+}
+
+.shot-full.is-mobile-shot {
+  max-width: 390px;
+  margin: 0 auto;
+  display: block;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.server-ship-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+}

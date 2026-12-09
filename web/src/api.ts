@@ -908,6 +908,8 @@ export interface PreviewCapture {
   outer_html: string;
   styles: Record<string, string>;
   path: string;
+  note?: string | null;
+  region?: { x: number; y: number; width: number; height: number } | null;
   screenshot_data_url?: string | null;
 }
 
@@ -2549,6 +2551,34 @@ export const api = {
     const qs = params.toString();
     return `${server()}/api/server/proxy${normPath}${qs ? `?${qs}` : ""}`;
   },
+  ship: () =>
+    call<{
+      project: string;
+      git: { branch: string | null; clean: boolean; dirty_count: number; remote: string | null };
+      targets: Array<{
+        id: string;
+        ecosystem: string;
+        name: string;
+        version?: string | null;
+        manifest: string;
+        private: boolean;
+        dry_run_command: string;
+        publish_command: string;
+        notes?: string | null;
+      }>;
+    }>("GET", "/api/ship"),
+  shipDryRun: (target: string) =>
+    call<{ ok: boolean; target: string; command: string; exit_code: number | null; duration_ms: number; output: string }>(
+      "POST",
+      "/api/ship/dry-run",
+      { target },
+    ),
+  shipPublish: (target: string, otp?: string, allow_dirty = false) =>
+    call<{ ok: boolean; target: string; command: string; exit_code: number | null; duration_ms: number; output: string }>(
+      "POST",
+      "/api/ship/publish",
+      { target, ...(otp ? { otp } : {}), allow_dirty },
+    ),
   previewProxyUrl: (id: string, route = "/") => {
     const t = token();
     const trimmed = route.trim() || "/";
@@ -2568,6 +2598,8 @@ export const api = {
       path: string;
       source_file?: string | null;
       text?: string | null;
+      note?: string | null;
+      region?: { x: number; y: number; width: number; height: number } | null;
       screenshot_data_url?: string | null;
     },
   ) => call<PreviewCapture>("POST", `/api/runs/${enc(id)}/preview/capture`, body),

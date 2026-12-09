@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, ExternalLink, Play, RefreshCw, RotateCcw, Server, Square, Terminal, Wifi } from "lucide-react";
+import { Check, ChevronDown, Copy, ExternalLink, Package, Play, RefreshCw, RotateCcw, Server, Square, Terminal, Wifi } from "lucide-react";
 import { api, type ConnectView, type ServerView } from "../api";
 import { navigate } from "../router";
 import { toast } from "../overlay";
 import { Tip } from "./Tip";
 
+type ShipInfo = Awaited<ReturnType<typeof api.ship>>;
+
 export function ServerButton() {
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<ServerView | null>(null);
   const [connect, setConnect] = useState<ConnectView | null>(null);
+  const [ship, setShip] = useState<ShipInfo | null>(null);
+  const [shipOtp, setShipOtp] = useState("");
+  const [confirmPubTarget, setConfirmPubTarget] = useState<string | null>(null);
+  const [shipOut, setShipOut] = useState<{ label: string; ok: boolean; text: string } | null>(null);
   const [cmdInput, setCmdInput] = useState("");
   const [cmdEdited, setCmdEdited] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -20,12 +26,18 @@ export function ServerButton() {
   const pop = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState<{ right: number; top: number } | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const [sv, cv] = await Promise.all([api.projectServer(), api.connect().catch(() => null)]);
-      setView(sv);
-      if (cv) setConnect(cv);
-      setError(null);
+  const load = useCallback(
+    async (withShip = false) => {
+      try {
+        const [sv, cv, sh] = await Promise.all([
+          api.projectServer(),
+          api.connect().catch(() => null),
+          withShip ? api.ship().catch(() => null) : Promise.resolve(null),
+        ]);
+        setView(sv);
+        if (cv) setConnect(cv);
+        if (sh) setShip(sh);
+        setError(null);
       if (!cmdEdited && sv.command && (sv.state === "running" || sv.state === "starting")) {
         setCmdInput(sv.command);
       }
@@ -49,7 +61,7 @@ export function ServerButton() {
 
   useEffect(() => {
     if (!open) return;
-    void load();
+    void load(true);
     const position = () => {
       const rect = btn.current?.getBoundingClientRect();
       if (!rect) return;
@@ -455,6 +467,120 @@ export function ServerButton() {
                     {busy === "tailscale" ? "Opening…" : "Tailscale"}
                   </button>
                 </div>
+              )}
+            </div>
+          )}
+
+          {ship && (
+            <div className="server-section" data-testid="ship-section">
+              <div className="server-section-head">
+                <span className="small muted server-studio-label">
+                  <Package size={12} aria-hidden /> Ship &amp; release
+                </span>
+                <span className={`server-pill ${ship.git.clean ? "st-running" : "st-stopped"}`}>
+                  {ship.git.clean ? `${ship.git.branch || "clean"} · clean` : `${ship.git.dirty_count} uncommitted`}
+                </span>
+              </div>
+              {ship.targets.length === 0 ? (
+                <div className="muted small">No npm, Cargo, PyPI, or Docker manifest detected in this project.</div>
+              ) : (
+                <div className="server-actions-list">
+                  {ship.targets.map((t) => (
+                  <div key={t.id} className="server-action-row">
+                    <div className="server-ship-meta">
+                      <span className="small clip">
+                        <strong>{t.name}</strong>
+                        {t.version ? <span className="mono muted"> v{t.version}</span> : null}
+                      </span>
+                      <span className="muted mono" style={{ fontSize: "10px" }}>
+                        {t.ecosystem}
+                        {t.private ? " · private" : ""}
+                      </span>
+                    </div>
+                    {!t.private && (
+                      <div className="row gap">
+                        <button
+                          type="button"
+                          className="ghost small"
+                          disabled={busy !== null}
+                          onClick={() => {
+                            setBusy(`dry:${t.id}`);
+                            setConfirmPubTarget(null);
+                            void api
+                              .shipDryRun(t.id)
+                              .then((res) => {
+                                setShipOut({
+                                  label: `${t.id} dry-run (${res.ok ? "ok" : "failed"})`,
+                                  ok: res.ok,
+                                  text: res.output || "(no output)",
+                                });
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                              .finally(() => setBusy(null));
+                          }}
+                        >
+                          {busy === `dry:${t.id}` ? "Checking…" : "Dry-run"}
+                        </button>
+                        {confirmPubTarget === t.id ? (
+                          <button
+                            type="button"
+                            className="primary small"
+                            disabled={busy !== null}
+                            onClick={() => {
+                              setBusy(`pub:${t.id}`);
+                              setConfirmPubTarget(null);
+                              void api
+                                .shipPublish(t.id, shipOtp.trim() || undefined, false)
+                                .then((res) => {
+                                  setShipOtp("");
+                                  setShipOut({
+                                    label: `${t.id} publish (${res.ok ? "published" : "failed"})`,
+                                    ok: res.ok,
+                                    text: res.output || "(done)",
+                                  });
+                                  toast(res.ok ? `Published ${t.name}` : `Publish failed for ${t.name}`);
+                                })
+                                .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                                .finally(() => setBusy(null));
+                            }}
+                          >
+                            Confirm
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="small"
+                            disabled={busy !== null}
+                            onClick={() => setConfirmPubTarget(t.id)}
+                          >
+                            Publish
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  ))}
+                </div>
+              )}
+              {confirmPubTarget && (
+                <div className="row gap wrap" style={{ marginTop: 6 }}>
+                  <input
+                    type="password"
+                    className="small grow mono"
+                    value={shipOtp}
+                    onChange={(e) => setShipOtp(e.target.value)}
+                    placeholder="Optional 2FA / OTP code"
+                    aria-label="Publish OTP"
+                  />
+                  <button type="button" className="ghost small" onClick={() => setConfirmPubTarget(null)}>
+                    Cancel
+                  </button>
+                </div>
+              )}
+              {shipOut && (
+                <pre className="server-logs-pre mono">
+                  {`${shipOut.label}\n${shipOut.text}`}
+                </pre>
               )}
             </div>
           )}

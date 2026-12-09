@@ -11,8 +11,15 @@ const STREAM_EVENTS = [
   "ui_preview",
   "handoff",
   "needs_human",
+  "milestone",
+  "aside",
+  "steer_delivered",
   "done",
 ] as const;
+
+function jobOf(turn: ComputerSession) {
+  return turn.job ?? { milestones: [], asides: [], steers: [] };
+}
 
 /** Apply a single decoded SSE event payload from `/api/computer/sessions/{id}/stream` onto a session copy. */
 export function applyComputerStreamEvent(
@@ -78,6 +85,29 @@ export function applyComputerStreamEvent(
     const ho = (ev.handoff as ComputerSession["handoff"] | undefined) ?? turn.handoff;
     next = { ...turn, status: "needs_human", handoff: ho ?? null };
     needsRefresh = true;
+  } else if (kind === "milestone" && typeof ev.summary === "string" && ev.summary) {
+    const job = jobOf(turn);
+    const seq = Number(ev.seq ?? job.milestones.length + 1);
+    if (!job.milestones.some((m) => m.seq === seq)) {
+      const milestone = {
+        seq,
+        ts: Math.floor(Date.now() / 1000),
+        text: ev.summary,
+        kind: typeof ev.status === "string" ? ev.status : "progress",
+      };
+      next = { ...turn, job: { ...job, milestones: [...job.milestones.slice(-39), milestone] } };
+    }
+  } else if (kind === "aside" && typeof ev.text === "string") {
+    const job = jobOf(turn);
+    const question = String(ev.summary ?? "");
+    if (!job.asides.some((a) => a.question === question && a.answer === ev.text)) {
+      const aside = { ts: Math.floor(Date.now() / 1000), question, answer: ev.text, source: "digest" };
+      next = { ...turn, job: { ...job, asides: [...job.asides, aside] } };
+    }
+  } else if (kind === "steer_delivered") {
+    const job = jobOf(turn);
+    const steers = job.steers.map((s) => (s.state === "queued" ? { ...s, state: "delivered" } : s));
+    next = { ...turn, job: { ...job, steers } };
   } else if (kind === "done") {
     terminal = true;
     needsRefresh = true;

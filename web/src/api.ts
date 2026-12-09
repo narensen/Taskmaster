@@ -2343,6 +2343,16 @@ export const api = {
     call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
   cancelComputerSession: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
+  /** Ask a running job a question; answered from its live state without interrupting it. */
+  askComputerSession: (id: string, question: string, allowModel = true) =>
+    call<{ aside: BotAside; session: ComputerSession | null }>(
+      "POST",
+      `/api/computer/sessions/${enc(id)}/ask`,
+      { question, allow_model: allowModel },
+    ),
+  /** Steer a running job; the instruction reaches the worker with its next step. */
+  steerComputerSession: (id: string, text: string) =>
+    call<{ outcome: "queued" | "resumed" }>("POST", `/api/computer/sessions/${enc(id)}/steer`, { text }),
   computerLogs: (opts?: { limit?: number; session_id?: string; only_issues?: boolean; issue?: string }) => {
     const q = new URLSearchParams();
     if (opts?.limit) q.set("limit", String(opts.limit));
@@ -3306,6 +3316,8 @@ export interface ComputerSessionSummary {
   agent_count: number;
   step_count: number;
   error?: string | null;
+  status_line?: string;
+  latest_milestone?: string | null;
 }
 
 export interface ComputerVerification {
@@ -3377,6 +3389,37 @@ export interface ComputerSession {
   ui_previews?: UiPreviewCard[];
   stream_text?: string;
   stream_thought?: string;
+  job?: BotJobState;
+}
+
+export interface BotMilestone {
+  seq: number;
+  ts: number;
+  text: string;
+  /** "progress" | "blocked" | "steer" | "done" | "failed" | "stopped" */
+  kind: string;
+}
+
+export interface BotAside {
+  ts: number;
+  question: string;
+  answer: string;
+  /** "digest" | "model" */
+  source: string;
+}
+
+export interface BotSteerNote {
+  ts: number;
+  text: string;
+  /** "queued" | "delivered" | "restarted" | "resumed" */
+  state: string;
+}
+
+export interface BotJobState {
+  milestones: BotMilestone[];
+  asides: BotAside[];
+  steers: BotSteerNote[];
+  status_line?: string;
 }
 
 export interface DocArtifact {

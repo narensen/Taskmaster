@@ -37,7 +37,6 @@ import {
   Paperclip,
   PictureInPicture2,
   Play,
-  Plus,
   Power,
   RefreshCw,
   RotateCcw,
@@ -68,6 +67,8 @@ import { BotAvatar, DEFAULT_MODEL_COLORS } from "./BotAvatar";
 import type { BotModel3D, BotMood } from "./BotScene3D";
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
+import { BotJobCard } from "./BotJobCard";
+import { isLiveJob, jobStatusLine, parseSteerCommand } from "../botJob";
 import { ComputerLogsPanel } from "./ComputerLogsPanel";
 import { ComputerRoutinesPanel } from "./ComputerRoutinesPanel";
 import { ComputerSettingsPanel } from "./ComputerSettingsPanel";
@@ -336,7 +337,6 @@ export function AssistantWorkspace({
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [audioLevel, setAudioLevel] = useState(0);
   const [interimSpeech, setInterimSpeech] = useState("");
-  const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
   const [acIdx, setAcIdx] = useState(0);
   const historyCursorRef = useRef<number | null>(null);
   const voiceRef = useRef<VoiceController | null>(null);
@@ -1063,23 +1063,18 @@ export function AssistantWorkspace({
     if (!trimmed) return;
     if (executeSlashIfExact(trimmed)) return;
     if (activeSession?.status === "running") {
-      setQueuedPrompt(trimmed);
-      setDraft("");
-      toast("Message queued", "Will send automatically after this turn finishes");
+      const steer = parseSteerCommand(trimmed);
+      if (steer) {
+        setDraft("");
+        void steerJob(steer);
+      } else {
+        void askJob(trimmed);
+      }
       return;
     }
     historyCursorRef.current = null;
     void sendPrompt(draft);
   };
-
-  useEffect(() => {
-    if (queuedPrompt && activeSession?.status !== "running" && !launching) {
-      const next = queuedPrompt;
-      setQueuedPrompt(null);
-      void sendPrompt(next);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedPrompt, activeSession?.status, launching]);
 
   const executeSlashIfExact = (text: string): boolean => {
     const cmd = text.trim().toLowerCase();
@@ -1285,9 +1280,13 @@ export function AssistantWorkspace({
       if (!trimmed) return;
       if (executeSlashIfExact(trimmed)) return;
       if (activeSession?.status === "running") {
-        setQueuedPrompt(trimmed);
-        setDraft("");
-        toast("Message queued", "Will send automatically after this turn finishes");
+        const steer = parseSteerCommand(trimmed);
+        if (steer) {
+          setDraft("");
+          void steerJob(steer);
+        } else {
+          void askJob(trimmed);
+        }
         return;
       }
       if (!launching) {
@@ -1333,6 +1332,40 @@ export function AssistantWorkspace({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setResuming(false);
+    }
+  };
+
+  /** Ask the running job a question. The worker keeps going; the chat side answers. */
+  const askJob = async (question: string) => {
+    if (!activeSession) return;
+    setDraft("");
+    try {
+      const res = await api.askComputerSession(activeSession.id, question);
+      setTurns((prev) =>
+        prev.map((t) => {
+          if (t.id !== activeSession.id) return t;
+          const job = t.job ?? { milestones: [], asides: [], steers: [] };
+          const seen = job.asides.some((a) => a.ts === res.aside.ts && a.question === res.aside.question);
+          const base = res.session ? { ...res.session, latest_screen: t.latest_screen } : t;
+          const baseJob = base.job ?? job;
+          return seen || res.session ? base : { ...base, job: { ...baseJob, asides: [...baseJob.asides, res.aside] } };
+        }),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  /** Steer the running job: the instruction reaches the worker with its next step. */
+  const steerJob = async (text: string) => {
+    if (!activeSession) return;
+    try {
+      const res = await api.steerComputerSession(activeSession.id, text);
+      toast(res.outcome === "resumed" ? "Sent, and it picked back up" : "Steer sent", text);
+      const updated = await api.getComputerSession(activeSession.id);
+      setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1391,21 +1424,6 @@ export function AssistantWorkspace({
           ))}
         </div>
       )}
-      {queuedPrompt && (
-        <div className="comp-queued-bar small row between gap" data-testid="comp-queued-bar">
-          <span className="clip">
-            <strong>Queued next:</strong> {queuedPrompt}
-          </span>
-          <button
-            type="button"
-            className="comp-attach-rm"
-            onClick={() => setQueuedPrompt(null)}
-            aria-label="Cancel queued message"
-          >
-            <X size={11} />
-          </button>
-        </div>
-      )}
       {interimSpeech && (
         <div className="comp-voice-interim small muted">
           <Mic size={11} aria-hidden /> <span>{interimSpeech}</span>
@@ -1446,7 +1464,9 @@ export function AssistantWorkspace({
         placeholder={
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
-            : `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @bot, $skill)`
+            : activeSession?.status === "running"
+              ? "Ask how it's going. It keeps working. /steer to redirect"
+              : `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @bot, $skill)`
         }
         aria-label={mode === "computer" ? "Computer message" : "Bot message"}
         disabled={launching}
@@ -1556,11 +1576,11 @@ export function AssistantWorkspace({
             <button
               type="submit"
               className="comp-send-btn"
-              title="Queue follow-up message (Enter)"
-              aria-label="Queue message"
-              data-testid="comp-queue-btn"
+              title="Ask without interrupting (Enter). /steer to redirect it."
+              aria-label="Ask the running job"
+              data-testid="comp-ask-btn"
             >
-              <Plus size={15} />
+              <ArrowUp size={15} />
             </button>
           ) : activeSession?.status === "running" ? (
             <button
@@ -1634,32 +1654,9 @@ export function AssistantWorkspace({
               )}
             </div>
             {inSandbox && activeSession && (
-              <div className="comp-live-pill" role="status" aria-live="polite">
-                <span
-                  className={`comp-dot ${
-                    activeSession.status === "needs_human" ? "comp-dot-needs_human" : "comp-dot-running"
-                  }`}
-                />
-                <span>{activeSession.status === "needs_human" ? "Human needed" : "Working"}</span>
-                {activeSession.status === "needs_human" ? (
-                  <button
-                    type="button"
-                    className="comp-pill-action"
-                    disabled={resuming}
-                    onClick={() => void resumeHandoff()}
-                  >
-                    <Play size={10} /> {resuming ? "Resuming…" : "Done"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="comp-pill-action"
-                    onClick={() => void stopSession()}
-                  >
-                    <Square size={10} /> Stop
-                  </button>
-                )}
-              </div>
+              <span className="comp-live-status small" role="status" aria-live="polite" data-testid="bot-live-status">
+                {jobStatusLine(activeSession, Math.floor(Date.now() / 1000))}
+              </span>
             )}
           </div>
 
@@ -1925,6 +1922,8 @@ export function AssistantWorkspace({
                       : undefined);
                   const hasReasoningTrail = Boolean(turn.stream_thought?.trim()) || reasoningHints.length > 0;
                   const isWorking = turn.status === "running";
+                  const isLive = isLiveJob(turn);
+                  const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
 
@@ -1962,22 +1961,28 @@ export function AssistantWorkspace({
                               flat
                             />
                             <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
-                            {(isWorking || isFailed || turn.status === "needs_human") && (
-                              <span className={`comp-status-tag comp-status-${turn.status}`}>
-                                {isWorking && <span className="spin" aria-hidden />}
-                                {turn.status.replace("_", " ")}
-                              </span>
+                            {isFailed && (
+                              <span className={`comp-status-tag comp-status-${turn.status}`}>failed</span>
                             )}
                           </div>
 
-                          {isWorking && latestHint && (
-                            <div className="comp-live-activity small">
-                              <span className="spin" aria-hidden />
-                              <span>{latestHint}…</span>
+                          {isLive && turn.id === activeSession?.id && (
+                            <BotJobCard turn={turn} onSteer={steerJob} onStop={stopSession} />
+                          )}
+
+                          {asides.length > 0 && (
+                            <div className="job-asides" data-testid="bot-job-asides">
+                              {asides.map((a) => (
+                                <div key={`${a.ts}-${a.question}`} className="job-aside">
+                                  <div className="job-aside-q">{a.question}</div>
+                                  <div className="job-aside-a">{a.answer}</div>
+                                </div>
+                              ))}
                             </div>
                           )}
 
-                          {hasReasoningTrail && (
+
+                          {hasReasoningTrail && !isLive && (
                             <details
                               className={`comp-reasoning-drop ${turn.stream_thought?.trim() ? "comp-thought-stream" : ""}`}
                               data-testid="comp-reasoning-trail"
@@ -2020,7 +2025,7 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {specialists.length > 0 && (
+                          {specialists.length > 0 && !isLive && (
                             <div className="comp-specialists">
                               {specialists.map((sp) => (
                                 <div key={sp.id} className="comp-specialist-card small">
@@ -2042,7 +2047,7 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {turn.latest_screen && (
+                          {turn.latest_screen && !isLive && (
                             <button
                               type="button"
                               className="comp-inline-shot"

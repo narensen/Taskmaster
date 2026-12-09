@@ -37,6 +37,12 @@ jobs:
         with:
           python-version: "3.x"
       - run: python3 -m pip install pytest openpyxl python-pptx
+      # doc_tools builds ~/.taskmaster/doc-venv on first use, and its "venv exists" check passes as
+      # soon as the interpreter is created, before the libraries are installed. Parallel tests then
+      # run against a half-built venv, so build it whole here, with the same libraries, first.
+      - run: |
+          python3 -m venv ~/.taskmaster/doc-venv
+          ~/.taskmaster/doc-venv/bin/pip install python-pptx python-docx matplotlib openpyxl pypdf lxml pillow
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: bash deploy/commons/lib/test-load-env.sh

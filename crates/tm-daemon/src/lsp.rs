@@ -685,6 +685,88 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
+fn valid_ident_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_ident_byte) && !s.as_bytes()[0].is_ascii_digit()
+}
+
+/// Rename a symbol at identifier boundaries across source files under `root` (respecting optional
+/// `glob` filter and `dry_run` mode), returning `{ ok, symbol, new_name, dry_run, renamed_files, occurrences, files }`.
+pub fn rename_symbol(
+    root: &Path,
+    symbol: &str,
+    new_name: &str,
+    glob: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<serde_json::Value> {
+    let old = symbol.trim();
+    let replacement = new_name.trim();
+    if !valid_ident_name(old) {
+        anyhow::bail!("invalid source identifier `{old}`");
+    }
+    if !valid_ident_name(replacement) {
+        anyhow::bail!("invalid replacement identifier `{replacement}`");
+    }
+    if old == replacement {
+        anyhow::bail!("`new_name` must differ from `symbol`");
+    }
+    let matcher = glob
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| globset::Glob::new(g).map(|compiled| compiled.compile_matcher()))
+        .transpose()?;
+
+    let mut total_occurrences = 0usize;
+    let mut changed_files: Vec<serde_json::Value> = Vec::new();
+
+    for rel in workspace_source_files(root) {
+        if let Some(m) = &matcher
+            && !m.is_match(&rel)
+        {
+            continue;
+        }
+        let abs = root.join(&rel);
+        let Ok(content) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+        let mut file_hits = 0usize;
+        let mut rebuilt = String::with_capacity(content.len());
+        let mut cursor = 0usize;
+        while let Some(pos) = content[cursor..].find(old) {
+            let start = cursor + pos;
+            let end = start + old.len();
+            let left_ok = start == 0 || !is_ident_byte(content.as_bytes()[start - 1]);
+            let right_ok = end >= content.len() || !is_ident_byte(content.as_bytes()[end]);
+            if left_ok && right_ok {
+                rebuilt.push_str(&content[cursor..start]);
+                rebuilt.push_str(replacement);
+                file_hits += 1;
+                cursor = end;
+            } else {
+                rebuilt.push_str(&content[cursor..end]);
+                cursor = end;
+            }
+        }
+        if file_hits > 0 {
+            rebuilt.push_str(&content[cursor..]);
+            if !dry_run {
+                std::fs::write(&abs, &rebuilt)?;
+            }
+            total_occurrences += file_hits;
+            changed_files.push(serde_json::json!({ "path": rel, "occurrences": file_hits }));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "symbol": old,
+        "new_name": replacement,
+        "dry_run": dry_run,
+        "renamed_files": changed_files.len(),
+        "occurrences": total_occurrences,
+        "files": changed_files,
+    }))
+}
+
 /// Build a deterministic, sorted Tier-1 per-unit Context Pack containing the unit's
 /// contracts, imported neighbour signatures, and exported symbols (Item 2.2).
 pub fn build_context_pack(

@@ -4,10 +4,10 @@
 //! - `delegate_task`: run a read-only specialist subagent on any configured harness & model
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use tm_dictionary::{Extension, Grant, McpState};
 use tm_harness::{DictionaryAccess, Harness, HarnessEvent, PermissionGate, PermissionMode, WorkerTask, WorktreeGate};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::computer_access::TerminalRisk;
 use crate::live::Live;
 use crate::secrets::SecretVault;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
@@ -351,6 +352,152 @@ impl AgentTools {
                 self.broker.cancel(&info.id);
                 mcp_err("timed out waiting for secret")
             }
+        }
+    }
+
+    async fn prompt_inline_interaction(
+        &self,
+        grant: &Grant,
+        kind: &str,
+        prompt: String,
+        options: Vec<String>,
+        secret_name: Option<String>,
+    ) -> Option<String> {
+        let (info, rx) = self.broker.open_with_file(
+            &grant.run,
+            kind,
+            prompt,
+            options,
+            secret_name,
+            false,
+        );
+        self.live.push(
+            &grant.run,
+            &self.parent_tag(grant),
+            "interaction_requested",
+            json!(info),
+        );
+        match tokio::time::timeout(self.interaction_timeout, rx).await {
+            Ok(Ok(val)) => Some(val),
+            _ => {
+                self.broker.cancel(&info.id);
+                None
+            }
+        }
+    }
+
+    async fn handle_cred_fetch(&self, grant: &Grant, args: &Value) -> Value {
+        let _ = grant;
+        let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`url` is required");
+        };
+        let method = args.get("method").and_then(Value::as_str).unwrap_or("GET").to_string();
+        let body = args.get("body").cloned();
+        let url = url.to_string();
+        let project = self.project_root.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::cred_proxy::execute_proxied_request(&project, &url, &method, body.as_ref())
+        })
+        .await
+        {
+            Ok(Ok(res)) => mcp_ok(&crate::secrets::redact_text(&res.to_string())),
+            Ok(Err(err)) => mcp_err(&crate::secrets::redact_text(&format!("cred_fetch failed: {err:#}"))),
+            Err(err) => mcp_err(&format!("cred_fetch task failed: {err}")),
+        }
+    }
+
+    async fn handle_host_exec(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`command` is required");
+        };
+        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(120).clamp(5, 600);
+        let dry_run_command = args.get("dry_run_command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let reason = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+        let cwd = match resolve_host_cwd(&self.root.read().unwrap().clone(), args.get("cwd").and_then(Value::as_str)) {
+            Ok(p) => p,
+            Err(err) => return mcp_err(&err),
+        };
+        let risk = crate::computer_access::classify_terminal_command(command);
+        let sensitive_why = match &risk {
+            TerminalRisk::Blocked(why) => return mcp_err(&format!("host_exec blocked by safety policy: {why}")),
+            TerminalRisk::Sensitive(why) => Some(*why),
+            TerminalRisk::ReadOnly | TerminalRisk::Standard => None,
+        };
+
+        let dry_preview = if let Some(dry) = dry_run_command {
+            if matches!(crate::computer_access::classify_terminal_command(dry), TerminalRisk::Blocked(_) | TerminalRisk::Sensitive(_)) {
+                Some("[dry-run skipped: dry_run_command itself is sensitive/blocked]".to_string())
+            } else {
+                match run_plain_host_dry_run(dry, &cwd).await {
+                    Ok(preview) if !preview.is_empty() => Some(preview),
+                    Ok(_) => Some("(dry-run passed with empty output)".to_string()),
+                    Err(err) => Some(format!("dry-run warning: {err}")),
+                }
+            }
+        } else {
+            None
+        };
+
+        let reason_text = match (reason, sensitive_why, &dry_preview) {
+            (Some(r), _, Some(d)) => format!("{r}\nDry-run preview:\n{d}"),
+            (Some(r), Some(w), None) => format!("{r} ({w})"),
+            (Some(r), None, None) => r.to_string(),
+            (None, Some(w), Some(d)) => format!("Host execution ({w})\nDry-run preview:\n{d}"),
+            (None, Some(w), None) => format!("Host execution ({w})"),
+            (None, None, Some(d)) => format!("Host execution requested\nDry-run preview:\n{d}"),
+            (None, None, None) => "Run host command outside worker bwrap sandbox".to_string(),
+        };
+
+        let allowed = self
+            .live
+            .approvals
+            .ask_command(
+                &self.live,
+                &grant.run,
+                &self.parent_tag(grant),
+                "host_exec",
+                command,
+                &cwd.display().to_string(),
+                &reason_text,
+                sensitive_why.is_some(),
+            )
+            .await;
+        if !allowed {
+            return mcp_err("host_exec denied or timed out awaiting approval");
+        }
+
+        match execute_host_pty(self, grant, command, &cwd, Duration::from_secs(timeout_secs)).await {
+            Ok(mut out) => {
+                if let Some(preview) = dry_preview
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert("dry_run_preview".into(), json!(preview));
+                }
+                mcp_ok(&out.to_string())
+            }
+            Err(err) => mcp_err(&crate::secrets::redact_text(&format!("host_exec failed: {err:#}"))),
+        }
+    }
+
+    async fn handle_ship_preflight(&self, args: &Value) -> Value {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("inspect")
+            .trim()
+            .to_ascii_lowercase();
+        let root = self.project_root.clone();
+        match action.as_str() {
+            "inspect" => mcp_ok(&crate::ship::inspect_ship_targets(&root).to_string()),
+            "dry_run" => {
+                let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+                match crate::ship::run_ship_dry_run(&root, target).await {
+                    Ok(res) => mcp_ok(&res.to_string()),
+                    Err(err) => mcp_err(&format!("ship_preflight dry_run failed: {err:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown ship_preflight action `{other}` (use inspect | dry_run)")),
         }
     }
 
@@ -1938,7 +2085,7 @@ impl Extension for AgentTools {
             }),
             json!({
                 "name": "request_secret",
-                "description": "Request a private secret (API key, token, or sudo/CLI password) via a secure popup card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs. For `sudo` commands: check `sudo -n <cmd>` first; if it needs a password, request `SUDO_PASSWORD` with `delivery='file'` and run `sudo -S -p '' <cmd> < \"<file>\"`.",
+                "description": "Request a private secret (API key, token, or sudo/CLI password) via a secure popup card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs. For host commands/sudo/publish outside bwrap, prefer `host_exec` which also handles interactive password/OTP prompts automatically.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name", "label", "reason"],
@@ -1946,7 +2093,46 @@ impl Extension for AgentTools {
                         "name": { "type": "string", "description": "Secret key name, e.g. STRIPE_API_KEY or SUDO_PASSWORD" },
                         "label": { "type": "string" },
                         "reason": { "type": "string" },
-                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path (use 'file' for `sudo -S -p ''` stdin)" }
+                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path" }
+                    }
+                }
+            }),
+            json!({
+                "name": "cred_fetch",
+                "description": "Call an external API host using vaulted credentials injected host-side (configured via Settings/Cred Proxy) without exposing tokens to prompts or sandboxed code.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" },
+                        "method": { "type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE; default GET)" },
+                        "body": { "type": "object", "description": "Optional JSON request body object" }
+                    }
+                }
+            }),
+            json!({
+                "name": "host_exec",
+                "description": "Run an audited command on the host PTY outside bwrap (sudo/apt/npm publish/cargo publish/gh/docker/deploy). Supports optional safe dry_run_command preview, enforces approval policy, and opens live UI cards for password/OTP/[y/N] prompts.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string" },
+                        "cwd": { "type": "string", "description": "Optional working directory (default active workspace)" },
+                        "dry_run_command": { "type": "string", "description": "Optional non-mutating preview command shown in the approval card" },
+                        "reason": { "type": "string" },
+                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (5-600, default 120)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "ship_preflight",
+                "description": "Inspect publishable targets (npm/cargo/pypi/docker + git cleanliness) or run non-mutating dry-run preflights before asking user confirmation to publish.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["inspect", "dry_run"] },
+                        "target": { "type": "string", "description": "Target id (e.g. npm, cargo, pypi)" }
                     }
                 }
             }),
@@ -2215,6 +2401,9 @@ impl Extension for AgentTools {
         match tm_dictionary::strip_dict_prefix(name) {
             "ask_user" => Some(self.handle_ask_user(grant, args).await),
             "request_secret" => Some(self.handle_request_secret(grant, args).await),
+            "cred_fetch" => Some(self.handle_cred_fetch(grant, args).await),
+            "host_exec" => Some(self.handle_host_exec(grant, args).await),
+            "ship_preflight" => Some(self.handle_ship_preflight(args).await),
             "html_preview" => Some(self.handle_html_preview(grant, args).await),
             "render_ui_preview" => Some(self.handle_render_ui_preview(grant, args)),
             "delegate_task" => Some(self.handle_delegate_task(grant, args).await),
@@ -2235,6 +2424,300 @@ impl Extension for AgentTools {
             _ => None,
         }
     }
+}
+
+fn resolve_host_cwd(default_root: &Path, raw_cwd: Option<&str>) -> Result<PathBuf, String> {
+    let dir = match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { default_root.join(p) }
+        }
+        None => default_root.to_path_buf(),
+    };
+    let canonical = dir.canonicalize().map_err(|e| format!("invalid cwd `{}`: {e}", dir.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("cwd is not a directory: {}", canonical.display()));
+    }
+    if crate::computer_platform::is_sensitive_path(&canonical) {
+        return Err(format!("cwd points to a sensitive path: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+async fn run_plain_host_dry_run(command: &str, cwd: &Path) -> Result<String, String> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "dry-run timed out after 15s".to_string())?
+        .map_err(|e| format!("failed spawning dry-run: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    let scrubbed = crate::secrets::redact_text(&text);
+    Ok(scrubbed.chars().take(1_200).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PtyPromptKind {
+    Secret { key: &'static str, label: &'static str },
+    Confirm { options: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PtyPrompt {
+    pub kind: PtyPromptKind,
+    pub prompt: String,
+    pub fingerprint: String,
+}
+
+pub(crate) fn detect_pty_prompt(screen_text: &str) -> Option<PtyPrompt> {
+    let tail_lines: Vec<&str> = screen_text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let last = tail_lines.last()?.trim();
+    if last.is_empty() {
+        return None;
+    }
+    let window = tail_lines.join("\n");
+    let low = window.to_ascii_lowercase();
+    let last_low = last.to_ascii_lowercase();
+
+    if low.contains("one-time password")
+        || low.contains("enter otp")
+        || low.contains("2fa code")
+        || low.contains("verification code")
+        || low.contains("authenticator code")
+        || last_low.ends_with("otp:")
+    {
+        return Some(PtyPrompt {
+            kind: PtyPromptKind::Secret {
+                key: "HOST_OTP_CODE",
+                label: "Enter 2FA / One-Time Password (OTP)",
+            },
+            prompt: window.clone(),
+            fingerprint: format!("otp:{last}"),
+        });
+    }
+
+    if low.contains("[sudo] password")
+        || low.contains("enter sudo password")
+        || low.contains("enter passphrase")
+        || low.contains("passphrase for")
+        || last_low.ends_with("password:")
+        || last_low.ends_with("password for:")
+        || last_low.contains("password:") && last_low.len() < 80
+    {
+        let key = if low.contains("sudo") { "SUDO_PASSWORD" } else { "HOST_AUTH_SECRET" };
+        let label = if low.contains("sudo") { "Sudo password required" } else { "Password / passphrase required" };
+        return Some(PtyPrompt {
+            kind: PtyPromptKind::Secret { key, label },
+            prompt: window.clone(),
+            fingerprint: format!("secret:{last}"),
+        });
+    }
+
+    if last_low.contains("(y/n)")
+        || last_low.contains("[y/n]")
+        || last_low.contains("(yes/no)")
+        || last_low.contains("press enter to continue")
+        || last_low.contains("press <enter>")
+    {
+        let options = if last_low.contains("press") {
+            vec!["".into(), "Cancel".into()]
+        } else {
+            vec!["y".into(), "n".into()]
+        };
+        return Some(PtyPrompt {
+            kind: PtyPromptKind::Confirm { options },
+            prompt: window.clone(),
+            fingerprint: format!("confirm:{last}"),
+        });
+    }
+
+    None
+}
+
+fn scrub_inline_secrets(mut text: String, secrets: &[String]) -> String {
+    for sec in secrets {
+        let trimmed = sec.trim();
+        if !trimmed.is_empty() {
+            text = text.replace(trimmed, "•••");
+        }
+    }
+    crate::secrets::redact_text(&text)
+}
+
+pub(crate) async fn execute_host_pty(
+    tools: &AgentTools,
+    grant: &Grant,
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    if !tm_harness::pty::AVAILABLE {
+        anyhow::bail!("{}", tm_harness::pty::UNAVAILABLE);
+    }
+    let started = Instant::now();
+    let (program, args_owned): (&str, Vec<&str>) = if cfg!(windows) {
+        ("powershell", vec!["-NoProfile", "-Command", command])
+    } else {
+        ("sh", vec!["-c", command])
+    };
+    let mut pty = tm_harness::pty::spawn(
+        Path::new(program),
+        &args_owned,
+        cwd,
+        [("TERM", "xterm-256color"), ("NO_COLOR", "1")],
+        36,
+        120,
+    )?;
+
+    let mut screen = tm_harness::screen::Screen::new(36, 120);
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut handled_prompts: usize = 0;
+    let mut last_fingerprint = String::new();
+    let mut inline_secrets: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    let mut child_done = false;
+    let mut idle_pending = false;
+    let idle_sleep = tokio::time::sleep(Duration::from_millis(220));
+    tokio::pin!(idle_sleep);
+
+    loop {
+        if child_done {
+            while let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(30), pty.output.recv()).await {
+                if raw_buf.len() < 128 * 1024 {
+                    raw_buf.extend_from_slice(&chunk);
+                }
+                screen.feed(&chunk);
+            }
+            break;
+        }
+        tokio::select! {
+            res = pty.child.wait() => {
+                exit_code = res.ok().and_then(|s| s.code());
+                child_done = true;
+            }
+            maybe = pty.output.recv() => {
+                match maybe {
+                    Some(chunk) => {
+                        if raw_buf.len() < 128 * 1024 {
+                            raw_buf.extend_from_slice(&chunk);
+                        }
+                        screen.feed(&chunk);
+                        idle_pending = true;
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(220));
+                    }
+                    None => {
+                        if let Ok(st) = tokio::time::timeout(Duration::from_secs(2), pty.child.wait()).await {
+                            exit_code = st.ok().and_then(|s| s.code());
+                        }
+                        child_done = true;
+                    }
+                }
+            }
+            () = &mut idle_sleep, if idle_pending && handled_prompts < 4 => {
+                idle_pending = false;
+                let scrubbed_screen = scrub_inline_secrets(screen.text(), &inline_secrets);
+                if let Some(prompt) = detect_pty_prompt(&scrubbed_screen)
+                    && prompt.fingerprint != last_fingerprint
+                {
+                    last_fingerprint = prompt.fingerprint.clone();
+                    handled_prompts += 1;
+                    let answer = match prompt.kind {
+                        PtyPromptKind::Secret { key, label } => {
+                            tools
+                                .prompt_inline_interaction(
+                                    grant,
+                                    "secret",
+                                    format!("{label}\n\n{}", prompt.prompt),
+                                    Vec::new(),
+                                    Some(key.to_string()),
+                                )
+                                .await
+                        }
+                        PtyPromptKind::Confirm { options } => {
+                            tools
+                                .prompt_inline_interaction(
+                                    grant,
+                                    "question",
+                                    prompt.prompt,
+                                    options,
+                                    None,
+                                )
+                                .await
+                        }
+                    };
+                    if let Some(val) = answer {
+                        if val != "Cancel" && !val.is_empty() {
+                            inline_secrets.push(val.clone());
+                        }
+                        if val == "Cancel" {
+                            let _ = pty.writer.write(b"\x03");
+                        } else {
+                            let line = format!("{val}\r");
+                            let _ = pty.writer.write(line.as_bytes());
+                        }
+                    } else {
+                        let _ = pty.writer.write(b"\x03");
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                let _ = pty.writer.write(b"\x03");
+                break;
+            }
+        }
+    }
+
+    drop(pty.guard);
+    let rendered = screen.text();
+    let combined = if rendered.trim().is_empty() {
+        String::from_utf8_lossy(&raw_buf).into_owned()
+    } else {
+        rendered
+    };
+    let clean = scrub_inline_secrets(combined, &inline_secrets);
+    let clipped: String = clean.chars().rev().take(12_000).collect::<Vec<_>>().into_iter().rev().collect();
+    let ok = !timed_out && exit_code == Some(0);
+    Ok(json!({
+        "ok": ok,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "cwd": cwd.display().to_string(),
+        "command": command,
+        "prompts_answered": handled_prompts,
+        "output": clipped,
+    }))
 }
 
 fn format_subagent_title(raw: &str) -> String {
@@ -2757,6 +3240,66 @@ mod tests {
         let jobs = crate::mesh::list_jobs(&dir, Some(&runner.id));
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].kind, "handoff");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_pty_prompt_recognizes_passwords_otp_and_confirmations() {
+        let sudo = detect_pty_prompt("[sudo] password for alice:").expect("sudo prompt");
+        assert!(matches!(sudo.kind, PtyPromptKind::Secret { key: "SUDO_PASSWORD", .. }));
+
+        let otp = detect_pty_prompt("Publishing pkg@1.0.0\nEnter OTP:").expect("otp prompt");
+        assert!(matches!(otp.kind, PtyPromptKind::Secret { key: "HOST_OTP_CODE", .. }));
+
+        let confirm = detect_pty_prompt("Proceed with release? [y/N]").expect("confirm prompt");
+        assert!(matches!(confirm.kind, PtyPromptKind::Confirm { .. }));
+
+        assert!(detect_pty_prompt("Compiled tm-daemon v2.1.0\nFinished release target").is_none());
+    }
+
+    #[tokio::test]
+    async fn host_exec_rejects_blocked_and_handles_interactive_pty_prompt() {
+        let dir = std::env::temp_dir().join(format!("tm-host-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let run_id = format!("r-host-exec-{}", std::process::id());
+        let grant = Grant { run: run_id.clone(), page: "master".into(), unit: String::new() };
+
+        // 1. Blocked catastrophic command is rejected before approval or spawning.
+        let blocked = tools.call(&grant, "host_exec", &json!({ "command": "rm -rf /" })).await.unwrap();
+        assert_eq!(blocked["isError"], true);
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("blocked"));
+
+        // 2. Interactive OTP prompt on host PTY pauses for InteractionBroker, feeds stdin, and scrubs OTP.
+        if tm_harness::pty::AVAILABLE {
+            live.approvals.set_run_mode(&run_id, Some(PermissionMode::FullAccess));
+            let run_for_responder = run_id.clone();
+            let responder = tokio::spawn(async move {
+                for _ in 0..80 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let pending = InteractionBroker::global().pending(Some(&run_for_responder));
+                    if let Some(item) = pending.into_iter().next() {
+                        let _ = InteractionBroker::global().respond(&item.id, "492817".into());
+                        return;
+                    }
+                }
+            });
+            let cmd = "printf 'Enter OTP: '; IFS= read -r otp; printf 'otp_len=%s ok\\n' \"${#otp}\"";
+            let res = tools.call(&grant, "host_exec", &json!({ "command": cmd, "timeout_secs": 15 })).await.unwrap();
+            let _ = responder.await;
+            assert_ne!(res["isError"], true, "{res}");
+            let payload: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["ok"], true, "{payload}");
+            assert_eq!(payload["prompts_answered"], 1, "{payload}");
+            let out = payload["output"].as_str().unwrap();
+            assert!(out.contains("otp_len=6 ok"), "{out}");
+            assert!(!out.contains("492817"), "OTP secret must be scrubbed from output: {out}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

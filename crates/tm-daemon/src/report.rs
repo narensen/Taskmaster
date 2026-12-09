@@ -810,6 +810,34 @@ pub fn enrich_live_pending(
         });
     }
 
+    let touched_ui = base.files.iter().any(|f| {
+        [".tsx", ".jsx", ".html", ".css", ".scss", ".vue", ".svelte", ".astro"]
+            .iter()
+            .any(|ext| f.ends_with(ext))
+    });
+    let smoke_passed = base.checks.iter().any(|c| matches!(c.name.as_str(), "smoke" | "browser" | "e2e") && c.status == "passed");
+    if touched_ui && !smoke_passed && records.screenshots(run_id).unwrap_or_default().is_empty() {
+        live_pending.push(PendingItem {
+            kind: "preview".into(),
+            title: "Live UI preview & visual checks not verified yet".into(),
+            detail: Some("Launch Live Preview to inspect desktop and mobile views before shipping.".into()),
+            action: Some("preview".into()),
+        });
+    }
+
+    let touched_manifest = base.files.iter().any(|f| {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        matches!(name, "package.json" | "Cargo.toml" | "pyproject.toml")
+    });
+    if touched_manifest {
+        live_pending.push(PendingItem {
+            kind: "ship".into(),
+            title: "Package manifest modified — publish dry-run available".into(),
+            detail: Some("Open Ship / Server to inspect publish readiness or run --dry-run.".into()),
+            action: Some("ship".into()),
+        });
+    }
+
     // Preserve model-reported follow-up items while avoiding duplicate titles.
     let mut seen_titles: BTreeSet<String> = live_pending.iter().map(|i| i.title.clone()).collect();
     for item in base.pending.drain(..) {

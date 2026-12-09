@@ -74,6 +74,10 @@ impl DevTools {
         *self.root.write().unwrap() = root;
     }
 
+    pub fn lsp_manager(&self) -> Arc<LspManager> {
+        Arc::clone(&self.lsp)
+    }
+
     fn active_root(&self) -> PathBuf {
         self.root.read().unwrap().clone()
     }

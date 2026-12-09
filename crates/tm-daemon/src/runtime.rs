@@ -1511,6 +1511,8 @@ pub struct Browsed {
     /// What the free UI checks found on each page (see `audit.rs`).
     pub audits: BTreeMap<PageId, crate::audit::Audit>,
     pub screenshots: Vec<(PageId, Vec<u8>)>,
+    /// Multi-viewport / visual-diff captures (`<page>--mobile`, etc.).
+    pub extra_screenshots: Vec<(String, Vec<u8>)>,
     /// What could not be checked, and why.
     pub notes: Vec<String>,
 }
@@ -1928,6 +1930,13 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         for domain in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
             browser.call(domain, json!({}), Some(&session)).await?;
         }
+        let _ = browser
+            .call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }),
+                Some(&session),
+            )
+            .await;
         browser.events.clear();
         browser.call("Page.navigate", json!({ "url": url }), Some(&session)).await?;
         let mine = session.clone();
@@ -1976,6 +1985,26 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
                 Ok(Err(err)) => browsed.notes.push(format!("the UI checks of {path} did not finish: {err:#}")),
                 Err(_) => browsed.notes.push(format!("the UI checks of {path} took longer than {} seconds", AUDIT_TIMEOUT.as_secs())),
             }
+            // Capture mobile viewport (`390x844`) for responsive visual verification.
+            if browser
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": true }),
+                    Some(&session),
+                )
+                .await
+                .is_ok()
+            {
+                browser.wait_for(Duration::from_millis(120), |_| false).await;
+                if let Ok(mshot) = browser.call("Page.captureScreenshot", json!({ "format": "png" }), Some(&session)).await
+                    && let Some(data) = mshot["data"].as_str()
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                {
+                    let key = screen_variant_key(page, "mobile");
+                    browsed.extra_screenshots.push((key, bytes));
+                }
+                let _ = browser.call("Emulation.clearDeviceMetricsOverride", json!({}), Some(&session)).await;
+            }
         }
         if !found.is_empty() {
             let text = found.iter().map(|p| format!("In the browser at {path}: {p}")).collect::<Vec<_>>().join("\n");
@@ -1988,6 +2017,88 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         let _ = browser.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
     }
     Ok(Some(browsed))
+}
+
+/// Format a valid screen key variant (`<page>--<suffix>`) within the 64-char `valid_key` budget.
+pub fn screen_variant_key(page: &str, suffix: &str) -> String {
+    let tail = format!("--{suffix}");
+    let max_head = 64usize.saturating_sub(tail.len());
+    let head: String = page.chars().take(max_head).collect();
+    format!("{head}{tail}")
+}
+
+/// Compute a perceptual pixel diff percentage and highlighted magenta diff PNG using headless
+/// Chrome Canvas when Chrome is available. Returns `None` smoothly when Chrome is absent or fails.
+pub async fn compute_visual_diff(before_png: &[u8], after_png: &[u8]) -> Option<(f64, Vec<u8>)> {
+    if before_png.is_empty() || after_png.is_empty() || before_png == after_png {
+        return None;
+    }
+    let chrome = chrome()?;
+    let mut browser = tokio::time::timeout(Duration::from_secs(6), Browser::launch(&chrome))
+        .await
+        .ok()?
+        .ok()?;
+    let target = browser.call("Target.createTarget", json!({ "url": "about:blank" }), None).await.ok()?;
+    let target_id = target["targetId"].as_str()?.to_string();
+    let attached = browser
+        .call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None)
+        .await
+        .ok()?;
+    let session = attached["sessionId"].as_str()?.to_string();
+    browser.call("Runtime.enable", json!({}), Some(&session)).await.ok()?;
+
+    let b_before = base64::engine::general_purpose::STANDARD.encode(before_png);
+    let b_after = base64::engine::general_purpose::STANDARD.encode(after_png);
+    let expr = format!(
+        r#"(async () => {{
+          const load = (b64) => new Promise((resolve, reject) => {{
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = "data:image/png;base64," + b64;
+          }});
+          const [a, b] = await Promise.all([load("{b_before}"), load("{b_after}")]);
+          const w = Math.min(Math.max(a.width, b.width), 1600);
+          const h = Math.min(Math.max(a.height, b.height), 1600);
+          const cA = document.createElement("canvas");
+          const cB = document.createElement("canvas");
+          const cD = document.createElement("canvas");
+          cA.width = cB.width = cD.width = w;
+          cA.height = cB.height = cD.height = h;
+          const xA = cA.getContext("2d"), xB = cB.getContext("2d"), xD = cD.getContext("2d");
+          xA.drawImage(a, 0, 0); xB.drawImage(b, 0, 0);
+          const dA = xA.getImageData(0, 0, w, h).data;
+          const dB = xB.getImageData(0, 0, w, h).data;
+          const out = xD.createImageData(w, h);
+          let diffPixels = 0;
+          for (let i = 0; i < dB.length; i += 4) {{
+            const delta = Math.abs(dA[i] - dB[i]) + Math.abs(dA[i+1] - dB[i+1]) + Math.abs(dA[i+2] - dB[i+2]);
+            if (delta > 36) {{
+              diffPixels++;
+              out.data[i] = 244; out.data[i+1] = 63; out.data[i+2] = 94; out.data[i+3] = 255;
+            }} else {{
+              out.data[i] = dB[i] * 0.35; out.data[i+1] = dB[i+1] * 0.35; out.data[i+2] = dB[i+2] * 0.35; out.data[i+3] = 255;
+            }}
+          }}
+          xD.putImageData(out, 0, 0);
+          const pct = Number(((diffPixels / Math.max(1, w * h)) * 100).toFixed(2));
+          const png = cD.toDataURL("image/png").split(",")[1] || "";
+          return {{ pct, png }};
+        }})()"#
+    );
+    let eval = tokio::time::timeout(
+        Duration::from_secs(6),
+        browser.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }), Some(&session)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = browser.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
+    let val = &eval["result"]["value"];
+    let pct = val["pct"].as_f64()?;
+    let png_b64 = val["png"].as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(png_b64).ok()?;
+    Some((pct, bytes))
 }
 
 #[cfg(test)]

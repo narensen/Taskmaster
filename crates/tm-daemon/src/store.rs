@@ -295,6 +295,9 @@ pub struct Meta {
     /// ladder (see `Run::focused`).
     #[serde(default)]
     pub focused: bool,
+    /// Explicit per-run Computer Access toggle when overriding project settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<bool>,
 }
 
 /// One go at building or repairing a page, kept so the next attempt knows what was tried.
@@ -794,7 +797,7 @@ pub(crate) mod tests {
         assert!(records.inflight("r1").unwrap().is_none());
         records.save_events("r1", &[Event::PlanApproved, Event::Cancelled]).unwrap();
         records.save_inflight("r1", &[Command::RunVerify]).unwrap();
-        records.save_meta("r1", &Meta { parallel: 3, branch: None, base: None, template: None, focused: false }).unwrap();
+        records.save_meta("r1", &Meta { parallel: 3, branch: None, base: None, template: None, focused: false, computer_use: None }).unwrap();
         records.mark_merged("r1", "home", "abc").unwrap();
         assert_eq!(records.events("r1").unwrap(), vec![Event::PlanApproved, Event::Cancelled]);
         assert_eq!(records.inflight("r1").unwrap(), Some(vec![Command::RunVerify]));

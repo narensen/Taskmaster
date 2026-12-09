@@ -803,7 +803,7 @@ impl AgentTools {
                 },
             );
             DictionaryAccess {
-                name: "taskmaster".into(),
+                name: "dictionary".into(),
                 url: url.clone(),
                 bearer_token: tok,
             }
@@ -869,14 +869,33 @@ impl AgentTools {
         } else {
             String::new()
         };
+        let cid = harness.id();
+        let flow_tool = tm_harness::mcp_tool_name(cid, "dictionary", "flow_query");
+        let tabs_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_tabs");
+        let dom_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_dom");
+        let fill_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_fill");
+        let click_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_cdp_click");
+        let batch_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_batch");
+        let eval_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_eval");
+        let extract_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_extract");
+        let screen_tool = tm_harness::mcp_tool_name(cid, "dictionary", "computer_screen");
+        let act_tool = tm_harness::mcp_tool_name(cid, "dictionary", "computer_act");
+        let ask_tool = tm_harness::mcp_tool_name(cid, "dictionary", "ask_user");
+        let secret_tool = tm_harness::mcp_tool_name(cid, "dictionary", "request_secret");
         let role_instructions = if wants_computer {
             if writable {
-                "Focus strictly on the assigned task below using workspace tools, `.flow` (`flow_query`), LSP/dev tools, Virtual Chrome CDP (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_cdp_click`, `browser_batch`, `browser_eval`, `browser_extract`), and desktop automation (`computer_screen`, `computer_act` with normalized 0–1000 coords). Call `ask_user` or `request_secret` if login, 2FA, CAPTCHA, or billing confirmation is needed, and never echo raw secrets in your report."
+                format!(
+                    "Focus strictly on the assigned task below using workspace tools, `.flow` (`{flow_tool}`), LSP/dev tools, Virtual Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `{batch_tool}`, `{eval_tool}`, `{extract_tool}`), and desktop automation (`{screen_tool}`, `{act_tool}` with normalized 0–1000 coords). Call `{ask_tool}` or `{secret_tool}` if login, 2FA, CAPTCHA, or billing confirmation is needed, and never echo raw secrets in your report."
+                )
             } else {
-                "Focus strictly on accomplishing this setup/verification task using Virtual Chrome CDP (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_cdp_click`, `browser_batch`, `browser_eval`, `browser_extract`) for web dashboards/OAuth portals and desktop automation (`computer_screen`, `computer_act` with normalized 0–1000 coords) for local desktop apps. Call `ask_user` or `request_secret` whenever login, 2FA, CAPTCHA, or billing confirmation is needed. Return a concise, factual report of actions verified and non-secret outputs (never echo raw secrets)."
+                format!(
+                    "Focus strictly on accomplishing this setup/verification task using Virtual Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `{batch_tool}`, `{eval_tool}`, `{extract_tool}`) for web dashboards/OAuth portals and desktop automation (`{screen_tool}`, `{act_tool}` with normalized 0–1000 coords) for local desktop apps. Call `{ask_tool}` or `{secret_tool}` whenever login, 2FA, CAPTCHA, or billing confirmation is needed. Return a concise, factual report of actions verified and non-secret outputs (never echo raw secrets)."
+                )
             }
         } else {
-            "Focus strictly on the assigned task below using `.flow` (`flow_query`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names."
+            format!(
+                "Focus strictly on the assigned task below using `.flow` (`{flow_tool}`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names."
+            )
         };
         let brief = format!(
             "[Subagent {child_id} | role: {display_title} ({kind_label}) | depth: {}/{}]\n\
@@ -911,6 +930,10 @@ impl AgentTools {
             "mcp__dictionary__".into(),
             "mcp_dictionary_".into(),
             "dictionary_".into(),
+            "taskmaster__".into(),
+            "mcp__taskmaster__".into(),
+            "mcp_taskmaster_".into(),
+            "taskmaster_".into(),
         ];
         let mut wgate = WorktreeGate::new(&cwd, dict_prefixes).with_public_https_fetch();
         if !writable {
@@ -2924,6 +2947,13 @@ mod tests {
                 events: mpsc::Sender<HarnessEvent>,
             ) -> anyhow::Result<tm_harness::RunSummary> {
                 *self.seen_framed.lock().unwrap() = Some(task.framed_brief());
+                if let Some(d) = task.dictionary.as_ref() {
+                    assert_eq!(
+                        d.name.as_str(),
+                        "dictionary",
+                        "delegated child must mount Taskmaster MCP under `dictionary` so prefixes match WorktreeGate"
+                    );
+                }
                 let decision = gate
                     .decide_async(&tm_harness::PermissionRequest {
                         tool: "mcp_dictionary_browser_cdp_click".into(),

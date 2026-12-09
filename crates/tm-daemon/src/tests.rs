@@ -11504,6 +11504,7 @@ async fn flow_audit_commit_paths_flag_repair_and_race_merge() {
                 base: Some(base_sha),
                 template: None,
                 focused: false,
+                computer_use: None,
             },
         )
         .unwrap();
@@ -16707,6 +16708,7 @@ async fn t3_inspired_etag_thought_preview_pressure_and_mcp_gateway_round_trip() 
                 base: Some(head_sha),
                 template: None,
                 focused: false,
+                computer_use: None,
             },
         )
         .unwrap();

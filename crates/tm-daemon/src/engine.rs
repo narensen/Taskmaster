@@ -849,8 +849,11 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     // Local computer use (`computer_screen`, `computer_act`) + Virtual Chrome CDP DOM bridge
     // (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_eval`) so coding
     // runs can set up local services, dashboards, or desktop dependencies while coding.
-    let computer_enabled =
-        config.computer_use.unwrap_or(loaded_settings.computer_use) || crate::computer_use::computer_use_env_enabled();
+    let computer_enabled = meta
+        .computer_use
+        .or(config.computer_use)
+        .unwrap_or(loaded_settings.computer_use)
+        || crate::computer_use::computer_use_env_enabled();
     agent_tools.set_computer_use(computer_enabled);
     let computer_tools = crate::computer_use::ComputerTools::new(computer_enabled, live.clone());
     let browser_cdp_tools = crate::browser_cdp::BrowserCdpTools::for_coding_run(computer_enabled);
@@ -1740,7 +1743,7 @@ impl Driver {
         let fresh = self.fresh_project(prompt)?;
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
         let no_tools_plan =
-            self.small || (fresh && !self.web_access.planner_can_research() && !self.computer_use_enabled);
+            !self.computer_use_enabled && (self.small || (fresh && !self.web_access.planner_can_research()));
         brief.push_str(
             "\n\nResponse format: write a concise explanation in normal markdown prose so the user can follow your architecture and decisions, \
              then emit the structured plan inside `<tm_plan>...</tm_plan>` tags — containing either one valid JSON plan object (without code fences) \
@@ -1764,7 +1767,7 @@ impl Driver {
             // reading (`read_file`/`ls`/`grep`/`readMany`) so the planner plans directly from
             // the graph summary instead of burning turns reading source files.
             request.no_file_reads = true;
-        } else if !fresh {
+        } else if !fresh || self.computer_use_enabled {
             self.offer_code_readonly("master", &cwd, &mut request);
         }
         // Antigravity planners stay at the configured model (typically `-high`) so planning
@@ -2325,7 +2328,7 @@ impl Driver {
     /// Small prompts on an empty project take the light planning pass. Stored Dictionary
     /// entries go into its brief in full, so they do not force the slow, tool-driven pass.
     fn small_pass(&self, prompt: &str) -> bool {
-        crate::small::is_small_prompt(prompt, self.existing_files())
+        !self.computer_use_enabled && crate::small::is_small_prompt(prompt, self.existing_files())
     }
 
     /// Single-package CLI/library prompts that fit in one parallel phase skip phased sketching
@@ -2379,10 +2382,23 @@ impl Driver {
         }
         brief.push_str(&self.skills_offer(prompt));
         if self.computer_use_enabled {
-            brief.push_str(
-                "\nComputer & Virtual Browser access is enabled for this run (`computer_screen`, `computer_act`, Virtual Chrome CDP `browser_tabs`/`browser_dom`/`browser_fill`/`browser_cdp_click`/`browser_batch`/`browser_eval`/`browser_extract`). \
-                 If planning or implementation requires external dashboard/service setup, OAuth/API key provisioning, installing/configuring desktop apps, or interactive browser verification, you can delegate immediately to a specialist Computer Operator subagent (`delegate_task(type=\"computer\", role=\"Computer Setup Operator\", task=...)` or in `run_code` `computerAgent(task)`) or assign setup steps to coding workers (prefer CLI/shell when faster, and call `ask_user` / `request_secret` whenever login, 2FA, CAPTCHA, or billing confirmation are needed).\n",
-            );
+            let mid = self.harnesses.master.id();
+            let screen_tool = tm_harness::mcp_tool_name(mid, "dictionary", "computer_screen");
+            let act_tool = tm_harness::mcp_tool_name(mid, "dictionary", "computer_act");
+            let tabs_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_tabs");
+            let dom_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_dom");
+            let fill_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_fill");
+            let click_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_cdp_click");
+            let batch_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_batch");
+            let eval_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_eval");
+            let extract_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_extract");
+            let del_tool = tm_harness::mcp_tool_name(mid, "dictionary", "delegate_task");
+            let ask_tool = tm_harness::mcp_tool_name(mid, "dictionary", "ask_user");
+            let secret_tool = tm_harness::mcp_tool_name(mid, "dictionary", "request_secret");
+            brief.push_str(&format!(
+                "\nComputer & Virtual Browser access is enabled for this run (`{screen_tool}`, `{act_tool}`, Virtual Chrome CDP `{tabs_tool}`/`{dom_tool}`/`{fill_tool}`/`{click_tool}`/`{batch_tool}`/`{eval_tool}`/`{extract_tool}`). \
+                 If planning or implementation requires external dashboard/service setup, OAuth/API key provisioning, installing/configuring desktop apps, or interactive browser verification, you can delegate immediately to a specialist Computer Operator subagent (`{del_tool}({{type:\"computer\", role:\"Computer Setup Operator\", task:...}})` or in `run_code` `computerAgent(task)`) or assign setup steps to coding workers (prefer CLI/shell when faster, and call `{ask_tool}` / `{secret_tool}` whenever login, 2FA, CAPTCHA, or billing confirmation are needed).\n",
+            ));
         }
         Ok(brief)
     }
@@ -2511,22 +2527,33 @@ impl Driver {
             }
             return Ok(brief);
         }
-        let look = if self.fresh_project(prompt)? {
+        let look: String = if self.fresh_project(prompt)? {
             if self.web_access.planner_can_research() {
                 "The project is empty and every Dictionary entry already stored is listed below. \
                  For standard-library or self-contained tasks, call no tools and plan from this brief alone; \
                  only use web search or `web_fetch` when the request requires unfamiliar third-party APIs or versions."
+                    .into()
+            } else if self.computer_use_enabled {
+                "The project is empty and every Dictionary entry already stored is listed below. \
+                 Use Computer / Browser / `delegate_task` tools below only when external dashboard, OAuth, API key, or environment setup is needed before planning; otherwise plan directly from this brief."
+                    .into()
             } else {
                 "The project is empty and every Dictionary entry already stored is listed below, so you need no tools: \
                  do not call any, and plan from this brief alone."
+                    .into()
             }
         } else if has_flow_summary {
-            "The `.flow` repository summary and touched-symbol map above already cover the existing codebase and target symbols. \
-             Plan directly from it without reading repo files (`read_file`, `ls`, `grep`, and `readMany` are disabled for planning); \
-             before locking the plan, deliberate thoroughly and verify any uncertain implementation, caller, or edge case via `flow_query` (`source`, `neighbors`, `impact`, `find`) or parallel read-only `delegate_tasks`. \
-             Search the Dictionary before inventing a key."
+            let mid = self.harnesses.master.id();
+            let flow_tool = tm_harness::mcp_tool_name(mid, "dictionary", "flow_query");
+            let dels_tool = tm_harness::mcp_tool_name(mid, "dictionary", "delegate_tasks");
+            format!(
+                "The `.flow` repository summary and touched-symbol map above already cover the existing codebase and target symbols. \
+                 Plan directly from it without reading repo files (`read_file`, `ls`, `grep`, and `readMany` are disabled for planning); \
+                 before locking the plan, deliberate thoroughly and verify any uncertain implementation, caller, or edge case via `{flow_tool}` (`source`, `neighbors`, `impact`, `find`) or parallel read-only `{dels_tool}`. \
+                 Search the Dictionary before inventing a key."
+            )
         } else {
-            "Search the Dictionary before inventing a key."
+            "Search the Dictionary before inventing a key.".into()
         };
         let pool = crate::small::worker_pool_rule(self.parallel, Some(&worker));
         let mut brief = format!(
@@ -7274,8 +7301,13 @@ impl Driver {
             let dom_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_dom");
             let fill_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_fill");
             let click_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_cdp_click");
+            let batch_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_batch");
+            let eval_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_eval");
+            let del_tool = tm_harness::mcp_tool_name(wid, "dictionary", "delegate_task");
+            let ask_tool = tm_harness::mcp_tool_name(wid, "dictionary", "ask_user");
+            let secret_tool = tm_harness::mcp_tool_name(wid, "dictionary", "request_secret");
             out.push_str(&format!(
-                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `browser_batch`, `browser_eval`), and `run_code` helpers `computer(op, args)` / `computerAgent(task)` (or `delegate_task(type=\"computer\")` / `subagent({{type:\"computer\",role:\"Computer Setup Operator\",task}})`) are available to configure local services, dashboards, OAuth/API keys, or desktop apps while coding. Prefer shell/CLI first; delegate UI/dashboard setup to a `type=\"computer\"` subagent so coding stays focused; call `ask_user` or `request_secret` for login, 2FA, or billing."
+                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `{batch_tool}`, `{eval_tool}`), and `run_code` helpers `computer(op, args)` / `computerAgent(task)` (or `{del_tool}({{type:\"computer\",role:\"Computer Setup Operator\",task}})` / `subagent({{type:\"computer\",role:\"Computer Setup Operator\",task}})`) are available to configure local services, dashboards, OAuth/API keys, or desktop apps while coding. Prefer shell/CLI first; delegate UI/dashboard setup to a `type=\"computer\"` subagent so coding stays focused; call `{ask_tool}` or `{secret_tool}` for login, 2FA, or billing."
             ));
         }
         out.push('\n');
@@ -11225,9 +11257,13 @@ fn has_web_project_files(tree: &Path) -> bool {
 
 fn load_meta(records: &Records, project: &Path, config: &Config, resuming: bool, focused: bool) -> anyhow::Result<Meta> {
     let requested = config.parallel.max(1);
-    if let Some(meta) = records.meta(&config.run_id)? {
+    if let Some(mut meta) = records.meta(&config.run_id)? {
         if resuming && meta.parallel.max(1) != requested {
             eprintln!("taskmaster: resuming with parallel {} from the run record", meta.parallel.max(1));
+        }
+        if config.computer_use.is_some() && meta.computer_use != config.computer_use {
+            meta.computer_use = config.computer_use;
+            let _ = records.save_meta(&config.run_id, &meta);
         }
         return Ok(meta);
     }
@@ -11250,6 +11286,7 @@ fn load_meta(records: &Records, project: &Path, config: &Config, resuming: bool,
         base: resolved_base,
         template: config.template.clone(),
         focused,
+        computer_use: config.computer_use,
     };
     if focused {
         eprintln!("taskmaster: worker, mid and master are one model, so a failing unit gets focused repairs instead of an escalation ladder");

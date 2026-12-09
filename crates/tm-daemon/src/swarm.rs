@@ -324,7 +324,7 @@ impl SwarmTools {
                 },
             );
             DictionaryAccess {
-                name: "taskmaster".into(),
+                name: "dictionary".into(),
                 url: url.clone(),
                 bearer_token: tok,
             }
@@ -708,7 +708,7 @@ impl SwarmTools {
                         },
                     );
                     DictionaryAccess {
-                        name: "taskmaster".into(),
+                        name: "dictionary".into(),
                         url: url.clone(),
                         bearer_token: tok,
                     }
@@ -724,7 +724,13 @@ impl SwarmTools {
                 output_schema: None,
                 user_mcp_servers: Vec::new(),
             };
-            let gate: Arc<dyn PermissionGate> = Arc::new(WorktreeGate::new(&root, Vec::new()).read_only());
+            let wf_prefixes = vec![
+                "dictionary__".into(),
+                "mcp__dictionary__".into(),
+                "mcp_dictionary_".into(),
+                "dictionary_".into(),
+            ];
+            let gate: Arc<dyn PermissionGate> = Arc::new(WorktreeGate::new(&root, wf_prefixes).read_only());
             let (tx, mut rx) = mpsc::channel::<HarnessEvent>(64);
             let collector = tokio::spawn(async move {
                 let mut text = String::new();

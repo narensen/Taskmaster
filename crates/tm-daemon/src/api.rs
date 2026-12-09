@@ -2479,11 +2479,12 @@ pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
     view["race"] = json!(request.race);
     view["roles"] = json!(request.roles);
     view["models"] = json!(request.models);
+    let meta_computer = app.records().meta(&id).ok().flatten().and_then(|m| m.computer_use);
     let saved_computer = crate::settings::Settings::load(&app.project())
         .map(|s| s.computer_use)
         .unwrap_or(false);
     view["computer_use"] = json!(
-        request.computer_use.unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
+        request.computer_use.or(meta_computer).unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
     );
     let status = app.records().status(&id).ok().flatten().unwrap_or(Value::Null);
     let base_report = app

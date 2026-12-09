@@ -35,6 +35,43 @@ const MAX_SESSIONS: usize = 30;
 const MAX_ACTIVITY_PER_AGENT: usize = 40;
 const MAX_STEPS_PER_SESSION: usize = 80;
 const MAX_SPECIALISTS_PER_SESSION: usize = 4;
+/// A steer not picked up by the worker's next Taskmaster tool call within this long falls
+/// back to redirecting the run as a chained turn.
+const STEER_FALLBACK_SECS: u64 = 45;
+const ASK_MODEL_TIMEOUT_SECS: u64 = 30;
+
+/// What happened to a steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerOutcome {
+    /// Queued for the running worker's next tool result.
+    Queued,
+    /// The job was waiting on the human; the steer was the reply and it resumed.
+    Resumed,
+    /// Nothing to steer (unknown, finished, or empty).
+    Rejected,
+}
+
+fn job_view<'a>(s: &'a ComputerSession, now: u64, screen_info: Option<&'a str>) -> crate::bot_jobs::JobView<'a> {
+    let end = if s.status == "running" || s.status == "needs_human" {
+        now
+    } else {
+        s.steps.last().map(|st| st.ts).unwrap_or(now).max(s.created_at)
+    };
+    crate::bot_jobs::JobView {
+        status: s.status.as_str(),
+        elapsed_secs: end.saturating_sub(s.created_at),
+        action_count: s.steps.len(),
+        handoff_reason: s.handoff.as_ref().map(|h| h.reason.as_str()),
+        error: s.error.as_deref(),
+        last_step: s.steps.last().map(|st| (normalize_tool_name(&st.tool), st.summary.as_str())),
+        screen_info,
+    }
+}
+
+fn compute_status_line(s: &ComputerSession) -> String {
+    crate::bot_jobs::status_line(&job_view(s, unix_now(), None))
+}
 
 fn computer_settings_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -413,6 +450,9 @@ pub struct ComputerSession {
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Background-job state: milestones, mid-run questions, and steers.
+    #[serde(default)]
+    pub job: crate::bot_jobs::JobState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -432,6 +472,9 @@ pub struct ComputerSessionSummary {
     pub step_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub status_line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_milestone: Option<String>,
 }
 
 struct SteerLaunchCtx {
@@ -448,6 +491,8 @@ pub struct ComputerTeamManager {
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
     steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
+    /// Steers waiting to ride along with the worker's next Taskmaster tool result.
+    steer_inbox: Mutex<HashMap<String, Vec<String>>>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
 }
 
@@ -484,6 +529,7 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
+            steer_inbox: Mutex::new(HashMap::new()),
             stream_tx,
         }
     }
@@ -498,6 +544,7 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
+            steer_inbox: Mutex::new(HashMap::new()),
             stream_tx,
         }
     }
@@ -661,6 +708,8 @@ impl ComputerTeamManager {
                     agent_count: s.agents.len(),
                     step_count: s.steps.len(),
                     error: s.error.clone(),
+                    status_line: compute_status_line(s),
+                    latest_milestone: s.job.latest_milestone().map(|m| m.text.clone()),
                 })
             })
             .collect()
@@ -672,6 +721,7 @@ impl ComputerTeamManager {
 
     pub fn get(&self, id: &str) -> Option<ComputerSession> {
         let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
+        s.job.status_line = compute_status_line(&s);
         if let Some((b64, info)) = crate::computer_use::last_capture() {
             let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
             s.latest_screen = Some(ScreenSnapshot {
@@ -732,6 +782,15 @@ impl ComputerTeamManager {
                                 agent.report = "Cancelled by user.".into();
                             }
                         }
+                    }
+                    let ts = unix_now();
+                    let got_to = session.job.latest_milestone().map(|m| m.text.clone());
+                    session.job.push_milestone(ts, "Stopped", "stopped");
+                    if session.final_reply.trim().is_empty() {
+                        session.final_reply = match got_to {
+                            Some(m) => format!("Stopped. Got as far as: {m}."),
+                            None => "Stopped before the first checkpoint.".into(),
+                        };
                     }
                     cancelled_snapshot = Some(session.clone());
                 }
@@ -795,6 +854,9 @@ impl ComputerTeamManager {
     /// Resume a session paused for human intervention (login, credit card, CAPTCHA, etc.).
     pub fn resume_handoff(&self, id: &str, note: Option<String>) -> bool {
         let tx = self.handoffs.lock().unwrap().remove(id);
+        if tx.is_some() {
+            self.add_milestone(id, "Back to work after your reply", "progress");
+        }
         crate::desktop_overlay::set_state("running", "");
         crate::desktop_overlay::set_next_act("Resuming", "Continuing task…");
         self.update_session(id, |s| {
@@ -817,22 +879,118 @@ impl ComputerTeamManager {
     }
 
     /// Handle a steering prompt submitted from the live desktop overlay's bottom prompt bar.
-    /// If paused for human input, resumes that handoff directly; otherwise redirects the active
-    /// session into a seamless chained follow-up turn while keeping the overlay open.
+    /// Same path as the chat's Steer: a paused handoff resumes with it, a running worker gets
+    /// it with its next tool result (no restart).
     pub fn steer_from_overlay(self: &Arc<Self>, id: &str, raw_prompt: String) -> bool {
+        !matches!(self.steer(id, raw_prompt), SteerOutcome::Rejected)
+    }
+
+    /// Steer a job: inject an instruction into the running worker without stopping it.
+    ///
+    /// - Paused for the human: the steer is the human's reply, and the worker resumes.
+    /// - Running: the steer is queued and appended to the worker's next Taskmaster tool
+    ///   result. If the worker makes no Taskmaster tool call within [`STEER_FALLBACK_SECS`]
+    ///   (a harness busy in its own tools), the run is redirected as a chained turn instead.
+    pub fn steer(self: &Arc<Self>, id: &str, raw_prompt: String) -> SteerOutcome {
         let prompt = raw_prompt.trim().to_string();
         if prompt.is_empty() {
-            return false;
+            return SteerOutcome::Rejected;
         }
-        let is_handoff = self
+        let (status, secret_handoff) = self
             .sessions
             .lock()
             .unwrap()
             .get(id)
-            .is_some_and(|s| s.status == "needs_human");
-        if is_handoff {
-            return self.resume_handoff(id, Some(prompt));
+            .map(|s| (Some(s.status.clone()), s.handoff.as_ref().is_some_and(|h| h.category == "secret")))
+            .unwrap_or((None, false));
+        if secret_handoff {
+            // Secrets go through the handoff form, which stores them in the keychain.
+            return SteerOutcome::Rejected;
         }
+        match status.as_deref() {
+            Some("needs_human") => {
+                self.update_session(id, |s| {
+                    s.job.steers.push(crate::bot_jobs::SteerNote {
+                        ts: unix_now(),
+                        text: prompt.clone(),
+                        state: "resumed".into(),
+                    });
+                });
+                if self.resume_handoff(id, Some(prompt)) {
+                    SteerOutcome::Resumed
+                } else {
+                    SteerOutcome::Rejected
+                }
+            }
+            Some("running") => {
+                self.steer_inbox.lock().unwrap().entry(id.to_string()).or_default().push(prompt.clone());
+                self.update_session(id, |s| {
+                    s.job.steers.push(crate::bot_jobs::SteerNote {
+                        ts: unix_now(),
+                        text: prompt.clone(),
+                        state: "queued".into(),
+                    });
+                });
+                let clip: String = prompt.chars().take(60).collect();
+                self.add_milestone(id, &format!("Steered: {clip}"), "steer");
+                crate::desktop_overlay::set_next_act("Steer queued", &prompt);
+                self.persist_history();
+                let rt = self.steer_ctx.lock().unwrap().get(id).map(|c| c.rt.clone());
+                if let Some(rt) = rt {
+                    let mgr = Arc::clone(self);
+                    let sid = id.to_string();
+                    rt.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(STEER_FALLBACK_SECS)).await;
+                        mgr.redirect_if_steer_undelivered(&sid, &prompt);
+                    });
+                }
+                SteerOutcome::Queued
+            }
+            _ => SteerOutcome::Rejected,
+        }
+    }
+
+    /// Queued steers for `id`, marked delivered. Called after each Taskmaster tool call.
+    pub fn take_steers(&self, id: &str) -> Vec<String> {
+        let taken = self.steer_inbox.lock().unwrap().remove(id).unwrap_or_default();
+        if !taken.is_empty() {
+            self.update_session(id, |s| {
+                for note in s.job.steers.iter_mut().filter(|n| n.state == "queued") {
+                    note.state = "delivered".into();
+                }
+            });
+            let mut ev = ComputerStreamEvent::of(id, "steer_delivered");
+            ev.text = Some(taken.join(" | "));
+            self.emit_stream(ev);
+        }
+        taken
+    }
+
+    fn redirect_if_steer_undelivered(self: &Arc<Self>, id: &str, prompt: &str) {
+        let still_queued = {
+            let mut inbox = self.steer_inbox.lock().unwrap();
+            match inbox.get_mut(id) {
+                Some(list) if list.iter().any(|p| p == prompt) => {
+                    inbox.remove(id);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !still_queued {
+            return;
+        }
+        let running = self.sessions.lock().unwrap().get(id).is_some_and(|s| s.status == "running");
+        if !running {
+            return;
+        }
+        crate::log::note(&format!("computer {id}: steer not picked up in {STEER_FALLBACK_SECS}s; redirecting"));
+        self.restart_with_prompt(id, prompt.to_string());
+    }
+
+    /// Stop `id` and continue its chat with `prompt` as a chained turn (the old steer path,
+    /// kept as the fallback when a worker never calls a Taskmaster tool).
+    fn restart_with_prompt(self: &Arc<Self>, id: &str, prompt: String) -> bool {
         let session_meta = self.sessions.lock().unwrap().get(id).map(|s| {
             (
                 s.bot_id.clone(),
@@ -848,14 +1006,33 @@ impl ComputerTeamManager {
         let Some(ctx) = ctx else {
             return false;
         };
+        // Sessions store the adapter id (`antigravity`, `claude-code`, `grok-build`); the
+        // harness registry wants the provider id (`agy`, `claude`, `grok`).
+        let harness_key = crate::usage::canonical_provider(&harness_id);
+        if tm_harness::harness(&harness_key).is_err() {
+            crate::log::note(&format!("computer {id}: cannot redirect, unknown provider `{harness_id}`"));
+            self.steer_ctx.lock().unwrap().insert(id.to_string(), ctx);
+            return false;
+        }
         crate::desktop_overlay::set_state("running", "");
         crate::desktop_overlay::set_stream_text("");
         crate::desktop_overlay::set_next_act("Steering", &prompt);
         self.cancel_inner(id, false);
+        self.update_session(id, |s| {
+            s.final_reply = format!("Redirected: {prompt}");
+            if let Some(last) = s.job.milestones.last_mut()
+                && last.kind == "stopped"
+            {
+                last.text = "Redirected to a new turn".into();
+            }
+            for note in s.job.steers.iter_mut().filter(|n| n.state == "queued") {
+                note.state = "restarted".into();
+            }
+        });
         let _guard = ctx.rt.enter();
         match self.start_for_bot(
             prompt,
-            harness_id,
+            harness_key,
             model,
             Some(id.to_string()),
             Vec::new(),
@@ -885,11 +1062,89 @@ impl ComputerTeamManager {
                 true
             }
             Err(err) => {
-                crate::log::note(&format!("computer {id}: overlay steer failed: {err:#}"));
+                crate::log::note(&format!("computer {id}: steer redirect failed: {err:#}"));
                 crate::desktop_overlay::stop();
                 false
             }
         }
+    }
+
+    /// Record a checkpoint and push it to live viewers.
+    pub fn add_milestone(&self, session_id: &str, text: &str, kind: &str) {
+        let mut added = None;
+        self.update_session(session_id, |s| {
+            added = s.job.push_milestone(unix_now(), text, kind);
+        });
+        if let Some(m) = added {
+            let mut ev = ComputerStreamEvent::of(session_id, "milestone");
+            ev.summary = Some(m.text);
+            ev.seq = Some(m.seq);
+            ev.status = Some(m.kind);
+            self.emit_stream(ev);
+        }
+    }
+
+    /// Answer a mid-run question from live state. Never touches the worker: no abort, no
+    /// steer, no new turn. The question and answer are kept on the job as an aside.
+    pub fn ask_digest(&self, id: &str, question: &str) -> Option<crate::bot_jobs::Aside> {
+        let answer = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id)?;
+            let screen = crate::computer_use::last_capture().map(|(_, info)| info);
+            let view = job_view(s, unix_now(), screen.as_deref());
+            crate::bot_jobs::digest_answer(&view, &s.job)
+        };
+        Some(self.record_aside(id, question, answer, "digest"))
+    }
+
+    /// Like [`Self::ask_digest`], but a free-form question (not "progress?") gets a small,
+    /// tool-less model call over the same live facts. Falls back to the digest.
+    pub async fn ask(self: &Arc<Self>, id: &str, question: &str, allow_model: bool) -> Option<crate::bot_jobs::Aside> {
+        let (status, prompt, harness_id, model) = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id)?;
+            let screen = crate::computer_use::last_capture().map(|(_, info)| info);
+            let view = job_view(s, unix_now(), screen.as_deref());
+            let recent: Vec<String> = s.steps.iter().rev().take(10).rev().map(|st| st.summary.clone()).collect();
+            let prompt = crate::bot_jobs::ask_prompt(&s.task, question, &view, &s.job, &recent);
+            (s.status.clone(), prompt, s.harness.clone(), s.model.clone())
+        };
+        let live = status == "running" || status == "needs_human";
+        if !allow_model || !live || crate::bot_jobs::is_progress_question(question) {
+            return self.ask_digest(id, question);
+        }
+        let Ok(harness) = tm_harness::harness(&crate::usage::canonical_provider(&harness_id)) else {
+            return self.ask_digest(id, question);
+        };
+        let scratch = std::env::temp_dir().join(format!("tm-ask-{id}-{}", crate::secret::random_hex(3).unwrap_or_default()));
+        let _ = std::fs::create_dir_all(&scratch);
+        let call = crate::suggest::small_call(harness, model, &scratch, prompt, "bot-ask");
+        let reply = tokio::time::timeout(Duration::from_secs(ASK_MODEL_TIMEOUT_SECS), call).await;
+        let _ = std::fs::remove_dir_all(&scratch);
+        match reply {
+            Ok((Some(text), _)) if !text.trim().is_empty() => {
+                let clean: String = sanitize_final_reply(text.trim()).chars().take(800).collect();
+                Some(self.record_aside(id, question, clean, "model"))
+            }
+            _ => self.ask_digest(id, question),
+        }
+    }
+
+    fn record_aside(&self, id: &str, question: &str, answer: String, source: &str) -> crate::bot_jobs::Aside {
+        let aside = crate::bot_jobs::Aside {
+            ts: unix_now(),
+            question: question.trim().chars().take(500).collect(),
+            answer,
+            source: source.into(),
+        };
+        let stored = aside.clone();
+        self.update_session(id, |s| s.job.push_aside(stored));
+        let mut ev = ComputerStreamEvent::of(id, "aside");
+        ev.text = Some(aside.answer.clone());
+        ev.summary = Some(aside.question.clone());
+        self.emit_stream(ev);
+        self.persist_history();
+        aside
     }
 
     pub async fn wait_for_human(
@@ -922,6 +1177,7 @@ impl ComputerTeamManager {
                 a.activity.push(format!("Paused for human ({category}): {reason}"));
             }
         });
+        self.add_milestone(session_id, &format!("Waiting on you: {reason}"), "blocked");
         if let Some(ho) = emitted_handoff {
             let mut ev = ComputerStreamEvent::of(session_id, "handoff");
             ev.status = Some("needs_human".into());
@@ -1022,6 +1278,7 @@ impl ComputerTeamManager {
     }
 
     fn record_step(&self, session_id: &str, agent: &str, tool: &str, summary: String, ok: bool) {
+        let summary_for_milestone = summary.clone();
         let mut recorded_seq = 0usize;
         self.update_session(session_id, |s| {
             let seq = s.steps.len() + 1;
@@ -1045,6 +1302,9 @@ impl ComputerTeamManager {
         ev.seq = Some(recorded_seq);
         ev.ok = Some(ok);
         self.emit_stream(ev);
+        if let Some(text) = crate::bot_jobs::milestone_for_step(normalize_tool_name(tool), &summary_for_milestone) {
+            self.add_milestone(session_id, &text, "progress");
+        }
         self.persist_history();
     }
 
@@ -1297,6 +1557,7 @@ impl ComputerTeamManager {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             cost_usd: None,
+                job: Default::default(),
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -1661,7 +1922,11 @@ impl ComputerTeamManager {
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
         }
-        mcp.extend(Arc::new(crate::code::Extensions(extensions)));
+        mcp.extend(Arc::new(SteerAware {
+            inner: Arc::new(crate::code::Extensions(extensions)),
+            manager: Arc::clone(self),
+            session_id: session_id.to_string(),
+        }));
 
         let served = mcp.clone();
         let server_task = tokio::spawn(async move {
@@ -1909,6 +2174,9 @@ impl ComputerTeamManager {
              5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Pick smart defaults without asking trivial questions. Use crisp 1-sentence `['Yes', 'No']` confirmations only for genuine decisions or irreversible external actions."
                 .to_string()
         };
+        let job_rules = "\n\nBACKGROUND JOB RULES:\n- CHECKPOINTS: After each meaningful step call `report_milestone` with 2-6 words ('Logged in', 'Form filled', 'Found 4 PDFs'). Not for every click. The user reads these while you work.\n\
+             - HAND OFF, DON'T GUESS: At a sign-in page, an account chooser with more than one account, 2FA, a CAPTCHA or a payment step, call `request_human_intervention` once with category 'login' (or 'captcha'/'payment') and one clear ask, then wait. Never look through browser profile folders or cookies to work out which account to use.\n\
+             - STEERS: A tool result may end with `USER STEER`. Follow it from your next step without restarting the task.";
         let brief = format!(
             "{bot_header}\
              Available tools:\n\
@@ -1916,7 +2184,7 @@ impl ComputerTeamManager {
              Cross-harness & response rules:\n\
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
              2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) or raw coordinates in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
-             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{history_block}\n\n\
+             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{job_rules}{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -2000,7 +2268,11 @@ impl ComputerTeamManager {
                 if has_code_cap {
                     wgate = wgate.with_readable(&project_c);
                 }
-                let gate: Arc<dyn PermissionGate> = Arc::new(wgate);
+                let gate: Arc<dyn PermissionGate> = Arc::new(AskingGate::new(
+                    Arc::new(wgate),
+                    Arc::clone(&mgr_stream),
+                    sid_stream.clone(),
+                ));
                 let (tx, rx) = mpsc::channel::<HarnessEvent>(128);
                 let collector = spawn_agent_event_collector(
                     Arc::clone(&mgr_stream),
@@ -2200,6 +2472,17 @@ impl ComputerTeamManager {
         if let Some((ptask, pver, psteps)) = learned {
             crate::computer_logs::learn_playbook_from_session(&ptask, pver, &psteps);
         }
+        if let Some((status, err)) = self.sessions.lock().unwrap().get(session_id).map(|s| (s.status.clone(), s.error.clone())) {
+            match status.as_str() {
+                "done" => self.add_milestone(session_id, "Finished", "done"),
+                "failed" => {
+                    let short: String = err.unwrap_or_else(|| "Failed".into()).chars().take(80).collect();
+                    self.add_milestone(session_id, &format!("Failed: {short}"), "failed");
+                }
+                _ => {}
+            }
+        }
+        self.steer_inbox.lock().unwrap().remove(session_id);
         // Broadcast final completion status & clear stream_text cursor cleanly.
         if let Some(snap) = self.get(session_id) {
             let mut ev = ComputerStreamEvent::of(session_id, "done");
@@ -2467,6 +2750,111 @@ impl TeamTools {
     }
 }
 
+fn report_milestone_tool() -> Value {
+    json!({
+        "name": "report_milestone",
+        "description": "Record a short progress checkpoint the user sees on the job card and in progress answers (2-6 words, e.g. 'Logged in', 'Form filled', 'Found 4 PDFs', 'Blocked on 2FA'). Call it after each meaningful step, not for every click. Returns instantly.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string", "description": "The checkpoint, 2-6 words" }
+            }
+        }
+    })
+}
+
+/// Wraps a session's tool extensions so a queued steer rides along with the next tool
+/// result: the worker reads it mid-run, without a restart.
+struct SteerAware {
+    inner: Arc<dyn Extension>,
+    manager: Arc<ComputerTeamManager>,
+    session_id: String,
+}
+
+#[async_trait::async_trait]
+impl Extension for SteerAware {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        self.inner.tools(grant)
+    }
+
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        let mut out = self.inner.call(grant, name, args).await?;
+        if grant.page == "main" {
+            let steers = self.manager.take_steers(&self.session_id);
+            crate::bot_jobs::inject_steers(&mut out, &steers);
+        }
+        Some(out)
+    }
+}
+
+/// A gate that asks the user once instead of silently refusing a read, fetch or MCP call the
+/// sandbox doesn't cover. Antigravity ends its turn on the first refusal, so a quiet deny
+/// killed whole runs (`call_mcp_tool`, `read_file`, `web_fetch`). Edits and shell commands
+/// stay refused. One answer covers that tool for the rest of the session.
+struct AskingGate {
+    inner: Arc<dyn PermissionGate>,
+    manager: Arc<ComputerTeamManager>,
+    session_id: String,
+    decided: Mutex<HashMap<String, bool>>,
+}
+
+impl AskingGate {
+    fn new(inner: Arc<dyn PermissionGate>, manager: Arc<ComputerTeamManager>, session_id: String) -> Self {
+        Self { inner, manager, session_id, decided: Mutex::new(HashMap::new()) }
+    }
+
+    fn askable(request: &tm_harness::PermissionRequest) -> bool {
+        use tm_harness::ToolKind;
+        matches!(request.kind, ToolKind::Read | ToolKind::Fetch | ToolKind::Other | ToolKind::Dictionary)
+    }
+}
+
+#[async_trait::async_trait]
+impl PermissionGate for AskingGate {
+    fn decide(&self, request: &tm_harness::PermissionRequest) -> tm_harness::Decision {
+        self.inner.decide(request)
+    }
+
+    async fn decide_async(&self, request: &tm_harness::PermissionRequest) -> tm_harness::Decision {
+        use tm_harness::Decision;
+        let first = self.inner.decide_async(request).await;
+        if first == Decision::Allow || !Self::askable(request) {
+            return first;
+        }
+        let key = normalize_tool_name(&request.tool).to_string();
+        if let Some(&allowed) = self.decided.lock().unwrap().get(&key) {
+            return if allowed { Decision::Allow } else { Decision::Deny };
+        }
+        let target = request
+            .url
+            .clone()
+            .or_else(|| request.paths.first().map(|p| p.display().to_string()))
+            .map(|t| format!(" on `{t}`"))
+            .unwrap_or_default();
+        let decision = self
+            .manager
+            .wait_for_human(
+                &self.session_id,
+                "main",
+                HumanHandoffPrompt {
+                    agent_name: "Main Agent".into(),
+                    category: "confirmation".into(),
+                    reason: format!("Allow `{key}`{target}?"),
+                    instructions: format!(
+                        "The bot wants to use `{key}`{target}, which this sandbox doesn't allow by default. Allow lets it use `{key}` for the rest of this job."
+                    ),
+                    options: vec!["Allow".into(), "Deny".into()],
+                },
+            )
+            .await;
+        let note = decision.note.unwrap_or_default().trim().to_ascii_lowercase();
+        let allowed = decision.resume && !(note.starts_with("deny") || note == "no" || note.starts_with("stop"));
+        self.decided.lock().unwrap().insert(key, allowed);
+        if allowed { Decision::Allow } else { Decision::Deny }
+    }
+}
+
 fn request_human_intervention_tool() -> Value {
     json!({
         "name": "request_human_intervention",
@@ -2494,7 +2882,7 @@ fn request_human_intervention_tool() -> Value {
 #[async_trait::async_trait]
 impl Extension for TeamTools {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        let mut out = vec![request_human_intervention_tool()];
+        let mut out = vec![request_human_intervention_tool(), report_milestone_tool()];
         if grant.page != "main" {
             return out;
         }
@@ -2618,6 +3006,14 @@ impl Extension for TeamTools {
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
         let stripped = tm_dictionary::strip_dict_prefix(name);
+        if stripped == "report_milestone" {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return Some(mcp_err("`text` is required, e.g. 'Logged in' or 'Found 4 PDFs'"));
+            }
+            self.manager.add_milestone(&self.session_id, text, "progress");
+            return Some(mcp_ok(r#"{"recorded":true}"#));
+        }
         if stripped == "request_human_intervention" {
             let category = args.get("category").and_then(Value::as_str).unwrap_or("clarification").trim().to_string();
             let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Computer needs your input").trim().to_string();
@@ -4415,6 +4811,7 @@ impl ComputerTeamManager {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 cost_usd: None,
+                job: Default::default(),
             },
         );
     }
@@ -4962,6 +5359,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 cost_usd: None,
+                job: Default::default(),
             };
             sessions.insert("s1".into(), make("s1", "bot-alpha", "Draft email", "Email ready"));
             sessions.insert("s2".into(), make("s2", "bot-beta", "Join call", "Joined call"));
@@ -5013,6 +5411,7 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 cost_usd: None,
+                job: Default::default(),
             };
             sessions.insert("old".into(), make("old", "taskmaster-pa"));
             sessions.insert("writer".into(), make("writer", "writer"));
@@ -5068,5 +5467,157 @@ mod tests {
 
         let empty = build_peer_bots_prompt_block("taskmaster-pa", &[pa]);
         assert!(empty.is_empty());
+    }
+
+    fn running_job(mgr: &Arc<ComputerTeamManager>, id: &str) -> tokio::task::JoinHandle<()> {
+        mgr.insert_test_running_session(id);
+        mgr.order.lock().unwrap().insert(0, id.to_string());
+        // Stand-in for the worker: a task that only ends if someone aborts it.
+        let worker = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(3600)).await });
+        mgr.handles.lock().unwrap().insert(id.to_string(), worker.abort_handle());
+        worker
+    }
+
+    #[tokio::test]
+    async fn asking_progress_mid_run_answers_from_milestones_without_interrupting_the_worker() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-ask");
+        mgr.record_step("s-ask", "Main Agent", "taskmaster__computer_act", "open_url \"https://classroom.google.com\" [+screen]".into(), true);
+        mgr.record_step("s-ask", "Main Agent", "taskmaster__computer_act", "click (300, 500) [+screen]".into(), true);
+        mgr.add_milestone("s-ask", "Found the IPR Unit PPTs section", "progress");
+        let mut rx = mgr.subscribe_stream();
+
+        let aside = mgr.ask("s-ask", "progress?", true).await.expect("known session");
+        assert_eq!(aside.source, "digest", "progress questions never need a model call");
+        assert!(aside.answer.starts_with("Still working"), "{}", aside.answer);
+        assert!(aside.answer.contains("Latest checkpoint: Found the IPR Unit PPTs section."), "{}", aside.answer);
+        assert!(aside.answer.contains("Opened classroom.google.com"), "{}", aside.answer);
+        assert!(aside.answer.contains("clicking on the page"), "{}", aside.answer);
+
+        // A free-form question with the model disabled still answers from live state.
+        let other = mgr.ask("s-ask", "which account did you pick?", false).await.unwrap();
+        assert_eq!(other.source, "digest");
+
+        // The worker is untouched: still running, same handle, no new turn, nothing steered.
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished(), "asking must not abort the worker");
+        assert!(mgr.handles.lock().unwrap().contains_key("s-ask"));
+        let snap = mgr.get("s-ask").unwrap();
+        assert_eq!(snap.status, "running");
+        assert_eq!(snap.steps.len(), 2, "asking adds no worker steps");
+        assert_eq!(mgr.order.lock().unwrap().len(), 1, "asking never starts another turn");
+        assert!(mgr.steer_inbox.lock().unwrap().is_empty(), "asking never steers");
+        assert_eq!(snap.job.asides.len(), 2);
+        assert_eq!(snap.job.asides[0].question, "progress?");
+        assert!(snap.job.status_line.starts_with("Working for"), "{}", snap.job.status_line);
+        let (_, ev) = rx.try_recv().unwrap();
+        assert_eq!(ev.kind, "aside");
+
+        assert!(mgr.ask("missing", "progress?", true).await.is_none());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn steering_queues_for_the_next_tool_result_instead_of_restarting() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-steer");
+        assert_eq!(mgr.steer("s-steer", "  ".into()), SteerOutcome::Rejected);
+        assert_eq!(mgr.steer("s-steer", "use the second Google account".into()), SteerOutcome::Queued);
+        let snap = mgr.get("s-steer").unwrap();
+        assert_eq!(snap.status, "running", "steering keeps the run");
+        assert_eq!(snap.job.queued_steers().len(), 1);
+        assert_eq!(snap.job.latest_milestone().unwrap().kind, "steer");
+        assert!(!worker.is_finished());
+
+        // The steer rides along with the worker's next Taskmaster tool call.
+        struct Echo;
+        #[async_trait::async_trait]
+        impl Extension for Echo {
+            fn tools(&self, _: &Grant) -> Vec<Value> {
+                vec![json!({ "name": "computer_act" })]
+            }
+            async fn call(&self, _: &Grant, _: &str, _: &Value) -> Option<Value> {
+                Some(mcp_ok("clicked"))
+            }
+        }
+        let wrapped = SteerAware { inner: Arc::new(Echo), manager: Arc::clone(&mgr), session_id: "s-steer".into() };
+        let grant = Grant { run: "s-steer".into(), page: "main".into(), unit: String::new() };
+        let out = wrapped.call(&grant, "computer_act", &json!({})).await.unwrap();
+        let text = out.to_string();
+        assert!(text.contains("USER STEER") && text.contains("use the second Google account"), "{text}");
+        let again = wrapped.call(&grant, "computer_act", &json!({})).await.unwrap();
+        assert!(!again.to_string().contains("USER STEER"), "a steer is delivered once");
+        let snap = mgr.get("s-steer").unwrap();
+        assert_eq!(snap.job.steers[0].state, "delivered");
+        assert!(mgr.handles.lock().unwrap().contains_key("s-steer"));
+
+        assert_eq!(mgr.steer("missing", "x".into()), SteerOutcome::Rejected);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_never_forwards_text_into_a_secret_handoff() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-secret");
+        mgr.update_session("s-secret", |s| {
+            s.status = "needs_human".into();
+            s.handoff = Some(HumanHandoff {
+                id: "ho-1".into(),
+                agent_name: "Keychain Vault".into(),
+                category: "secret".into(),
+                reason: "API_KEY".into(),
+                instructions: String::new(),
+                options: Vec::new(),
+            });
+        });
+        assert_eq!(mgr.steer("s-secret", "hunter2".into()), SteerOutcome::Rejected);
+        assert!(mgr.get("s-secret").unwrap().job.steers.is_empty());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn steps_become_milestones_and_stop_leaves_one_final_message() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let _worker = running_job(&mgr, "s-ms");
+        let mut rx = mgr.subscribe_stream();
+        mgr.record_step("s-ms", "Main Agent", "mcp_taskmaster_computer_act", "open_url \"https://mail.google.com\" [+screen]".into(), true);
+        mgr.record_step("s-ms", "Main Agent", "mcp_taskmaster_computer_act", "click (1, 2)".into(), true);
+        mgr.record_step("s-ms", "Main Agent", "mcp_taskmaster_computer_act", "type \"private words\" +Enter".into(), true);
+        let snap = mgr.get("s-ms").unwrap();
+        let texts: Vec<&str> = snap.job.milestones.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["Opened mail.google.com"], "clicks and typing are not milestones");
+        let kinds: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).map(|(_, e)| e.kind).collect();
+        assert!(kinds.contains(&"milestone".to_string()), "{kinds:?}");
+
+        assert!(mgr.cancel("s-ms"));
+        let done = mgr.get("s-ms").unwrap();
+        assert_eq!(done.status, "cancelled");
+        assert_eq!(done.final_reply, "Stopped. Got as far as: Opened mail.google.com.");
+        assert_eq!(done.job.latest_milestone().unwrap().kind, "stopped");
+        assert_eq!(done.job.status_line, "Stopped");
+        let listed = mgr.list();
+        assert_eq!(listed[0].latest_milestone.as_deref(), Some("Stopped"));
+    }
+
+    #[tokio::test]
+    async fn asking_gate_only_asks_for_reads_and_fetches_and_remembers_the_answer() {
+        use tm_harness::{Decision, PermissionRequest, ToolKind};
+        struct DenyAll;
+        #[async_trait::async_trait]
+        impl PermissionGate for DenyAll {
+            fn decide(&self, _: &PermissionRequest) -> Decision {
+                Decision::Deny
+            }
+        }
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let gate = AskingGate::new(Arc::new(DenyAll), Arc::clone(&mgr), "s-gate".into());
+        let req = |tool: &str, kind| PermissionRequest { tool: tool.into(), kind, paths: Vec::new(), command: None, url: None };
+        assert_eq!(gate.decide_async(&req("bash", ToolKind::Execute)).await, Decision::Deny, "shell is never offered");
+        assert_eq!(gate.decide_async(&req("edit_file", ToolKind::Edit)).await, Decision::Deny, "edits are never offered");
+        gate.decided.lock().unwrap().insert("call_mcp_tool".into(), true);
+        assert_eq!(gate.decide_async(&req("call_mcp_tool", ToolKind::Other)).await, Decision::Allow);
+        gate.decided.lock().unwrap().insert("web_fetch".into(), false);
+        assert_eq!(gate.decide_async(&req("web_fetch", ToolKind::Fetch)).await, Decision::Deny);
+        assert!(mgr.get("s-gate").is_none(), "remembered answers never open a handoff");
     }
 }

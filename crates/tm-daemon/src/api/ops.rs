@@ -950,6 +950,56 @@ pub(crate) async fn cancel_computer_session(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct AskComputerSessionBody {
+    question: String,
+    /// `false` answers from live state only, with no model call.
+    #[serde(default = "default_true")]
+    allow_model: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Ask a running job a question. Answered by the chat side from the job's live state; the
+/// worker is never interrupted.
+pub(crate) async fn ask_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<AskComputerSessionBody>,
+) -> Reply {
+    let aside = app
+        .computer_team
+        .ask(&id, &body.question, body.allow_model)
+        .await
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
+    let session = app.computer_team.get(&id).map(|mut s| {
+        s.latest_screen = None;
+        s
+    });
+    ok(json!({ "aside": aside, "session": session }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SteerComputerSessionBody {
+    text: String,
+}
+
+/// Steer a running job: the instruction reaches the worker with its next tool result.
+pub(crate) async fn steer_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<SteerComputerSessionBody>,
+) -> Reply {
+    let outcome = app.computer_team.steer(&id, body.text);
+    if outcome == crate::computer_team::SteerOutcome::Rejected {
+        return Err(fail(StatusCode::CONFLICT, "This job isn't running, so there is nothing to steer."));
+    }
+    app.supabase.wake_sync();
+    ok(json!({ "outcome": outcome }))
+}
+
+#[derive(Deserialize)]
 pub(super) struct ComputerLogsQuery {
     #[serde(default)]
     limit: Option<usize>,

@@ -24,6 +24,7 @@ pub mod auth;
 mod browser;
 pub mod browser_cdp;
 pub mod audit;
+pub mod bot_jobs;
 pub mod bots;
 pub mod checkpoints;
 pub mod commons;

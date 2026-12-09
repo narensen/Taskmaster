@@ -808,6 +808,8 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/api/computer/sessions/{id}/resume", post(ops::resume_computer_session))
         .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))
+        .route("/api/computer/sessions/{id}/ask", post(ops::ask_computer_session))
+        .route("/api/computer/sessions/{id}/steer", post(ops::steer_computer_session))
         .route(
             "/api/computer/logs",
             get(ops::get_computer_logs).delete(ops::clear_computer_logs),

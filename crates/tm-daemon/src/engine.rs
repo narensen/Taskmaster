@@ -830,6 +830,12 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     );
     agent_tools.attach_dev_tools(dev_tools.clone());
     agent_tools.attach_status_tools(status_tools.clone());
+    if let Some(launcher) = &config.run_launcher {
+        agent_tools.attach_run_launcher(launcher.clone());
+    }
+    if let Some(invalidator) = &config.flags_invalidator {
+        agent_tools.attach_flags_invalidator(invalidator.clone());
+    }
     if let Some(code) = &code {
         code.attach_agent_tools(agent_tools.clone());
     }

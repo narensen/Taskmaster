@@ -313,6 +313,10 @@ impl Live {
         }
     }
 
+    pub(crate) fn store(&self) -> Arc<dyn Store> {
+        Arc::clone(&self.store)
+    }
+
     /// Record one daemon-served MCP tool reply in `agents.jsonl` and accumulate per-call stats.
     pub fn record_mcp_reply(&self, run: &str, agent: &Value, tool: &str, reply_bytes: usize, is_error: bool) {
         if let Some(call) = agent["call"].as_u64() {

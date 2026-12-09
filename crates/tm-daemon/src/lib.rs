@@ -506,7 +506,28 @@ pub struct Config {
     pub computer_use: Option<bool>,
     /// Run directly in the project working tree instead of opening an isolated git worktree branch.
     pub workspace_local: bool,
+    /// Optional daemon hook allowing `thread_launch` to create and start new top-level runs.
+    pub run_launcher: Option<RunLauncher>,
+    /// Optional cache invalidation callback called when `thread_organize` mutates run flags.
+    pub flags_invalidator: Option<RunFlagsInvalidator>,
 }
+
+/// Parameters accepted when an agent launches a new top-level run via `thread_launch`.
+#[derive(Debug, Clone, Default)]
+pub struct RunLaunchRequest {
+    pub id: Option<String>,
+    pub prompt: String,
+    pub mode: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub workspace: Option<String>,
+    pub base_ref: Option<String>,
+    pub yes: bool,
+}
+
+pub type RunLaunchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+pub type RunLauncher = Arc<dyn Fn(RunLaunchRequest) -> RunLaunchFuture + Send + Sync>;
+pub type RunFlagsInvalidator = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// How an active run should stop when cancelled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -595,6 +616,8 @@ impl Config {
             brownfield_scout_min_files: crate::scout::DEFAULT_MIN_FILES,
             computer_use: None,
             workspace_local: false,
+            run_launcher: None,
+            flags_invalidator: None,
         }
     }
 }

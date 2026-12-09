@@ -173,6 +173,7 @@ impl InteractionBroker {
 
 /// Daemon MCP extension exposing `ask_user`, `request_secret`, `render_ui_preview`, and recursive `delegate_task`.
 pub struct AgentTools {
+    project_root: PathBuf,
     root: RwLock<PathBuf>,
     live: Arc<Live>,
     default_harness: Arc<dyn Harness>,
@@ -182,6 +183,8 @@ pub struct AgentTools {
     mcp_ctx: RwLock<Option<(Arc<McpState>, String)>>,
     dev_tools: RwLock<Option<Arc<crate::dev_tools::DevTools>>>,
     status_tools: RwLock<Option<Arc<crate::code::StatusTools>>>,
+    run_launcher: RwLock<Option<crate::RunLauncher>>,
+    flags_invalidator: RwLock<Option<crate::RunFlagsInvalidator>>,
     computer_use_enabled: RwLock<bool>,
     max_depth: usize,
     delegate_seq: AtomicU64,
@@ -197,6 +200,7 @@ impl AgentTools {
         default_model: Option<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            project_root: project.clone(),
             root: RwLock::new(project),
             live,
             default_harness,
@@ -206,6 +210,8 @@ impl AgentTools {
             mcp_ctx: RwLock::new(None),
             dev_tools: RwLock::new(None),
             status_tools: RwLock::new(None),
+            run_launcher: RwLock::new(None),
+            flags_invalidator: RwLock::new(None),
             computer_use_enabled: RwLock::new(false),
             max_depth: 3,
             delegate_seq: AtomicU64::new(1),
@@ -224,6 +230,14 @@ impl AgentTools {
 
     pub fn attach_status_tools(&self, status: Arc<crate::code::StatusTools>) {
         *self.status_tools.write().unwrap() = Some(status);
+    }
+
+    pub fn attach_run_launcher(&self, launcher: crate::RunLauncher) {
+        *self.run_launcher.write().unwrap() = Some(launcher);
+    }
+
+    pub fn attach_flags_invalidator(&self, invalidator: crate::RunFlagsInvalidator) {
+        *self.flags_invalidator.write().unwrap() = Some(invalidator);
     }
 
     /// Enable or disable delegating specialist Computer Operator subagents (`type="computer"`
@@ -1341,6 +1355,326 @@ impl AgentTools {
         mcp_ok(&json!({ "ok": true, "branch": branch, "worktree": wt_path }).to_string())
     }
 
+    async fn handle_thread_launch(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`prompt` is required");
+        };
+        let id = args.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mode = args.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(m) = mode.as_deref()
+            && crate::RunMode::parse(m).is_none()
+        {
+            return mcp_err(&format!("invalid `mode` `{m}`: use `auto`, `agent`, or `code`"));
+        }
+        let workspace = args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ws) = workspace.as_deref()
+            && !matches!(ws, "worktree" | "local")
+        {
+            return mcp_err(&format!("invalid `workspace` `{ws}`: use `worktree` or `local`"));
+        }
+        let harness = args.get("harness").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let model = args.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let base_ref = args.get("base_ref").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(true);
+
+        let launcher = self.run_launcher.read().unwrap().as_ref().cloned();
+        let Some(launcher) = launcher else {
+            return mcp_err("`thread_launch` requires an active Taskmaster daemon HTTP runtime (`tm-daemon serve`)");
+        };
+        let req = crate::RunLaunchRequest {
+            id,
+            prompt: prompt.to_string(),
+            mode: mode.clone(),
+            harness,
+            model,
+            workspace: workspace.clone(),
+            base_ref,
+            yes,
+        };
+        match launcher(req).await {
+            Ok(run_id) => {
+                let url = format!("/runs/{run_id}");
+                self.live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "thread_launched",
+                    json!({
+                        "launched_run": run_id,
+                        "url": url,
+                        "mode": mode,
+                        "workspace": workspace,
+                    }),
+                );
+                mcp_ok(
+                    &json!({
+                        "ok": true,
+                        "run": run_id,
+                        "url": url,
+                        "link": format!("[run:{run_id}]({url})"),
+                    })
+                    .to_string(),
+                )
+            }
+            Err(err) => mcp_err(&format!("failed to launch thread: {err:#}")),
+        }
+    }
+
+    fn handle_thread_organize(&self, grant: &Grant, args: &Value) -> Value {
+        let target_run = args
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&grant.run);
+        let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`action` is required (settle|unsettle|archive|unarchive|pin|unpin|snooze|unsnooze|mark_unread|mark_read)");
+        };
+        let records = crate::store::Records::new(self.live.store());
+        let mut flags = records.flags(target_run).ok().flatten().unwrap_or_default();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match action {
+            "settle" => {
+                flags.settled = true;
+                flags.settled_by = Some("agent".to_string());
+                flags.settled_reason = reason;
+                flags.settled_at = Some(crate::time::rfc3339_now());
+            }
+            "unsettle" => {
+                flags.settled = false;
+                flags.settled_by = None;
+                flags.settled_reason = None;
+                flags.settled_at = None;
+            }
+            "archive" => flags.archived = true,
+            "unarchive" => flags.archived = false,
+            "pin" => flags.pinned = true,
+            "unpin" => flags.pinned = false,
+            "snooze" => {
+                let hours = args.get("snooze_hours").and_then(Value::as_u64).unwrap_or(24).clamp(1, 24 * 365);
+                flags.snoozed_until = Some(crate::time::rfc3339_after(Duration::from_secs(hours * 3600)));
+                flags.unread = false;
+            }
+            "unsnooze" => flags.snoozed_until = None,
+            "mark_unread" => flags.unread = true,
+            "mark_read" => flags.unread = false,
+            other => {
+                return mcp_err(&format!(
+                    "unknown `thread_organize` action `{other}`: use settle|unsettle|archive|unarchive|pin|unpin|snooze|unsnooze|mark_unread|mark_read"
+                ));
+            }
+        }
+        if let Err(err) = records.save_flags(target_run, &flags) {
+            return mcp_err(&format!("failed to save flags for `{target_run}`: {err:#}"));
+        }
+        if let Some(inv) = self.flags_invalidator.read().unwrap().as_ref() {
+            inv(target_run);
+        }
+        self.live.notify_events(target_run);
+        self.live.push(
+            &grant.run,
+            &WebRole::agent_tag(grant),
+            "thread_organized",
+            json!({
+                "target_run": target_run,
+                "action": action,
+                "flags": flags,
+            }),
+        );
+        mcp_ok(&json!({ "ok": true, "run": target_run, "action": action, "flags": flags }).to_string())
+    }
+
+    async fn handle_environment_links(&self, args: &Value) -> Value {
+        let kind = args.get("kind").and_then(Value::as_str).map(str::trim).unwrap_or("all");
+        if !matches!(kind, "all" | "environment" | "runner") {
+            return mcp_err(&format!("invalid `kind` `{kind}`: use `all`, `environment`, or `runner`"));
+        }
+        let probe = args.get("probe").and_then(Value::as_bool).unwrap_or(false);
+        let root = &self.project_root;
+        let envs = if matches!(kind, "all" | "environment") {
+            crate::mesh::list_nodes(root, "environments.json")
+        } else {
+            Vec::new()
+        };
+        let runners = if matches!(kind, "all" | "runner") {
+            crate::mesh::list_nodes(root, "runners.json")
+        } else {
+            Vec::new()
+        };
+        let enrolled = if matches!(kind, "all" | "runner") {
+            crate::mesh::list_enrolled_runners(root)
+        } else {
+            Vec::new()
+        };
+        let mut health = Vec::new();
+        if probe {
+            for node in envs.iter().chain(runners.iter()).filter(|n| n.enabled) {
+                health.push(crate::mesh::probe_node(node).await);
+            }
+        }
+        mcp_ok(
+            &json!({
+                "environments": envs,
+                "runners": runners,
+                "enrolled_runners": enrolled,
+                "health": health,
+            })
+            .to_string(),
+        )
+    }
+
+    async fn handle_environment_handoff(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(env_id) = args
+            .get("environment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`environment_id` is required");
+        };
+        let Some(prompt) = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`prompt` is required");
+        };
+        let target_run = args
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&grant.run);
+        let kind = args.get("kind").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("handoff");
+        if !matches!(kind, "handoff" | "run" | "command") {
+            return mcp_err(&format!("invalid `kind` `{kind}`: use `handoff`, `run`, or `command`"));
+        }
+        let mode = args.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("agent");
+        if crate::RunMode::parse(mode).is_none() {
+            return mcp_err(&format!("invalid `mode` `{mode}`: use `auto`, `agent`, or `code`"));
+        }
+        let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(true);
+
+        let root = &self.project_root;
+        let enrolled = crate::mesh::list_enrolled_runners(root);
+        if let Some(runner) = enrolled.into_iter().find(|r| r.id == env_id || r.name == env_id) {
+            if !runner.enabled {
+                return mcp_err(&format!("runner `{}` is currently disabled", runner.name));
+            }
+            let payload = json!({
+                "source_run": target_run,
+                "mode": mode,
+                "yes": yes,
+                "requested_by": WebRole::agent_tag(grant),
+            });
+            return match crate::mesh::enqueue_job(root, &runner.id, Some(target_run.to_string()), kind, prompt, payload) {
+                Ok(job) => {
+                    self.live.push(
+                        &grant.run,
+                        &WebRole::agent_tag(grant),
+                        "environment_handoff",
+                        json!({
+                            "transport": "runner_queue",
+                            "target_id": runner.id,
+                            "target_name": runner.name,
+                            "job_id": job.id,
+                        }),
+                    );
+                    mcp_ok(
+                        &json!({
+                            "ok": true,
+                            "transport": "runner_queue",
+                            "environment_id": runner.id,
+                            "environment_name": runner.name,
+                            "job": job,
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(err) => mcp_err(&format!("failed to enqueue runner job: {err:#}")),
+            };
+        }
+
+        let nodes = crate::mesh::list_nodes(root, "environments.json")
+            .into_iter()
+            .chain(crate::mesh::list_nodes(root, "runners.json"));
+        let Some(node) = nodes.into_iter().find(|n| n.id == env_id || n.name == env_id) else {
+            return mcp_err(&format!(
+                "unknown environment or runner `{env_id}`; call `environment_links` first or link one in Settings"
+            ));
+        };
+        if !node.enabled {
+            return mcp_err(&format!("environment `{}` is currently disabled", node.name));
+        }
+        if !crate::mesh::is_allowed_node_url(&node.url) {
+            return mcp_err("environment URL violates transport policy (must use https://, Tailscale, or localhost)");
+        }
+        let post_url = format!("{}/api/runs", node.url.trim_end_matches('/'));
+        let node_id = node.id.clone();
+        let body_json = json!({
+            "prompt": prompt,
+            "mode": mode,
+            "yes": yes,
+        });
+        let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+            let vault = crate::mesh::default_vault();
+            let token = vault.get("taskmaster-node", &node_id).ok().flatten();
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+            let mut req = agent.post(&post_url);
+            if let Some(tok) = token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                req = req.set("Authorization", &format!("Bearer {tok}"));
+            }
+            match req.send_json(body_json) {
+                Ok(resp) => Ok(resp.into_json::<Value>().unwrap_or_else(|_| json!({}))),
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    anyhow::bail!("HTTP {code}: {}", detail.trim());
+                }
+                Err(ureq::Error::Transport(err)) => anyhow::bail!("{err}"),
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(reply)) => {
+                let remote_run = reply.get("id").and_then(Value::as_str).map(str::to_string);
+                self.live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "environment_handoff",
+                    json!({
+                        "transport": "remote_daemon",
+                        "target_id": node.id,
+                        "target_name": node.name,
+                        "remote_run": remote_run,
+                    }),
+                );
+                mcp_ok(
+                    &json!({
+                        "ok": true,
+                        "transport": "remote_daemon",
+                        "environment_id": node.id,
+                        "environment_name": node.name,
+                        "remote_run": remote_run,
+                    })
+                    .to_string(),
+                )
+            }
+            Ok(Err(err)) => mcp_err(&format!("remote environment handoff failed: {err:#}")),
+            Err(err) => mcp_err(&format!("remote environment handoff join error: {err}")),
+        }
+    }
+
     fn handle_run_import(&self, args: &Value) -> Value {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
@@ -1726,6 +2060,69 @@ impl Extension for AgentTools {
                 }
             }),
             json!({
+                "name": "thread_launch",
+                "description": "Create and launch a new top-level Taskmaster run (separate thread/task with its own workspace/worktree and agent). Use delegate_task for subagents.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["prompt"],
+                    "properties": {
+                        "prompt": { "type": "string", "description": "Initial prompt or task description for the new top-level run" },
+                        "id": { "type": "string", "description": "Optional custom run id (letters, digits, '_', '-')" },
+                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "Run mode: 'auto' (default), 'agent' (single agent), or 'code' (orchestrated swarm)" },
+                        "harness": { "type": "string", "description": "Optional provider harness id" },
+                        "model": { "type": "string", "description": "Optional model id for the new run" },
+                        "workspace": { "type": "string", "enum": ["worktree", "local"], "description": "Workspace mode: 'worktree' (default) or 'local'" },
+                        "base_ref": { "type": "string", "description": "Optional base branch or commit SHA when starting a worktree" },
+                        "yes": { "type": "boolean", "description": "Auto-approve and start building immediately (default true)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "thread_organize",
+                "description": "Organize a run thread: settle, unsettle, archive, unarchive, pin, unpin, snooze, unsnooze, or mark unread/read.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "run": { "type": "string", "description": "Target run id (defaults to current run)" },
+                        "action": {
+                            "type": "string",
+                            "enum": ["settle", "unsettle", "archive", "unarchive", "pin", "unpin", "snooze", "unsnooze", "mark_unread", "mark_read"],
+                            "description": "Thread organization action"
+                        },
+                        "snooze_hours": { "type": "integer", "description": "Hours to snooze when action='snooze' (default 24, clamped 1..=8760)" },
+                        "reason": { "type": "string", "description": "Optional note stored when settling a run" }
+                    }
+                }
+            }),
+            json!({
+                "name": "environment_links",
+                "description": "List linked remote environments and enrolled remote runners (safe metadata only, never exposes secrets), optionally probing health.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "probe": { "type": "boolean", "description": "Probe configured HTTP nodes for reachability and version (default false)" },
+                        "kind": { "type": "string", "enum": ["all", "environment", "runner"], "description": "Filter link kind (default 'all')" }
+                    }
+                }
+            }),
+            json!({
+                "name": "environment_handoff",
+                "description": "Hand off or queue continuation work onto a linked remote environment daemon or enrolled remote runner.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["environment_id", "prompt"],
+                    "properties": {
+                        "environment_id": { "type": "string", "description": "Target environment id, runner id, or exact name from environment_links" },
+                        "prompt": { "type": "string", "description": "Continuation instruction or task brief to execute remotely" },
+                        "run": { "type": "string", "description": "Source run id (defaults to current run)" },
+                        "kind": { "type": "string", "enum": ["handoff", "run", "command"], "description": "Job kind when queueing on an enrolled runner (default 'handoff')" },
+                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "Run mode on a remote daemon (default 'agent')" },
+                        "yes": { "type": "boolean", "description": "Auto-approve on remote daemon (default true)" }
+                    }
+                }
+            }),
+            json!({
                 "name": "mcp_servers_read",
                 "description": "List configured project MCP servers (secret keys appear only as names, never values).",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -1828,6 +2225,10 @@ impl Extension for AgentTools {
             "queue_control" => Some(self.handle_queue_control(grant, args)),
             "thread_transfer" => Some(self.handle_thread_transfer(grant, args)),
             "worktree_handoff" => Some(self.handle_worktree_handoff(grant, args)),
+            "thread_launch" => Some(self.handle_thread_launch(grant, args).await),
+            "thread_organize" => Some(self.handle_thread_organize(grant, args)),
+            "environment_links" => Some(self.handle_environment_links(args).await),
+            "environment_handoff" => Some(self.handle_environment_handoff(grant, args).await),
             "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
             "mcp_server_update" => Some(self.handle_mcp_server_update(args)),
             "run_import" => Some(self.handle_run_import(args)),
@@ -2143,6 +2544,219 @@ mod tests {
             .unwrap();
         assert_ne!(cancelled["isError"], true);
         assert_eq!(live.notes("r-q").len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_strict_gemini_schema_node(schema: &Value, path: &str) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
+        if let Some(ty) = obj.get("type") {
+            assert!(
+                ty.is_string(),
+                "{path}: Gemini strict schema requires string `type`, got {ty}"
+            );
+            if ty.as_str() == Some("array") {
+                let items = obj.get("items").unwrap_or_else(|| panic!("{path}: array schema must define `items`"));
+                assert_strict_gemini_schema_node(items, &format!("{path}[]"));
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                let prop_ty = v.get("type").unwrap_or_else(|| panic!("{path}.properties.{k}: missing `type`"));
+                assert!(
+                    prop_ty.is_string(),
+                    "{path}.properties.{k}: expected string `type`, got {prop_ty}"
+                );
+                assert_strict_gemini_schema_node(v, &format!("{path}.{k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn agent_tools_schemas_pass_strict_gemini_validation() {
+        let dir = std::env::temp_dir().join(format!("tm-agent-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live, harness, None);
+        let grant = Grant { run: "r-schema".into(), page: "master".into(), unit: String::new() };
+        let list = tools.tools(&grant);
+        for name in ["thread_launch", "thread_organize", "environment_links", "environment_handoff"] {
+            assert!(
+                list.iter().any(|t| t["name"].as_str() == Some(name)),
+                "missing expected tool schema `{name}`"
+            );
+        }
+        for tool in list {
+            let tname = tool["name"].as_str().unwrap_or("<unnamed>");
+            assert_strict_gemini_schema_node(&tool["inputSchema"], tname);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_launch_validates_and_invokes_launcher() {
+        let dir = std::env::temp_dir().join(format!("tm-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let grant = Grant { run: "r-main".into(), page: "master".into(), unit: String::new() };
+
+        // Without daemon launcher, reports clear error.
+        let no_daemon = tools
+            .call(&grant, "thread_launch", &json!({ "prompt": "Build auth" }))
+            .await
+            .unwrap();
+        assert_eq!(no_daemon["isError"], true);
+
+        // With launcher attached, forwards fields and emits live event.
+        let captured = Arc::new(Mutex::new(None));
+        let cap_ref = Arc::clone(&captured);
+        tools.attach_run_launcher(Arc::new(move |req| {
+            let cap = Arc::clone(&cap_ref);
+            Box::pin(async move {
+                *cap.lock().unwrap() = Some(req);
+                Ok("run-child-99".to_string())
+            })
+        }));
+
+        let res = tools
+            .call(
+                &grant,
+                "thread_launch",
+                &json!({
+                    "prompt": "Audit API rate limiter",
+                    "mode": "agent",
+                    "harness": "codex",
+                    "model": "gpt-5.2-codex",
+                    "workspace": "worktree",
+                    "base_ref": "main",
+                    "yes": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(res["isError"], true, "{res}");
+        let payload: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["run"], "run-child-99");
+        assert_eq!(payload["url"], "/runs/run-child-99");
+        let sent = captured.lock().unwrap().take().unwrap();
+        assert_eq!(sent.prompt, "Audit API rate limiter");
+        assert_eq!(sent.mode.as_deref(), Some("agent"));
+        assert_eq!(sent.harness.as_deref(), Some("codex"));
+        assert_eq!(sent.workspace.as_deref(), Some("worktree"));
+
+        let (_, entries) = live.read("r-main", 0);
+        assert!(entries.iter().any(|e| e["kind"] == "thread_launched" && e["launched_run"] == "run-child-99"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_organize_persists_flags_and_snooze_hours() {
+        let dir = std::env::temp_dir().join(format!("tm-org-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.clone()));
+        let records = crate::store::Records::new(Arc::clone(&store));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live, harness, None);
+        let inv_count = Arc::new(AtomicU64::new(0));
+        let inv_ref = Arc::clone(&inv_count);
+        tools.attach_flags_invalidator(Arc::new(move |_| {
+            inv_ref.fetch_add(1, Ordering::Relaxed);
+        }));
+        let grant = Grant { run: "r-org".into(), page: "master".into(), unit: String::new() };
+
+        for (args, check) in [
+            (json!({ "action": "pin" }), "pin"),
+            (json!({ "action": "snooze", "snooze_hours": 12 }), "snooze"),
+            (json!({ "action": "settle", "reason": "Merged cleanly" }), "settle"),
+        ] {
+            let res = tools.call(&grant, "thread_organize", &args).await.unwrap();
+            assert_ne!(res["isError"], true, "{check}: {res}");
+        }
+        let flags = records.flags("r-org").unwrap().unwrap();
+        assert!(flags.pinned);
+        assert!(flags.settled);
+        assert_eq!(flags.settled_reason.as_deref(), Some("Merged cleanly"));
+        assert!(flags.snoozed_until.is_some());
+        assert_eq!(inv_count.load(Ordering::Relaxed), 3);
+
+        let _ = tools.call(&grant, "thread_organize", &json!({ "action": "unsnooze" })).await.unwrap();
+        let _ = tools.call(&grant, "thread_organize", &json!({ "action": "mark_unread" })).await.unwrap();
+        let _ = tools.call(&grant, "thread_organize", &json!({ "action": "archive" })).await.unwrap();
+        let flags = records.flags("r-org").unwrap().unwrap();
+        assert!(flags.snoozed_until.is_none());
+        assert!(flags.unread);
+        assert!(flags.archived);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn environment_links_and_handoff_queue_and_redact_secrets() {
+        let dir = std::env::temp_dir().join(format!("tm-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let grant = Grant { run: "r-env".into(), page: "master".into(), unit: String::new() };
+
+        // Register an enrolled runner and enqueue a continuation handoff without exposing tokens.
+        let enroll = crate::mesh::create_enrollment(&dir, "buildbox", vec!["linux".into()], Some(2), None).unwrap();
+        let (runner, runner_token) = crate::mesh::register_runner(
+            &dir,
+            crate::mesh::RegisterRunnerRequest {
+                enrollment_token: enroll.token,
+                name: "buildbox".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpus: 8,
+                harnesses: vec!["claude".into()],
+                labels: vec!["linux".into()],
+                max_parallel: Some(2),
+                public_url: None,
+            },
+        )
+        .unwrap();
+
+        let links_res = tools.call(&grant, "environment_links", &json!({ "probe": false })).await.unwrap();
+        assert_ne!(links_res["isError"], true, "{links_res}");
+        let links_txt = links_res["content"][0]["text"].as_str().unwrap();
+        assert!(!links_txt.contains(&runner_token), "runner secret token must never leak");
+        let links_json: Value = serde_json::from_str(links_txt).unwrap();
+        assert_eq!(links_json["enrolled_runners"][0]["id"], runner.id);
+
+        let handoff_res = tools
+            .call(
+                &grant,
+                "environment_handoff",
+                &json!({
+                    "environment_id": runner.id,
+                    "prompt": "Continue GPU benchmark suite"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(handoff_res["isError"], true, "{handoff_res}");
+        let h_json: Value = serde_json::from_str(handoff_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(h_json["transport"], "runner_queue");
+        assert_eq!(h_json["job"]["prompt"], "Continue GPU benchmark suite");
+
+        let jobs = crate::mesh::list_jobs(&dir, Some(&runner.id));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].kind, "handoff");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

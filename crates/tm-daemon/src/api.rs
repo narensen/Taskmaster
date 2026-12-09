@@ -1791,6 +1791,15 @@ impl App {
         config.commons = Some(ctx.commons.clone());
         config.store = self.store.clone();
         config.remote = self.remote.clone();
+        let launcher_app = Arc::clone(self);
+        config.run_launcher = Some(Arc::new(move |req| {
+            let app = Arc::clone(&launcher_app);
+            Box::pin(async move { app.launch_from_agent(req).await })
+        }));
+        let inv_app = Arc::clone(self);
+        config.flags_invalidator = Some(Arc::new(move |run_id| {
+            inv_app.summary_cache.lock().unwrap().remove(&(inv_app.project(), run_id.to_string()));
+        }));
         config.cancel = cancelled;
         config.cancel_mode = Some(cancel_mode_rx);
         let worker_restarts: crate::WorkerRestarts = Arc::new(Mutex::new(HashMap::new()));
@@ -2317,82 +2326,88 @@ fn with_defaults<T: serde::Serialize + serde::de::DeserializeOwned>(saved: &T, c
 }
 
 pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<NewRun>) -> Reply {
-    let id = match body.id {
-        Some(id) => id,
-        None => format!("run-{}", random_hex(4)?),
-    };
-    if !valid_key(&id) {
-        return Err(fail(StatusCode::BAD_REQUEST, "a run id uses letters, digits, `_` and `-`"));
-    }
-    if app.replay(&id)?.is_some() {
-        return Err(fail(StatusCode::CONFLICT, format!("run `{id}` already exists")));
-    }
-    let raw_prompt = body.prompt.filter(|text| !text.trim().is_empty());
-    if raw_prompt.is_some() == body.plan.is_some() {
-        return Err(fail(StatusCode::BAD_REQUEST, "send a prompt or a plan, and not both"));
-    }
-    let (prompt, goal) = prompt_and_goal(raw_prompt, body.goal.as_deref(), body.goal_max_turns);
-    let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
-    // A request that names roles but no models does not inherit the saved models, which belong to the saved harnesses.
-    let mut models: Models = if body.roles.is_empty() { with_defaults(&saved.models, body.models).map_err(bad_request)? } else { with_defaults(&Models::default(), body.models).map_err(bad_request)? };
-    let mut roles = Roles::resolve(&crate::settings::Settings::saved_roles(&app.project()), &body.roles).map_err(bad_request)?;
-    roles.resolve_auto_with_usage(
-        &app.records(),
-        &mut models,
-        "normal",
-        "general",
-        &app.live().usage.near_limit(),
-    );
-    app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    if let Some(name) = &body.template {
-        crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    }
-    let permission_mode = permission_mode_of(body.permission_mode.as_deref())?;
-    let mode = mode_of(body.mode.as_deref())?;
-    let workspace = workspace_of(body.workspace.as_deref())?;
-    let base_ref = body.base_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let has_custom_plan = body.plan.is_some();
-    let auto_parallel = body.parallel.or_else(|| {
-        crate::api::desk::machine()["max_parallel"]
-            .as_u64()
-            .map(|n| (n as usize).clamp(1, 6))
-    });
-    let request = RunRequest {
-        prompt,
-        plan: body.plan,
-        roles,
-        models,
-        parallel: auto_parallel,
-        timeout_secs: body.timeout_secs,
-        template: body.template,
-        max_cost_usd: body.max_cost_usd,
-        mode,
-        permission_mode,
-        goal: goal.clone(),
-        hold: body.hold,
-        race: None,
-        computer_use: body.computer_use,
-        workspace,
-        base_ref,
-    };
-    let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
-    let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
-    app.records().save_request(&id, &request)?;
-    for att in &body.attachments {
-        if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
-            let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
-            let _ = crate::attachments::save(&app.project(), &id, &att.name, mime, &bytes);
-        }
-    }
-    if let Some(spec) = &goal {
-        app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
-    }
-    app.start(&id, request, decision)?;
+    let id = app.launch_new_run(body).await?;
     accepted(json!({ "id": id }))
 }
 
 impl App {
+    pub(crate) async fn launch_new_run(self: &Arc<Self>, body: NewRun) -> Result<String, ApiError> {
+        let app = self;
+        let id = match body.id {
+            Some(id) => id,
+            None => format!("run-{}", random_hex(4)?),
+        };
+        if !valid_key(&id) {
+            return Err(fail(StatusCode::BAD_REQUEST, "a run id uses letters, digits, `_` and `-`"));
+        }
+        if app.replay(&id)?.is_some() {
+            return Err(fail(StatusCode::CONFLICT, format!("run `{id}` already exists")));
+        }
+        let raw_prompt = body.prompt.filter(|text| !text.trim().is_empty());
+        if raw_prompt.is_some() == body.plan.is_some() {
+            return Err(fail(StatusCode::BAD_REQUEST, "send a prompt or a plan, and not both"));
+        }
+        let (prompt, goal) = prompt_and_goal(raw_prompt, body.goal.as_deref(), body.goal_max_turns);
+        let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+        let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+        // A request that names roles but no models does not inherit the saved models, which belong to the saved harnesses.
+        let mut models: Models = if body.roles.is_empty() { with_defaults(&saved.models, body.models).map_err(bad_request)? } else { with_defaults(&Models::default(), body.models).map_err(bad_request)? };
+        let mut roles = Roles::resolve(&crate::settings::Settings::saved_roles(&app.project()), &body.roles).map_err(bad_request)?;
+        roles.resolve_auto_with_usage(
+            &app.records(),
+            &mut models,
+            "normal",
+            "general",
+            &app.live().usage.near_limit(),
+        );
+        app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        if let Some(name) = &body.template {
+            crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        }
+        let permission_mode = permission_mode_of(body.permission_mode.as_deref())?;
+        let mode = mode_of(body.mode.as_deref())?;
+        let workspace = workspace_of(body.workspace.as_deref())?;
+        let base_ref = body.base_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let has_custom_plan = body.plan.is_some();
+        let auto_parallel = body.parallel.or_else(|| {
+            crate::api::desk::machine()["max_parallel"]
+                .as_u64()
+                .map(|n| (n as usize).clamp(1, 6))
+        });
+        let request = RunRequest {
+            prompt,
+            plan: body.plan,
+            roles,
+            models,
+            parallel: auto_parallel,
+            timeout_secs: body.timeout_secs,
+            template: body.template,
+            max_cost_usd: body.max_cost_usd,
+            mode,
+            permission_mode,
+            goal: goal.clone(),
+            hold: body.hold,
+            race: None,
+            computer_use: body.computer_use,
+            workspace,
+            base_ref,
+        };
+        let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
+        let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
+        app.records().save_request(&id, &request)?;
+        for att in &body.attachments {
+            if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
+                let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
+                let _ = crate::attachments::save(&app.project(), &id, &att.name, mime, &bytes);
+            }
+        }
+        if let Some(spec) = &goal {
+            app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
+        }
+        app.start(&id, request, decision)?;
+        Ok(id)
+    }
+
     /// Launch a project run triggered by a due or manually-run [`crate::scheduler::ScheduledRun`].
     pub(crate) async fn launch_scheduled_run(
         self: &Arc<Self>,
@@ -2400,28 +2415,45 @@ impl App {
     ) -> Result<String, ApiError> {
         let id = format!("sched-{}", random_hex(4)?);
         let body = NewRun {
-            id: Some(id.clone()),
+            id: Some(id),
             prompt: Some(sched.prompt),
-            plan: None,
             yes: sched.auto_approve,
-            roles: serde_json::Map::new(),
-            models: serde_json::Map::new(),
-            parallel: None,
-            timeout_secs: None,
-            template: None,
             max_cost_usd: sched.max_cost_usd,
-            mode: None,
-            permission_mode: None,
-            goal: None,
-            goal_max_turns: None,
-            computer_use: None,
-            hold: false,
-            workspace: None,
-            base_ref: None,
-            attachments: Vec::new(),
+            ..Default::default()
         };
-        let _ = create_run(State(Arc::clone(self)), Json(body)).await?;
-        Ok(id)
+        self.launch_new_run(body).await
+    }
+
+    /// Launch a new top-level run requested by an agent via the `thread_launch` MCP tool.
+    pub(crate) async fn launch_from_agent(
+        self: &Arc<Self>,
+        req: crate::RunLaunchRequest,
+    ) -> anyhow::Result<String> {
+        let mut roles = serde_json::Map::new();
+        if let Some(h) = req.harness.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            roles.insert("master".into(), Value::String(h.to_string()));
+            roles.insert("mid".into(), Value::String(h.to_string()));
+            roles.insert("worker".into(), Value::String(h.to_string()));
+        }
+        let mut models = serde_json::Map::new();
+        if let Some(m) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            models.insert("master".into(), Value::String(m.to_string()));
+            models.insert("worker".into(), Value::String(m.to_string()));
+        }
+        let body = NewRun {
+            id: req.id,
+            prompt: Some(req.prompt),
+            yes: req.yes,
+            roles,
+            models,
+            mode: req.mode,
+            workspace: req.workspace,
+            base_ref: req.base_ref,
+            ..Default::default()
+        };
+        self.launch_new_run(body)
+            .await
+            .map_err(|ApiError(status, msg)| anyhow::anyhow!("HTTP {status}: {msg}"))
     }
 }
 

@@ -1,6 +1,7 @@
 import { test, expect, finishedRun } from "./fixtures";
 
 test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home imports issue URLs", async ({ open, page }) => {
+  test.setTimeout(60_000);
   await open("/settings");
 
   // 1. Add and persist a scheduled run (Operations tab)

@@ -407,7 +407,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         }
         list.push({
           id: "$:find",
-          label: popup.query ? `Find skills for “${popup.query}”` : all.length ? "Manage & find more skills" : "No skills yet: find some",
+          label: popup.query ? `Find skills for “${popup.query}”` : all.length ? "Find more skills" : "No skills yet: find some",
           group: "Skills",
           pick: () => {
             setPopup(null);

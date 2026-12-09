@@ -42,6 +42,7 @@ import { WebAccessSection } from "../settings/WebAccessSection";
 import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { UserMemoryPanel } from "../components/UserMemoryPanel";
 import { Problem, Switch } from "../ui";
+import { useSearch } from "../router";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
@@ -1736,9 +1737,20 @@ function prefetchTabData(id: TabId) {
 }
 
 export function Settings() {
+  const search = useSearch();
   const [tab, setTab] = useState<TabId>(initialTab);
   const [paneTab, setPaneTab] = useState<TabId>(initialTab);
   const [visited, setVisited] = useState<Set<TabId>>(() => new Set([initialTab()]));
+
+  useEffect(() => {
+    const params = new URLSearchParams(search);
+    const rawTab = params.get("tab") as TabId | null;
+    if (rawTab && TABS.some((t) => t.id === rawTab) && rawTab !== tab) {
+      setTab(rawTab);
+      setVisited((prev) => (prev.has(rawTab) ? prev : new Set(prev).add(rawTab)));
+      setPaneTab(rawTab);
+    }
+  }, [search, tab]);
   const [filter, setFilter] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);

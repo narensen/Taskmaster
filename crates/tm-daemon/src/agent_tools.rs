@@ -1675,7 +1675,7 @@ impl Extension for AgentTools {
                         "run": { "type": "string", "description": "Run id (defaults to current run)" },
                         "note_id": { "type": "string", "description": "Queued note id" },
                         "text": { "type": "string", "description": "Replacement text for action='edit'" },
-                        "before_id": { "type": "string", "description": "Target note id to insert before for action='reorder' (omit to move to end)" }
+                        "before_id": { "type": "string", "description": "Target note id to insert before for action='reorder' (omit or empty moves to end)" }
                     }
                 }
             }),

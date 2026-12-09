@@ -120,14 +120,14 @@ fn capture_os_snapshot(target_path: String) -> Result<String, String> {
         }
     } else {
         for (bin, args) in [
-            ("import", vec!["-window", "root", &target_path]),
-            ("scrot", vec![&target_path]),
-            ("gnome-screenshot", vec!["-f", &target_path]),
+            ("import", vec!["-window", "root", target_path.as_str()]),
+            ("scrot", vec![target_path.as_str()]),
+            ("gnome-screenshot", vec!["-f", target_path.as_str()]),
         ] {
             if let Ok(st) = std::process::Command::new(bin).args(&args).status()
                 && st.success()
             {
-                return Ok(target_path);
+                return Ok(out_path.display().to_string());
             }
         }
     }
@@ -153,7 +153,7 @@ fn toggle_orb_inner(app: &tauri::AppHandle) -> Result<bool, String> {
     }
     let url: tauri::Url = format!("{}/orb", base.trim_end_matches('/'))
         .parse()
-        .map_err(|e: tauri::url::ParseError| e.to_string())?;
+        .map_err(|e| format!("{e}"))?;
     let build_orb = |transparent: bool| {
         let mut b = WebviewWindowBuilder::new(app, "orb", WebviewUrl::External(url.clone()))
             .title("Taskmaster Orb")

@@ -892,6 +892,14 @@ export interface PreviewView {
   started?: string | null;
 }
 
+export interface ServerView extends PreviewView {
+  proxy_url?: string | null;
+  detected_command?: string | null;
+  dir?: string | null;
+  actions?: ProjectAction[];
+  t3_json_available?: boolean;
+}
+
 export interface PreviewCapture {
   owner: string;
   page?: string | null;
@@ -2527,6 +2535,20 @@ export const api = {
   startPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview`, {}),
   restartPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/restart`, {}),
   stopPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/stop`, {}),
+  projectServer: () => call<ServerView>("GET", "/api/server"),
+  startProjectServer: (body?: { command?: string; port?: number }) => call<ServerView>("POST", "/api/server/start", body ?? {}),
+  restartProjectServer: (body?: { command?: string; port?: number }) => call<ServerView>("POST", "/api/server/restart", body ?? {}),
+  stopProjectServer: () => call<ServerView>("POST", "/api/server/stop", {}),
+  serverProxyUrl: (route = "/") => {
+    const t = token();
+    const trimmed = route.trim() || "/";
+    const [rawPath, rawSearch] = trimmed.split("?", 2);
+    const normPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath}`;
+    const params = new URLSearchParams(rawSearch ?? "");
+    if (t) params.set("token", t);
+    const qs = params.toString();
+    return `${server()}/api/server/proxy${normPath}${qs ? `?${qs}` : ""}`;
+  },
   previewProxyUrl: (id: string, route = "/") => {
     const t = token();
     const trimmed = route.trim() || "/";

@@ -73,6 +73,13 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
     { id: "connect-agent", label: "Use Taskmaster from Claude Code or Codex (MCP)", group: "Connect", hint: "A token and copy-paste setup", run: () => navigate("/connect#agents") },
     { id: "add-machine", label: "Add another machine", group: "Connect", hint: "Paste its pairing link", run: () => navigate("/connect#machines") },
     {
+      id: "launch-server",
+      label: "Launch server",
+      group: "Connect",
+      hint: "Start project dev server or expose Taskmaster over LAN/Tailscale",
+      run: () => window.dispatchEvent(new Event("taskmaster-open-server")),
+    },
+    {
       id: "swarm",
       label: "/swarm",
       group: "Mode",

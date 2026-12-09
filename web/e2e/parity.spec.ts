@@ -100,3 +100,81 @@ test("Parity suite: Interactive public shared trajectory comments and Reviews is
   await comments.getByRole("button", { name: "Send" }).click();
   await expect(comments).toContainText("Looks clean from E2E");
 });
+
+test("Launch server launches/stops workspace dev server and sidebar layout has zero overlap or clipping", async ({
+  open,
+  openFixture,
+  page,
+  daemon,
+}) => {
+  test.setTimeout(60_000);
+  // 1. Top-bar Launch server starts & stops a real project server cleanly
+  await open("/");
+  const srvBtn = page.getByTestId("launch-server-btn");
+  await expect(srvBtn).toBeVisible();
+  await srvBtn.click();
+  const pop = page.getByTestId("server-popover");
+  await expect(pop).toBeVisible();
+  await page.getByTestId("server-start-btn").click();
+  await expect(page.getByTestId("server-live-url")).toBeVisible({ timeout: 15_000 });
+  await expect(srvBtn).toContainText("Server :");
+  await pop.getByRole("button", { name: /View server logs/i }).click();
+  await expect(page.getByTestId("server-logs-pre")).toBeVisible();
+  await page.getByTestId("server-stop-btn").click();
+  await expect(page.getByTestId("server-start-btn")).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // 2. Sidebar layout geometry: nav not crushed, System toggle & footer visible, unread single-line, hover actions zero overlap
+  const fixture = daemon.fixture!;
+  const runId = `sidebar-layout-long-name-${Date.now().toString(36)}`;
+  await finishedRun(fixture, runId, "Sidebar layout and unread row alignment verification");
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await openFixture("/");
+
+  const row = page.locator(".runrow", { hasText: runId });
+  await expect(row).toBeVisible();
+  await row.hover();
+
+  const audit = await page.evaluate((targetId) => {
+    const side = document.querySelector("aside.side")!;
+    const sr = side.getBoundingClientRect();
+    const nav = side.querySelector(".nav")!.getBoundingClientRect();
+    const sys = [...side.querySelectorAll(".nav-section-toggle")].find((b) => b.textContent?.includes("System"))!.getBoundingClientRect();
+    const foot = side.querySelector(".side-foot")!.getBoundingClientRect();
+    const runEl = [...side.querySelectorAll(".runrow")].find((r) => r.textContent?.includes(targetId))!;
+    const title = runEl.querySelector(".run-title")!.getBoundingClientRect();
+    const firstAct = runEl.querySelector(".runrow-actions button")!.getBoundingClientRect();
+    return {
+      sideScrollH: side.scrollHeight,
+      sideClientH: side.clientHeight,
+      navHeight: nav.height,
+      sysBottomInsideNav: sys.bottom <= nav.bottom + 2,
+      footBottomInsideViewport: foot.bottom <= window.innerHeight + 1,
+      titleSingleLine: title.height <= 26,
+      hoverOverlapPx: title.right - firstAct.left,
+      sideBottom: sr.bottom,
+    };
+  }, runId);
+
+  expect(audit.sideScrollH).toBeLessThanOrEqual(audit.sideClientH + 2);
+  expect(audit.navHeight).toBeGreaterThanOrEqual(120);
+  expect(audit.sysBottomInsideNav).toBe(true);
+  expect(audit.footBottomInsideViewport).toBe(true);
+  expect(audit.titleSingleLine).toBe(true);
+  expect(audit.hoverOverlapPx).toBeLessThanOrEqual(1);
+
+  // 3. Mobile 390x844 drawer fits cleanly inside viewport without horizontal overflow
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openFixture("/");
+  await page.getByRole("button", { name: "Menu" }).click();
+  await expect(page.locator("aside.side.open")).toBeVisible();
+  const mobileAudit = await page.evaluate(() => {
+    const side = document.querySelector("aside.side.open")!;
+    const sr = side.getBoundingClientRect();
+    const foot = side.querySelector(".side-foot")!.getBoundingClientRect();
+    return { width: sr.width, footBottom: foot.bottom, innerW: window.innerWidth, innerH: window.innerHeight };
+  });
+  expect(mobileAudit.width).toBeLessThanOrEqual(320);
+  expect(mobileAudit.width).toBeLessThan(mobileAudit.innerW);
+  expect(mobileAudit.footBottom).toBeLessThanOrEqual(mobileAudit.innerH + 1);
+});

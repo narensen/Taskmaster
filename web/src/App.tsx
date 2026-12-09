@@ -1021,7 +1021,7 @@ function SideFooter({ path, onPick, showBots }: { path: string; onPick: () => vo
   const targetBot = studio.waitingComputer?.bot_id || "taskmaster-pa";
   return (
     <div className="side-foot">
-      {showBots && studio.mood !== "idle" && (
+      {showBots && (
         <Link
           to={`/bots?bot=${encodeURIComponent(targetBot)}`}
           className={`side-bot-status side-foot-status mood-${studio.mood}`}
@@ -1630,7 +1630,7 @@ export function App() {
                   <kbd>{MOD} K</kbd>
                 </button>
               </div>
-              {showBots && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              {showBots && <SideBots path={path} search={search} signedIn={signedIn} embedded={!botSurface} onPick={closeDrawer} />}
               <nav className="nav">
                 <SidebarGroup
                   label="Studio"

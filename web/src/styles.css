@@ -25761,3 +25761,566 @@ a,
   margin-top: 6px;
   color: var(--muted);
 }
+
+
+/* ============================================================================
+   Launch Server Popover & Comprehensive Sidebar UI/UX Fixes
+   ============================================================================ */
+
+.server-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tb-btn.tb-server-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 9px;
+  height: 28px;
+  min-height: 28px;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tb-btn.tb-server-btn.is-active {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+
+.server-trigger-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--sym-good, #16a34a);
+  flex-shrink: 0;
+}
+
+.server-trigger-dot.st-starting {
+  background: var(--ask, #d97706);
+}
+
+.server-pop {
+  position: fixed;
+  width: min(368px, calc(100vw - 16px));
+  max-height: calc(100dvh - 64px);
+  overflow-y: auto;
+  padding: 12px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: var(--shadow-pop, 0 14px 40px rgba(0, 0, 0, 0.45));
+  text-align: left;
+}
+
+.server-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.server-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.server-state-pill {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.server-state-pill.st-running {
+  color: var(--ink);
+  border-color: var(--sym-good, #16a34a);
+}
+
+.server-state-pill.st-starting {
+  color: var(--ask);
+  border-color: var(--ask);
+}
+
+.server-state-pill.st-failed {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.server-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.server-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.server-studio-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.server-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.server-cmd-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--ink);
+}
+
+.server-url-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.server-url-text {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.server-url-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.server-error {
+  color: var(--bad);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.server-logs-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.server-logs-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.server-logs-pre {
+  margin: 0;
+  padding: 8px;
+  max-height: 140px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.server-scripts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.server-script-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+
+.server-net-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 560px) {
+  .tb-btn.tb-server-btn .tb-server-label {
+    display: none;
+  }
+}
+
+/* ============================================================================
+   Sidebar Layout, RunList Allocation, Unread Dot & Hover Action Fixes
+   ============================================================================ */
+
+.shell .side {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  max-height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+  padding: 5px 8px 4px;
+  gap: 2px;
+  box-sizing: border-box;
+}
+
+.shell .side > .side-brand-row {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px;
+}
+
+.shell .side > .side-brand-row .side-brand {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 4px;
+  font-size: 14px;
+}
+
+.shell .side > .side-brand-row .side-new-run-btn {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+}
+
+.shell .side > .side-search {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 2px 4px 4px;
+}
+
+.shell .side > .side-search .palette-hint {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  border-radius: 8px;
+}
+
+/* Remove hardcoded min-height: 46% that crushed .nav and pushed .side-foot off-screen */
+.shell .side > .side-bots,
+.shell .side > .side-bots.is-embedded,
+.shell .side > .side-bots.is-focused {
+  flex: 0 0 auto;
+  min-height: 0;
+  max-height: 82px;
+  margin: 0;
+  padding: 3px 4px 4px;
+  gap: 2px;
+  border-top: 0;
+  border-bottom: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.shell .side.side-no-gallery > .side-bots.is-focused {
+  max-height: 184px;
+}
+
+.shell .side > .side-bots .side-bots-head {
+  min-height: 18px;
+  padding: 0 4px;
+}
+
+.shell .side > .side-bots .side-bots-add {
+  width: 20px !important;
+  height: 20px !important;
+  min-height: 20px !important;
+}
+
+.shell .side > .side-bots .side-bots-list {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 56px;
+  overflow-y: auto;
+  gap: 2px;
+}
+
+.shell .side.side-no-gallery > .side-bots.is-focused .side-bots-list {
+  max-height: 152px;
+}
+
+.shell .side > .side-bots .side-bot-row {
+  min-height: 26px;
+  padding: 2px 6px !important;
+  gap: 8px;
+  border-radius: 7px;
+}
+
+.shell .side > .side-bots .side-bot-row-name {
+  font-size: 13px;
+}
+
+/* Balanced navigation box: fits Studio, Work, Knowledge & System toggles without slicing labels */
+.shell .side > .nav {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 214px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 3px 4px 5px;
+  border-bottom: 1px solid var(--line);
+}
+
+@media (max-height: 800px) {
+  .shell .side > .nav {
+    max-height: 164px;
+  }
+}
+
+.shell .side.side-no-gallery > .nav {
+  max-height: 164px;
+}
+
+.shell .side > .nav .nav-section-toggle {
+  min-height: 17px;
+  height: 17px;
+  margin-top: 2px;
+  padding: 0 4px;
+  font-size: 11px;
+  gap: 6px;
+}
+
+.shell .side > .nav .nav-sub a {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  gap: 8px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+
+.shell .side > .side-mode-row {
+  flex: 0 0 auto;
+  padding: 3px 4px 2px;
+}
+
+.shell .side > .side-mode-row .seg-compact button {
+  height: 22px;
+  font-size: 11.5px;
+}
+
+/* RunList receives remaining flexible height without pushing footer off viewport */
+.shell .side > .runlist {
+  flex: 1 1 0%;
+  min-height: 120px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 3px 4px 4px;
+}
+
+.shell .side > .runlist > .check {
+  margin: auto 0 0 4px;
+  padding: 6px 0 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+}
+
+/* Always keep SideFooter visible & anchored cleanly at bottom of sidebar */
+.shell .side > .side-foot {
+  flex: 0 0 auto;
+  margin-top: 0;
+  border-top: 1px solid var(--line);
+  min-height: 34px !important;
+  padding: 3px 4px !important;
+}
+
+.shell .side > .side-foot .side-foot-ico-btn {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+  border-radius: 7px;
+}
+
+/* Fix unread indicator dot (previously wrapped onto a separate line due to global .run-title flex-wrap) */
+.shell .side .runrow {
+  min-height: 32px;
+  padding: 0;
+  border-radius: 8px;
+}
+
+.shell .side .runrow-link {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  min-width: 0;
+}
+
+.shell .side .runrow .run-ico {
+  margin-top: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.shell .side .runrow .run-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.shell .side .runrow .run-title {
+  display: block;
+  flex-wrap: nowrap;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shell .side .runrow.unread .run-title {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.shell .side .runrow.unread .run-title::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--sym-info, var(--ink));
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+
+.shell .side .runrow .runrow-phase {
+  padding-top: 0;
+  font-size: 12px;
+  gap: 5px;
+  flex: none;
+  transition: opacity 110ms var(--ease);
+}
+
+.shell .side .runrow .runrow-phase .runrow-cost,
+.shell .side .runrow .runrow-phase .needs-pill {
+  font-size: 12px;
+}
+
+/* Prevent hover action buttons from colliding with .run-title or .runrow-phase */
+@media (hover: hover) and (pointer: fine) {
+  .shell .side .runrow:hover .runrow-link,
+  .shell .side .runrow:focus-within .runrow-link {
+    padding-right: 126px;
+  }
+
+  .shell .side .runrow:hover .runrow-phase,
+  .shell .side .runrow:focus-within .runrow-phase {
+    display: none;
+  }
+
+  .shell .side .runrow .runrow-actions {
+    top: 50%;
+    bottom: auto;
+    right: 6px;
+    transform: translateY(-50%);
+    gap: 2px;
+    padding: 2px 3px 2px 6px;
+    border-radius: 7px;
+    background: var(--bg-hover);
+    z-index: 2;
+  }
+
+  .shell.theme-dark .side .runrow.on .runrow-actions {
+    background: #141418;
+  }
+
+  .shell.theme-light .side .runrow.on .runrow-actions {
+    background: var(--bg-active);
+  }
+
+  .shell .side .runrow .runrow-actions button.icon {
+    width: 22px;
+    height: 22px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}
+
+/* Mobile Drawer width, overflow, and action strip fixes */
+@media (max-width: 900px) {
+  .shell .side {
+    width: min(308px, 84vw);
+    max-width: 84vw;
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+
+  .shell .side > .nav {
+    max-height: 224px;
+  }
+
+  .shell .side > .nav .nav-sub a {
+    height: 28px;
+    min-height: 28px;
+  }
+
+  .shell .side .runrow.on .runrow-actions,
+  .shell .side .runrow:focus-within .runrow-actions {
+    position: static;
+    transform: none;
+    padding: 2px 8px 6px 30px;
+    background: transparent;
+  }
+
+  .shell .side .runrow .runrow-actions button.icon {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}

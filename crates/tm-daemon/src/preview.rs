@@ -63,7 +63,10 @@ impl Drop for Cleanup {
     }
 }
 
-/// Dev servers started for runs. Dropping the handle stops each one.
+/// Reserved preview slot key used by the workspace-wide "Launch server" control.
+pub const PROJECT_SERVER_KEY: &str = "__project__";
+
+/// Dev servers started for runs (and the project workspace). Dropping the handle stops each one.
 pub struct Previews {
     project: Mutex<PathBuf>,
     command: String,
@@ -76,13 +79,18 @@ const FRONTEND_SUBDIRS: [&str; 6] = ["web", "frontend", "client", "app", "ui", "
 /// Like [`dev_command`], but also searches standard frontend subdirectories (`web/`, `frontend/`,
 /// `client/`, `app/`, `ui/`, `site/`) when the repo root has no dev script of its own.
 pub fn dev_command_and_dir(dir: &Path, configured: &str, port: u16) -> Option<(PathBuf, String)> {
-    if let Some(cmd) = dev_command(dir, configured, port) {
+    dev_command_and_dir_with_token(dir, configured, &port.to_string())
+}
+
+/// Format a project's dev command using an arbitrary port placeholder (e.g. `"{port}"`).
+pub fn dev_command_and_dir_with_token(dir: &Path, configured: &str, port_token: &str) -> Option<(PathBuf, String)> {
+    if let Some(cmd) = dev_command_with_token(dir, configured, port_token) {
         return Some((dir.to_path_buf(), cmd));
     }
     for sub in FRONTEND_SUBDIRS {
         let candidate = dir.join(sub);
         if candidate.join("package.json").is_file()
-            && let Some(cmd) = dev_command(&candidate, "", port)
+            && let Some(cmd) = dev_command_with_token(&candidate, "", port_token)
         {
             return Some((candidate, cmd));
         }
@@ -94,9 +102,13 @@ pub fn dev_command_and_dir(dir: &Path, configured: &str, port: u16) -> Option<(P
 /// project's `dev` script, else its `start` or `preview` script. Packages are installed
 /// first when `package.json` lists some and `node_modules` is missing.
 pub fn dev_command(dir: &Path, configured: &str, port: u16) -> Option<String> {
+    dev_command_with_token(dir, configured, &port.to_string())
+}
+
+fn dev_command_with_token(dir: &Path, configured: &str, port_token: &str) -> Option<String> {
     let configured = configured.trim();
     if !configured.is_empty() {
-        return Some(configured.replace("{port}", &port.to_string()));
+        return Some(configured.replace("{port}", port_token));
     }
     let text = std::fs::read_to_string(dir.join("package.json")).ok()?;
     let package: Value = serde_json::from_str(&text).ok()?;
@@ -115,9 +127,9 @@ pub fn dev_command(dir: &Path, configured: &str, port: u16) -> Option<String> {
     // told when it runs the framework itself; anything else reads `$PORT`.
     let dev = name == "dev";
     let flags = if script.contains("next") || (dev && deps("next")) {
-        format!("-p {port} -H 127.0.0.1")
+        format!("-p {port_token} -H 127.0.0.1")
     } else if script.contains("vite") || (dev && deps("vite")) {
-        format!("--port {port} --host 127.0.0.1 --strictPort")
+        format!("--port {port_token} --host 127.0.0.1 --strictPort")
     } else {
         String::new()
     };
@@ -194,13 +206,46 @@ impl Previews {
     /// Stop any running preview for `run` and immediately start a fresh one against `branch`
     /// (or the project root when `None`), picking up newly merged or edited files.
     pub async fn restart(&self, run: &str, branch: Option<&str>) -> anyhow::Result<Status> {
+        self.restart_with_command(run, branch, None, None).await
+    }
+
+    pub async fn restart_with_command(
+        &self,
+        run: &str,
+        branch: Option<&str>,
+        command_override: Option<&str>,
+        preferred_port: Option<u16>,
+    ) -> anyhow::Result<Status> {
         self.stop(run);
         tokio::time::sleep(Duration::from_millis(60)).await;
-        self.start_on_port(run, branch, None).await
+        self.start_with_command(run, branch, command_override, preferred_port).await
+    }
+
+    /// Describe the command that would start this project's server without spawning it.
+    pub fn detect_project_command(&self) -> Option<(PathBuf, String)> {
+        let proj = self.project();
+        if let Ok(Some(loaded)) = crate::project_config::load(&proj)
+            && loaded.trusted
+            && let Some(cmd) = loaded.config.preview.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Some((proj, cmd.to_string()));
+        }
+        dev_command_and_dir_with_token(&proj, &self.command, "{port}")
     }
 
     /// Start the run's preview on a preferred `port` when given, or a free loopback port.
     pub async fn start_on_port(&self, run: &str, branch: Option<&str>, preferred_port: Option<u16>) -> anyhow::Result<Status> {
+        self.start_with_command(run, branch, None, preferred_port).await
+    }
+
+    /// Start a preview or project dev server with an optional custom shell command override.
+    pub async fn start_with_command(
+        &self,
+        run: &str,
+        branch: Option<&str>,
+        command_override: Option<&str>,
+        preferred_port: Option<u16>,
+    ) -> anyhow::Result<Status> {
         if let Some(status) = self.reserve(run).await {
             return Ok(status);
         }
@@ -233,6 +278,15 @@ impl Previews {
             }
             None => (proj.clone(), None),
         };
+        let explicit_cmd = command_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|cmd| {
+                cmd.replace("{port}", &port.to_string())
+                    .replace("$PORT", &port.to_string())
+                    .replace("${PORT}", &port.to_string())
+            });
+        let allow_static_fallback = explicit_cmd.is_none();
         let yaml_preview = loaded_yaml
             .as_ref()
             .filter(|l| l.trusted)
@@ -241,8 +295,9 @@ impl Previews {
                 cmd.replace("$PORT", &port.to_string())
                     .replace("${PORT}", &port.to_string())
             });
-        let Some((cmd_dir, command)) = yaml_preview
+        let Some((cmd_dir, command)) = explicit_cmd
             .map(|c| (dir.clone(), c))
+            .or_else(|| yaml_preview.map(|c| (dir.clone(), c)))
             .or_else(|| dev_command_and_dir(&dir, &self.command, port))
         else {
             if let Some(spa_dir) = crate::runtime::built_spa_dir(&dir) {
@@ -354,7 +409,7 @@ impl Previews {
             };
             let output = tail(&watched_log.lock().unwrap());
             let asked = watched.lock().unwrap().state == "stopped";
-            if !answered && !asked && crate::static_site::any_page(&served).is_some() {
+            if !answered && !asked && allow_static_fallback && crate::static_site::any_page(&served).is_some() {
                 let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
                     Ok(listener) => Some(listener),
                     Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0").await.ok(),

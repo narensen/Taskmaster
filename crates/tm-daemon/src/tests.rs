@@ -4692,6 +4692,41 @@ mod http {
     }
 
     #[tokio::test]
+    async fn project_server_lifecycle_starts_proxies_and_stops() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = seeded("project-server-api");
+        std::fs::create_dir_all(tmp.0.join("dist")).unwrap();
+        std::fs::write(tmp.0.join("dist/index.html"), "<html><body><h1>Workspace Dev Server</h1></body></html>").unwrap();
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let token = client.post("/api/pair", json!({ "code": code })).await.1["token"].as_str().unwrap().to_string();
+        client.token = Some(token.clone());
+
+        let (st_get, init) = client.get("/api/server").await;
+        assert_eq!(st_get, 200);
+        assert_eq!(init["state"], "none");
+
+        let (st_start, started) = client.post("/api/server/start", json!({})).await;
+        assert_eq!(st_start, 202, "{started}");
+        until("project server running", || async { client.get("/api/server").await.1["state"] == "running" }).await;
+
+        let (_, info) = client.get("/api/server").await;
+        let port = info["port"].as_u64().unwrap() as u16;
+        assert!(fetch(port, "/").await.is_some());
+
+        let mut stream = tokio::net::TcpStream::connect(&client.addr).await.unwrap();
+        let req = format!("GET /api/server/proxy/?token={token} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", client.addr);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200") && raw.contains("Workspace Dev Server"), "unexpected proxy response:\n{raw}");
+
+        let (st_stop, stopped) = client.post("/api/server/stop", json!({})).await;
+        assert_eq!(st_stop, 200, "{stopped}");
+        assert_eq!(stopped["state"], "stopped");
+    }
+
+    #[tokio::test]
     async fn two_mode_cancel_escalates_and_resumes_a_cancelled_run_keeping_passed_pages() {
         let tmp = seeded("api-two-mode-cancel");
         // Worker blocks on a barrier nobody else reaches, proving Force interrupts it immediately.

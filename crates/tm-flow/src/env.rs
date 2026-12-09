@@ -241,10 +241,10 @@ pub fn write_env_file(path: &Path, facts: &EnvFacts) -> anyhow::Result<bool> {
     }
     let mut rendered = serde_json::to_string_pretty(facts)?;
     rendered.push('\n');
-    if std::fs::read_to_string(&path).ok().as_deref() == Some(rendered.as_str()) {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(rendered.as_str()) {
         return Ok(false);
     }
-    std::fs::write(&path, rendered).with_context(|| format!("cannot write {}", path.display()))?;
+    std::fs::write(path, rendered).with_context(|| format!("cannot write {}", path.display()))?;
     Ok(true)
 }
 

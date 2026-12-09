@@ -90,6 +90,8 @@ test("composer model pills align horizontally, hold steady height, and resist di
   // Default Auto mode shows one borderless Logo+Model dropdown and hides Master/Workers split until explicit Swarm mode is chosen.
   await expect(page.getByTestId("master-model-picker")).toHaveCount(0);
   const modePicker = page.getByTestId("mode-picker");
+  // The route is lazy: measure only once it has rendered, or a loaded runner sees "Loading view…".
+  await expect(modePicker).toBeVisible();
   const layoutCheck = await page.evaluate(() => {
     const modeEl = document.querySelector('[data-testid="mode-picker"]');
     const modelEl = document.querySelector('[data-testid="agent-model-picker"]');

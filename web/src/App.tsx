@@ -1493,16 +1493,14 @@ export function App() {
 
   const labelForTab = useCallback((p: string): string => {
     if (p === "/" || p === "/runs") return "Home";
+    if (p === "/gallery") return "Gallery";
     if (p === "/runs/new") return "New Run";
     if (p.startsWith("/runs/")) return decodeURIComponent(p.slice("/runs/".length));
-    if (p === "/files") return "Files";
-    if (p === "/reviews") return "Reviews";
     if (p.startsWith("/reviews/")) return `Review ${decodeURIComponent(p.slice("/reviews/".length))}`;
-    if (p === "/knowledge") return "Knowledge";
-    if (p === "/settings") return "Settings";
-    if (p === "/computer") return "Computer";
-    if (p === "/bots") return "Bots";
-    return p.replace(/^\//, "") || "Home";
+    if (p.startsWith("/races/")) return `Race ${decodeURIComponent(p.slice("/races/".length))}`;
+    if (PAGE_NAMES[p]) return PAGE_NAMES[p]!;
+    const raw = p.replace(/^\//, "");
+    return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "Home";
   }, []);
 
   useEffect(() => {

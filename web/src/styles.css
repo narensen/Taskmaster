@@ -26369,3 +26369,307 @@ a,
   min-width: 0;
   flex: 1 1 auto;
 }
+
+/* ── T3-Code Calm Run Stream + UI Polish Fixes ──────────────────────────── */
+
+.shell .agent-card.is-solo-turn {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 2px 0 8px;
+  box-shadow: none;
+}
+
+.shell .agent-card.is-solo-turn > .agent-head-row > .agent-headline-bar {
+  padding: 6px 2px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+}
+
+.shell .agent-card.is-solo-turn > .agent-head-row > .agent-headline-bar:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+
+.shell .agent-card.is-solo-turn > .agent-head-row > .agent-headline-bar .agent-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+}
+
+.agent-clock {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.shell .agent-glimpse {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-left: none;
+  padding: 4px 2px 4px 20px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.shell .agent-glimpse:hover {
+  color: var(--ink);
+}
+
+.shell .agent-glimpse-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.shell .agent-thought-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 4px 2px;
+  background: transparent;
+  border: none;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.shell .agent-thought-toggle:hover {
+  color: var(--ink);
+}
+
+.agent-thought-ico,
+.work-group-ico {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.agent-thought-chev,
+.work-group-chev {
+  margin-left: auto;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.agent-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 0 6px;
+}
+
+.work-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.work-group-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px 4px 3px 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.work-group-head:hover {
+  color: var(--ink);
+}
+
+.work-group-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.work-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0 6px 14px;
+  margin-left: 6px;
+  border-left: 1px solid var(--line);
+}
+
+.stream-prose {
+  font-size: 13.5px;
+  line-height: 1.62;
+  color: var(--ink);
+  padding: 2px 0 4px;
+}
+
+.stream-prose p {
+  margin: 0 0 8px;
+}
+
+.stream-prose p:last-child {
+  margin-bottom: 0;
+}
+
+.stream-prose code,
+.stream-prose .known-path {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--ink);
+}
+
+.agent-foot-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.agent-files.compact {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.agent-foot-label {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.shell .agent-usage-bar {
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.shell .jump-live {
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-elev);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+
+.shell.theme-light .jump-live {
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
+}
+
+/* Fix <select> background shorthand tiling SVG chevron arrow across .comp-routine-mode */
+.shell select.comp-routine-mode {
+  background-color: var(--bg-elev);
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  padding-right: 28px;
+}
+
+/* Explicit compact labels for Routines form inputs */
+.comp-routine-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.comp-routine-field-label {
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+/* Fix Providers card header collision between id/name and action buttons */
+.provider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.provider-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 180px;
+}
+
+.provider-title > span.muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.provider-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 0 0 auto;
+}
+
+/* Balanced starter recipes grid with full unwrapped subtitles */
+.starter-recipes-grid {
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+}
+
+.recipe-card-sub {
+  white-space: normal;
+  overflow: visible;
+}
+
+/* Remove legacy bordered box on thought rows inside stream cards so brain + work rows sit flush */
+.shell .agent-card .agent-thought-row {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+}
+
+.shell .agent-card .agent-thought-row:hover {
+  background: transparent;
+  border-color: transparent;
+}
+
+.shell .agent-card .agent-activity {
+  padding: 4px 0 6px;
+  border-top: none;
+}
+
+.shell .agent-card .agent-thought-body {
+  padding: 4px 0 8px 20px;
+  border-top: none;
+}

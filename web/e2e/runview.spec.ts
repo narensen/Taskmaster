@@ -293,3 +293,39 @@ test("one-click Preview opens the panel, starts and embeds the app, supports vie
   await expect(page.getByTestId("live-preview-state")).toHaveText("stopped");
 });
 
+test("stream groups tool bursts into work summaries and renders sanitized inline prose", async ({ openFixture, page, daemon }) => {
+  test.setTimeout(60_000);
+  const headers = { "content-type": "application/json", authorization: `Bearer ${daemon.fixture!.token}` };
+  const before = ((await (await fetch(`${daemon.fixture!.url}/api/settings`, { headers })).json()) as { project: string }).project;
+  const made = await fetch(`${daemon.fixture!.url}/api/projects`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ name: `stream${Date.now().toString().slice(-6)}`, switch: true }),
+  });
+  expect(made.ok).toBe(true);
+  try {
+    await finishedRun(daemon.fixture!, "runview-stream-neat", "Plan this small product quickly. A bookshop with home, books, and cart.");
+    await openFixture("/runs/runview-stream-neat");
+
+    const homeWorker = page.locator("[data-agent='page:home'], [data-agent='unit:home']").first();
+    await homeWorker.getByTestId("agent-headline").click();
+    const activity = homeWorker.getByTestId("agent-activity");
+    await expect(activity).toBeVisible();
+    // Contiguous tool actions collapse into a T3-style work summary row rather than a flat noisy dump.
+    const workGroup = activity.getByTestId("work-group").first();
+    await expect(workGroup).toBeVisible();
+    await expect(workGroup).toContainText(/(?:Ran \d+ command|Changed \d+ file|Performed \d+ (?:other )?action)/);
+    // Readable prose appears inline in the stream instead of hiding behind Raw model output.
+    await expect(activity.locator(".stream-prose").first()).toContainText("types.ts:1");
+    // Clicking the work summary expands the underlying Step rows on demand.
+    await workGroup.locator(".work-group-head").click();
+    await expect(workGroup.locator(".work-group-body .step").first()).toBeVisible();
+  } finally {
+    await fetch(`${daemon.fixture!.url}/api/projects/open`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: before }),
+    });
+  }
+});
+

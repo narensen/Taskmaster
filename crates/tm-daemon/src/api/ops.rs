@@ -1754,17 +1754,35 @@ pub(super) async fn pr_sync(
         .or_else(|| flags.pr_url.clone())
         .or_else(|| meta.and_then(|m| m.branch));
 
-    let checks = if req.checks.is_empty() {
+    let (checks, comments) = if req.checks.is_empty() || req.comments.is_empty() {
         let project = app.project();
         let pr = default_pr.clone();
-        tokio::task::spawn_blocking(move || crate::pr_loop::fetch_gh_checks(&project, pr.as_deref()))
-            .await
-            .unwrap_or_default()
+        let need_checks = req.checks.is_empty();
+        let need_comments = req.comments.is_empty();
+        let (fetched_checks, fetched_comments) = tokio::task::spawn_blocking(move || {
+            let chk = if need_checks {
+                crate::pr_loop::fetch_gh_checks(&project, pr.as_deref())
+            } else {
+                Vec::new()
+            };
+            let cmts = if need_comments {
+                crate::pr_loop::fetch_gh_comments(&project, pr.as_deref())
+            } else {
+                Vec::new()
+            };
+            (chk, cmts)
+        })
+        .await
+        .unwrap_or_default();
+        (
+            if req.checks.is_empty() { fetched_checks } else { req.checks },
+            if req.comments.is_empty() { fetched_comments } else { req.comments },
+        )
     } else {
-        req.checks
+        (req.checks, req.comments)
     };
 
-    let queued = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &req.comments);
+    let queued = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &comments);
     for note in &queued {
         let _ = app.live().add_note(&id, &note.target, &note.text);
     }
@@ -1779,7 +1797,7 @@ pub(super) async fn pr_sync(
     let report = crate::pr_loop::PrSyncReport {
         checks,
         failing_checks,
-        comments_synced: req.comments.len(),
+        comments_synced: comments.len(),
         queued_notes: queued,
     };
     ok(json!({ "sync": report }))

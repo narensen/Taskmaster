@@ -4727,6 +4727,65 @@ mod http {
     }
 
     #[tokio::test]
+    async fn ship_targets_preview_capture_metadata_and_live_osv_parser_work() {
+        let tmp = seeded("api-ship-and-visual-capture");
+        std::fs::write(
+            tmp.0.join("package.json"),
+            r#"{"name":"tm-demo-pkg","version":"1.0.0","private":false}"#,
+        )
+        .unwrap();
+        let (_server, mut client, code) = server(&tmp, &World::new(Mode::Write)).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        // 1. Ship inspect lists npm target & git status; publish refuses dirty tree by default
+        let (st_ship, ship) = client.get("/api/ship").await;
+        assert_eq!(st_ship, 200, "{ship}");
+        assert!(
+            ship["targets"].as_array().unwrap().iter().any(|t| t["id"] == "npm" && t["name"] == "tm-demo-pkg"),
+            "{ship}"
+        );
+        let (st_pub, pub_err) = client.post("/api/ship/publish", json!({ "target": "npm" })).await;
+        assert_eq!(st_pub, 409, "{pub_err}");
+        assert!(pub_err["error"].as_str().unwrap().contains("uncommitted"), "{pub_err}");
+
+        // 2. Preview capture preserves Design Mode 2.0 instruction note & region rect
+        let planned = serde_json::to_value(plan(&[("ui", &[])])).unwrap();
+        let (st_run, _) = client.post("/api/runs", json!({ "id": "vis1", "plan": planned, "yes": true })).await;
+        assert_eq!(st_run, 202);
+        let _ = client.settled("vis1", "done").await;
+        let (st_cap, cap) = client
+            .post(
+                "/api/runs/vis1/preview/capture",
+                json!({
+                    "selector": ".hero-card [region 240x120]",
+                    "outer_html": "<div class=\"hero-card\">Hi</div>",
+                    "styles": { "width": "240px", "height": "120px" },
+                    "path": "/",
+                    "note": "Tighten card padding on desktop",
+                    "region": { "x": 10, "y": 20, "width": 240, "height": 120 }
+                }),
+            )
+            .await;
+        assert_eq!(st_cap, 200, "{cap}");
+        assert_eq!(cap["note"], "Tighten card padding on desktop");
+        assert_eq!(cap["region"]["width"], 240);
+
+        // 3. Live OSV response parser parses structured vulnerability records
+        let osv_sample = json!({
+            "vulns": [{
+                "id": "GHSA-test-1234",
+                "summary": "Prototype pollution in test fixture",
+                "database_specific": { "severity": "CRITICAL" }
+            }]
+        });
+        let parsed = crate::supply_chain::parse_osv_response_advisories(&osv_sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "GHSA-test-1234");
+        assert_eq!(parsed[0].severity, "critical");
+    }
+
+    #[tokio::test]
     async fn two_mode_cancel_escalates_and_resumes_a_cancelled_run_keeping_passed_pages() {
         let tmp = seeded("api-two-mode-cancel");
         // Worker blocks on a barrier nobody else reaches, proving Force interrupts it immediately.

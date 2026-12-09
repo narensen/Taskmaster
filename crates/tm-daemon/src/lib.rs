@@ -100,6 +100,7 @@ mod static_site;
 pub mod search;
 pub mod settings;
 pub mod share;
+pub mod ship;
 pub mod skills;
 pub mod swarm;
 pub mod updater;

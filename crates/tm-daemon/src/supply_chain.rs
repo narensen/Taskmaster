@@ -76,6 +76,75 @@ impl AdvisoryOracle for OfflineOracle {
     }
 }
 
+/// Live OSV.dev advisory oracle constrained by project egress rules and short timeout.
+/// Degrades gracefully to empty when offline, in tests, or when `api.osv.dev` is disallowed.
+pub struct LiveOsvOracle {
+    project: std::path::PathBuf,
+}
+
+impl LiveOsvOracle {
+    pub fn new(project: impl Into<std::path::PathBuf>) -> Self {
+        Self { project: project.into() }
+    }
+}
+
+pub fn parse_osv_response_advisories(val: &serde_json::Value) -> Vec<Advisory> {
+    val["vulns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let id = v["id"].as_str()?.to_string();
+            let summary = v["summary"]
+                .as_str()
+                .or_else(|| v["details"].as_str())
+                .unwrap_or("Security advisory")
+                .chars()
+                .take(160)
+                .collect();
+            let severity = v["database_specific"]["severity"]
+                .as_str()
+                .unwrap_or("high")
+                .to_ascii_lowercase();
+            Some(Advisory { id, summary, severity })
+        })
+        .collect()
+}
+
+impl AdvisoryOracle for LiveOsvOracle {
+    fn advisories(&self, dep: &AddedDependency) -> Vec<Advisory> {
+        if cfg!(test) || std::env::var_os("TASKMASTER_OFFLINE").is_some() {
+            return Vec::new();
+        }
+        if crate::egress::check_host_allowed(&self.project, "api.osv.dev").is_err() {
+            return Vec::new();
+        }
+        let mut body = serde_json::json!({
+            "package": {
+                "ecosystem": dep.ecosystem.osv_name(),
+                "name": dep.name,
+            }
+        });
+        if !dep.version.trim().is_empty() && dep.version != "latest" && dep.version != "*" {
+            body["version"] = serde_json::json!(dep.version);
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(3))
+            .build();
+        let Ok(resp) = agent
+            .post("https://api.osv.dev/v1/query")
+            .set("User-Agent", "taskmaster-daemon")
+            .send_json(body)
+        else {
+            return Vec::new();
+        };
+        let Ok(val) = resp.into_json::<serde_json::Value>() else {
+            return Vec::new();
+        };
+        parse_osv_response_advisories(&val)
+    }
+}
+
 pub const DEFAULT_ALLOWED_LICENSES: &[&str] = &[
     "MIT",
     "Apache-2.0",

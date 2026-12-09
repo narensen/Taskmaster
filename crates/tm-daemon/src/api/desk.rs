@@ -2315,6 +2315,37 @@ pub async fn stop_server(State(app): State<Arc<App>>) -> Reply {
     ok(server_view(&app))
 }
 
+#[derive(Deserialize, Default)]
+pub struct ShipTargetBody {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub otp: Option<String>,
+    #[serde(default)]
+    pub allow_dirty: bool,
+}
+
+/// `GET /api/ship` — inspect detected package/deploy targets and git readiness.
+pub async fn get_ship(State(app): State<Arc<App>>) -> Reply {
+    ok(crate::ship::inspect_ship_targets(&app.project()))
+}
+
+/// `POST /api/ship/dry-run` — run a non-mutating publish dry-run preflight.
+pub async fn ship_dry_run(State(app): State<Arc<App>>, Json(body): Json<ShipTargetBody>) -> Reply {
+    match crate::ship::run_ship_dry_run(&app.project(), &body.target).await {
+        Ok(res) => ok(res),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
+/// `POST /api/ship/publish` — execute an explicitly user-confirmed publish command.
+pub async fn ship_publish(State(app): State<Arc<App>>, Json(body): Json<ShipTargetBody>) -> Reply {
+    match crate::ship::run_ship_publish(&app.project(), &body.target, body.otp.as_deref(), body.allow_dirty).await {
+        Ok(res) => ok(res),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
 pub async fn server_proxy_root(
     State(app): State<Arc<App>>,
     Query(query): Query<HashMap<String, String>>,
@@ -2783,6 +2814,10 @@ pub struct PreviewCaptureBody {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    region: Option<Value>,
+    #[serde(default)]
     screenshot_data_url: Option<String>,
 }
 
@@ -2820,6 +2855,8 @@ pub async fn preview_capture(
         "outer_html": outer_html,
         "styles": body.styles,
         "path": body.path,
+        "note": body.note,
+        "region": body.region,
         "screenshot_data_url": body.screenshot_data_url,
     }))
 }

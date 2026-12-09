@@ -838,6 +838,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     }
     if let Some(code) = &code {
         code.attach_agent_tools(agent_tools.clone());
+        code.attach_dev_tools(dev_tools.clone());
     }
     let swarm_tools = crate::swarm::SwarmTools::new(
         project.clone(),
@@ -2781,6 +2782,7 @@ impl Driver {
             self.refresh_flow_and_commit();
         }
         self.write_status(ok)?;
+        let _ = self.run_lifecycle_hooks("on_finish", None, None);
         let summary_report = crate::report::compile_run_summary(&self.tree, &self.records, &self.id, &self.run, &self.last_timings);
         let _ = self.records.save_run_report(&self.id, &summary_report);
         self.persist()?;
@@ -5822,10 +5824,30 @@ impl Driver {
         }
         match browsed {
             Ok(Some(browsed)) => {
+                let mut visual_diffs = Vec::new();
                 for (page, png) in &browsed.screenshots {
+                    if let Ok(Some(prior)) = self.records.screenshot(&self.id, page)
+                        && prior != *png
+                    {
+                        let before_key = crate::runtime::screen_variant_key(page, "before");
+                        let _ = self.records.save_screenshot(&self.id, &before_key, &prior);
+                        if let Some((pct, diff_png)) = crate::runtime::compute_visual_diff(&prior, png).await {
+                            let diff_key = crate::runtime::screen_variant_key(page, "diff");
+                            let _ = self.records.save_screenshot(&self.id, &diff_key, &diff_png);
+                            visual_diffs.push(serde_json::json!({ "page": page, "changed_pct": pct }));
+                        }
+                    }
                     if let Err(err) = self.records.save_screenshot(&self.id, page, png) {
                         eprintln!("taskmaster: the screenshot of {page} was not kept: {err:#}");
                     }
+                }
+                for (key, png) in &browsed.extra_screenshots {
+                    if let Err(err) = self.records.save_screenshot(&self.id, key, png) {
+                        eprintln!("taskmaster: extra screenshot `{key}` was not kept: {err:#}");
+                    }
+                }
+                if !visual_diffs.is_empty() {
+                    self.terminal("preview", serde_json::json!({ "visual_diffs": visual_diffs }));
                 }
                 for note in &browsed.notes {
                     eprintln!("taskmaster: browser check: {note}");
@@ -5883,6 +5905,13 @@ impl Driver {
                     );
                 }
             }
+        }
+        if let Some(hook_err) = self.run_lifecycle_hooks("post_verify", None, None) {
+            let entry = ran.unowned.get_or_insert_with(String::new);
+            if !entry.is_empty() {
+                entry.push('\n');
+            }
+            entry.push_str(&hook_err);
         }
         Ok(ran)
     }
@@ -8982,15 +9011,21 @@ impl Driver {
             self.delivery = Some((branch, false));
             return;
         }
+        if let Some(hook_err) = self.run_lifecycle_hooks("pre_merge", None, Some(&branch)) {
+            eprintln!("taskmaster: pre_merge hook held `{branch}`:\n{hook_err}");
+            self.delivery = Some((branch, false));
+            return;
+        }
         // Item 3.3: inspect newly added dependencies for typosquats, advisories, or disallowed licenses.
         if std::env::var_os("TASKMASTER_ALLOW_UNVERIFIED_DEPS").is_none()
             && let Ok(diff) = git::git(&self.project, &["diff", &format!("HEAD..{branch}")])
         {
             let added = crate::supply_chain::parse_added_dependencies(&diff);
             if !added.is_empty() {
+                let oracle = crate::supply_chain::LiveOsvOracle::new(&self.project);
                 let verdict = crate::supply_chain::evaluate_dependencies(
                     &added,
-                    &crate::supply_chain::OfflineOracle,
+                    &oracle,
                     crate::supply_chain::DEFAULT_ALLOWED_LICENSES,
                 );
                 if !verdict.allowed {
@@ -9038,6 +9073,7 @@ impl Driver {
             let _ = git::git(&self.project, &["branch", "-D", &branch]);
             self.branch = None;
             eprintln!("taskmaster: merged `{branch}` into the project");
+            let _ = self.run_lifecycle_hooks("post_merge", None, Some(&branch));
             if let Err(err) = self.flush_citations() {
                 eprintln!("taskmaster: citations were not recorded, so these pages rebuild next time: {err:#}");
             }
@@ -9048,6 +9084,39 @@ impl Driver {
             );
         }
         self.delivery = Some((branch, merged));
+    }
+
+    /// Execute trusted `taskmaster.yaml` lifecycle hooks matching `event`, returning blocking error text if halted.
+    fn run_lifecycle_hooks(&self, event: &str, tool: Option<&str>, target: Option<&str>) -> Option<String> {
+        let Some(cfg) = &self.project_config else { return None };
+        if !cfg.trusted || !cfg.config.hooks.iter().any(|h| h.event.eq_ignore_ascii_case(event)) {
+            return None;
+        }
+        let ctx = crate::hooks::HookContext {
+            worktree: &self.tree,
+            run_id: &self.id,
+            event,
+            tool,
+            target,
+        };
+        match crate::hooks::run_hooks(cfg, &ctx) {
+            Ok(outcomes) => {
+                let mut blocked = Vec::new();
+                for o in &outcomes {
+                    let line = format!("[hook {}:{}] {} ({}ms)", event, o.name, if o.ok { "ok" } else { o.fail_mode.as_str() }, o.duration_ms);
+                    self.terminal("output", serde_json::json!({ "ok": o.ok || !o.blocked, "text": line }));
+                    if o.blocked {
+                        let detail = if o.stderr.trim().is_empty() { o.stdout.trim() } else { o.stderr.trim() };
+                        blocked.push(format!("Hook `{}` ({event}) blocked execution: {detail}", o.name));
+                    }
+                }
+                (!blocked.is_empty()).then(|| blocked.join("\n"))
+            }
+            Err(err) => {
+                eprintln!("taskmaster: lifecycle hook `{event}` failed to run: {err:#}");
+                None
+            }
+        }
     }
 
     /// Offer a promoted entry to the shared Commons. Promotion already happened here, so

@@ -5,6 +5,7 @@ import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
 import { openMainRoute } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
+import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 
 /** Floating transparent always-on-top Dots / Bot companion route (`/orb`). */
@@ -14,9 +15,11 @@ export function OrbCompanion() {
   const [draft, setDraft] = useState("");
   const [interim, setInterim] = useState("");
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenId = useRef<string | null>(null);
+  const pendingCancelRef = useRef(false);
 
   useEffect(() => {
     void api.bots().then((res) => {
@@ -30,14 +33,54 @@ export function OrbCompanion() {
     }, () => {});
   }, []);
 
-  const sendMessage = async (text: string) => {
+  const speakShort = (text: string) => {
+    void voiceRef.current?.speak(text, { voice: bot?.voice, botId: bot?.id });
+  };
+
+  const sendMessage = async (text: string, fromVoice = false) => {
     const clean = text.trim();
     if (!clean) return;
     setDraft("");
     setInterim("");
     try {
+      const route = classifySpokenTurn({
+        text: clean,
+        is_speaking: voicePhase === "speaking",
+        job_status: session?.status ?? "",
+        secret_handoff: session?.status === "needs_human" && session?.handoff?.category === "secret",
+        pending_cancel_confirm: pendingCancelRef.current,
+        has_open_draft: false,
+        via_push_to_talk: fromVoice,
+      });
+      pendingCancelRef.current = route.action === "confirm_cancel";
+
+      if (route.action === "barge_in_only") {
+        voiceRef.current?.stopSpeaking();
+        return;
+      }
+      if (route.action === "block_secret" || route.action === "tap_required_to_send" || route.action === "confirm_cancel") {
+        if (route.spoken_prompt) speakShort(route.spoken_prompt);
+        return;
+      }
+      if (route.action === "cancel_confirmed" && session?.id) {
+        await api.cancelComputerSession(session.id);
+        speakShort(route.spoken_prompt || "Stopped the job.");
+        return;
+      }
+      if (route.action === "steer" && session?.id) {
+        await api.steerComputerSession(session.id, route.payload);
+        if (fromVoice) speakShort("Steer sent.");
+        return;
+      }
+      if (route.action === "ask" && session?.id) {
+        const res = await api.askComputerSession(session.id, route.payload);
+        if (res.session) setSession(res.session);
+        if (res.aside?.answer) speakShort(res.aside.answer);
+        return;
+      }
+      if (fromVoice) speakShort("On it.");
       const started = await api.startComputerSession({
-        task: clean,
+        task: route.payload || clean,
         bot_id: bot?.id || "taskmaster-pa",
         parent_session_id: session?.id,
       });
@@ -52,12 +95,16 @@ export function OrbCompanion() {
       onPhase: setVoicePhase,
       onLevel: setAudioLevel,
       onInterim: setInterim,
-      onTranscript: (text) => void sendMessage(text),
+      onFallbackChange: setVoiceCloudFallback,
+      onTranscript: (text, meta) => {
+        if (meta?.cloudFallback) setVoiceCloudFallback(true);
+        void sendMessage(text, true);
+      },
     });
     voiceRef.current = vc;
     return () => vc.dispose();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bot?.id, session?.id]);
+  }, [bot?.id, session?.id, session?.status]);
 
   useEffect(() => {
     if (!session || session.status !== "running") return;
@@ -200,9 +247,9 @@ export function OrbCompanion() {
         </div>
       </div>
 
-      {(interim || replyPreview) && (
+      {(interim || replyPreview || formatVoiceStateLine(voicePhase, voiceCloudFallback)) && (
         <div className="orb-companion-caption small muted clip">
-          {interim || replyPreview}
+          {interim || replyPreview || formatVoiceStateLine(voicePhase, voiceCloudFallback)}
         </div>
       )}
 

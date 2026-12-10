@@ -15,12 +15,14 @@ export function BotJobCard({
   onStop,
   onResume,
   onSwitchProvider,
+  voiceStateLine,
 }: {
   turn: ComputerSession;
   onSteer: (text: string) => Promise<void>;
   onStop: () => Promise<void>;
   onResume?: () => Promise<void>;
   onSwitchProvider?: () => void;
+  voiceStateLine?: string | null;
 }) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [open, setOpen] = useState(false);
@@ -77,6 +79,11 @@ export function BotJobCard({
             <span className="job-milestone clip" data-testid="bot-job-milestone">
               {latestMilestone(turn)}
             </span>
+            {voiceStateLine && (
+              <span className="job-voice-line clip" data-testid="bot-job-voice-state">
+                {voiceStateLine}
+              </span>
+            )}
           </span>
           <ChevronDown size={14} className="job-card-chev" aria-hidden />
         </button>

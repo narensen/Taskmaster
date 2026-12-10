@@ -201,3 +201,71 @@ export interface NativeProviderInfo {
   has_key: boolean;
   preset: boolean;
 }
+
+export interface BotSummary {
+  id: string;
+  name: string;
+  tagline?: string;
+  avatar?: string;
+  voice?: string;
+  auto_speak?: boolean;
+  pinned?: boolean;
+}
+
+export interface BotMilestone {
+  seq: number;
+  ts: number;
+  text: string;
+  kind: string;
+}
+
+export interface BotAside {
+  ts: number;
+  question: string;
+  answer: string;
+  source: string;
+}
+
+export interface BotSteerNote {
+  ts: number;
+  text: string;
+  state: string;
+}
+
+export interface BotJobState {
+  milestones: BotMilestone[];
+  asides: BotAside[];
+  steers: BotSteerNote[];
+  status_line?: string;
+}
+
+export interface ComputerSessionSummary {
+  id: string;
+  bot_id?: string;
+  bot_name?: string;
+  task: string;
+  status: "running" | "needs_human" | "paused" | "done" | "failed" | "cancelled" | string;
+  created_at: number;
+  parent_session_id?: string | null;
+  final_reply?: string;
+  error?: string | null;
+  handoff?: {
+    id: string;
+    category: string;
+    reason: string;
+    instructions: string;
+    options?: string[];
+  } | null;
+  job?: BotJobState;
+}
+
+export interface BotMessageRow {
+  message_key: string;
+  seq: number;
+  bot_id: string;
+  session_id: string;
+  role: "user" | "assistant" | "aside" | "steer" | "milestone" | "handoff" | "system" | string;
+  text: string;
+  via?: string;
+  created_at?: string;
+}

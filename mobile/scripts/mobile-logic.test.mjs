@@ -1,5 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import * as moduleApi from "node:module";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Resolve extensionless TypeScript imports (like `../store/machineLogic`) when running `.ts` sources directly under Node ESM.
+if (typeof moduleApi.registerHooks === "function") {
+  moduleApi.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        !/\.[a-z0-9]+$/i.test(specifier) &&
+        context.parentURL?.startsWith("file://")
+      ) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+        if (existsSync(candidate)) {
+          return nextResolve(`${specifier}.ts`, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
 import { parseUnifiedDiff, classifyFlowLayer, detectRiskTag } from "../src/components/diffParser.ts";
 import { parseDesignMessage, formatDesignSteeringNote } from "../src/components/PreviewDesignBridge.ts";
 import {
@@ -9,6 +33,12 @@ import {
   detectLidCloseFailover,
 } from "../src/store/machineLogic.ts";
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
+import { classifySpokenTurn, formatVoiceStateLine } from "../src/voice/voiceRouting.ts";
+import {
+  classifySpokenTurn as webClassifySpokenTurn,
+  splitSpeechSentences,
+} from "../../web/src/voiceRouting.ts";
+const { TaskmasterClient } = await import("../src/transport/client.ts");
 
 test("parsePairingUri parses taskmaster:// deep links, Tailscale URLs, and Oracle VM JSON", () => {
   const ts = parsePairingUri("http://100.88.12.5:8737/pair#code=ABCD-1234");
@@ -189,4 +219,115 @@ test("PreviewDesignBridge parses selection payload and formats grounded note", (
   assert.match(note, /140x44/);
   assert.match(note, /Increase tap target height to 48px/);
   assert.equal(parseDesignMessage('{"type":"other"}'), null);
+});
+
+test("shared spoken-turn router keeps parity across web and mobile", () => {
+  const cases = [
+    { text: "stop", is_speaking: true, job_status: "running" },
+    { text: "how's it going?", job_status: "running" },
+    { text: "also skip crypto accounts", job_status: "running" },
+    { text: "stop", job_status: "running" },
+    { text: "yes", pending_cancel_confirm: true, job_status: "running" },
+    { text: "here is my otp code", job_status: "needs_human", secret_handoff: true },
+    { text: "send it now", has_open_draft: true, voice_send_enabled: false, via_push_to_talk: true, ms_since_readback: 2000 },
+    { text: "send it now", has_open_draft: true, voice_send_enabled: true, via_push_to_talk: true, ms_since_readback: 2000 },
+  ];
+  for (const c of cases) {
+    assert.deepEqual(classifySpokenTurn(c), webClassifySpokenTurn(c));
+  }
+  assert.equal(classifySpokenTurn(cases[0]).action, "barge_in_only");
+  assert.equal(classifySpokenTurn(cases[1]).progress_only, true);
+  assert.equal(classifySpokenTurn(cases[2]).action, "steer");
+  assert.equal(classifySpokenTurn(cases[3]).spoken_prompt, "Stop the job, yes?");
+  assert.equal(classifySpokenTurn(cases[4]).action, "cancel_confirmed");
+  assert.equal(classifySpokenTurn(cases[5]).action, "block_secret");
+  assert.equal(classifySpokenTurn(cases[6]).action, "tap_required_to_send");
+  assert.equal(classifySpokenTurn(cases[7]).action, "send_draft_now");
+
+  assert.equal(formatVoiceStateLine("listening", false), "Voice: listening");
+  assert.equal(formatVoiceStateLine("speaking", true), "Voice: speaking · cloud fallback");
+  assert.deepEqual(
+    splitSpeechSentences("First short clause is ready. Second sentence follows cleanly!"),
+    ["First short clause is ready.", "Second sentence follows cleanly!"]
+  );
+});
+
+test("TaskmasterClient supports direct bot job routes and Supabase relay catch-up", async () => {
+  const directCalls = [];
+  const directClient = new TaskmasterClient(
+    {
+      id: "m1",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://192.168.1.50:8737",
+      token: "tok-1",
+      tier: "direct",
+      online: true,
+    },
+    async (url, init) => {
+      directCalls.push({ url: String(url), method: init?.method, body: init?.body });
+      if (String(url).endsWith("/ask")) {
+        return new Response(
+          JSON.stringify({ aside: { ts: 1, question: "status?", answer: "Working (5s).", source: "digest" } }),
+          { status: 200 }
+        );
+      }
+      if (String(url).endsWith("/steer")) {
+        return new Response(JSON.stringify({ outcome: "queued" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+  );
+
+  const askRes = await directClient.askComputerSession("cs-1", "status?");
+  assert.equal(askRes.aside.answer, "Working (5s).");
+  const steerRes = await directClient.steerComputerSession("cs-1", "focus on docs");
+  assert.equal(steerRes.outcome, "queued");
+  assert.match(directCalls[0].url, /\/api\/computer\/sessions\/cs-1\/ask$/);
+  assert.match(directCalls[1].url, /\/api\/computer\/sessions\/cs-1\/steer$/);
+
+  const relayUrls = [];
+  const relayClient = new TaskmasterClient(
+    {
+      id: "m2",
+      name: "Laptop",
+      role: "laptop",
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "anon-key",
+      supabaseMachineId: "mach-1",
+      supabasePhoneToken: "jwt-1",
+      tier: "relay",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      relayUrls.push({ url: s, method: init?.method, body: init?.body });
+      if (s.includes("/rest/v1/tm_bot_messages")) {
+        return new Response(
+          JSON.stringify([{ message_key: "cs-1:reply", seq: 6, bot_id: "taskmaster-pa", session_id: "cs-1", role: "assistant", text: "Done." }]),
+          { status: 200 }
+        );
+      }
+      if (init?.method === "POST" && s.includes("/rest/v1/tm_commands")) {
+        return new Response(JSON.stringify([{ id: "cmd-99" }]), { status: 201 });
+      }
+      if (s.includes("/rest/v1/tm_commands?id=eq.cmd-99")) {
+        return new Response(
+          JSON.stringify([{ status: "done", result_json: { ok: true, wav_base64: "UklGRg==", cloud_fallback: true } }]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+  );
+
+  const catchup = await relayClient.listBotMessages("taskmaster-pa", 5);
+  assert.equal(catchup.length, 1);
+  assert.equal(catchup[0].text, "Done.");
+  assert.match(relayUrls[0].url, /seq=gt\.5/);
+
+  const tts = await relayClient.synthesizeSpeech("Hello phone");
+  assert.equal(tts.wavBase64, "UklGRg==");
+  assert.equal(tts.cloudFallback, true);
+  assert.match(String(relayUrls[1].body), /voice\.speak/);
 });

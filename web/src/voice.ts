@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { splitSpeechSentences } from "./voiceRouting";
 
 export type VoicePhase = "idle" | "listening" | "processing" | "speaking";
 
@@ -6,7 +7,8 @@ export interface VoiceCallbacks {
   onPhase?: (phase: VoicePhase) => void;
   onLevel?: (level: number) => void;
   onInterim?: (text: string) => void;
-  onTranscript?: (text: string) => void;
+  onTranscript?: (text: string, meta?: { viaPushToTalk: boolean; cloudFallback: boolean }) => void;
+  onFallbackChange?: (cloudFallback: boolean) => void;
   onError?: (message: string) => void;
 }
 
@@ -40,18 +42,75 @@ interface SpeechRecognitionLike {
   abort: () => void;
 }
 
-/** Strip markdown noise so spoken replies sound natural without reading asterisks or URLs aloud. */
+const WORKLET_PROCESSOR_SRC = `
+class TmPcmCaptureProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0]?.[0];
+    if (ch && ch.length > 0) {
+      const copy = new Float32Array(ch.length);
+      copy.set(ch);
+      this.port.postMessage(copy, [copy.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('tm-pcm16-capture', TmPcmCaptureProcessor);
+`;
+
+/** Strip markdown & URLs so spoken replies stay concise and natural aloud. */
 export function stripMarkdownForSpeech(raw: string): string {
   return raw
     .replace(/```[\s\S]*?```/g, " Code block omitted. ")
     .replace(/`([^`]+)`/g, "$1")
     .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, "link")
     .replace(/^\s{0,3}#{1,6}\s+/gm, "")
     .replace(/[*_~>]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 1800);
+}
+
+/** Resample float mono samples to 16 kHz and encode as a compact PCM16 RIFF/WAVE Blob. */
+function encodePcm16WavBlob(chunks: Float32Array[], sourceRate: number): Blob {
+  let totalLen = 0;
+  for (const c of chunks) totalLen += c.length;
+  const targetRate = 16000;
+  const outLen = Math.max(1, Math.round((totalLen * targetRate) / Math.max(8000, sourceRate)));
+  const merged = new Float32Array(totalLen);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.length;
+  }
+  const pcmBytes = outLen * 2;
+  const buf = new ArrayBuffer(44 + pcmBytes);
+  const dv = new DataView(buf);
+  const writeStr = (pos: number, s: string) => {
+    for (let i = 0; i < s.length; i++) dv.setUint8(pos + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  dv.setUint32(4, 36 + pcmBytes, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true);
+  dv.setUint32(24, targetRate, true);
+  dv.setUint32(28, targetRate * 2, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  writeStr(36, "data");
+  dv.setUint32(40, pcmBytes, true);
+
+  const ratio = totalLen / outLen;
+  for (let i = 0; i < outLen; i++) {
+    const srcIdx = Math.min(totalLen - 1, Math.floor(i * ratio));
+    const sample = Math.max(-1, Math.min(1, merged[srcIdx] ?? 0));
+    dv.setInt16(44 + i * 2, Math.round(sample * 32767), true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -63,28 +122,54 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+function computeZeroCrossingRatio(samples: Float32Array): number {
+  if (samples.length < 2) return 0;
+  let crossings = 0;
+  for (let i = 1; i < samples.length; i++) {
+    if ((samples[i - 1]! >= 0 && samples[i]! < 0) || (samples[i - 1]! < 0 && samples[i]! >= 0)) {
+      crossings += 1;
+    }
+  }
+  return crossings / samples.length;
+}
+
 /**
- * Full-duplex Web Audio + Server/Browser STT & TTS controller.
- * Drives live RMS levels (`onLevel`) for the 3D Dots Orb during both user speech and bot playback,
- * with automatic barge-in cancellation when the user interrupts.
+ * Full-duplex Web AudioWorklet + Server/Local STT & streaming sentence Kokoro TTS controller.
+ * - Captures 16 kHz mono WAV via `AudioWorkletNode` (zero ffmpeg transcode on local speech worker),
+ *   falling back to `MediaRecorder` when AudioWorklet is unavailable.
+ * - Replaces the old 1450 ms silence timer with 320 ms adaptive endpointing (`vadEndpointMs`).
+ * - Supports `<150 ms` barge-in with speaker echo guard while TTS is playing.
  */
 export class VoiceController {
   private phase: VoicePhase = "idle";
   private callbacks: VoiceCallbacks;
   private audioCtx: AudioContext | null = null;
+  private workletLoaded = false;
   private levelRaf: number | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
   private fallbackSpeechTimer: number | null = null;
+  private playbackSeq = 0;
+  private bargeInStream: MediaStream | null = null;
+  private bargeInRaf: number | null = null;
+  private bargeInHotFrames = 0;
 
   private micStream: MediaStream | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private workletSource: MediaStreamAudioSourceNode | null = null;
+  private workletSilenceGain: GainNode | null = null;
+  private pcmChunks: Float32Array[] = [];
   private recorder: MediaRecorder | null = null;
   private chunks: BlobPart[] = [];
   private recognition: SpeechRecognitionLike | null = null;
   private browserFinalText = "";
   private browserInterimText = "";
   private continuousVad = false;
+  private startedViaPushToTalk = true;
+  private vadEndpointMs = 320;
   private heardSpeechInUtterance = false;
+  private speechStartedAt = 0;
   private silenceSince = 0;
+  private cloudFallback = false;
 
   constructor(callbacks: VoiceCallbacks = {}) {
     this.callbacks = callbacks;
@@ -94,8 +179,19 @@ export class VoiceController {
     this.callbacks = callbacks;
   }
 
+  setVadEndpointMs(ms: number) {
+    this.vadEndpointMs = Math.max(180, Math.min(1500, ms || 320));
+  }
+
   getPhase(): VoicePhase {
     return this.phase;
+  }
+
+  private setCloudFallback(next: boolean) {
+    if (this.cloudFallback !== next) {
+      this.cloudFallback = next;
+      this.callbacks.onFallbackChange?.(next);
+    }
   }
 
   private setPhase(next: VoicePhase) {
@@ -117,6 +213,7 @@ export class VoiceController {
     if (!Ctor) return null;
     if (!this.audioCtx || this.audioCtx.state === "closed") {
       this.audioCtx = new Ctor();
+      this.workletLoaded = false;
     }
     if (this.audioCtx.state === "suspended") {
       void this.audioCtx.resume().catch(() => {});
@@ -130,6 +227,76 @@ export class VoiceController {
       this.levelRaf = null;
     }
     this.emitLevel(0);
+  }
+
+  private stopBargeInMonitor() {
+    if (this.bargeInRaf !== null) {
+      window.cancelAnimationFrame(this.bargeInRaf);
+      this.bargeInRaf = null;
+    }
+    this.bargeInHotFrames = 0;
+    if (this.bargeInStream) {
+      this.bargeInStream.getTracks().forEach((t) => t.stop());
+      this.bargeInStream = null;
+    }
+  }
+
+  /** Monitor mic during playback so speaking stops TTS within <150ms while filtering speaker bleed. */
+  private async startBargeInMonitor(seq: number) {
+    this.stopBargeInMonitor();
+    if (!this.continuousVad || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      if (seq !== this.playbackSeq || this.phase !== "speaking") {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      const ctx = this.ensureAudioContext();
+      if (!ctx) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.bargeInStream = stream;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const bins = new Uint8Array(analyser.fftSize);
+      const loop = () => {
+        if (seq !== this.playbackSeq || this.phase !== "speaking") {
+          this.stopBargeInMonitor();
+          return;
+        }
+        analyser.getByteTimeDomainData(bins);
+        let sum = 0;
+        for (let i = 0; i < bins.length; i++) {
+          const v = (bins[i]! - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / bins.length);
+        // Echo guard threshold requires sustained foreground voice across ~2 animation frames (~33ms).
+        if (rms > 0.065) {
+          this.bargeInHotFrames += 1;
+          if (this.bargeInHotFrames >= 3) {
+            this.stopSpeaking();
+            void this.startListening({ autoVad: true });
+            return;
+          }
+        } else {
+          this.bargeInHotFrames = 0;
+        }
+        this.bargeInRaf = window.requestAnimationFrame(loop);
+      };
+      this.bargeInRaf = window.requestAnimationFrame(loop);
+    } catch {
+      // Mic permission declined or unavailable during playback.
+    }
   }
 
   private startAnalyserMeter(analyser: AnalyserNode, onSample?: (rms: number) => void) {
@@ -152,6 +319,8 @@ export class VoiceController {
 
   /** Immediately stop any bot TTS playback (barge-in or cancel). */
   stopSpeaking() {
+    this.playbackSeq += 1;
+    this.stopBargeInMonitor();
     if (this.activeSource) {
       try {
         this.activeSource.onended = null;
@@ -179,49 +348,98 @@ export class VoiceController {
     }
   }
 
-  async speak(text: string, opts?: { voice?: string; botId?: string }): Promise<void> {
+  /** Stream speech sentence-by-sentence with parallel next-clause prefetch for fast TTFA. */
+  async speak(text: string, opts?: { voice?: string; botId?: string; bargeInMonitor?: boolean }): Promise<void> {
     const clean = stripMarkdownForSpeech(text);
     if (!clean) return;
 
     this.stopSpeaking();
+    const seq = this.playbackSeq;
     this.setPhase("speaking");
+    if (opts?.bargeInMonitor ?? this.continuousVad) {
+      void this.startBargeInMonitor(seq);
+    }
 
-    try {
-      const wavBlob = await api.computerVoiceSpeak({
-        text: clean,
+    const sentences = splitSpeechSentences(clean);
+    const speakStarted = performance.now();
+    let firstAudioMs = 0;
+    let lastTtsEngine: string | null = null;
+    let usedCloud = false;
+
+    const fetchChunk = (clause: string) =>
+      api.computerVoiceSpeakMeta({
+        text: clause,
         voice: opts?.voice,
         bot_id: opts?.botId,
       });
-      if (this.phase !== "speaking") return;
+
+    try {
       const ctx = this.ensureAudioContext();
-      if (ctx) {
-        const buf = await ctx.decodeAudioData(await wavBlob.arrayBuffer());
-        if (this.phase !== "speaking") return;
-        const src = ctx.createBufferSource();
-        src.buffer = buf;
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        src.connect(analyser);
-        analyser.connect(ctx.destination);
-        this.activeSource = src;
-        this.startAnalyserMeter(analyser);
-        await new Promise<void>((resolve) => {
-          src.onended = () => resolve();
-          src.start(0);
-        });
-        if (this.activeSource === src) {
-          this.activeSource = null;
-          this.stopMeter();
+      if (ctx && sentences.length > 0) {
+        let pending = fetchChunk(sentences[0]!);
+        for (let i = 0; i < sentences.length; i++) {
+          if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+          const res = await pending;
+          if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+          const nextPending =
+            i + 1 < sentences.length ? fetchChunk(sentences[i + 1]!) : null;
+          lastTtsEngine = res.engine;
+          if (res.cloudFallback) usedCloud = true;
+
+          const buf = await ctx.decodeAudioData(await res.blob.arrayBuffer());
+          if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+          if (firstAudioMs === 0) {
+            firstAudioMs = Math.round(performance.now() - speakStarted);
+          }
+
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          analyser.connect(ctx.destination);
+          this.activeSource = src;
+          this.startAnalyserMeter(analyser);
+          await new Promise<void>((resolve) => {
+            src.onended = () => resolve();
+            src.start(0);
+          });
+          if (this.activeSource === src) {
+            this.activeSource = null;
+            this.stopMeter();
+          }
+          if (nextPending) pending = nextPending;
+        }
+        if (usedCloud) this.setCloudFallback(true);
+        if (firstAudioMs > 0) {
+          void api
+            .recordVoiceLatency({
+              ts_unix: Math.floor(Date.now() / 1000),
+              device: "laptop",
+              vad_ms: 0,
+              stt_ms: 0,
+              grounding_ms: 0,
+              llm_first_sentence_ms: 0,
+              tts_first_audio_ms: firstAudioMs,
+              total_ms: firstAudioMs,
+              tts_engine: lastTtsEngine,
+              cloud_fallback: usedCloud,
+            })
+            .catch(() => {});
+        }
+        if (seq === this.playbackSeq && this.phase === "speaking") {
+          this.stopBargeInMonitor();
           this.setPhase("idle");
         }
         return;
       }
     } catch {
-      // Fall back to browser speechSynthesis cleanly when server TTS is unconfigured.
+      // Fall back cleanly to browser Web Speech when server TTS cannot run.
     }
 
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      this.setPhase("idle");
+      this.stopBargeInMonitor();
+      if (seq === this.playbackSeq) this.setPhase("idle");
       return;
     }
 
@@ -240,29 +458,37 @@ export class VoiceController {
             this.fallbackSpeechTimer = null;
           }
           this.emitLevel(0);
-          if (this.phase === "speaking") this.setPhase("idle");
+          this.stopBargeInMonitor();
+          if (seq === this.playbackSeq && this.phase === "speaking") this.setPhase("idle");
           resolve();
         };
         utter.onend = done;
         utter.onerror = done;
         window.speechSynthesis.speak(utter);
       } catch {
-        this.setPhase("idle");
+        this.stopBargeInMonitor();
+        if (seq === this.playbackSeq) this.setPhase("idle");
         resolve();
       }
     });
   }
 
-  /** Start microphone capture (push-to-talk or hands-free `autoVad` silence cutoff). */
-  async startListening(opts?: { autoVad?: boolean }): Promise<void> {
+  /** Start microphone capture via AudioWorklet PCM (or MediaRecorder fallback) + adaptive VAD. */
+  async startListening(opts?: { autoVad?: boolean; vadEndpointMs?: number }): Promise<void> {
     this.stopSpeaking();
     await this.abortListening();
 
     this.continuousVad = Boolean(opts?.autoVad);
+    this.startedViaPushToTalk = !this.continuousVad;
+    if (opts?.vadEndpointMs !== undefined) {
+      this.setVadEndpointMs(opts.vadEndpointMs);
+    }
     this.heardSpeechInUtterance = false;
+    this.speechStartedAt = 0;
     this.silenceSince = 0;
     this.browserFinalText = "";
     this.browserInterimText = "";
+    this.pcmChunks = [];
 
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
@@ -273,7 +499,13 @@ export class VoiceController {
     let stream: MediaStream | null = null;
     try {
       if (navigator.mediaDevices?.getUserMedia) {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
       }
     } catch (err) {
       if (!SR) {
@@ -305,7 +537,10 @@ export class VoiceController {
           }
           this.browserFinalText = finalTxt.trim();
           this.browserInterimText = interimTxt.trim();
-          const combined = [this.browserFinalText, this.browserInterimText].filter(Boolean).join(" ").trim();
+          const combined = [this.browserFinalText, this.browserInterimText]
+            .filter(Boolean)
+            .join(" ")
+            .trim();
           if (combined) {
             this.heardSpeechInUtterance = true;
             this.callbacks.onInterim?.(combined);
@@ -321,53 +556,150 @@ export class VoiceController {
 
     if (stream) {
       const ctx = this.ensureAudioContext();
-      if (ctx) {
-        const src = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        src.connect(analyser);
-        this.startAnalyserMeter(analyser, (rms) => {
-          if (!this.continuousVad) return;
-          const now = performance.now();
-          if (rms > 0.08) {
-            this.heardSpeechInUtterance = true;
-            this.silenceSince = 0;
-          } else if (this.heardSpeechInUtterance) {
-            if (this.silenceSince === 0) this.silenceSince = now;
-            else if (now - this.silenceSince > 1450 && this.phase === "listening") {
-              this.silenceSince = 0;
-              void this.stopListening();
+      let attachedWorklet = false;
+      if (ctx && typeof AudioWorkletNode !== "undefined" && ctx.audioWorklet) {
+        try {
+          if (!this.workletLoaded) {
+            const url = URL.createObjectURL(
+              new Blob([WORKLET_PROCESSOR_SRC], { type: "application/javascript" }),
+            );
+            try {
+              await ctx.audioWorklet.addModule(url);
+              this.workletLoaded = true;
+            } finally {
+              URL.revokeObjectURL(url);
             }
           }
-        });
+          if (this.phase === "listening" && this.micStream === stream) {
+            const src = ctx.createMediaStreamSource(stream);
+            const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
+            const mute = ctx.createGain();
+            mute.gain.value = 0;
+            node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+              const samples = ev.data;
+              if (!samples || samples.length === 0) return;
+              this.pcmChunks.push(samples);
+              let sum = 0;
+              for (let i = 0; i < samples.length; i++) sum += samples[i]! * samples[i]!;
+              const rawRms = Math.sqrt(sum / samples.length);
+              const zcr = computeZeroCrossingRatio(samples);
+              const rms = Math.min(1, rawRms * 5.0);
+              this.emitLevel(rms);
+              // Speech band has voice energy with speech-range ZCR (<0.42 filters steady high-freq fan noise).
+              const speechLikely = rawRms > 0.015 && zcr < 0.42;
+              if (this.continuousVad) {
+                const now = performance.now();
+                if (speechLikely) {
+                  if (!this.heardSpeechInUtterance) {
+                    this.heardSpeechInUtterance = true;
+                    this.speechStartedAt = now;
+                  }
+                  this.silenceSince = 0;
+                } else if (this.heardSpeechInUtterance && now - this.speechStartedAt > 250) {
+                  if (this.silenceSince === 0) this.silenceSince = now;
+                  else if (now - this.silenceSince >= this.vadEndpointMs && this.phase === "listening") {
+                    this.silenceSince = 0;
+                    void this.stopListening();
+                  }
+                }
+              }
+            };
+            src.connect(node);
+            node.connect(mute);
+            mute.connect(ctx.destination);
+            this.workletSource = src;
+            this.workletNode = node;
+            this.workletSilenceGain = mute;
+            attachedWorklet = true;
+          }
+        } catch {
+          attachedWorklet = false;
+        }
       }
 
-      if (typeof MediaRecorder !== "undefined") {
-        try {
-          this.chunks = [];
-          const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-            ? "audio/webm;codecs=opus"
-            : MediaRecorder.isTypeSupported("audio/webm")
-              ? "audio/webm"
-              : "";
-          const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-          mr.ondataavailable = (ev) => {
-            if (ev.data.size > 0) this.chunks.push(ev.data);
-          };
-          mr.start(250);
-          this.recorder = mr;
-        } catch {
-          this.recorder = null;
+      if (!attachedWorklet) {
+        if (ctx) {
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          this.startAnalyserMeter(analyser, (rms) => {
+            if (!this.continuousVad) return;
+            const now = performance.now();
+            if (rms > 0.08) {
+              if (!this.heardSpeechInUtterance) {
+                this.heardSpeechInUtterance = true;
+                this.speechStartedAt = now;
+              }
+              this.silenceSince = 0;
+            } else if (this.heardSpeechInUtterance && now - this.speechStartedAt > 250) {
+              if (this.silenceSince === 0) this.silenceSince = now;
+              else if (now - this.silenceSince >= this.vadEndpointMs && this.phase === "listening") {
+                this.silenceSince = 0;
+                void this.stopListening();
+              }
+            }
+          });
+        }
+
+        if (typeof MediaRecorder !== "undefined") {
+          try {
+            this.chunks = [];
+            const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+              ? "audio/webm;codecs=opus"
+              : MediaRecorder.isTypeSupported("audio/webm")
+                ? "audio/webm"
+                : "";
+            const mr = mime
+              ? new MediaRecorder(stream, { mimeType: mime })
+              : new MediaRecorder(stream);
+            mr.ondataavailable = (ev) => {
+              if (ev.data.size > 0) this.chunks.push(ev.data);
+            };
+            mr.start(250);
+            this.recorder = mr;
+          } catch {
+            this.recorder = null;
+          }
         }
       }
     }
   }
 
-  /** Stop capturing audio, transcribe via Whisper/Gemini/SpeechRecognition, and invoke `onTranscript`. */
+  private teardownCaptureNodes() {
+    if (this.workletNode) {
+      try {
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.workletNode = null;
+    }
+    if (this.workletSource) {
+      try {
+        this.workletSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.workletSource = null;
+    }
+    if (this.workletSilenceGain) {
+      try {
+        this.workletSilenceGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.workletSilenceGain = null;
+    }
+  }
+
+  /** Stop capturing audio, transcribe via local resident worker first, and invoke `onTranscript`. */
   async stopListening(): Promise<string> {
     if (this.phase !== "listening") return "";
     this.setPhase("processing");
     this.stopMeter();
+    const stopAt = performance.now();
 
     const sr = this.recognition;
     this.recognition = null;
@@ -379,11 +711,19 @@ export class VoiceController {
       }
     }
 
+    this.teardownCaptureNodes();
+    const pcmCaptured = this.pcmChunks;
+    this.pcmChunks = [];
+
     let recordedBlob: Blob | null = null;
+    if (pcmCaptured.length > 0 && this.audioCtx) {
+      recordedBlob = encodePcm16WavBlob(pcmCaptured, this.audioCtx.sampleRate);
+    }
+
     const mr = this.recorder;
     this.recorder = null;
     if (mr && mr.state !== "inactive") {
-      recordedBlob = await new Promise<Blob>((resolve) => {
+      const mrBlob = await new Promise<Blob>((resolve) => {
         mr.onstop = () => {
           resolve(new Blob(this.chunks, { type: mr.mimeType || "audio/webm" }));
         };
@@ -393,6 +733,7 @@ export class VoiceController {
           resolve(new Blob(this.chunks, { type: "audio/webm" }));
         }
       });
+      if (!recordedBlob) recordedBlob = mrBlob;
     }
     this.chunks = [];
 
@@ -406,19 +747,41 @@ export class VoiceController {
       .join(" ")
       .trim();
 
-    let text = browserFallback;
-    if (!text && recordedBlob && recordedBlob.size > 512) {
+    let text = "";
+    let usedCloud = false;
+    if (recordedBlob && recordedBlob.size > 512) {
       try {
         const b64 = await blobToBase64(recordedBlob);
-        const mime = recordedBlob.type || "audio/webm";
-        const ext = mime.includes("ogg") ? "ogg" : mime.includes("wav") ? "wav" : "webm";
+        const mime = recordedBlob.type || "audio/wav";
+        const ext = mime.includes("wav") ? "wav" : mime.includes("ogg") ? "ogg" : "webm";
         const res = await api.computerVoiceTranscribe({
           audio_base64: b64,
           mime,
           filename: `voice.${ext}`,
+          ground: true,
         });
+        usedCloud = Boolean(res.cloud_fallback);
+        if (usedCloud) this.setCloudFallback(true);
+        else if (res.text?.trim()) this.setCloudFallback(false);
         if (res.text?.trim()) {
           text = res.text.trim();
+        }
+        const totalMs = Math.round(performance.now() - stopAt);
+        if (text) {
+          void api
+            .recordVoiceLatency({
+              ts_unix: Math.floor(Date.now() / 1000),
+              device: "laptop",
+              vad_ms: Number(res.vad_ms || 0),
+              stt_ms: Number(res.stt_ms || totalMs),
+              grounding_ms: Number(res.grounding_ms || 0),
+              llm_first_sentence_ms: 0,
+              tts_first_audio_ms: 0,
+              total_ms: totalMs,
+              stt_engine: res.engine ?? null,
+              cloud_fallback: usedCloud,
+            })
+            .catch(() => {});
         }
       } catch (err) {
         if (!browserFallback) {
@@ -427,15 +790,24 @@ export class VoiceController {
       }
     }
 
+    if (!text && browserFallback) {
+      text = browserFallback;
+    }
+
     this.setPhase("idle");
     if (text) {
-      this.callbacks.onTranscript?.(text);
+      this.callbacks.onTranscript?.(text, {
+        viaPushToTalk: this.startedViaPushToTalk,
+        cloudFallback: usedCloud,
+      });
     }
     return text;
   }
 
   async abortListening() {
     this.stopMeter();
+    this.teardownCaptureNodes();
+    this.pcmChunks = [];
     if (this.recognition) {
       try {
         this.recognition.abort();

@@ -26925,4 +26925,19 @@ a,
 .job-card.is-paused .job-card-glyph {
   background: var(--muted);
 }
+.job-voice-line {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.voice-latency-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 8px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+
 

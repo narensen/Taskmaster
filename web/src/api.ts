@@ -1986,6 +1986,10 @@ export interface ComputerSettings {
   capture_settle_ms: number;
   strict_verification: boolean;
   allow_terminal?: boolean;
+  voice_send_enabled?: boolean;
+  voice_milestone_narration?: boolean;
+  voice_cloud_fallback?: boolean;
+  voice_endpoint_ms?: number;
 }
 
 export interface SavedMacro {
@@ -2318,7 +2322,12 @@ export const api = {
     const base = `${server()}/api/computer/sessions/${enc(id)}/stream`;
     return t ? `${base}?token=${enc(t)}` : base;
   },
-  computerVoiceSpeak: async (body: { text: string; voice?: string; bot_id?: string }): Promise<Blob> => {
+  computerVoiceSpeakMeta: async (body: {
+    text: string;
+    voice?: string;
+    bot_id?: string;
+    cloud_fallback?: boolean;
+  }): Promise<{ blob: Blob; engine: string | null; cloudFallback: boolean; synthMs: number }> => {
     const headers: Record<string, string> = { "content-type": "application/json" };
     const t = token();
     if (t) headers.authorization = `Bearer ${t}`;
@@ -2330,10 +2339,35 @@ export const api = {
     if (!res.ok) {
       throw new ApiError(res.status, `Voice synth failed (${res.status})`);
     }
-    return res.blob();
+    const engine = res.headers.get("x-tm-tts-engine");
+    const cloudFallback = res.headers.get("x-tm-voice-fallback") === "cloud";
+    const synthMs = Number(res.headers.get("x-tm-tts-ms") || 0) || 0;
+    return { blob: await res.blob(), engine, cloudFallback, synthMs };
   },
-  computerVoiceTranscribe: (body: { audio_base64: string; mime?: string; filename?: string }) =>
-    call<{ ok: boolean; text: string; fallback: string | null }>("POST", "/api/computer/voice/transcribe", body),
+  computerVoiceSpeak: async (body: { text: string; voice?: string; bot_id?: string }): Promise<Blob> => {
+    const res = await api.computerVoiceSpeakMeta(body);
+    return res.blob;
+  },
+  computerVoiceTranscribe: (body: {
+    audio_base64: string;
+    mime?: string;
+    filename?: string;
+    ground?: boolean;
+    cloud_fallback?: boolean;
+  }) =>
+    call<{
+      ok: boolean;
+      text: string;
+      raw_text?: string;
+      matched_paths?: string[];
+      grounding_ms?: number;
+      engine?: string | null;
+      model?: string | null;
+      vad_ms?: number;
+      stt_ms?: number;
+      cloud_fallback?: boolean;
+      fallback: string | null;
+    }>("POST", "/api/computer/voice/transcribe", body),
   bots: () => call<BotsListResponse>("GET", "/api/bots"),
   saveBot: (body: BotUpsertPayload) =>
     call<{ ok: boolean; bot: Bot }>("POST", "/api/bots", body),
@@ -3098,6 +3132,14 @@ export const api = {
 
   discoverHosts: () => call<{ hosts: DiscoveredHost[] }>("GET", "/api/hosts/discover").then((r) => r.hosts),
   voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status").then((r) => r.voice),
+  routeVoiceTurn: (body: Record<string, unknown>) =>
+    call<{ action: string; payload: string; spoken_prompt?: string | null; progress_only: boolean }>(
+      "POST",
+      "/api/voice/route",
+      body,
+    ),
+  recordVoiceLatency: (body: VoiceLatencyRecordView) =>
+    call<{ ok: boolean; latency: VoiceLatencySummaryView }>("POST", "/api/voice/latency", body),
   simulators: () => call<SimulatorListPayload>("GET", "/api/simulators"),
   simulatorOpen: (body: { platform: string; target: string }) =>
     call<{ ok: boolean }>("POST", "/api/simulators/open", body),
@@ -3845,6 +3887,29 @@ export interface DiscoveredHost {
   port?: number | null;
 }
 
+export interface VoiceLatencyRecordView {
+  ts_unix: number;
+  device: string;
+  vad_ms: number;
+  stt_ms: number;
+  grounding_ms: number;
+  llm_first_sentence_ms: number;
+  tts_first_audio_ms: number;
+  total_ms: number;
+  stt_engine?: string | null;
+  tts_engine?: string | null;
+  cloud_fallback: boolean;
+}
+
+export interface VoiceLatencySummaryView {
+  count: number;
+  p50_total_ms: number;
+  p50_stt_ms: number;
+  p50_tts_ms: number;
+  p50_grounding_ms: number;
+  last_turn?: VoiceLatencyRecordView | null;
+}
+
 export interface VoiceStatusView {
   engine: string | null;
   model: string | null;
@@ -3853,6 +3918,15 @@ export interface VoiceStatusView {
   ffmpeg: boolean;
   tts: string | null;
   ready: boolean;
+  resident_running?: boolean;
+  stt_engine?: string | null;
+  stt_model?: string | null;
+  tts_engine?: string | null;
+  tts_model?: string | null;
+  vad_engine?: string | null;
+  cuda?: boolean;
+  cloud_fallback_configured?: boolean;
+  latency?: VoiceLatencySummaryView;
 }
 
 export interface SimulatorListPayload {

@@ -897,6 +897,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/scorecard/stratified", get(ops::stratified_scorecard))
         .route("/api/ops/pressure", get(ops::host_pressure))
         .route("/api/voice/status", get(ops::voice_status))
+        .route("/api/voice/route", post(ops::voice_route))
+        .route("/api/voice/latency", post(ops::record_voice_latency))
         .route("/api/hosts/discover", get(ops::discover_hosts))
         .route("/api/ops/snapshot/windows", get(ops::os_windows))
         .route("/api/ops/snapshot", post(ops::os_snapshot))

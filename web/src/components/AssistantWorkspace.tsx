@@ -77,6 +77,7 @@ import { MuseCanvasPanel } from "./MuseCanvasPanel";
 import { UserMemoryPanel } from "./UserMemoryPanel";
 import { isDesktop, toggleOrbWindow } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
+import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
@@ -335,12 +336,16 @@ export function AssistantWorkspace({
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
   const [voiceModeOn, setVoiceModeOn] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [interimSpeech, setInterimSpeech] = useState("");
   const [acIdx, setAcIdx] = useState(0);
   const historyCursorRef = useRef<number | null>(null);
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenSessionRef = useRef<string | null>(null);
+  const spokenEventsRef = useRef<Set<string>>(new Set());
+  const pendingCancelConfirmRef = useRef(false);
+  const lastMilestoneSpokenAtRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const turnsCacheRef = useRef<Map<string, ComputerSession[]>>(new Map());
   const initialLoaded = useRef(false);
@@ -623,32 +628,117 @@ export function AssistantWorkspace({
     return "idle";
   }, [voicePhase, inSandbox, activeSession?.status]);
 
+  const speakShort = (text: string) => {
+    void voiceRef.current?.speak(text, {
+      voice: activeBot?.voice,
+      botId: activeBot?.id,
+    });
+  };
+
+  const handleVoiceTranscript = async (
+    text: string,
+    meta?: { viaPushToTalk: boolean; cloudFallback: boolean },
+  ) => {
+    const clean = text.trim();
+    if (!clean) return;
+    if (meta?.cloudFallback) setVoiceCloudFallback(true);
+
+    if (!voiceModeOn && activeSession?.status !== "running" && activeSession?.status !== "needs_human") {
+      setDraft((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
+      textareaRef.current?.focus();
+      return;
+    }
+
+    const route = classifySpokenTurn({
+      text: clean,
+      is_speaking: voicePhase === "speaking",
+      job_status: activeSession?.status ?? "",
+      secret_handoff: activeSession?.status === "needs_human" && activeSession?.handoff?.category === "secret",
+      pending_cancel_confirm: pendingCancelConfirmRef.current,
+      voice_send_enabled: Boolean(compSettings?.voice_send_enabled),
+      has_open_draft: false,
+      via_push_to_talk: meta?.viaPushToTalk ?? true,
+    });
+
+    pendingCancelConfirmRef.current = route.action === "confirm_cancel";
+
+    if (route.action === "barge_in_only") {
+      voiceRef.current?.stopSpeaking();
+      return;
+    }
+    if (route.action === "block_secret") {
+      const msg = route.spoken_prompt || "I've put it on your screen.";
+      toast("Secret stays on screen", msg);
+      speakShort(msg);
+      return;
+    }
+    if (route.action === "tap_required_to_send") {
+      const msg = route.spoken_prompt || "Sending needs a tap on the card.";
+      toast("Tap to send", msg);
+      speakShort(msg);
+      return;
+    }
+    if (route.action === "confirm_cancel") {
+      speakShort(route.spoken_prompt || "Stop the job, yes?");
+      return;
+    }
+    if (route.action === "cancel_confirmed") {
+      await stopSession();
+      speakShort(route.spoken_prompt || "Stopped the job.");
+      return;
+    }
+    if (route.action === "steer") {
+      await steerJob(route.payload);
+      if (voiceModeOn) speakShort("Steer sent.");
+      return;
+    }
+    if (route.action === "ask") {
+      const answer = await askJob(route.payload);
+      if (answer && (voiceModeOn || meta?.viaPushToTalk)) {
+        speakShort(answer);
+      } else if (route.spoken_prompt) {
+        speakShort(route.spoken_prompt);
+      }
+      return;
+    }
+    if (voiceModeOn) {
+      speakShort("On it.");
+    }
+    void sendPrompt(route.payload);
+  };
+
   useEffect(() => {
     const vc = new VoiceController({
       onPhase: setVoicePhase,
       onLevel: setAudioLevel,
       onInterim: setInterimSpeech,
-      onTranscript: (text) => {
+      onFallbackChange: setVoiceCloudFallback,
+      onTranscript: (text, meta) => {
         setInterimSpeech("");
-        if (voiceModeOn) {
-          void sendPrompt(text);
-        } else {
-          setDraft((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
-          textareaRef.current?.focus();
-        }
+        void handleVoiceTranscript(text, meta);
       },
       onError: (msg) => toast("Voice input", msg),
     });
+    vc.setVadEndpointMs(compSettings?.voice_endpoint_ms ?? 320);
     voiceRef.current = vc;
     return () => vc.dispose();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voiceModeOn, currentBotId, activeSession?.id]);
+  }, [voiceModeOn, currentBotId, activeSession?.id, activeSession?.status, compSettings?.voice_endpoint_ms, compSettings?.voice_send_enabled]);
 
   useEffect(() => {
     if (!activeSession || !isLiveJob(activeSession)) {
       return;
     }
     const id = activeSession.id;
+    const speakOnceForEvent = (key: string, message: string) => {
+      if (!(voiceModeOn || activeBot?.auto_speak)) return;
+      if (spokenEventsRef.current.has(key)) return;
+      spokenEventsRef.current.add(key);
+      void voiceRef.current?.speak(message, {
+        voice: activeBot?.voice,
+        botId: activeBot?.id,
+      });
+    };
     const handleTerminal = (full: ComputerSession) => {
       if (
         full.final_reply &&
@@ -656,10 +746,13 @@ export function AssistantWorkspace({
         lastSpokenSessionRef.current !== full.id
       ) {
         lastSpokenSessionRef.current = full.id;
+        spokenEventsRef.current.add(`${full.id}:${full.status}`);
         void voiceRef.current?.speak(full.final_reply, {
           voice: activeBot?.voice,
           botId: activeBot?.id,
         });
+      } else if (full.status === "failed") {
+        speakOnceForEvent(`${full.id}:failed`, full.error ? `The job failed: ${full.error}` : "The job failed.");
       }
     };
 
@@ -668,6 +761,13 @@ export function AssistantWorkspace({
       closeStream = subscribeComputerStream(id, {
         onSnapshot: (snap) => {
           setTurns((prev) => prev.map((t) => (t.id === snap.id ? snap : t)));
+          if (snap.status === "needs_human") {
+            const msg =
+              snap.handoff?.category === "secret"
+                ? "I've put it on your screen."
+                : `Waiting on you: ${snap.handoff?.reason || "needs your input"}`;
+            speakOnceForEvent(`${snap.id}:needs_human:${snap.handoff?.id ?? ""}`, msg);
+          }
           if (!isLiveJob(snap)) {
             loadSessions();
             handleTerminal(snap);
@@ -685,6 +785,22 @@ export function AssistantWorkspace({
               t.id === id ? applyComputerStreamEvent(t, eventName, data).next : t,
             ),
           );
+          if (
+            evKind === "milestone" &&
+            voiceModeOn &&
+            compSettings?.voice_milestone_narration &&
+            typeof data.summary === "string" &&
+            data.summary.trim()
+          ) {
+            const now = Date.now();
+            if (now - lastMilestoneSpokenAtRef.current >= 8000 && voicePhase === "idle") {
+              lastMilestoneSpokenAtRef.current = now;
+              void voiceRef.current?.speak(data.summary.trim(), {
+                voice: activeBot?.voice,
+                botId: activeBot?.id,
+              });
+            }
+          }
           if (hasPreview) {
             setDrawerOpen(true);
             setDrawerTab("canvas");
@@ -693,7 +809,13 @@ export function AssistantWorkspace({
             void api.getComputerSession(id).then((full) => {
               setTurns((prev) => prev.map((t) => (t.id === full.id ? full : t)));
               loadSessions();
-              if (full.status !== "running" && full.status !== "needs_human") {
+              if (full.status === "needs_human") {
+                const msg =
+                  full.handoff?.category === "secret"
+                    ? "I've put it on your screen."
+                    : `Waiting on you: ${full.handoff?.reason || "needs your input"}`;
+                speakOnceForEvent(`${full.id}:needs_human:${full.handoff?.id ?? ""}`, msg);
+              } else if (full.status !== "running" && full.status !== "needs_human") {
                 handleTerminal(full);
               }
             });
@@ -1342,8 +1464,8 @@ export function AssistantWorkspace({
   };
 
   /** Ask the running job a question. The worker keeps going; the chat side answers. */
-  const askJob = async (question: string) => {
-    if (!activeSession) return;
+  const askJob = async (question: string): Promise<string | null> => {
+    if (!activeSession) return null;
     setDraft("");
     try {
       const res = await api.askComputerSession(activeSession.id, question);
@@ -1357,8 +1479,10 @@ export function AssistantWorkspace({
           return seen || res.session ? base : { ...base, job: { ...baseJob, asides: [...baseJob.asides, res.aside] } };
         }),
       );
+      return res.aside?.answer ?? null;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+      return null;
     }
   };
 
@@ -1977,6 +2101,7 @@ export function AssistantWorkspace({
                               turn={turn}
                               onSteer={steerJob}
                               onStop={stopSession}
+                              voiceStateLine={formatVoiceStateLine(voicePhase, voiceCloudFallback)}
                               onResume={async () => {
                                 const next = await api.resumeComputerSession(turn.id);
                                 setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));

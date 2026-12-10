@@ -2,6 +2,10 @@ import type {
   AcpAgentInfo,
   AgentEntry,
   ApprovalItem,
+  BotAside,
+  BotMessageRow,
+  BotSummary,
+  ComputerSessionSummary,
   IssueSummary,
   MachineProfile,
   NativeProviderInfo,
@@ -486,6 +490,355 @@ export class TaskmasterClient {
       params.set("project", this.machine.activeProject);
     }
     return `${base}/api/runs/${encodeURIComponent(runId)}/preview/proxy?${params.toString()}`;
+  }
+
+  // ---- Bot Sessions & Voice Sync (Voice Plan Phase 2) ----
+
+  private supabaseRestHeaders(): Record<string, string> {
+    return {
+      apikey: this.machine.supabaseAnonKey!,
+      Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
+    };
+  }
+
+  async listBots(): Promise<BotSummary[]> {
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ bots: BotSummary[] }>("/api/bots");
+        return res.bots ?? [];
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
+            this.machine.supabaseMachineId!
+          )}&namespace=eq.bots&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) return [{ id: "taskmaster-pa", name: "Taskmaster" }];
+        const rows = (await res.json()) as Array<{ state_json?: { bots?: BotSummary[] } }>;
+        return rows[0]?.state_json?.bots ?? [{ id: "taskmaster-pa", name: "Taskmaster" }];
+      }
+    );
+  }
+
+  async listComputerSessions(): Promise<ComputerSessionSummary[]> {
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ sessions: ComputerSessionSummary[] }>(
+          "/api/computer/sessions"
+        );
+        return res.sessions ?? [];
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_computer_state?machine_id=eq.${encodeURIComponent(
+            this.machine.supabaseMachineId!
+          )}&select=sessions_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) return [];
+        const rows = (await res.json()) as Array<{ sessions_json?: ComputerSessionSummary[] }>;
+        return rows[0]?.sessions_json ?? [];
+      }
+    );
+  }
+
+  async getComputerSession(id: string): Promise<ComputerSessionSummary> {
+    return this.withAutoFallback(
+      () => this.directJson<ComputerSessionSummary>(`/api/computer/sessions/${encodeURIComponent(id)}`),
+      async () => {
+        const sessions = await this.listComputerSessions();
+        const found = sessions.find((s) => s.id === id);
+        if (!found) throw new Error(`Computer session ${id} not found`);
+        return found;
+      }
+    );
+  }
+
+  async listBotMessages(botId: string, afterSeq = 0): Promise<BotMessageRow[]> {
+    if (this.canDirect()) {
+      const sessions = await this.listComputerSessions();
+      const rows: BotMessageRow[] = [];
+      let seq = 1;
+      for (const s of sessions.filter((x) => (x.bot_id || "taskmaster-pa") === botId).reverse()) {
+        rows.push({
+          message_key: `${s.id}:task`,
+          seq: seq++,
+          bot_id: botId,
+          session_id: s.id,
+          role: "user",
+          text: s.task,
+        });
+        for (const a of s.job?.asides ?? []) {
+          rows.push({
+            message_key: `${s.id}:aside_q:${a.ts}`,
+            seq: seq++,
+            bot_id: botId,
+            session_id: s.id,
+            role: "user",
+            text: a.question,
+          });
+          rows.push({
+            message_key: `${s.id}:aside_a:${a.ts}`,
+            seq: seq++,
+            bot_id: botId,
+            session_id: s.id,
+            role: "aside",
+            text: a.answer,
+          });
+        }
+        if (s.final_reply?.trim()) {
+          rows.push({
+            message_key: `${s.id}:reply`,
+            seq: seq++,
+            bot_id: botId,
+            session_id: s.id,
+            role: "assistant",
+            text: s.final_reply,
+          });
+        }
+      }
+      return afterSeq > 0 ? rows.filter((r) => r.seq > afterSeq) : rows;
+    }
+
+    if (!this.canSupabase()) return [];
+    const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+    const q =
+      `${base}/rest/v1/tm_bot_messages?machine_id=eq.${encodeURIComponent(
+        this.machine.supabaseMachineId!
+      )}&bot_id=eq.${encodeURIComponent(botId)}&seq=gt.${afterSeq}&order=seq.asc&limit=200`;
+    const res = await this.fetchImpl(q, { headers: this.supabaseRestHeaders() });
+    if (!res.ok) return [];
+    return ((await res.json()) as BotMessageRow[]) ?? [];
+  }
+
+  async startComputerSession(input: {
+    task: string;
+    bot_id?: string;
+    parent_session_id?: string;
+  }): Promise<ComputerSessionSummary> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson<ComputerSessionSummary>("/api/computer/sessions", {
+          method: "POST",
+          body: input,
+        }),
+      () => this.sendRelayCommand<ComputerSessionSummary>("computer.start", input)
+    );
+  }
+
+  async askComputerSession(
+    sessionId: string,
+    question: string,
+    allowModel = true
+  ): Promise<{ aside: BotAside; session?: ComputerSessionSummary | null }> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson<{ aside: BotAside; session?: ComputerSessionSummary | null }>(
+          `/api/computer/sessions/${encodeURIComponent(sessionId)}/ask`,
+          { method: "POST", body: { question, allow_model: allowModel } }
+        ),
+      () =>
+        this.sendRelayCommand<{ aside: BotAside; session?: ComputerSessionSummary | null }>(
+          "computer.ask",
+          { session_id: sessionId, question, allow_model: allowModel }
+        )
+    );
+  }
+
+  async steerComputerSession(
+    sessionId: string,
+    text: string
+  ): Promise<{ outcome: string }> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson<{ outcome: string }>(
+          `/api/computer/sessions/${encodeURIComponent(sessionId)}/steer`,
+          { method: "POST", body: { text } }
+        ),
+      () =>
+        this.sendRelayCommand<{ outcome: string }>("computer.steer", {
+          session_id: sessionId,
+          text,
+        })
+    );
+  }
+
+  async cancelComputerSession(sessionId: string): Promise<{ ok: boolean }> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson<{ ok: boolean }>(
+          `/api/computer/sessions/${encodeURIComponent(sessionId)}/cancel`,
+          { method: "POST", body: {} }
+        ),
+      () => this.sendRelayCommand<{ ok: boolean }>("computer.cancel", { session_id: sessionId })
+    );
+  }
+
+  async resumeComputerSession(sessionId: string, note?: string): Promise<ComputerSessionSummary> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson<ComputerSessionSummary>(
+          `/api/computer/sessions/${encodeURIComponent(sessionId)}/resume`,
+          { method: "POST", body: note ? { note } : {} }
+        ),
+      () =>
+        this.sendRelayCommand<ComputerSessionSummary>("computer.resume", {
+          session_id: sessionId,
+          note,
+        })
+    );
+  }
+
+  /**
+   * Fallback TTS via daemon / Supabase relay when on-device Kokoro is unavailable.
+   * Returns base64 WAV + whether cloud provider TTS had to run.
+   */
+  async synthesizeSpeech(
+    text: string,
+    opts?: { voice?: string; botId?: string }
+  ): Promise<{ wavBase64: string; engine?: string | null; cloudFallback: boolean }> {
+    if (this.canDirect()) {
+      try {
+        const base = this.directBase();
+        if (!base) throw new Error("No direct endpoint");
+        const res = await this.fetchImpl(`${base}/api/computer/voice/speak`, {
+          method: "POST",
+          headers: this.directHeaders(),
+          body: JSON.stringify({ text, voice: opts?.voice, bot_id: opts?.botId }),
+        });
+        if (!res.ok) throw new Error(`Voice speak failed (${res.status})`);
+        const engine = res.headers.get("x-tm-tts-engine");
+        const cloudFallback = res.headers.get("x-tm-voice-fallback") === "cloud";
+        const buf = await res.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+        const wavBase64 =
+          typeof btoa === "function"
+            ? btoa(binary)
+            : Buffer.from(bytes).toString("base64");
+        return { wavBase64, engine, cloudFallback };
+      } catch (err) {
+        if (!this.canSupabase()) throw err;
+        this.machine = { ...this.machine, tier: "relay" };
+      }
+    }
+    const relay = await this.sendRelayCommand<{
+      wav_base64?: string;
+      engine?: string | null;
+      cloud_fallback?: boolean;
+    }>("voice.speak", { text, voice: opts?.voice, bot_id: opts?.botId }, 20000);
+    return {
+      wavBase64: relay.wav_base64 ?? "",
+      engine: relay.engine ?? null,
+      cloudFallback: Boolean(relay.cloud_fallback),
+    };
+  }
+
+  /** Live bot message & job updates via Supabase Realtime when off LAN/Tailscale. */
+  subscribeBotMessages(
+    botId: string,
+    handlers: {
+      onMessage?: (row: BotMessageRow) => void;
+      onComputerState?: (sessions: ComputerSessionSummary[]) => void;
+      onError?: (err: Error) => void;
+    }
+  ): StreamSubscription {
+    if (!this.canSupabase()) {
+      return { close: () => undefined };
+    }
+    const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+    const wsUrl = `${base.replace(/^http/i, "ws")}/realtime/v1/websocket?apikey=${encodeURIComponent(
+      this.machine.supabaseAnonKey!
+    )}&vsn=1.0.0`;
+    let ws: WebSocket | null = null;
+    let heartbeat: ReturnType<typeof setInterval> | null = null;
+    let closed = false;
+
+    try {
+      ws = new WebSocket(wsUrl);
+      const topic = `realtime:public:tm_bot_messages:machine_id=eq.${this.machine.supabaseMachineId}`;
+      ws.onopen = () => {
+        if (closed || !ws) return;
+        ws.send(
+          JSON.stringify({
+            topic,
+            event: "phx_join",
+            payload: {
+              config: {
+                postgres_changes: [
+                  {
+                    event: "*",
+                    schema: "public",
+                    table: "tm_bot_messages",
+                    filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
+                  },
+                  {
+                    event: "*",
+                    schema: "public",
+                    table: "tm_computer_state",
+                    filter: `machine_id=eq.${this.machine.supabaseMachineId}`,
+                  },
+                ],
+              },
+            },
+            ref: "bot-sync-1",
+          })
+        );
+        heartbeat = setInterval(() => {
+          if (ws && ws.readyState === 1) {
+            ws.send(
+              JSON.stringify({ topic: "phoenix", event: "heartbeat", payload: {}, ref: "hb" })
+            );
+          }
+        }, 25_000);
+      };
+      ws.onmessage = (msg) => {
+        try {
+          const parsed = JSON.parse(String(msg.data)) as {
+            payload?: {
+              data?: {
+                table?: string;
+                record?: {
+                  bot_id?: string;
+                  sessions_json?: ComputerSessionSummary[];
+                } & Partial<BotMessageRow>;
+              };
+            };
+          };
+          const rec = parsed.payload?.data?.record;
+          const tbl = parsed.payload?.data?.table;
+          if (!rec) return;
+          if (tbl === "tm_bot_messages" && rec.bot_id === botId && rec.message_key) {
+            handlers.onMessage?.(rec as BotMessageRow);
+          } else if (tbl === "tm_computer_state" && Array.isArray(rec.sessions_json)) {
+            handlers.onComputerState?.(rec.sessions_json);
+          }
+        } catch {
+          // Ignore malformed Phoenix frames.
+        }
+      };
+      ws.onerror = () => {
+        if (!closed) handlers.onError?.(new Error("Supabase bot realtime error"));
+      };
+    } catch (err) {
+      handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+
+    return {
+      close: () => {
+        closed = true;
+        if (heartbeat) clearInterval(heartbeat);
+        try {
+          ws?.close();
+        } catch {
+          // Ignore close errors.
+        }
+      },
+    };
   }
 
   // ---- Voice Transcription ----

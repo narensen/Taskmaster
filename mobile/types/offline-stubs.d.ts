@@ -207,7 +207,23 @@ declare module "expo-av" {
         };
       }>;
     };
+    Sound: {
+      createAsync(
+        source: { uri: string },
+        initialStatus?: { shouldPlay?: boolean }
+      ): Promise<{
+        sound: {
+          stopAsync(): Promise<void>;
+          unloadAsync(): Promise<void>;
+          setOnPlaybackStatusUpdate(cb: (status: { didJustFinish?: boolean }) => void): void;
+        };
+      }>;
+    };
   };
+}
+
+declare module "expo-modules-core" {
+  export function requireOptionalNativeModule<T = unknown>(moduleName: string): T | null;
 }
 
 declare module "expo-haptics" {

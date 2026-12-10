@@ -2418,9 +2418,11 @@ pub(crate) struct VoiceSpeakBody {
     text: String,
     voice: Option<String>,
     bot_id: Option<String>,
+    cloud_fallback: Option<bool>,
 }
 
-/// `POST /api/computer/voice/speak` — synthesize spoken audio WAV (OpenAI TTS or espeak-ng).
+/// `POST /api/computer/voice/speak` — synthesize spoken audio WAV (local Kokoro / espeak-ng first,
+/// falling back to cloud TTS only when local is unavailable and cloud fallback is permitted).
 pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Response {
     let text: String = body.text.trim().chars().take(2000).collect();
     if text.is_empty() {
@@ -2439,25 +2441,36 @@ pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Re
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .or(bot_voice);
+    let allow_cloud = body
+        .cloud_fallback
+        .unwrap_or_else(|| crate::computer_team::load_computer_settings().voice_cloud_fallback);
 
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, &'static str)> {
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, crate::meet::SynthesizedSpeech)> {
         let wav = std::env::temp_dir().join(format!(
             "tm-voice-{}.wav",
             crate::secret::random_hex(4).unwrap_or_else(|_| "tts".into())
         ));
-        let engine = crate::meet::synthesize_speech_wav(&text, voice.as_deref(), &wav)?;
+        let meta = crate::meet::synthesize_speech_wav_with_meta(&text, voice.as_deref(), &wav, allow_cloud)?;
         let bytes = std::fs::read(&wav)?;
         let _ = std::fs::remove_file(&wav);
-        Ok((bytes, engine))
+        Ok((bytes, meta))
     })
     .await;
 
     match res {
-        Ok(Ok((bytes, engine))) => (
+        Ok(Ok((bytes, meta))) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "audio/wav".to_string()),
-                (header::HeaderName::from_static("x-tm-tts-engine"), engine.to_string()),
+                (header::HeaderName::from_static("x-tm-tts-engine"), meta.engine.to_string()),
+                (
+                    header::HeaderName::from_static("x-tm-voice-fallback"),
+                    if meta.cloud_fallback { "cloud".to_string() } else { "local".to_string() },
+                ),
+                (
+                    header::HeaderName::from_static("x-tm-tts-ms"),
+                    format!("{:.1}", meta.synth_ms),
+                ),
             ],
             bytes,
         )
@@ -2470,13 +2483,20 @@ pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Re
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct VoiceTranscribeBody {
-    audio_base64: String,
-    mime: Option<String>,
-    filename: Option<String>,
+    pub(crate) audio_base64: String,
+    pub(crate) mime: Option<String>,
+    pub(crate) filename: Option<String>,
+    pub(crate) ground: Option<bool>,
+    pub(crate) cloud_fallback: Option<bool>,
 }
 
-/// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via OpenAI Whisper or Gemini Flash.
-pub(crate) async fn computer_voice_transcribe(Json(body): Json<VoiceTranscribeBody>) -> Reply {
+/// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via local resident speech worker
+/// (`faster-whisper` / `whisper.cpp`) first, falling back to cloud only when permitted, then grounding
+/// transcripts against repository file paths.
+pub(crate) async fn computer_voice_transcribe(
+    State(app): State<Arc<App>>,
+    Json(body): Json<VoiceTranscribeBody>,
+) -> Reply {
     use base64::Engine as _;
     let b64 = body.audio_base64.trim();
     if b64.is_empty() {
@@ -2491,18 +2511,45 @@ pub(crate) async fn computer_voice_transcribe(Json(body): Json<VoiceTranscribeBo
     }
     let mime = body.mime.unwrap_or_else(|| "audio/webm".into());
     let filename = body.filename.unwrap_or_else(|| "speech.webm".into());
+    let allow_cloud = body
+        .cloud_fallback
+        .unwrap_or_else(|| crate::computer_team::load_computer_settings().voice_cloud_fallback);
+    let should_ground = body.ground.unwrap_or(true);
+    let project = app.project();
 
-    let text = tokio::task::spawn_blocking(move || {
-        crate::meet::transcribe_audio_bytes(&bytes, &mime, &filename)
+    let (meta, grounded) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let meta = crate::meet::transcribe_audio_bytes_with_meta(&bytes, &mime, &filename, allow_cloud)?;
+        let raw = meta.text.clone().unwrap_or_default();
+        let grounded = if should_ground && !raw.trim().is_empty() {
+            let files = crate::voice::collect_project_files(&project);
+            crate::voice::ground_transcript(&raw, &files)
+        } else {
+            crate::voice::GroundedTranscript {
+                text: raw.clone(),
+                raw_text: raw,
+                matched_paths: Vec::new(),
+                grounding_ms: 0,
+            }
+        };
+        Ok((meta, grounded))
     })
     .await
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
     .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
 
+    let has_text = !grounded.raw_text.trim().is_empty();
     ok(json!({
         "ok": true,
-        "text": text.clone().unwrap_or_default(),
-        "fallback": if text.is_some() { Value::Null } else { json!("browser") },
+        "text": grounded.text,
+        "raw_text": grounded.raw_text,
+        "matched_paths": grounded.matched_paths,
+        "grounding_ms": grounded.grounding_ms,
+        "engine": meta.engine,
+        "model": meta.model,
+        "vad_ms": meta.vad_ms,
+        "stt_ms": meta.stt_ms,
+        "cloud_fallback": meta.cloud_fallback,
+        "fallback": if has_text { Value::Null } else { json!("browser") },
     }))
 }
 
@@ -3169,12 +3216,28 @@ pub(super) async fn discover_hosts() -> Reply {
     ok(json!({ "hosts": hosts }))
 }
 
-/// `GET /api/voice/status` — which offline speech-to-text engine, model and TTS this machine has.
+/// `GET /api/voice/status` — local speech engines, loaded models, and latency summary.
 pub(super) async fn voice_status() -> Reply {
     let voice = tokio::task::spawn_blocking(crate::voice::status)
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ok(json!({ "voice": voice }))
+}
+
+/// `POST /api/voice/route` — shared spoken-turn router (ask / steer / cancel / barge-in / send guard).
+pub(super) async fn voice_route(Json(input): Json<crate::voice::SpokenTurnInput>) -> Reply {
+    ok(json!(crate::voice::classify_spoken_turn(&input)))
+}
+
+/// `POST /api/voice/latency` — record per-turn end-of-speech-to-first-audio latency metrics.
+pub(super) async fn record_voice_latency(Json(rec): Json<crate::voice::VoiceLatencyRecord>) -> Reply {
+    let summary = tokio::task::spawn_blocking(move || {
+        crate::voice::record_latency_turn(rec);
+        crate::voice::summarize_latency_file(&crate::voice::latency_log_path())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "ok": true, "latency": summary }))
 }
 
 /// `GET /api/ops/snapshot/windows` — list visible OS windows for targeted snapshot capture.

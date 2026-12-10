@@ -112,6 +112,9 @@ fn default_stall_secs() -> u64 {
 fn default_settle_ms() -> u64 {
     120
 }
+fn default_voice_endpoint_ms() -> u64 {
+    320
+}
 
 /// Dedicated settings for Computer Team & Routines, completely separate from coding worker roles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +149,18 @@ pub struct ComputerSettings {
     pub strict_verification: bool,
     #[serde(default = "default_true")]
     pub allow_terminal: bool,
+    /// Voice assistant: require explicit read-back + PTT + "send it now" when true; default off (tap-to-send).
+    #[serde(default)]
+    pub voice_send_enabled: bool,
+    /// Opt-in spoken milestone narration during running background jobs.
+    #[serde(default)]
+    pub voice_milestone_narration: bool,
+    /// Fallback to configured cloud provider STT/TTS only when local speech engine cannot run.
+    #[serde(default = "default_true")]
+    pub voice_cloud_fallback: bool,
+    /// Silero / adaptive VAD silence endpointing threshold in milliseconds.
+    #[serde(default = "default_voice_endpoint_ms")]
+    pub voice_endpoint_ms: u64,
 }
 
 impl Default for ComputerSettings {
@@ -168,6 +183,10 @@ impl Default for ComputerSettings {
             capture_settle_ms: default_settle_ms(),
             strict_verification: true,
             allow_terminal: true,
+            voice_send_enabled: false,
+            voice_milestone_narration: false,
+            voice_cloud_fallback: true,
+            voice_endpoint_ms: default_voice_endpoint_ms(),
         }
     }
 }
@@ -197,6 +216,7 @@ impl ComputerSettings {
         self.timeout_secs = self.timeout_secs.clamp(60, 1800);
         self.stall_secs = self.stall_secs.clamp(20, 300);
         self.capture_settle_ms = self.capture_settle_ms.clamp(0, 2000);
+        self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(180, 1500);
         self
     }
 }

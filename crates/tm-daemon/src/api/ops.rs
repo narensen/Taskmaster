@@ -903,6 +903,8 @@ pub(super) async fn computer_virtual_login(Json(body): Json<VirtualLoginBody>) -
 #[derive(Deserialize)]
 pub(crate) struct ResumeComputerSessionBody {
     note: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
 }
 
 pub(crate) async fn resume_computer_session(
@@ -928,7 +930,13 @@ pub(crate) async fn resume_computer_session(
         crate::secrets::register_secret(secret_val);
         forwarded_note = Some(format!("Secret `{}` saved securely in OS Keychain.", ho.reason));
     }
-    if !app.computer_team.resume_handoff(&id, forwarded_note) {
+    if let Some(current) = app.computer_team.get(&id)
+        && (current.status == "paused" || (current.status == "failed" && current.limit.is_some()))
+    {
+        if !app.computer_team.resume_paused(&id, body.harness, body.model, forwarded_note) {
+            return Err(fail(StatusCode::CONFLICT, "Could not resume paused computer session."));
+        }
+    } else if !app.computer_team.resume_handoff(&id, forwarded_note) {
         return Err(fail(StatusCode::CONFLICT, "This computer session is not waiting for human intervention."));
     }
     app.supabase.wake_sync();

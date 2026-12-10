@@ -53,7 +53,7 @@ pub enum SteerOutcome {
 }
 
 fn job_view<'a>(s: &'a ComputerSession, now: u64, screen_info: Option<&'a str>) -> crate::bot_jobs::JobView<'a> {
-    let end = if s.status == "running" || s.status == "needs_human" {
+    let end = if s.status == "running" || s.status == "needs_human" || s.status == "paused" {
         now
     } else {
         s.steps.last().map(|st| st.ts).unwrap_or(now).max(s.created_at)
@@ -66,6 +66,7 @@ fn job_view<'a>(s: &'a ComputerSession, now: u64, screen_info: Option<&'a str>) 
         error: s.error.as_deref(),
         last_step: s.steps.last().map(|st| (normalize_tool_name(&st.tool), st.summary.as_str())),
         screen_info,
+        limit_reset: s.limit.as_ref().and_then(|l| l.reset.as_deref()),
     }
 }
 
@@ -313,6 +314,10 @@ pub struct ComputerLimit {
     pub sentence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
 }
 
 impl ComputerLimit {
@@ -328,7 +333,16 @@ impl ComputerLimit {
             provider: r.provider.clone(),
             sentence: r.sentence(),
             reset: r.reset.clone(),
+            retry_at_unix: None,
+            disposition: None,
         }
+    }
+
+    fn from_reported_with_retry(r: &reply::ReportedLimit, retry_at_unix: Option<u64>, disposition: &str) -> Self {
+        let mut out = Self::from_reported(r);
+        out.retry_at_unix = retry_at_unix;
+        out.disposition = Some(disposition.to_string());
+        out
     }
 }
 
@@ -491,6 +505,8 @@ pub struct ComputerTeamManager {
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
     steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
+    /// Saved launch context for quota-paused sessions so UI Resume/Switch can relaunch after wait/exit.
+    paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
     /// Steers waiting to ride along with the worker's next Taskmaster tool result.
     steer_inbox: Mutex<HashMap<String, Vec<String>>>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
@@ -529,6 +545,7 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
+            paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
             stream_tx,
         }
@@ -544,6 +561,7 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
+            paused_ctx: Mutex::new(HashMap::new()),
             steer_inbox: Mutex::new(HashMap::new()),
             stream_tx,
         }
@@ -986,6 +1004,75 @@ impl ComputerTeamManager {
         }
         crate::log::note(&format!("computer {id}: steer not picked up in {STEER_FALLBACK_SECS}s; redirecting"));
         self.restart_with_prompt(id, prompt.to_string());
+    }
+
+    /// Resume a quota-paused (or provider-limited) session, optionally switching provider/model.
+    pub fn resume_paused(
+        self: &Arc<Self>,
+        id: &str,
+        harness_override: Option<String>,
+        model_override: Option<String>,
+        note: Option<String>,
+    ) -> bool {
+        let session_meta = self.sessions.lock().unwrap().get(id).and_then(|s| {
+            (s.status == "paused" || (s.status == "failed" && s.limit.is_some())).then(|| {
+                (
+                    s.bot_id.clone(),
+                    s.task.clone(),
+                    s.harness.clone(),
+                    s.model.clone(),
+                    s.chain_depth,
+                )
+            })
+        });
+        let Some((bot_id, orig_task, harness_id, orig_model, chain_depth)) = session_meta else {
+            return false;
+        };
+        let ctx = self
+            .paused_ctx
+            .lock()
+            .unwrap()
+            .remove(id)
+            .or_else(|| self.steer_ctx.lock().unwrap().remove(id));
+        let Some(ctx) = ctx else {
+            return false;
+        };
+        let chosen_harness = harness_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::usage::canonical_provider)
+            .unwrap_or_else(|| crate::usage::canonical_provider(&harness_id));
+        if tm_harness::harness(&chosen_harness).is_err() {
+            crate::log::note(&format!("computer {id}: cannot resume paused session, unknown provider `{chosen_harness}`"));
+            self.paused_ctx.lock().unwrap().insert(id.to_string(), ctx);
+            return false;
+        }
+        let chosen_model = model_override
+            .filter(|m| !m.trim().is_empty())
+            .or(if chosen_harness == crate::usage::canonical_provider(&harness_id) {
+                orig_model
+            } else {
+                None
+            });
+        let resume_prompt = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => format!("Resuming after provider pause ({n}). Continue task: {orig_task}"),
+            None => format!("Resuming after provider quota pause. Continue task: {orig_task}"),
+        };
+        let _guard = ctx.rt.enter();
+        self.start_for_bot(
+            resume_prompt,
+            chosen_harness,
+            chosen_model,
+            Some(id.to_string()),
+            Vec::new(),
+            ctx.project,
+            ctx.live,
+            ctx.records,
+            chain_depth.saturating_add(1),
+            Some(bot_id),
+        )
+        .is_ok()
     }
 
     /// Stop `id` and continue its chat with `prompt` as a chained turn (the old steer path,
@@ -1615,7 +1702,11 @@ impl ComputerTeamManager {
             }
             mgr.persist_history();
             mgr.handles.lock().unwrap().remove(&run_id);
-            mgr.steer_ctx.lock().unwrap().remove(&run_id);
+            if let Some(ctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
+                && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused")
+            {
+                mgr.paused_ctx.lock().unwrap().insert(run_id.clone(), ctx);
+            }
             if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
@@ -2291,36 +2382,77 @@ impl ComputerTeamManager {
             }
         };
 
-        let (mut run_res, mut reply_text, mut denied_tools) = run_once(model.clone()).await;
+        let quota_cfg = crate::settings::Settings::load(&project).map(|s| s.quota).unwrap_or_default();
+        let mut quota_attempt = 0u32;
+        let (run_res, reply_text, denied_tools) = loop {
+            let (mut attempt_res, mut attempt_reply, mut attempt_denied) = run_once(model.clone()).await;
 
-        // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
-        // transparently retry once with the provider's default model instead of crashing.
-        if let Err(ref err) = run_res
-            && model.is_some()
-            && is_unknown_model_error(err)
-        {
-            let stale = model.as_deref().unwrap_or("");
-            crate::log::note(&format!(
-                "computer {session_id}: stale model `{stale}` rejected by `{}` — auto-retrying with provider default",
-                harness.id()
-            ));
-            self.push_activity(
-                session_id,
-                "main",
-                format!("Model `{stale}` is no longer available — retrying with {} default model…", harness.id()),
-            );
-            self.update_session(session_id, |s| {
-                s.model = None;
-                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                    main.model = None;
+            // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
+            // transparently retry once with the provider's default model instead of crashing.
+            if let Err(ref err) = attempt_res
+                && model.is_some()
+                && is_unknown_model_error(err)
+            {
+                let stale = model.as_deref().unwrap_or("");
+                crate::log::note(&format!(
+                    "computer {session_id}: stale model `{stale}` rejected by `{}` — auto-retrying with provider default",
+                    harness.id()
+                ));
+                self.push_activity(
+                    session_id,
+                    "main",
+                    format!("Model `{stale}` is no longer available — retrying with {} default model…", harness.id()),
+                );
+                self.update_session(session_id, |s| {
+                    s.model = None;
+                    if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                        main.model = None;
+                    }
+                });
+                forget_saved_model(harness.id(), stale);
+                let retry = run_once(None).await;
+                attempt_res = retry.0;
+                attempt_reply = retry.1;
+                attempt_denied = retry.2;
+            }
+
+            let transient_limit = match &attempt_res {
+                Ok(_) => reply::limit_of(&attempt_reply),
+                Err(err) => reply::limit_from_error(err),
+            };
+            if let Some(limit) = transient_limit {
+                let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
+                if let reply::LimitDisposition::Retryable {
+                    after_secs,
+                    retry_at_unix,
+                    retry_at_label,
+                    ..
+                } = limit.disposition(quota_attempt, quota_cfg.max_wait_secs)
+                    && quota_cfg.auto_retry
+                    && quota_attempt < quota_cfg.max_retries
+                    && after_secs <= 30
+                {
+                    quota_attempt += 1;
+                    let typed = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
+                    self.update_session(session_id, |s| {
+                        s.status = "paused".into();
+                        s.error = None;
+                        s.limit = Some(typed);
+                    });
+                    self.add_milestone(session_id, &format!("Paused: provider quota, retrying at {retry_at_label}"), "blocked");
+                    let mut ev = ComputerStreamEvent::of(session_id, "status");
+                    ev.status = Some("paused".into());
+                    self.emit_stream(ev);
+                    tokio::time::sleep(Duration::from_secs(after_secs)).await;
+                    self.update_session(session_id, |s| {
+                        s.status = "running".into();
+                    });
+                    self.add_milestone(session_id, "Retrying after provider quota pause", "progress");
+                    continue;
                 }
-            });
-            forget_saved_model(harness.id(), stale);
-            let retry = run_once(None).await;
-            run_res = retry.0;
-            reply_text = retry.1;
-            denied_tools = retry.2;
-        }
+            }
+            break (attempt_res, attempt_reply, attempt_denied);
+        };
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&scratch);
@@ -2368,24 +2500,45 @@ impl ComputerTeamManager {
                     }
                 });
                 if let Some(limit) = reply::limit_of(&reply_text) {
-                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
+                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
+                    let disp = limit.disposition(quota_attempt, quota_cfg.max_wait_secs);
                     let sentence = reported.sentence();
-                    let typed_limit = ComputerLimit::from_reported(&reported);
                     crate::log::note(&format!(
-                        "computer {session_id}: limit ({}) — {sentence} | raw={}",
-                        typed_limit.kind,
+                        "computer {session_id}: limit ({:?}) — {sentence} | raw={}",
+                        limit.kind,
                         reported.raw.chars().take(240).collect::<String>()
                     ));
-                    self.update_session(session_id, |s| {
-                        s.status = "failed".into();
-                        s.error = Some(sentence.clone());
-                        s.limit = Some(typed_limit);
-                        s.final_reply = reply_text.trim().to_string();
-                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                            main.status = "failed".into();
-                            main.report = sentence;
+                    match disp {
+                        reply::LimitDisposition::Retryable { retry_at_unix, retry_at_label, .. } => {
+                            let mut typed_limit = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
+                            if typed_limit.reset.is_none() {
+                                typed_limit.reset = Some(retry_at_label.clone());
+                            }
+                            self.update_session(session_id, |s| {
+                                s.status = "paused".into();
+                                s.error = None;
+                                s.limit = Some(typed_limit);
+                                s.final_reply = reply_text.trim().to_string();
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "paused".into();
+                                    main.report = format!("Paused: provider quota, retrying at {retry_at_label}");
+                                }
+                            });
                         }
-                    });
+                        reply::LimitDisposition::FatalAuth { .. } => {
+                            let typed_limit = ComputerLimit::from_reported_with_retry(&reported, None, "fatal_auth");
+                            self.update_session(session_id, |s| {
+                                s.status = "failed".into();
+                                s.error = Some(sentence.clone());
+                                s.limit = Some(typed_limit);
+                                s.final_reply = reply_text.trim().to_string();
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "failed".into();
+                                    main.report = sentence;
+                                }
+                            });
+                        }
+                    }
                 } else if summary.ok && !reply_text.trim().is_empty() {
                     let trimmed = reply_text.trim().to_string();
                     self.update_session(session_id, |s| {
@@ -2448,33 +2601,74 @@ impl ComputerTeamManager {
             }
             Err(err) => {
                 let raw_err = format!("{err:#}");
-                let (err_msg, typed_limit) = if let Some(limit) = reply::limit_from_error(&err) {
-                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
-                    (reported.sentence(), Some(ComputerLimit::from_reported(&reported)))
-                } else {
-                    (raw_err.clone(), None)
-                };
-                crate::log::note(&format!(
-                    "computer {session_id}: error — {err_msg} | detail={}",
-                    raw_err.chars().take(320).collect::<String>()
-                ));
-                self.update_session(session_id, |s| {
-                    s.status = "failed".into();
-                    s.error = Some(err_msg.clone());
-                    s.limit = typed_limit;
-                    if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                        main.status = "failed".into();
-                        main.report = err_msg;
+                if let Some(limit) = reply::limit_from_error(&err) {
+                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
+                    let sentence = reported.sentence();
+                    crate::log::note(&format!(
+                        "computer {session_id}: error limit — {sentence} | detail={}",
+                        raw_err.chars().take(320).collect::<String>()
+                    ));
+                    match limit.disposition(quota_attempt, quota_cfg.max_wait_secs) {
+                        reply::LimitDisposition::Retryable { retry_at_unix, retry_at_label, .. } => {
+                            let mut typed_limit = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
+                            if typed_limit.reset.is_none() {
+                                typed_limit.reset = Some(retry_at_label.clone());
+                            }
+                            self.update_session(session_id, |s| {
+                                s.status = "paused".into();
+                                s.error = None;
+                                s.limit = Some(typed_limit);
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "paused".into();
+                                    main.report = format!("Paused: provider quota, retrying at {retry_at_label}");
+                                }
+                            });
+                        }
+                        reply::LimitDisposition::FatalAuth { .. } => {
+                            let typed_limit = ComputerLimit::from_reported_with_retry(&reported, None, "fatal_auth");
+                            self.update_session(session_id, |s| {
+                                s.status = "failed".into();
+                                s.error = Some(sentence.clone());
+                                s.limit = Some(typed_limit);
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "failed".into();
+                                    main.report = sentence;
+                                }
+                            });
+                        }
                     }
-                });
+                } else {
+                    crate::log::note(&format!(
+                        "computer {session_id}: error — {raw_err} | detail={}",
+                        raw_err.chars().take(320).collect::<String>()
+                    ));
+                    self.update_session(session_id, |s| {
+                        s.status = "failed".into();
+                        s.error = Some(raw_err.clone());
+                        s.limit = None;
+                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                            main.status = "failed".into();
+                            main.report = raw_err;
+                        }
+                    });
+                }
             }
         }
         if let Some((ptask, pver, psteps)) = learned {
             crate::computer_logs::learn_playbook_from_session(&ptask, pver, &psteps);
         }
-        if let Some((status, err)) = self.sessions.lock().unwrap().get(session_id).map(|s| (s.status.clone(), s.error.clone())) {
+        if let Some((status, err, reset)) = self.sessions.lock().unwrap().get(session_id).map(|s| {
+            (s.status.clone(), s.error.clone(), s.limit.as_ref().and_then(|l| l.reset.clone()))
+        }) {
             match status.as_str() {
                 "done" => self.add_milestone(session_id, "Finished", "done"),
+                "paused" => {
+                    let msg = match reset.filter(|r| !r.trim().is_empty()) {
+                        Some(r) => format!("Paused: provider quota, retrying at {r}"),
+                        None => "Paused: provider quota".into(),
+                    };
+                    self.add_milestone(session_id, &msg, "blocked");
+                }
                 "failed" => {
                     let short: String = err.unwrap_or_else(|| "Failed".into()).chars().take(80).collect();
                     self.add_milestone(session_id, &format!("Failed: {short}"), "failed");
@@ -5619,5 +5813,49 @@ mod tests {
         gate.decided.lock().unwrap().insert("web_fetch".into(), false);
         assert_eq!(gate.decide_async(&req("web_fetch", ToolKind::Fetch)).await, Decision::Deny);
         assert!(mgr.get("s-gate").is_none(), "remembered answers never open a handoff");
+    }
+
+    #[test]
+    fn paused_quota_session_renders_paused_status_line_instead_of_failed() {
+        let s = ComputerSession {
+            id: "s-quota".into(),
+            bot_id: "taskmaster-pa".into(),
+            bot_name: "Taskmaster".into(),
+            bot_avatar: "/icon.png".into(),
+            task: "Check email".into(),
+            harness: "codex".into(),
+            model: None,
+            status: "paused".into(),
+            created_at: 1000,
+            parent_session_id: None,
+            agents: Vec::new(),
+            steps: Vec::new(),
+            handoff: None,
+            latest_screen: None,
+            final_reply: String::new(),
+            error: None,
+            limit: Some(ComputerLimit {
+                kind: "rate_limit".into(),
+                provider: "codex".into(),
+                sentence: "Codex is rate limited (Main Agent).".into(),
+                reset: Some("in 2m".into()),
+                retry_at_unix: Some(1120),
+                disposition: Some("retryable".into()),
+            }),
+            verification: None,
+            attachments: Vec::new(),
+            artifacts: Vec::new(),
+            ui_previews: Vec::new(),
+            stream_text: String::new(),
+            stream_thought: String::new(),
+            chain_depth: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+            job: crate::bot_jobs::JobState::default(),
+        };
+        assert_eq!(compute_status_line(&s), "Paused: provider quota, retrying at in 2m");
     }
 }

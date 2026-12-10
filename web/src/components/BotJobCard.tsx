@@ -1,21 +1,26 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { ChevronDown, CornerDownRight, Square } from "lucide-react";
+import { ChevronDown, CornerDownRight, Play, Square, ArrowLeftRight } from "lucide-react";
 import type { ComputerSession } from "../api";
 import { jobStatusLine, latestMilestone } from "../botJob";
 
 /**
  * One collapsed card for a bot job that is running in the background. It shows a plain-text
- * status line, the latest checkpoint and a small live screen, with Steer and Stop. Questions
- * go through the chat composer; the card never interrupts the worker on its own.
+ * status line, the latest checkpoint and a small live screen, with Steer and Stop (plus Resume
+ * and Switch provider when paused on a provider quota limit). Questions go through the chat
+ * composer; the card never interrupts the worker on its own.
  */
 export function BotJobCard({
   turn,
   onSteer,
   onStop,
+  onResume,
+  onSwitchProvider,
 }: {
   turn: ComputerSession;
   onSteer: (text: string) => Promise<void>;
   onStop: () => Promise<void>;
+  onResume?: () => Promise<void>;
+  onSwitchProvider?: () => void;
 }) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [open, setOpen] = useState(false);
@@ -30,6 +35,7 @@ export function BotJobCard({
   }, []);
 
   const waiting = turn.status === "needs_human";
+  const paused = turn.status === "paused";
   const milestones = turn.job?.milestones ?? [];
   const queued = (turn.job?.steers ?? []).filter((s) => s.state === "queued");
   const screen = turn.latest_screen;
@@ -51,7 +57,7 @@ export function BotJobCard({
 
   return (
     <section
-      className={`job-card ${waiting ? "is-waiting" : "is-working"} ${open ? "is-open" : ""}`}
+      className={`job-card ${paused ? "is-paused" : waiting ? "is-waiting" : "is-working"} ${open ? "is-open" : ""}`}
       data-testid="bot-job-card"
       aria-label="Background job"
     >
@@ -63,7 +69,7 @@ export function BotJobCard({
           aria-expanded={open}
           data-testid="bot-job-toggle"
         >
-          <span className={`job-card-glyph ${waiting ? "" : "is-live"}`} aria-hidden />
+          <span className={`job-card-glyph ${waiting || paused ? "" : "is-live"}`} aria-hidden />
           <span className="job-card-lines">
             <span className="job-status-line" data-testid="bot-job-status">
               {jobStatusLine(turn, now)}
@@ -116,7 +122,38 @@ export function BotJobCard({
       )}
 
       <div className="job-card-actions">
-        {steering ? (
+        {paused ? (
+          <>
+            {onResume && (
+              <button
+                type="button"
+                className="job-action"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onResume();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                data-testid="bot-job-resume"
+              >
+                <Play size={12} aria-hidden /> Resume
+              </button>
+            )}
+            {onSwitchProvider && (
+              <button
+                type="button"
+                className="job-action"
+                onClick={onSwitchProvider}
+                data-testid="bot-job-switch"
+              >
+                <ArrowLeftRight size={12} aria-hidden /> Switch provider
+              </button>
+            )}
+          </>
+        ) : steering ? (
           <form className="job-steer-form" onSubmit={(e) => void submitSteer(e)}>
             <input
               autoFocus

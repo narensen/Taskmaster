@@ -164,3 +164,102 @@ test("a running bot job is one card: ask without interrupting, steer, stop", asy
   await page.getByTestId("bot-job-stop").click();
   await expect.poll(() => cancelled).toBe(true);
 });
+
+test("quota-paused bot job shows paused status, resume, and switch provider actions instead of failed", async ({ open, page }) => {
+  const now = Math.floor(Date.now() / 1000);
+  let resumed = false;
+  const session = {
+    id: "comp-job-paused",
+    bot_id: "taskmaster-pa",
+    bot_name: "Taskmaster",
+    bot_avatar: "/icon.png",
+    task: "Check my inbox for receipts",
+    harness: "codex",
+    model: null,
+    status: "paused",
+    created_at: now - 40,
+    parent_session_id: null,
+    agents: [
+      {
+        id: "main",
+        name: "Main Agent",
+        role: "coordinator",
+        task: "",
+        harness: "codex",
+        model: null,
+        status: "paused",
+        activity: [],
+        report: "Paused: provider quota, retrying at 06:15",
+      },
+    ],
+    steps: [],
+    handoff: null,
+    latest_screen: null,
+    final_reply: "",
+    error: null,
+    limit: {
+      kind: "rate_limit",
+      provider: "codex",
+      sentence: "Codex is rate limited (Main Agent).",
+      reset: "06:15",
+      retry_at_unix: now + 120,
+      disposition: "retryable",
+    },
+    job: {
+      milestones: [{ seq: 1, ts: now - 10, text: "Paused: provider quota, retrying at 06:15", kind: "blocked" }],
+      asides: [],
+      steers: [],
+    },
+  };
+
+  await page.route("**/api/computer/sessions**", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const json = (body: unknown) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    if (url.pathname.endsWith("/stream")) {
+      await route.fulfill({ status: 200, headers: { "Content-Type": "text/event-stream" }, body: ": keepalive\n\n" });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions" && req.method() === "GET") {
+      await json({
+        sessions: [
+          {
+            id: session.id,
+            bot_id: session.bot_id,
+            bot_name: session.bot_name,
+            bot_avatar: session.bot_avatar,
+            task: session.task,
+            harness: session.harness,
+            model: session.model,
+            status: session.status,
+            created_at: session.created_at,
+            parent_session_id: null,
+            agent_count: 1,
+            step_count: 0,
+            status_line: "Paused: provider quota, retrying at 06:15",
+            latest_milestone: "Paused: provider quota, retrying at 06:15",
+          },
+        ],
+      });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions/comp-job-paused/resume") {
+      resumed = true;
+      session.status = "running";
+      await json(session);
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions/comp-job-paused") {
+      await json(session);
+      return;
+    }
+    await route.continue();
+  });
+
+  await open("/computer");
+  await expect(page.getByTestId("bot-job-card")).toBeVisible();
+  await expect(page.getByTestId("bot-job-status")).toHaveText("Paused: provider quota, retrying at 06:15");
+  await expect(page.getByTestId("bot-job-switch")).toBeVisible();
+  await page.getByTestId("bot-job-resume").click();
+  await expect.poll(() => resumed).toBe(true);
+});

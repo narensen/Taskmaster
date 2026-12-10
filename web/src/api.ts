@@ -2339,8 +2339,12 @@ export const api = {
   },
   getComputerSession: (id: string) =>
     call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`),
-  resumeComputerSession: (id: string, note?: string) =>
-    call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
+  resumeComputerSession: (id: string, note?: string, opts?: { harness?: string; model?: string }) =>
+    call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, {
+      note,
+      ...(opts?.harness ? { harness: opts.harness } : {}),
+      ...(opts?.model ? { model: opts.model } : {}),
+    }),
   cancelComputerSession: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
   /** Ask a running job a question; answered from its live state without interrupting it. */
@@ -3300,6 +3304,8 @@ export interface ComputerLimit {
   provider: string;
   sentence: string;
   reset?: string | null;
+  retry_at_unix?: number | null;
+  disposition?: "retryable" | "fatal_auth" | string | null;
 }
 
 export interface ComputerSessionSummary {

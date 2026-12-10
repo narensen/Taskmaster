@@ -1,8 +1,8 @@
 import type { ComputerSession } from "./api";
 
-/** True while a bot job's worker is still going (or paused on the user). */
+/** True while a bot job's worker is still going (or paused on the user or provider quota). */
 export function isLiveJob(turn: Pick<ComputerSession, "status">): boolean {
-  return turn.status === "running" || turn.status === "needs_human";
+  return turn.status === "running" || turn.status === "needs_human" || turn.status === "paused";
 }
 
 export function fmtElapsed(secs: number): string {
@@ -10,6 +10,16 @@ export function fmtElapsed(secs: number): string {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+function formatRetryAt(turn: ComputerSession): string | null {
+  const reset = turn.limit?.reset?.trim();
+  if (reset) return reset;
+  const unix = turn.limit?.retry_at_unix;
+  if (unix && Number.isFinite(unix) && unix > 0) {
+    return new Date(unix * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return null;
 }
 
 /** Plain-text status line, mirroring the daemon's `bot_jobs::status_line` but ticking live. */
@@ -20,6 +30,10 @@ export function jobStatusLine(turn: ComputerSession, nowSecs: number): string {
   switch (turn.status) {
     case "running":
       return `Working for ${elapsed}${tail}`;
+    case "paused": {
+      const retryAt = formatRetryAt(turn);
+      return retryAt ? `Paused: provider quota, retrying at ${retryAt}` : "Paused: provider quota";
+    }
     case "needs_human":
       return `Waiting on you: ${turn.handoff?.reason || "needs your input"}`;
     case "done":

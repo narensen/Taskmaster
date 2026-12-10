@@ -1821,6 +1821,8 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
         parallel: Some(args.parallel),
         timeout_secs: args.timeout,
         max_cost_usd: (settings.agents.budget_usd > 0.0).then_some(settings.agents.budget_usd),
+        estimate_budget_multiplier: Some(settings.agents.estimate_budget_multiplier),
+        continue_over_budget: false,
         template: args.template.clone(),
         mode: args.mode,
         permission_mode: None,
@@ -1849,6 +1851,8 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
     config.prompt = prompt;
     config.mode = args.mode;
     config.yes = args.yes;
+    config.max_cost_usd = request.max_cost_usd;
+    config.estimate_budget_multiplier = settings.agents.estimate_budget_multiplier;
     config.runtime_checks = !args.no_runtime_checks;
     config.dictionary = args.dictionary;
     if let Some(commons) = args.commons {
@@ -2351,10 +2355,10 @@ async fn run_resume(args: ResumeArgs) -> anyhow::Result<CliResult> {
         || status
             .as_ref()
             .and_then(|s| s["state"].as_str())
-            .is_some_and(|st| matches!(st, "paused_quota" | "needs_auth"))
+            .is_some_and(|st| matches!(st, "paused_quota" | "needs_auth" | "paused_budget"))
         || saved_state
             .as_ref()
-            .is_some_and(|st| matches!(st.status.as_str(), "paused_quota" | "needs_auth"));
+            .is_some_and(|st| matches!(st.status.as_str(), "paused_quota" | "needs_auth" | "paused_budget"));
 
     let (mut roles, mut models) = fill_roles_and_models(
         &Settings::saved_roles(&project),

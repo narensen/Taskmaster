@@ -5949,6 +5949,177 @@ async fn max_cost_usd_stops_the_run_cleanly_once_budget_is_reached() {
 }
 
 #[tokio::test]
+async fn estimate_budget_guard_pauses_at_2x_not_1_5x_and_warns_when_continued() {
+    let tmp = seeded("estimate-guard");
+    // Ensure a sequential 3-unit plan so after `a` finishes we can observe 1.5x (continues) vs
+    // >= 2x (pauses before `c`), then continuing with `continue_over_budget = true` finishes.
+    struct MeteredHarness {
+        usage_per_call: u64,
+        cost_per_call: f64,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Harness for MeteredHarness {
+        fn id(&self) -> &'static str {
+            "metered"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn tm_harness::PermissionGate>,
+            events: tokio::sync::mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.lock().unwrap().push(task.brief.clone());
+            for id in ["a", "b", "c"] {
+                if task.brief.contains(&format!("Build page `{id}`")) {
+                    let f = task.cwd.join(format!("app/{id}/page.ts"));
+                    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                    std::fs::write(&f, format!("export const {id} = 1;\n")).unwrap();
+                }
+            }
+            let _ = events.send(HarnessEvent::Text { text: "ok".into() }).await;
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage { input: self.usage_per_call, output: 0, cache_read: 0, cache_write: 0 },
+                cost_usd: Some(self.cost_per_call),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    // 3 units -> `forecast` estimates 90_000 fresh tokens total.
+    // Spend 135_000 tokens (1.5x of 90_000) in unpriced mode (estimate.usd = 0) across `a` (`67_500`)
+    // and `b` (`67_500`? Wait: check 1.5x after `a` -> `135_000` is 1.5x before `b` spawns if `a` = 135_000!).
+    let p = plan(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+    let h = Arc::new(MeteredHarness {
+        usage_per_call: 135_000, // after `a`: 135_000 (1.5x -> < 2.0x = 180_000); after `b`: 270_000 (>= 2.0x!)
+        cost_per_call: 0.0,
+        calls: Mutex::new(Vec::new()),
+    });
+    let harnesses = Harnesses {
+        worker: h.clone(),
+        mid: h.clone(),
+        master: h.clone(),
+        reviewer: h.clone(),
+        verifier: h.clone(),
+    };
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::in_project(&tmp.0));
+    let live = Arc::new(crate::live::Live::new(store.clone()));
+    let records = Records::new(store);
+
+    let mut cfg = config(&tmp.0, p.clone(), true, 1);
+    cfg.checks = false;
+    cfg.runtime_checks = false;
+    cfg.code_mode = false;
+    cfg.worker_shell = false;
+    cfg.browser = false;
+    cfg.live = Some(live.clone());
+
+    let out = crate::drive(cfg.clone(), harnesses.clone()).await.unwrap();
+    assert_eq!(out, Outcome::Finished { ok: false });
+    {
+        let seen = h.calls.lock().unwrap();
+        assert!(seen.iter().any(|b| b.contains("Build page `a`")), "{seen:?}");
+        assert!(seen.iter().any(|b| b.contains("Build page `b`")), "1.5x estimate must NOT stop page b: {seen:?}");
+        assert!(!seen.iter().any(|b| b.contains("Build page `c`")), "2x estimate guard must pause before page c: {seen:?}");
+    }
+    let st = records.status("current").unwrap().unwrap();
+    assert_eq!(st["state"], "paused_budget");
+    assert_eq!(st["budget_guard"]["active"], true);
+
+    // Resuming with `continue_over_budget = true` finishes page `c` and logs `budget_warning`.
+    let mut resume_cfg = config(&tmp.0, p, true, 1);
+    resume_cfg.plan = None;
+    resume_cfg.resume_cancelled = true;
+    resume_cfg.continue_over_budget = true;
+    resume_cfg.checks = false;
+    resume_cfg.runtime_checks = false;
+    resume_cfg.code_mode = false;
+    resume_cfg.worker_shell = false;
+    resume_cfg.browser = false;
+    resume_cfg.live = Some(live.clone());
+
+    let resumed = crate::drive(resume_cfg, harnesses).await.unwrap();
+    assert_eq!(resumed, Outcome::Finished { ok: true });
+    live.flush("current");
+    let (_, entries) = live.read("current", 0);
+    assert!(entries.iter().any(|e| e["kind"] == "budget_exceeded"));
+    assert!(entries.iter().any(|e| e["kind"] == "budget_warning"));
+}
+
+#[tokio::test]
+async fn fast_path_long_prompt_with_known_targets_skips_planner_and_scout() {
+    let tmp = seeded("fast-path-known-targets");
+    // Create 30 brownfield files so brownfield scout would trigger if not bypassed.
+    std::fs::create_dir_all(tmp.0.join("mobile/src")).unwrap();
+    std::fs::create_dir_all(tmp.0.join("mobile/tests")).unwrap();
+    std::fs::write(tmp.0.join("mobile/src/session.js"), "export const v = 1;\n").unwrap();
+    std::fs::write(tmp.0.join("mobile/tests/session.test.mjs"), "import assert from 'node:assert';\n").unwrap();
+    let mut paths = vec!["mobile/src/session.js".to_string(), "mobile/tests/session.test.mjs".to_string()];
+    for i in 0..28 {
+        let p = format!("mobile/src/mod_{i}.js");
+        std::fs::write(tmp.0.join(&p), format!("export const m{i} = {i};\n")).unwrap();
+        paths.push(p);
+    }
+    let _ = crate::git::commit_paths(&tmp.0, "seed 30 files", &paths);
+
+    struct CountingHarness {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Harness for CountingHarness {
+        fn id(&self) -> &'static str {
+            "counting"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn tm_harness::PermissionGate>,
+            events: tokio::sync::mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.lock().unwrap().push(task.brief.clone());
+            std::fs::write(task.cwd.join("mobile/src/session.js"), "export const v = 2;\n").unwrap();
+            let _ = events.send(HarnessEvent::Text { text: "ok".into() }).await;
+            Ok(RunSummary { ok: true, usage: Usage::default(), cost_usd: Some(0.01), denied: 0, freed: None, requests: None })
+        }
+    }
+
+    let h = Arc::new(CountingHarness { calls: Mutex::new(Vec::new()) });
+    let harnesses = Harnesses {
+        worker: h.clone(),
+        mid: h.clone(),
+        master: h.clone(),
+        reviewer: h.clone(),
+        verifier: h.clone(),
+    };
+    let mut cfg = Config::new(&tmp.0);
+    cfg.run_id = "fast-scope".into();
+    cfg.prompt = Some(format!(
+        "Update mobile/src/session.js and mobile/tests/session.test.mjs so resume persists cleanly.\n\
+         Details:\n- Keep storage atomic.\n- Preserve backward compatibility.\n{}",
+        "Extra requirement detail sentence about validation and recovery; ".repeat(14)
+    ));
+    cfg.yes = true;
+    cfg.mode = crate::RunMode::Auto;
+    cfg.fast_path = true;
+    cfg.brownfield_scout = true;
+    cfg.brownfield_scout_min_files = 25;
+    cfg.checks = false;
+    cfg.runtime_checks = false;
+    cfg.code_mode = false;
+    cfg.worker_shell = false;
+    cfg.browser = false;
+
+    let out = crate::drive(cfg, harnesses).await.unwrap();
+    assert_eq!(out, Outcome::Finished { ok: true });
+    let calls = h.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "expected only 1 fast-path worker call (no scout or planner): {calls:?}");
+    assert!(!calls[0].contains("repository scope"), "must skip brownfield scout: {calls:?}");
+}
+
+#[tokio::test]
 async fn planner_research_writes_project_md_and_keeps_worker_shared_prefix_byte_identical() {
     let tmp = seeded("research-prefix");
     let world = World::new(Mode::Write);

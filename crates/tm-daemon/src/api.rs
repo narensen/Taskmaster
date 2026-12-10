@@ -1623,6 +1623,11 @@ impl App {
             }));
         }
         let has_limit = status.get("limit").is_some_and(|v| !v.is_null());
+        let has_budget_guard = status
+            .get("budget_guard")
+            .and_then(|v| v.get("active"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let (state, needs_you, state_reason) = if let Some(first) = blocked_agents.first() {
             (
                 "blocked",
@@ -1631,14 +1636,21 @@ impl App {
             )
         } else if run.phase == RunPhase::AwaitingApproval && !is_active {
             ("blocked", true, "waiting on plan approval".to_string())
-        } else if has_limit && !is_active {
+        } else if (has_limit || has_budget_guard) && !is_active {
             (
                 "blocked",
                 true,
                 status
-                    .get("error")
+                    .get("budget_guard")
+                    .filter(|_| has_budget_guard)
+                    .and_then(|b| b.get("sentence"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("paused on provider limit")
+                    .or_else(|| status.get("error").and_then(|v| v.as_str()))
+                    .unwrap_or(if has_budget_guard {
+                        "paused on estimate budget guard"
+                    } else {
+                        "paused on provider limit"
+                    })
                     .to_string(),
             )
         } else if cancelled {
@@ -1698,6 +1710,7 @@ impl App {
             "pending_elicitations": pending_elicitations,
             "error": status.get("error"),
             "limit": status.get("limit"),
+            "budget_guard": status.get("budget_guard").filter(|b| b.get("active").and_then(Value::as_bool).unwrap_or(false)),
             "branch": branch_val,
             "merged": status.get("merged"),
             "base": status.get("base").filter(|v| !v.is_null()).cloned().or_else(|| meta.and_then(|m| m.base).map(Value::String)),
@@ -1776,6 +1789,10 @@ impl App {
             (None, None) => None,
         };
         config.max_cost_usd = budget_usd;
+        config.estimate_budget_multiplier = request
+            .estimate_budget_multiplier
+            .unwrap_or(saved.agents.estimate_budget_multiplier);
+        config.continue_over_budget = request.continue_over_budget;
         config.run_id = id.to_string();
         config.plan = request.plan;
         config.prompt = request.prompt;
@@ -2256,6 +2273,7 @@ pub(crate) struct NewRun {
     timeout_secs: Option<u64>,
     template: Option<String>,
     max_cost_usd: Option<f64>,
+    estimate_budget_multiplier: Option<f64>,
     /// `auto` (the default), `code` (master and workers) or `agent` (one agent).
     mode: Option<String>,
     /// Per-run permission mode (`supervised`, `auto_edits`, `auto`, `full_access`) (A3).
@@ -2396,6 +2414,8 @@ impl App {
             timeout_secs: body.timeout_secs,
             template: body.template,
             max_cost_usd: body.max_cost_usd,
+            estimate_budget_multiplier: body.estimate_budget_multiplier,
+            continue_over_budget: false,
             mode,
             permission_mode,
             goal: goal.clone(),
@@ -3008,14 +3028,47 @@ struct CancelBody {
     mode: Option<String>,
 }
 
-pub(crate) async fn resume_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ResumeBody {
+    override_budget: Option<bool>,
+}
+
+pub(crate) async fn resume_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<ResumeBody>>,
+) -> Reply {
     let run = app.known(&id)?;
     let cancelled = run.phase == RunPhase::Failed && app.records().events(&id)?.last() == Some(&tm_core::Event::Cancelled);
     if matches!(run.phase, RunPhase::Done | RunPhase::Failed) && !cancelled {
         return Err(fail(StatusCode::CONFLICT, "this run is over"));
     }
+    let mut request = app.request_for(&id)?;
+    let override_req = body.and_then(|Json(b)| b.override_budget).unwrap_or(false);
+    if let Ok(Some(mut st)) = app.records().status(&id) {
+        let guard_active = st
+            .get("budget_guard")
+            .and_then(|g| g.get("active"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if override_req || guard_active {
+            request.continue_over_budget = true;
+            let _ = app.records().save_request(&id, &request);
+            if let Some(obj) = st.as_object_mut() {
+                obj.remove("budget_guard");
+                obj.remove("error");
+                obj.remove("paused_reason");
+                obj.remove("state");
+            }
+            let _ = app.records().save_status(&id, &st);
+        }
+    } else if override_req {
+        request.continue_over_budget = true;
+        let _ = app.records().save_request(&id, &request);
+    }
     let decision = if cancelled { Decision::ResumeCancelled } else { Decision::Continue };
-    app.start(&id, app.request_for(&id)?, decision)?;
+    app.start(&id, request, decision)?;
     accepted(json!({ "id": id }))
 }
 
@@ -3104,6 +3157,25 @@ pub(crate) async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath
         }
     }
     if matches!(run.phase, RunPhase::Done | RunPhase::Failed) {
+        if let Ok(Some(mut st)) = app.records().status(&id)
+            && st
+                .get("budget_guard")
+                .and_then(|g| g.get("active"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            if let Some(obj) = st.as_object_mut() {
+                if let Some(guard) = obj.get_mut("budget_guard").and_then(Value::as_object_mut) {
+                    guard.insert("active".into(), json!(false));
+                }
+                obj.insert("state".into(), json!("stopped"));
+                obj.remove("paused_reason");
+            }
+            let _ = app.records().save_status(&id, &st);
+            app.summary_cache.lock().unwrap().remove(&(app.project(), id.clone()));
+            app.live().notify_events(&id);
+            return ok(json!({ "id": id, "mode": "stopped" }));
+        }
         return Err(fail(StatusCode::CONFLICT, "this run is over"));
     }
     // Not running: drive it once with the cancel flag set, so the log records the end.
@@ -3213,6 +3285,7 @@ struct NewProject {
     timeout_secs: Option<u64>,
     template: Option<String>,
     max_cost_usd: Option<f64>,
+    estimate_budget_multiplier: Option<f64>,
     /// `auto`, `code` or `agent`, as on a new run.
     mode: Option<String>,
     /// As on a new run (A3).
@@ -3366,6 +3439,8 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
                 timeout_secs: body.timeout_secs,
                 template: body.template,
                 max_cost_usd: body.max_cost_usd,
+            estimate_budget_multiplier: body.estimate_budget_multiplier,
+            continue_over_budget: false,
                 mode,
                 permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
                 goal: goal.clone(),

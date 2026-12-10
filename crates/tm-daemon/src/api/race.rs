@@ -91,6 +91,8 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
                 timeout_secs: body.timeout_secs,
                 template: body.template.clone(),
                 max_cost_usd: body.max_cost_usd,
+                estimate_budget_multiplier: None,
+                continue_over_budget: false,
                 mode,
                 permission_mode,
                 goal: None,

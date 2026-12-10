@@ -1594,7 +1594,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .filter(|s| !s.is_empty())
                 .ok_or("run_id is required")?
                 .to_string();
-            body_of(crate::api::resume_run(State(app.clone()), UrlPath(id)).await).await
+            body_of(crate::api::resume_run(State(app.clone()), UrlPath(id), None).await).await
         }
         "run.cancel" => {
             let id = payload["run_id"]

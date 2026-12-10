@@ -24,7 +24,7 @@ import { ApprovalDock } from "../run/ApprovalDock";
 import { DiffTab, type Scope } from "../run/Diff";
 import { Flow, FlowSkeleton, fileTarget } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
-import { LimitNotice } from "../run/LimitNotice";
+import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
 import { ElicitationPanel } from "../run/McpAppFrame";
 import { MissionLens } from "../run/MissionLens";
@@ -1632,7 +1632,9 @@ export function RunView({ id }: { id: string }) {
             <WebSources runId={id} entries={entries} research={detail.plan?.research} />
             <ElicitationPanel elicitations={elicitations} onResolved={loadElicitations} />
 
-            {detail.limit && detail.error && phase !== "done" && phase !== "failed" ? (
+            {detail.budget_guard?.active ? (
+              <BudgetGuardNotice id={id} guard={detail.budget_guard} onDone={() => { void data.reload(); data.refollow(); }} />
+            ) : detail.limit && detail.error && phase !== "done" && phase !== "failed" ? (
               <LimitNotice id={id} limit={detail.limit} message={detail.error} onDone={() => { void data.reload(); data.refollow(); }} />
             ) : (
               detail.error && phase !== "done" && phase !== "failed" && (

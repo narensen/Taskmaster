@@ -396,13 +396,98 @@ const SOURCE_EXTS: [&str; 20] = [
     ".scss", ".html", ".json", ".toml", ".yaml", ".yml", ".md", ".sql", ".sh", ".vue",
 ];
 
+const SUBSYSTEM_MULTI_CUES: &[&str] = &[
+    "backend and frontend",
+    "frontend and backend",
+    "api and ui",
+    "client and server",
+    "full stack",
+    "fullstack",
+    "multi-page",
+    "multi page",
+    "plan this small product",
+    "build page ",
+    "across all",
+    "every page",
+    "multiple ",
+];
+
+const EXTRA_SOURCE_EXTS: &[&str] = &[".svelte", ".mts", ".cts", ".mdx"];
+
+/// Extract unique normalized source or config file paths named in `prompt`.
+pub fn extract_file_targets(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in prompt.split_whitespace() {
+        let token = raw
+            .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'));
+        if token.is_empty() || token.starts_with('-') || token.contains("://") {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let matched_ext = SOURCE_EXTS
+            .iter()
+            .chain(EXTRA_SOURCE_EXTS.iter())
+            .copied()
+            .find(|ext| lower.len() > ext.len() && lower.ends_with(ext));
+        let Some(ext) = matched_ext else {
+            continue;
+        };
+        let stem = &lower[..lower.len() - ext.len()];
+        if !stem.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let clean = token.trim_start_matches("./").replace('\\', "/");
+        if !clean.is_empty() && !out.iter().any(|have| have == &clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn target_area(path: &str) -> String {
+    let norm = path.trim_start_matches("./");
+    let Some((first, rest)) = norm.split_once('/') else {
+        return "local".into();
+    };
+    if matches!(first, "src" | "tests" | "test") {
+        return "local".into();
+    }
+    if matches!(first, "crates" | "packages" | "apps" | "services")
+        && let Some((second, _)) = rest.split_once('/')
+    {
+        return format!("{first}/{second}");
+    }
+    first.to_string()
+}
+
+/// Inspect file scope mentioned in `prompt`: `(file_count, distinct_area_count)` when any concrete
+/// source/config paths are named. Companion `src/` + `tests/` or same-crate paths count as 1 area.
+pub fn prompt_target_scope(prompt: &str) -> Option<(usize, usize)> {
+    let files = extract_file_targets(prompt);
+    if files.is_empty() {
+        return None;
+    }
+    let areas: std::collections::BTreeSet<String> = files.iter().map(|f| target_area(f)).collect();
+    Some((files.len(), areas.len()))
+}
+
+/// True when `prompt` already identifies a focused set of 1-3 files within one subsystem/area
+/// without heavy architectural cues (allowing fast path or skipping expensive brownfield scout).
+pub fn has_known_file_targets(prompt: &str) -> bool {
+    let lower = prompt.trim().to_lowercase();
+    if HEAVY_HINTS.iter().any(|h| lower.contains(h)) {
+        return false;
+    }
+    let core = strip_parentheticals(&lower);
+    if SUBSYSTEM_MULTI_CUES.iter().any(|h| core.contains(h)) {
+        return false;
+    }
+    prompt_target_scope(prompt).is_some_and(|(files, areas)| (1..=3).contains(&files) && areas <= 1)
+}
+
 /// True when `prompt` mentions a concrete source or config file path (e.g. `src/app.rs`).
 fn names_a_file(prompt: &str) -> bool {
-    prompt.split_whitespace().any(|raw| {
-        let token = raw.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']'));
-        let lower = token.to_ascii_lowercase();
-        SOURCE_EXTS.iter().any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
-    })
+    !extract_file_targets(prompt).is_empty()
 }
 
 /// Outcome of deterministic fast-path classification before optional lightweight model check.
@@ -516,19 +601,33 @@ fn has_multi_unit_cues(lower_core: &str) -> bool {
 /// True when the prompt is a scoped bug fix / small edit in an existing repository that can
 /// bypass heavy Master Planning altogether (Direct / Lite Fast-Path: 0 planner tokens ->
 /// 1 Code-Mode worker -> deterministic free checks -> done).
+///
+/// Scoped by target files/subsystem rather than raw prompt length or newlines: multi-line specs
+/// touching 1-3 files in a single area qualify, while multi-subsystem rewrites stay on the planner.
 pub fn is_lite_edit(prompt: &str, existing_files: usize) -> bool {
     if existing_files == 0 {
         return false;
     }
-    let text = prompt.trim().to_lowercase();
-    let len = text.chars().count();
-    if len == 0 || len > 280 {
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 4000 {
         return false;
     }
+    let text = trimmed.to_lowercase();
     if HEAVY_HINTS.iter().any(|h| text.contains(h)) {
         return false;
     }
-    LITE_EDIT_CUES.iter().any(|cue| text.contains(cue)) || names_a_file(prompt)
+    let core = strip_parentheticals(&text);
+    if SUBSYSTEM_MULTI_CUES.iter().any(|h| core.contains(h)) {
+        return false;
+    }
+    if let Some((files, areas)) = prompt_target_scope(trimmed) {
+        return files <= 3 && areas <= 1;
+    }
+    if len > 600 || has_multi_unit_cues(&core) {
+        return false;
+    }
+    LITE_EDIT_CUES.iter().any(|cue| text.contains(cue))
 }
 
 /// True when the task can safely skip Master Planning on EITHER brownfield small edits OR
@@ -555,13 +654,17 @@ pub fn is_fast_single_unit(prompt: &str, existing_files: usize) -> bool {
 
 /// Three-way fast-path triage: definitely single-unit, definitely multi-unit, or ambiguous
 /// (eligible for optional lightweight single-turn classification with fallback to full planner).
+/// Brownfield decisions use file/area scope rather than rejecting longer or multi-line prompts.
 pub fn classify_fast_path_heuristic(prompt: &str, existing_files: usize) -> FastPathDecision {
     if is_fast_single_unit(prompt, existing_files) {
         return FastPathDecision::SingleUnit;
     }
     let trimmed = prompt.trim();
     let len = trimmed.chars().count();
-    if len == 0 || len > 240 || trimmed.contains('\n') {
+    if existing_files == 0 && (len == 0 || len > 240 || trimmed.contains('\n')) {
+        return FastPathDecision::MultiUnit;
+    }
+    if len == 0 || len > 4000 {
         return FastPathDecision::MultiUnit;
     }
     let lower = trimmed.to_lowercase();
@@ -574,6 +677,18 @@ pub fn classify_fast_path_heuristic(prompt: &str, existing_files: usize) -> Fast
         return FastPathDecision::MultiUnit;
     }
     let core_lower = strip_parentheticals(&lower);
+    if SUBSYSTEM_MULTI_CUES.iter().any(|h| core_lower.contains(h)) {
+        return FastPathDecision::MultiUnit;
+    }
+    if existing_files > 0
+        && let Some((files, areas)) = prompt_target_scope(trimmed)
+    {
+        return if files > 3 || areas > 1 {
+            FastPathDecision::MultiUnit
+        } else {
+            FastPathDecision::SingleUnit
+        };
+    }
     if has_multi_unit_cues(&core_lower) {
         return FastPathDecision::MultiUnit;
     }
@@ -736,12 +851,19 @@ pub fn is_quick_edit(prompt: &str, existing_files: usize) -> bool {
     if existing_files == 0 {
         return false;
     }
-    let text = prompt.trim().to_lowercase();
-    let len = text.chars().count();
-    if len == 0 || len > 320 {
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if len == 0 {
         return false;
     }
-    !HEAVY_HINTS[..8].iter().any(|h| text.contains(h))
+    let text = trimmed.to_lowercase();
+    if HEAVY_HINTS[..8].iter().any(|h| text.contains(h)) {
+        return false;
+    }
+    if let Some((files, areas)) = prompt_target_scope(trimmed) {
+        return files <= 3 && areas <= 1 && len <= 4000;
+    }
+    len <= 600
 }
 
 /// Fast single-shot planning brief for scoped edits in an existing repo, powered by the
@@ -901,5 +1023,36 @@ mod tests {
         assert_eq!(parse_fast_path_classifier_reply(r#"{"decision":"single_unit","confidence":0.9}"#), Some(true));
         assert_eq!(parse_fast_path_classifier_reply(r#"{"decision":"single_unit","confidence":0.4}"#), Some(false));
         assert_eq!(parse_fast_path_classifier_reply(r#"{"decision":"multi_unit","confidence":0.95}"#), Some(false));
+    }
+
+    #[test]
+    fn fast_path_triage_uses_scope_not_length_or_newlines() {
+        let long_scoped = format!(
+            "Update mobile/src/session.js and mobile/tests/session.test.mjs to persist resume tokens cleanly.\n\
+             Requirements:\n\
+             1. Keep offline storage atomic, handle corrupt JSON gracefully, and emit clean errors.\n\
+             2. Verify reconnect edge cases, retries, and backward compatibility.\n\
+             Details: {}",
+            "ensure existing session handoff invariants remain intact; ".repeat(15)
+        );
+        assert!(long_scoped.len() > 800);
+        assert!(long_scoped.contains('\n'));
+        assert_eq!(
+            classify_fast_path_heuristic(&long_scoped, 40),
+            FastPathDecision::SingleUnit,
+            "long multi-line prompt targeting 2 files in 1 area must still hit fast path"
+        );
+        assert!(has_known_file_targets(&long_scoped));
+
+        let multi_area = "Coordinate updates across web/src/App.tsx, mobile/src/session.js, and crates/tm-daemon/src/api.rs with shared auth contracts.";
+        assert_eq!(
+            classify_fast_path_heuristic(multi_area, 40),
+            FastPathDecision::MultiUnit,
+            "cross-subsystem prompt touching 3 areas must go to the planner"
+        );
+        assert!(!has_known_file_targets(multi_area));
+
+        let many_files = "Update crates/tm-daemon/src/a.rs crates/tm-daemon/src/b.rs crates/tm-daemon/src/c.rs crates/tm-daemon/src/d.rs.";
+        assert_eq!(classify_fast_path_heuristic(many_files, 40), FastPathDecision::MultiUnit);
     }
 }

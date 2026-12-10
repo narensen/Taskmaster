@@ -1,7 +1,7 @@
 // A provider stopped the turn. The sentence is the error. The raw reply stays folded.
 
 import { useState } from "react";
-import { api, type RoleName, type RunLimit } from "../api";
+import { api, type BudgetGuard, type RoleName, type RunLimit } from "../api";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { toast } from "../overlay";
 import type { RoleDefault } from "../prefs";
@@ -87,6 +87,90 @@ export function LimitNotice({ id, limit, message, onDone }: { id: string; limit:
         )}
       </div>
       {raw && <pre className="step-io">{limit.raw}</pre>}
+    </div>
+  );
+}
+
+/** Pause card when spend reaches 2x the plan estimate: Continue, Switch provider, or Stop. */
+export function BudgetGuardNotice({
+  id,
+  guard,
+  onDone,
+}: {
+  id: string;
+  guard: BudgetGuard;
+  onDone: () => void;
+}) {
+  const [switching, setSwitching] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
+  const providers = useProviders();
+  const settings = useSettings();
+  const saved = savedChoice(settings.data);
+
+  const cont = () => {
+    setBusy(true);
+    api.resume(id, { override_budget: true }).then(
+      () => onDone(),
+      (err) => {
+        setBusy(false);
+        toast("Could not continue", err instanceof Error ? err.message : String(err));
+      },
+    );
+  };
+
+  const stop = () => {
+    setBusy(true);
+    api.cancel(id).then(
+      () => onDone(),
+      (err) => {
+        setBusy(false);
+        toast("Could not stop", err instanceof Error ? err.message : String(err));
+      },
+    );
+  };
+
+  const switchWorker = async (pick: RoleDefault) => {
+    const label = `${pick.harness}${pick.model ? ` · ${pick.model}` : ""}`;
+    try {
+      await api.switchRoles(id, { roles: { worker: pick.harness }, models: { worker: pick.model ?? "" } });
+      await rememberChoice({ ...saved, worker: pick }).catch(() => undefined);
+      setSwitchedLabel(label);
+      setSwitching(false);
+      toast("Switched worker provider for this run", `Click Continue to resume with ${label}.`, 3500);
+    } catch (err) {
+      toast("The choice was not applied", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="limit-note" data-testid="budget-guard">
+      <p>{guard.sentence}</p>
+      {switchedLabel && (
+        <p className="small muted">
+          Next continue for <strong>worker</strong> will use <span className="mono">{switchedLabel}</span>.
+        </p>
+      )}
+      <div className="limit-actions">
+        <button type="button" className="small" onClick={cont} disabled={busy}>
+          Continue
+        </button>
+        <button type="button" className="small" onClick={() => setSwitching((open) => !open)} disabled={busy}>
+          Switch provider
+        </button>
+        <button type="button" className="small" onClick={stop} disabled={busy}>
+          Stop
+        </button>
+        {switching && (
+          <ProviderPicker
+            label="worker provider"
+            providers={providers.data ?? []}
+            loading={providers.isLoading && !providers.data}
+            value={saved.worker ?? null}
+            onChange={(p) => void switchWorker(p)}
+          />
+        )}
+      </div>
     </div>
   );
 }

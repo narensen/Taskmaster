@@ -360,6 +360,12 @@ pub struct RunRequest {
     pub timeout_secs: Option<u64>,
     /// Optional per-run USD budget cap; overrides `settings.agents.budget_usd`.
     pub max_cost_usd: Option<f64>,
+    /// Multiplier above plan estimate before pausing (e.g. 2.0 = 2x estimate; <= 0 disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_budget_multiplier: Option<f64>,
+    /// True once a person chose to continue past an estimate-guard pause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_over_budget: bool,
     /// `next`, or a directory. See [`template`].
     pub template: Option<String>,
     /// Who does the work: see [`RunMode`]. Runs saved before modes existed are `Auto`.
@@ -463,6 +469,10 @@ pub struct Config {
     pub cancel_mode: Option<watch::Receiver<CancelMode>>,
     /// Optional USD budget guardrail for this run; once reached, no new repairs/units spawn.
     pub max_cost_usd: Option<f64>,
+    /// Multiplier above plan estimate before pausing with a continue/switch/stop card (default 2.0; <= 0 disables).
+    pub estimate_budget_multiplier: f64,
+    /// True once a person chose to continue past an estimate-guard pause.
+    pub continue_over_budget: bool,
     /// True when resuming a previously cancelled run (`Event::Resumed`).
     pub resume_cancelled: bool,
     /// Seconds a `run_code` script, and one `sh`/`test` call in it, may run (0 = default).
@@ -602,6 +612,8 @@ impl Config {
             mode: RunMode::Auto,
             cancel_mode: None,
             max_cost_usd: None,
+            estimate_budget_multiplier: 2.0,
+            continue_over_budget: false,
             resume_cancelled: false,
             code_script_secs: 0,
             code_sh_secs: 0,

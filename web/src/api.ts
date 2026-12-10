@@ -153,6 +153,18 @@ export interface BlockedAgent {
   reason: string;
 }
 
+export interface BudgetGuard {
+  active: boolean;
+  kind?: string;
+  sentence: string;
+  spent_usd?: number;
+  budget_usd?: number;
+  estimate_usd?: number;
+  spent_tokens?: number;
+  budget_tokens?: number;
+  estimate_tokens?: number;
+}
+
 export interface RunSummary {
   id: string;
   phase: Phase;
@@ -172,6 +184,8 @@ export interface RunSummary {
   error: string | null;
   /** A quota, rate-limit, or sign-in stop, when the daemon classified one. */
   limit?: RunLimit | null;
+  /** Estimate-relative 2x budget pause state, when the daemon paused for Continue/Switch/Stop. */
+  budget_guard?: BudgetGuard | null;
   branch: string | null;
   merged: boolean | null;
   /** The branch the run was merged into, and the short merge commit. */
@@ -2168,7 +2182,8 @@ export const api = {
   },
   approve: (id: string, note?: string) => call("POST", `/api/runs/${enc(id)}/approve`, note ? { note } : {}),
   reject: (id: string, prompt?: string) => call("POST", `/api/runs/${enc(id)}/reject`, { prompt }),
-  resume: (id: string) => call("POST", `/api/runs/${enc(id)}/resume`, {}),
+  resume: (id: string, body?: { override_budget?: boolean }) =>
+    call("POST", `/api/runs/${enc(id)}/resume`, body ?? {}),
   /** One commit that puts back every file a merged run changed. 409 says why it cannot. */
   undo: (id: string) => call<{ id: string; commit: string; files: number }>("POST", `/api/runs/${enc(id)}/undo`, {}),
   cancel: (id: string, mode?: CancelMode) =>

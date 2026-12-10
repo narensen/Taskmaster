@@ -647,6 +647,20 @@ struct Driver {
     unit_checkpoints: BTreeMap<String, crate::store::UnitCheckpointState>,
     /// Optional quota/auth pause status recorded on terminal stop `(paused_reason, retry_at_unix)`.
     last_limit_pause: Option<(String, Option<u64>)>,
+    /// Pause state when the estimate-relative budget guard stops the run so the UI can show Continue/Switch/Stop.
+    last_budget_pause: Option<BudgetPause>,
+}
+
+#[derive(Debug, Clone)]
+struct BudgetPause {
+    kind: &'static str,
+    spent_usd: f64,
+    budget_usd: f64,
+    estimate_usd: f64,
+    spent_tokens: u64,
+    budget_tokens: u64,
+    estimate_tokens: u64,
+    sentence: String,
 }
 
 /// Context token guard above which a warm worker session is retired rather than reused for a
@@ -1122,6 +1136,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         preserved_worktrees,
         unit_checkpoints,
         last_limit_pause: None,
+        last_budget_pause: None,
     };
     driver.open_tree(meta.base.as_deref())?;
     driver.flow_tools.set_flow_root(driver.tree.clone());
@@ -1327,12 +1342,99 @@ impl Driver {
         Ok(())
     }
 
-    /// Returns `Some((spent_usd, cap_usd))` when this run has reached its configured USD budget.
-    fn budget_exceeded(&self) -> Option<(f64, f64)> {
-        let cap = self.config.max_cost_usd.filter(|c| c.is_finite() && *c > 0.0)?;
+    /// Check both explicit USD budget (`max_cost_usd`) and estimate-relative budget guard.
+    fn budget_breach(&self) -> Option<BudgetPause> {
         let ledger = self.records.ledger(&self.id).ok()?;
-        let spent = totals(&ledger).cost_usd;
-        (spent >= cap).then_some((spent, cap))
+        let sum = totals(&ledger);
+        if let Some(cap) = self.config.max_cost_usd.filter(|c| c.is_finite() && *c > 0.0)
+            && sum.cost_usd >= cap
+        {
+            return Some(BudgetPause {
+                kind: "budget_cap",
+                spent_usd: sum.cost_usd,
+                budget_usd: cap,
+                estimate_usd: self.run.plan.as_ref().map_or(0.0, |p| p.estimate.usd),
+                spent_tokens: sum.fresh,
+                budget_tokens: 0,
+                estimate_tokens: self.run.plan.as_ref().map_or(0, |p| p.estimate.tokens),
+                sentence: format!("Spend (${:.2}) reached the ${:.2} budget cap.", sum.cost_usd, cap),
+            });
+        }
+        if self.config.continue_over_budget {
+            return None;
+        }
+        let mult = self.config.estimate_budget_multiplier;
+        if !mult.is_finite() || mult <= 0.0 {
+            return None;
+        }
+        const MIN_GUARD_ESTIMATE_USD: f64 = 0.05;
+        const MIN_GUARD_ESTIMATE_TOKENS: u64 = 1_000;
+        let plan = self.run.plan.as_ref()?;
+        let est = &plan.estimate;
+        if est.priced && est.usd >= MIN_GUARD_ESTIMATE_USD {
+            let cap_usd = est.usd * mult;
+            if sum.cost_usd >= cap_usd {
+                return Some(BudgetPause {
+                    kind: "estimate_guard",
+                    spent_usd: sum.cost_usd,
+                    budget_usd: cap_usd,
+                    estimate_usd: est.usd,
+                    spent_tokens: sum.fresh,
+                    budget_tokens: 0,
+                    estimate_tokens: est.tokens,
+                    sentence: format!(
+                        "Spend (${:.2}) reached {mult:.1}× the plan estimate (${:.2}).",
+                        sum.cost_usd, est.usd
+                    ),
+                });
+            }
+        } else if est.tokens >= MIN_GUARD_ESTIMATE_TOKENS {
+            let cap_tokens = ((est.tokens as f64) * mult).round().max(1.0) as u64;
+            if sum.fresh >= cap_tokens {
+                return Some(BudgetPause {
+                    kind: "estimate_guard",
+                    spent_usd: sum.cost_usd,
+                    budget_usd: 0.0,
+                    estimate_usd: est.usd,
+                    spent_tokens: sum.fresh,
+                    budget_tokens: cap_tokens,
+                    estimate_tokens: est.tokens,
+                    sentence: format!(
+                        "Token usage ({}) reached {mult:.1}× the plan estimate ({} tokens).",
+                        sum.fresh, est.tokens
+                    ),
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns `Some((spent, cap))` when this run has reached its budget guardrail.
+    fn budget_exceeded(&self) -> Option<(f64, f64)> {
+        self.budget_breach().map(|b| (b.spent_usd, b.budget_usd))
+    }
+
+    fn estimate_overrun_warning(&self) -> Option<String> {
+        const MIN_WARN_ESTIMATE_USD: f64 = 0.05;
+        const MIN_WARN_ESTIMATE_TOKENS: u64 = 1_000;
+        let plan = self.run.plan.as_ref()?;
+        let ledger = self.records.ledger(&self.id).ok()?;
+        let sum = totals(&ledger);
+        let est = &plan.estimate;
+        if est.priced && est.usd >= MIN_WARN_ESTIMATE_USD {
+            if sum.cost_usd > 2.0 * est.usd {
+                return Some(format!(
+                    "actual spend (${:.2}) exceeded 2× the plan estimate (${:.2})",
+                    sum.cost_usd, est.usd
+                ));
+            }
+        } else if est.tokens >= MIN_WARN_ESTIMATE_TOKENS && (sum.fresh as f64) > 2.0 * (est.tokens as f64) {
+            return Some(format!(
+                "actual token usage ({}) exceeded 2× the plan estimate ({} tokens)",
+                sum.fresh, est.tokens
+            ));
+        }
+        None
     }
 
     async fn r#loop(&mut self) -> anyhow::Result<Outcome> {
@@ -1375,15 +1477,35 @@ impl Driver {
             }
             if !budget_stopped
                 && !matches!(self.run.phase, RunPhase::Done | RunPhase::Failed)
-                && let Some((spent, cap)) = self.budget_exceeded()
+                && let Some(breach) = self.budget_breach()
             {
                 budget_stopped = true;
-                eprintln!("taskmaster: budget cap reached (${spent:.4} >= ${cap:.2}); stopping new work");
+                if breach.kind == "estimate_guard" {
+                    self.last_budget_pause = Some(breach.clone());
+                    eprintln!(
+                        "taskmaster: estimate budget guard paused run — {} Choose Continue, Switch provider, or Stop.",
+                        breach.sentence
+                    );
+                } else {
+                    eprintln!(
+                        "taskmaster: budget cap reached (${:.4} >= ${:.2}); stopping new work",
+                        breach.spent_usd, breach.budget_usd
+                    );
+                }
                 self.live.push(
                     &self.id,
                     &serde_json::json!({ "id": "master", "role": "master" }),
                     "budget_exceeded",
-                    serde_json::json!({ "spent_usd": spent, "budget_usd": cap }),
+                    serde_json::json!({
+                        "kind": breach.kind,
+                        "spent_usd": breach.spent_usd,
+                        "budget_usd": breach.budget_usd,
+                        "estimate_usd": breach.estimate_usd,
+                        "spent_tokens": breach.spent_tokens,
+                        "budget_tokens": breach.budget_tokens,
+                        "estimate_tokens": breach.estimate_tokens,
+                        "sentence": breach.sentence,
+                    }),
                 );
                 self.next_plan = None;
                 self.checks.abort_all();
@@ -1581,9 +1703,22 @@ impl Driver {
                 let ok = self.run.phase == RunPhase::Done;
                 self.finalize(ok).await?;
                 self.records.save_inflight(&self.id, &[])?;
+                let overrun = self.estimate_overrun_warning();
+                if let Some(ref warn) = overrun {
+                    eprintln!("taskmaster: WARNING: {warn}");
+                    self.live.push(
+                        &self.id,
+                        &serde_json::json!({ "id": "master", "role": "master" }),
+                        "budget_warning",
+                        serde_json::json!({ "text": warn }),
+                    );
+                }
                 if !self.config.quiet {
                     println!("taskmaster: run {} {}", self.config.run_id, if ok { "finished" } else { "failed" });
                     println!("taskmaster: {}", self.spend_line()?);
+                    if let Some(ref warn) = overrun {
+                        println!("taskmaster: WARNING: {warn}");
+                    }
                 }
                 Ok(Step::Stop(Outcome::Finished { ok }))
             }
@@ -1761,7 +1896,11 @@ impl Driver {
     /// and deterministically hydrates referenced `.flow` node IDs for the planner. Any error,
     /// timeout, or malformed reply falls back silently to deterministic `.flow` packing.
     async fn run_brownfield_scout(&mut self, prompt: &str) {
-        if self.small_pass(prompt) || self.quick_edit_pass(prompt) {
+        if self.fast_path_active
+            || self.small_pass(prompt)
+            || self.quick_edit_pass(prompt)
+            || crate::small::has_known_file_targets(prompt)
+        {
             return;
         }
         if self.fresh_project(prompt).unwrap_or(true) {
@@ -9362,7 +9501,25 @@ impl Driver {
                 body["retry_at_unix"] = serde_json::json!(ts);
             }
         }
-        let _ = self.save_checkpoint_state(None, None, None);
+        if !ok && let Some(ref pause) = self.last_budget_pause {
+            body["state"] = serde_json::json!("paused_budget");
+            body["paused_reason"] = serde_json::json!(pause.sentence);
+            body["error"] = serde_json::json!(pause.sentence);
+            body["budget_guard"] = serde_json::json!({
+                "active": true,
+                "kind": pause.kind,
+                "sentence": pause.sentence,
+                "spent_usd": pause.spent_usd,
+                "budget_usd": pause.budget_usd,
+                "estimate_usd": pause.estimate_usd,
+                "spent_tokens": pause.spent_tokens,
+                "budget_tokens": pause.budget_tokens,
+                "estimate_tokens": pause.estimate_tokens,
+            });
+            let _ = self.save_checkpoint_state(Some("paused_budget"), Some(&pause.sentence), None);
+        } else {
+            let _ = self.save_checkpoint_state(None, None, None);
+        }
         match &self.delivery {
             Some((branch, merged)) => {
                 body["branch"] = serde_json::json!(branch);

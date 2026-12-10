@@ -280,6 +280,10 @@ pub struct AgentSettings {
     pub timeout_secs: u64,
     /// Optional per-run USD spend cap. 0 means no limit.
     pub budget_usd: f64,
+    /// Pause with a continue/switch/stop card when spend reaches this multiple of the plan
+    /// estimate (default 2.0; <= 0 disables).
+    #[serde(default = "default_estimate_budget_multiplier")]
+    pub estimate_budget_multiplier: f64,
     /// Seconds a warm builder session may sit idle before being released (O7). 0 disables idle release.
     pub warm_idle_secs: u64,
     /// Route worker thinking effort from unit difficulty (`easy` -> `-low`, `normal` -> `-medium`,
@@ -288,11 +292,16 @@ pub struct AgentSettings {
     pub effort_routing: bool,
 }
 
+fn default_estimate_budget_multiplier() -> f64 {
+    2.0
+}
+
 impl Default for AgentSettings {
     fn default() -> Self {
         AgentSettings {
             timeout_secs: DEFAULT_AGENT_SECS,
             budget_usd: 0.0,
+            estimate_budget_multiplier: default_estimate_budget_multiplier(),
             warm_idle_secs: DEFAULT_WARM_IDLE_SECS,
             effort_routing: true,
         }

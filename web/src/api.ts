@@ -1743,6 +1743,7 @@ export interface UserMcpServer {
   args: string[];
   url?: string | null;
   headers?: Record<string, string>;
+  health?: string | null;
   oauth?: McpOAuthConfig | null;
   oauth_connected?: boolean;
   env: Record<string, string>;
@@ -2370,6 +2371,56 @@ export const api = {
       fallback: string | null;
     }>("POST", "/api/computer/voice/transcribe", body),
   bots: () => call<BotsListResponse>("GET", "/api/bots"),
+  converseBot: (body: { prompt: string; harness?: string; model?: string }) =>
+    call<{ ok: boolean; bot: Bot; card?: BotCard | null; session?: ComputerSession | null }>(
+      "POST",
+      "/api/bots/converse",
+      body,
+    ),
+  botCards: (botId: string, status?: string) =>
+    call<{ cards: BotCard[] }>(
+      "GET",
+      `/api/bots/${enc(botId)}/cards${status ? `?status=${enc(status)}` : ""}`,
+    ),
+  answerBotCard: (
+    botId: string,
+    cardId: string,
+    body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string },
+  ) =>
+    call<{
+      ok: boolean;
+      card: BotCard;
+      next_card?: BotCard | null;
+      routine?: ComputerRoutine | null;
+      noted?: string | null;
+    }>("POST", `/api/bots/${enc(botId)}/cards/${enc(cardId)}/answer`, body),
+  sendBotDraftCard: (
+    botId: string,
+    cardId: string,
+    body: {
+      via: "tap" | "voice" | "typed";
+      transcript?: string;
+      via_push_to_talk?: boolean;
+      ms_since_readback?: number;
+      draft_changed_since_readback?: boolean;
+    },
+  ) =>
+    call<{ ok: boolean; card: BotCard; result: unknown }>(
+      "POST",
+      `/api/bots/${enc(botId)}/cards/${enc(cardId)}/send`,
+      body,
+    ),
+  botPages: (botId: string) =>
+    call<{ pages: BotPage[] }>("GET", `/api/bots/${enc(botId)}/pages`),
+  botPage: (botId: string, pageId: string) =>
+    call<{ page: BotPage }>("GET", `/api/bots/${enc(botId)}/pages/${enc(pageId)}`),
+  botTasks: (botId: string) =>
+    call<{ tasks: BotTask[] }>("GET", `/api/bots/${enc(botId)}/tasks`),
+  botWatchRuns: (botId: string, routineId?: string) =>
+    call<{ runs: WatchRun[] }>(
+      "GET",
+      `/api/bots/${enc(botId)}/watches/runs${routineId ? `?routine_id=${enc(routineId)}` : ""}`,
+    ),
   saveBot: (body: BotUpsertPayload) =>
     call<{ ok: boolean; bot: Bot }>("POST", "/api/bots", body),
   updateBot: (id: string, body: BotUpsertPayload) =>
@@ -2843,11 +2894,23 @@ export const api = {
   },
   removeMcp: (name: string) => call<{ removed: boolean }>("POST", `/api/mcp/${enc(name)}/remove`, {}),
   probeMcp: (name: string) =>
-    call<{ server: string; tools: McpToolInfo[]; schema_hash?: string; rug_pull_changed?: boolean }>(
-      "POST",
-      `/api/mcp/${enc(name)}/probe`,
-      {},
+    call<{
+      server: string;
+      health?: string;
+      tools: McpToolInfo[];
+      classes?: ToolClassEntry[];
+      schema_hash?: string;
+      rug_pull_changed?: boolean;
+    }>("POST", `/api/mcp/${enc(name)}/probe`, {}),
+  mcpToolClasses: (name: string) =>
+    call<{ server: string; classes: ToolClassEntry[] }>(
+      "GET",
+      `/api/mcp/${enc(name)}/tools/classes`,
     ),
+  setMcpToolClass: (
+    name: string,
+    body: { tool: string; class: "read" | "outbound"; schema_hash?: string },
+  ) => call<{ ok: boolean; entry: ToolClassEntry }>("POST", `/api/mcp/${enc(name)}/tools/class`, body),
   pinMcpSchema: (name: string, schema_hash?: string) =>
     call<{ server?: UserMcpServer | null }>("POST", `/api/mcp/${enc(name)}/pin`, schema_hash ? { schema_hash } : {}),
   callMcpTool: (name: string, tool: string, argumentsObj: Record<string, unknown> = {}) =>
@@ -3457,6 +3520,9 @@ export interface ComputerSession {
   attachments?: DocArtifact[];
   artifacts?: DocArtifact[];
   ui_previews?: UiPreviewCard[];
+  ack_line?: string | null;
+  is_inline?: boolean;
+  task_id?: string | null;
   stream_text?: string;
   stream_thought?: string;
   job?: BotJobState;
@@ -3607,8 +3673,96 @@ export interface Bot {
   voice?: string;
   auto_speak?: boolean;
   starters: string[];
+  onboarding?: BotOnboarding;
   created_at: string;
   updated_at: string;
+}
+
+export interface BotOnboarding {
+  completed?: boolean;
+  step?: string;
+  role_summary?: string;
+  capabilities?: string[];
+  heartbeat_cron?: string | null;
+  connectors?: string[];
+  delivery?: string | null;
+}
+
+export interface DraftAuditEntry {
+  ts: number;
+  actor: string;
+  channel: string;
+  decision: string;
+  note?: string | null;
+}
+
+export interface BotCard {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  kind: "question" | "draft" | "offer" | "result" | "connect" | "team" | string;
+  created_at: number;
+  status: "open" | "answered" | "sent" | "discarded" | "expired" | "dismissed" | string;
+  prompt: string;
+  options: string[];
+  multi: boolean;
+  allow_custom: boolean;
+  allow_skip: boolean;
+  payload: Record<string, unknown>;
+  answer?: unknown;
+  answered_by?: string | null;
+  answered_at?: number | null;
+  audit_log?: DraftAuditEntry[];
+}
+
+export interface BotPage {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  title: string;
+  summary: string;
+  body_markdown: string;
+  sources: { title: string; url?: string; snippet?: string }[];
+  tables: { title?: string; headers: string[]; rows: string[][] }[];
+  created_at: number;
+  updated_at: number;
+  archived: boolean;
+}
+
+export interface BotTask {
+  id: string;
+  bot_id: string;
+  title: string;
+  status: "queued" | "running" | "waiting" | "done" | "failed" | "stopped" | string;
+  session_ids: string[];
+  result_page_id?: string | null;
+  resume_note?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WatchRun {
+  id: string;
+  routine_id: string;
+  bot_id: string;
+  started_at: number;
+  finished_at: number;
+  status: "silent" | "digest" | "alert" | "failed" | string;
+  items_fetched: number;
+  items_new: number;
+  items_alerted: number;
+  items_digested: number;
+  error?: string | null;
+  source_names: string[];
+}
+
+export interface ToolClassEntry {
+  server: string;
+  tool: string;
+  class: "read" | "outbound" | string;
+  source: "preset" | "inferred" | "user_override" | string;
+  schema_hash?: string | null;
+  updated_at: number;
 }
 
 export interface AvatarPreset {
@@ -3655,6 +3809,7 @@ export interface BotUpsertPayload {
   voice?: string;
   auto_speak?: boolean;
   starters?: string[];
+  onboarding?: BotOnboarding;
 }
 
 export interface OwnerSessionView {

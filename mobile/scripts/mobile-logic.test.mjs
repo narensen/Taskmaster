@@ -335,3 +335,99 @@ test("TaskmasterClient supports direct bot job routes and Supabase relay catch-u
   assert.equal(tts.cloudFallback, true);
   assert.match(String(relayUrls[1].body), /voice\.speak/);
 });
+
+test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, and relay catch-up", async () => {
+  const directUrls = [];
+  const client = new TaskmasterClient(
+    {
+      id: "m-cards",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://192.168.1.50:8737",
+      token: "tok-1",
+      tier: "direct",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      directUrls.push({ url: s, method: init?.method });
+      if (s.endsWith("/api/bots/converse")) {
+        return new Response(
+          JSON.stringify({ ok: true, bot: { id: "b-watch", name: "AI Watch" }, card: { id: "c1", kind: "question", status: "open", prompt: "Frequency?", options: ["Morning"], multi: false, allow_custom: true, allow_skip: true, payload: {} } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/cards/c1/send")) {
+        return new Response(
+          JSON.stringify({ ok: true, card: { id: "c1", status: "sent" }, result: { sent: true } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/cards/c1/answer")) {
+        return new Response(
+          JSON.stringify({ ok: true, card: { id: "c1", status: "answered" } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/cards")) {
+        return new Response(
+          JSON.stringify({ cards: [{ id: "c1", bot_id: "b-watch", kind: "draft", status: "open", prompt: "Post reply", options: ["Send", "Edit", "Discard"], multi: false, allow_custom: true, allow_skip: true, payload: {} }] }),
+          { status: 200 }
+        );
+      }
+      if (s.endsWith("/pages")) {
+        return new Response(
+          JSON.stringify({ pages: [{ id: "pg1", bot_id: "b-watch", title: "Brief", summary: "3 items", body_markdown: "Details", sources: [], tables: [], created_at: 1, updated_at: 1, archived: false }] }),
+          { status: 200 }
+        );
+      }
+      if (s.endsWith("/tasks")) {
+        return new Response(
+          JSON.stringify({ tasks: [{ id: "tk1", bot_id: "b-watch", title: "Check AI", status: "done", session_ids: ["s1"], created_at: 1, updated_at: 1 }] }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+  );
+
+  const conv = await client.converseBot("Watch AI news");
+  assert.equal(conv.bot.id, "b-watch");
+  const cards = await client.listBotCards("b-watch", "open");
+  assert.equal(cards.length, 1);
+  const ans = await client.answerBotCard("b-watch", "c1", { choice: ["Morning"], via: "tap" });
+  assert.equal(ans.card.status, "answered");
+  const sent = await client.sendBotDraftCard("b-watch", "c1", { via: "tap" });
+  assert.equal(sent.card.status, "sent");
+  const pages = await client.listBotPages("b-watch");
+  assert.equal(pages[0].title, "Brief");
+  const tasks = await client.listBotTasks("b-watch");
+  assert.equal(tasks[0].status, "done");
+  assert.match(directUrls[0].url, /\/api\/bots\/converse$/);
+
+  const relayClient = new TaskmasterClient(
+    {
+      id: "m-relay-cards",
+      name: "Laptop",
+      role: "laptop",
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "anon-key",
+      supabaseMachineId: "mach-1",
+      supabasePhoneToken: "jwt-1",
+      tier: "relay",
+      online: true,
+    },
+    async (url) => {
+      if (String(url).includes("tm_cloud_state") && String(url).includes("namespace=eq.bots")) {
+        return new Response(
+          JSON.stringify([{ state_json: { cards: [{ id: "rc1", bot_id: "taskmaster-pa", kind: "draft", status: "open", prompt: "Email Sam", options: ["Send"], multi: false, allow_custom: false, allow_skip: true, payload: {} }, { id: "rc2", bot_id: "other", kind: "draft", status: "open", prompt: "Ignore", options: [], multi: false, allow_custom: false, allow_skip: false, payload: {} }] } }]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+  );
+  const relayCards = await relayClient.listBotCards("taskmaster-pa", "open");
+  assert.equal(relayCards.length, 1);
+  assert.equal(relayCards[0].id, "rc1");
+});

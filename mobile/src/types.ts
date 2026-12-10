@@ -259,6 +259,50 @@ export interface ComputerSessionSummary {
   job?: BotJobState;
 }
 
+export interface BotCard {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  kind: "question" | "draft" | "offer" | "result" | "connect" | "team" | string;
+  created_at: number;
+  status: "open" | "answered" | "sent" | "discarded" | "expired" | "dismissed" | string;
+  prompt: string;
+  options: string[];
+  multi: boolean;
+  allow_custom: boolean;
+  allow_skip: boolean;
+  payload: Record<string, unknown>;
+  answer?: unknown;
+  answered_by?: string | null;
+  answered_at?: number | null;
+}
+
+export interface BotPage {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  title: string;
+  summary: string;
+  body_markdown: string;
+  sources: { title: string; url?: string; snippet?: string }[];
+  tables: { title?: string; headers: string[]; rows: string[][] }[];
+  created_at: number;
+  updated_at: number;
+  archived: boolean;
+}
+
+export interface BotTask {
+  id: string;
+  bot_id: string;
+  title: string;
+  status: string;
+  session_ids: string[];
+  result_page_id?: string | null;
+  resume_note?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface BotMessageRow {
   message_key: string;
   seq: number;

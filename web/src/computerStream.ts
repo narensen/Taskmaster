@@ -1,4 +1,11 @@
-import { api, type ComputerSession, type DocArtifact, type UiPreviewCard } from "./api";
+import {
+  api,
+  type BotCard,
+  type BotPage,
+  type ComputerSession,
+  type DocArtifact,
+  type UiPreviewCard,
+} from "./api";
 
 const STREAM_EVENTS = [
   "text_reset",
@@ -9,6 +16,9 @@ const STREAM_EVENTS = [
   "step_failed",
   "artifact",
   "ui_preview",
+  "card",
+  "page",
+  "noted",
   "handoff",
   "needs_human",
   "milestone",
@@ -16,6 +26,16 @@ const STREAM_EVENTS = [
   "steer_delivered",
   "done",
 ] as const;
+
+export interface StreamEventEffect {
+  next: ComputerSession;
+  openedCanvas: boolean;
+  needsRefresh: boolean;
+  terminal: boolean;
+  card?: BotCard;
+  page?: BotPage;
+  noted?: string;
+}
 
 function jobOf(turn: ComputerSession) {
   return turn.job ?? { milestones: [], asides: [], steers: [] };
@@ -26,12 +46,15 @@ export function applyComputerStreamEvent(
   turn: ComputerSession,
   eventName: string,
   ev: Record<string, unknown>,
-): { next: ComputerSession; openedCanvas: boolean; needsRefresh: boolean; terminal: boolean } {
+): StreamEventEffect {
   const kind = String(ev.kind ?? ev.type ?? eventName);
   let next = turn;
   let openedCanvas = false;
   let needsRefresh = false;
   let terminal = false;
+  let cardOut: BotCard | undefined;
+  let pageOut: BotPage | undefined;
+  let notedOut: string | undefined;
 
   if (kind === "text_reset") {
     next = { ...turn, stream_text: "" };
@@ -108,12 +131,28 @@ export function applyComputerStreamEvent(
     const job = jobOf(turn);
     const steers = job.steers.map((s) => (s.state === "queued" ? { ...s, state: "delivered" } : s));
     next = { ...turn, job: { ...job, steers } };
+  } else if (kind === "card" && ev.card) {
+    cardOut = ev.card as BotCard;
+    needsRefresh = true;
+  } else if (kind === "page" && ev.page) {
+    pageOut = ev.page as BotPage;
+    needsRefresh = true;
+  } else if (kind === "noted" && typeof ev.summary === "string" && ev.summary) {
+    notedOut = ev.summary;
   } else if (kind === "done") {
     terminal = true;
     needsRefresh = true;
   }
 
-  return { next, openedCanvas, needsRefresh, terminal };
+  return {
+    next,
+    openedCanvas,
+    needsRefresh,
+    terminal,
+    ...(cardOut ? { card: cardOut } : {}),
+    ...(pageOut ? { page: pageOut } : {}),
+    ...(notedOut ? { noted: notedOut } : {}),
+  };
 }
 
 /** Subscribe to both named (`snapshot`, `text_delta`, …) and default SSE events for one session. */

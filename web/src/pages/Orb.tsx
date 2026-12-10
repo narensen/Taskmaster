@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, Mic, MicOff, Square, X } from "lucide-react";
-import { api, type Bot, type ComputerSession } from "../api";
+import { api, type Bot, type BotCard, type ComputerSession } from "../api";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
 import type { BotModel3D, BotMood } from "../components/BotScene3D";
+import { BotCardView } from "../components/BotCard";
 import { openMainRoute } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
 import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
@@ -12,6 +13,7 @@ import { applyComputerStreamEvent, subscribeComputerStream } from "../computerSt
 export function OrbCompanion() {
   const [bot, setBot] = useState<Bot | null>(null);
   const [session, setSession] = useState<ComputerSession | null>(null);
+  const [openCards, setOpenCards] = useState<BotCard[]>([]);
   const [draft, setDraft] = useState("");
   const [interim, setInterim] = useState("");
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
@@ -30,6 +32,9 @@ export function OrbCompanion() {
         res.bots[0] ??
         null;
       setBot(picked);
+      if (picked) {
+        void api.botCards(picked.id, "open").then((r) => setOpenCards(r.cards), () => {});
+      }
     }, () => {});
   }, []);
 
@@ -43,13 +48,15 @@ export function OrbCompanion() {
     setDraft("");
     setInterim("");
     try {
+      const openDraft = openCards.find((c) => c.kind === "draft" && c.status === "open") ?? null;
       const route = classifySpokenTurn({
         text: clean,
         is_speaking: voicePhase === "speaking",
         job_status: session?.status ?? "",
         secret_handoff: session?.status === "needs_human" && session?.handoff?.category === "secret",
         pending_cancel_confirm: pendingCancelRef.current,
-        has_open_draft: false,
+        has_open_draft: Boolean(openDraft),
+        multi_recipient_or_money: Boolean(openDraft?.payload?.multi_recipient_or_money),
         via_push_to_talk: fromVoice,
       });
       pendingCancelRef.current = route.action === "confirm_cancel";
@@ -78,7 +85,11 @@ export function OrbCompanion() {
         if (res.aside?.answer) speakShort(res.aside.answer);
         return;
       }
-      if (fromVoice) speakShort("On it.");
+      if (fromVoice && started.is_inline === false && started.ack_line) {
+        speakShort(started.ack_line);
+      } else if (fromVoice) {
+        speakShort("On it.");
+      }
       const started = await api.startComputerSession({
         task: route.payload || clean,
         bot_id: bot?.id || "taskmaster-pa",
@@ -129,14 +140,26 @@ export function OrbCompanion() {
       onEvent: (eventName, data) => {
         const evKind = String(data.kind ?? data.type ?? eventName);
         const terminal = evKind === "done";
-        setSession((prev) =>
-          prev ? applyComputerStreamEvent(prev, eventName, data).next : prev,
-        );
+        let effCard: BotCard | undefined;
+        setSession((prev) => {
+          if (!prev) return prev;
+          const eff = applyComputerStreamEvent(prev, eventName, data);
+          effCard = eff.card;
+          return eff.next;
+        });
+        if (effCard) {
+          const c = effCard;
+          setOpenCards((prev) => [...prev.filter((x) => x.id !== c.id), c]);
+          speakShort(c.prompt);
+        }
         if (terminal) {
           void api.getComputerSession(session.id).then((full) => {
             setSession(full);
             speakReply(full);
           });
+          if (bot?.id) {
+            void api.botCards(bot.id, "open").then((r) => setOpenCards(r.cards), () => {});
+          }
           closeStream?.();
         }
       },
@@ -191,7 +214,7 @@ export function OrbCompanion() {
   };
 
   const replyPreview =
-    session?.final_reply || session?.stream_text || (session?.status === "running" ? "Thinking…" : "");
+    session?.final_reply || session?.stream_text || session?.ack_line || (session?.status === "running" ? "Thinking…" : "");
 
   return (
     <div
@@ -250,6 +273,27 @@ export function OrbCompanion() {
       {(interim || replyPreview || formatVoiceStateLine(voicePhase, voiceCloudFallback)) && (
         <div className="orb-companion-caption small muted clip">
           {interim || replyPreview || formatVoiceStateLine(voicePhase, voiceCloudFallback)}
+        </div>
+      )}
+
+      {openCards.length > 0 && bot && (
+        <div className="orb-companion-card">
+          <BotCardView
+            card={openCards[0]!}
+            onAnswer={async (card, body) => {
+              await api.answerBotCard(bot.id, card.id, body);
+              const res = await api.botCards(bot.id, "open");
+              setOpenCards(res.cards);
+            }}
+            onSendDraft={async (card) => {
+              await api.sendBotDraftCard(bot.id, card.id, { via: "tap" });
+              const res = await api.botCards(bot.id, "open");
+              setOpenCards(res.cards);
+            }}
+            onOpenPage={(pageId) =>
+              void openMainRoute(`/bots?bot=${encodeURIComponent(bot.id)}&page=${encodeURIComponent(pageId)}`)
+            }
+          />
         </div>
       )}
 

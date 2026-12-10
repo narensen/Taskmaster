@@ -3,8 +3,11 @@ import type {
   AgentEntry,
   ApprovalItem,
   BotAside,
+  BotCard,
   BotMessageRow,
+  BotPage,
   BotSummary,
+  BotTask,
   ComputerSessionSummary,
   IssueSummary,
   MachineProfile,
@@ -520,6 +523,113 @@ export class TaskmasterClient {
         return rows[0]?.state_json?.bots ?? [{ id: "taskmaster-pa", name: "Taskmaster" }];
       }
     );
+  }
+
+  async converseBot(prompt: string): Promise<{
+    ok: boolean;
+    bot: BotSummary;
+    card?: BotCard | null;
+    session?: ComputerSessionSummary | null;
+  }> {
+    return this.withAutoFallback(
+      () => this.directJson("/api/bots/converse", { method: "POST", body: { prompt } }),
+      () => this.sendRelayCommand("bot.converse", { prompt })
+    );
+  }
+
+  async listBotCards(botId: string, status = "open"): Promise<BotCard[]> {
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ cards: BotCard[] }>(
+          `/api/bots/${encodeURIComponent(botId)}/cards?status=${encodeURIComponent(status)}`
+        );
+        return res.cards ?? [];
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
+            this.machine.supabaseMachineId!
+          )}&namespace=eq.bots&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) return [];
+        const rows = (await res.json()) as Array<{ state_json?: { cards?: BotCard[] } }>;
+        const all = rows[0]?.state_json?.cards ?? [];
+        return all.filter(
+          (c) => c.bot_id === botId && (!status || c.status === status)
+        );
+      }
+    );
+  }
+
+  async answerBotCard(
+    botId: string,
+    cardId: string,
+    body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string }
+  ): Promise<{ ok: boolean; card: BotCard; next_card?: BotCard | null }> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson(
+          `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}/answer`,
+          { method: "POST", body }
+        ),
+      () =>
+        this.sendRelayCommand("card.answer", {
+          bot_id: botId,
+          card_id: cardId,
+          ...body,
+        })
+    );
+  }
+
+  async sendBotDraftCard(
+    botId: string,
+    cardId: string,
+    body: {
+      via: "tap" | "voice" | "typed";
+      transcript?: string;
+      via_push_to_talk?: boolean;
+      ms_since_readback?: number;
+      draft_changed_since_readback?: boolean;
+    }
+  ): Promise<{ ok: boolean; card: BotCard; result: unknown }> {
+    return this.withAutoFallback(
+      () =>
+        this.directJson(
+          `/api/bots/${encodeURIComponent(botId)}/cards/${encodeURIComponent(cardId)}/send`,
+          { method: "POST", body }
+        ),
+      () =>
+        this.sendRelayCommand("card.send", {
+          bot_id: botId,
+          card_id: cardId,
+          ...body,
+        })
+    );
+  }
+
+  async listBotPages(botId: string): Promise<BotPage[]> {
+    if (!this.canDirect()) return [];
+    const res = await this.directJson<{ pages: BotPage[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/pages`
+    );
+    return res.pages ?? [];
+  }
+
+  async getBotPage(botId: string, pageId: string): Promise<BotPage> {
+    const res = await this.directJson<{ page: BotPage }>(
+      `/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}`
+    );
+    return res.page;
+  }
+
+  async listBotTasks(botId: string): Promise<BotTask[]> {
+    if (!this.canDirect()) return [];
+    const res = await this.directJson<{ tasks: BotTask[] }>(
+      `/api/bots/${encodeURIComponent(botId)}/tasks`
+    );
+    return res.tasks ?? [];
   }
 
   async listComputerSessions(): Promise<ComputerSessionSummary[]> {

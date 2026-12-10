@@ -46,6 +46,8 @@ function BotsDirectory({ openNewInitially = false }: { openNewInitially?: boolea
   const [query, setQuery] = useState("");
   const [editorOpen, setEditorOpen] = useState(openNewInitially);
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
+  const [conversePrompt, setConversePrompt] = useState("");
+  const [creatingFromPrompt, setCreatingFromPrompt] = useState(false);
 
   useEffect(() => {
     if (openNewInitially) {
@@ -106,6 +108,23 @@ function BotsDirectory({ openNewInitially = false }: { openNewInitially?: boolea
     }
   };
 
+  const createFromConversation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = conversePrompt.trim();
+    if (!clean || creatingFromPrompt) return;
+    setCreatingFromPrompt(true);
+    try {
+      const res = await api.converseBot({ prompt: clean });
+      setConversePrompt("");
+      window.dispatchEvent(new Event("taskmaster-bots-changed"));
+      navigate(`/bots?bot=${encodeURIComponent(res.bot.id)}`);
+    } catch (err) {
+      toast("Could not create bot", err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingFromPrompt(false);
+    }
+  };
+
   return (
     <div className="page bots-page" data-testid="bots-page">
       <div className="bots-header">
@@ -134,10 +153,27 @@ function BotsDirectory({ openNewInitially = false }: { openNewInitially?: boolea
             }}
             data-testid="create-bot-btn"
           >
-            <Plus size={14} /> New bot
+            <Plus size={14} /> Form setup
           </button>
         </div>
       </div>
+
+      <form
+        className="bot-converse-bar row gap"
+        onSubmit={(e) => void createFromConversation(e)}
+        data-testid="bot-converse-form"
+      >
+        <input
+          className="grow"
+          value={conversePrompt}
+          onChange={(e) => setConversePrompt(e.target.value)}
+          placeholder="Describe a new bot (e.g. Watch Hacker News & Anthropic for AI coding updates)…"
+          disabled={creatingFromPrompt}
+        />
+        <button type="submit" className="primary small" disabled={creatingFromPrompt || !conversePrompt.trim()}>
+          {creatingFromPrompt ? "Setting up…" : "New bot"}
+        </button>
+      </form>
 
       {chadPa && !query.trim() && (
         <section

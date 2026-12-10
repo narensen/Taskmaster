@@ -53,6 +53,9 @@ import {
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
+  type BotCard,
+  type BotPage,
+  type BotTask,
   type ColorThemePreset,
   type ComputerSession,
   type ComputerSessionSummary,
@@ -61,6 +64,7 @@ import {
   type ProviderStatus,
   type Skill,
   type UiPreviewCard,
+  type WatchRun,
 } from "../api";
 import { SelectMenu } from "./SelectMenu";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./BotAvatar";
@@ -68,6 +72,8 @@ import type { BotModel3D, BotMood } from "./BotScene3D";
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
 import { BotJobCard } from "./BotJobCard";
+import { BotCardView } from "./BotCard";
+import { PageView } from "./PageView";
 import { isLiveJob, jobStatusLine, parseSteerCommand } from "../botJob";
 import { ComputerLogsPanel } from "./ComputerLogsPanel";
 import { ComputerRoutinesPanel } from "./ComputerRoutinesPanel";
@@ -314,8 +320,17 @@ export function AssistantWorkspace({
   const [resuming, setResuming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<
-    "screen" | "canvas" | "memory" | "routines" | "settings" | "logs"
+    "screen" | "canvas" | "pages" | "tasks" | "memory" | "routines" | "settings" | "logs"
   >(mode === "bots" ? "canvas" : "screen");
+  const [botCards, setBotCards] = useState<BotCard[]>([]);
+  const [botPages, setBotPages] = useState<BotPage[]>([]);
+  const [botTasks, setBotTasks] = useState<BotTask[]>([]);
+  const [watchRuns, setWatchRuns] = useState<WatchRun[]>([]);
+  const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const [notedLines, setNotedLines] = useState<string[]>([]);
+  const [cardBusy, setCardBusy] = useState(false);
+  const lastReadbackAtRef = useRef<number | null>(null);
+  const lastDraftEditedRef = useRef(false);
   const [activeRoutineCount, setActiveRoutineCount] = useState(0);
   const [compSettings, setCompSettings] = useState<ComputerSettings | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -406,6 +421,24 @@ export function AssistantWorkspace({
 
   const threads = useMemo(() => groupThreads(sessions), [sessions]);
   const currentBotId = selectedBotId || "taskmaster-pa";
+  const activeOpenDraft = useMemo(
+    () => botCards.find((c) => c.kind === "draft" && c.status === "open") ?? null,
+    [botCards],
+  );
+
+  const loadBotWork = (targetBotId = currentBotId) => {
+    void api.botCards(targetBotId, "open").then((r) => setBotCards(r.cards), () => {});
+    void api.botPages(targetBotId).then((r) => setBotPages(r.pages), () => {});
+    void api.botTasks(targetBotId).then((r) => setBotTasks(r.tasks), () => {});
+    void api.botWatchRuns(targetBotId).then((r) => setWatchRuns(r.runs), () => {});
+  };
+
+  useEffect(() => {
+    setOpenPage(null);
+    setNotedLines([]);
+    loadBotWork(currentBotId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentBotId]);
   const visibleTurns = useMemo(
     () => turns.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId),
     [turns, currentBotId],
@@ -656,7 +689,11 @@ export function AssistantWorkspace({
       secret_handoff: activeSession?.status === "needs_human" && activeSession?.handoff?.category === "secret",
       pending_cancel_confirm: pendingCancelConfirmRef.current,
       voice_send_enabled: Boolean(compSettings?.voice_send_enabled),
-      has_open_draft: false,
+      has_open_draft: Boolean(activeOpenDraft),
+      multi_recipient_or_money: Boolean(activeOpenDraft?.payload?.multi_recipient_or_money),
+      draft_changed_since_readback: lastDraftEditedRef.current,
+      ms_since_readback:
+        lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
       via_push_to_talk: meta?.viaPushToTalk ?? true,
     });
 
@@ -670,6 +707,52 @@ export function AssistantWorkspace({
       const msg = route.spoken_prompt || "I've put it on your screen.";
       toast("Secret stays on screen", msg);
       speakShort(msg);
+      return;
+    }
+    if (route.action === "send_draft_now" && activeOpenDraft) {
+      try {
+        await api.sendBotDraftCard(currentBotId, activeOpenDraft.id, {
+          via: "voice",
+          transcript: text,
+          via_push_to_talk: meta?.viaPushToTalk ?? true,
+          ms_since_readback:
+            lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : undefined,
+          draft_changed_since_readback: lastDraftEditedRef.current,
+        });
+        toast("Sent", "Draft dispatched");
+        speakShort(route.spoken_prompt || "Sent.");
+        loadBotWork(currentBotId);
+      } catch (err) {
+        const m = err instanceof Error ? err.message : String(err);
+        toast("Not sent", m);
+        speakShort(m);
+      }
+      return;
+    }
+    if (route.action === "draft_action" && activeOpenDraft) {
+      const low = text.toLowerCase();
+      if (low.includes("read")) {
+        const preview = String(activeOpenDraft.payload?.preview ?? activeOpenDraft.prompt);
+        lastReadbackAtRef.current = Date.now();
+        lastDraftEditedRef.current = false;
+        speakShort(preview);
+      } else if (low.includes("discard")) {
+        await api.answerBotCard(currentBotId, activeOpenDraft.id, {
+          action: "discard",
+          via: "voice",
+        });
+        speakShort("Draft discarded.");
+        loadBotWork(currentBotId);
+      } else {
+        await api.answerBotCard(currentBotId, activeOpenDraft.id, {
+          action: "edit",
+          text: route.payload,
+          via: "voice",
+        });
+        lastDraftEditedRef.current = true;
+        speakShort("Updated the draft.");
+        loadBotWork(currentBotId);
+      }
       return;
     }
     if (route.action === "tap_required_to_send") {
@@ -780,11 +863,34 @@ export function AssistantWorkspace({
           const needsRefresh =
             evKind === "handoff" || evKind === "needs_human" || evKind === "done";
           const terminal = evKind === "done";
+          let latestEffect: ReturnType<typeof applyComputerStreamEvent> | null = null;
           setTurns((prev) =>
-            prev.map((t) =>
-              t.id === id ? applyComputerStreamEvent(t, eventName, data).next : t,
-            ),
+            prev.map((t) => {
+              if (t.id !== id) return t;
+              latestEffect = applyComputerStreamEvent(t, eventName, data);
+              return latestEffect.next;
+            }),
           );
+          if (latestEffect?.card) {
+            const c = latestEffect.card;
+            setBotCards((prev) => [...prev.filter((x) => x.id !== c.id), c]);
+            if (c.kind === "draft" && (voiceModeOn || activeBot?.auto_speak)) {
+              lastReadbackAtRef.current = Date.now();
+              lastDraftEditedRef.current = false;
+              speakOnceForEvent(`card:${c.id}`, `Draft ready: ${c.prompt}`);
+            }
+          }
+          if (latestEffect?.page) {
+            const pg = latestEffect.page;
+            setBotPages((prev) => [pg, ...prev.filter((x) => x.id !== pg.id)]);
+          }
+          if (latestEffect?.noted) {
+            const noteLine = latestEffect.noted;
+            setNotedLines((prev) => (prev.includes(noteLine) ? prev : [...prev, noteLine]));
+          }
+          if (terminal || evKind === "card" || evKind === "page") {
+            loadBotWork(currentBotId);
+          }
           if (
             evKind === "milestone" &&
             voiceModeOn &&
@@ -1175,9 +1281,16 @@ export function AssistantWorkspace({
         attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
       });
       setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
+      if (started.is_inline === false && started.ack_line && voiceModeOn) {
+        void voiceRef.current?.speak(started.ack_line, {
+          voice: activeBot?.voice,
+          botId: activeBot?.id,
+        });
+      }
       setDraft("");
       setAttachedDocs([]);
       loadSessions();
+      loadBotWork(currentBotId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2096,7 +2209,7 @@ export function AssistantWorkspace({
                             )}
                           </div>
 
-                          {isLive && (turn.id === activeSession?.id || turn.status === "paused") && (
+                          {isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused") && (
                             <BotJobCard
                               turn={turn}
                               onSteer={steerJob}
@@ -2216,8 +2329,8 @@ export function AssistantWorkspace({
                                 <div className="row gap small">
                                   <Hand size={14} aria-hidden />
                                   <span className="strong">Human action needed</span>
-                                  <span className="comp-handoff-pill mono">
-                                    {turn.handoff.category}
+                                  <span className="mono small muted">
+                                    · {turn.handoff.category}
                                   </span>
                                 </div>
                                 <span className="small muted">{turn.handoff.agent_name}</span>
@@ -2284,6 +2397,12 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
+                          {turn.ack_line && !turn.final_reply && (
+                            <div className="comp-bot-reply small muted" data-testid="bot-ack-line">
+                              {turn.ack_line}
+                            </div>
+                          )}
+
                           {turn.final_reply && (
                             <div className="comp-bot-reply">
                               <BotMarkdown text={turn.final_reply} />
@@ -2312,7 +2431,13 @@ export function AssistantWorkspace({
 
                           {!isWorking && (turn.final_reply || turn.verification || turn.model || turn.harness) && (
                             <div className="comp-reply-meta-foot">
-                              {turn.final_reply && (
+                              {turn.ack_line && !turn.final_reply && (
+                            <div className="comp-bot-reply small muted" data-testid="bot-ack-line">
+                              {turn.ack_line}
+                            </div>
+                          )}
+
+                          {turn.final_reply && (
                                 <button
                                   type="button"
                                   className={`comp-info-btn ${copiedTurnId === turn.id ? "is-copied" : ""}`}
@@ -2427,6 +2552,73 @@ export function AssistantWorkspace({
                     </div>
                   );
                 })}
+                {notedLines.length > 0 && (
+                  <div className="bot-noted-stack" data-testid="bot-noted-list">
+                    {notedLines.map((line, i) => (
+                      <div key={i} className="bot-noted-row small muted row between gap">
+                        <span>Noted: {line}</span>
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={() => toggleDrawer(true, "memory")}
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {openPage && <PageView page={openPage} onClose={() => setOpenPage(null)} />}
+                {botCards.length > 0 && (
+                  <div className="bot-card-stack" data-testid="bot-card-stack">
+                    {botCards.map((c) => (
+                      <BotCardView
+                        key={c.id}
+                        card={c}
+                        busy={cardBusy}
+                        onAnswer={async (card, body) => {
+                          setCardBusy(true);
+                          try {
+                            const res = await api.answerBotCard(currentBotId, card.id, body);
+                            if (res.noted) {
+                              setNotedLines((prev) => [...prev, res.noted!]);
+                            }
+                            loadBotWork(currentBotId);
+                            loadBots();
+                          } catch (err) {
+                            toast("Card update failed", err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setCardBusy(false);
+                          }
+                        }}
+                        onSendDraft={async (card) => {
+                          setCardBusy(true);
+                          try {
+                            await api.sendBotDraftCard(currentBotId, card.id, { via: "tap" });
+                            toast("Sent");
+                            loadBotWork(currentBotId);
+                          } catch (err) {
+                            toast("Send failed", err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setCardBusy(false);
+                          }
+                        }}
+                        onOpenPage={(pageId) => {
+                          const existing = botPages.find((p) => p.id === pageId);
+                          if (existing) {
+                            setOpenPage(existing);
+                          } else {
+                            void api.botPage(currentBotId, pageId).then(
+                              (res) => setOpenPage(res.page),
+                              (err) => toast("Could not open Page", err instanceof Error ? err.message : String(err)),
+                            );
+                          }
+                        }}
+                        onOpenConnectors={() => navigate("/settings?tab=tools#mcp-servers")}
+                      />
+                    ))}
+                  </div>
+                )}
                 <div ref={messagesEndRef} />
               </div>
             </div>
@@ -2465,6 +2657,24 @@ export function AssistantWorkspace({
                   onClick={() => setDrawerTab("canvas")}
                 >
                   Canvas{sessionCanvasPreviews.length > 0 ? ` (${sessionCanvasPreviews.length})` : ""}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "pages"}
+                  className={`comp-drawer-tab ${drawerTab === "pages" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("pages")}
+                >
+                  Pages{botPages.length > 0 ? ` (${botPages.length})` : ""}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "tasks"}
+                  className={`comp-drawer-tab ${drawerTab === "tasks" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("tasks")}
+                >
+                  Tasks{botTasks.length > 0 ? ` (${botTasks.length})` : ""}
                 </button>
                 <button
                   type="button"
@@ -2569,6 +2779,68 @@ export function AssistantWorkspace({
           <div className="comp-drawer-body">
             {drawerTab === "canvas" ? (
               <MuseCanvasPanel previews={sessionCanvasPreviews} />
+            ) : drawerTab === "pages" ? (
+              <div className="ops-stack" data-testid="bot-pages-list">
+                {botPages.length === 0 ? (
+                  <div className="small muted">No saved pages yet for {activeBot?.name || "this bot"}.</div>
+                ) : (
+                  botPages.map((pg) => (
+                    <button
+                      key={pg.id}
+                      type="button"
+                      className="bot-card-row"
+                      onClick={() => setOpenPage(pg)}
+                    >
+                      <div className="stack" style={{ textAlign: "left" }}>
+                        <span className="strong small">{pg.title}</span>
+                        {pg.summary && <span className="muted small clip">{pg.summary}</span>}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            ) : drawerTab === "tasks" ? (
+              <div className="ops-stack" data-testid="bot-tasks-list">
+                {botTasks.length === 0 ? (
+                  <div className="small muted">No background tasks tracked yet.</div>
+                ) : (
+                  botTasks.map((tk) => (
+                    <div key={tk.id} className="bot-card-surface">
+                      <div className="row between gap">
+                        <span className="strong small clip">{tk.title}</span>
+                        <span className="mono small muted">{tk.status}</span>
+                      </div>
+                      {tk.resume_note && <div className="small muted">{tk.resume_note}</div>}
+                      {tk.result_page_id && (
+                        <div className="bot-card-actions">
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() =>
+                              void api.botPage(currentBotId, tk.result_page_id!).then((r) => setOpenPage(r.page))
+                            }
+                          >
+                            Open Page
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+                {watchRuns.length > 0 && (
+                  <div className="ops-stack" style={{ marginTop: 12 }}>
+                    <div className="small strong">Watch history</div>
+                    {watchRuns.slice(0, 10).map((wr) => (
+                      <div key={wr.id} className="row between gap small muted">
+                        <span className="clip">{wr.source_names.join(", ") || wr.routine_id}</span>
+                        <span className="mono">
+                          {wr.status} ({wr.items_new} new / {wr.items_alerted} alert)
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             ) : drawerTab === "memory" ? (
               <UserMemoryPanel />
             ) : drawerTab === "logs" ? (

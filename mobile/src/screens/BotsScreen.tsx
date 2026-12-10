@@ -12,8 +12,17 @@ import {
 } from "react-native";
 import * as Haptics from "expo-haptics";
 import type { ThemePalette } from "../theme";
-import type { BotMessageRow, BotSummary, ComputerSessionSummary } from "../types";
+import type {
+  BotCard,
+  BotMessageRow,
+  BotPage,
+  BotSummary,
+  BotTask,
+  ComputerSessionSummary,
+} from "../types";
 import type { TaskmasterClient } from "../transport/client";
+import { BotCardMobile } from "../components/BotCardMobile";
+import { PageReaderScreen } from "./PageReaderScreen";
 import {
   type ActiveVoiceRecording,
   buildRepoSymbolIndex,
@@ -47,12 +56,21 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [cloudFallback, setCloudFallback] = useState(false);
   const [steerInput, setSteerInput] = useState("");
   const [steeringOpen, setSteeringOpen] = useState(false);
+  const [cards, setCards] = useState<BotCard[]>([]);
+  const [pages, setPages] = useState<BotPage[]>([]);
+  const [tasks, setTasks] = useState<BotTask[]>([]);
+  const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const [newBotOpen, setNewBotOpen] = useState(false);
+  const [newBotPrompt, setNewBotPrompt] = useState("");
+  const [cardBusy, setCardBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const activeRec = useRef<ActiveVoiceRecording | null>(null);
   const pendingCancelRef = useRef(false);
   const spokenEventsRef = useRef<Set<string>>(new Set());
   const lastSeqRef = useRef(0);
+  const lastReadbackAtRef = useRef<number | null>(null);
+  const lastDraftEditedRef = useRef(false);
 
   const symbolIndex = useMemo(() => buildRepoSymbolIndex(repoFiles), [repoFiles]);
 
@@ -96,15 +114,21 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
   const loadData = useCallback(async () => {
     try {
-      const [botsList, sessList, msgRows, caps] = await Promise.all([
+      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows] = await Promise.all([
         client.listBots(),
         client.listComputerSessions(),
         client.listBotMessages(activeBot.id, 0),
         probeMobileSpeechCapabilities(),
+        client.listBotCards(activeBot.id, "open").catch(() => []),
+        client.listBotPages(activeBot.id).catch(() => []),
+        client.listBotTasks(activeBot.id).catch(() => []),
       ]);
       if (botsList.length > 0) setBots(botsList);
       setSessions(sessList);
       setMessages(msgRows);
+      setCards(cardRows);
+      setPages(pageRows);
+      setTasks(taskRows);
       if (msgRows.length > 0) {
         lastSeqRef.current = Math.max(...msgRows.map((m) => m.seq || 0));
       }
@@ -159,6 +183,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
     if (!clean || submitting) return;
     setError(null);
 
+    const openDraft = cards.find((c) => c.kind === "draft" && c.status === "open") ?? null;
     const route = classifySpokenTurn({
       text: clean,
       is_speaking: voicePhase === "speaking",
@@ -166,6 +191,11 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       secret_handoff:
         activeSession?.status === "needs_human" && activeSession?.handoff?.category === "secret",
       pending_cancel_confirm: pendingCancelRef.current,
+      has_open_draft: Boolean(openDraft),
+      multi_recipient_or_money: Boolean(openDraft?.payload?.multi_recipient_or_money),
+      draft_changed_since_readback: lastDraftEditedRef.current,
+      ms_since_readback:
+        lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
       via_push_to_talk: fromVoice,
     });
     pendingCancelRef.current = route.action === "confirm_cancel";
@@ -173,6 +203,49 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
     if (route.action === "barge_in_only") {
       await stopMobileSpeech();
       setVoicePhase("idle");
+      return;
+    }
+    if (route.action === "send_draft_now" && openDraft) {
+      setSubmitting(true);
+      try {
+        await client.sendBotDraftCard(activeBot.id, openDraft.id, {
+          via: "voice",
+          transcript: clean,
+          via_push_to_talk: fromVoice,
+          ms_since_readback:
+            lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : undefined,
+          draft_changed_since_readback: lastDraftEditedRef.current,
+        });
+        await loadData();
+        if (fromVoice || autoSpeak) await speakLine(route.spoken_prompt || "Sent.");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+    if (route.action === "draft_action" && openDraft) {
+      const low = clean.toLowerCase();
+      if (low.includes("read")) {
+        const preview = String(openDraft.payload?.preview ?? openDraft.prompt);
+        lastReadbackAtRef.current = Date.now();
+        lastDraftEditedRef.current = false;
+        await speakLine(preview);
+      } else if (low.includes("discard")) {
+        await client.answerBotCard(activeBot.id, openDraft.id, { action: "discard", via: "voice" });
+        await loadData();
+        await speakLine("Draft discarded.");
+      } else {
+        await client.answerBotCard(activeBot.id, openDraft.id, {
+          action: "edit",
+          text: route.payload,
+          via: "voice",
+        });
+        lastDraftEditedRef.current = true;
+        await loadData();
+        await speakLine("Updated the draft.");
+      }
       return;
     }
     if (
@@ -272,32 +345,101 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
   return (
     <View style={[styles.root, { backgroundColor: theme.bg }]}>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.botTabs}
-      >
-        {bots.map((b) => {
-          const active = b.id === activeBot.id;
-          return (
+      {openPage ? (
+        <PageReaderScreen page={openPage} theme={theme} onClose={() => setOpenPage(null)} />
+      ) : null}
+      {!openPage ? (
+        <>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.botTabs}
+          >
+            {bots.map((b) => {
+              const active = b.id === activeBot.id;
+              return (
+                <Pressable
+                  key={b.id}
+                  onPress={() => setActiveBotId(b.id)}
+                  style={[
+                    styles.botTab,
+                    {
+                      borderColor: active ? theme.ink : theme.line,
+                      backgroundColor: active ? theme.surfaceElevated : theme.surface,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: active ? theme.ink : theme.muted, fontSize: 12, fontWeight: "600" }}>
+                    {b.name}
+                  </Text>
+                </Pressable>
+              );
+            })}
             <Pressable
-              key={b.id}
-              onPress={() => setActiveBotId(b.id)}
-              style={[
-                styles.botTab,
-                {
-                  borderColor: active ? theme.ink : theme.line,
-                  backgroundColor: active ? theme.surfaceElevated : theme.surface,
-                },
-              ]}
+              onPress={() => setNewBotOpen((v) => !v)}
+              style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
             >
-              <Text style={{ color: active ? theme.ink : theme.muted, fontSize: 12, fontWeight: "600" }}>
-                {b.name}
-              </Text>
+              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>+ New</Text>
             </Pressable>
-          );
-        })}
-      </ScrollView>
+          </ScrollView>
+          {newBotOpen ? (
+            <View style={[styles.steerRow, { paddingHorizontal: 12, marginBottom: 6 }]}>
+              <TextInput
+                value={newBotPrompt}
+                onChangeText={setNewBotPrompt}
+                placeholder="What should this bot do?"
+                placeholderTextColor={theme.muted}
+                style={[styles.input, { color: theme.ink, borderColor: theme.line, flex: 1 }]}
+              />
+              <Pressable
+                onPress={async () => {
+                  const clean = newBotPrompt.trim();
+                  if (!clean) return;
+                  try {
+                    const res = await client.converseBot(clean);
+                    setNewBotPrompt("");
+                    setNewBotOpen(false);
+                    setActiveBotId(res.bot.id);
+                    await loadData();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                style={[styles.sendBtn, { backgroundColor: theme.accentBg }]}
+              >
+                <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "600" }}>
+                  Create
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {(pages.length > 0 || tasks.length > 0) ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.botTabs}
+            >
+              {pages.slice(0, 5).map((pg) => (
+                <Pressable
+                  key={pg.id}
+                  onPress={() => setOpenPage(pg)}
+                  style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
+                >
+                  <Text style={{ color: theme.ink, fontSize: 11 }}>{pg.title}</Text>
+                </Pressable>
+              ))}
+              {tasks.slice(0, 3).map((tk) => (
+                <View
+                  key={tk.id}
+                  style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
+                >
+                  <Text style={{ color: theme.muted, fontSize: 11 }}>
+                    {tk.title.slice(0, 24)} · {tk.status}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
+          ) : null}
 
       {liveJob ? (
         <View style={[styles.jobCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
@@ -360,6 +502,49 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       ) : null}
 
       {error ? <Text style={[styles.errorLine, { color: theme.statusFailed }]}>{error}</Text> : null}
+
+      {cards.length > 0 ? (
+        <View style={{ paddingHorizontal: 12, gap: 6, marginBottom: 6 }}>
+          {cards.map((card) => (
+            <BotCardMobile
+              key={card.id}
+              card={card}
+              theme={theme}
+              busy={cardBusy}
+              onAnswer={async (c, body) => {
+                setCardBusy(true);
+                try {
+                  await client.answerBotCard(activeBot.id, c.id, body);
+                  await loadData();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setCardBusy(false);
+                }
+              }}
+              onSendDraft={async (c) => {
+                setCardBusy(true);
+                try {
+                  await client.sendBotDraftCard(activeBot.id, c.id, { via: "tap" });
+                  await loadData();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setCardBusy(false);
+                }
+              }}
+              onOpenPage={(pageId) => {
+                const found = pages.find((p) => p.id === pageId);
+                if (found) {
+                  setOpenPage(found);
+                } else {
+                  void client.getBotPage(activeBot.id, pageId).then(setOpenPage, () => {});
+                }
+              }}
+            />
+          ))}
+        </View>
+      ) : null}
 
       <FlatList
         data={messages}
@@ -456,6 +641,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
           )}
         </Pressable>
       </View>
+        </>
+      ) : null}
     </View>
   );
 }

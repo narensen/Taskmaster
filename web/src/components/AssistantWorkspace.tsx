@@ -406,7 +406,10 @@ export function AssistantWorkspace({
     [turns, currentBotId],
   );
   const activeSession = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1] : null;
-  const inSandbox = activeSession?.status === "running" || activeSession?.status === "needs_human";
+  const inSandbox =
+    activeSession?.status === "running" ||
+    activeSession?.status === "needs_human" ||
+    activeSession?.status === "paused";
   const isVirtual = caps?.mode === "virtual" && Boolean(caps.virtual_desktop?.running);
 
   useEffect(() => {
@@ -642,7 +645,7 @@ export function AssistantWorkspace({
   }, [voiceModeOn, currentBotId, activeSession?.id]);
 
   useEffect(() => {
-    if (!activeSession || (activeSession.status !== "running" && activeSession.status !== "needs_human")) {
+    if (!activeSession || !isLiveJob(activeSession)) {
       return;
     }
     const id = activeSession.id;
@@ -665,7 +668,7 @@ export function AssistantWorkspace({
       closeStream = subscribeComputerStream(id, {
         onSnapshot: (snap) => {
           setTurns((prev) => prev.map((t) => (t.id === snap.id ? snap : t)));
-          if (snap.status !== "running" && snap.status !== "needs_human") {
+          if (!isLiveJob(snap)) {
             loadSessions();
             handleTerminal(snap);
             closeStream?.();
@@ -1966,8 +1969,17 @@ export function AssistantWorkspace({
                             )}
                           </div>
 
-                          {isLive && turn.id === activeSession?.id && (
-                            <BotJobCard turn={turn} onSteer={steerJob} onStop={stopSession} />
+                          {isLive && (turn.id === activeSession?.id || turn.status === "paused") && (
+                            <BotJobCard
+                              turn={turn}
+                              onSteer={steerJob}
+                              onStop={stopSession}
+                              onResume={async () => {
+                                const next = await api.resumeComputerSession(turn.id);
+                                setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
+                              }}
+                              onSwitchProvider={() => navigate("/providers")}
+                            />
                           )}
 
                           {asides.length > 0 && (

@@ -1232,7 +1232,71 @@ impl LimitKind {
 pub struct ProviderLimit {
     pub kind: LimitKind,
     pub reset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
     pub raw: String,
+}
+
+/// Classification determining whether a provider limit can auto-retry with backoff or requires auth/billing action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitDisposition {
+    Retryable {
+        after_secs: u64,
+        retry_at_unix: u64,
+        retry_at_label: String,
+        kind: LimitKind,
+    },
+    FatalAuth {
+        kind: LimitKind,
+    },
+}
+
+impl ProviderLimit {
+    /// Classify `Quota` / `RateLimit` as `Retryable` using `Retry-After` when present or bounded
+    /// exponential backoff + jitter (`15s * 2^attempt` capped at `max_backoff_secs`), and
+    /// `Auth` / `Balance` as `FatalAuth`.
+    pub fn disposition(&self, attempt: u32, max_backoff_secs: u64) -> LimitDisposition {
+        match self.kind {
+            LimitKind::Auth | LimitKind::Balance => LimitDisposition::FatalAuth { kind: self.kind },
+            LimitKind::RateLimit | LimitKind::Quota => {
+                let cap = max_backoff_secs.max(1);
+                let after_secs = if let Some(explicit) = self.retry_after_secs {
+                    // Preserve explicit provider Retry-After (> max_backoff_secs signals pause-to-checkpoint instead of tight sleep).
+                    explicit.clamp(1, 86_400)
+                } else if self.kind == LimitKind::Quota && self.reset.is_some() {
+                    // Wall-clock quota reset (e.g. "6:30 PM", "Apr 15") without a short duration will not
+                    // clear during a short backoff loop; pause immediately so Switch / Retry appear without blocking.
+                    cap.saturating_add(1)
+                } else {
+                    let base = 15u64
+                        .saturating_mul(2u64.saturating_pow(attempt.min(6)))
+                        .clamp(1, cap);
+                    let jitter_span = (base / 5).max(1);
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_nanos() as u64)
+                        .unwrap_or(0);
+                    let jitter = nanos % (jitter_span + 1);
+                    base.saturating_add(jitter).clamp(1, cap)
+                };
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let retry_at_unix = now_unix.saturating_add(after_secs);
+                let retry_at_label = self
+                    .reset
+                    .clone()
+                    .unwrap_or_else(|| crate::time::rfc3339(retry_at_unix));
+                LimitDisposition::Retryable {
+                    after_secs,
+                    retry_at_unix,
+                    retry_at_label,
+                    kind: self.kind,
+                }
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for ProviderLimit {
@@ -1255,12 +1319,30 @@ pub struct ReportedLimit {
     pub role: String,
     pub kind: LimitKind,
     pub reset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
     pub raw: String,
 }
 
 impl ReportedLimit {
     pub fn new(provider: &str, role: &str, hit: ProviderLimit) -> Self {
-        Self { provider: provider.to_string(), role: role.to_string(), kind: hit.kind, reset: hit.reset, raw: hit.raw }
+        Self {
+            provider: provider.to_string(),
+            role: role.to_string(),
+            kind: hit.kind,
+            reset: hit.reset,
+            retry_after_secs: hit.retry_after_secs,
+            raw: hit.raw,
+        }
+    }
+
+    pub fn provider_limit(&self) -> ProviderLimit {
+        ProviderLimit {
+            kind: self.kind,
+            reset: self.reset.clone(),
+            retry_after_secs: self.retry_after_secs,
+            raw: self.raw.clone(),
+        }
     }
 
     pub fn exit_code(&self) -> u8 {
@@ -1318,6 +1400,7 @@ pub fn limit_from_error(err: &anyhow::Error) -> Option<ProviderLimit> {
         return Some(ProviderLimit {
             kind: if q.is_rate_limit { LimitKind::RateLimit } else { LimitKind::Quota },
             reset: q.reset.clone(),
+            retry_after_secs: q.retry_after_secs,
             raw: q.raw.clone(),
         });
     }
@@ -1356,12 +1439,23 @@ pub fn limit_of(text: &str) -> Option<ProviderLimit> {
         if raw.chars().count() > 2000 {
             cut.push('…');
         }
-        return Some(ProviderLimit { kind, reset: tm_harness::extract_reset_time(match_win), raw: cut });
+        let reset = tm_harness::extract_reset_time(match_win);
+        let retry_after_secs = reset
+            .as_deref()
+            .and_then(tm_harness::parse_retry_after_secs)
+            .or_else(|| tm_harness::parse_retry_after_secs(match_win));
+        return Some(ProviderLimit {
+            kind,
+            reset,
+            retry_after_secs,
+            raw: cut,
+        });
     }
     let hit = tm_harness::detect_quota_or_rate_limit(raw)?;
     Some(ProviderLimit {
         kind: if hit.is_rate_limit { LimitKind::RateLimit } else { LimitKind::Quota },
         reset: hit.reset,
+        retry_after_secs: hit.retry_after_secs,
         raw: hit.raw,
     })
 }
@@ -1726,5 +1820,48 @@ Ready to start once you approve!
         assert_eq!(plan.pages[0].cites, vec!["palette"]);
         assert_eq!(dict.len(), 1);
         assert_eq!(dict[0].key, "palette");
+    }
+
+    #[test]
+    fn limit_disposition_distinguishes_retryable_quota_from_fatal_auth() {
+        let rate = limit_of("HTTP 429 Too Many Requests, try again in 30s").unwrap();
+        assert_eq!(rate.kind, LimitKind::RateLimit);
+        match rate.disposition(0, 120) {
+            LimitDisposition::Retryable { after_secs, retry_at_unix, kind, .. } => {
+                assert_eq!(kind, LimitKind::RateLimit);
+                assert_eq!(after_secs, 30, "explicit Retry-After should be preserved");
+                assert!(retry_at_unix > 0);
+            }
+            other => panic!("expected Retryable, got {other:?}"),
+        }
+
+        let long_rate = limit_of("HTTP 429 Too Many Requests, try again in 200s").unwrap();
+        match long_rate.disposition(0, 30) {
+            LimitDisposition::Retryable { after_secs, .. } => {
+                assert_eq!(after_secs, 200, "long Retry-After must exceed max_wait_secs to pause instead of tight sleep");
+            }
+            other => panic!("expected Retryable, got {other:?}"),
+        }
+
+        let quota = limit_of("individual quota reached").unwrap();
+        match quota.disposition(2, 300) {
+            LimitDisposition::Retryable { after_secs, .. } => {
+                // 15 * 2^2 = 60s + <=20% jitter -> 60..=72s
+                assert!((60..=72).contains(&after_secs), "after_secs={after_secs}");
+            }
+            other => panic!("expected Retryable, got {other:?}"),
+        }
+
+        let wall_quota = limit_of("You've hit your usage limit. Resets 6:30 PM.").unwrap();
+        match wall_quota.disposition(0, 90) {
+            LimitDisposition::Retryable { after_secs, retry_at_label, .. } => {
+                assert!(after_secs > 90, "wall-clock quota reset must exceed max_wait_secs to surface immediately: {after_secs}");
+                assert_eq!(retry_at_label, "6:30 PM");
+            }
+            other => panic!("expected Retryable, got {other:?}"),
+        }
+
+        let auth = limit_of("401 unauthorized: API key missing").unwrap();
+        assert_eq!(auth.disposition(0, 120), LimitDisposition::FatalAuth { kind: LimitKind::Auth });
     }
 }

@@ -26918,3 +26918,11 @@ a,
 .job-card .job-card-chev {
   margin-left: auto;
 }
+.job-card.is-paused {
+  border-style: dashed;
+  border-color: var(--line);
+}
+.job-card.is-paused .job-card-glyph {
+  background: var(--muted);
+}
+

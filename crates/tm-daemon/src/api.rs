@@ -1762,6 +1762,7 @@ impl App {
         config.browser = self.browser;
         config.brownfield_scout = saved.scout.enabled;
         config.brownfield_scout_min_files = saved.scout.min_files;
+        config.quota = saved.quota.clone();
         let policy = crate::policy::Policy::load(&ctx.path);
         let policy_cap = policy.max_run_cost_usd.filter(|v| v.is_finite() && *v > 0.0);
         let req_or_saved = request

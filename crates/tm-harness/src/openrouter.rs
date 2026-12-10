@@ -982,6 +982,7 @@ impl OpenRouterSession {
                     let resp = match send_req(&req_body) {
                         Ok(r) => r,
                         Err(ureq::Error::Status(402, r)) => {
+                            let hdr_retry = r.header("retry-after").and_then(crate::parse_retry_after_secs);
                             let err_body = r.into_string().unwrap_or_default();
                             if let Some(afford) = parse_affordable_tokens(&err_body)
                                 && afford >= 512
@@ -991,10 +992,12 @@ impl OpenRouterSession {
                                 match send_req(&req_body) {
                                     Ok(r2) => r2,
                                     Err(ureq::Error::Status(code2, r2)) => {
+                                        let hdr_retry2 = r2.header("retry-after").and_then(crate::parse_retry_after_secs);
                                         let b2 = r2.into_string().unwrap_or_default();
                                         return Err(QuotaError {
                                             is_rate_limit: code2 == 429,
                                             reset: crate::extract_reset_time(&b2),
+                                            retry_after_secs: hdr_retry2.or_else(|| crate::parse_retry_after_secs(&b2)),
                                             raw: b2.chars().take(1000).collect(),
                                         }
                                         .into());
@@ -1005,22 +1008,26 @@ impl OpenRouterSession {
                                 return Err(QuotaError {
                                     is_rate_limit: false,
                                     reset: crate::extract_reset_time(&err_body),
+                                    retry_after_secs: hdr_retry.or_else(|| crate::parse_retry_after_secs(&err_body)),
                                     raw: err_body.chars().take(1000).collect(),
                                 }
                                 .into());
                             }
                         }
                         Err(ureq::Error::Status(code, r)) => {
+                            let hdr_retry = r.header("retry-after").and_then(crate::parse_retry_after_secs);
                             let err_body = r.into_string().unwrap_or_default();
                             if code == 429 {
                                 return Err(QuotaError {
                                     is_rate_limit: true,
                                     reset: crate::extract_reset_time(&err_body),
+                                    retry_after_secs: hdr_retry.or_else(|| crate::parse_retry_after_secs(&err_body)),
                                     raw: err_body.chars().take(1000).collect(),
                                 }
                                 .into());
                             }
-                            if let Some(q) = detect_quota_or_rate_limit(&err_body) {
+                            if let Some(mut q) = detect_quota_or_rate_limit(&err_body) {
+                                q.retry_after_secs = q.retry_after_secs.or(hdr_retry);
                                 return Err(q.into());
                             }
                             bail!("OpenRouter HTTP {code}: {}", err_body.chars().take(400).collect::<String>());

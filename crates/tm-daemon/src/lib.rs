@@ -512,6 +512,8 @@ pub struct Config {
     pub run_launcher: Option<RunLauncher>,
     /// Optional cache invalidation callback called when `thread_organize` mutates run flags.
     pub flags_invalidator: Option<RunFlagsInvalidator>,
+    /// Quota / rate-limit retry, backoff, and fallback provider settings.
+    pub quota: crate::settings::QuotaSettings,
 }
 
 /// Parameters accepted when an agent launches a new top-level run via `thread_launch`.
@@ -620,6 +622,7 @@ impl Config {
             workspace_local: false,
             run_launcher: None,
             flags_invalidator: None,
+            quota: crate::settings::QuotaSettings::default(),
         }
     }
 }

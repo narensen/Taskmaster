@@ -212,6 +212,8 @@ pub struct JobView<'a> {
     /// Latest step as `(normalized tool, summary)`.
     pub last_step: Option<(&'a str, &'a str)>,
     pub screen_info: Option<&'a str>,
+    /// Optional quota reset/retry time string shown on `"paused"` jobs.
+    pub limit_reset: Option<&'a str>,
 }
 
 /// One plain-text line for the job card: no pills, no emoji.
@@ -223,6 +225,10 @@ pub fn status_line(view: &JobView<'_>) -> String {
     };
     match view.status {
         "running" => format!("Working for {}{actions}", fmt_elapsed(view.elapsed_secs)),
+        "paused" => match view.limit_reset.filter(|s| !s.trim().is_empty()) {
+            Some(at) => format!("Paused: provider quota, retrying at {at}"),
+            None => "Paused: provider quota".into(),
+        },
         "needs_human" => format!("Waiting on you: {}", view.handoff_reason.unwrap_or("needs your input")),
         "done" => format!("Done in {}", fmt_elapsed(view.elapsed_secs)),
         "failed" => match view.error {
@@ -276,6 +282,10 @@ pub fn digest_answer(view: &JobView<'_>, job: &JobState) -> String {
             "Paused and waiting on you: {}.",
             view.handoff_reason.unwrap_or("it needs your input").trim_end_matches('.')
         )),
+        "paused" => parts.push(match view.limit_reset.filter(|s| !s.trim().is_empty()) {
+            Some(at) => format!("Paused due to provider quota, retrying at {at}."),
+            None => "Paused due to provider quota; ready to resume or switch provider.".into(),
+        }),
         "done" => parts.push(format!("Finished in {}.", fmt_elapsed(view.elapsed_secs))),
         "failed" => parts.push(match view.error {
             Some(e) if !e.trim().is_empty() => format!("It stopped with an error: {}", e.trim()),
@@ -453,5 +463,13 @@ mod tests {
     fn url_host_strips_scheme_www_and_path() {
         assert_eq!(url_host("https://www.linkedin.com/messaging/"), "linkedin.com");
         assert_eq!(url_host("mail.google.com/u/1#inbox"), "mail.google.com");
+
+        let paused = JobView {
+            status: "paused",
+            limit_reset: Some("in 2m"),
+            ..Default::default()
+        };
+        assert_eq!(status_line(&paused), "Paused: provider quota, retrying at in 2m");
+        assert!(digest_answer(&paused, &JobState::default()).contains("Paused due to provider quota, retrying at in 2m"));
     }
 }

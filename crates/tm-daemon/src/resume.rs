@@ -179,7 +179,7 @@ pub fn recovered_errors(events: &[Event], page: &str) -> Option<String> {
                 }
             }
             Event::FlagResolved { page: id, .. } if id == page => errors = None,
-            Event::FollowUp | Event::Resumed | Event::AgentTurn { .. } => errors = None,
+            Event::FollowUp | Event::Resumed | Event::EscalateToPlanner | Event::AgentTurn { .. } => errors = None,
             _ => {}
         }
     }

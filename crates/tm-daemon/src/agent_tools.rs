@@ -172,6 +172,15 @@ impl InteractionBroker {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FastPathEscalation {
+    pub page: String,
+    pub reason: String,
+    pub summary: String,
+    pub suggested_units: Vec<String>,
+    pub files_touched: Vec<String>,
+}
+
 /// Daemon MCP extension exposing `ask_user`, `request_secret`, `render_ui_preview`, and recursive `delegate_task`.
 pub struct AgentTools {
     project_root: PathBuf,
@@ -187,6 +196,8 @@ pub struct AgentTools {
     run_launcher: RwLock<Option<crate::RunLauncher>>,
     flags_invalidator: RwLock<Option<crate::RunFlagsInvalidator>>,
     computer_use_enabled: RwLock<bool>,
+    fast_path_escalation_enabled: RwLock<bool>,
+    fast_path_escalation: Mutex<Option<FastPathEscalation>>,
     max_depth: usize,
     delegate_seq: AtomicU64,
     expected_schemas: Mutex<HashMap<String, Value>>,
@@ -214,6 +225,8 @@ impl AgentTools {
             run_launcher: RwLock::new(None),
             flags_invalidator: RwLock::new(None),
             computer_use_enabled: RwLock::new(false),
+            fast_path_escalation_enabled: RwLock::new(false),
+            fast_path_escalation: Mutex::new(None),
             max_depth: 3,
             delegate_seq: AtomicU64::new(1),
             expected_schemas: Mutex::new(HashMap::new()),
@@ -249,6 +262,22 @@ impl AgentTools {
 
     pub fn has_computer_access(&self) -> bool {
         *self.computer_use_enabled.read().unwrap() || crate::computer_use::computer_use_env_enabled()
+    }
+
+    /// Enable or disable the `escalate_to_planner` tool for workers running under fast-path routing.
+    pub fn set_fast_path_escalation(&self, enabled: bool) {
+        *self.fast_path_escalation_enabled.write().unwrap() = enabled;
+        if !enabled {
+            *self.fast_path_escalation.lock().unwrap() = None;
+        }
+    }
+
+    pub fn has_escalation(&self) -> bool {
+        self.fast_path_escalation.lock().unwrap().is_some()
+    }
+
+    pub fn take_escalation(&self) -> Option<FastPathEscalation> {
+        self.fast_path_escalation.lock().unwrap().take()
     }
 
     fn parent_tag(&self, grant: &Grant) -> Value {
@@ -1845,6 +1874,52 @@ impl AgentTools {
         }
     }
 
+    fn handle_escalate_to_planner(&self, grant: &Grant, args: &Value) -> Value {
+        if WebRole::from_grant(grant) != WebRole::Worker || !*self.fast_path_escalation_enabled.read().unwrap() {
+            return mcp_err("`escalate_to_planner` is only available to workers on a direct fast-path run.");
+        }
+        let Some(reason) = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`reason` is required for escalate_to_planner");
+        };
+        let Some(summary) = args.get("summary").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`summary` is required for escalate_to_planner");
+        };
+        let suggested_units: Vec<String> = args
+            .get("suggested_units")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(12).collect())
+            .unwrap_or_default();
+        let files_touched: Vec<String> = args
+            .get("files_touched")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(40).collect())
+            .unwrap_or_default();
+        let esc = FastPathEscalation {
+            page: grant.page.clone(),
+            reason: reason.to_string(),
+            summary: summary.to_string(),
+            suggested_units,
+            files_touched,
+        };
+        self.live.push(
+            &grant.run,
+            &self.parent_tag(grant),
+            "escalated_to_planner",
+            json!({
+                "page": esc.page,
+                "reason": esc.reason,
+                "suggested_units": esc.suggested_units,
+                "files_touched": esc.files_touched,
+            }),
+        );
+        *self.fast_path_escalation.lock().unwrap() = Some(esc);
+        mcp_ok(&json!({
+            "ok": true,
+            "escalated": true,
+            "message": "Escalation recorded. Stop editing and summarize what was already inspected or started so Master Planning can decompose the task."
+        }).to_string())
+    }
+
     fn handle_run_import(&self, args: &Value) -> Value {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
@@ -2198,6 +2273,24 @@ impl Extension for AgentTools {
                     }
                 }
             }),
+        ];
+        if matches!(role, WebRole::Worker) && *self.fast_path_escalation_enabled.read().unwrap() {
+            tools.push(json!({
+                "name": "escalate_to_planner",
+                "description": "Escalate a fast-path single-unit task back to Master Planning when you discover multiple independent subsystems, shared contracts, or broad changes needing parallel planning. Pass partial-work findings and stop.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["reason", "summary"],
+                    "properties": {
+                        "reason": { "type": "string", "description": "Why multiple planned units are needed" },
+                        "summary": { "type": "string", "description": "Handover summary of findings, architecture discovered, and partial work already completed" },
+                        "suggested_units": { "type": "array", "items": { "type": "string" } },
+                        "files_touched": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }));
+        }
+        tools.extend([
             json!({
                 "name": "thread_read",
                 "description": "Read recent live events and follow-up notes for this run or another run id.",
@@ -2371,7 +2464,7 @@ impl Extension for AgentTools {
                     }
                 }
             }),
-        ];
+        ]);
         if Self::current_depth(grant) < self.max_depth {
             let single_task_schema = json!({
                 "type": "object",
@@ -2444,6 +2537,7 @@ impl Extension for AgentTools {
             "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
             "mcp_server_update" => Some(self.handle_mcp_server_update(args)),
             "run_import" => Some(self.handle_run_import(args)),
+            "escalate_to_planner" => Some(self.handle_escalate_to_planner(grant, args)),
             _ => None,
         }
     }

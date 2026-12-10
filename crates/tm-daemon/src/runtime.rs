@@ -822,6 +822,44 @@ pub fn env_facts_from_steps_rel(steps: &[Step], venv: &Path, base: &Path) -> Opt
     env_facts_from_steps(steps, venv).map(|facts| facts.relativize(base))
 }
 
+/// Default user cache root for reusable Python venvs keyed by dependency stamp:
+/// `$XDG_CACHE_HOME/taskmaster/venvs` (or `~/.cache/taskmaster/venvs`).
+pub fn default_venv_cache_root() -> Option<PathBuf> {
+    if std::env::var_os("TASKMASTER_DISABLE_VENV_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()).map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("taskmaster").join("venvs"))
+}
+
+fn step_has_editable_install(step: &Step) -> bool {
+    step.args.iter().any(|a| a == "-e" || a == "--editable")
+        || step.program == "poetry"
+        || step.program == "uv"
+        || step.program == "hatch"
+}
+
+fn link_cached_venv(cached: &Path, venv: &Path) -> bool {
+    if venv.exists() || venv.symlink_metadata().is_ok() {
+        return false;
+    }
+    if let Some(parent) = venv.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(cached, venv).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cached;
+        false
+    }
+}
+
 /// Prepare the run's test/runtime environment BEFORE wave 1 starts (creating and verifying the
 /// shared Python venv if needed, without running the project's tests themselves yet) and return
 /// relative [`tm_flow::EnvFacts`] ready to commit into `.flow/env.json`.
@@ -832,6 +870,19 @@ pub async fn prepare_env(
     plan_has_python: bool,
     timeout: Duration,
 ) -> Option<tm_flow::EnvFacts> {
+    let cache_root = if cfg!(test) { None } else { default_venv_cache_root() };
+    prepare_env_with_cache(tree, venv, project_root, plan_has_python, timeout, cache_root.as_deref()).await
+}
+
+/// Variant of [`prepare_env`] allowing callers/tests to inject an explicit shared cache directory.
+pub async fn prepare_env_with_cache(
+    tree: &Path,
+    venv: &Path,
+    project_root: &Path,
+    plan_has_python: bool,
+    timeout: Duration,
+    cache_root: Option<&Path>,
+) -> Option<tm_flow::EnvFacts> {
     let mut all_steps = steps(tree, venv);
     if all_steps.is_empty() && plan_has_python {
         all_steps = python_steps(tree, venv);
@@ -841,6 +892,80 @@ pub async fn prepare_env(
     }
 
     let is_python_plan = all_steps.iter().any(is_pytest_step);
+    let cacheable = is_python_plan
+        && !all_steps.iter().any(step_has_editable_install)
+        && !venv.exists()
+        && cache_root.is_some();
+    if cacheable
+        && let Some(cache_root) = cache_root
+    {
+        let stamp = python_stamp(tree);
+        let cached = cache_root.join(format!("py-{stamp}"));
+        let cached_stamp = cached.join(".taskmaster-deps");
+        let cached_bin = cached.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+        // Fast path: cached venv already exists for this exact dependency signature and pytest imports cleanly.
+        if std::fs::read_to_string(&cached_stamp).is_ok_and(|have| have == stamp)
+            && cached_bin.is_file()
+            && venv_has_pytest(&cached).await
+            && link_cached_venv(&cached, venv)
+        {
+            let mut cached_steps = steps(tree, &cached);
+            if cached_steps.is_empty() && plan_has_python {
+                cached_steps = python_steps(tree, &cached);
+            }
+            return env_facts_from_steps_rel(&cached_steps, &cached, project_root);
+        }
+        // Cache miss: build directly inside `cached` (so shebangs/pyvenv.cfg use the permanent path)
+        // under a simple create_new lockfile, then symlink `venv -> cached`.
+        let _ = std::fs::create_dir_all(cache_root);
+        let lock_path = cache_root.join(format!(".lock-py-{stamp}"));
+        let locked = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path);
+        if locked.is_ok() {
+            drop(locked);
+            let mut c_steps = steps(tree, &cached);
+            if c_steps.is_empty() && plan_has_python {
+                c_steps = python_steps(tree, &cached);
+            }
+            let setup: Vec<Step> = c_steps.iter().filter(|s| s.setup).cloned().collect();
+            for step in &setup {
+                let is_bare_pytest_install = step.args.iter().any(|a| a == "pip")
+                    && step.args.iter().any(|a| a == "pytest")
+                    && !step.args.iter().any(|a| a == "-e" || a == "-r");
+                if is_bare_pytest_install && venv_has_pytest(&cached).await {
+                    if let Some((file, st)) = &step.stamp {
+                        let _ = std::fs::write(file, st);
+                    }
+                    continue;
+                }
+                let _ = run_steps(tree, std::slice::from_ref(step), timeout).await;
+            }
+            let ready = venv_has_pytest(&cached).await;
+            if ready {
+                let _ = std::fs::write(&cached_stamp, &stamp);
+            }
+            let _ = std::fs::remove_file(&lock_path);
+            if ready && link_cached_venv(&cached, venv) {
+                return env_facts_from_steps_rel(&c_steps, &cached, project_root);
+            }
+        } else {
+            // Another worker/daemon is building this exact signature; wait briefly for it to finish.
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if std::fs::read_to_string(&cached_stamp).is_ok_and(|have| have == stamp)
+                    && cached_bin.is_file()
+                    && venv_has_pytest(&cached).await
+                    && link_cached_venv(&cached, venv)
+                {
+                    let mut cached_steps = steps(tree, &cached);
+                    if cached_steps.is_empty() && plan_has_python {
+                        cached_steps = python_steps(tree, &cached);
+                    }
+                    return env_facts_from_steps_rel(&cached_steps, &cached, project_root);
+                }
+            }
+        }
+    }
+
     let stamp_file = venv.join(".taskmaster-deps");
     // Self-heal a stale `.taskmaster-deps` stamp (e.g. created when host `~/.local/lib` masked a
     // missing venv pytest): clear the stamp and re-generate setup steps so pytest is installed
@@ -915,7 +1040,8 @@ pub(crate) async fn venv_has_pytest(venv: &Path) -> bool {
 }
 
 async fn venv_has_pytest_with_home(venv: &Path, home: Option<&Path>) -> bool {
-    let bin = venv.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+    let ro_venv = std::fs::canonicalize(venv).unwrap_or_else(|_| venv.to_path_buf());
+    let bin = ro_venv.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
     if !bin.is_file() {
         return false;
     }
@@ -929,7 +1055,7 @@ async fn venv_has_pytest_with_home(venv: &Path, home: Option<&Path>) -> bool {
         let args = sandbox.bwrap_ro_probe_args(
             &bin,
             &["-s".into(), "-m".into(), "pytest".into(), "--version".into()],
-            &[venv.to_path_buf()],
+            std::slice::from_ref(&ro_venv),
             &[
                 ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
                 ("PYTHONNOUSERSITE".into(), "1".into()),
@@ -2904,5 +3030,42 @@ if __name__ == '__main__':\n\
         assert!(targeted[0].line().contains("e2e/login.spec.ts"), "{}", targeted[0].line());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_venv_cache_links_across_runs_without_rebuilding() {
+        let base = std::env::temp_dir().join(format!("tm-venv-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tree = base.join("repo");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("pyproject.toml"), "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+
+        let stamp = python_stamp(&tree);
+        let prewarmed = cache.join(format!("py-{stamp}"));
+        let bin_dir = prewarmed.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let py_bin = bin_dir.join(if cfg!(windows) { "python.exe" } else { "python" });
+        // Minimal fake python binary inside prewarmed cache so venv_has_pytest succeeds offline.
+        std::fs::write(&py_bin, "#!/bin/sh\nif [ \"$2\" = \"-m\" ] || [ \"$1\" = \"-s\" ]; then exit 0; fi\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&py_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(prewarmed.join(".taskmaster-deps"), &stamp).unwrap();
+
+        let run_venv = base.join("runs/r1/venv");
+        let facts = prepare_env_with_cache(&tree, &run_venv, &tree, true, Duration::from_secs(5), Some(&cache))
+            .await
+            .expect("expected env facts from shared cache");
+        assert!(facts.venv.as_deref().is_some_and(|v| v.contains(&format!("py-{stamp}"))));
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(&run_venv).expect("expected run venv symlink to shared cache");
+            assert_eq!(target, prewarmed);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -515,6 +515,7 @@ impl std::error::Error for Stalled {}
 pub struct QuotaError {
     pub is_rate_limit: bool,
     pub reset: Option<String>,
+    pub retry_after_secs: Option<u64>,
     pub raw: String,
 }
 
@@ -533,6 +534,116 @@ impl std::fmt::Display for QuotaError {
 }
 
 impl std::error::Error for QuotaError {}
+
+/// Parse a `Retry-After` HTTP header (integer seconds or IMF-fixdate HTTP date) or natural-language
+/// reset phrase (`"in 1h2m3s"`, `"try again in 45 seconds"`, `"retry after 90s"`) into seconds.
+pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs.clamp(1, 86_400));
+    }
+    if let Some(target_unix) = parse_http_date_unix(trimmed) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return Some(target_unix.saturating_sub(now).clamp(1, 86_400));
+    }
+    parse_relative_duration_secs(trimmed)
+}
+
+fn parse_http_date_unix(raw: &str) -> Option<u64> {
+    // Expect IMF-fixdate like "Wed, 21 Oct 2026 07:28:00 GMT"
+    let s = raw.split(',').nth(1)?.trim();
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6,
+        "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let hms: Vec<&str> = parts[3].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+    if !(1..=31).contains(&day) || !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+    // Howard Hinnant civil-from-days inverted (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total = days * 86_400 + hour * 3600 + min * 60 + sec;
+    (total >= 0).then_some(total as u64)
+}
+
+fn parse_relative_duration_secs(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let window = [
+        "retry-after:",
+        "retry_after:",
+        "retry after ",
+        "try again in ",
+        "in ",
+    ]
+    .iter()
+    .find_map(|m| lower.find(m).map(|idx| &lower[idx + m.len()..]))
+    .unwrap_or(&lower);
+    let mut total: u64 = 0;
+    let mut found = false;
+    let bytes = window.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let val: u64 = window[start..i].parse().unwrap_or(0);
+        let rest = window[i..].trim_start();
+        let mult = if rest.starts_with("hour") || rest.starts_with("hr") || rest.starts_with('h') {
+            Some(3600)
+        } else if rest.starts_with("minute") || rest.starts_with("min") || rest.starts_with('m') {
+            Some(60)
+        } else if rest.starts_with("second") || rest.starts_with("sec") || rest.starts_with('s') {
+            Some(1)
+        } else {
+            None
+        };
+        if let Some(m) = mult {
+            total = total.saturating_add(val.saturating_mul(m));
+            found = true;
+            // Advance past unit token so "1h2m3s" continues parsing seamlessly.
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i].is_ascii_alphabetic()) {
+                i += 1;
+                if bytes[i - 1].is_ascii_alphabetic() && (i >= bytes.len() || !bytes[i].is_ascii_alphabetic()) {
+                    break;
+                }
+            }
+        } else if lower.contains("retry after") || lower.contains("retry-after") || lower.contains("retry_after") {
+            return Some(val.clamp(1, 86_400));
+        } else if found {
+            break;
+        }
+    }
+    found.then(|| total.clamp(1, 86_400))
+}
 
 /// Extract a short reset-time phrase (e.g. `"in 1h1m23s"`, `"6:30 PM"`, `"4:00 PM"`) from a
 /// provider quota or rate-limit message.
@@ -627,11 +738,18 @@ pub fn detect_quota_or_rate_limit(text: &str) -> Option<QuotaError> {
     if raw.chars().count() > 2000 {
         clipped.push('…');
     }
+    let reset = extract_reset_time(window);
+    let retry_after_secs = reset
+        .as_deref()
+        .and_then(parse_retry_after_secs)
+        .or_else(|| parse_retry_after_secs(window))
+        .or_else(|| parse_retry_after_secs(raw));
     Some(QuotaError {
         // When both a quota phrase and 429/RESOURCE_EXHAUSTED appear (e.g. Antigravity's
         // `RESOURCE_EXHAUSTED (code 429): Individual quota reached`), treat it as Quota.
         is_rate_limit: !is_quota && is_rate,
-        reset: extract_reset_time(window),
+        reset,
+        retry_after_secs,
         raw: clipped,
     })
 }
@@ -1055,5 +1173,19 @@ mod computer_session_rules_tests {
         assert!(framed.contains("you have a shell"), "{framed}");
         assert!(!framed.contains("this is a Computer session"), "{framed}");
         assert!(!framed.contains("[[taskmaster-desktop-tools]]"), "{framed}");
+    }
+
+    #[test]
+    fn parses_retry_after_headers_and_phrases() {
+        assert_eq!(parse_retry_after_secs("45"), Some(45));
+        assert_eq!(parse_retry_after_secs("try again in 1h2m3s"), Some(3723));
+        assert_eq!(parse_retry_after_secs("retry after 30 seconds"), Some(30));
+        assert_eq!(parse_retry_after_secs("Retry-After: 90"), Some(90));
+        // Future HTTP date in 2099 parses as clamped positive delay.
+        assert_eq!(parse_retry_after_secs("Wed, 21 Oct 2099 07:28:00 GMT"), Some(86_400));
+
+        let hit = detect_quota_or_rate_limit("HTTP 429 too many requests, try again in 25s").unwrap();
+        assert!(hit.is_rate_limit);
+        assert_eq!(hit.retry_after_secs, Some(25));
     }
 }

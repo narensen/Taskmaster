@@ -529,11 +529,15 @@ pub fn set_mode(mode: DesktopMode) -> anyhow::Result<VirtualDesktopStatus> {
     match mode {
         DesktopMode::Host => {
             state().lock().unwrap().mode = DesktopMode::Host;
-            crate::computer_use::mark_capture_stale();
+            crate::computer_use::reset_capture_session();
             crate::log::note("virtual-desktop: switched target mode to host");
             Ok(status())
         }
-        DesktopMode::Virtual => start(),
+        DesktopMode::Virtual => {
+            let res = start();
+            crate::computer_use::reset_capture_session();
+            res
+        }
     }
 }
 

@@ -52,6 +52,13 @@ Five short walkthroughs. Each one is a test script for the matching phase.
 1. "Should I use a VPN for this?" gets a short answer inline, with no job and no card.
 2. Earlier Naren said he is moving to the US next year. The bot saved that as a fact, and later answers use it. A plain line in the chat says "Noted: moving to the US next year" with a way to undo.
 
+### 1.6 A watch that scans many items and relays only what matters
+
+1. The user asks a bot to "keep an eye on breaking tech news and trending formats". The bot offers a watch with sources, how often to check, and when to alert or send a digest. It is created only after yes.
+2. The watch runs on its schedules while the user is away. Each run reads many items from its sources, drops what it already saw, groups posts about the same story, and scores the rest cheaply before any model call.
+3. When something big is new, the bot relays an alert: one or two lines plus a draft card. Smaller keepers wait for the digest time and arrive as one ranked list. When nothing is new, the bot sends nothing.
+4. Every run is in the run history with what was scanned, kept and dropped. The user can ask "what did the news watch find today?". Nothing is posted without the user.
+
 ## 2. What exists today
 
 All of this was found in code on 1ddd933. Line numbers are approximate.
@@ -86,7 +93,7 @@ All of this was found in code on 1ddd933. Line numbers are approximate.
 | 2 | Instant one-line acknowledgement, background work, unprompted report | Background job loop and milestones; SSE stream; `final_reply`; notifications inbox | A first-line acknowledgement before the worker starts (**new**; today the first text is whatever the worker streams). A rule that ends a job with a short completion message that is pushed (web push, spoken). A triage step that answers quick questions inline with no job (**new**, since every message starts a session). Tracked task record (see 7). |
 | 3 | Results as a Page, chat gets 2-3 lines plus link | `DocArtifact` (office files only), `render_ui_preview` (not stored), `share.rs` (run trajectories only) | A `page` artifact kind: markdown with tables, stored per bot (**new**). A `page_publish` tool (**new**). A viewer on web, desktop and mobile. A public share link is not in scope for now (pages are private and local). A rule and a check that long output goes to a Page instead of the chat. |
 | 4 | Approval-gated outbound actions; user-only steps handed over | Allow/Deny gate for read, fetch and MCP denials; `approvals.rs`; `HumanHandoff` with `login`, `payment`, `captcha`, `confirmation` categories | Draft objects (**new**): a typed outbound action (channel, target, body) held by the daemon until a decision. An outbound-tool classifier so that send and post style tools from MCP connectors cannot run directly (**new**; a pass in the existing gate). Draft card with Send, Edit, Discard. An audit record. Hand-off wording for "only you can do this". |
-| 5 | Proactive next step, routine created only after yes; routines run while away | `ComputerRoutine` with cron, once, webhook, watch; agent can create routines; `notify` inbox and push | The agent today can create a routine directly with `computer_schedule`. It needs a propose-then-confirm card instead (**new**). An event trigger for "news" or feed polling (**new** kind; `watch` is file mtime only). Routine output goes to drafts and the inbox, never to a send. A per-bot routine list on the bot's page. |
+| 5 | Proactive next step, routine created only after yes; routines run while away | `ComputerRoutine` with cron, once, webhook, watch; agent can create routines; `notify` inbox and push | The agent today can create a routine directly with `computer_schedule`. It needs a propose-then-confirm card instead (**new**). An event trigger for "news" or feed polling (**new** kind; `watch` is file mtime only). Routine output goes to drafts and the inbox, never to a send. A per-bot routine list on the bot's page. Seen-store with cursors and dedup, per-run budgets, cheap filter before the model, alert vs digest vs silent thresholds, run history, backoff (**new**, section 4.12). |
 | 6 | Calibrated, honest answers; quick questions inline | Persona and instruction injection; `bot_jobs::is_progress_question` for progress only | A shared calibration block in the prompt (caveats on unguaranteed outcomes, flag items to verify, say when corrected) (**new**). A checks list in `eval_suite.rs` for those behaviours. Inline answer path (see 2). |
 | 7 | Durable shared memory for all bots; private task tracking | `user_memory.rs` global store, save, recall, forget, capability-gated prompt block; `UserMemoryPanel.tsx` | A visible "Noted" line with undo. Task records with title, status and a resume body per bot (**new**, see section 4.4). Memory in the onboarding flow (store the answers). |
 | 8 | Persona, avatar, teammates, connectors per bot | All present in `bots.rs`, `BotAvatar.tsx`, `handoff_to_bot`, `custom_mcps` | Create-by-conversation (see 1); other bots are optional. Connector status per bot (connected, needs sign-in) shown in the bot's settings. Show messages between bots in a collapsed `team` card in the chat (decided). |
@@ -190,6 +197,7 @@ Detailed rules are in section 7. Structure:
 - Routine results: a routine run is a normal session for that `bot_id`. Its outbound tool calls become drafts as in 4.7, which land in the inbox with a push notification. Nothing is sent without the user.
 - New trigger kind `feed` (**new**, in `scheduler.rs`): polls a user-chosen URL or search on an interval and starts a run when something new matches. URL polling is the decided approach; there is no paid X API. It uses the same egress rules as web fetch (`egress.rs`).
 - Every routine is listed on the bot's page with last run, next run and pause. Pausing is by tap or voice.
+- How a `feed` routine scans, filters, remembers and relays is in section 4.12.
 
 ### 4.9 Default bot and bot-to-bot messages
 
@@ -221,6 +229,88 @@ Detailed rules are in section 7. Structure:
 | Memory | "Remember that ..." works. "Forget that" undoes the last "Noted" line. |
 | Secrets | Not taken by voice. The bot says "I've put it on your screen." |
 
+### 4.12 Watch engine: running like Twitter Bot
+
+Added Dec 10 2026, after Naren asked for Taskmaster bots to run the way his reference assistant runs: check through many posts or items on a schedule, keep only what matters, remember what was already seen, and relay digests, alerts and drafts. This section builds on 4.8. It does not change any decision in section 9.
+
+**What the reference assistant does (mechanisms only).**
+
+- **Routines.** It runs no saved recurring routine of its own yet. It did offer one after finishing a research job: a breaking-news watch that would ping the user with a ready-to-post draft when something big lands. That is the "offer, then create only after yes" pattern in 1.4 and 4.8. Its schedules were of two other kinds: a proposed daily posting plan with several times a day, and, after approval, a batch of posts queued in the platform's own scheduler at set times. The platform it runs on supports saved prompts with a cron schedule (at least 5 minutes apart) or an event trigger, and results that reach the user in the chat, including staying silent when nothing is new.
+- **Fetching.** Its heavy scanning happens in background workers. The main bot stays free and tells the user what it started. Workers read posts through connected X connectors and a public X read namespace (post search, news search, trend lists, post counts), plus web search and fetch for primary sources. Each read returns up to about 25 posts and has a paging token. Reads are rate-limited per minute and per day, and the tool reports how many reads are left. Each job was given a read budget ("keep under ~60").
+- **Filtering and ranking.** It keeps items that fit the niche, prefers stories that are still rising ("being early matters"), and ranks by engagement relative to account size and by freshness. It groups many posts about one story into one item, labels each trend as early, peaking or fading, drops unverified rumours and content that is unsafe for the brand, and verifies every fact against a primary or reputable source before it goes into a draft. Standing style rules the user set (for example always attach an image, open with a news prefix) are saved to memory and applied to every later draft.
+- **Quiet vs relay.** Every relay so far was a reply to a user request. The offered watch would relay on its own only "when something big lands".
+- **What a relay looks like.** A short summary line at the top, then a ranked list. Each item has a linked source, one line on why it matters, and the drafted text. Drafts for posts come with a suggested posting order and times, an image note, and a question card for approval (approve all, post one now, edit first). Longer research became a Page, with two or three lines and the link in the chat.
+- **Posting.** Nothing goes out without the user approving the exact text. After approval, the approved posts were published, or queued at set times in the platform's own scheduler, by a signed-in browser session driven for the user. Before that, it checked which account each connected X connector was signed in as, so a post could not go out from the wrong account.
+- **State between runs.** Standing rules and workstream facts go to memory, and task records hold resume notes. There is no seen-store: it re-checks earlier drafts for staleness by hand ("drop or update any that are stale"). A watch engine needs a real seen-store, which is **new** below.
+
+**Design.**
+
+1. **One watch per routine, several schedules per bot.** A watch is a routine of the new kind `feed` from 4.8, with a saved prompt (what to look for, what counts as important, output style) and a watch spec (sources, filters, thresholds, budgets). A bot can own any number of routines, so one bot can run a fast breaking-news watch, a midday trend scout and an evening recap. One watch can also carry more than one schedule: scan schedules plus digest times (`digest_times` in the watch spec, checked by the scheduler at the end of each tick). Each routine keeps its own seen-store, so watches do not hide items from each other. The existing minimum interval for agent-created routines (every 5 minutes, `upsert_routine_at` ~1027) applies.
+2. **Source adapters (**new**, `watch_sources.rs`).** Every adapter returns the same normalised item: `{ source, item_id, url, author, title, text, published_at, metrics, media[] }`.
+   - **MCP adapter.** Used when the user has connected a connector that can search or read the source (for example an X connector for posts, news and trends). It calls a read-only search tool with a cursor. Tools are discovered at run time, not hard-coded, because connector schemas change. The outbound classifier from 4.7 makes sure a watch can never call a posting tool.
+   - **URL and RSS adapter.** Polls a user-chosen URL: an RSS or Atom feed, a news or blog page, or a public search URL. It sends `If-None-Match` and `If-Modified-Since` and skips parsing on 304. It uses the same egress rules as web fetch (`egress.rs` `check_host_allowed` ~36, with the audit record). This is the decided default for news and topic watches (decision 4, URL polling, no paid X API).
+   - **Choosing.** If a connector for that source is connected and healthy, use it. Otherwise use URL polling. If a connector needs sign-in mid-run, fall back to URL polling for that run and say so once in the run history, not on every run.
+   - **Webhook.** The existing `webhook` kind can also wake a watch when an outside system posts to it.
+3. **Seen-store, cursors and dedup (**new**).** Per routine: one cursor per source (for MCP, the newest item id or `since_id`; for feeds, ETag, Last-Modified and the newest item time), plus a set of dedup keys. The dedup key is the item id when the source has one, else the canonical URL, else a hash of the normalised text. A second, looser **story key** (normalised key terms or entities) groups several posts about one event, so the user gets one item per story, not ten. Entries expire after a retention window (default 14 days). The store is a local JSON or SQLite file beside the routine store, written atomically like `write_json_atomic` (~347 in `scheduler.rs`).
+4. **Batching, paging and budgets.** A run pages through each source from its cursor until it reaches items already seen, a page cap, or the budget. Per-run caps (**new** fields): max source calls, max items fetched, max items sent to the model, max wall time. When a source returns a rate-limit error or a low remaining-reads count, the run stops paging that source, keeps what it has, and records it. Unread pages stay behind the cursor, so the next run continues from there.
+5. **Cheap filter before any model call.** Done in the daemon, no model:
+   - drop items already in the seen-store;
+   - keyword include and exclude lists, author allow and block lists;
+   - age window (for example last 24 hours);
+   - a cheap score from freshness, engagement relative to the author's size, and source weight;
+   - story grouping.
+   Only the top N survivors (default 20) go to the model. If nothing survives, the run ends here with no model call and no message.
+6. **Model pass.** One model call on the survivors, with the routine's saved prompt and the relevant global memory (standing style rules). It returns, per item, a relevance score, a one-line "why it matters", a verify-or-drop verdict, and optionally a draft in the user's style. It can use web fetch to check a claim against a primary source, within the budget. Unverified items are dropped or marked "unconfirmed".
+7. **Thresholds: alert, digest or silent.** Each item is `alert`, `digest` or `drop` by score.
+   - **Alert:** an item over the alert threshold is relayed at once: one or two lines plus a `draft` card (or a `result` card pointing to a Page).
+   - **Digest:** items between the digest and alert thresholds are held and sent together at the next digest time of that bot (for example 9:00 AM), as one message with a ranked list.
+   - **Silent:** nothing over the digest threshold. No message, no push. The run is still written to the run history.
+   Defaults are set in the offer card, and the user can change them there or later by chat or voice.
+8. **Output is drafts, inbox and push, never a send.** Relays go to the bot's chat, the inbox (`notify.rs` `push_inbox` ~36) and push. Any outbound content is a `draft` card under section 7.1. A watch never posts, even to the platform's own scheduler. Where the reference assistant queued approved posts in a platform scheduler, Taskmaster shows the approved drafts with their suggested times, and each one still needs the user's Send at or before that time. A suggested time is a reminder, not a trigger.
+9. **Run history (**new**).** One record per run: trigger (schedule, feed change, webhook, run now), start and end, sources used and whether a fallback happened, calls made, items scanned, new, dropped by the cheap filter, scored by the model, kept as alert, kept for digest, outcome (`silent`, `alert`, `digest`, `failed`), and error. The bot's page lists routines with last run, next run, last outcome as plain text ("silent, 140 scanned, 0 kept"), and a run history view. The user can ask by voice "what did the news watch find today?" and the answer comes from this history.
+10. **Failure and backoff.** A failed source gets exponential backoff (for example 5, 10, 20, 40 minutes, capped at 4 hours). After a set number of repeated failures (default 5), or a repeated auth failure on a connector, the routine pauses and the user gets one inbox item saying what to fix. The overlap guard already in the scheduler (~1235) skips a run while the previous one is still active, so slow runs never pile up. A laptop that was off catches up once when it is back: it runs one catch-up pass from the cursors instead of replaying every missed slot.
+11. **Data model (**new**).**
+
+```
+WatchSpec { routine_id, sources: [ { kind: mcp|url|rss, connector?, tool?, url?, query?, cursor? } ],
+            include[], exclude[], authors_allow[], authors_block[], max_age_hours,
+            caps: { source_calls, items_fetched, model_items, wall_secs },
+            thresholds: { alert, digest }, digest_times[], quiet_hours?, output: draft|summary|page,
+            retention_days, backoff: { failures, next_retry_at, paused_reason? } }
+SeenItem  { routine_id, source, dedup_key, story_key, first_seen_at, disposition: drop|digest|alert, score, relayed_at? }
+WatchRun  { id, routine_id, trigger, started_at, ended_at, sources[], calls, scanned, new, cheap_dropped,
+            model_scored, kept_alert, kept_digest, outcome, error?, fallback? }
+```
+
+`ComputerRoutine` (~237) gains an optional `watch: WatchSpec` and keeps `kind: "feed"`; existing kinds are unchanged. `SeenItem` and `WatchRun` live in their own local store keyed by `routine_id`.
+
+12. **Supabase sync to the phone.** Relays (alert and digest messages, draft cards) are rows in the planned `tm_bot_messages` table (`docs/voice-assistant-plan.md` line 93), with `bot_id` and `seq`, so the phone gets them live through Realtime and can catch up after being offline. Silent runs add no chat row. A small per-routine status (last run, outcome, counts, paused reason) is synced for the bot's routines list; the seen-store stays on the laptop only, because it can grow large and the phone never needs it. Phone actions on a relay (open draft, Send, Edit, Discard, pause routine) go through the existing `tm_commands` queue. Row-level security follows the existing paired-phone rule.
+13. **Offer card.** The `offer` card from 4.8 gains the watch fields: sources, how often, alert vs digest times, and what counts as "big". For example: "Breaking-news watch, every 30 minutes, 8 AM to 11 PM, digest at 9 AM, alert when something big lands. Sources: two feeds, plus your connected X connector." Set up still creates the routine only after yes.
+
+**Walkthrough: one breaking-news watch, end to end.**
+
+1. After a research job, the bot offers a breaking-news watch with an `offer` card. The user taps Set up.
+2. Every 30 minutes in the chosen hours, the scheduler claims the routine. The daemon, not a model, runs the fetch: the MCP adapter if an X connector is connected, else the chosen feed URLs. It pages from the cursor and stops at seen items or the budget.
+3. The cheap filter drops seen items, off-topic items and old items, groups posts into stories, and ranks the rest. Say 180 items were scanned, 150 were already seen, 20 were off-topic, and 10 stories remain.
+4. If none of the 10 passes the cheap score, the run ends as `silent` with no model call. Otherwise one model call scores the 10, checks the top ones against primary sources, and writes drafts for the keepers in the user's saved style.
+5. One story scores over the alert threshold. The bot adds one or two lines to the chat plus a draft card with the text, source link and image note, and sends a push. The other keepers wait for the 9 AM digest.
+6. At 9 AM, one of the same watch's digest times, the watch sends one ranked list of the held items with draft cards. If nothing was held, nothing is sent.
+7. The user reviews drafts on the phone or laptop and taps Send, edits or discards. Nothing was posted by the watch.
+8. Every story that was scored is recorded in the seen-store with its disposition, so the next run does not relay it again. The run history shows "180 scanned, 3 kept, 1 alert".
+
+**Tests and done criteria.**
+
+- Seen-store: the same item from two runs is relayed at most once; a story with many posts becomes one item; expired entries are removed after the retention window.
+- Cursor: a run cut short by the budget resumes from the cursor next time, with no gaps and no repeats.
+- Quiet run: no new items means no model call, no chat message, no push, and a `silent` history row.
+- Cheap filter: a fixture of 200 items reaches the model with at most N items.
+- Thresholds: fixtures produce the right split of alert, digest and drop; held digest items are delivered once at the digest time.
+- Adapter choice: MCP when connected; URL polling otherwise; fallback recorded once when a connector needs sign-in; egress deny rules respected.
+- Output safety: a watch run that calls a posting tool produces a draft card and no send (same test style as Phase 4).
+- Backoff: repeated failures back off and then pause with one notice; overlapping runs are skipped; one catch-up run after downtime.
+- Sync: an alert relay appears on the phone through `tm_bot_messages`; silent runs add no chat rows.
+- Done when walkthrough 1.6 runs unattended for a day on real sources and the run history matches what the user received.
+
 ## 5. Phased roadmap
 
 Sizes follow the voice plan: S under 150 lines, M 150 to 500, L more. Phases are shippable alone. The Pixel benchmark starts first and runs in parallel because it decides how big the phone work is.
@@ -239,9 +329,10 @@ Sizes follow the voice plan: S under 150 lines, M 150 to 500, L more. Phases are
 | 7 | Mobile bot chat over the Supabase link (new `tm_bot_messages` table, `computer.ask` / `computer.steer` relay command kinds, row-level security for new tables): card renderer, page reader, draft inbox, completion push. Mobile can start, ask, steer, cancel without voice | M | 2, 3, 4 (can start on the session methods from V2 earlier) | Manual on device; typecheck with `tsconfig.typecheck.json` |
 | V3 | Voice behaviours (voice plan Phase 3 plus this plan): barge-in, shared routing, spoken acknowledgement, card answers by voice, spoken completions, voice send flow | M | V1 or V2, 2, 4 | Voice-send test set (section 7); barge-in under 150 ms; Walkthroughs 1.1 to 1.4 by voice |
 | 8 | Calibration and quality: shared honesty block, checks in `eval_suite.rs`, `feed` trigger, polish, settings | M | most of the above | Eval pass rate on the calibration checks; feed trigger test with a local test URL |
+| 9 | Watch engine (section 4.12): source adapters (MCP when connected, URL/RSS polling otherwise), seen-store with cursors, story grouping, budgets, cheap filter, alert/digest/silent thresholds, run history, backoff and pause, relay rows in `tm_bot_messages` | L | 4, 6; `feed` trigger from 8; 7 for the phone | Tests in 4.12 (dedup, cursor resume, quiet run, thresholds, adapter fallback, no send, backoff); walkthrough 1.6 unattended for a day |
 | V4 | Voice polish (voice plan Phase 4) | S | V3 | Latency summary in Settings; plain-text voice state line |
 
-Suggested order if one person builds it: V0, 1, 2, 3, V1, 4, 5, 6, V2, 7, V3, 8, V4. Phases 3 and V1 can run side by side, as can V0 and everything else. Phase 4 is the one not to skip or reorder, since 6 and V3 lean on it.
+Suggested order if one person builds it: V0, 1, 2, 3, V1, 4, 5, 6, V2, 7, V3, 8, V4. Phase 9 comes after 8, or right after 6 and 4 if watches matter more than polish. Phases 3 and V1 can run side by side, as can V0 and everything else. Phase 4 is the one not to skip or reorder, since 6 and V3 lean on it.
 
 Small items from the decisions: the default bot check and the collapsed `team` card for bot-to-bot messages are part of Phase 2 (cards). The Supabase link for mobile (new table, relay command kinds, row-level security) is part of V2 and 7.
 
@@ -302,6 +393,8 @@ Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rule
 - **Outbound classifier gaps.** MCP tool names are not uniform. Mitigation: deny by default for tools of an unknown connector that look like writes, show the draft for them too, and let Naren mark a tool as read only.
 - **Mobile is the biggest build.** There is no bot chat there and no native module. Phases V2 and 7 are the largest and need a dev build.
 - **Prompt growth.** Global memory plus persona plus calibration block raises the prompt size. Mitigation: cap memory at 16 entries, keep the calibration block short.
+- **Watch noise or misses.** Thresholds set too low flood the user; set too high, they miss news. Mitigation: start conservative, show scanned/kept counts in the run history, let the user tune thresholds by chat.
+- **Seen-store growth.** Mitigation: retention window and laptop-only storage.
 - **Card overload.** Too many cards feels like a form. Mitigation: onboarding is two questions at most, one at a time, with Skip.
 
 ## 9. Decisions and open questions
@@ -321,4 +414,9 @@ Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rule
 
 ### Still open
 
-None remain. All open questions have been decided (table above).
+For the watch engine (section 4.12), none of these change the decisions above:
+
+1. Default schedules and hours for a breaking-news watch (for example every 30 minutes between 8 AM and 11 PM, digest at 9 AM), and whether quiet hours apply overnight.
+2. Default alert and digest thresholds, and whether a digest is on by default or only alerts.
+3. Which feed URLs a news watch should use by default when no connector is connected.
+4. Retention for the seen-store (proposed 14 days) and how many failures before a watch pauses (proposed 5).

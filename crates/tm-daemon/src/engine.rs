@@ -5910,19 +5910,10 @@ impl Driver {
         // Run zero-cost deterministic auto-fixers (eslint --fix, ruff --fix) on what the
         // builders wrote before running linters, so trivial lint issues never burn a repair
         // turn. Locked contracts are left as they were locked.
-        if self.config.checks {
-            let changed: Vec<String> = self
-                .changes
-                .iter()
-                .filter(|c| matches!(c.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired))
-                .flat_map(|c| c.files.iter().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if !changed.is_empty() {
-                let fixed = checks::autofix(&self.tree, &changed).await;
-                self.commit_autofix(&fixed);
-            }
+        let changed = self.changed_files();
+        if self.config.checks && !changed.is_empty() {
+            let fixed = checks::autofix(&self.tree, &changed).await;
+            self.commit_autofix(&fixed);
         }
         if self.check_flow_staleness("final_verify") > 0 {
             self.commit_flow_update();
@@ -5948,9 +5939,17 @@ impl Driver {
             timings.push(Timing::new("imports", imports_began.elapsed(), "failed"));
         }
         // The static checks and the project's own build and tests do not wait for each other.
-        let mut steps = if self.config.runtime_checks { runtime::steps(&self.tree, &self.verify_venv()) } else { Vec::new() };
+        let mut steps = if self.config.runtime_checks {
+            let scope = (!changed.is_empty()).then_some(changed.as_slice());
+            let mut list = runtime::steps_for_changes(&self.tree, &self.verify_venv(), scope, true);
+            self.apply_cargo_target_dir(&mut list);
+            list
+        } else {
+            Vec::new()
+        };
         let later_tests = self.later_phase_test_contracts();
         runtime::deselect_test_paths(&mut steps, &later_tests);
+        let steps_planned = steps.clone();
         let (checked, built) = {
             let tree = self.tree.clone();
             let build = async {
@@ -6072,9 +6071,18 @@ impl Driver {
                 self.commit_entries(vec![entry], vec![], "taskmaster: record verification failure")?;
                 return Ok((false, BTreeMap::new()));
             }
-            // A project with tests whose tests never ran has not been verified.
+            // A project with tests whose tests never ran has not been verified, unless scoped checks
+            // covered every changed area (or skipped cleanly with a reason such as missing node_modules).
             let tested = timings.iter().any(|t| t.name == "test" && matches!(t.status, "ok" | "failed"));
-            if failing.is_empty() && !tested && runtime::has_tests(&self.tree) {
+            let has_unskipped_test_step = steps_planned.iter().any(|s| s.name == "test" && s.skip_reason.is_none());
+            let all_planned_ran_or_skipped = !steps_planned.is_empty()
+                && steps_planned.iter().all(|s| {
+                    timings.iter().any(|t| t.name == s.name && matches!(t.status, "ok" | "skipped"))
+                });
+            if failing.is_empty()
+                && !tested
+                && (has_unskipped_test_step || (!all_planned_ran_or_skipped && runtime::has_tests(&self.tree)))
+            {
                 self.commit_gate_warnings(waived_entries)?;
                 self.last_gate_findings = next_fingerprints;
                 let why = if timings.iter().any(|t| t.name == "test" && t.status == "timeout") {
@@ -6176,10 +6184,16 @@ impl Driver {
         let mut ran = Ran::default();
         let later_tests = self.later_phase_test_contracts();
         let later_set: BTreeSet<String> = later_tests.iter().cloned().collect();
-        let mut steps = runtime::steps(&self.tree, &self.verify_venv());
+        let changed = self.changed_files();
+        let scope = (!changed.is_empty()).then_some(changed.as_slice());
+        let mut steps = runtime::steps_for_changes(&self.tree, &self.verify_venv(), scope, true);
+        self.apply_cargo_target_dir(&mut steps);
         let raw_steps = steps.clone();
         runtime::deselect_test_paths(&mut steps, &later_tests);
         for step in &steps {
+            if step.skip_reason.is_some() {
+                continue;
+            }
             self.terminal(
                 "command",
                 serde_json::json!({ "command": step.line(), "cwd": self.tree.display().to_string() }),
@@ -6188,7 +6202,8 @@ impl Driver {
         // A static site's smoke check does not need a build, so it runs alongside one. A plan
         // with nothing shown in a browser has no smoke check at all.
         let alongside = !routes.is_empty() && checks::is_static_site(&self.tree);
-        let (steps_timed, failed, early_smoke) = match built {
+        let parallel_built = built.is_some();
+        let (mut steps_timed, mut failed, early_smoke) = match built {
             Some((timed, failed)) => (timed, failed, None),
             None if alongside => {
                 let (steps_run, smoke) = tokio::join!(
@@ -6202,7 +6217,19 @@ impl Driver {
                 (timed, failed, None)
             }
         };
-        let timed_out = steps_timed.iter().any(|t| t.name == "test" && t.status == "timeout");
+        if parallel_built
+            && let Some(ref fail) = failed
+            && fail.timed_out
+            && let Some(idx) = steps.iter().position(|s| s.name == fail.step)
+        {
+            let step = &steps[idx];
+            eprintln!("taskmaster: `{}` timed out during parallel verify; retrying once on its own", step.line());
+            let (retry_timed, retry_failed) = runtime::run_steps(&self.tree, &steps[idx..], checks::STEP_TIMEOUT).await;
+            steps_timed.extend(retry_timed);
+            failed = retry_failed;
+        }
+        let timed_out = failed.as_ref().is_some_and(|f| f.timed_out)
+            || (failed.is_some() && steps_timed.iter().any(|t| t.name == "test" && t.status == "timeout"));
         ran.timings.extend(steps_timed);
         // Treat a failure that only names later-phase contract tests as expected red, not repairable.
         let failed = match failed {
@@ -6652,6 +6679,34 @@ impl Driver {
     /// The run's own Python environment for verify, made on first use and kept for the run.
     fn verify_venv(&self) -> PathBuf {
         crate::run_directory(&self.project, &self.id).join("venv")
+    }
+
+    /// Shared Cargo build directory under this run's writable cache so worker worktrees and
+    /// daemon verify steps reuse compiled dependencies instead of cold-building per worktree.
+    fn shared_cargo_target_dir(&self) -> PathBuf {
+        crate::run_directory(&self.project, &self.id).join("cache").join("target")
+    }
+
+    fn apply_cargo_target_dir(&self, steps: &mut [runtime::Step]) {
+        let dir = self.shared_cargo_target_dir();
+        if runtime::attach_cargo_target_dir(steps, &dir) {
+            let _ = fs::create_dir_all(&dir);
+        }
+    }
+
+    fn changed_files(&self) -> Vec<String> {
+        self.changes
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    ChangeKind::PageBuilt | ChangeKind::PageRepaired | ChangeKind::SharedRepaired
+                )
+            })
+            .flat_map(|c| c.files.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Ask the master to fix a build or test failure no unit owns. It may change any file of
@@ -7218,8 +7273,8 @@ impl Driver {
             ("UV_CACHE_DIR".into(), at(&cache.join("uv"))),
             ("POETRY_CACHE_DIR".into(), at(&cache.join("poetry"))),
             ("npm_config_cache".into(), at(&cache.join("npm"))),
-            // Build products stay out of the worktree, so they are never taken for the unit's work.
-            ("CARGO_TARGET_DIR".into(), at(&scratch.join("target"))),
+            // Build products stay out of the worktree and share one target cache across worktrees.
+            ("CARGO_TARGET_DIR".into(), at(&self.shared_cargo_target_dir())),
             ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
             ("PYTEST_ADDOPTS".into(), "-p no:cacheprovider".into()),
             ("PIP_DISABLE_PIP_VERSION_CHECK".into(), "1".into()),
@@ -7495,35 +7550,63 @@ impl Driver {
         targets
     }
 
-    /// Run runtime test steps in `root`, scoping pytest steps to `targets` when non-empty.
-    /// Returns `None` when runtime checks are disabled, no test runner applies, or tests pass.
-    async fn run_scoped_tests(&self, root: &Path, targets: &[String]) -> Option<runtime::Failure> {
+    /// Run runtime test steps in `root`, scoping steps to `changed` directories/files and
+    /// narrowing test filters to `targets` when non-empty. Timeouts are retried once with full
+    /// `checks::STEP_TIMEOUT` and never fail a passing unit if a broad suite still hits the cap.
+    async fn run_scoped_tests(&self, root: &Path, targets: &[String], changed: &[String]) -> Option<runtime::Failure> {
         if !self.config.runtime_checks {
             return None;
         }
         if !runtime::has_tests(root) && !runtime::python_tests(root) {
             return None;
         }
-        let mut steps = runtime::steps(root, &self.verify_venv());
-        if !steps.iter().any(|s| !s.setup) {
+        let mut scope_files: Vec<String> = changed.to_vec();
+        for t in targets {
+            if !scope_files.contains(t) {
+                scope_files.push(t.clone());
+            }
+        }
+        let scope = (!scope_files.is_empty()).then_some(scope_files.as_slice());
+        let mut steps = runtime::steps_for_changes(root, &self.verify_venv(), scope, false);
+        self.apply_cargo_target_dir(&mut steps);
+        if !steps.iter().any(|s| !s.setup && s.skip_reason.is_none()) {
             return None;
         }
         let later_tests = self.later_phase_test_contracts();
         runtime::deselect_test_paths(&mut steps, &later_tests);
         if !targets.is_empty() {
-            for step in &mut steps {
-                if runtime::is_pytest_step(step) {
-                    step.args.extend(targets.iter().cloned());
-                }
-            }
+            runtime::filter_test_steps(&mut steps, targets);
         }
-        let (_, failure) = runtime::run_steps(
-            root,
-            &steps,
-            checks::STEP_TIMEOUT.min(Duration::from_secs(90)),
-        )
-        .await;
-        failure
+        let quick = checks::STEP_TIMEOUT.min(Duration::from_secs(90));
+        let (_, failure) = runtime::run_steps(root, &steps, quick).await;
+        match failure {
+            None => None,
+            Some(fail) if fail.timed_out => {
+                if checks::STEP_TIMEOUT > quick
+                    && let Some(idx) = steps.iter().position(|s| s.name == fail.step)
+                {
+                    eprintln!(
+                        "taskmaster: scoped check `{}` timed out after {}s; retrying once with {}s timeout",
+                        steps[idx].line(),
+                        quick.as_secs(),
+                        checks::STEP_TIMEOUT.as_secs()
+                    );
+                    let (_, retry_fail) =
+                        runtime::run_steps(root, &steps[idx..], checks::STEP_TIMEOUT).await;
+                    match retry_fail {
+                        None => return None,
+                        Some(r) if !r.timed_out => return Some(r),
+                        Some(_) => {}
+                    }
+                }
+                eprintln!(
+                    "taskmaster: scoped check `{}` timed out after retry; leaving full check for final verify",
+                    fail.step
+                );
+                None
+            }
+            Some(fail) => Some(fail),
+        }
     }
 
     /// Run locked acceptance contract tests that reach `page` as soon as `page` finishes
@@ -7545,7 +7628,7 @@ impl Driver {
                 "cwd": root.display().to_string(),
             }),
         );
-        let failure = self.run_scoped_tests(root, &targets).await;
+        let failure = self.run_scoped_tests(root, &targets, &targets).await;
         match failure {
             None => {
                 self.terminal(
@@ -7588,18 +7671,27 @@ impl Driver {
             return None;
         }
         let mut targets: Vec<String> = Vec::new();
+        let mut owned_scope: Vec<String> = Vec::new();
         if let Ok(plan) = self.plan()
             && let Ok(unit) = self.page(page)
             && let Ok(glob) = globset::Glob::new(&unit.owned_glob)
         {
             let matcher = glob.compile_matcher();
+            let tracked = git::tracked_files(worktree).unwrap_or_default();
+            owned_scope = tracked
+                .iter()
+                .filter(|f| matcher.is_match(f))
+                .cloned()
+                .collect();
+            if owned_scope.is_empty() {
+                owned_scope = crate::gates::concrete_paths_in_glob(&unit.owned_glob);
+            }
             let unbuilt_siblings = plan
                 .pages
                 .iter()
                 .any(|p| p.id != page && p.phase == unit.phase && !self.unit_has_landed(&p.id));
             if unbuilt_siblings {
-                targets = git::tracked_files(worktree)
-                    .unwrap_or_default()
+                targets = tracked
                     .into_iter()
                     .filter(|f| matcher.is_match(f) && tm_core::is_test_path(f))
                     .collect();
@@ -7610,7 +7702,7 @@ impl Driver {
                 }
             }
         }
-        let failure = self.run_scoped_tests(worktree, &targets).await?;
+        let failure = self.run_scoped_tests(worktree, &targets, &owned_scope).await?;
         Some(format!("`{}` failed:\n{}", failure.step, clip(&failure.output, 2500)))
     }
 

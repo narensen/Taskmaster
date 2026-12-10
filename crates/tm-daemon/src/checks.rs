@@ -85,7 +85,8 @@ pub fn select(tree: &Path, changed: &[String]) -> Vec<Check> {
     if has(changed, &["py"]) && on_path("ruff") {
         out.push(Check::Ruff);
     }
-    for step in runtime::steps(tree, &tree.join(".taskmaster/venv")) {
+    let scope = (!changed.is_empty()).then_some(changed);
+    for step in runtime::steps_for_changes(tree, &tree.join(".taskmaster/venv"), scope, true) {
         match step.name.as_str() {
             "build" => out.push(Check::Build),
             "test" => out.push(Check::Test),

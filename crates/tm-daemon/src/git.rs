@@ -295,6 +295,92 @@ pub fn worktree_changes(repo: &Path) -> anyhow::Result<Vec<Change>> {
     Ok(changes)
 }
 
+/// A worker that moved its worktree's `.git` somewhere else (see [`restore_worktree_git`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relocated {
+    /// The git dir (or foreign `.git` directory) the worktree pointed at.
+    pub foreign: PathBuf,
+    /// Commits found there that are not in the worktree's own history (best effort).
+    pub commits: usize,
+}
+
+fn gitdir_of(worktree: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
+    let target = PathBuf::from(text.lines().next()?.strip_prefix("gitdir:")?.trim());
+    Some(if target.is_absolute() { target } else { worktree.join(target) })
+}
+
+/// A sandboxed worker cannot write to the project's `.git`, so one may copy it, point the
+/// worktree's `.git` file at the copy and commit there (or run `git init`). Collecting
+/// changes would then diff against that moved HEAD and see nothing. This puts the `.git`
+/// file back at the worktree's own admin dir under the project, so the next diff is against
+/// the unit base and holds the worker's files, committed or not.
+///
+/// Returns `None` when the worktree is intact or is not a linked worktree of `project`.
+pub fn restore_worktree_git(project: &Path, worktree: &Path) -> anyhow::Result<Option<Relocated>> {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canon(worktree) == canon(project) {
+        return Ok(None);
+    }
+    let common = git_readonly(project, &["rev-parse", "--git-common-dir"])?;
+    let common = PathBuf::from(common.trim());
+    let common = canon(&if common.is_absolute() { common } else { project.join(common) });
+    let admin_root = common.join("worktrees");
+    let dot_git = worktree.join(".git");
+    if let Some(current) = gitdir_of(worktree)
+        && canon(&current).starts_with(&admin_root)
+        && current.join("HEAD").exists()
+    {
+        return Ok(None);
+    }
+    // Find this worktree's own admin dir: its `gitdir` file names `<worktree>/.git`.
+    let ours = canon(worktree).join(".git");
+    let Some(admin) = std::fs::read_dir(&admin_root)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("gitdir"))
+                .map(|t| {
+                    let p = PathBuf::from(t.trim());
+                    p.parent().map(canon).map(|d| d.join(".git")) == Some(ours.clone())
+                })
+                .unwrap_or(false)
+        })
+    else {
+        return Ok(None);
+    };
+    let base = std::fs::read_to_string(admin.join("HEAD")).unwrap_or_default();
+    let base = base.trim();
+    let meta = std::fs::symlink_metadata(&dot_git).ok();
+    let foreign = if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        dot_git.clone()
+    } else {
+        gitdir_of(worktree).unwrap_or_else(|| dot_git.clone())
+    };
+    let commits = if base.is_empty() || !foreign.exists() {
+        0
+    } else {
+        git_readonly(&foreign, &["rev-list", "--count", "HEAD", "--not", base])
+            .ok()
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    if let Some(m) = meta {
+        if m.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&dot_git);
+        } else if m.is_dir() {
+            std::fs::remove_dir_all(&dot_git)
+                .with_context(|| format!("could not remove relocated {}", dot_git.display()))?;
+        }
+    }
+    std::fs::write(&dot_git, format!("gitdir: {}\n", admin.display()))
+        .context("could not restore the worktree's .git file")?;
+    Ok(Some(Relocated { foreign, commits }))
+}
+
 /// Whether a change in `worktree` leaves the file as it already is in `tree`: the same
 /// bytes, or deleted where `tree` does not have it either.
 pub fn same_as(worktree: &Path, tree: &Path, change: &Change) -> bool {
@@ -491,6 +577,10 @@ pub fn is_artifact(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     let dirs = &parts[..parts.len().saturating_sub(1)];
     let name = parts.last().copied().unwrap_or("");
+    // A symlink such as `web/node_modules` is a single path with no parent directory to match.
+    if ["node_modules", "target", ".venv", "venv"].contains(&name) {
+        return true;
+    }
     dirs.iter().any(|d| {
         ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".hypothesis", ".tox", ".nox", ".venv", "venv", "htmlcov", "node_modules", "target"].contains(d)
             || d.ends_with(".egg-info")
@@ -1499,6 +1589,111 @@ pub fn apply_hunk_patch(repo: &Path, patch: &str, reverse: bool, cached: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_symlinked_node_modules_is_an_artifact() {
+        assert!(is_artifact("web/node_modules"));
+        assert!(is_artifact("node_modules"));
+        assert!(is_artifact("web/node_modules/x/index.js"));
+        assert!(!is_artifact("web/src/node_modules_list.ts"));
+    }
+
+    fn relocation_repo(tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("tm-git-reloc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&repo).status().unwrap();
+        git(&repo, &["config", "user.name", "Test"]).unwrap();
+        git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(&repo, &["commit", "-q", "-m", "start"]).unwrap();
+        let wt = root.join("wt");
+        add_worktree(&repo, &wt, &head(&repo).unwrap()).unwrap();
+        (repo, wt)
+    }
+
+    /// What the trial worker did: copy the git dirs into scratch, repoint `.git`, commit there.
+    fn relocate_and_commit(repo: &Path, wt: &Path) -> PathBuf {
+        let own = gitdir_of(wt).unwrap();
+        let scratch = wt.parent().unwrap().join("scratch");
+        let common = repo.join(".git");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let copy = |from: &Path, to: &Path| {
+            assert!(std::process::Command::new("cp").arg("-a").arg(from).arg(to).status().unwrap().success());
+        };
+        copy(&common, &scratch.join("git-common"));
+        copy(&own, &scratch.join("git-wt"));
+        std::fs::write(scratch.join("git-wt/commondir"), "../git-common\n").unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", scratch.join("git-wt").display())).unwrap();
+        std::fs::write(wt.join("feature.txt"), "feature\n").unwrap();
+        git(wt, &["add", "feature.txt"]).unwrap();
+        git(wt, &["commit", "-q", "-m", "worker commit"]).unwrap();
+        scratch.join("git-wt")
+    }
+
+    #[test]
+    fn a_worker_that_repoints_git_loses_nothing() {
+        let (repo, wt) = relocation_repo("commit");
+        assert_eq!(restore_worktree_git(&repo, &wt).unwrap(), None);
+        let foreign = relocate_and_commit(&repo, &wt);
+        // The bug: against the moved HEAD there is nothing to collect.
+        assert!(worktree_changes(&wt).unwrap().is_empty());
+        let found = restore_worktree_git(&repo, &wt).unwrap().expect("relocation is seen");
+        assert_eq!(found.foreign, foreign);
+        assert_eq!(found.commits, 1);
+        let changes = worktree_changes(&wt).unwrap();
+        assert_eq!(changes, vec![Change { status: 'A', path: "feature.txt".into() }]);
+        // Restored once, then intact.
+        assert_eq!(restore_worktree_git(&repo, &wt).unwrap(), None);
+        assert!(!repo.join("feature.txt").exists());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn uncommitted_edits_after_a_relocated_commit_are_kept_too() {
+        let (repo, wt) = relocation_repo("extra");
+        relocate_and_commit(&repo, &wt);
+        std::fs::write(wt.join("base.txt"), "edited\n").unwrap();
+        std::fs::write(wt.join("later.txt"), "later\n").unwrap();
+        restore_worktree_git(&repo, &wt).unwrap().unwrap();
+        let mut paths: Vec<(char, String)> = worktree_changes(&wt).unwrap().into_iter().map(|c| (c.status, c.path)).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![('A', "feature.txt".into()), ('A', "later.txt".into()), ('M', "base.txt".into())]
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn a_deleted_foreign_git_dir_still_restores() {
+        let (repo, wt) = relocation_repo("gone");
+        let foreign = relocate_and_commit(&repo, &wt);
+        let _ = std::fs::remove_dir_all(foreign.parent().unwrap());
+        let found = restore_worktree_git(&repo, &wt).unwrap().unwrap();
+        assert_eq!(found.commits, 0);
+        assert_eq!(worktree_changes(&wt).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn a_worker_that_runs_git_init_in_worktree_is_restored() {
+        let (repo, wt) = relocation_repo("init");
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&wt).status().unwrap();
+        git(&wt, &["config", "user.name", "Test"]).unwrap();
+        git(&wt, &["config", "user.email", "test@example.com"]).unwrap();
+        std::fs::write(wt.join("feature.txt"), "init-feature\n").unwrap();
+        git(&wt, &["add", "."]).unwrap();
+        git(&wt, &["commit", "-q", "-m", "local init"]).unwrap();
+        let found = restore_worktree_git(&repo, &wt).unwrap().unwrap();
+        assert_eq!(found.foreign, wt.join(".git"));
+        assert_eq!(worktree_changes(&wt).unwrap(), vec![Change { status: 'A', path: "feature.txt".into() }]);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
 
     #[test]
     fn a_remote_is_added_once_and_a_token_in_the_address_is_refused() {

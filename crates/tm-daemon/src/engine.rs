@@ -3419,6 +3419,7 @@ impl Driver {
             WorkerJob::Finished(product) => {
                 let mut product = *product;
                 self.charge(&product.bill, &product.answer)?;
+                self.restore_relocated_git(&page, &product.worktree);
                 // Recovery follow-ups when a Code Mode worker ends right after a `run_code` error
                 // or a refused native tool (`(use run_code)`), then W1 release gate if it changed
                 // files and skipped running tests. Keep run_code attached until after follow-ups.
@@ -4044,6 +4045,7 @@ impl Driver {
             }
         };
         self.charge(&bill, &ans)?;
+        self.restore_relocated_git(page, &product.worktree);
         product.prior_clean = false;
         product.prev_context = estimate_session_context(product.prev_context, &ans.usage, ans.requests);
         product.answer.ok = ans.ok;
@@ -7794,7 +7796,8 @@ impl Driver {
             )
         };
         brief.push_str(&format!(
-            "{opening}\nYou may create or edit only files matching `{active_glob}`.\n",
+            "{opening}\nYou may create or edit only files matching `{active_glob}`.\n\
+             Do not run `git commit`, and do not create or repoint `.git`. Taskmaster commits your work.\n",
         ));
         if needs_abs_paths {
             let targets = expand_glob_in_worktree(&abs_worktree, active_glob);
@@ -9170,6 +9173,36 @@ impl Driver {
             }
         }
         self.records.save_status(&self.id, &body)
+    }
+
+    /// A worker that could not write to the project's `.git` may have committed into a copy
+    /// and repointed its worktree at it. Put the worktree back, so collecting its changes
+    /// diffs against the unit base and keeps the work, and say so in the run's feed.
+    fn restore_relocated_git(&self, page: &str, worktree: &Path) {
+        match git::restore_worktree_git(&self.project, worktree) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                eprintln!(
+                    "taskmaster: {page} relocated its worktree's .git to {}; restored it and kept its files ({} commit(s) there)",
+                    found.foreign.display(),
+                    found.commits
+                );
+                self.live.push(
+                    &self.id,
+                    &serde_json::json!({ "id": self.agent_id(page, None), "page": page }),
+                    "git_relocated",
+                    serde_json::json!({
+                        "foreign": found.foreign.display().to_string(),
+                        "commits": found.commits,
+                        "text": format!(
+                            "The worker moved its .git to {}. Taskmaster restored it and kept the files in the worktree.",
+                            found.foreign.display()
+                        ),
+                    }),
+                );
+            }
+            Err(err) => eprintln!("taskmaster: could not check {page}'s worktree git dir: {err:#}"),
+        }
     }
 
     fn fresh_worktree(&mut self, label: &str) -> anyhow::Result<PathBuf> {

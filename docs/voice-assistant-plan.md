@@ -1,6 +1,6 @@
 # Voice assistant plan: free, local voice
 
-Status: plan, Dec 10 2026. Branch `feat/bots-background`. Nothing here is built yet. This replaces the Grok Voice Agent API plan from 67b20cd.
+Status: plan, Dec 10 2026. Branch `feat/bots-background`. Nothing here is built yet. This replaces the earlier hosted Grok Voice plan.
 
 Updated Dec 10 2026 with Naren's decisions. Clarified later the same day: the phone-laptop link goes through the existing Taskmaster Supabase project, the way a chat app syncs between phone and computer. Direct local Wi-Fi is a fast path when both are on the same network. The cloud provider path is a fallback only for a speech stage the device cannot run. See "Connection and fallbacks" in section 3.
 
@@ -117,6 +117,15 @@ One shared decision, used by the composer, web voice, Orb and mobile:
 | "also add...", "steer: ..." | running | `steer` |
 | "stop", "wait" while the bot is speaking | any | barge-in only, not a job cancel |
 | "cancel the job" / "stop the job" | running | `cancel` after a spoken "Stop the job, yes?" unless the phrase was explicit |
+
+Drafts and sending (decided Dec 10 2026, see `bots-end-goal-plan.md` section 7.2):
+
+| Spoken text | Setting "Sending by voice" | Result |
+|---|---|---|
+| "draft a post...", "read it back", "shorten the second post", "discard" | either | Works. Voice can create, read back, edit and discard drafts. |
+| "send it now" (or "post it", "yes") | tap-to-send (default) | Does not send. The bot says "Sending needs a tap on the card." |
+| "send it now", after push-to-talk and a read-back | voice send switched on | Sends, only within 15 s of the read-back and only if nothing changed in between. |
+| Any send to more than one recipient, or involving money | either | Tap-only, always. |
 
 Secrets, passwords and 2FA codes are never taken by voice. For a `needs_human` hand-off in a secret category the bot says "I've put it on your screen".
 

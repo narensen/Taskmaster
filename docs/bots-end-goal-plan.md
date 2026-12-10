@@ -11,6 +11,8 @@ Decided by Naren on Dec 10 2026 (see section 9):
 - News and topic watches use URL polling.
 - The phone and laptop exchange text through the existing Taskmaster Supabase project, the way a chat app syncs between phone and computer, so it works from anywhere and history syncs across devices. Direct local Wi-Fi is a fast path when both are on the same network. Audio stays on device; the cloud provider path is a fallback only for a speech stage the device cannot run.
 - Messages between bots are visible to the user in a collapsed card in the chat.
+- Pages are private for now: local only, with no public links. A public share could come later.
+- Voice send is a user setting. The default is tap-to-send: voice can create and edit a draft but not send it. The user can switch on voice send, which uses push-to-talk, a read-back and the exact phrase "send it now". Multi-recipient and money actions stay tap-only whatever the setting.
 
 ## 1. Target experience
 
@@ -30,13 +32,13 @@ Five short walkthroughs. Each one is a test script for the matching phase.
 1. "Find 30 tech accounts worth following." The bot answers at once, in one line: "Tech it is. I'm finding 30 accounts, back shortly." This is spoken too.
 2. A background job starts (the existing job loop). The chat stays free. Naren can say "how's it going" (answered from milestones, no model call), "also skip crypto accounts" (steer) or "stop" (cancel).
 3. When the job finishes, the bot speaks one line unprompted ("Your list of 30 is ready") and the chat shows two or three lines plus a link to a Page: a table, sources, caveats. The body of the report is never pasted into the chat.
-4. The Page opens full screen on web or desktop, or in the phone's reader view. A share link can be created from it.
+4. The Page opens full screen on web or desktop, or in the phone's reader view. It is private and local only; there is no public link for now.
 
 ### 1.3 Approve a draft
 
 1. "Post a thread about this list." The bot writes the thread and shows a draft card: the text, where it will go, and Send, Edit, Discard. Nothing is sent. The bot says "Draft ready, it's on your screen. Review it before I send anything."
 2. By tap: Send. By voice: "read it back", "shorten the second post", "discard" all work with no extra step.
-3. Send by voice needs the explicit phrase flow in section 7. A bare "post it" or "yes" is never enough.
+3. With the default setting (tap-to-send), voice can create, read back and edit the draft, but it cannot send it: Naren taps Send. If he has switched on voice send, sending by voice needs the explicit phrase flow in section 7. A bare "post it" or "yes" is never enough.
 4. If the account does not exist yet, the card is a hand-off instead: "You need to create the account yourself. I'll continue when you tell me it's done." The bot does not try to sign up.
 
 ### 1.4 Accept a routine
@@ -82,7 +84,7 @@ All of this was found in code on 1ddd933. Line numbers are approximate.
 |---|---|---|---|
 | 1 | Conversational onboarding with option cards, skip, stop on first task, skip if description has an assignment | `Bot.greeting` and `starters`; `HumanHandoff.options`; `InteractionBroker` options (code runs only); editor form in `BotEditorModal.tsx` | Onboarding state per bot (**new**). A card type for chat (**new**). A "creation by conversation" entry that makes the bot first. Detection of "description already has an assignment" (**new**). Card renderer on web, desktop, mobile. |
 | 2 | Instant one-line acknowledgement, background work, unprompted report | Background job loop and milestones; SSE stream; `final_reply`; notifications inbox | A first-line acknowledgement before the worker starts (**new**; today the first text is whatever the worker streams). A rule that ends a job with a short completion message that is pushed (web push, spoken). A triage step that answers quick questions inline with no job (**new**, since every message starts a session). Tracked task record (see 7). |
-| 3 | Results as a Page, chat gets 2-3 lines plus link | `DocArtifact` (office files only), `render_ui_preview` (not stored), `share.rs` (run trajectories only) | A `page` artifact kind: markdown with tables, stored per bot (**new**). A `page_publish` tool (**new**). A viewer on web, desktop and mobile. Share link for a page (extend `share.rs` snapshot type). A rule and a check that long output goes to a Page instead of the chat. |
+| 3 | Results as a Page, chat gets 2-3 lines plus link | `DocArtifact` (office files only), `render_ui_preview` (not stored), `share.rs` (run trajectories only) | A `page` artifact kind: markdown with tables, stored per bot (**new**). A `page_publish` tool (**new**). A viewer on web, desktop and mobile. A public share link is not in scope for now (pages are private and local). A rule and a check that long output goes to a Page instead of the chat. |
 | 4 | Approval-gated outbound actions; user-only steps handed over | Allow/Deny gate for read, fetch and MCP denials; `approvals.rs`; `HumanHandoff` with `login`, `payment`, `captcha`, `confirmation` categories | Draft objects (**new**): a typed outbound action (channel, target, body) held by the daemon until a decision. An outbound-tool classifier so that send and post style tools from MCP connectors cannot run directly (**new**; a pass in the existing gate). Draft card with Send, Edit, Discard. An audit record. Hand-off wording for "only you can do this". |
 | 5 | Proactive next step, routine created only after yes; routines run while away | `ComputerRoutine` with cron, once, webhook, watch; agent can create routines; `notify` inbox and push | The agent today can create a routine directly with `computer_schedule`. It needs a propose-then-confirm card instead (**new**). An event trigger for "news" or feed polling (**new** kind; `watch` is file mtime only). Routine output goes to drafts and the inbox, never to a send. A per-bot routine list on the bot's page. |
 | 6 | Calibrated, honest answers; quick questions inline | Persona and instruction injection; `bot_jobs::is_progress_question` for progress only | A shared calibration block in the prompt (caveats on unguaranteed outcomes, flag items to verify, say when corrected) (**new**). A checks list in `eval_suite.rs` for those behaviours. Inline answer path (see 2). |
@@ -101,7 +103,7 @@ A **card** is a structured, answerable item that lives in a bot's chat, next to 
 | `question` | Onboarding and clarifying questions | choose one or many options, custom text, Skip |
 | `draft` | An outbound message or post held for approval | Send, Edit, Discard |
 | `offer` | A proposed routine or watch | Set up, Not now, Change schedule |
-| `result` | Pointer to a Page or file | Open, Share |
+| `result` | Pointer to a Page or file | Open |
 | `team` | Messages between bots (`handoff_to_bot` and replies), collapsed by default | Expand or collapse |
 
 Data model (**new**, a small `bot_cards.rs` module plus a JSON store beside the existing bot store, following the pattern of `BotStore` and `UserMemoryStore`):
@@ -163,7 +165,7 @@ Task { id, bot_id, title, status: working|waiting|done|failed|stopped,
 - Add artifact kind `page` next to pptx, docx and xlsx in `DocArtifact` (**new** variant): title, markdown source with tables, citations list, created_at, bot_id, session_id.
 - New tool `page_publish(title, markdown, summary)` returns an id. The worker's reply to the chat is then `summary` (2 to 3 lines) plus the link.
 - Viewer: a `PageView` component in `web/src` (**new**) in the monochrome style, reused in the desktop app, and a reader screen in the phone app. It shows tables, headings and a sources list. It is read only. Edits go back through the bot ("add a column for follower count").
-- Share: extend `share.rs` with a `page` snapshot. It reuses the HMAC signing, redaction and expiry, and the public `/api/share/{id}` route. A share is created only when the user presses Share. Pages are private by default.
+- Sharing, decided: Pages are private for now. They are stored locally, have no public link, and no `page` snapshot is added to `share.rs`. A public share could come later and would reuse `share.rs` (HMAC signing, redaction, expiry, revoke).
 - Rule enforced in the prompt and checked in an eval: a deliverable over about 15 lines or any table becomes a Page.
 
 ### 4.6 Memory
@@ -228,7 +230,7 @@ Sizes follow the voice plan: S under 150 lines, M 150 to 500, L more. Phases are
 | V0 | Pixel 9a benchmark (voice plan Phase 0): sherpa-onnx demo APKs, 30-50 recorded commands, go, tune or no-go | S, mostly measuring | none | Table of numbers against the voice plan's thresholds. Runs in parallel with Phases 1 to 3 |
 | 1 | Reply flow: triage (inline or job), one-line acknowledgement, completion message with push, hand-off option renderer in plain text | M | none | Daemon tests next to `computer_team.rs` ask and steer tests. Manual: "what's 2+2" makes no job card; a research task shows the ack in under 1 second and a completion push |
 | 2 | Cards and onboarding: `bot_cards` store, routes, `question` kind, onboarding state, skip-if-assignment, card renderer on web, new-bot flow | M | 1 | Tests: stops asking after a task, skip works, existing bots untouched. Manual walkthrough 1.1 on web |
-| 3 | Pages: `page` artifact, `page_publish`, `PageView`, shareable snapshot in `share.rs` | M | 1 | Test a 30-row table renders; share link is signed, redacted, expires, and revoke works; chat message stays within 3 lines. Walkthrough 1.2 |
+| 3 | Pages: `page` artifact, `page_publish`, `PageView` (private, local only) | M | 1 | Test a 30-row table renders; no public route serves a page; chat message stays within 3 lines. Walkthrough 1.2 |
 | V1 | Laptop local voice (voice plan Phase 1): resident faster-whisper and Kokoro, Silero endpointing, web and Orb capture and playback | M | V0 informs; independent of 2 and 3 | Latency log within the laptop budget; the web drop-mid-job gap fixed |
 | 4 | Drafts and approval: outbound classifier, `draft` card, send route, audit record, hand-off "only you" wording | M | 2 | Tests that a classified tool never executes without the send route; replay equals stored payload; edit changes payload. Red-team script: prompt tries to send directly, via a second tool, via a teammate bot. Walkthrough 1.3 |
 | 5 | Memory and tasks: global memory "Noted" line with undo, task records with resume body, task list | M | 1 | Tests that a fact saved by one bot is recalled by another, undo, resume from body after a restart |
@@ -268,14 +270,16 @@ Small items from the decisions: the default bot check and the collapsed `team` c
 
 Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rules:
 
-- **Tap is the default way to send.** The Send button needs a deliberate tap (on the phone, a tap on the card; on desktop, a click).
-- **Voice send is off by default** (a per-bot setting, **new**). When on, it needs all of:
+- **Setting, decided: "Sending by voice"** (**new**, a user setting, default off). The user picks one of two modes.
+  - **Tap-to-send (default):** voice can create, read back, edit and discard a draft, but cannot send it. The Send button needs a deliberate tap (on the phone, a tap on the card; on desktop, a click). If the user says "send it now" in this mode, the bot answers "Sending needs a tap on the card" and does nothing else.
+  - **Voice send (switched on by the user):** the push-to-talk, read-back and exact-phrase flow below is allowed, next to tap.
+- **Voice send flow.** It needs all of:
   1. The mic is in push-to-talk or the user just pressed the mic. Hands-free listening is not enough on its own.
   2. The bot reads the exact draft back and the channel ("To your X account: 'Thread one of five ...'").
   3. The user then says the explicit phrase "send it now". A bare "yes", "ok", "post it" or "go ahead" does not send. The phrase comes only in the 15 seconds after the read-back.
   4. Any edit, new utterance in between, or a changed draft resets the flow.
   5. The phone also shows the card, and the transcript of the confirm phrase is logged next to the draft.
-- Short-circuit exclusions: sends over a set size (many recipients, mass DMs, anything with money) are tap-only, always.
+- **Regardless of the setting,** sends to more than one recipient (many recipients, mass DMs) and anything involving money are tap-only, always.
 - Discard, edit, read-back and "not now" by voice are always allowed. They cannot cause an outbound action.
 
 ### 7.3 Voice more generally
@@ -289,7 +293,7 @@ Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rule
 ### 7.4 Process
 
 - Bot onboarding data, memory and tasks are private. Cards, drafts and pages are stored locally under `~/.taskmaster`. Chat messages, cards and job events are also synced to the user's Supabase project so that phone and computer show the same history (decided). Pages themselves stay local; only their titles and links sync.
-- Page shares are explicit, signed, redacted and expire. Revoke works.
+- Pages are private and local only for now, with no public links (decided). A public share could come later; it would then be explicit, signed, redacted and expiring, with revoke.
 - No model weights and no secrets in git. The existing rules on `secrets.env`, `commons.env`, `vps_key`, `google-oauth-client.json` and `tauri-signing/` stay.
 
 ## 8. Risks
@@ -312,8 +316,9 @@ Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rule
 | 4 | News and topic watches | URL polling. No paid X API. |
 | 5 | Phone to laptop link | The existing Taskmaster Supabase project is the primary link, syncing text between phone and computer like a chat app, from anywhere. Direct local Wi-Fi is a fast path on the same network. Audio stays on device; the cloud provider path is a fallback only for a speech stage the device cannot run. |
 | 6 | Bot-to-bot messages | Visible to the user inside a collapsed card in the chat. |
+| 7 | Page visibility | Private for now: local only, no public links. A public share could come later. |
+| 8 | Voice send | A user setting with both modes. Default tap-to-send: voice can create and edit a draft but not send it. The user can switch on voice send, which uses push-to-talk, a read-back and the exact phrase "send it now". Multi-recipient and money actions stay tap-only whatever the setting. |
 
 ### Still open
 
-1. **Voice send.** Is "tap only for sends, voice for everything else" fine as the default, with voice send as an opt-in per bot using the "send it now" phrase? Or should voice never send?
-2. **Page visibility.** Should Pages live inside Taskmaster only (viewer on web, desktop, phone), or do you want public links by default for some bots? This plan keeps them private until you share.
+None remain. All open questions have been decided (table above).

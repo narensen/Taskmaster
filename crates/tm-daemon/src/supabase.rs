@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use axum::extract::{Path as UrlPath, Query, State};
@@ -43,8 +43,9 @@ pub const SCREENS_BUCKET: &str = "taskmaster-screens";
 const VAULT_SERVICE: &str = "taskmaster-supabase";
 const VAULT_ACCOUNT: &str = "secret_key";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
-const ACTIVE_POLL_SECS: u64 = 2;
-const IDLE_POLL_SECS: u64 = 8;
+const ACTIVE_POLL_SECS: u64 = 1;
+const IDLE_POLL_SECS: u64 = 6;
+const SCHEMA_PROBE_TTL: Duration = Duration::from_secs(60);
 
 const REQUIRED_TABLES: &[&str] = &[
     "tm_machines",
@@ -207,6 +208,8 @@ pub struct SupabaseBridge {
     in_memory_secret: Mutex<Option<String>>,
     runtime: Mutex<ProbeState>,
     last_screen_hash: Mutex<Option<String>>,
+    cached_client: Mutex<Option<(String, String, SupabaseClient)>>,
+    schema_verified_at: Mutex<Option<(Instant, bool)>>,
     sync_lock: AsyncMutex<()>,
     wake: Notify,
 }
@@ -315,6 +318,8 @@ impl SupabaseBridge {
             in_memory_secret: Mutex::new(None),
             runtime: Mutex::new(ProbeState::default()),
             last_screen_hash: Mutex::new(None),
+            cached_client: Mutex::new(None),
+            schema_verified_at: Mutex::new(None),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         };
@@ -336,9 +341,24 @@ impl SupabaseBridge {
             in_memory_secret: Mutex::new(None),
             runtime: Mutex::new(ProbeState::default()),
             last_screen_hash: Mutex::new(None),
+            cached_client: Mutex::new(None),
+            schema_verified_at: Mutex::new(None),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         }
+    }
+
+    fn client_for(&self, url: &str, secret: &str) -> SupabaseClient {
+        let mut slot = self.cached_client.lock().unwrap();
+        if let Some((ref u, ref s, ref c)) = *slot
+            && u == url
+            && s == secret
+        {
+            return c.clone();
+        }
+        let client = SupabaseClient::new(url.to_string(), secret.to_string(), HTTP_TIMEOUT);
+        *slot = Some((url.to_string(), secret.to_string(), client.clone()));
+        client
     }
 
     /// True when the daemon is allowed to touch ~/.taskmaster/supabase.json and sync.
@@ -506,6 +526,8 @@ impl SupabaseBridge {
         }
         self.save_config(&cfg)?;
 
+        *self.schema_verified_at.lock().unwrap() = None;
+        *self.cached_client.lock().unwrap() = None;
         if cfg.enabled && !cfg.url.is_empty() && self.load_secret().is_some() {
             let _ = self.sync_once(app).await;
             self.wake.notify_one();
@@ -530,6 +552,8 @@ impl SupabaseBridge {
             rt.online = false;
             rt.last_error = None;
         }
+        *self.schema_verified_at.lock().unwrap() = None;
+        *self.cached_client.lock().unwrap() = None;
         Ok(self.status())
     }
 
@@ -597,22 +621,37 @@ impl SupabaseBridge {
             return false;
         }
 
-        let client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
+        let client = self.client_for(&cfg.url, &secret);
 
-        // 1. Probe schema & ensure private Storage bucket exists
-        let probe_client = client.clone();
-        let probe_res = tokio::task::spawn_blocking(move || probe_client.probe_and_prepare())
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
-
-        let (schema_ready, missing_tables, bucket_ready) = match probe_res {
-            Ok(res) => res,
-            Err(err) => {
-                let msg = redact_text(&format!("{err:#}"));
-                let mut rt = self.runtime.lock().unwrap();
-                rt.online = false;
-                rt.last_error = Some(msg);
-                return false;
+        // 1. Reuse recent schema verification so active command polls do not pay probe RTTs every cycle.
+        let cached_bucket = {
+            let slot = self.schema_verified_at.lock().unwrap();
+            match *slot {
+                Some((at, bucket)) if at.elapsed() < SCHEMA_PROBE_TTL => Some(bucket),
+                _ => None,
+            }
+        };
+        let (schema_ready, missing_tables, bucket_ready) = if let Some(bucket) = cached_bucket {
+            (true, Vec::new(), bucket)
+        } else {
+            let probe_client = client.clone();
+            let probe_res = tokio::task::spawn_blocking(move || probe_client.probe_and_prepare())
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+            match probe_res {
+                Ok((ready, missing, bucket)) => {
+                    if ready {
+                        *self.schema_verified_at.lock().unwrap() = Some((Instant::now(), bucket));
+                    }
+                    (ready, missing, bucket)
+                }
+                Err(err) => {
+                    let msg = redact_text(&format!("{err:#}"));
+                    let mut rt = self.runtime.lock().unwrap();
+                    rt.online = false;
+                    rt.last_error = Some(msg);
+                    return false;
+                }
             }
         };
 
@@ -626,7 +665,7 @@ impl SupabaseBridge {
             return false;
         }
 
-        // 2. Pull pending phone commands, execute locally, and report outcomes
+        // 2. Pull pending phone commands immediately and execute locally.
         let cmd_client = client.clone();
         let mid = cfg.machine_id.clone();
         let commands = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid))
@@ -701,6 +740,7 @@ impl SupabaseBridge {
                 rt.last_error = None;
             }
             Err(err) => {
+                *self.schema_verified_at.lock().unwrap() = None;
                 rt.online = false;
                 rt.last_error = Some(redact_text(&format!("{err:#}")));
             }

@@ -227,3 +227,24 @@ export function formatVoiceStateLine(
         : "Voice: speaking";
   return cloudFallback ? `${base} · cloud fallback` : base;
 }
+
+/** Split spoken replies into compact sentences so first TTS audio plays faster. */
+export function splitSpeechSentences(raw: string): string[] {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const out: string[] = [];
+  let buf = "";
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]!;
+    buf += ch;
+    const next = i + 1 < clean.length ? clean[i + 1]! : "";
+    const boundary = (ch === "." || ch === "!" || ch === "?") && (!next || /\s/.test(next)) && buf.trim().length >= 18;
+    if (boundary) {
+      out.push(buf.trim());
+      buf = "";
+    }
+  }
+  const tail = buf.trim();
+  if (tail) out.push(tail);
+  return out;
+}

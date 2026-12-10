@@ -656,6 +656,11 @@ pub(crate) fn has_cloud_voice_key() -> bool {
     lookup_api_key(&["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]).is_some()
 }
 
+fn voice_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build())
+}
+
 pub(crate) struct SynthesizedSpeech {
     pub engine: &'static str,
     pub cloud_fallback: bool,
@@ -762,8 +767,7 @@ with wave.open(os.environ['TM_TTS_WAV'], 'wb') as wf:
         && !cfg!(test)
         && let Some(api_key) = lookup_api_key(&["OPENAI_API_KEY"])
     {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
-        let resp = agent
+        let resp = voice_http_agent()
             .post("https://api.openai.com/v1/audio/speech")
             .set("Authorization", &format!("Bearer {api_key}"))
             .send_json(json!({
@@ -812,12 +816,22 @@ pub(crate) fn transcribe_audio_bytes_with_meta(
     filename: &str,
     allow_cloud: bool,
 ) -> anyhow::Result<TranscribedAudio> {
+    transcribe_audio_bytes_with_opts(bytes, mime, filename, allow_cloud, false)
+}
+
+pub(crate) fn transcribe_audio_bytes_with_opts(
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+    allow_cloud: bool,
+    pre_trimmed: bool,
+) -> anyhow::Result<TranscribedAudio> {
     if bytes.is_empty() {
         return Ok(TranscribedAudio::default());
     }
 
     if !cfg!(test)
-        && let Some(local) = crate::voice::transcribe_local_with_meta(bytes, filename)
+        && let Some(local) = crate::voice::transcribe_local_with_opts(bytes, filename, pre_trimmed)
     {
         return Ok(TranscribedAudio {
             text: Some(local.text),
@@ -855,8 +869,7 @@ pub(crate) fn transcribe_audio_bytes_with_meta(
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
-        if let Ok(resp) = agent
+        if let Ok(resp) = voice_http_agent()
             .post("https://api.openai.com/v1/audio/transcriptions")
             .set("Authorization", &format!("Bearer {api_key}"))
             .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
@@ -886,8 +899,7 @@ pub(crate) fn transcribe_audio_bytes_with_meta(
         let endpoint = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
         );
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
-        if let Ok(resp) = agent.post(&endpoint).send_json(json!({
+        if let Ok(resp) = voice_http_agent().post(&endpoint).send_json(json!({
             "contents": [{
                 "parts": [
                     { "text": "Transcribe only the spoken dialogue concisely. Return empty string if no speech." },

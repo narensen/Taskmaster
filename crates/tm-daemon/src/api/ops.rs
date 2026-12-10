@@ -2488,6 +2488,7 @@ pub(crate) struct VoiceTranscribeBody {
     pub(crate) filename: Option<String>,
     pub(crate) ground: Option<bool>,
     pub(crate) cloud_fallback: Option<bool>,
+    pub(crate) pre_trimmed: Option<bool>,
 }
 
 /// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via local resident speech worker
@@ -2515,14 +2516,20 @@ pub(crate) async fn computer_voice_transcribe(
         .cloud_fallback
         .unwrap_or_else(|| crate::computer_team::load_computer_settings().voice_cloud_fallback);
     let should_ground = body.ground.unwrap_or(true);
+    let pre_trimmed = body.pre_trimmed.unwrap_or(false);
     let project = app.project();
 
     let (meta, grounded) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let meta = crate::meet::transcribe_audio_bytes_with_meta(&bytes, &mime, &filename, allow_cloud)?;
+        let meta = crate::meet::transcribe_audio_bytes_with_opts(
+            &bytes,
+            &mime,
+            &filename,
+            allow_cloud,
+            pre_trimmed,
+        )?;
         let raw = meta.text.clone().unwrap_or_default();
         let grounded = if should_ground && !raw.trim().is_empty() {
-            let files = crate::voice::collect_project_files(&project);
-            crate::voice::ground_transcript(&raw, &files)
+            crate::voice::ground_transcript_for_project(&raw, &project)
         } else {
             crate::voice::GroundedTranscript {
                 text: raw.clone(),

@@ -1,6 +1,7 @@
 import { Audio } from "expo-av";
 import type { TaskmasterClient } from "../transport/client";
 import { getLocalVoiceNative, type LocalVoiceNativeStatus } from "../../modules/taskmaster-local-voice";
+import { splitSpeechSentences } from "./voiceRouting";
 
 export interface MobileSpeechCapabilities {
   onDeviceStt: boolean;
@@ -11,6 +12,7 @@ export interface MobileSpeechCapabilities {
 }
 
 let activePlaybackSound: Audio.Sound | null = null;
+let playbackGeneration = 0;
 
 export async function probeMobileSpeechCapabilities(): Promise<MobileSpeechCapabilities> {
   const nativeMod = getLocalVoiceNative();
@@ -45,6 +47,7 @@ export async function probeMobileSpeechCapabilities(): Promise<MobileSpeechCapab
 
 /** Immediately stop phone TTS playback within <150 ms (barge-in). */
 export async function stopMobileSpeech(): Promise<void> {
+  playbackGeneration += 1;
   const nativeMod = getLocalVoiceNative();
   if (nativeMod) {
     try {
@@ -66,37 +69,54 @@ export async function stopMobileSpeech(): Promise<void> {
 }
 
 /**
- * Speak text on phone: uses native Kokoro module when linked & ready, or falls back
- * through the daemon/relay `voice.speak` WAV endpoint (`cloudFallback: true` when remote fallback runs).
+ * Speak text on phone: splits long replies into sentences and pipelines the next sentence fetch
+ * so first audio plays faster via direct Wi-Fi or Supabase `voice.speak`, stopping cleanly on barge-in.
  */
 export async function speakOnMobile(
   client: TaskmasterClient,
   text: string,
   opts?: { voice?: string; botId?: string }
 ): Promise<{ cloudFallback: boolean }> {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (!clean) return { cloudFallback: false };
+  const sentences = splitSpeechSentences(text);
+  if (sentences.length === 0) return { cloudFallback: false };
   await stopMobileSpeech();
+  const gen = playbackGeneration;
 
-  const res = await client.synthesizeSpeech(clean, opts);
-  if (!res.wavBase64) {
-    return { cloudFallback: res.cloudFallback };
-  }
   await Audio.setAudioModeAsync({
     allowsRecordingIOS: false,
     playsInSilentModeIOS: true,
   });
-  const uri = `data:audio/wav;base64,${res.wavBase64}`;
-  const { sound } = await Audio.Sound.createAsync({ uri }, { shouldPlay: true });
-  activePlaybackSound = sound;
-  await new Promise<void>((resolve) => {
-    sound.setOnPlaybackStatusUpdate((status) => {
-      if ("didJustFinish" in status && status.didJustFinish) {
-        if (activePlaybackSound === sound) activePlaybackSound = null;
-        void sound.unloadAsync().catch(() => {});
-        resolve();
-      }
+
+  let usedCloud = false;
+  let pending = client.synthesizeSpeech(sentences[0]!, opts);
+  for (let i = 0; i < sentences.length; i++) {
+    if (gen !== playbackGeneration) break;
+    const res = await pending;
+    if (gen !== playbackGeneration) break;
+    const nextPending =
+      i + 1 < sentences.length ? client.synthesizeSpeech(sentences[i + 1]!, opts) : null;
+    if (res.cloudFallback) usedCloud = true;
+    if (!res.wavBase64) {
+      if (nextPending) pending = nextPending;
+      continue;
+    }
+    const uri = `data:audio/wav;base64,${res.wavBase64}`;
+    const { sound } = await Audio.Sound.createAsync({ uri }, { shouldPlay: true });
+    if (gen !== playbackGeneration) {
+      void sound.unloadAsync().catch(() => {});
+      break;
+    }
+    activePlaybackSound = sound;
+    await new Promise<void>((resolve) => {
+      sound.setOnPlaybackStatusUpdate((status) => {
+        if ("didJustFinish" in status && status.didJustFinish) {
+          if (activePlaybackSound === sound) activePlaybackSound = null;
+          void sound.unloadAsync().catch(() => {});
+          resolve();
+        }
+      });
     });
-  });
-  return { cloudFallback: res.cloudFallback };
+    if (nextPending) pending = nextPending;
+  }
+  return { cloudFallback: usedCloud };
 }

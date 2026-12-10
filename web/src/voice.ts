@@ -113,13 +113,34 @@ function encodePcm16WavBlob(chunks: Float32Array[], sourceRate: number): Blob {
   return new Blob([buf], { type: "audio/wav" });
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => resolve(String(reader.result ?? ""));
-    reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
-    reader.readAsDataURL(blob);
-  });
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const parts: string[] = [];
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + step)));
+  }
+  return btoa(parts.join(""));
+}
+
+function trimSpeechChunks(
+  chunks: Float32Array[],
+  firstSpeechIdx: number,
+  lastSpeechIdx: number,
+  sourceRate: number,
+): { chunks: Float32Array[]; trimmed: boolean } {
+  if (firstSpeechIdx < 0 || lastSpeechIdx < firstSpeechIdx || chunks.length === 0) {
+    return { chunks, trimmed: false };
+  }
+  const approxChunkSamples = Math.max(128, chunks[0]?.length || 128);
+  const preChunks = Math.max(2, Math.round((sourceRate * 0.095) / approxChunkSamples));
+  const postChunks = Math.max(2, Math.round((sourceRate * 0.085) / approxChunkSamples));
+  const start = Math.max(0, firstSpeechIdx - preChunks);
+  const end = Math.min(chunks.length, lastSpeechIdx + 1 + postChunks);
+  if (start === 0 && end === chunks.length) {
+    return { chunks, trimmed: false };
+  }
+  return { chunks: chunks.slice(start, end), trimmed: true };
 }
 
 function computeZeroCrossingRatio(samples: Float32Array): number {
@@ -152,12 +173,21 @@ export class VoiceController {
   private bargeInStream: MediaStream | null = null;
   private bargeInRaf: number | null = null;
   private bargeInHotFrames = 0;
+  private bargeInPreRoll: Float32Array[] = [];
+  private bargeInWorkletNode: AudioWorkletNode | null = null;
+  private bargeInWorkletSource: MediaStreamAudioSourceNode | null = null;
+  private bargeInMuteGain: GainNode | null = null;
 
   private micStream: MediaStream | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private workletSource: MediaStreamAudioSourceNode | null = null;
   private workletSilenceGain: GainNode | null = null;
   private pcmChunks: Float32Array[] = [];
+  private firstSpeechChunkIdx = -1;
+  private lastSpeechChunkIdx = -1;
+  private usedWorkletCapture = false;
+  private serverTtsUnavailableUntil = 0;
+  private serverSttUnavailableUntil = 0;
   private recorder: MediaRecorder | null = null;
   private chunks: BlobPart[] = [];
   private recognition: SpeechRecognitionLike | null = null;
@@ -229,19 +259,66 @@ export class VoiceController {
     this.emitLevel(0);
   }
 
+  private async ensureWorkletModule(ctx: AudioContext): Promise<boolean> {
+    if (typeof AudioWorkletNode === "undefined" || !ctx.audioWorklet) return false;
+    if (this.workletLoaded) return true;
+    const url = URL.createObjectURL(
+      new Blob([WORKLET_PROCESSOR_SRC], { type: "application/javascript" }),
+    );
+    try {
+      await ctx.audioWorklet.addModule(url);
+      this.workletLoaded = true;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  private teardownBargeInNodes() {
+    if (this.bargeInWorkletNode) {
+      try {
+        this.bargeInWorkletNode.port.onmessage = null;
+        this.bargeInWorkletNode.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.bargeInWorkletNode = null;
+    }
+    if (this.bargeInWorkletSource) {
+      try {
+        this.bargeInWorkletSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.bargeInWorkletSource = null;
+    }
+    if (this.bargeInMuteGain) {
+      try {
+        this.bargeInMuteGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.bargeInMuteGain = null;
+    }
+  }
+
   private stopBargeInMonitor() {
     if (this.bargeInRaf !== null) {
       window.cancelAnimationFrame(this.bargeInRaf);
       this.bargeInRaf = null;
     }
+    this.teardownBargeInNodes();
     this.bargeInHotFrames = 0;
+    this.bargeInPreRoll = [];
     if (this.bargeInStream) {
       this.bargeInStream.getTracks().forEach((t) => t.stop());
       this.bargeInStream = null;
     }
   }
 
-  /** Monitor mic during playback so speaking stops TTS within <150ms while filtering speaker bleed. */
+  /** Monitor mic during playback so speaking stops TTS within <150ms and hands off the live mic stream cleanly. */
   private async startBargeInMonitor(seq: number) {
     this.stopBargeInMonitor();
     if (!this.continuousVad || !navigator.mediaDevices?.getUserMedia) return;
@@ -263,6 +340,56 @@ export class VoiceController {
         return;
       }
       this.bargeInStream = stream;
+
+      const triggerBargeIn = () => {
+        const handedStream = this.bargeInStream;
+        const seedChunks = this.bargeInPreRoll.slice();
+        this.bargeInStream = null;
+        this.stopSpeaking();
+        void this.startListening({
+          autoVad: true,
+          reuseStream: handedStream ?? undefined,
+          seedPcmChunks: seedChunks,
+        });
+      };
+
+      if (await this.ensureWorkletModule(ctx)) {
+        if (seq !== this.playbackSeq || this.phase !== "speaking" || this.bargeInStream !== stream) {
+          return;
+        }
+        const src = ctx.createMediaStreamSource(stream);
+        const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
+        const mute = ctx.createGain();
+        mute.gain.value = 0;
+        node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+          if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+          const samples = ev.data;
+          if (!samples || samples.length === 0) return;
+          this.bargeInPreRoll.push(samples);
+          if (this.bargeInPreRoll.length > 24) this.bargeInPreRoll.shift();
+          let sum = 0;
+          for (let i = 0; i < samples.length; i++) sum += samples[i]! * samples[i]!;
+          const rms = Math.sqrt(sum / samples.length);
+          const zcr = computeZeroCrossingRatio(samples);
+          // Worklet 128-sample chunks fire every ~2.6ms; 6 hot speech-band frames ≈ 16ms sustained foreground voice.
+          if (rms > 0.045 && zcr < 0.42) {
+            this.bargeInHotFrames += 1;
+            if (this.bargeInHotFrames >= 6) {
+              triggerBargeIn();
+            }
+          } else {
+            this.bargeInHotFrames = 0;
+          }
+        };
+        src.connect(node);
+        node.connect(mute);
+        mute.connect(ctx.destination);
+        this.bargeInWorkletSource = src;
+        this.bargeInWorkletNode = node;
+        this.bargeInMuteGain = mute;
+        return;
+      }
+
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 256;
@@ -284,8 +411,7 @@ export class VoiceController {
         if (rms > 0.065) {
           this.bargeInHotFrames += 1;
           if (this.bargeInHotFrames >= 3) {
-            this.stopSpeaking();
-            void this.startListening({ autoVad: true });
+            triggerBargeIn();
             return;
           }
         } else {
@@ -375,14 +501,21 @@ export class VoiceController {
 
     try {
       const ctx = this.ensureAudioContext();
-      if (ctx && sentences.length > 0) {
-        let pending = fetchChunk(sentences[0]!);
+      if (ctx && sentences.length > 0 && Date.now() >= this.serverTtsUnavailableUntil) {
+        const inflight = new Map<number, ReturnType<typeof fetchChunk>>();
+        inflight.set(0, fetchChunk(sentences[0]!));
+        if (sentences.length > 1) {
+          inflight.set(1, fetchChunk(sentences[1]!));
+        }
         for (let i = 0; i < sentences.length; i++) {
           if (seq !== this.playbackSeq || this.phase !== "speaking") return;
+          const pending = inflight.get(i) ?? fetchChunk(sentences[i]!);
+          inflight.delete(i);
+          if (i + 2 < sentences.length && !inflight.has(i + 2)) {
+            inflight.set(i + 2, fetchChunk(sentences[i + 2]!));
+          }
           const res = await pending;
           if (seq !== this.playbackSeq || this.phase !== "speaking") return;
-          const nextPending =
-            i + 1 < sentences.length ? fetchChunk(sentences[i + 1]!) : null;
           lastTtsEngine = res.engine;
           if (res.cloudFallback) usedCloud = true;
 
@@ -408,7 +541,6 @@ export class VoiceController {
             this.activeSource = null;
             this.stopMeter();
           }
-          if (nextPending) pending = nextPending;
         }
         if (usedCloud) this.setCloudFallback(true);
         if (firstAudioMs > 0) {
@@ -434,6 +566,7 @@ export class VoiceController {
         return;
       }
     } catch {
+      this.serverTtsUnavailableUntil = Date.now() + 15_000;
       // Fall back cleanly to browser Web Speech when server TTS cannot run.
     }
 
@@ -474,7 +607,12 @@ export class VoiceController {
   }
 
   /** Start microphone capture via AudioWorklet PCM (or MediaRecorder fallback) + adaptive VAD. */
-  async startListening(opts?: { autoVad?: boolean; vadEndpointMs?: number }): Promise<void> {
+  async startListening(opts?: {
+    autoVad?: boolean;
+    vadEndpointMs?: number;
+    reuseStream?: MediaStream;
+    seedPcmChunks?: Float32Array[];
+  }): Promise<void> {
     this.stopSpeaking();
     await this.abortListening();
 
@@ -483,12 +621,15 @@ export class VoiceController {
     if (opts?.vadEndpointMs !== undefined) {
       this.setVadEndpointMs(opts.vadEndpointMs);
     }
-    this.heardSpeechInUtterance = false;
-    this.speechStartedAt = 0;
+    this.heardSpeechInUtterance = Boolean(opts?.seedPcmChunks && opts.seedPcmChunks.length > 0);
+    this.speechStartedAt = this.heardSpeechInUtterance ? performance.now() : 0;
     this.silenceSince = 0;
     this.browserFinalText = "";
     this.browserInterimText = "";
-    this.pcmChunks = [];
+    this.pcmChunks = opts?.seedPcmChunks ? [...opts.seedPcmChunks] : [];
+    this.firstSpeechChunkIdx = this.pcmChunks.length > 0 ? 0 : -1;
+    this.lastSpeechChunkIdx = this.pcmChunks.length > 0 ? this.pcmChunks.length - 1 : -1;
+    this.usedWorkletCapture = false;
 
     const win = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionLike;
@@ -496,9 +637,9 @@ export class VoiceController {
     };
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
 
-    let stream: MediaStream | null = null;
+    let stream: MediaStream | null = opts?.reuseStream ?? null;
     try {
-      if (navigator.mediaDevices?.getUserMedia) {
+      if (!stream && navigator.mediaDevices?.getUserMedia) {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
@@ -557,19 +698,8 @@ export class VoiceController {
     if (stream) {
       const ctx = this.ensureAudioContext();
       let attachedWorklet = false;
-      if (ctx && typeof AudioWorkletNode !== "undefined" && ctx.audioWorklet) {
+      if (ctx && (await this.ensureWorkletModule(ctx))) {
         try {
-          if (!this.workletLoaded) {
-            const url = URL.createObjectURL(
-              new Blob([WORKLET_PROCESSOR_SRC], { type: "application/javascript" }),
-            );
-            try {
-              await ctx.audioWorklet.addModule(url);
-              this.workletLoaded = true;
-            } finally {
-              URL.revokeObjectURL(url);
-            }
-          }
           if (this.phase === "listening" && this.micStream === stream) {
             const src = ctx.createMediaStreamSource(stream);
             const node = new AudioWorkletNode(ctx, "tm-pcm16-capture");
@@ -578,6 +708,7 @@ export class VoiceController {
             node.port.onmessage = (ev: MessageEvent<Float32Array>) => {
               const samples = ev.data;
               if (!samples || samples.length === 0) return;
+              const chunkIdx = this.pcmChunks.length;
               this.pcmChunks.push(samples);
               let sum = 0;
               for (let i = 0; i < samples.length; i++) sum += samples[i]! * samples[i]!;
@@ -587,6 +718,10 @@ export class VoiceController {
               this.emitLevel(rms);
               // Speech band has voice energy with speech-range ZCR (<0.42 filters steady high-freq fan noise).
               const speechLikely = rawRms > 0.015 && zcr < 0.42;
+              if (speechLikely) {
+                if (this.firstSpeechChunkIdx < 0) this.firstSpeechChunkIdx = chunkIdx;
+                this.lastSpeechChunkIdx = chunkIdx;
+              }
               if (this.continuousVad) {
                 const now = performance.now();
                 if (speechLikely) {
@@ -610,6 +745,7 @@ export class VoiceController {
             this.workletSource = src;
             this.workletNode = node;
             this.workletSilenceGain = mute;
+            this.usedWorkletCapture = true;
             attachedWorklet = true;
           }
         } catch {
@@ -713,11 +849,25 @@ export class VoiceController {
 
     this.teardownCaptureNodes();
     const pcmCaptured = this.pcmChunks;
+    const firstSpeechIdx = this.firstSpeechChunkIdx;
+    const lastSpeechIdx = this.lastSpeechChunkIdx;
+    const wasWorklet = this.usedWorkletCapture;
     this.pcmChunks = [];
+    this.firstSpeechChunkIdx = -1;
+    this.lastSpeechChunkIdx = -1;
+    this.usedWorkletCapture = false;
 
     let recordedBlob: Blob | null = null;
+    let preTrimmed = false;
     if (pcmCaptured.length > 0 && this.audioCtx) {
-      recordedBlob = encodePcm16WavBlob(pcmCaptured, this.audioCtx.sampleRate);
+      const trimmed = trimSpeechChunks(
+        pcmCaptured,
+        firstSpeechIdx,
+        lastSpeechIdx,
+        this.audioCtx.sampleRate,
+      );
+      preTrimmed = wasWorklet && trimmed.trimmed;
+      recordedBlob = encodePcm16WavBlob(trimmed.chunks, this.audioCtx.sampleRate);
     }
 
     const mr = this.recorder;
@@ -749,7 +899,8 @@ export class VoiceController {
 
     let text = "";
     let usedCloud = false;
-    if (recordedBlob && recordedBlob.size > 512) {
+    const skipServerStt = Boolean(browserFallback && Date.now() < this.serverSttUnavailableUntil);
+    if (!skipServerStt && recordedBlob && recordedBlob.size > 512) {
       try {
         const b64 = await blobToBase64(recordedBlob);
         const mime = recordedBlob.type || "audio/wav";
@@ -759,12 +910,16 @@ export class VoiceController {
           mime,
           filename: `voice.${ext}`,
           ground: true,
+          pre_trimmed: preTrimmed,
         });
         usedCloud = Boolean(res.cloud_fallback);
         if (usedCloud) this.setCloudFallback(true);
         else if (res.text?.trim()) this.setCloudFallback(false);
         if (res.text?.trim()) {
           text = res.text.trim();
+          this.serverSttUnavailableUntil = 0;
+        } else if (res.fallback === "browser") {
+          this.serverSttUnavailableUntil = Date.now() + 15_000;
         }
         const totalMs = Math.round(performance.now() - stopAt);
         if (text) {
@@ -808,6 +963,9 @@ export class VoiceController {
     this.stopMeter();
     this.teardownCaptureNodes();
     this.pcmChunks = [];
+    this.firstSpeechChunkIdx = -1;
+    this.lastSpeechChunkIdx = -1;
+    this.usedWorkletCapture = false;
     if (this.recognition) {
       try {
         this.recognition.abort();

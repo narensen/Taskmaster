@@ -30,10 +30,16 @@ _STT_NAME: Optional[str] = None
 _KOKORO_INSTANCE: Any = None
 _KOKORO_MODE: Optional[str] = None
 _VAD_MODEL: Any = None
+_MOD_CACHE: dict[str, bool] = {}
 
 
 def _has_mod(name: str) -> bool:
-    return importlib.util.find_spec(name) is not None
+    cached = _MOD_CACHE.get(name)
+    if cached is not None:
+        return cached
+    found = importlib.util.find_spec(name) is not None
+    _MOD_CACHE[name] = found
+    return found
 
 
 def _data_models_dir(subdir: str) -> Path:
@@ -163,9 +169,8 @@ def _handle_transcribe(req: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "faster-whisper not installed"}
 
     language = req.get("language") or "en"
-    t_vad = time.perf_counter()
-    use_vad = _has_mod("onnxruntime") or _has_mod("silero_vad")
-    vad_ms = round((time.perf_counter() - t_vad) * 1000.0, 2)
+    pre_trimmed = bool(req.get("pre_trimmed", False))
+    use_vad = (not pre_trimmed) and (_has_mod("onnxruntime") or _has_mod("silero_vad"))
 
     t_stt = time.perf_counter()
     segments, _info = model.transcribe(
@@ -182,7 +187,7 @@ def _handle_transcribe(req: dict[str, Any]) -> dict[str, Any]:
         "text": text,
         "engine": "faster-whisper",
         "model": model_name,
-        "vad_ms": vad_ms,
+        "vad_ms": 0.0,
         "stt_ms": stt_ms,
         "total_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
@@ -265,10 +270,24 @@ def _handle_vad(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _handle_warmup(req: dict[str, Any]) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    role = str(req.get("role") or "all").strip()
+    if role in ("all", "stt"):
+        _load_stt()
+    if role in ("all", "tts"):
+        _load_kokoro()
+    st = _detect_status()
+    st["warmup_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    return st
+
+
 def dispatch(req: dict[str, Any]) -> dict[str, Any]:
     cmd = str(req.get("cmd") or "").strip()
     if cmd in ("ping", "status"):
         return _detect_status()
+    if cmd == "warmup":
+        return _handle_warmup(req)
     if cmd == "transcribe":
         return _handle_transcribe(req)
     if cmd == "speak":

@@ -2354,6 +2354,7 @@ export const api = {
     filename?: string;
     ground?: boolean;
     cloud_fallback?: boolean;
+    pre_trimmed?: boolean;
   }) =>
     call<{
       ok: boolean;

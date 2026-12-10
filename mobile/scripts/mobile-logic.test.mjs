@@ -33,7 +33,7 @@ import {
   detectLidCloseFailover,
 } from "../src/store/machineLogic.ts";
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
-import { classifySpokenTurn, formatVoiceStateLine } from "../src/voice/voiceRouting.ts";
+import { classifySpokenTurn, formatVoiceStateLine, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
 import {
   classifySpokenTurn as webClassifySpokenTurn,
   splitSpeechSentences,
@@ -249,6 +249,10 @@ test("shared spoken-turn router keeps parity across web and mobile", () => {
   assert.deepEqual(
     splitSpeechSentences("First short clause is ready. Second sentence follows cleanly!"),
     ["First short clause is ready.", "Second sentence follows cleanly!"]
+  );
+  assert.deepEqual(
+    mobileSplitSpeechSentences("First short clause is ready. Second sentence follows cleanly!"),
+    splitSpeechSentences("First short clause is ready. Second sentence follows cleanly!")
   );
 });
 

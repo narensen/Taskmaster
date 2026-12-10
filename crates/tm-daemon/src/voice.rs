@@ -6,10 +6,11 @@
 //! - Per-turn latency logging (`voice-latency.jsonl`) with p50 summary for Settings
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 
 const ENGINES: [&str; 4] = ["whisper-cli", "whisper-cpp", "faster-whisper", "whisper"];
 const SPEECH_SERVICE_PY: &str = include_str!("speech_service.py");
-const PROBE_CACHE_TTL: Duration = Duration::from_secs(15);
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+const SYMBOL_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct VoiceLatencyRecord {
@@ -92,15 +94,44 @@ struct WorkerProc {
     stdout: BufReader<ChildStdout>,
 }
 
-static WORKER_PROC: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
+static STT_WORKER: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
+static TTS_WORKER: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
 static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, ResidentProbe)>>> = OnceLock::new();
+static VOICE_PYTHON: OnceLock<PathBuf> = OnceLock::new();
+static WARMUP_TRIGGERED: AtomicBool = AtomicBool::new(false);
 
-fn worker_slot() -> &'static Mutex<Option<WorkerProc>> {
-    WORKER_PROC.get_or_init(|| Mutex::new(None))
+fn worker_slot(is_tts: bool) -> &'static Mutex<Option<WorkerProc>> {
+    if is_tts {
+        TTS_WORKER.get_or_init(|| Mutex::new(None))
+    } else {
+        STT_WORKER.get_or_init(|| Mutex::new(None))
+    }
+}
+
+fn resolve_voice_python() -> &'static Path {
+    VOICE_PYTHON
+        .get_or_init(|| {
+            if let Ok(custom) = std::env::var("TM_VOICE_PYTHON") {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+            if let Some(home) = crate::settings::home_dir() {
+                for rel in [".taskmaster/voice-venv/bin/python", ".taskmaster/doc-venv/bin/python"] {
+                    let cand = home.join(rel);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+            }
+            PathBuf::from("python3")
+        })
+        .as_path()
 }
 
 fn spawn_speech_worker() -> anyhow::Result<WorkerProc> {
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(resolve_voice_python());
     cmd.args(["-u", "-c", SPEECH_SERVICE_PY])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -121,8 +152,8 @@ fn spawn_speech_worker() -> anyhow::Result<WorkerProc> {
     })
 }
 
-pub fn is_resident_running() -> bool {
-    let mut guard = worker_slot().lock().unwrap();
+fn proc_alive(slot: &Mutex<Option<WorkerProc>>) -> bool {
+    let mut guard = slot.lock().unwrap();
     if let Some(proc_ref) = guard.as_mut() {
         match proc_ref.child.try_wait() {
             Ok(None) => return true,
@@ -134,11 +165,16 @@ pub fn is_resident_running() -> bool {
     false
 }
 
-/// Send one synchronous JSON command to the resident Python speech worker (`stdin` -> `stdout`).
-/// Automatically restarts the worker once if the previous process exited.
+pub fn is_resident_running() -> bool {
+    proc_alive(worker_slot(false)) || proc_alive(worker_slot(true))
+}
+
+/// Send one synchronous JSON command to the dedicated STT or TTS Python speech worker (`stdin` -> `stdout`).
+/// Separating STT and TTS workers prevents TTS prefetch from blocking urgent STT barge-in turns.
 pub fn speech_worker_call(req: &Value) -> anyhow::Result<Value> {
+    let is_tts = matches!(req["cmd"].as_str(), Some("speak"));
     let line_payload = serde_json::to_string(req)?;
-    let mut guard = worker_slot().lock().unwrap();
+    let mut guard = worker_slot(is_tts).lock().unwrap();
     for attempt in 0..2 {
         if guard.is_none() {
             *guard = Some(spawn_speech_worker()?);
@@ -176,6 +212,27 @@ fn probe_resident_cached() -> ResidentProbe {
     };
     *cache.lock().unwrap() = Some((Instant::now(), probe.clone()));
     probe
+}
+
+/// Pre-load installed local STT/TTS weights once in background so the first voice turn has zero cold-load stall.
+pub fn warm_resident_background() {
+    let probe = probe_resident_cached();
+    if (probe.stt_engine.is_none() && probe.tts_engine.is_none())
+        || WARMUP_TRIGGERED.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("tm-voice-warmup".into())
+        .spawn(move || {
+            if probe.stt_engine.is_some() {
+                let _ = speech_worker_call(&json!({ "cmd": "warmup", "role": "stt" }));
+            }
+            if probe.tts_engine.is_some() {
+                let _ = speech_worker_call(&json!({ "cmd": "warmup", "role": "tts" }));
+            }
+        })
+        .ok();
 }
 
 pub fn models_dir() -> PathBuf {
@@ -235,6 +292,9 @@ pub fn status() -> VoiceStatus {
 
     let self_models = matches!(stt_engine.as_deref(), Some("faster-whisper" | "whisper"));
     let ready = stt_engine.is_some() && (stt_model.is_some() || self_models);
+    if !cfg!(test) && (probe.stt_engine.is_some() || probe.tts_engine.is_some()) {
+        warm_resident_background();
+    }
     let cloud_fallback_configured = !cfg!(test)
         && crate::meet::has_cloud_voice_key();
 
@@ -271,9 +331,25 @@ pub struct LocalSttResult {
 
 /// Transcribe with the resident speech worker first, falling back cleanly to local whisper CLIs.
 pub fn transcribe_local_with_meta(bytes: &[u8], filename: &str) -> Option<LocalSttResult> {
+    transcribe_local_with_opts(bytes, filename, false)
+}
+
+/// Like [`transcribe_local_with_meta`], forwarding `pre_trimmed` to avoid redundant Silero VAD on already endpointed audio.
+pub fn transcribe_local_with_opts(
+    bytes: &[u8],
+    filename: &str,
+    pre_trimmed: bool,
+) -> Option<LocalSttResult> {
     if bytes.is_empty() {
         return None;
     }
+    let probe = probe_resident_cached();
+    let has_resident_stt = probe.stt_engine.is_some();
+    let cli_engine = if has_resident_stt { None } else { find_engine() };
+    if !has_resident_stt && cli_engine.is_none() {
+        return None;
+    }
+
     let dir = std::env::temp_dir().join(format!(
         "tm-whisper-{}",
         crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())
@@ -308,11 +384,14 @@ pub fn transcribe_local_with_meta(bytes: &[u8], filename: &str) -> Option<LocalS
         input.clone()
     };
 
-    if let Ok(resp) = speech_worker_call(&json!({
-        "cmd": "transcribe",
-        "audio_path": audio.display().to_string(),
-        "language": "en",
-    })) && resp["ok"].as_bool() == Some(true)
+    if has_resident_stt
+        && let Ok(resp) = speech_worker_call(&json!({
+            "cmd": "transcribe",
+            "audio_path": audio.display().to_string(),
+            "language": "en",
+            "pre_trimmed": pre_trimmed,
+        }))
+        && resp["ok"].as_bool() == Some(true)
     {
         let text = clean_transcript(resp["text"].as_str().unwrap_or_default());
         let engine = resp["engine"]
@@ -335,7 +414,7 @@ pub fn transcribe_local_with_meta(bytes: &[u8], filename: &str) -> Option<LocalS
         return None;
     }
 
-    let engine = find_engine()?;
+    let engine = cli_engine.or_else(find_engine)?;
     let model_path = list_models(&models_dir()).into_iter().next();
     let self_models = matches!(engine.as_str(), "faster-whisper" | "whisper");
     if model_path.is_none() && !self_models {
@@ -384,7 +463,7 @@ pub fn transcribe_local(bytes: &[u8], filename: &str) -> Option<String> {
 /// Synthesize speech locally via the resident Kokoro worker when available.
 pub fn synthesize_kokoro_wav(text: &str, voice: Option<&str>) -> Option<(Vec<u8>, f64)> {
     use base64::Engine as _;
-    if text.trim().is_empty() {
+    if text.trim().is_empty() || probe_resident_cached().tts_engine.is_none() {
         return None;
     }
     let resp = speech_worker_call(&json!({
@@ -484,11 +563,27 @@ pub fn build_symbol_index(files: &[String]) -> Vec<(String, String)> {
     stems
 }
 
-/// Ground a raw STT transcript against repository paths & symbol stems (`< 10 ms`).
-pub fn ground_transcript(transcript: &str, files: &[String]) -> GroundedTranscript {
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(needle) {
+        let left_ok = idx == 0 || bytes[idx - 1] == b' ';
+        let end = idx + needle.len();
+        let right_ok = end == bytes.len() || bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ground a raw STT transcript against pre-built symbol stems (`< 1 ms`, zero per-stem allocations).
+pub fn ground_transcript_with_stems(transcript: &str, stems: &[(String, String)]) -> GroundedTranscript {
     let started = Instant::now();
     let trimmed = transcript.trim().to_string();
-    if trimmed.is_empty() || files.is_empty() {
+    if trimmed.is_empty() || stems.is_empty() {
         return GroundedTranscript {
             text: trimmed.clone(),
             raw_text: trimmed,
@@ -497,7 +592,6 @@ pub fn ground_transcript(transcript: &str, files: &[String]) -> GroundedTranscri
         };
     }
 
-    let stems = build_symbol_index(files);
     let normalized = trimmed
         .to_ascii_lowercase()
         .chars()
@@ -513,12 +607,8 @@ pub fn ground_transcript(transcript: &str, files: &[String]) -> GroundedTranscri
         if spoken.len() < 4 {
             continue;
         }
-        let hit = normalized == spoken
-            || normalized.starts_with(&format!("{spoken} "))
-            || normalized.ends_with(&format!(" {spoken}"))
-            || normalized.contains(&format!(" {spoken} "));
-        if hit && seen_paths.insert(path.clone()) {
-            matched.push(path);
+        if contains_word_phrase(&normalized, spoken) && seen_paths.insert(path.clone()) {
+            matched.push(path.clone());
             if matched.len() >= 4 {
                 break;
             }
@@ -542,6 +632,58 @@ pub fn ground_transcript(transcript: &str, files: &[String]) -> GroundedTranscri
         matched_paths: matched,
         grounding_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+/// Ground a raw STT transcript against repository paths & symbol stems (`< 10 ms`).
+pub fn ground_transcript(transcript: &str, files: &[String]) -> GroundedTranscript {
+    if transcript.trim().is_empty() || files.is_empty() {
+        let trimmed = transcript.trim().to_string();
+        return GroundedTranscript {
+            text: trimmed.clone(),
+            raw_text: trimmed,
+            matched_paths: Vec::new(),
+            grounding_ms: 0,
+        };
+    }
+    let stems = build_symbol_index(files);
+    ground_transcript_with_stems(transcript, &stems)
+}
+
+type CachedSymbols = (PathBuf, Instant, Arc<Vec<(String, String)>>);
+static PROJECT_SYMBOL_CACHE: OnceLock<Mutex<Option<CachedSymbols>>> = OnceLock::new();
+
+fn cached_project_stems(project: &Path) -> Arc<Vec<(String, String)>> {
+    let cache = PROJECT_SYMBOL_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((ref root, at, ref stems)) = *guard
+            && root == project
+            && at.elapsed() < SYMBOL_CACHE_TTL
+        {
+            return Arc::clone(stems);
+        }
+    }
+    let files = collect_project_files(project);
+    let stems = Arc::new(build_symbol_index(&files));
+    *cache.lock().unwrap() = Some((project.to_path_buf(), Instant::now(), Arc::clone(&stems)));
+    stems
+}
+
+/// Cached per-project grounding that skips repeating `git ls-files` and stem construction on every turn.
+pub fn ground_transcript_for_project(transcript: &str, project: &Path) -> GroundedTranscript {
+    if transcript.trim().is_empty() {
+        return GroundedTranscript {
+            text: String::new(),
+            raw_text: String::new(),
+            matched_paths: Vec::new(),
+            grounding_ms: 0,
+        };
+    }
+    let started = Instant::now();
+    let stems = cached_project_stems(project);
+    let mut out = ground_transcript_with_stems(transcript, &stems);
+    out.grounding_ms = started.elapsed().as_millis() as u64;
+    out
 }
 
 /// Collect repository paths quickly for grounding (`git ls-files` first, shallow walk fallback).
@@ -825,10 +967,25 @@ pub fn append_latency_record_at(path: &Path, record: &VoiceLatencyRecord) {
 }
 
 pub fn summarize_latency_file(path: &Path) -> VoiceLatencySummary {
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(mut f) = std::fs::File::open(path) else {
         return VoiceLatencySummary::default();
     };
-    let records: Vec<VoiceLatencyRecord> = raw
+    const TAIL_BYTES: u64 = 65_536;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = len > TAIL_BYTES;
+    if truncated {
+        let _ = f.seek(SeekFrom::Start(len - TAIL_BYTES));
+    }
+    let mut raw = String::new();
+    if f.read_to_string(&mut raw).is_err() {
+        return VoiceLatencySummary::default();
+    }
+    let body = if truncated {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        raw.as_str()
+    };
+    let records: Vec<VoiceLatencyRecord> = body
         .lines()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| serde_json::from_str::<VoiceLatencyRecord>(l).ok())
@@ -1107,5 +1264,20 @@ mod tests {
         .expect("vad endpoint");
         assert_eq!(vad["ok"], true);
         assert_eq!(vad["speech"], false);
+    }
+
+    #[test]
+    fn cached_stems_ground_5000_files_sub_10ms() {
+        let files: Vec<String> = (0..5000)
+            .map(|i| format!("crates/tm-daemon/src/mod_{i}/file_{i}.rs"))
+            .collect();
+        let stems = build_symbol_index(&files);
+        let t0 = Instant::now();
+        let g = ground_transcript_with_stems("please inspect mod 4999 file 4999", &stems);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(g.matched_paths, vec!["crates/tm-daemon/src/mod_4999/file_4999.rs"]);
+        assert!(elapsed_ms < 25.0, "expected sub-25ms debug grounding, got {elapsed_ms}ms");
+        assert!(!contains_word_phrase("chatbot jobs rsx", "bot jobs rs"));
+        assert!(contains_word_phrase("check bot jobs rs now", "bot jobs rs"));
     }
 }

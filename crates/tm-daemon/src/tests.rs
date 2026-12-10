@@ -772,6 +772,118 @@ async fn a_failing_contract_test_goes_to_the_unit_it_imports_not_to_the_master()
     assert_eq!(read(&tmp.0.join("tests/contract/a.test.ts")), test_source);
 }
 
+/// A builder that relocates `.git` into scratch and commits there on its first turn, then
+/// passes checks on repair without crashing `sync_worktree` or `git worktree add`.
+struct RelocatedThenRepair {
+    inner: Fake,
+    proj: PathBuf,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl Harness for RelocatedThenRepair {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+
+    async fn run_kept(
+        &self,
+        task: WorkerTask,
+        gate: Arc<dyn PermissionGate>,
+        events: mpsc::Sender<HarnessEvent>,
+    ) -> (anyhow::Result<RunSummary>, Option<Box<dyn tm_harness::Session>>) {
+        if !task.brief.contains("Build page `a`") {
+            return (self.inner.run(task, gate, events).await, None);
+        }
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+        let file = task.cwd.join("app/a/page.ts");
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if n == 0 {
+            let _ = std::fs::write(&file, "export const count = 0;\n");
+            // Relocate `.git` to a private scratch copy and commit there (trust-trial failure mode).
+            let dot_git = std::fs::read_to_string(task.cwd.join(".git")).unwrap();
+            let own = PathBuf::from(dot_git.lines().next().unwrap().strip_prefix("gitdir:").unwrap().trim());
+            let scratch = self.proj.join(".scratch-git");
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir_all(&scratch).unwrap();
+            assert!(std::process::Command::new("cp").arg("-a").arg(self.proj.join(".git")).arg(scratch.join("git-common")).status().unwrap().success());
+            assert!(std::process::Command::new("cp").arg("-a").arg(&own).arg(scratch.join("git-wt")).status().unwrap().success());
+            std::fs::write(scratch.join("git-wt/commondir"), "../git-common\n").unwrap();
+            std::fs::write(task.cwd.join(".git"), format!("gitdir: {}\n", scratch.join("git-wt").display())).unwrap();
+            git(&task.cwd, &["add", "app/a/page.ts"]);
+            git(&task.cwd, &["commit", "-q", "-m", "relocated worker commit"]);
+        } else {
+            let _ = std::fs::write(&file, "export const total = (n: number[]) => n.length;\n");
+        }
+        let res = Ok(RunSummary {
+            ok: true,
+            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+            cost_usd: Some(0.01),
+            denied: 0,
+            freed: None,
+            requests: None,
+        });
+        struct KeptRepair(PathBuf);
+        #[async_trait]
+        impl tm_harness::Session for KeptRepair {
+            async fn follow_up(&mut self, _text: String, _events: mpsc::Sender<HarnessEvent>, _timeout: Duration) -> anyhow::Result<RunSummary> {
+                std::fs::create_dir_all(self.0.join("app/a"))?;
+                std::fs::write(self.0.join("app/a/page.ts"), "export const total = (n: number[]) => n.length;\n")?;
+                Ok(RunSummary { ok: true, usage: Usage { input: 20, output: 10, cache_read: 0, cache_write: 0 }, cost_usd: Some(0.002), denied: 0, freed: None, requests: None })
+            }
+            async fn close(self: Box<Self>) -> tm_harness::Freed {
+                tm_harness::Freed::default()
+            }
+        }
+        (res, Some(Box::new(KeptRepair(task.cwd))))
+    }
+
+    async fn run(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+        self.run_kept(task, gate, events).await.0
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relocated_git_worker_recovers_and_repairs_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = seeded("reloc-repair");
+    std::fs::write(tmp.0.join("tsconfig.json"), "{}\n").unwrap();
+    std::fs::write(tmp.0.join(".gitignore"), "node_modules/\n.scratch-git/\n").unwrap();
+    git(&tmp.0, &["add", "-A"]);
+    git(&tmp.0, &["commit", "-q", "-m", "typescript"]);
+    let bin = tmp.0.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tsc = bin.join("tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\ngrep -q 'export const total' app/a/page.ts 2>/dev/null || echo \"tests/contract/a.test.ts(1,10): error TS2305: Module '../../app/a/page' has no exported member 'total'.\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let test_source = "import { total } from \"../../app/a/page\";\nexport const checks = total([1, 2]) === 2;\n";
+    let mut plan = plan(&[("a", &[])]);
+    plan.contracts.push(ContractFile { path: "tests/contract/a.test.ts".into(), content: test_source.into(), phase: 0 });
+    let world = World::new(Mode::Write);
+    let harness: Arc<dyn Harness> = Arc::new(RelocatedThenRepair {
+        inner: Fake(world.clone()),
+        proj: tmp.0.clone(),
+        attempts: AtomicUsize::new(0),
+    });
+    let harnesses = Harnesses { worker: harness.clone(), mid: harness.clone(), master: harness.clone(), reviewer: harness.clone(), verifier: harness };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), drive(config(&tmp.0, plan, true, 1), harnesses))
+        .await
+        .expect("the run finished")
+        .unwrap();
+    assert_eq!(outcome, Outcome::Finished { ok: true });
+    assert!(read(&tmp.0.join("app/a/page.ts")).contains("export const total"));
+    let agents = read(&run_directory(&tmp.0, "current").join("agents.jsonl"));
+    assert!(agents.contains("\"kind\":\"git_relocated\""), "{agents}");
+}
+
 /// The project's test script fails the first time it runs and passes after that.
 #[tokio::test]
 async fn a_test_that_fails_once_and_then_passes_is_flaky_and_gets_no_repair() {

@@ -133,6 +133,31 @@ struct ParkedPage {
     was_race: bool,
 }
 
+/// Typed error returned when creating or recovering a worker git worktree fails even after
+/// pruning stale registrations and trying a fallback worktree label.
+#[derive(Debug, Clone)]
+pub struct WorktreeSetupError {
+    pub label: String,
+    pub path: PathBuf,
+    pub detail: String,
+    pub next_step: String,
+}
+
+impl std::fmt::Display for WorktreeSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not prepare worktree `{}` at {}: {}. Next step: {}",
+            self.label,
+            self.path.display(),
+            self.detail,
+            self.next_step
+        )
+    }
+}
+
+impl std::error::Error for WorktreeSetupError {}
+
 /// What [`Driver::join_one`] woke up for.
 enum Joined {
     Job(Result<(PageId, usize, WorkerJob), tokio::task::JoinError>),
@@ -3066,7 +3091,8 @@ impl Driver {
                 let warm = if errors.is_some() { self.take_warm(&key, tier) } else { None };
                 if let Some(warm) = warm {
                     let follow_prompt = self.follow_up_brief(&page, index, units.len(), errors.as_deref().unwrap_or(""));
-                    let step = git::sync_worktree(&warm.worktree, &self.tree)
+                    let step = self
+                        .prepare_session_worktree(&page, &key, &warm.worktree)
                         .and_then(|()| self.worker_request(&page, index, units.len(), tier, errors.as_deref(), warm.worktree.clone()));
                     match step {
                         Ok(request) => {
@@ -3084,7 +3110,8 @@ impl Driver {
                 let hib = if errors.is_some() { self.take_hibernated(&key, tier) } else { None };
                 if let Some(hib) = hib {
                     let follow_prompt = self.follow_up_brief(&page, index, units.len(), errors.as_deref().unwrap_or(""));
-                    let step = git::sync_worktree(&hib.worktree, &self.tree)
+                    let step = self
+                        .prepare_session_worktree(&page, &key, &hib.worktree)
                         .and_then(|()| self.worker_request(&page, index, units.len(), tier, errors.as_deref(), hib.worktree.clone()));
                     match step {
                         Ok(request) => {
@@ -3126,6 +3153,7 @@ impl Driver {
                     let model = self.model_for(tier);
                     let effort = self.worker_effort(&page, h.id(), None);
                     if let Some(warm) = self.take_reusable_warm(tier, h.id(), &model, &effort) {
+                        self.restore_relocated_git(&page, &warm.worktree);
                         let reused_step = git::reset_worktree(&warm.worktree, &self.tree).and_then(|()| {
                             let yaml_cfg = self.project_config.as_ref().map(|l| &l.config);
                             crate::project_config::apply_shared_and_copy(&self.project, &warm.worktree, yaml_cfg);
@@ -9205,20 +9233,24 @@ impl Driver {
         }
     }
 
+    /// Check git identity before syncing a kept/hibernated session worktree for repair.
+    /// If the worktree's `HEAD` still is not an object in `self.tree`, skip syncing so the
+    /// caller drops it and starts a fresh agent in a clean worktree instead of crashing.
+    fn prepare_session_worktree(&self, page: &str, key: &str, worktree: &Path) -> anyhow::Result<()> {
+        self.restore_relocated_git(page, worktree);
+        let wt_head = git::head(worktree)?;
+        if !git::has_object(&self.tree, &wt_head) {
+            bail!("worktree HEAD `{wt_head}` for `{key}` is not an object in the project");
+        }
+        git::sync_worktree(worktree, &self.tree)
+    }
+
     fn fresh_worktree(&mut self, label: &str) -> anyhow::Result<PathBuf> {
         if !git::has_head(&self.tree) {
             bail!("the project has no commits yet");
         }
-        let path = git::worktree_dir(&self.project, &self.config.run_id, label);
-        if path.exists() {
-            let _ = git::remove_worktree(&self.project, &path);
-            let _ = fs::remove_dir_all(&path);
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let head = git::head(&self.tree)?;
-        git::add_worktree(&self.project, &path, &head)?;
+        let path = open_worktree_with_fallback(&self.project, &self.config.run_id, label, &head)?;
         self.trees.push(path.clone());
         let yaml_cfg = self.project_config.as_ref().map(|l| &l.config);
         crate::project_config::apply_shared_and_copy(&self.project, &path, yaml_cfg);
@@ -11704,6 +11736,44 @@ async fn ask_once(request: &AgentRequest) -> anyhow::Result<Answer> {
     })
 }
 
+/// Open a detached worktree at `label`, falling back to a unique suffixed label if the
+/// primary path cannot be prepared (for example a locked or stuck worktree directory).
+fn open_worktree_with_fallback(project: &Path, run_id: &str, label: &str, head: &str) -> anyhow::Result<PathBuf> {
+    let try_open = |lbl: &str| -> anyhow::Result<PathBuf> {
+        let p = git::worktree_dir(project, run_id, lbl);
+        if p.exists() {
+            let _ = git::remove_worktree(project, &p);
+            if p.exists() {
+                fs::remove_dir_all(&p)?;
+            }
+        }
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        git::add_worktree(project, &p, head)?;
+        Ok(p)
+    };
+    match try_open(label) {
+        Ok(p) => Ok(p),
+        Err(first_err) => {
+            let suffix = random_hex(3).unwrap_or_else(|_| format!("r{}", now_unix_secs()));
+            let alt_label = format!("{label}-{suffix}");
+            eprintln!("taskmaster: worktree `{label}` failed ({first_err:#}); trying fallback worktree `{alt_label}`");
+            try_open(&alt_label).map_err(|second_err| {
+                anyhow::Error::new(WorktreeSetupError {
+                    label: label.to_string(),
+                    path: git::worktree_dir(project, run_id, label),
+                    detail: format!("{first_err:#}; fallback `{alt_label}` also failed: {second_err:#}"),
+                    next_step: format!(
+                        "run `git worktree prune` in {} and retry",
+                        project.display()
+                    ),
+                })
+            })
+        }
+    }
+}
+
 fn resolve_env_path(raw: &str, project: &Path, tree: &Path) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -12022,6 +12092,47 @@ mod engine_coherence_tests {
         let new_change = git::Change { status: 'A', path: ".env.prod".into() };
         assert!(!is_unchanged_setup_artifact(&root, &new_change, &snap));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_worktree_falls_back_to_new_label_and_errors_typed_when_unrecoverable() {
+        let root = std::env::temp_dir().join(format!("tm-engine-wt-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&proj).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "Test"]).current_dir(&proj).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@e.com"]).current_dir(&proj).status().unwrap();
+        std::fs::write(proj.join("README.md"), "hi\n").unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(&proj).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&proj).status().unwrap();
+        let sha = git::head(&proj).unwrap();
+
+        let run_id = format!("wt-fb-{}", std::process::id());
+        let label = "page-voice-route";
+        let primary = git::worktree_dir(&proj, &run_id, label);
+        let _ = std::fs::remove_dir_all(&primary);
+        git::add_worktree(&proj, &primary, &sha).unwrap();
+        // Lock the primary worktree so `remove_worktree` refuses to remove it and `add_worktree`
+        // on the same label fails; fallback to a fresh label must still succeed.
+        git::git(&proj, &["worktree", "lock", primary.to_str().unwrap()]).unwrap();
+        let opened = open_worktree_with_fallback(&proj, &run_id, label, &sha).unwrap();
+        assert_ne!(opened, primary);
+        assert!(opened.join("README.md").is_file());
+
+        // Bad revision makes even fallback fail with typed WorktreeSetupError + next_step.
+        let err = open_worktree_with_fallback(&proj, &run_id, "page-broken", "0000000000000000000000000000000000000000")
+            .unwrap_err();
+        let typed = err.downcast_ref::<WorktreeSetupError>().expect("expected typed WorktreeSetupError");
+        assert_eq!(typed.label, "page-broken");
+        assert!(typed.next_step.contains("git worktree prune"));
+
+        let _ = git::git(&proj, &["worktree", "unlock", primary.to_str().unwrap()]);
+        let _ = git::remove_worktree(&proj, &primary);
+        let _ = git::remove_worktree(&proj, &opened);
+        let _ = std::fs::remove_dir_all(&primary);
+        let _ = std::fs::remove_dir_all(&opened);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -89,6 +89,15 @@ pub fn has_head(repo: &Path) -> bool {
     git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
 }
 
+/// True when `rev` resolves to a git object inside `repo` (read-only).
+pub fn has_object(repo: &Path, rev: &str) -> bool {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
+    git_readonly(repo, &["cat-file", "-e", &format!("{trimmed}^{{object}}")]).is_ok()
+}
+
 /// The checked-out branch name, if the project is a git repo and HEAD is not detached.
 pub fn current_branch(repo: &Path) -> Option<String> {
     let name = git(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?.trim().to_string();
@@ -609,7 +618,19 @@ pub fn add_worktree(repo: &Path, path: &Path, head: &str) -> anyhow::Result<()> 
     if head.starts_with('-') {
         bail!("invalid revision");
     }
-    git(repo, &["worktree", "add", "--detach", "--quiet", path, head]).map(|_| ())
+    // A directory that is gone (a cleared `/tmp`, a thrown-away worktree) leaves its
+    // registration behind, and `worktree add` refuses the same path. Prune drops only
+    // registrations whose directory is missing and leaves locked ones, so it is safe
+    // beside another run of the same project.
+    let _ = git(repo, &["worktree", "prune"]);
+    let add = || git(repo, &["worktree", "add", "--detach", "--quiet", path, head]).map(|_| ());
+    match add() {
+        Err(err) if err.to_string().contains("already registered") => {
+            let _ = git(repo, &["worktree", "prune"]);
+            add()
+        }
+        done => done,
+    }
 }
 
 pub fn branch_exists(repo: &Path, branch: &str) -> bool {
@@ -1632,6 +1653,29 @@ mod tests {
         git(wt, &["add", "feature.txt"]).unwrap();
         git(wt, &["commit", "-q", "-m", "worker commit"]).unwrap();
         scratch.join("git-wt")
+    }
+
+    #[test]
+    fn a_worktree_registered_but_missing_can_be_added_again() {
+        let (repo, wt) = relocation_repo("missing");
+        std::fs::remove_dir_all(&wt).unwrap();
+        // The registration is still there; the directory is not.
+        add_worktree(&repo, &wt, &head(&repo).unwrap()).unwrap();
+        assert!(wt.join("base.txt").exists());
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn has_object_detects_missing_and_present_commits() {
+        let (repo, wt) = relocation_repo("has-obj");
+        let base_sha = head(&repo).unwrap();
+        assert!(has_object(&repo, &base_sha));
+        relocate_and_commit(&repo, &wt);
+        let foreign_sha = head(&wt).unwrap();
+        assert_ne!(foreign_sha, base_sha);
+        assert!(!has_object(&repo, &foreign_sha));
+        assert!(!has_object(&repo, "-bad"));
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
     #[test]

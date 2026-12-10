@@ -96,7 +96,7 @@ All of this was found in code on 1ddd933. Line numbers are approximate.
 | 5 | Proactive next step, routine created only after yes; routines run while away | `ComputerRoutine` with cron, once, webhook, watch; agent can create routines; `notify` inbox and push | The agent today can create a routine directly with `computer_schedule`. It needs a propose-then-confirm card instead (**new**). An event trigger for "news" or feed polling (**new** kind; `watch` is file mtime only). Routine output goes to drafts and the inbox, never to a send. A per-bot routine list on the bot's page. Seen-store with cursors and dedup, per-run budgets, cheap filter before the model, alert vs digest vs silent thresholds, run history, backoff (**new**, section 4.12). |
 | 6 | Calibrated, honest answers; quick questions inline | Persona and instruction injection; `bot_jobs::is_progress_question` for progress only | A shared calibration block in the prompt (caveats on unguaranteed outcomes, flag items to verify, say when corrected) (**new**). A checks list in `eval_suite.rs` for those behaviours. Inline answer path (see 2). |
 | 7 | Durable shared memory for all bots; private task tracking | `user_memory.rs` global store, save, recall, forget, capability-gated prompt block; `UserMemoryPanel.tsx` | A visible "Noted" line with undo. Task records with title, status and a resume body per bot (**new**, see section 4.4). Memory in the onboarding flow (store the answers). |
-| 8 | Persona, avatar, teammates, connectors per bot | All present in `bots.rs`, `BotAvatar.tsx`, `handoff_to_bot`, `custom_mcps` | Create-by-conversation (see 1); other bots are optional. Connector status per bot (connected, needs sign-in) shown in the bot's settings. Show messages between bots in a collapsed `team` card in the chat (decided). |
+| 8 | Persona, avatar, teammates, connectors per bot | All present in `bots.rs`, `BotAvatar.tsx`, `handoff_to_bot`, `custom_mcps` | Create-by-conversation (see 1); other bots are optional. Connector status per bot (connected, needs sign-in) shown in the bot's settings. Show messages between bots in a collapsed `team` card in the chat (decided). Built-in connector catalog beyond the existing presets (no X, Gmail, Google, Notion, Render or finance preset today), custom MCP add form with the vault rule on the manual path, tool classification table, health and reconnect states (**new**, section 4.13). |
 | 9 | Voice across all of the above | Plan in `voice-assistant-plan.md`; `bots.rs` `voice`, `auto_speak` | Everything in that plan, plus: spoken acknowledgement, answering cards by voice, voice routing for ask, steer, stop (the plan's routing table), a safe voice path for sends (section 7). Mobile has no bot-chat client. |
 
 ## 4. Architecture
@@ -311,6 +311,78 @@ WatchRun  { id, routine_id, trigger, started_at, ended_at, sources[], calls, sca
 - Sync: an alert relay appears on the phone through `tm_bot_messages`; silent runs add no chat rows.
 - Done when walkthrough 1.6 runs unattended for a day on real sources and the run history matches what the user received.
 
+### 4.13 Connectors: built-in catalog and custom MCP servers
+
+Added Dec 10 2026, after Naren asked to connect all the important MCP connectors the reference assistant has, and to allow custom MCP connections too. Decision 1 in section 9 already says outbound drafts are generic over every MCP connector the bot has. This section plans where those connectors come from and how they are connected. It does not change any decision.
+
+**What exists today.**
+
+- **Server store.** `mcp_user.rs` `UserMcpServer` (~32) holds `name`, `transport` (`"stdio"` default or `"http"` for Streamable HTTP), `command`, `args`, `url`, `headers` (non-secret), `oauth` (OAuth 2.1 PKCE metadata), `oauth_connected`, `env`, `secret_env_keys`, `roles`, `enabled`, `require_approval`, `lazy`, `pooled`, `pinned_schema_hash`, `description`. Definitions live in `.taskmaster/mcp_servers.json`; secret env values go to the OS keychain through `SecretVault` (`secrets.rs` ~52, `OsKeychain` ~61), never into the JSON.
+- **Secret headers.** When a server is imported from another coding CLI (`import_agent_mcp_from` ~648), a header whose name looks secret (auth, token, key, secret) is moved into the vault (~671). Header values can also reference env vars, which are expanded at call time (`expand_env_refs` ~338, used in `mcp_http.rs` ~707). `looks_secret_header` (`mcp_http.rs` ~784) registers secret header values for redaction.
+- **OAuth.** `mcp_http.rs` discovers OAuth metadata (`discover_oauth_metadata` ~193), starts the flow (`start_oauth_auto` ~327), completes it (`complete_oauth` ~430) and disconnects (`disconnect_oauth` ~485). Routes: `/api/mcp/{name}/oauth/start`, `/api/mcp/{name}/oauth/disconnect`, `/api/mcp/oauth/callback` (`api.rs` 855-856, 988).
+- **Catalog.** `mcp_registry.rs` `curated_presets` (~72) has 14 presets: Context7, Playwright, Chrome DevTools, GitHub, Linear, Sentry, Figma, Cloudflare, Vercel, Neon, Supabase, Stripe, sequential-thinking, ast-grep. There are also starter packs (~329) and a public registry search (`search_registry` ~469). Routes: `/api/mcp/presets`, `/api/mcp/preset`, `/api/mcp/registry`, `/api/mcp/discover`, `/api/mcp/import` (`api.rs` 838-842).
+- **Health and tools.** `/api/mcp/{name}/probe` (`api.rs` 846) lists tools and compares the tool-schema hash with the pinned one (`ProbeOutcome` ~626, `pinned_schema_hash`) to catch a server that changed its tools after approval. Tools can carry MCP annotations such as `readOnlyHint` and `destructiveHint` (`ToolAnnotations` ~569).
+- **Transports.** Streamable HTTP is supported, and responses sent as `text/event-stream` are parsed (`mcp_http.rs` ~731). There is no separate legacy HTTP+SSE transport (the older two-endpoint kind).
+- **Per bot.** `Bot.custom_mcps` (`bots.rs` ~360) is a list of server names; `"*"` means every enabled server. The built-in Taskmaster bot defaults to `["*"]` (~547). A bot chat resolves its servers at `computer_team.rs` ~1872-1882: an empty list means no user MCP servers, `"*"` means all, otherwise only the named ones. So today a new optional bot with an empty list gets no connectors.
+
+**Built-in catalog (**new** presets unless marked as existing).** Each entry is a `CuratedMcpPreset` with its transport, auth type and a tool classification (below). "Outbound" means the tool sends, posts, publishes, shares, deletes, pays or changes something outside the machine under the user's name; those calls become draft cards under 4.7 and section 7.1.
+
+| Connector | What bots use it for | Auth | Reads | Outbound (draft-gated) | Order |
+|---|---|---|---|---|---|
+| X, public reads | Search posts, news and trends for research and watches (4.12 MCP adapter) | None or app token in vault | search, post, user, trends, counts | none | C1 |
+| X, signed-in account | Read the user's own timeline, mentions and DMs; post, reply, DM | OAuth to that X account; several accounts possible, each labelled | own timeline, mentions, DMs, profile | post, reply, quote, DM, like, follow, list changes | C1 |
+| Gmail | Summarise mail, find a thread, draft replies | OAuth (Google) | search, read thread, labels | send, reply, forward, trash, label changes | C1 |
+| Google Docs and Drive | Read and summarise docs, write reports, find files | OAuth (Google), one consent shared with Gmail and Calendar where scopes allow | list, read, export | create, edit, share, delete | C2 |
+| Notion | Read and update pages and databases, capture notes | OAuth | search, read page, query database | create, update, delete | C2 |
+| GitHub (existing preset, ~129) | Issues, PRs, CI status, repo reads; watches on repo events | OAuth or token in vault | repos, issues, PRs, checks | create or edit issue, comment, PR, merge | C2 |
+| Supabase (existing preset, ~255) | Inspect the Taskmaster Supabase project and others; the phone link itself uses `supabase.rs` | OAuth or token in vault | list projects, tables, read-only queries, logs | migrations, writes, project settings | C3 |
+| Neon (existing preset, ~237) | Database reads and branch management | OAuth | projects, branches, read-only SQL | migrations, writes, branch delete | C3 |
+| Vercel (existing preset, ~219) | Deploy status, logs, previews | OAuth | projects, deployments, logs | deploy, promote, env changes, domain changes | C3 |
+| Render | Service status, logs, deploys | OAuth or API key in vault | services, deploys, logs | deploy, env changes, scaling | C3 |
+| Bank and finance reader | Balances and spending summaries, subscription checks | Through the connector's own link flow; read-only | accounts, balances, transactions | none planned; any payment tool is outbound and tap-only (7.2) | C4 |
+| Google Calendar (**proposal**) | Daily agenda, find free time, propose meetings | OAuth (Google) | list events, free/busy | create, update, delete, invite | C4 |
+| Slack (**proposal**) | Summarise channels, find threads, draft replies | OAuth | read channels, threads, search | post message, reply, react | C4 |
+| Linear (**existing preset**, ~147, **proposal** for bots) | Issues and project status, draft issue updates | OAuth | issues, projects, cycles | create, update, comment | C4 |
+
+Notes on the catalog:
+- **X reads and X account are separate entries.** The watch engine (4.12) uses public reads or URL polling. Posting always goes through the signed-in account and the draft gate.
+- **Money.** The finance reader is read-only. Anything that moves money stays tap-only whatever the voice-send setting (7.2).
+- **Accounts.** A connector can have more than one account (for example two X accounts). Each connection stores its account label and the identity it is signed in as, and the draft card shows which account a send would go out from. The reference assistant once had to check which account each X connection belonged to before posting; the label avoids that.
+- **Proposals.** Google Calendar, Slack and Linear as bot connectors are proposals, not decisions. Linear already exists as a preset.
+
+**Custom MCP connections (**new** UI on existing code).**
+- **Add by URL or command.** A "Custom MCP" form in the User MCP servers section of Settings (`Settings.tsx`, `UserMcpSection`): name, then either a Streamable HTTP URL or a local command with arguments (stdio). This reuses `POST /api/mcp` (`upsert_mcp`). Legacy HTTP+SSE servers are not supported today; supporting them is an open question below.
+- **Secrets.** Tokens, bearer headers and secret env values are written to the existing vault (`SecretVault`, OS keychain) and stored in config only as key names (`secret_env_keys`) or `${ENV}` references. The manual add path must apply the same move-to-vault rule that import already applies to secret-looking headers (~671); today that rule is in the import path. The API never returns a secret value.
+- **Per-bot enable.** Uses the existing `Bot.custom_mcps` list. The User MCP servers section of Settings (`Settings.tsx`) and the bot editor (`BotEditorModal.tsx`) show a per-bot toggle per connection. Default for a new optional bot: none enabled until the user turns some on (**new** default; today an empty list already means none, and `"*"` stays available as "all").
+- **Tool listing and health.** After adding, the daemon probes the server (`probe_server` ~995) and lists its tools with their classification. Status is one of: `connected`, `needs sign-in` (OAuth expired or never done), `unreachable`, `tools changed` (schema hash differs from the pinned one), `disabled`. Shown as plain text, no pills.
+- **Reconnect.** `needs sign-in` shows a Reconnect action that runs the existing OAuth start route on the laptop. The phone can ask the laptop to start it through `tm_commands`, but the sign-in itself happens in the laptop's browser. A watch or routine that hits a repeated auth failure pauses and sends one notice (4.12 item 10).
+- **Unknown tools are outbound.** A tool from a custom server is treated as outbound and draft-gated until the user marks it read-only. A `readOnlyHint` annotation from the server is shown as a hint but does not decide the classification on its own, because a custom server controls its own annotations. A changed tool schema (rug-pull check) resets that tool's classification to outbound until the user reviews it again.
+
+**Tool classification (**new** field per server and tool).**
+
+```
+ToolClass { server, tool, class: read|outbound|unknown, set_by: preset|user|default, schema_hash }
+```
+
+- Built-in catalog entries ship with a classification per tool.
+- Custom servers start with every tool `unknown`, which the gate treats as outbound.
+- The user can mark a tool read-only, per tool, in the User MCP servers section of Settings (`Settings.tsx`, `UserMcpSection`). The outbound classifier in 4.7 reads this table before its name-based rules.
+
+**Where connections live.**
+- **Laptop daemon.** Server definitions, OAuth tokens and secrets, tool lists and classifications are all on the laptop, in `.taskmaster/mcp_servers.json` and the OS keychain.
+- **Phone.** Sees only status: connector name, account label, state, and which bots have it enabled. That status can sync through the existing `tm_cloud_state` table (`supabase.rs` ~55, namespace per kind) or a small **new** `tm_connectors` table. Secrets, tokens and headers never sync to Supabase. Connecting or reconnecting a connector is done on the laptop; the phone can request it but cannot complete a sign-in.
+
+**Offer during onboarding.** When a bot's first task needs a connector that is not connected, the bot says so in one line and shows a `connect` card (**new** card kind next to the four in 4.1) with Connect and Not now. It does not paste sign-in links.
+
+**Tests and done criteria.**
+- Catalog: every catalog entry installs through the preset route and probes; the table's read and outbound split matches the shipped classification.
+- Secrets: a custom server added with a bearer header or secret env stores no secret value in `mcp_servers.json`; the API response for the server list contains no secret; a synced phone status row contains no secret.
+- Per bot: a bot with an empty `custom_mcps` gets no user MCP servers; a named list gets only those; `"*"` gets all enabled.
+- Classification: an unknown custom tool becomes a draft, never a direct call; marking it read-only lets it run; a schema change resets it to outbound.
+- Health: expired OAuth shows `needs sign-in`; a stopped stdio server shows `unreachable`; Reconnect restores `connected`.
+- Outbound: red-team as in Phase 4, with a custom server whose tool is named like a read but sends.
+- Done when every catalog connector in the table (proposals included only if accepted) can be connected on the laptop, enabled per bot, used for a read, and gated for an outbound call, and a custom server can be added by URL and by command.
+
 ## 5. Phased roadmap
 
 Sizes follow the voice plan: S under 150 lines, M 150 to 500, L more. Phases are shippable alone. The Pixel benchmark starts first and runs in parallel because it decides how big the phone work is.
@@ -330,9 +402,10 @@ Sizes follow the voice plan: S under 150 lines, M 150 to 500, L more. Phases are
 | V3 | Voice behaviours (voice plan Phase 3 plus this plan): barge-in, shared routing, spoken acknowledgement, card answers by voice, spoken completions, voice send flow | M | V1 or V2, 2, 4 | Voice-send test set (section 7); barge-in under 150 ms; Walkthroughs 1.1 to 1.4 by voice |
 | 8 | Calibration and quality: shared honesty block, checks in `eval_suite.rs`, `feed` trigger, polish, settings | M | most of the above | Eval pass rate on the calibration checks; feed trigger test with a local test URL |
 | 9 | Watch engine (section 4.12): source adapters (MCP when connected, URL/RSS polling otherwise), seen-store with cursors, story grouping, budgets, cheap filter, alert/digest/silent thresholds, run history, backoff and pause, relay rows in `tm_bot_messages` | L | 4, 6; `feed` trigger from 8; 7 for the phone | Tests in 4.12 (dedup, cursor resume, quiet run, thresholds, adapter fallback, no send, backoff); walkthrough 1.6 unattended for a day |
+| 10 | Connectors (section 4.13): built-in catalog presets (X public reads, X account, Gmail, Google Docs/Drive, Notion, Render, finance reader; Calendar, Slack as proposals), custom MCP form with secrets to the vault, per-bot enable, tool classification table, health and reconnect states, connector status sync to the phone | L | 4 | Tests in 4.13 (no secret in config, API or sync; per-bot filtering; unknown custom tool draft-gated; schema change resets; health states) |
 | V4 | Voice polish (voice plan Phase 4) | S | V3 | Latency summary in Settings; plain-text voice state line |
 
-Suggested order if one person builds it: V0, 1, 2, 3, V1, 4, 5, 6, V2, 7, V3, 8, V4. Phase 9 comes after 8, or right after 6 and 4 if watches matter more than polish. Phases 3 and V1 can run side by side, as can V0 and everything else. Phase 4 is the one not to skip or reorder, since 6 and V3 lean on it.
+Suggested order if one person builds it: V0, 1, 2, 3, V1, 4, 5, 6, V2, 7, V3, 8, V4. Phase 9 comes after 8, or right after 6 and 4 if watches matter more than polish. Phase 10 (connectors) needs Phase 4 (drafts) and should come before Phase 9, because the watch engine's MCP adapter uses the catalog. Phases 3 and V1 can run side by side, as can V0 and everything else. Phase 4 is the one not to skip or reorder, since 6 and V3 lean on it.
 
 Small items from the decisions: the default bot check and the collapsed `team` card for bot-to-bot messages are part of Phase 2 (cards). The Supabase link for mobile (new table, relay command kinds, row-level security) is part of V2 and 7.
 
@@ -420,3 +493,10 @@ For the watch engine (section 4.12), none of these change the decisions above:
 2. Default alert and digest thresholds, and whether a digest is on by default or only alerts.
 3. Which feed URLs a news watch should use by default when no connector is connected.
 4. Retention for the seen-store (proposed 14 days) and how many failures before a watch pauses (proposed 5).
+
+For connectors (section 4.13):
+
+5. Are Google Calendar, Slack and Linear wanted as bot connectors, or left for later?
+6. Should legacy HTTP+SSE MCP servers (the older two-endpoint kind) be supported, or only Streamable HTTP and stdio?
+7. Should a new optional bot start with no connectors (proposed) or with all of them, like the default Taskmaster bot?
+8. For X, should public reads use a connector the user connects, or only URL polling when none is connected (as 4.12 plans)?

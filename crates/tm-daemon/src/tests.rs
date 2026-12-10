@@ -884,6 +884,88 @@ async fn a_relocated_git_worker_recovers_and_repairs_cleanly() {
     assert!(agents.contains("\"kind\":\"git_relocated\""), "{agents}");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relocated_git_discarded_attempt_reports_evidence_and_recovery_hint() {
+    struct RelocateOutsideOnce {
+        inner: Fake,
+        proj: PathBuf,
+        attempts: AtomicUsize,
+    }
+    #[async_trait]
+    impl Harness for RelocateOutsideOnce {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        async fn run(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+            if !task.brief.contains("Build page `a`") {
+                return self.inner.run(task, gate, events).await;
+            }
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Write outside `app/a/**` and commit into a relocated `.git` so the attempt
+                // is discarded as having no owned changes, testing Fix 5's evidence + recovery hint.
+                let stray = task.cwd.join("other/stray.txt");
+                std::fs::create_dir_all(stray.parent().unwrap())?;
+                std::fs::write(&stray, "stray\n")?;
+                let dot_git = std::fs::read_to_string(task.cwd.join(".git")).unwrap();
+                let own = PathBuf::from(dot_git.lines().next().unwrap().strip_prefix("gitdir:").unwrap().trim());
+                let scratch = self.proj.join(".scratch-discarded");
+                let _ = std::fs::remove_dir_all(&scratch);
+                std::fs::create_dir_all(&scratch).unwrap();
+                assert!(std::process::Command::new("cp").arg("-a").arg(self.proj.join(".git")).arg(scratch.join("git-common")).status().unwrap().success());
+                assert!(std::process::Command::new("cp").arg("-a").arg(&own).arg(scratch.join("git-wt")).status().unwrap().success());
+                std::fs::write(scratch.join("git-wt/commondir"), "../git-common\n").unwrap();
+                std::fs::write(task.cwd.join(".git"), format!("gitdir: {}\n", scratch.join("git-wt").display())).unwrap();
+                git(&task.cwd, &["add", "other/stray.txt"]);
+                git(&task.cwd, &["commit", "-q", "-m", "relocated stray commit"]);
+            } else {
+                let file = task.cwd.join("app/a/page.ts");
+                std::fs::create_dir_all(file.parent().unwrap())?;
+                std::fs::write(file, "export const a = 1;\n")?;
+            }
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage { input: 50, output: 10, cache_read: 0, cache_write: 0 },
+                cost_usd: Some(0.01),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    let tmp = seeded("reloc-recovery");
+    std::fs::write(tmp.0.join(".gitignore"), ".scratch-discarded/\n").unwrap();
+    git(&tmp.0, &["add", "-A"]);
+    git(&tmp.0, &["commit", "-q", "-m", "ignore scratch"]);
+    let harness: Arc<dyn Harness> = Arc::new(RelocateOutsideOnce {
+        inner: Fake(World::new(Mode::Write)),
+        proj: tmp.0.clone(),
+        attempts: AtomicUsize::new(0),
+    });
+    let harnesses = Harnesses { worker: harness.clone(), mid: harness.clone(), master: harness.clone(), reviewer: harness.clone(), verifier: harness };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), drive(config(&tmp.0, plan(&[("a", &[])]), true, 1), harnesses))
+        .await
+        .expect("the run finished")
+        .unwrap();
+    assert_eq!(outcome, Outcome::Finished { ok: true });
+
+    let run_dir = run_directory(&tmp.0, "current");
+    let events = read(&run_dir.join("events.jsonl"));
+    assert!(events.contains("0 files differ from base"), "{events}");
+    assert!(events.contains("in git dir"), "{events}");
+    assert!(events.contains("Worker relocated `.git` to"), "{events}");
+
+    let agents = read(&run_dir.join("agents.jsonl"));
+    assert!(agents.contains("\"kind\":\"recovery_hint\""), "{agents}");
+    assert!(agents.contains("git --git-dir="), "{agents}");
+    assert!(agents.contains("attempts/a.jsonl"), "{agents}");
+
+    let attempts = read(&run_dir.join("attempts/a.jsonl"));
+    assert!(attempts.contains("\"outcome\":\"discarded\""), "{attempts}");
+    assert!(attempts.contains("other/stray.txt"), "{attempts}");
+}
+
 /// The project's test script fails the first time it runs and passes after that.
 #[tokio::test]
 async fn a_test_that_fails_once_and_then_passes_is_flaky_and_gets_no_repair() {

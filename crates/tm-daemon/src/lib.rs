@@ -514,6 +514,8 @@ pub struct Config {
     pub flags_invalidator: Option<RunFlagsInvalidator>,
     /// Quota / rate-limit retry, backoff, and fallback provider settings.
     pub quota: crate::settings::QuotaSettings,
+    /// Suppress human-readable stdout summaries (used by `taskmaster run --json`).
+    pub quiet: bool,
 }
 
 /// Parameters accepted when an agent launches a new top-level run via `thread_launch`.
@@ -623,6 +625,7 @@ impl Config {
             run_launcher: None,
             flags_invalidator: None,
             quota: crate::settings::QuotaSettings::default(),
+            quiet: false,
         }
     }
 }

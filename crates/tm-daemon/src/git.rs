@@ -85,6 +85,58 @@ pub fn head(repo: &Path) -> anyhow::Result<String> {
     Ok(git(repo, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
+/// Active `.git` directory of `repo` (`git rev-parse --git-dir`), resolved against `repo`.
+pub fn git_dir_path(repo: &Path) -> PathBuf {
+    if let Ok(raw) = git_readonly(repo, &["rev-parse", "--git-dir"]) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() { p } else { repo.join(p) };
+        }
+    }
+    repo.join(".git")
+}
+
+/// Human-readable file list and `(+ins -del)` diffstat for `changes` in `worktree` without
+/// mutating the index (counts tracked `diff --numstat` plus untracked added files).
+pub fn summarize_changes(worktree: &Path, changes: &[Change]) -> String {
+    if changes.is_empty() {
+        return "0 files changed".to_string();
+    }
+    let mut numstat: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
+    if let Ok(raw) = git_readonly(worktree, &["diff", "--no-renames", "--numstat", "-z", "HEAD"]) {
+        for rec in raw.split('\0').filter(|s| !s.is_empty()) {
+            let mut cols = rec.splitn(3, '\t');
+            if let (Some(a), Some(d), Some(path)) = (cols.next(), cols.next(), cols.next()) {
+                let ins = a.parse::<usize>().unwrap_or(0);
+                let del = d.parse::<usize>().unwrap_or(0);
+                numstat.insert(path.to_string(), (ins, del));
+            }
+        }
+    }
+    let mut total_ins = 0usize;
+    let mut total_del = 0usize;
+    let mut names: Vec<&str> = Vec::new();
+    for c in changes {
+        if let Some((ins, del)) = numstat.get(&c.path) {
+            total_ins += ins;
+            total_del += del;
+        } else if c.status != 'D'
+            && let Ok(text) = std::fs::read_to_string(worktree.join(&c.path))
+        {
+            total_ins += text.lines().count();
+        }
+        names.push(&c.path);
+    }
+    const MAX_SHOWN: usize = 5;
+    let shown = if names.len() <= MAX_SHOWN {
+        names.join(", ")
+    } else {
+        format!("{}, +{} more", names[..MAX_SHOWN].join(", "), names.len() - MAX_SHOWN)
+    };
+    format!("{} file(s) changed (+{total_ins} -{total_del}): {shown}", changes.len())
+}
+
 pub fn has_head(repo: &Path) -> bool {
     git(repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok()
 }
@@ -1675,6 +1727,20 @@ mod tests {
         assert_ne!(foreign_sha, base_sha);
         assert!(!has_object(&repo, &foreign_sha));
         assert!(!has_object(&repo, "-bad"));
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn summarize_changes_reports_files_and_diffstat_without_mutating_index() {
+        let (repo, wt) = relocation_repo("diffstat");
+        assert_eq!(summarize_changes(&wt, &[]), "0 files changed");
+        std::fs::write(wt.join("base.txt"), "base\nmore\n").unwrap();
+        std::fs::write(wt.join("added.txt"), "one\ntwo\nthree\n").unwrap();
+        let changes = worktree_changes(&wt).unwrap();
+        let summary = summarize_changes(&wt, &changes);
+        assert!(summary.contains("2 file(s) changed (+4 -0)"), "{summary}");
+        assert!(summary.contains("base.txt") && summary.contains("added.txt"), "{summary}");
+        assert!(git_dir_path(&wt).ends_with("worktrees/wt"));
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 

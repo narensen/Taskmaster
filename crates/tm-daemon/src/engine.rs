@@ -585,6 +585,9 @@ struct Driver {
     /// Untracked files created by `taskmaster.yaml` setup/copy before the worker ran, so
     /// ownership checks do not reject setup artifacts like `.ready`.
     setup_artifacts: HashMap<PathBuf, HashMap<String, Option<String>>>,
+    /// Worktrees whose `.git` was relocated by a worker and restored by Taskmaster, kept so
+    /// failure messages and discarded-attempt logs can name the foreign git dir and commits.
+    relocated_git: HashMap<PathBuf, git::Relocated>,
     /// Guards [`Driver::finalize`] so end-of-run cleanup/delivery/reporting runs once per turn.
     finalized: bool,
     /// Pages whose most recent repair produced no diff and was counted as passed.
@@ -1092,6 +1095,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         race_pages: HashMap::new(),
         project_config,
         setup_artifacts: HashMap::new(),
+        relocated_git: HashMap::new(),
         finalized: false,
         noop_repairs: BTreeSet::new(),
         last_gate_findings: BTreeMap::new(),
@@ -1154,7 +1158,9 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
             if let Err(err) = driver.finalize(false).await {
                 eprintln!("taskmaster: finalize error: {err:#}");
             }
-            if let Ok(line) = driver.spend_line() {
+            if !driver.config.quiet
+                && let Ok(line) = driver.spend_line()
+            {
                 println!("taskmaster: {line}");
             }
         }
@@ -1575,8 +1581,10 @@ impl Driver {
                 let ok = self.run.phase == RunPhase::Done;
                 self.finalize(ok).await?;
                 self.records.save_inflight(&self.id, &[])?;
-                println!("taskmaster: run {} {}", self.config.run_id, if ok { "finished" } else { "failed" });
-                println!("taskmaster: {}", self.spend_line()?);
+                if !self.config.quiet {
+                    println!("taskmaster: run {} {}", self.config.run_id, if ok { "finished" } else { "failed" });
+                    println!("taskmaster: {}", self.spend_line()?);
+                }
                 Ok(Step::Stop(Outcome::Finished { ok }))
             }
             _ => bail!("run is {:?} with nothing left to do", self.run.phase),
@@ -2970,7 +2978,9 @@ impl Driver {
             self.pending.push_front(Command::RequestApproval);
             self.persist()?;
             let summary = self.plan_summary();
-            println!("{summary}");
+            if !self.config.quiet {
+                println!("{summary}");
+            }
             return Ok(Step::Stop(Outcome::NeedsApproval { summary }));
         }
         if self.config.plan.is_some() {
@@ -5043,15 +5053,18 @@ impl Driver {
     /// Keep what this attempt did, so the next one on this page knows. A change that was
     /// thrown away is kept as a diff, since it is not in the tree.
     fn note_attempt(&self, page: &str, tier: Tier, fixing: Option<&str>, product: &Product, outcome: &WorkerOutcome) {
-        let files: Vec<String> = git::worktree_changes(&product.worktree)
-            .map(|changes| {
-                changes
-                    .into_iter()
+        let ignored = self.setup_artifacts.get(&product.worktree);
+        let changes: Vec<git::Change> = git::worktree_changes(&product.worktree)
+            .map(|list| {
+                list.into_iter()
                     .filter(|c| !self.is_synced_or_unchanged(&product.worktree, c))
-                    .map(|c| c.path)
+                    .filter(|c| ignored.is_none_or(|map| !is_unchanged_setup_artifact(&product.worktree, c, map)))
+                    .filter(|c| !tm_verify::is_flow_path(&c.path))
                     .collect()
             })
             .unwrap_or_default();
+        let diffstat = git::summarize_changes(&product.worktree, &changes);
+        let files: Vec<String> = changes.into_iter().map(|c| c.path).collect();
         let (label, failure, diff) = match outcome {
             WorkerOutcome::Passed => ("merged", None, None),
             WorkerOutcome::CheckFailed { errors } => {
@@ -5073,11 +5086,87 @@ impl Driver {
             failure,
             files,
             said: clip(product.answer.text.trim(), 1500),
-            diff,
+            diff: diff.clone(),
         };
-        if let Err(err) = self.records.note_attempt(&self.id, page, &attempt) {
-            eprintln!("taskmaster: the attempt at {page} was not recorded: {err:#}");
+        let attempt_path = crate::run_directory(&self.project, &self.id)
+            .join("attempts")
+            .join(format!("{page}.jsonl"));
+        match self.records.note_attempt(&self.id, page, &attempt) {
+            Ok(()) => {
+                eprintln!(
+                    "taskmaster: {page} ({label}): {diffstat}; attempt saved to {}",
+                    attempt_path.display()
+                );
+            }
+            Err(err) => {
+                eprintln!("taskmaster: the attempt at {page} was not recorded: {err:#}");
+            }
         }
+        if label == "discarded" {
+            if let Some(rel) = self.relocated_git.get(&product.worktree) {
+                let hint = if rel.foreign.exists() {
+                    format!(
+                        "discarded attempt for `{page}` had a relocated `.git` at `{}` ({} commit(s)); recover commits with `git --git-dir={} log -n 5 --stat` or saved diff in `{}`",
+                        rel.foreign.display(),
+                        rel.commits,
+                        rel.foreign.display(),
+                        attempt_path.display()
+                    )
+                } else {
+                    format!(
+                        "discarded attempt for `{page}` had a relocated `.git` at `{}` ({} commit(s)); recover saved diff from `{}`",
+                        rel.foreign.display(),
+                        rel.commits,
+                        attempt_path.display()
+                    )
+                };
+                eprintln!("taskmaster: {hint}");
+                self.live.push(
+                    &self.id,
+                    &serde_json::json!({ "id": self.agent_id(page, None), "page": page }),
+                    "recovery_hint",
+                    serde_json::json!({
+                        "text": hint,
+                        "attempt": attempt_path.display().to_string(),
+                        "foreign": rel.foreign.display().to_string(),
+                        "commits": rel.commits,
+                    }),
+                );
+            } else if diff.is_some() {
+                eprintln!(
+                    "taskmaster: {page} attempt was discarded with changes; inspect saved `.diff` in {}",
+                    attempt_path.display()
+                );
+            }
+        }
+    }
+
+    fn no_change_evidence(&self, products: &[(usize, Product)]) -> String {
+        let mut parts = Vec::new();
+        for (_, product) in products {
+            let wt = &product.worktree;
+            let base = git::head(wt).unwrap_or_else(|_| "unknown".into());
+            let short = &base[..base.len().min(12)];
+            let git_dir = git::git_dir_path(wt);
+            let mut line = format!(
+                "0 files differ from base `{short}` in git dir `{}`.",
+                git_dir.display()
+            );
+            if let Some(rel) = self.relocated_git.get(wt) {
+                let cmd = if rel.foreign.exists() {
+                    format!(" Inspect commits with `git --git-dir={} log -n 5 --stat`.", rel.foreign.display())
+                } else {
+                    String::new()
+                };
+                line.push_str(&format!(
+                    " Worker relocated `.git` to `{}` ({} commit(s) there); restored original git dir before diffing.{cmd}",
+                    rel.foreign.display(),
+                    rel.commits
+                ));
+            }
+            parts.push(line);
+        }
+        parts.join(" ")
     }
 
     async fn judge_inner(
@@ -5226,10 +5315,11 @@ impl Driver {
             )));
         }
         if all.is_empty() {
+            let evidence = self.no_change_evidence(products);
             if !dropped_stray.is_empty() {
                 let glob = self.page(page)?.owned_glob.clone();
                 return Ok(failed(format!(
-                    "these files are outside `{glob}` and were not merged (no owned files were changed): {}",
+                    "these files are outside `{glob}` and were not merged (no owned files were changed): {}\nEvidence: {evidence}",
                     dropped_stray.join(", ")
                 )));
             }
@@ -5242,7 +5332,7 @@ impl Driver {
             let run_code_tool = tm_harness::run_code_tool_name(self.harness_for(tier).id(), "dictionary");
             if let Some(redirect) = tm_harness::code_mode_redirect_message(&refused, &run_code_tool) {
                 return Ok(failed(format!(
-                    "The last attempt changed none of your owned files after a native tool was refused in Code Mode.\n{redirect}"
+                    "The last attempt changed none of your owned files after a native tool was refused in Code Mode.\n{redirect}\nEvidence: {evidence}"
                 )));
             }
             if ok && self.config.incremental && self.owned_files_exist(page) {
@@ -5254,7 +5344,7 @@ impl Driver {
                     if let Some(err) = last_run_code_error_needs_followup(&live_entries, &aid) {
                         return Ok(failed(format!(
                             "The last attempt changed none of your owned files after `{run_code_tool}` errored ({err}). \
-                             Fix the script, implement the required changes, and verify tests pass."
+                             Fix the script, implement the required changes, and verify tests pass.\nEvidence: {evidence}"
                         )));
                     }
                 }
@@ -5268,7 +5358,7 @@ impl Driver {
                     eprintln!("taskmaster: {page} changed nothing and its checks failed; sending it back for repair");
                     return Ok(failed(format!(
                         "The last attempt changed none of your owned files, and checks failed:\n{test_err}\n\
-                         Implement the required changes in your owned files and verify tests pass."
+                         Implement the required changes in your owned files and verify tests pass.\nEvidence: {evidence}"
                     )));
                 }
                 // On a repair turn for a concrete non-gate failure, changing nothing cannot fix
@@ -5290,6 +5380,7 @@ impl Driver {
                     if !said.is_empty() {
                         why.push_str(&format!("\nWhat it said last:\n{said}"));
                     }
+                    why.push_str(&format!("\nEvidence: {evidence}"));
                     eprintln!("taskmaster: {page}: the repair changed no files; the failure stands");
                     return Ok(failed(why));
                 }
@@ -5307,7 +5398,7 @@ impl Driver {
                     eprintln!("taskmaster: {page} is a brownfield edit whose task requires changes, but its agent changed nothing; sending it back");
                     return Ok(failed(format!(
                         "The last attempt changed none of your owned files (`{}`), even though your task requires implementing changes: {}. \
-                         Edit your owned files directly and verify tests pass before releasing.",
+                         Edit your owned files directly and verify tests pass before releasing.\nEvidence: {evidence}",
                         unit_plan.owned_glob,
                         clip(unit_plan.brief.trim(), 240)
                     )));
@@ -5317,7 +5408,7 @@ impl Driver {
                     eprintln!("taskmaster: {page} changed nothing while owned file(s) are missing: {}", missing.join(", "));
                     return Ok(failed(format!(
                         "The last attempt changed none of your files, and required owned file(s) do not exist yet: {}. \
-                         Create and verify them before releasing.",
+                         Create and verify them before releasing.\nEvidence: {evidence}",
                         missing.join(", ")
                     )));
                 }
@@ -5333,7 +5424,7 @@ impl Driver {
             if !needs.is_empty() {
                 let reason = format!(
                     "{page} needs what this run cannot give it, so it was not retried: the agent changed nothing after these calls were refused: {}. \
-                     Turn on the sandboxed shell (sandbox.shell) or use a harness that runs in the sandbox.",
+                     Turn on the sandboxed shell (sandbox.shell) or use a harness that runs in the sandbox.\nEvidence: {evidence}",
                     needs.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ")
                 );
                 return Ok(WorkerOutcome::Blocked { reason });
@@ -5350,6 +5441,7 @@ impl Driver {
             if !said.is_empty() {
                 why.push_str(&format!("\nWhat it said last:\n{said}"));
             }
+            why.push_str(&format!("\nEvidence: {evidence}"));
             return Ok(failed(why));
         }
         // W2: Red/green proof for Agent-mode turns and bug-fix prompts when a new test file is added.
@@ -5393,7 +5485,8 @@ impl Driver {
             summary,
         };
         let Some(hash) = self.commit_entries(vec![entry], files.clone(), &message)? else {
-            return Ok(failed("worker produced no changes under its owned files"));
+            let evidence = self.no_change_evidence(products);
+            return Ok(failed(format!("worker produced no changes under its owned files\nEvidence: {evidence}")));
         };
         if let Err(err) = tm_flow::update_files(&self.tree, &files) {
             eprintln!("taskmaster: flow update failed: {err:#}");
@@ -9206,10 +9299,11 @@ impl Driver {
     /// A worker that could not write to the project's `.git` may have committed into a copy
     /// and repointed its worktree at it. Put the worktree back, so collecting its changes
     /// diffs against the unit base and keeps the work, and say so in the run's feed.
-    fn restore_relocated_git(&self, page: &str, worktree: &Path) {
+    fn restore_relocated_git(&mut self, page: &str, worktree: &Path) {
         match git::restore_worktree_git(&self.project, worktree) {
             Ok(None) => {}
             Ok(Some(found)) => {
+                self.relocated_git.insert(worktree.to_path_buf(), found.clone());
                 eprintln!(
                     "taskmaster: {page} relocated its worktree's .git to {}; restored it and kept its files ({} commit(s) there)",
                     found.foreign.display(),
@@ -9236,7 +9330,7 @@ impl Driver {
     /// Check git identity before syncing a kept/hibernated session worktree for repair.
     /// If the worktree's `HEAD` still is not an object in `self.tree`, skip syncing so the
     /// caller drops it and starts a fresh agent in a clean worktree instead of crashing.
-    fn prepare_session_worktree(&self, page: &str, key: &str, worktree: &Path) -> anyhow::Result<()> {
+    fn prepare_session_worktree(&mut self, page: &str, key: &str, worktree: &Path) -> anyhow::Result<()> {
         self.restore_relocated_git(page, worktree);
         let wt_head = git::head(worktree)?;
         if !git::has_object(&self.tree, &wt_head) {
@@ -9283,6 +9377,7 @@ impl Driver {
             crate::project_config::run_archive(path, archive_cmd);
         }
         self.setup_artifacts.remove(path);
+        self.relocated_git.remove(path);
         self.worktree_syncs.remove(path);
         let _ = git::remove_worktree(&self.project, path);
         let _ = fs::remove_dir_all(path);

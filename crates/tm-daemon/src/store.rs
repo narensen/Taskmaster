@@ -460,6 +460,10 @@ impl Records {
         self.save(&format!("runs/{run}/status.json"), &versioned)
     }
 
+    pub fn plan(&self, run: &str) -> anyhow::Result<Option<Plan>> {
+        self.load(&format!("runs/{run}/plan.json"))
+    }
+
     pub fn save_plan(&self, run: &str, plan: &Plan) -> anyhow::Result<()> {
         self.save(&format!("runs/{run}/plan.json"), plan)
     }

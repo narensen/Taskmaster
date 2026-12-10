@@ -2,14 +2,14 @@
 
 Status: plan, Dec 10 2026. Branch `feat/bots-background`, based on 1ddd933. Nothing here is built yet. Code references were checked against the tree on that commit; anything marked **new** does not exist today.
 
-Reference: Naren's "Twitter Bot" assistant, an agent outside Taskmaster. Its behaviour is the target. Its wording and UI are not copied. Voice follows `docs/voice-assistant-plan.md` (free local voice, text-only over the local Wi-Fi network) and is folded into the phases below.
+Reference: Naren's "Twitter Bot" assistant, an agent outside Taskmaster. Its behaviour is the target. Its wording and UI are not copied. Voice follows `docs/voice-assistant-plan.md` (free local voice, text-only between phone and laptop through Supabase, with direct local Wi-Fi as a fast path) and is folded into the phases below.
 
 Decided by Naren on Dec 10 2026 (see section 9):
 - Outbound drafts are generic over every MCP connector the bot has.
 - There is a default bot named Taskmaster that always exists, cannot be deleted, and is the default chat. Other bots are optional and created by conversation.
 - Memory is one global store shared by all bots.
 - News and topic watches use URL polling.
-- The phone talks to the laptop over the local Wi-Fi network only (LAN discovery or pairing). When the laptop is unreachable, or the phone cannot run a stage, it falls back to the cloud provider path.
+- The phone and laptop exchange text through the existing Taskmaster Supabase project, the way a chat app syncs between phone and computer, so it works from anywhere and history syncs across devices. Direct local Wi-Fi is a fast path when both are on the same network. Audio stays on device; the cloud provider path is a fallback only for a speech stage the device cannot run.
 - Messages between bots are visible to the user in a collapsed card in the chat.
 
 ## 1. Target experience
@@ -19,7 +19,7 @@ Five short walkthroughs. Each one is a test script for the matching phase.
 ### 1.1 Create a bot by voice on the phone
 
 1. Naren holds the mic on the phone and says "make me a bot that handles my X account".
-2. Phone STT (Zipformer, on device) turns it into text. Only the text goes to the laptop over the local Wi-Fi network (if the laptop is unreachable it goes to the cloud provider path through the relay). The daemon creates the bot (name, description, avatar default) and opens its chat.
+2. Phone STT (Zipformer, on device) turns it into text. Only the text goes to the laptop, through Supabase (or directly over local Wi-Fi when both are on the same network). If the laptop is off, the message waits in Supabase and is delivered when it is back. The daemon creates the bot (name, description, avatar default) and opens its chat.
 3. The bot greets in one line and speaks it (Kokoro, on device): "Hi, I'm Scout. What should I help with first?"
 4. A question card appears with options: "Grow followers", "Research accounts", "Draft posts", "Something else", plus Skip. He taps one or says "research accounts". Multi-select is allowed and so is a custom answer. Speech matches an option by label or number.
 5. One more card ("Which niche?"). Then he types or says a real task, and onboarding ends on the spot. The bot never asks a third question once a task has arrived.
@@ -201,7 +201,7 @@ Detailed rules are in section 7. Structure:
 |---|---|
 | Web and desktop (`AssistantWorkspace.tsx`) | Card renderer (**new** `BotCard.tsx`), page viewer, onboarding in the new-bot flow, task list on the bot page. The handoff card uses `comp-handoff-pill` today; it should become plain text to match the design rules. |
 | Orb (`Orb.tsx`) | Voice-first: speaks acknowledgements and completions, shows one open card at a time as plain text with tap targets, opens full views in the main window. |
-| Mobile (`mobile/`) | New bot-chat screen, card renderer, page reader, inbox of drafts, push for completions, collapsed `team` card. Needs the bot-session client methods (start, ask, steer, cancel, resume, stream, cards, tasks) in `transport/client.ts`. Link: local Wi-Fi to the paired laptop, with the cloud provider fallback when the laptop is unreachable. |
+| Mobile (`mobile/`) | New bot-chat screen, card renderer, page reader, inbox of drafts, push for completions, collapsed `team` card. Needs the bot-session client methods (start, ask, steer, cancel, resume, stream, cards, tasks) in `transport/client.ts`. Link: Supabase (primary, from anywhere), with direct local Wi-Fi as the fast path. The chat syncs across phone and computer. |
 | Daemon | Everything above, plus the stream events `card`, `task`, `page`. |
 
 ### 4.11 How voice maps onto each piece
@@ -233,15 +233,15 @@ Sizes follow the voice plan: S under 150 lines, M 150 to 500, L more. Phases are
 | 4 | Drafts and approval: outbound classifier, `draft` card, send route, audit record, hand-off "only you" wording | M | 2 | Tests that a classified tool never executes without the send route; replay equals stored payload; edit changes payload. Red-team script: prompt tries to send directly, via a second tool, via a teammate bot. Walkthrough 1.3 |
 | 5 | Memory and tasks: global memory "Noted" line with undo, task records with resume body, task list | M | 1 | Tests that a fact saved by one bot is recalled by another, undo, resume from body after a restart |
 | 6 | Routines as offers: `routine_offer` tool, `offer` card, agent creation gated, routine output to drafts and inbox, bot page routine list | M | 2, 4 | Test that no routine is created without the card's Set up; a routine run with an outbound tool yields a draft and no send. Walkthrough 1.4 |
-| V2 | Phone app voice (voice plan Phase 2): Expo native module over sherpa-onnx, on-device STT and TTS, bot-session client methods, speak replies and events | L | V0 go | Pixel 9a: phone to laptop over local Wi-Fi where only text crosses the network (check with a packet capture that no audio leaves the phone), plus the provider fallback when the laptop is unreachable |
-| 7 | Mobile bot chat: card renderer, page reader, draft inbox, completion push. Mobile can start, ask, steer, cancel without voice | M | 2, 3, 4 (can start on the session methods from V2 earlier) | Manual on device; typecheck with `tsconfig.typecheck.json` |
+| V2 | Phone app voice (voice plan Phase 2): Expo native module over sherpa-onnx, on-device STT and TTS, bot-session client methods, speak replies and events | L | V0 go | Pixel 9a: phone to laptop through Supabase and the Wi-Fi fast path, where only text crosses the network (check that no audio is uploaded to Supabase) |
+| 7 | Mobile bot chat over the Supabase link (new `tm_bot_messages` table, `computer.ask` / `computer.steer` relay command kinds, row-level security for new tables): card renderer, page reader, draft inbox, completion push. Mobile can start, ask, steer, cancel without voice | M | 2, 3, 4 (can start on the session methods from V2 earlier) | Manual on device; typecheck with `tsconfig.typecheck.json` |
 | V3 | Voice behaviours (voice plan Phase 3 plus this plan): barge-in, shared routing, spoken acknowledgement, card answers by voice, spoken completions, voice send flow | M | V1 or V2, 2, 4 | Voice-send test set (section 7); barge-in under 150 ms; Walkthroughs 1.1 to 1.4 by voice |
 | 8 | Calibration and quality: shared honesty block, checks in `eval_suite.rs`, `feed` trigger, polish, settings | M | most of the above | Eval pass rate on the calibration checks; feed trigger test with a local test URL |
 | V4 | Voice polish (voice plan Phase 4) | S | V3 | Latency summary in Settings; plain-text voice state line |
 
 Suggested order if one person builds it: V0, 1, 2, 3, V1, 4, 5, 6, V2, 7, V3, 8, V4. Phases 3 and V1 can run side by side, as can V0 and everything else. Phase 4 is the one not to skip or reorder, since 6 and V3 lean on it.
 
-Small items from the decisions: the default bot check and the collapsed `team` card for bot-to-bot messages are part of Phase 2 (cards). The LAN pairing check and provider fallback for mobile are part of V2 and 7.
+Small items from the decisions: the default bot check and the collapsed `team` card for bot-to-bot messages are part of Phase 2 (cards). The Supabase link for mobile (new table, relay command kinds, row-level security) is part of V2 and 7.
 
 ## 6. Interface rules (Naren's taste)
 
@@ -282,12 +282,13 @@ Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rule
 
 - Barge-in stops speech but never cancels or approves anything (as in the voice plan).
 - "Stop the job" asks for a spoken yes unless the phrase was explicit, as in the voice plan.
-- Audio normally stays on the device that captured it. Only text goes over the local Wi-Fi network. If the laptop is unreachable, or the phone cannot run STT or TTS, the fallback is the cloud provider path, which can send audio or text to the configured provider (voice plan, "Connection and fallbacks"). The voice state line shows `Voice: cloud fallback` when this happens. LAN requests need the paired device token.
+- Audio stays on the device that captured it. Only text goes between phone and laptop, through Supabase or the direct Wi-Fi fast path. The cloud provider path is a fallback only for a speech stage the device cannot run, and that is the one case where audio can leave the device (voice plan, "Connection and fallbacks"). The voice state line shows `Voice: cloud fallback` when this happens.
+- **Supabase security:** every table has row-level security keyed on a signed-in user who is actively paired to the machine (`is_paired_for_machine`, `tm_paired_phones.revoked_at`). New tables for bot messages and cards get the same policies. Revoking a phone takes effect on its next request. The laptop daemon's Supabase secret key stays in the OS keychain; phones hold only the publishable key and their own user session. No audio is stored in Supabase (the `taskmaster-screens` bucket is for images). A draft's Send decision made on the phone is a normal card answer and passes the same checks as on the laptop; the model still cannot send.
 - The speaker's output is not a command source: an echo guard is required so the bot cannot hear its own read-back as "send it now". This is a must-pass test in V3.
 
 ### 7.4 Process
 
-- Bot onboarding data, memory and tasks are private. Cards, drafts and pages are stored locally under `~/.taskmaster` next to the other stores and are not synced to the relay unless the user turns it on.
+- Bot onboarding data, memory and tasks are private. Cards, drafts and pages are stored locally under `~/.taskmaster`. Chat messages, cards and job events are also synced to the user's Supabase project so that phone and computer show the same history (decided). Pages themselves stay local; only their titles and links sync.
 - Page shares are explicit, signed, redacted and expire. Revoke works.
 - No model weights and no secrets in git. The existing rules on `secrets.env`, `commons.env`, `vps_key`, `google-oauth-client.json` and `tauri-signing/` stay.
 
@@ -309,7 +310,7 @@ Ambient speech (TV, a colleague, a hands-free mic left on) must never send. Rule
 | 2 | Default bot | A bot named Taskmaster always exists and cannot be deleted. It is the default chat. Other bots are optional and created by conversation. |
 | 3 | Memory | Global: one store shared by all bots, no per-bot split. |
 | 4 | News and topic watches | URL polling. No paid X API. |
-| 5 | Phone to laptop link | Local Wi-Fi network only, with LAN discovery or pairing. No VPN and no public tunnel. When the laptop is unreachable, or the phone cannot run a stage, fall back to the cloud provider path (provider STT, TTS and LLM through the daemon or the relay). |
+| 5 | Phone to laptop link | The existing Taskmaster Supabase project is the primary link, syncing text between phone and computer like a chat app, from anywhere. Direct local Wi-Fi is a fast path on the same network. Audio stays on device; the cloud provider path is a fallback only for a speech stage the device cannot run. |
 | 6 | Bot-to-bot messages | Visible to the user inside a collapsed card in the chat. |
 
 ### Still open

@@ -2,7 +2,7 @@
 
 Status: plan, Dec 10 2026. Branch `feat/bots-background`. Nothing here is built yet. This replaces the Grok Voice Agent API plan from 67b20cd.
 
-Updated Dec 10 2026 with Naren's decisions: the phone reaches the laptop over the local Wi-Fi network only (LAN discovery or pairing), and when the laptop is unreachable or the phone cannot run a stage the fallback is the cloud provider path. See "Connection and fallbacks" in section 3.
+Updated Dec 10 2026 with Naren's decisions. Clarified later the same day: the phone-laptop link goes through the existing Taskmaster Supabase project, the way a chat app syncs between phone and computer. Direct local Wi-Fi is a fast path when both are on the same network. The cloud provider path is a fallback only for a speech stage the device cannot run. See "Connection and fallbacks" in section 3.
 
 Goal: talk to a Taskmaster bot by voice, from the phone or the laptop, interrupt it mid-sentence, and ask for progress or steer while its work keeps running in the background. Every voice component (speech-to-text, voice activity detection, text-to-speech, the phone-to-laptop link) runs locally on open-source software. The only part that may cost money is the brain, which is any LLM from any provider through the existing bot and job loop.
 
@@ -18,7 +18,7 @@ Voice is batch: record, upload, transcribe, synthesize a whole WAV, play it.
 | Cloud STT / TTS | `crates/tm-daemon/src/meet.rs` `transcribe_audio_bytes` (~750), `synthesize_speech_wav` (~656) | OpenAI `whisper-1` or Gemini for STT; OpenAI `gpt-4o-mini-tts` or `espeak-ng` for TTS. Routes `/api/computer/voice/transcribe` and `/api/computer/voice/speak` (`api.rs` 883, 882). |
 | Offline STT | `crates/tm-daemon/src/voice.rs` | Finds `whisper-cli`, `whisper-cpp`, `faster-whisper` or `whisper` and spawns it per request on a temp file, so the model reloads every time. Status at `GET /api/voice/status`. |
 | Orb | `web/src/pages/Orb.tsx`, `desktop/src-tauri/src/main.rs` (`toggle_orb_inner` ~137, tray ~330) | Floating overlay using the same `VoiceController`; utterances call `sendMessage` (~55). |
-| Mobile | `mobile/src/voice/steering.ts`, `mobile/src/voice/symbolGrounding.ts`, `mobile/src/screens/RunsScreen.tsx`, `RunDetailScreen.tsx` | Expo app (SDK 53). Hold-to-speak records with `expo-av`, uploads audio to the daemon (or the Supabase `voice.transcribe` relay), then `groundVoiceTranscript` snaps words to repo paths from `/api/files`. `TaskmasterClient` uses a Tier 1 direct path on the local Wi-Fi (LAN) network, with relay fallbacks. |
+| Mobile | `mobile/src/voice/steering.ts`, `mobile/src/voice/symbolGrounding.ts`, `mobile/src/screens/RunsScreen.tsx`, `RunDetailScreen.tsx` | Expo app (SDK 53). Hold-to-speak records with `expo-av`, uploads audio to the daemon (or the Supabase `voice.transcribe` relay), then `groundVoiceTranscript` snaps words to repo paths from `/api/files`. `TaskmasterClient` has three tiers: Tier 1 direct on the local Wi-Fi network, Tier 2 Supabase Realtime, and Tier 3 the Supabase durable command queue. |
 | Bot voice fields | `crates/tm-daemon/src/bots.rs` | `voice` (~362, default `alloy`), `auto_speak` (~364). |
 
 Gaps that block a voice conversation:
@@ -54,7 +54,7 @@ The brain is whichever provider the bot is configured with. Nothing in this plan
 | Used by | Mobile app | Web UI, desktop app, Orb |
 
 - **Brain:** the existing bot and job loop, any LLM from any provider.
-- **Phone to laptop:** text only, over the local Wi-Fi (LAN) network (Tier 1 direct path in `mobile/src/transport/client.ts`). Audio normally never leaves the phone.
+- **Phone to laptop:** text only, through the Taskmaster Supabase project (primary link, works from anywhere), or directly over local Wi-Fi when both devices are on the same network (fast path). Audio normally never leaves the device.
 - **Symbol grounding on both STT paths:** the transcript is matched against project and file names and commands before it reaches the bot, so "bot jobs R S" becomes `bot_jobs.rs`. The phone uses `mobile/src/voice/symbolGrounding.ts`; the laptop gets the same matching as a daemon pass (port to Rust, or run the TS logic in the web client before sending).
 
 ```
@@ -62,31 +62,48 @@ PHONE (Pixel 9a)                              LAPTOP
 mic ─▶ Silero VAD ─▶ Zipformer (streaming)     mic ─▶ Silero VAD ─▶ faster-whisper (GPU)
           │                                            │
           ▼                                            ▼
-   grounding ──── text only, local Wi-Fi ────▶   grounding
+   grounding ──── text only, Supabase ────▶   grounding
                                                │ route: new task / ask / steer / stop
                                                ▼
                                    bot + job loop (any LLM)
                                                │ reply text, milestones, hand-offs
-          ┌──────── text only, local Wi-Fi ◀─────┘
+          ┌──────── text only, Supabase ◀─────┘
           ▼                                            ▼
    Kokoro on phone ─▶ speaker               Kokoro on laptop ─▶ speaker (desktop, Orb)
 ```
 
-### Connection and fallbacks (decided Dec 10 2026)
+### Connection and fallbacks (decided Dec 10 2026, link clarified the same day)
 
-- **Link:** the phone reaches the laptop only on the local Wi-Fi network. The laptop is found by LAN discovery or by pairing; there is no VPN and no public tunnel.
-- **Pairing and auth:** the existing pairing flow is reused. The laptop shows a short one-time pairing code or a QR code, the phone exchanges it for a device bearer token (`POST /api/pairing` to create, `POST /api/pair` to exchange, in `crates/tm-daemon/src/api.rs`; `pairWithCode` in `mobile/src/transport/client.ts`), and every later request carries that token. The token is revocable from the laptop. Only paired devices are accepted, and the laptop's LAN listener should stay bound to the local network, not exposed to the internet. Transport on a home network is plain HTTP today; adding local TLS or a token-protected challenge is a follow-up if Naren wants it.
-- **Two fallbacks, both to the cloud provider path (the existing provider STT, TTS and LLM through the daemon, or the Supabase relay from the phone):**
-  1. **Laptop unreachable** (phone on mobile data or another network, laptop off): the phone falls back to the cloud provider path. The phone still does STT and TTS on device if it can, and sends text to the provider-backed bot and job loop through the relay. If neither path is reachable, it transcribes and shows the text and says it is offline.
-  2. **The phone cannot run a stage** (STT or TTS no-go in Phase 0, model not downloaded, or it throttles): that stage falls back to the cloud provider path. If the phone's STT cannot run, the audio goes to the provider STT (through the daemon or the relay). If the phone's TTS cannot run, the reply is spoken with the provider TTS. When the laptop is on the same Wi-Fi, the phone first tries the laptop's local speech service for that stage, and only then the cloud provider.
-- **Cost of a fallback:** the local design is free, but the provider path uses the configured cloud providers and can cost money. Fallbacks are automatic only if Naren leaves them enabled; a setting shows when one was used (plain text, for example `Voice: cloud fallback`).
+**Primary link: the existing Taskmaster Supabase project.** Like a chat app that syncs between phone and computer, the phone and the laptop daemon both sign in and exchange **text only** through Supabase. It works from anywhere, not just at home, and the chat history syncs across devices.
+
+What exists today (checked on 47e652d, no secrets read):
+
+| Piece | Where | State |
+|---|---|---|
+| Daemon relay | `crates/tm-daemon/src/supabase.rs` | Heartbeat, snapshot push and a phone command poll loop (every 2 s when active, 8 s idle). Connect routes under `/api/connect/supabase*`. |
+| Schema | `supabase/migrations/001_taskmaster_phone_bridge.sql` | Tables `tm_machines`, `tm_paired_phones`, `tm_pairing_offers`, `tm_runs`, `tm_computer_state`, `tm_interactions`, `tm_commands`, `tm_user_memories`, `tm_cloud_state`. Seven are in the `supabase_realtime` publication. |
+| Command kinds | `supabase.rs` dispatch | `computer.start`, `computer.resume`, `computer.cancel`, `bot.upsert`, `memory.save`, `voice.transcribe` and others. There is no `computer.ask` or `computer.steer` yet. |
+| Phone auth | `tm_paired_phones.user_id` → `auth.users`, RPC `claim_phone_pairing` | A signed-in Supabase user redeems a one-time hashed pairing code. Row-level security uses `is_paired_for_machine(machine_id)` on every table. |
+| Mobile tiers | `mobile/src/transport/client.ts` | Tier 1 direct Wi-Fi, Tier 2 Supabase Realtime (Phoenix WebSocket on `tm_runs`), Tier 3 `tm_commands` queue, with automatic demotion. |
+| Storage | bucket `taskmaster-screens` (private) | Screenshots and run previews only. |
+| Push | `crates/tm-daemon/src/push.rs` | Web Push and ntfy, local to the daemon; not wired to Supabase. |
+
+Design:
+
+- **Text through Supabase:** bot chat messages, cards, job events and milestones travel as rows. Two new tables (**new**, in a second migration): `tm_bot_messages` (one row per chat message or card change, with `machine_id`, `bot_id`, `session_id`, `seq`, `role`, `text`, `card_json`) and a reused `tm_commands` for phone-to-laptop actions (start, ask, steer, cancel, answer card). Laptop-to-phone events can be rows in `tm_bot_messages` or in `tm_computer_state.sessions_json`. Realtime delivers them live. The `seq` column lets a client catch up after being offline, so history is complete.
+- **Fast path:** the direct local Wi-Fi connection (Tier 1) is used when both devices are on the same network. The client picks the fastest working tier and falls back to Supabase automatically (`withAutoFallback` in `client.ts`).
+- **Pairing and auth:** the phone signs in to Supabase as the user and redeems the one-time pairing code with `claim_phone_pairing`. Only paired, non-revoked users can read or write that machine's rows (row-level security). Revoking a phone sets `revoked_at`. The laptop's LAN listener stays bound to the local network.
+- **Audio:** stays on the device that captured it. Supabase stores no audio, and the screens bucket is for images only. The only exception is the speech-stage fallback below.
+- **Fallback, only for a stage the device cannot run:** if the phone cannot run STT (no-go in Phase 0, model not downloaded, throttling), that stage goes to the cloud provider STT. If it cannot run TTS, the reply is spoken by the provider TTS. The existing `voice.transcribe` relay command and the `/api/computer/voice/transcribe` route carry the audio to the daemon, which calls the provider. This is the existing provider path and may cost money. The voice state line shows `Voice: cloud fallback`.
+- **Cost of a fallback:** the local design is free, but the provider path uses the configured cloud providers and can cost money. The fallback is used only when a stage cannot run on the device; a setting shows when one was used (plain text, `Voice: cloud fallback`).
+- **Laptop unreachable:** if the laptop daemon is off, the text is still written to Supabase and queued. The phone shows "Laptop offline, message queued" and it is delivered when the daemon is back. There is no cloud brain in this design; the bot and job loop runs on the laptop.
 
 ### Integration points to build
 
 - **Phone native module.** sherpa-onnx ships an Android AAR with a Kotlin API for streaming ASR, VAD and Kokoro TTS. The Expo app has no native module yet (no `modules/` or `android/` directory is committed), so this needs a local Expo module and a dev build (`expo prebuild`), not Expo Go. Models are downloaded once into app storage and are not bundled in the APK.
 - **Laptop speech service.** A small resident process (Python, faster-whisper plus Kokoro) that the daemon starts on demand and talks to over a local socket, so models stay loaded. `voice.rs` becomes the launcher and health check instead of a per-request CLI spawn. New daemon routes for local transcription of desktop/Orb utterances and for local TTS audio, alongside the existing cloud routes, which stay as a manual opt-in only.
 - **Desktop and Orb** (`web/src/voice.ts`, `AssistantWorkspace.tsx`, `Orb.tsx`): capture 16 kHz PCM in an AudioWorklet, send it to the laptop speech service, play back Kokoro audio as it streams.
-- **Mobile text client** (`mobile/src/transport/client.ts`): add methods for the bot session routes above, direct over local Wi-Fi after pairing. The existing relay fallback is used only when the laptop is unreachable (see Connection and fallbacks).
+- **Mobile text client** (`mobile/src/transport/client.ts`): add methods for the bot session routes above, through Supabase (primary), with direct local Wi-Fi as the fast path, after pairing.
 
 ### Routing a spoken turn
 
@@ -112,10 +129,12 @@ From the moment the user stops speaking to the first audio of the reply. Targets
 | Endpointing (Silero silence after speech) | 250–400 ms | 250–400 ms |
 | STT final result | 50–150 ms (streaming, mostly decoded already) | 100–250 ms (faster-whisper int8, short utterance) |
 | Grounding | < 10 ms | < 10 ms |
-| Text to laptop and reply text back (local Wi-Fi direct) | 5–30 ms | 0 |
+| Text to laptop and reply text back, direct local Wi-Fi | 5–30 ms | 0 |
+| Text to laptop and reply text back, Supabase Realtime or command queue (estimate) | 50–150 ms; queue polling adds 0–2 s while the daemon is active (2 s poll) | 0 |
 | Brain: short spoken answer, first sentence | 200–500 ms | 200–500 ms |
 | Kokoro time to first audio | 100–300 ms | 30–100 ms |
 | **Total** | **about 0.6–1.4 s** | **about 0.6–1.3 s** |
+| **Total, on the Supabase link (estimate)** | **about 0.7–1.5 s, plus up to 2 s if the phone's action waits for the daemon's 2 s command poll** | 0 |
 | **Target** | **0.7–1.2 s** | **0.7–1.2 s** |
 
 Rules that keep it inside the target:
@@ -160,10 +179,10 @@ Exit: desktop and Orb talk and answer by local voice; p50 within the laptop budg
 |---|---|---|---|
 | 2.1 | Local Expo module over sherpa-onnx (streaming ASR, Silero VAD, Kokoro TTS), model download on first use | new module under `mobile/` | L |
 | 2.2 | Replace upload-and-transcribe in push-to-talk with on-device STT; keep grounding | `mobile/src/voice/steering.ts`, `RunsScreen.tsx`, `RunDetailScreen.tsx` | M |
-| 2.3 | Text client for bot sessions: start, ask, steer, cancel, SSE events, over local Wi-Fi after pairing, with the relay fallback when the laptop is unreachable | `mobile/src/transport/client.ts` | M |
+| 2.3 | Text client for bot sessions: start, ask, steer, cancel, events, through Supabase (new `tm_bot_messages` table and `computer.ask` / `computer.steer` command kinds) with direct local Wi-Fi as the fast path | `mobile/src/transport/client.ts` | M |
 | 2.4 | Speak replies and job events on the phone with Kokoro | new module, screens | M |
 
-Exit: phone to laptop conversation on local Wi-Fi where only text crosses the network, and the provider fallback works when the laptop is unreachable.
+Exit: phone to laptop conversation from any network through Supabase, where only text crosses the network, and history syncs across devices.
 
 ### Phase 3: barge-in and steer / ask voice commands
 
@@ -195,7 +214,8 @@ Checked Dec 10 2026.
 | Silero VAD | MIT | Free |
 | faster-whisper, CTranslate2, Whisper weights | MIT | Free |
 | whisper.cpp | MIT | Free |
-| Local Wi-Fi link, LAN discovery and pairing | Built into Taskmaster (`/api/pair`, `/api/pairing`) | Free |
+| Supabase link (primary), Auth, Realtime, tables | Existing Taskmaster Supabase project | Free tier has limits on database size, Realtime messages and monthly active users; check the current quotas in the Supabase dashboard before relying on it |
+| Direct local Wi-Fi fast path and pairing | Built into Taskmaster (`/api/pair`, `/api/pairing`) | Free |
 | Cloud provider fallback (STT, TTS, LLM) | Existing provider accounts | Only when a fallback is used; whatever the provider charges |
 | Brain LLM | Depends on provider | Whatever the chosen provider charges; out of scope here |
 
@@ -210,4 +230,5 @@ Other costs: battery on the phone and electricity on the laptop. No paid voice A
 - **Project names misheard.** Grounding fixes known names; Phase 0 compares Zipformer and Moonshine on them.
 - **Brain latency.** Outside the voice layer. Short spoken answers and "On it" acknowledgements keep the turn feeling quick.
 - **Expo native module effort.** Needs a dev build; budget the largest share of Phase 2 for it.
+- **Queue lag on the Supabase link.** The daemon reads new phone commands by polling `tm_commands` every 2 s when active. Subscribing to Realtime inserts on the daemon side instead would remove that wait; it is a small change to check in Phase 2.
 - **Laptop GPU memory.** faster-whisper int8 plus Kokoro should fit in 8 GB next to normal desktop use; if not, use `small.en` or run Kokoro on CPU.

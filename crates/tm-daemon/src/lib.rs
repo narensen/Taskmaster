@@ -34,6 +34,7 @@ pub mod computer_logs;
 pub mod computer_platform;
 pub mod computer_team;
 pub mod computer_use;
+pub mod preview_codec;
 pub mod desktop_capture;
 pub mod desktop_overlay;
 pub mod dev_tools;

@@ -72,18 +72,27 @@ pub fn last_coord_space() -> ScreenCoordSpace {
         .unwrap_or_else(|| {
             let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
             let in_virt = crate::virtual_desktop::active_virtual_display().is_some();
+            let (image_w, image_h) = crate::preview_codec::preview_dimensions(sw, sh);
             ScreenCoordSpace {
-                image_w: sw.min(1280),
-                image_h: if sw > 1280 {
-                    ((sh as f64) * (1280.0 / sw as f64)).round().max(1.0) as u32
-                } else {
-                    sh
-                },
+                image_w,
+                image_h,
                 screen_w: sw,
                 screen_h: sh,
                 scale: detect_session_scale(in_virt),
             }
         })
+}
+
+fn record_capture_coord_space(screen_w: u32, screen_h: u32, image_w: u32, image_h: u32) {
+    let in_virt = crate::virtual_desktop::active_virtual_display().is_some();
+    let space = ScreenCoordSpace {
+        image_w: image_w.max(1),
+        image_h: image_h.max(1),
+        screen_w: screen_w.max(1),
+        screen_h: screen_h.max(1),
+        scale: detect_session_scale(in_virt),
+    };
+    *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(space);
 }
 
 pub fn reset_capture_session() {
@@ -809,29 +818,97 @@ pub struct ScreenPreview {
     pub unchanged: bool,
 }
 
+fn detect_raw_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn encode_preview_from_bytes_with(
+    bytes: &[u8],
+    info: String,
+    since_hash: Option<&str>,
+    use_vision_worker: bool,
+) -> (ScreenPreview, Option<(u32, u32)>) {
+    if use_vision_worker
+        && let Some(res) = preview_via_vision_worker(bytes, since_hash)
+    {
+        let dims = image_dimensions(bytes).map(|(w, h)| crate::preview_codec::preview_dimensions(w, h));
+        return (
+            ScreenPreview {
+                mime: res.mime,
+                data: res.data,
+                info,
+                hash: res.hash,
+                unchanged: res.unchanged,
+            },
+            dims,
+        );
+    }
+    if let Some(enc) = crate::preview_codec::encode_preview_fallback(bytes, since_hash) {
+        return (
+            ScreenPreview {
+                mime: enc.mime,
+                data: enc.data,
+                info,
+                hash: enc.hash,
+                unchanged: enc.unchanged,
+            },
+            Some((enc.out_w, enc.out_h)),
+        );
+    }
+    let hash = crate::preview_codec::sha256_short(bytes);
+    let unchanged = since_hash.is_some_and(|s| s == hash);
+    let dims = image_dimensions(bytes);
+    (
+        ScreenPreview {
+            mime: detect_raw_image_mime(bytes).into(),
+            data: (!unchanged).then(|| base64::engine::general_purpose::STANDARD.encode(bytes)),
+            info,
+            hash,
+            unchanged,
+        },
+        dims,
+    )
+}
+
 fn encode_preview_from_bytes(
     bytes: &[u8],
     info: String,
     since_hash: Option<&str>,
 ) -> ScreenPreview {
-    if let Some(res) = preview_via_vision_worker(bytes, since_hash) {
-        return ScreenPreview {
-            mime: res.mime,
-            data: res.data,
-            info,
-            hash: res.hash,
-            unchanged: res.unchanged,
-        };
+    encode_preview_from_bytes_with(bytes, info, since_hash, true).0
+}
+
+fn process_captured_preview_bytes(
+    backend: &str,
+    bytes: &[u8],
+    since_hash: Option<&str>,
+    use_vision_worker: bool,
+) -> ScreenPreview {
+    let dims_opt = image_dimensions(bytes);
+    let dims = dims_opt
+        .map(|(w, h)| {
+            crate::wayland_input::record_screen_dims(w, h);
+            format!("screen: {w}x{h} ")
+        })
+        .unwrap_or_default();
+    let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
+    let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
+    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes.to_vec());
+    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+    record_capture_time();
+
+    let (preview, preview_dims) = encode_preview_from_bytes_with(bytes, info, since_hash, use_vision_worker);
+    if let Some((sw, sh)) = dims_opt {
+        let (iw, ih) = preview_dims.unwrap_or((sw, sh));
+        record_capture_coord_space(sw, sh, iw, ih);
     }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let fallback_hash = format!("{:x}", bytes.len());
-    ScreenPreview {
-        mime: "image/png".into(),
-        data: Some(b64),
-        info,
-        hash: fallback_hash,
-        unchanged: false,
-    }
+    preview
 }
 
 /// Build a lightweight live monitor preview purely from the most recent already-captured
@@ -845,23 +922,11 @@ pub fn cached_screen_preview(since_hash: Option<&str>) -> Option<ScreenPreview> 
     Some(encode_preview_from_bytes(&bytes, info, since_hash))
 }
 
-/// Capture a lightweight live monitor preview (downscaled <=1280px JPEG + frame md5 hash).
+/// Capture a lightweight live monitor preview (downscaled <=1280px JPEG + frame hash).
 /// When `since_hash` matches the live frame, returns `unchanged: true` with `data: None` (0 bytes).
 pub fn capture_screen_preview(since_hash: Option<&str>) -> anyhow::Result<ScreenPreview> {
     let (_, backend, bytes) = capture_screen_with_backend_bytes()?;
-    let dims = image_dimensions(&bytes)
-        .map(|(w, h)| {
-            crate::wayland_input::record_screen_dims(w, h);
-            format!("screen: {w}x{h} ")
-        })
-        .unwrap_or_default();
-    let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
-    let info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", bytes.len());
-    *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(bytes.clone());
-    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
-    record_capture_time();
-
-    Ok(encode_preview_from_bytes(&bytes, info, since_hash))
+    Ok(process_captured_preview_bytes(&backend, &bytes, since_hash, true))
 }
 
 pub fn capture_screen_now() -> anyhow::Result<(String, String)> {
@@ -883,19 +948,36 @@ pub fn execute_action(action: &str, args: &Value) -> anyhow::Result<String> {
 pub fn execute_action_with_capture(
     action: &str,
     args: &Value,
-) -> anyhow::Result<(String, Option<(String, String)>)> {
+) -> anyhow::Result<(String, Option<ScreenPreview>)> {
     let wait_after = args
         .get("wait_after")
         .and_then(Value::as_f64)
         .map(|s| s.clamp(0.0, 8.0))
         .unwrap_or(0.0);
     let capture_after = args.get("capture_after").and_then(Value::as_bool).unwrap_or(false);
+    let want_full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+    let since_hash = args.get("since_hash").and_then(Value::as_str);
     let msg = run_computer_action(action, args)?;
     if wait_after > 0.05 {
         std::thread::sleep(std::time::Duration::from_secs_f64(wait_after));
     }
     let shot = if capture_after {
-        capture_screen_now().ok()
+        if want_full {
+            capture_screen_now().ok().map(|(data, info)| {
+                let hash = last_capture_raw()
+                    .map(|raw| crate::preview_codec::sha256_short(&raw))
+                    .unwrap_or_else(|| crate::preview_codec::sha256_short(data.as_bytes()));
+                ScreenPreview {
+                    mime: "image/png".into(),
+                    data: Some(data),
+                    info,
+                    hash,
+                    unchanged: false,
+                }
+            })
+        } else {
+            capture_screen_preview(since_hash).ok()
+        }
     } else {
         None
     };
@@ -1775,6 +1857,7 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     let dims = image_dimensions(&bytes)
         .map(|(w, h)| {
             crate::wayland_input::record_screen_dims(w, h);
+            record_capture_coord_space(w, h, w, h);
             format!("screen: {w}x{h} ")
         })
         .unwrap_or_default();
@@ -4195,5 +4278,61 @@ mod tests {
         // Frame 3: widespread visual change outside target crop -> automatic fallback to full frame.
         let r3 = annotate_grid_and_ocr(&png3, None, true, false, Some((920, 520))).expect("frame 3");
         assert!(r3.used_region.is_none(), "expected full capture fallback on outside change");
+    }
+
+    #[test]
+    fn fallback_preview_downscales_updates_coord_space_and_tracks_since_hash() {
+        let _guard = VISION_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+        let mut ppm = b"P6\n1920 1080\n255\n".to_vec();
+        ppm.reserve(1920 * 1080 * 3);
+        for y in 0..1080u32 {
+            for x in 0..1920u32 {
+                ppm.push(((x * 255) / 1920) as u8);
+                ppm.push(((y * 255) / 1080) as u8);
+                ppm.push(140);
+            }
+        }
+
+        let preview = process_captured_preview_bytes("test-backend", &ppm, None, false);
+        assert_eq!(preview.mime, "image/jpeg");
+        assert!(!preview.unchanged);
+        assert_eq!(preview.hash.len(), 32);
+        let b64 = preview.data.as_deref().expect("fallback jpeg data");
+        let jpg = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+        assert!(jpg.starts_with(&[0xFF, 0xD8, 0xFF]));
+        assert!(jpg.ends_with(&[0xFF, 0xD9]));
+        assert!(jpg.len() < 300_000, "expected compressed preview JPEG, got {} bytes", jpg.len());
+
+        let preview_space = last_coord_space();
+        assert_eq!((preview_space.image_w, preview_space.image_h), (1280, 720));
+        assert_eq!((preview_space.screen_w, preview_space.screen_h), (1920, 1080));
+        assert_eq!(
+            convert_coord_space_xy(preview_space, "image", 640.0, 360.0).unwrap(),
+            (960, 540)
+        );
+
+        // Matching `since_hash` short-circuits to zero-payload unchanged preview while keeping space aligned.
+        let unchanged = process_captured_preview_bytes("test-backend", &ppm, Some(&preview.hash), false);
+        assert_eq!(unchanged.mime, "image/jpeg");
+        assert!(unchanged.unchanged);
+        assert!(unchanged.data.is_none());
+        assert_eq!(unchanged.hash, preview.hash);
+
+        // Full native captures reset coordinate space back to 1:1 physical screen dimensions.
+        record_capture_coord_space(1920, 1080, 1920, 1080);
+        let full_space = last_coord_space();
+        assert_eq!((full_space.image_w, full_space.image_h), (1920, 1080));
+        assert_eq!(
+            convert_coord_space_xy(full_space, "image", 960.0, 540.0).unwrap(),
+            (960, 540)
+        );
+
+        let (msg, shot) = execute_action_with_capture(
+            "wait",
+            &json!({ "seconds": 0.01, "capture_after": false }),
+        )
+        .unwrap();
+        assert_eq!(msg, "waited 0.2s");
+        assert!(shot.is_none());
     }
 }

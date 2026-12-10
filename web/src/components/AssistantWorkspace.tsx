@@ -906,7 +906,7 @@ export function AssistantWorkspace({
     setCapturing(true);
     setError(null);
     try {
-      const shot = await api.computerScreen({ compact: isVirtual });
+      const shot = await api.computerScreen({ compact: true });
       if (shot.hash) lastMonitorHash.current = shot.hash;
       if (shot.data) setScreen({ mime: shot.mime, data: shot.data, info: shot.info });
       if (openDrawer) toggleDrawer(true, "screen");
@@ -921,7 +921,10 @@ export function AssistantWorkspace({
     setError(null);
     try {
       const res = await api.computerAct(body);
-      if (res.screen) setScreen(res.screen);
+      if (res.screen?.hash) lastMonitorHash.current = res.screen.hash;
+      if (res.screen?.data) {
+        setScreen({ mime: res.screen.mime, data: res.screen.data, info: res.screen.info });
+      }
       if (doneToast) toast(doneToast, res.result);
       return res.result;
     } catch (err) {

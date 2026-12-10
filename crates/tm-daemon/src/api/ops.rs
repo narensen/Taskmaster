@@ -682,7 +682,14 @@ fn require_computer_screen_allowed(app: &App) -> Result<(), super::ApiError> {
 #[serde(default)]
 pub(crate) struct ScreenPreviewBody {
     compact: bool,
+    full: bool,
     since_hash: Option<String>,
+}
+
+impl ScreenPreviewBody {
+    fn wants_full(&self) -> bool {
+        self.full && !self.compact
+    }
 }
 
 pub(crate) async fn computer_screen(
@@ -691,19 +698,19 @@ pub(crate) async fn computer_screen(
 ) -> Reply {
     require_computer_screen_allowed(&app)?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    if req.compact || req.since_hash.is_some() {
-        let since = req.since_hash;
-        let preview = tokio::task::spawn_blocking(move || crate::computer_use::capture_screen_preview(since.as_deref()))
+    if req.wants_full() {
+        let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
             .await
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-        return ok(json!(preview));
+        return ok(json!({ "mime": "image/png", "data": data, "info": info }));
     }
-    let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
+    let since = req.since_hash;
+    let preview = tokio::task::spawn_blocking(move || crate::computer_use::capture_screen_preview(since.as_deref()))
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    ok(json!({ "mime": "image/png", "data": data, "info": info }))
+    ok(json!(preview))
 }
 
 pub(super) async fn computer_act(
@@ -724,12 +731,8 @@ pub(super) async fn computer_act(
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     let mut payload = json!({ "ok": true, "result": result });
-    if let Some((data, info)) = screen {
-        payload["screen"] = json!({
-            "mime": "image/png",
-            "data": data,
-            "info": info,
-        });
+    if let Some(screen) = screen {
+        payload["screen"] = json!(screen);
     }
     ok(payload)
 }
@@ -3546,5 +3549,56 @@ pub(super) async fn delete_pricing(
     let rules = crate::pricing::delete_rule_at(&path, &id)
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     ok(json!({ "rules": rules }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_preview_defaults_compact_unless_explicit_full() {
+        let empty: ScreenPreviewBody = serde_json::from_str("{}").unwrap();
+        assert!(!empty.wants_full());
+
+        let legacy_host: ScreenPreviewBody = serde_json::from_str(r#"{"compact":false}"#).unwrap();
+        assert!(!legacy_host.wants_full());
+
+        let polling: ScreenPreviewBody = serde_json::from_str(r#"{"since_hash":"abc123"}"#).unwrap();
+        assert!(!polling.wants_full());
+
+        let conflict: ScreenPreviewBody = serde_json::from_str(r#"{"full":true,"compact":true}"#).unwrap();
+        assert!(!conflict.wants_full());
+
+        let explicit_full: ScreenPreviewBody = serde_json::from_str(r#"{"full":true}"#).unwrap();
+        assert!(explicit_full.wants_full());
+    }
+
+    #[test]
+    fn screen_preview_payload_preserves_mime_hash_and_unchanged() {
+        let preview = crate::computer_use::ScreenPreview {
+            mime: "image/jpeg".into(),
+            data: Some("Zm9v".into()),
+            info: "ok".into(),
+            hash: "deadbeef".into(),
+            unchanged: false,
+        };
+        let v = json!(preview);
+        assert_eq!(v["mime"], "image/jpeg");
+        assert_eq!(v["data"], "Zm9v");
+        assert_eq!(v["hash"], "deadbeef");
+        assert_eq!(v["unchanged"], false);
+
+        let unchanged = crate::computer_use::ScreenPreview {
+            mime: "image/jpeg".into(),
+            data: None,
+            info: "ok".into(),
+            hash: "deadbeef".into(),
+            unchanged: true,
+        };
+        let u = json!(unchanged);
+        assert_eq!(u["mime"], "image/jpeg");
+        assert!(u.get("data").is_none());
+        assert_eq!(u["unchanged"], true);
+    }
 }
 

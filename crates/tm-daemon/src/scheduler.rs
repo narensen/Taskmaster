@@ -295,6 +295,9 @@ pub struct ComputerRoutine {
     pub last_slot_minute: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
+    /// Optional structured watch pipeline configuration (`kind == "feed"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<crate::watch_engine::WatchSpec>,
     #[serde(default)]
     pub created_at: String,
 }
@@ -330,6 +333,7 @@ impl Default for ComputerRoutine {
             last_acknowledged_note: None,
             last_slot_minute: None,
             next_run_at: None,
+            watch: None,
             created_at: String::new(),
         }
     }
@@ -1024,8 +1028,13 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         item.run_at_unix = Some(ts);
         item.run_at = Some(crate::time::rfc3339(ts));
         item.schedule = label;
-    } else if item.kind == "cron" {
-        let norm = normalize_cron(&item.schedule)?;
+    } else if item.kind == "cron" || item.kind == "feed" {
+        let sched_raw = if item.schedule.trim().is_empty() && item.kind == "feed" {
+            "*/30 * * * *"
+        } else {
+            item.schedule.as_str()
+        };
+        let norm = normalize_cron(sched_raw)?;
         if is_agent && cron_max_per_hour(&norm) > 12 {
             bail!("Minimum recurring interval for autonomous routines is every 5 minutes (`*/5 * * * *`)");
         }
@@ -1072,7 +1081,7 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         item.run_at_unix = None;
         item.run_at = None;
     } else {
-        bail!("routine `kind` must be `once`, `cron`, `webhook`, or `watch`");
+        bail!("routine `kind` must be `once`, `cron`, `feed`, `webhook`, or `watch`");
     }
     if item.created_at.trim().is_empty() {
         item.created_at = crate::time::rfc3339(now.unix_secs);
@@ -1214,6 +1223,25 @@ pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
     }
 }
 
+fn update_routine_watch_state(id: &str, watch: crate::watch_engine::WatchSpec) {
+    let Ok(path) = routines_path() else { return };
+    let _g = routine_lock().lock().unwrap();
+    let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut changed = false;
+    for r in &mut list {
+        if r.id == id {
+            r.watch = Some(watch.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = write_json_atomic(&path, &list);
+    }
+}
+
 pub fn claim_due_routines_at(
     path: &Path,
     now: &WallClock,
@@ -1231,6 +1259,16 @@ pub fn claim_due_routines_at(
     for r in &mut list {
         if !r.enabled {
             continue;
+        }
+        if let Some(ref w) = r.watch {
+            if w.backoff.paused_reason.is_some() {
+                continue;
+            }
+            if let Some(retry_at) = w.backoff.next_retry_at
+                && now.unix_secs < retry_at
+            {
+                continue;
+            }
         }
         // Overlap guard: skip if the previous triggered session is still active.
         if let Some(ref prev_id) = r.last_run_id
@@ -1323,6 +1361,142 @@ async fn execute_claimed_routine_with_payload(
         _ => {}
     }
 
+    // Watch Engine (`kind == "feed"`): run HTTP URL/RSS pre-filter & seen-store BEFORE spinning up any model call.
+    let mut feed_watch_prompt_extra = String::new();
+    if routine.kind == "feed"
+        && let Some(mut watch) = routine.watch.clone()
+    {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let proj_c = project.clone();
+        let started_at = now_unix;
+        let rid_w = routine.id.clone();
+        let bot_id_w = routine
+            .bot_id
+            .clone()
+            .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.into());
+        let mut watch_poll = watch.clone();
+        let (fetched, used_sources, calls, first_err, next_sources) =
+            tokio::task::spawn_blocking(move || -> (Vec<crate::watch_engine::NormalizedFeedItem>, Vec<String>, usize, Option<String>, Vec<crate::watch_engine::WatchSourceSpec>) {
+                let mut all_items = Vec::new();
+                let mut srcs = Vec::new();
+                let mut total_calls = 0usize;
+                let mut err_msg = None;
+                for s in &mut watch_poll.sources {
+                    if total_calls >= watch_poll.caps.source_calls.max(1) {
+                        break;
+                    }
+                    total_calls += 1;
+                    if let Some(ref u) = s.url {
+                        srcs.push(u.clone());
+                    }
+                    match crate::watch_engine::poll_url_feed(&proj_c, s) {
+                        Ok((items, _not_mod)) => all_items.extend(items),
+                        Err(e) => {
+                            if err_msg.is_none() {
+                                err_msg = Some(format!("{e:#}"));
+                            }
+                        }
+                    }
+                }
+                (all_items, srcs, total_calls, err_msg, watch_poll.sources)
+            })
+            .await
+            .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, Some("watch task panicked".into()), watch.sources.clone()));
+        watch.sources = next_sources;
+
+        if fetched.is_empty()
+            && let Some(ref err) = first_err
+        {
+            let mut next_watch = routine.watch.clone().unwrap();
+            next_watch.backoff = crate::watch_engine::next_backoff_state(
+                &next_watch.backoff,
+                true,
+                Some(err),
+                now_unix,
+            );
+            let paused_reason = next_watch.backoff.paused_reason.clone();
+            let _ = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
+                &next_watch,
+                &bot_id_w,
+                "feed",
+                started_at,
+                used_sources,
+                calls,
+                0,
+                0,
+                0,
+                &[],
+                Default::default(),
+                None,
+                Some(err.clone()),
+            );
+            update_routine_watch_state(&rid_w, next_watch);
+            record_routine_status(&rid_w, None, if paused_reason.is_some() { "paused" } else { "failed" });
+            if let Some(reason) = paused_reason {
+                crate::notify::push_inbox(
+                    "watch_paused",
+                    &format!("Watch paused: {}", routine.name),
+                    &reason,
+                    Some(&format!("/bots?bot={bot_id_w}")),
+                );
+            }
+            return Ok(None);
+        }
+
+        let (survivors, new_cnt, dropped) =
+            crate::watch_engine::WatchEngineStore::global().filter_new_items(&watch, &fetched, now_unix);
+        if let Some(mut next_watch) = routine.watch.clone() {
+            next_watch.backoff = crate::watch_engine::WatchBackoff::default();
+            update_routine_watch_state(&rid_w, next_watch);
+        }
+        if survivors.is_empty() {
+            let _ = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
+                &watch,
+                &bot_id_w,
+                "feed",
+                started_at,
+                used_sources,
+                calls,
+                fetched.len(),
+                new_cnt,
+                dropped,
+                &[],
+                Default::default(),
+                None,
+                None,
+            );
+            record_routine_status(&rid_w, None, "silent");
+            return Ok(None);
+        }
+
+        let lines: Vec<String> = survivors
+            .iter()
+            .take(20)
+            .enumerate()
+            .map(|(i, it)| {
+                format!(
+                    "{}. [{}] {} ({}) — {}",
+                    i + 1,
+                    it.author,
+                    it.title,
+                    it.url,
+                    it.text.chars().take(180).collect::<String>()
+                )
+            })
+            .collect();
+        feed_watch_prompt_extra = format!(
+            "\n- Watch pre-filter scanned {} items ({} new, {} dropped). Top {} survivors:\n{}\n- Relay ONLY high-signal items: create a Page via `page_publish` for multi-item digests or a Draft via outbound tools (NEVER auto-post).",
+            fetched.len(),
+            new_cnt,
+            dropped,
+            survivors.len(),
+            lines.join("\n")
+        );
+    }
+
     // Fast path: macro-only routine (no AI prompt needed).
     if routine.prompt.trim().is_empty()
         && let Some(ref mac) = routine.macro_name
@@ -1369,12 +1543,13 @@ async fn execute_claimed_routine_with_payload(
         .unwrap_or_default();
     let full_prompt = format!(
         "[SCHEDULED {} · \"{}\"{}]\n\
-         - Scheduled trigger: {}{macro_note}{extra_note}\n\
+         - Scheduled trigger: {}{macro_note}{extra_note}{feed_watch_prompt_extra}\n\
          - If you are following up on an earlier session, read its prior actions and report clearly.\n\n\
          {}",
         match routine.kind.as_str() {
             "once" => "TASK",
             "webhook" => "WEBHOOK",
+            "feed" => "FEED WATCH",
             "watch" => "FILE WATCH",
             _ => "ROUTINE",
         },
@@ -1986,6 +2161,9 @@ fn handle_computer_schedule_sync(
         }
         "schedule_once" | "create_routine" => {
             let is_once = action == "schedule_once";
+            if !is_once && args.get("user_requested").and_then(Value::as_bool) != Some(true) {
+                bail!("Unprompted routine creation is gated: call `routine_offer(name, schedule, what_it_does, prompt)` so the user can approve it from an Offer card first (set `user_requested: true` only when the user explicitly asked to schedule it now).");
+            }
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("").trim().to_string();
             let macro_name = args
                 .get("macro_name")
@@ -2086,6 +2264,9 @@ fn handle_coding_schedule_sync(project: &Path, action: &str, args: &Value) -> Re
         }
         "schedule_once" | "create_routine" => {
             let is_once = action == "schedule_once";
+            if !is_once && args.get("user_requested").and_then(Value::as_bool) != Some(true) {
+                bail!("Unprompted routine creation is gated: call `routine_offer(name, schedule, what_it_does, prompt)` so the user can approve it from an Offer card first (set `user_requested: true` only when the user explicitly asked to schedule it now).");
+            }
             let prompt = args.get("prompt").and_then(Value::as_str).context("`prompt` required")?.trim().to_string();
             let name = args
                 .get("name")

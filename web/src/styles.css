@@ -10578,7 +10578,7 @@ button.panel-tab-name:hover:not(:disabled) {
 .comp-handoff-card {
   padding: 12px 14px;
   border-radius: var(--r-lg);
-  border: 1px solid color-mix(in srgb, var(--ask) 45%, var(--line));
+  border: 1px solid var(--line-strong);
   background: var(--bg-elev);
   display: flex;
   flex-direction: column;
@@ -11058,14 +11058,16 @@ button.panel-tab-name:hover:not(:disabled) {
   margin-top: 6px;
 }
 button.tm-confirm-danger {
-  background: var(--bad);
-  border-color: transparent;
-  color: var(--bg);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--line));
+  color: var(--bad);
   font-weight: 600;
 }
 button.tm-confirm-danger:hover:not(:disabled) {
-  background: var(--bad);
-  opacity: 0.9;
+  background: var(--bg-hover);
+  border-color: var(--bad);
+  color: var(--bad);
+  opacity: 1;
 }
 
 /* Computer Use Logs Collector (monochrome dark-safe tokens only) */
@@ -26939,5 +26941,228 @@ a,
   border-top: 1px solid var(--line);
   padding-top: 8px;
 }
+
+/* Pen rule. A 1px palette line draws with the entrance.
+   Ink is neutral. --bad is destroy. --ask is a person or a permission.
+   Toasts do not draw; they only wear a static left rule. */
+
+.tm-confirm-card,
+.comp-handoff-card {
+  position: relative;
+}
+.tm-confirm-card::before,
+.approval-dock::before,
+.comp-handoff-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: var(--r-lg);
+  right: var(--r-lg);
+  height: 1px;
+  pointer-events: none;
+  transform: scaleX(1);
+  transform-origin: left center;
+}
+.tm-confirm-card::before {
+  background: var(--ink);
+  transition: transform var(--t-base) var(--ease);
+}
+.tm-confirm-card:has(.tm-confirm-danger)::before {
+  background: var(--bad);
+}
+.approval-dock::before {
+  background: var(--ask);
+  transition: transform var(--t-fast) var(--ease);
+}
+.comp-handoff-card::before {
+  background: var(--ask);
+  transition: transform var(--t-base) var(--ease);
+}
+.tm-confirm-card[data-ending-style]::before {
+  transform: scaleX(0);
+}
+@starting-style {
+  .tm-confirm-card::before,
+  .approval-dock::before,
+  .comp-handoff-card::before {
+    transform: scaleX(0);
+  }
+}
+
+.toast::before {
+  content: "";
+  position: absolute;
+  top: var(--r-lg);
+  bottom: var(--r-lg);
+  left: 0;
+  width: 2px;
+  background: var(--line-strong);
+  pointer-events: none;
+}
+[data-sonner-toast][data-type="error"]::before { background: var(--bad); }
+[data-sonner-toast][data-type="success"]::before { background: var(--good); }
+[data-sonner-toast][data-type="warning"]::before { background: var(--ask); }
+
+@media (prefers-reduced-motion: reduce) {
+  .shell:not(.no-motion) .tm-confirm-card::before,
+  .shell:not(.no-motion) .approval-dock::before,
+  .shell:not(.no-motion) .comp-handoff-card::before {
+    transform: none !important;
+    transition: opacity var(--t-fast) var(--ease) !important;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  @starting-style {
+    .shell:not(.no-motion) .tm-confirm-card::before,
+    .shell:not(.no-motion) .approval-dock::before,
+    .shell:not(.no-motion) .comp-handoff-card::before {
+      transform: none;
+      opacity: 0;
+    }
+  }
+}
+
+/* Monochrome bot cards, private pages, noted lines, and conversational setup */
+.bot-converse-bar {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md, 8px);
+  background: var(--panel);
+}
+.bot-card-stack,
+.bot-noted-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.bot-noted-row {
+  padding: 6px 10px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--muted);
+}
+.bot-card-surface {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md, 8px);
+  background: var(--panel);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bot-card-surface.is-team {
+  padding: 8px 12px;
+}
+.bot-card-team-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+  width: 100%;
+}
+.bot-card-team-body {
+  padding-left: 20px;
+  border-left: 1px solid var(--line);
+}
+.bot-card-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bot-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm, 6px);
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+.bot-card-row:hover {
+  border-color: var(--line-strong);
+}
+.bot-card-row.is-picked {
+  border-color: var(--ink);
+}
+.bot-card-draft-preview {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--line-strong);
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink);
+  font-family: inherit;
+}
+.bot-card-edit-box {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm, 6px);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: inherit;
+  resize: vertical;
+}
+.bot-card-warn {
+  color: var(--bad);
+}
+.bot-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bot-page-reader {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md, 8px);
+  background: var(--panel);
+  padding: 14px 16px;
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bot-page-title {
+  margin: 0;
+  font-size: 15px;
+  color: var(--ink);
+}
+.bot-page-para {
+  margin: 0 0 8px 0;
+  line-height: 1.5;
+  color: var(--ink);
+}
+.bot-page-sources-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 0;
+}
+.bot-page-source-list {
+  margin: 6px 0 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.orb-companion-card {
+  width: 100%;
+  padding: 0 12px 8px;
+}
+
 
 

@@ -396,7 +396,21 @@ fn default_mcp_transport() -> String {
 }
 
 pub(super) async fn list_mcp(State(app): State<Arc<App>>) -> Reply {
-    ok(json!({ "servers": crate::mcp_user::list(&app.project()) }))
+    let servers = crate::mcp_user::list(&app.project());
+    let enriched: Vec<Value> = servers
+        .iter()
+        .map(|s| {
+            let mut val = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "health".into(),
+                    json!(crate::mcp_user::connector_health_label(s, false)),
+                );
+            }
+            val
+        })
+        .collect();
+    ok(json!({ "servers": enriched }))
 }
 
 pub(super) async fn upsert_mcp(State(app): State<Arc<App>>, Json(body): Json<McpBody>) -> Reply {
@@ -492,19 +506,70 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
 /// `POST /api/mcp/{name}/probe` — probe a Streamable HTTP or stdio MCP server, returning tools + schema fingerprint.
 pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
     let srv = find_mcp_server(&app, &name)?;
+    let srv_clone = srv.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let vault = crate::mesh::default_vault();
-        crate::mcp_http::probe_server(&srv, &vault)
+        crate::mcp_http::probe_server(&srv_clone, &vault)
     })
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+
+    if outcome.rug_pull_changed {
+        crate::bot_cards::ToolClassStore::global()
+            .reset_server_on_schema_change(&name, &outcome.schema_hash);
+    }
+    let classes: Vec<_> = outcome
+        .tools
+        .iter()
+        .map(|t| {
+            let preset_cls = crate::mcp_registry::preset_tool_classification(&name, &t.name);
+            crate::bot_cards::ToolClassStore::global().resolve(
+                &name,
+                &t.name,
+                preset_cls,
+                Some(&outcome.schema_hash),
+            )
+        })
+        .collect();
+    let health = crate::mcp_user::connector_health_label(&srv, outcome.rug_pull_changed);
     ok(json!({
         "server": name,
+        "health": health,
         "tools": outcome.tools,
+        "classes": classes,
         "schema_hash": outcome.schema_hash,
         "rug_pull_changed": outcome.rug_pull_changed,
     }))
+}
+
+pub(super) async fn list_mcp_tool_classes(UrlPath(name): UrlPath<String>) -> Reply {
+    ok(json!({
+        "server": name,
+        "classes": crate::bot_cards::ToolClassStore::global().list_for_server(&name),
+    }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SetToolClassBody {
+    tool: String,
+    class: String,
+    #[serde(default)]
+    schema_hash: Option<String>,
+}
+
+pub(super) async fn set_mcp_tool_class(
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<SetToolClassBody>,
+) -> Reply {
+    let tool = body.tool.trim();
+    if tool.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`tool` is required"));
+    }
+    let entry = crate::bot_cards::ToolClassStore::global()
+        .set_class(&name, tool, &body.class, "user", body.schema_hash)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "entry": entry }))
 }
 
 /// `POST /api/mcp/{name}/oauth/start` — begin OAuth 2.1 PKCE login (with RFC 7591 DCR/CIMD discovery).
@@ -2410,6 +2475,309 @@ pub(crate) async fn delete_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     app.supabase.wake_sync();
     ok(json!({ "ok": true, "id": id }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ConverseBotBody {
+    prompt: String,
+    harness: Option<String>,
+    model: Option<String>,
+}
+
+/// `POST /api/bots/converse` — create a companion bot from natural speech/chat, either starting an
+/// immediate assignment or beginning 1-card-at-a-time conversational onboarding.
+pub(crate) async fn create_bot_converse(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ConverseBotBody>,
+) -> Reply {
+    let prompt = body.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`prompt` is required"));
+    }
+    let (mut bot, direct_task) = crate::bots::BotStore::global()
+        .create_from_conversation(&prompt)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+
+    let mut card = None;
+    let mut session = None;
+    if let Some(task) = direct_task {
+        let harness = crate::computer_team::resolve_default_harness(&app.project(), body.harness.as_deref());
+        let model = crate::computer_team::resolve_default_model(body.model.as_deref());
+        let sess = app
+            .computer_team
+            .start_for_bot(
+                task,
+                harness,
+                model,
+                None,
+                Vec::new(),
+                app.project(),
+                app.live(),
+                app.records(),
+                0,
+                Some(bot.id.clone()),
+            )
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        session = Some(sess);
+    } else {
+        if let Some(updated) = crate::bots::BotStore::global().update_onboarding(&bot.id, "active", 1, None) {
+            bot = updated;
+        }
+        let c = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+            id: String::new(),
+            bot_id: bot.id.clone(),
+            session_id: None,
+            kind: "question".into(),
+            created_at: 0,
+            status: "open".into(),
+            prompt: bot.greeting.clone(),
+            options: if bot.starters.is_empty() {
+                vec!["Research & monitor".into(), "Draft replies".into(), "Something else".into()]
+            } else {
+                bot.starters.clone()
+            },
+            multi: true,
+            allow_custom: true,
+            allow_skip: true,
+            payload: json!({ "onboarding_step": 1 }),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        card = Some(c);
+    }
+    app.supabase.wake_sync();
+    ok(json!({ "ok": true, "bot": bot, "card": card, "session": session }))
+}
+
+pub(crate) async fn list_bot_cards(
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let status = query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let cards = crate::bot_cards::BotCardsStore::global().list_for_bot(&id, status);
+    ok(json!({ "cards": cards }))
+}
+
+pub(crate) async fn answer_bot_card(
+    State(app): State<Arc<App>>,
+    UrlPath((bot_id, card_id)): UrlPath<(String, String)>,
+    Json(body): Json<crate::bot_cards::CardAnswerRequest>,
+) -> Reply {
+    let answered = crate::bot_cards::BotCardsStore::global()
+        .answer(&bot_id, &card_id, body.clone())
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+
+    let mut next_card = None;
+    let mut created_routine = None;
+    let mut noted = None;
+
+    if answered.kind == "question" && answered.payload["onboarding_step"].as_u64().is_some() {
+        let step = answered.payload["onboarding_step"].as_u64().unwrap_or(1) as u32;
+        let combined = [
+            answered.answer.as_ref().and_then(|a| a["choice"].as_array()).map(|arr| {
+                arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+            }).unwrap_or_default(),
+            answered.answer.as_ref().and_then(|a| a["text"].as_str()).unwrap_or("").to_string(),
+        ]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+        if !combined.is_empty()
+            && !body.skipped
+            && let Ok(mem) = crate::user_memory::UserMemoryStore::global().upsert(
+                None,
+                Some("preference"),
+                &format!("Bot preference ({bot_id}): {combined}"),
+                Some(false),
+                Some(3),
+                "onboarding",
+            )
+        {
+            noted = Some(json!({ "memory_id": mem.id, "text": format!("Noted: {}", mem.content) }));
+        }
+        if step == 1 && !body.skipped {
+            let _ = crate::bots::BotStore::global().update_onboarding(&bot_id, "active", 2, Some(&combined));
+            next_card = Some(crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                id: String::new(),
+                bot_id: bot_id.clone(),
+                session_id: None,
+                kind: "question".into(),
+                created_at: 0,
+                status: "open".into(),
+                prompt: "Which niche or topics should I focus on?".into(),
+                options: vec!["Tech & AI".into(), "Finance & markets".into(), "Startups".into()],
+                multi: true,
+                allow_custom: true,
+                allow_skip: true,
+                payload: json!({ "onboarding_step": 2 }),
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                audit_log: Vec::new(),
+            }));
+        } else {
+            let _ = crate::bots::BotStore::global().update_onboarding(
+                &bot_id,
+                if body.skipped { "skipped" } else { "done" },
+                step,
+                (!combined.is_empty()).then_some(combined.as_str()),
+            );
+        }
+    } else if answered.kind == "offer" && answered.status == "answered" {
+        let p = &answered.payload;
+        let kind = p["kind"].as_str().unwrap_or("cron").to_string();
+        let name = p["name"].as_str().unwrap_or("Watch").to_string();
+        let schedule = p["schedule"].as_str().unwrap_or("*/30 * * * *").to_string();
+        let prompt = p["prompt"].as_str().unwrap_or(&answered.prompt).to_string();
+        let sources: Vec<crate::watch_engine::WatchSourceSpec> = p["sources"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|u| crate::watch_engine::WatchSourceSpec {
+                        kind: "rss".into(),
+                        connector: None,
+                        tool: None,
+                        url: Some(u.to_string()),
+                        query: None,
+                        cursor: None,
+                        etag: None,
+                        last_modified: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let digest_times: Vec<String> = p["digest_times"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let watch = if kind == "feed" || !sources.is_empty() {
+            Some(crate::watch_engine::WatchSpec {
+                routine_id: String::new(),
+                sources,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                authors_allow: Vec::new(),
+                authors_block: Vec::new(),
+                max_age_hours: 24,
+                caps: crate::watch_engine::WatchCaps::default(),
+                thresholds: crate::watch_engine::WatchThresholds::default(),
+                digest_times,
+                quiet_hours: None,
+                output: "draft".into(),
+                retention_days: 14,
+                backoff: crate::watch_engine::WatchBackoff::default(),
+            })
+        } else {
+            None
+        };
+        let mut rt = crate::scheduler::ComputerRoutine {
+            id: String::new(),
+            name,
+            kind: if watch.is_some() { "feed".into() } else { kind },
+            schedule,
+            prompt,
+            bot_id: Some(bot_id.clone()),
+            created_by: "user".into(),
+            enabled: true,
+            notify: true,
+            watch,
+            ..Default::default()
+        };
+        let saved = crate::scheduler::upsert_routine(rt.clone())
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        if let Some(mut w) = saved.watch.clone()
+            && w.routine_id.is_empty()
+        {
+            w.routine_id = saved.id.clone();
+            rt = saved.clone();
+            rt.watch = Some(w);
+            let _ = crate::scheduler::upsert_routine(rt);
+        }
+        created_routine = Some(saved);
+    }
+
+    app.supabase.wake_sync();
+    ok(json!({
+        "ok": true,
+        "card": answered,
+        "next_card": next_card,
+        "routine": created_routine,
+        "noted": noted,
+    }))
+}
+
+/// `POST /api/bots/{id}/cards/{card}/send` — execute an approved `draft` card safely via daemon MCP replay.
+pub(crate) async fn send_bot_draft_card(
+    State(app): State<Arc<App>>,
+    UrlPath((bot_id, card_id)): UrlPath<(String, String)>,
+    Json(body): Json<crate::bot_cards::DraftSendRequest>,
+) -> Reply {
+    let settings = crate::computer_team::load_computer_settings();
+    let card = crate::bot_cards::BotCardsStore::global()
+        .authorize_draft_send(&bot_id, &card_id, &body, settings.voice_send_enabled)
+        .map_err(|err| fail(StatusCode::FORBIDDEN, format!("{err:#}")))?;
+
+    let server_name = card.payload["server"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "draft card missing connector server"))?
+        .to_string();
+    let tool_name = card.payload["tool"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "draft card missing connector tool"))?
+        .to_string();
+    let args = card.payload["arguments"].clone();
+    let srv = find_mcp_server(&app, &server_name)?;
+    if !srv.enabled {
+        return Err(fail(StatusCode::BAD_REQUEST, format!("connector `{server_name}` is disabled")));
+    }
+
+    let call_res = tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+
+    let summary = call_res.to_string().chars().take(240).collect::<String>();
+    let updated = crate::bot_cards::BotCardsStore::global()
+        .complete_draft_send(&bot_id, &card_id, &body, &summary)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    app.supabase.wake_sync();
+    ok(json!({ "ok": true, "card": updated, "result": call_res }))
+}
+
+pub(crate) async fn list_bot_pages(UrlPath(id): UrlPath<String>) -> Reply {
+    ok(json!({ "pages": crate::bot_cards::BotPagesStore::global().list_for_bot(&id) }))
+}
+
+pub(crate) async fn get_bot_page(UrlPath((bot_id, page_id)): UrlPath<(String, String)>) -> Reply {
+    let page = crate::bot_cards::BotPagesStore::global()
+        .get_for_bot(&bot_id, &page_id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "page not found"))?;
+    ok(json!({ "page": page }))
+}
+
+pub(crate) async fn list_bot_tasks(UrlPath(id): UrlPath<String>) -> Reply {
+    ok(json!({ "tasks": crate::bot_cards::BotTasksStore::global().list_for_bot(&id) }))
+}
+
+pub(crate) async fn list_bot_watch_runs(
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let rid = query.get("routine_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let runs = crate::watch_engine::WatchEngineStore::global().list_runs(rid, Some(&id));
+    ok(json!({ "runs": runs }))
 }
 
 #[derive(Deserialize, Default)]

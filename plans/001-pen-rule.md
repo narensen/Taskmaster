@@ -1,6 +1,6 @@
 # 001 — Draw a status rule in the existing palette
 
-- **Status**: TODO
+- **Status**: DONE
 - **Commit**: cf9b266
 - **Tree note**: The entrance block this plan edits is uncommitted, at the end of `web/src/styles.css`, under the comment `Entrances that were popping in`. If that comment is not in the file, STOP. Do not recreate those entrances.
 - **Severity**: MEDIUM

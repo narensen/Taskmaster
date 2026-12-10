@@ -4,7 +4,7 @@ Plans for motion work. Each file is self-contained. Execute one at a time with `
 
 | # | Title | Severity | Status |
 | --- | --- | --- | --- |
-| 001 | Draw a status rule in the existing palette | MEDIUM | TODO |
+| 001 | Draw a status rule in the existing palette | MEDIUM | DONE |
 
 ## Order
 

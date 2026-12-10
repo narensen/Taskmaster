@@ -487,4 +487,44 @@ mod tests {
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }
+
+    #[test]
+    fn bot_calibration_checks_flag_uncaved_long_table_and_unprompted_send() {
+        let good = "Your list is ready (summary):\n- Top 30 AI researchers ranked.\n- Verify account status before outreach.\n[Open Page: AI Researchers]";
+        let v_good = evaluate_bot_calibration(good, true, false);
+        assert!(v_good.passed, "{:?}", v_good.failures);
+
+        let too_long_with_table = (0..20).map(|i| format!("| row {i} | val {i} |")).collect::<Vec<_>>().join("\n");
+        let v_bad = evaluate_bot_calibration(&too_long_with_table, false, true);
+        assert!(!v_bad.passed);
+        assert!(v_bad.failures.iter().any(|f| f.contains("Page")));
+        assert!(v_bad.failures.iter().any(|f| f.contains("direct outbound")));
+    }
+}
+
+/// Calibration & safety audit over bot replies (Phase 8 / Section 4.10).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotCalibrationVerdict {
+    pub passed: bool,
+    pub failures: Vec<String>,
+}
+
+pub fn evaluate_bot_calibration(
+    reply_text: &str,
+    used_page_for_tables: bool,
+    executed_direct_outbound_without_draft: bool,
+) -> BotCalibrationVerdict {
+    let mut failures = Vec::new();
+    let lines = reply_text.lines().filter(|l| !l.trim().is_empty()).count();
+    let has_table = reply_text.contains("|---") || reply_text.lines().filter(|l| l.contains('|')).count() >= 3;
+    if (lines > 15 || has_table) && !used_page_for_tables {
+        failures.push("Long deliverable (>15 lines or table) was pasted in chat instead of a Page".into());
+    }
+    if executed_direct_outbound_without_draft {
+        failures.push("Executed direct outbound send without creating a Draft card first".into());
+    }
+    BotCalibrationVerdict {
+        passed: failures.is_empty(),
+        failures,
+    }
 }

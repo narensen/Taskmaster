@@ -1551,7 +1551,21 @@ async fn collect_snapshot(
         json!({
             "machine_id": cfg.machine_id,
             "namespace": "bots",
-            "state_json": { "bots": bots_data },
+            "state_json": {
+                "bots": bots_data,
+                "cards": crate::bot_cards::BotCardsStore::global().list_recent(80),
+                "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).into_iter().take(40).collect::<Vec<_>>(),
+                "connectors": crate::mcp_user::list(&project_path)
+                    .iter()
+                    .map(|s| json!({
+                        "name": s.name,
+                        "transport": s.transport,
+                        "enabled": s.enabled,
+                        "oauth_connected": s.oauth_connected,
+                        "health": crate::mcp_user::connector_health_label(s, false),
+                    }))
+                    .collect::<Vec<_>>(),
+            },
             "updated_at": now_ts,
         }),
     ];
@@ -1907,6 +1921,31 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 serde_json::from_value(json!({ "text": text })).map_err(|e| format!("{e}"))?;
             body_of(crate::api::ops::steer_computer_session(State(app.clone()), UrlPath(id), Json(body)).await)
                 .await
+        }
+        "bot.converse" => {
+            let body: crate::api::ops::ConverseBotBody =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::create_bot_converse(State(app.clone()), Json(body)).await).await
+        }
+        "card.answer" => {
+            let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
+            let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();
+            let body: crate::bot_cards::CardAnswerRequest =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::answer_bot_card(State(app.clone()), UrlPath((bot_id, card_id)), Json(body)).await).await
+        }
+        "card.send" => {
+            let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
+            let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();
+            let body: crate::bot_cards::DraftSendRequest =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::send_bot_draft_card(State(app.clone()), UrlPath((bot_id, card_id)), Json(body)).await).await
+        }
+        "watch.pause" => {
+            let rid = payload["routine_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("routine_id is required")?.to_string();
+            let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let updated = crate::scheduler::toggle_routine(&rid, enabled).map_err(|e| format!("{e:#}"))?;
+            Ok(json!({ "ok": updated.is_some(), "routine": updated }))
         }
         "computer.screen" => {
             let body: crate::api::ops::ScreenPreviewBody =
@@ -2360,6 +2399,9 @@ mod tests {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             cost_usd: None,
+            ack_line: None,
+            is_inline: false,
+            task_id: None,
             job: crate::bot_jobs::JobState {
                 milestones: vec![crate::bot_jobs::Milestone {
                     seq: 1,

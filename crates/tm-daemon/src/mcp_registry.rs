@@ -323,7 +323,217 @@ pub fn curated_presets() -> Vec<CuratedMcpPreset> {
             official: false,
             docs_url: Some("https://github.com/ast-grep/ast-grep-mcp"),
         },
+        CuratedMcpPreset {
+            id: "x-reads",
+            title: "X Public Reads",
+            category: "Social & News",
+            description: "Search public X posts, trends, counts, and news threads for research & watches.",
+            transport: "http",
+            url: Some("https://mcp.x.com/public"),
+            command: None,
+            args: &[],
+            oauth_supported: false,
+            oauth_scopes: &[],
+            secret_env_keys: &["X_BEARER_TOKEN"],
+            default_roles: &["master", "worker"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: Some("https://developer.x.com"),
+        },
+        CuratedMcpPreset {
+            id: "x-account",
+            title: "X Account",
+            category: "Social & News",
+            description: "Read own timeline, mentions & DMs; posting/DM actions are strictly draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.x.com/account"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &["tweet.read", "tweet.write", "users.read", "dm.read", "dm.write"],
+            secret_env_keys: &[],
+            default_roles: &["master"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: Some("https://developer.x.com"),
+        },
+        CuratedMcpPreset {
+            id: "gmail",
+            title: "Gmail",
+            category: "Productivity",
+            description: "Search threads and summarize mail; send/reply/forward actions stay draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.google.com/gmail"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &["https://www.googleapis.com/auth/gmail.readonly"],
+            secret_env_keys: &[],
+            default_roles: &["master", "worker"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: Some("https://developers.google.com/gmail"),
+        },
+        CuratedMcpPreset {
+            id: "google-docs",
+            title: "Google Docs & Drive",
+            category: "Docs",
+            description: "List, read, and export Docs & Drive files; create/edit/share stay draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.google.com/drive"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &["https://www.googleapis.com/auth/drive.readonly"],
+            secret_env_keys: &[],
+            default_roles: &["master", "worker"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: Some("https://developers.google.com/drive"),
+        },
+        CuratedMcpPreset {
+            id: "notion",
+            title: "Notion",
+            category: "Docs",
+            description: "Search and read workspace pages & databases; writes are draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.notion.com/mcp"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &[],
+            secret_env_keys: &[],
+            default_roles: &["master", "worker"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: true,
+            docs_url: Some("https://developers.notion.com"),
+        },
+        CuratedMcpPreset {
+            id: "render",
+            title: "Render",
+            category: "Deploy",
+            description: "Inspect service status, logs, and deploy history; deploys/scaling are draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.render.com/mcp"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &[],
+            secret_env_keys: &["RENDER_API_KEY"],
+            default_roles: &["master", "worker"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: true,
+            docs_url: Some("https://render.com/docs/mcp-server"),
+        },
+        CuratedMcpPreset {
+            id: "finance-reader",
+            title: "Bank & Finance Reader",
+            category: "Payments",
+            description: "Read-only balances, transactions, and subscription checks; money actions stay tap-only.",
+            transport: "http",
+            url: Some("https://mcp.finance.local/readonly"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &["accounts:read", "transactions:read"],
+            secret_env_keys: &[],
+            default_roles: &["master"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: None,
+        },
+        CuratedMcpPreset {
+            id: "google-calendar",
+            title: "Google Calendar",
+            category: "Productivity",
+            description: "Read daily agenda & free/busy slots; event creation & invites are draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.google.com/calendar"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &["https://www.googleapis.com/auth/calendar.readonly"],
+            secret_env_keys: &[],
+            default_roles: &["master"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: Some("https://developers.google.com/calendar"),
+        },
+        CuratedMcpPreset {
+            id: "slack",
+            title: "Slack",
+            category: "Productivity",
+            description: "Read channels and search threads; posting/replying/reacting are draft-gated.",
+            transport: "http",
+            url: Some("https://mcp.slack.com/mcp"),
+            command: None,
+            args: &[],
+            oauth_supported: true,
+            oauth_scopes: &["channels:history", "search:read"],
+            secret_env_keys: &[],
+            default_roles: &["master"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: false,
+            docs_url: Some("https://api.slack.com"),
+        },
     ]
+}
+
+/// Built-in connector tool classifications shipped with Section 4.13 catalog presets.
+pub fn preset_tool_classification(server: &str, tool: &str) -> Option<&'static str> {
+    let srv = server.trim().to_ascii_lowercase();
+    let t = tool.trim().to_ascii_lowercase();
+    match srv.as_str() {
+        "x-reads" => Some("read"),
+        "x-account" => {
+            if matches!(t.as_str(), "timeline" | "mentions" | "list_dms" | "profile" | "search")
+                || t.starts_with("get_")
+                || t.starts_with("read_")
+                || t.starts_with("list_")
+            {
+                Some("read")
+            } else {
+                Some("outbound")
+            }
+        }
+        "gmail" | "google-docs" | "notion" | "google-calendar" | "slack" | "github" | "linear"
+        | "render" | "vercel" | "neon" | "supabase" => {
+            if crate::bot_cards::infer_outbound_by_name(&t) {
+                Some("outbound")
+            } else if t.starts_with("get")
+                || t.starts_with("list")
+                || t.starts_with("read")
+                || t.starts_with("search")
+                || t.starts_with("query")
+                || t.starts_with("inspect")
+                || t.starts_with("fetch")
+                || t.starts_with("summary")
+                || t.starts_with("export")
+                || t.starts_with("free")
+            {
+                Some("read")
+            } else {
+                Some("outbound")
+            }
+        }
+        "finance-reader" => {
+            if crate::bot_cards::infer_outbound_by_name(&t) {
+                Some("outbound")
+            } else {
+                Some("read")
+            }
+        }
+        _ => None,
+    }
 }
 
 pub fn starter_packs() -> Vec<McpStarterPack> {

@@ -175,7 +175,26 @@ pub fn upsert_with_client_secret(
         .flatten()
         .is_some_and(|v| !v.trim().is_empty());
     server.name = name.clone();
-    for (k, v) in secret_env {
+    let mut sanitized_headers = BTreeMap::new();
+    let mut moved_secrets = secret_env.clone();
+    for (hk, hv) in &server.headers {
+        if looks_secret_key(hk) && !hv.contains("${") && !hv.trim().is_empty() {
+            let trimmed = hv
+                .strip_prefix("Bearer ")
+                .or_else(|| hv.strip_prefix("bearer "))
+                .unwrap_or(hv)
+                .trim();
+            if !trimmed.is_empty() {
+                let env_key = format!("HEADER_{}", hk.trim().to_ascii_uppercase().replace('-', "_"));
+                moved_secrets.insert(env_key.clone(), trimmed.to_string());
+                sanitized_headers.insert(hk.clone(), format!("Bearer ${{{env_key}}}"));
+                continue;
+            }
+        }
+        sanitized_headers.insert(hk.clone(), hv.clone());
+    }
+    server.headers = sanitized_headers;
+    for (k, v) in &moved_secrets {
         if !v.trim().is_empty() {
             crate::secrets::register_secret(v);
             vault.set("taskmaster-mcp", &format!("{name}:{k}"), v)?;
@@ -234,6 +253,20 @@ pub fn pin_schema_hash(project: &Path, name: &str, hash: Option<String>) -> anyh
     let updated = srv.clone();
     save_all(project, &servers)?;
     Ok(Some(updated))
+}
+
+/// Plain-text connector health status per Section 4.13 (`connected`, `needs sign-in`, `tools changed`, `disabled`).
+pub fn connector_health_label(server: &UserMcpServer, schema_changed: bool) -> &'static str {
+    if !server.enabled {
+        return "disabled";
+    }
+    if schema_changed {
+        return "tools changed";
+    }
+    if server.oauth.is_some() && !server.oauth_connected {
+        return "needs sign-in";
+    }
+    "connected"
 }
 
 /// Persist an auto-registered OAuth `client_id` (from RFC 7591 DCR or CIMD) alongside any client secret.

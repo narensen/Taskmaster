@@ -1012,6 +1012,7 @@ def handle(req):
             'connected': session_handle is not None and stream_id is not None,
             'width': stream_w,
             'height': stream_h,
+            'scale': get_logical_scale(),
             'has_saved_token': load_token() is not None,
         }
     if cmd == 'connect':
@@ -1241,6 +1242,19 @@ pub fn record_screen_dims(w: u32, h: u32) {
 
 pub fn last_screen_dims() -> Option<(u32, u32)> {
     *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap()
+}
+
+pub fn clear_screen_dims() {
+    *LAST_SCREEN_DIMS.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+}
+
+/// Query GNOME Mutter's logical output scale factor when a Wayland helper is active or reachable.
+pub fn logical_scale_factor() -> Option<f64> {
+    if !is_wayland() {
+        return None;
+    }
+    let resp = send_req(json!({ "cmd": "status" })).ok()?;
+    resp.get("scale").and_then(Value::as_f64).filter(|&s| s.is_finite() && s > 0.0)
 }
 
 pub fn is_wayland() -> bool {

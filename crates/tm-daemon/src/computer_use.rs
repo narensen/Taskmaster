@@ -33,12 +33,67 @@ struct CachedOcrWord {
     cy: f64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct ScreenCoordSpace {
+    pub image_w: u32,
+    pub image_h: u32,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub scale: f64,
+}
+
+impl Default for ScreenCoordSpace {
+    fn default() -> Self {
+        Self {
+            image_w: 1280,
+            image_h: 720,
+            screen_w: 1920,
+            screen_h: 1080,
+            scale: 1.0,
+        }
+    }
+}
+
 static LAST_CAPTURE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static LAST_CAPTURE_RAW: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
 static LAST_CAPTURE_OCR: OnceLock<Mutex<Option<Vec<CachedOcrWord>>>> = OnceLock::new();
+static LAST_CAPTURE_SPACE: OnceLock<Mutex<Option<ScreenCoordSpace>>> = OnceLock::new();
+static LAST_AGENT_FRAME_HASH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static SESSION_SCALE_CACHE: OnceLock<Mutex<Option<(bool, f64)>>> = OnceLock::new();
 static LAST_CAPTURE_STALE: AtomicBool = AtomicBool::new(true);
 static LAST_CAPTURE_MS: AtomicU64 = AtomicU64::new(0);
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn last_coord_space() -> ScreenCoordSpace {
+    LAST_CAPTURE_SPACE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .unwrap_or_else(|| {
+            let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+            let in_virt = crate::virtual_desktop::active_virtual_display().is_some();
+            ScreenCoordSpace {
+                image_w: sw.min(1280),
+                image_h: if sw > 1280 {
+                    ((sh as f64) * (1280.0 / sw as f64)).round().max(1.0) as u32
+                } else {
+                    sh
+                },
+                screen_w: sw,
+                screen_h: sh,
+                scale: detect_session_scale(in_virt),
+            }
+        })
+}
+
+pub fn reset_capture_session() {
+    mark_capture_stale();
+    crate::wayland_input::clear_screen_dims();
+    *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    *LAST_AGENT_FRAME_HASH.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    *SESSION_SCALE_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() = None;
+    clear_cached_ocr();
+}
 
 fn epoch_millis() -> u64 {
     std::time::SystemTime::now()
@@ -102,6 +157,7 @@ pub struct ComputerCapabilities {
     /// Coding runs keep using [`ComputerCapabilities::enabled`].
     pub bot_desktop: bool,
     pub mode: String,
+    pub display_scale: f64,
     pub virtual_desktop: crate::virtual_desktop::VirtualDesktopStatus,
     pub display: Option<String>,
     pub wayland: Option<String>,
@@ -112,6 +168,112 @@ pub struct ComputerCapabilities {
     pub window_backend: Option<String>,
     pub clipboard_backend: Option<String>,
     pub install_hint: Option<String>,
+}
+
+pub(crate) fn parse_xrdb_dpi_scale(out: &str) -> Option<f64> {
+    for line in out.lines() {
+        let low = line.to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix("xft.dpi:")
+            && let Ok(dpi) = rest.trim().parse::<f64>()
+            && dpi.is_finite()
+            && (48.0..=480.0).contains(&dpi)
+        {
+            return Some((dpi / 96.0 * 100.0).round() / 100.0);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_xrandr_scale(out: &str) -> Option<f64> {
+    // Prefer primary connected output scale/mode check; fallback 1.0 when native.
+    for line in out.lines() {
+        if !line.contains(" connected") {
+            continue;
+        }
+        // e.g. `eDP-1 connected primary 1920x1080+0+0` or transform/scale annotations
+        if let Some(tok) = line.split_whitespace().find(|t| t.contains('x') && t.contains('+')) {
+            let dims_part = tok.split('+').next().unwrap_or("");
+            if let Some((w_str, _)) = dims_part.split_once('x')
+                && let Ok(_w) = w_str.parse::<u32>()
+            {
+                return Some(1.0);
+            }
+        }
+    }
+    None
+}
+
+/// Detect and cache the display scale factor per session (`virtual` vs `host`).
+pub fn detect_session_scale(in_virtual: bool) -> f64 {
+    if in_virtual {
+        return 1.0;
+    }
+    let cache = SESSION_SCALE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((cached_virt, val)) = *cache.lock().unwrap()
+        && cached_virt == in_virtual
+    {
+        return val;
+    }
+    let mut scale = 1.0_f64;
+    if cfg!(target_os = "macos") {
+        if let Ok(out) = Command::new("osascript")
+            .args([
+                "-l",
+                "JavaScript",
+                "-e",
+                "ObjC.import('AppKit'); var s=$.NSScreen.mainScreen; s ? Number(s.backingScaleFactor) : 1;",
+            ])
+            .output()
+            && out.status.success()
+            && let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()
+            && v.is_finite()
+            && v > 0.0
+        {
+            scale = v;
+        }
+    } else if cfg!(target_os = "windows") {
+        if let Ok(out) = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Add-Type -AssemblyName System.Drawing; $g=[System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); [math]::Round($g.DpiX/96,2)",
+            ])
+            .output()
+            && out.status.success()
+            && let Ok(v) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>()
+            && v.is_finite()
+            && v > 0.0
+        {
+            scale = v;
+        }
+    } else if crate::wayland_input::is_wayland() {
+        if let Some(s) = crate::wayland_input::logical_scale_factor() {
+            scale = s;
+        }
+    } else if let Ok(out) = make_cmd("xrdb").arg("-query").output()
+        && out.status.success()
+        && let Some(s) = parse_xrdb_dpi_scale(&String::from_utf8_lossy(&out.stdout))
+    {
+        scale = s;
+    } else if let Ok(out) = make_cmd("xrandr").arg("--query").output()
+        && out.status.success()
+        && let Some(s) = parse_xrandr_scale(&String::from_utf8_lossy(&out.stdout))
+    {
+        scale = s;
+    }
+    if (scale - 1.0).abs() < 0.01
+        && let Ok(raw) = std::env::var("GDK_SCALE").or_else(|_| std::env::var("QT_SCALE_FACTOR"))
+        && let Ok(v) = raw.trim().parse::<f64>()
+        && v.is_finite()
+        && v > 0.0
+    {
+        scale = v;
+    }
+    crate::log::note(&format!(
+        "computer-use: detected session display_scale={scale:.2}x (virtual={in_virtual})"
+    ));
+    *cache.lock().unwrap() = Some((in_virtual, scale));
+    scale
 }
 
 pub(crate) fn has_bin(name: &str) -> bool {
@@ -278,10 +440,12 @@ pub fn detect_capabilities(enabled: bool) -> ComputerCapabilities {
         None
     };
 
+    let display_scale = detect_session_scale(in_virtual);
     ComputerCapabilities {
         enabled,
         bot_desktop: enabled,
         mode: mode.as_str().into(),
+        display_scale,
         virtual_desktop: vstatus,
         display,
         wayland,
@@ -313,7 +477,10 @@ pub fn computer_bot_desktop_enabled(project: &std::path::Path) -> bool {
 const MAX_ACTS_PER_SESSION: usize = 40;
 const MAX_SCREENS_PER_SESSION: usize = 25;
 
-type AgentShot = (String, &'static str, String);
+struct AgentShot {
+    images: Vec<(String, &'static str)>,
+    text: String,
+}
 
 struct LastAction {
     action: String,
@@ -362,6 +529,7 @@ impl ComputerTools {
     }
 
     async fn handle_screen(&self, grant: &Grant, args: &Value) -> Value {
+        let force_full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
         let region = args.get("region").and_then(|r| {
             let x = r.get("x").and_then(Value::as_f64)?;
             let y = r.get("y").and_then(Value::as_f64)?;
@@ -370,26 +538,37 @@ impl ComputerTools {
             if w <= 20.0 || h <= 20.0 {
                 return None;
             }
-            let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
-            let is_pixels = args.get("coord_space").and_then(Value::as_str) == Some("pixels")
+            let space = last_coord_space();
+            let coord_space = args.get("coord_space").and_then(Value::as_str);
+            if coord_space == Some("image") {
+                let ix = space.image_w.max(1) as f64;
+                let iy = space.image_h.max(1) as f64;
+                Some((
+                    ((x / ix) * space.screen_w as f64).round() as i64,
+                    ((y / iy) * space.screen_h as f64).round() as i64,
+                    ((w / ix) * space.screen_w as f64).round() as i64,
+                    ((h / iy) * space.screen_h as f64).round() as i64,
+                ))
+            } else if coord_space == Some("pixels")
                 || x > 1000.0
                 || y > 1000.0
                 || w > 1000.0
-                || h > 1000.0;
-            if is_pixels {
+                || h > 1000.0
+            {
                 Some((x.round() as i64, y.round() as i64, w.round() as i64, h.round() as i64))
             } else {
                 Some((
-                    ((x / 1000.0) * sw as f64).round() as i64,
-                    ((y / 1000.0) * sh as f64).round() as i64,
-                    ((w / 1000.0) * sw as f64).round() as i64,
-                    ((h / 1000.0) * sh as f64).round() as i64,
+                    ((x / 1000.0) * space.screen_w as f64).round() as i64,
+                    ((y / 1000.0) * space.screen_h as f64).round() as i64,
+                    ((w / 1000.0) * space.screen_w as f64).round() as i64,
+                    ((h / 1000.0) * space.screen_h as f64).round() as i64,
                 ))
             }
         });
         {
             let mut g = self.guard.lock().unwrap();
             if region.is_none()
+                && !force_full
                 && g.consecutive_screens >= 1
                 && !LAST_CAPTURE_STALE.load(Ordering::Relaxed)
                 && last_capture_age_ms() < 2_000
@@ -416,16 +595,21 @@ impl ComputerTools {
             let hint = caps.install_hint.unwrap_or_else(|| "install scrot or grim".into());
             return mcp_err(&format!("No screenshot tool installed. Install with: {hint}"));
         };
-        self.audit(grant, "screenshot", json!({ "backend": backend, "region": region }));
-        let res = tokio::task::spawn_blocking(move || capture_screen_for_agent(&backend, region)).await;
+        self.audit(grant, "screenshot", json!({ "backend": backend, "region": region, "full": force_full }));
+        let res = tokio::task::spawn_blocking(move || {
+            capture_screen_for_agent_opts(&backend, region, force_full, None)
+        })
+        .await;
         match res {
-            Ok(Ok((b64, mime, cursor))) => json!({
-                "content": [
-                    { "type": "image", "data": b64, "mimeType": mime },
-                    { "type": "text", "text": cursor }
-                ],
-                "isError": false
-            }),
+            Ok(Ok(shot)) => {
+                let mut content: Vec<Value> = shot
+                    .images
+                    .into_iter()
+                    .map(|(data, mime)| json!({ "type": "image", "data": data, "mimeType": mime }))
+                    .collect();
+                content.push(json!({ "type": "text", "text": shot.text }));
+                json!({ "content": content, "isError": false })
+            }
             Ok(Err(err)) => mcp_err(&format!("computer_screen failed: {err:#}")),
             Err(err) => mcp_err(&format!("computer_screen panicked: {err}")),
         }
@@ -516,6 +700,19 @@ impl ComputerTools {
         let action_owned = action.to_string();
         let enabled = self.enabled;
         let settle_after = args_owned.get("settle").and_then(Value::as_bool).unwrap_or(false);
+        let force_full = args_owned.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let target_hint: Option<(i64, i64)> = if matches!(action, "click" | "move")
+            && let (Some(nx), Some(ny)) = (
+                args_owned.get("x").and_then(Value::as_f64),
+                args_owned.get("y").and_then(Value::as_f64),
+            )
+        {
+            let space = last_coord_space();
+            let cs = args_owned.get("coord_space").and_then(Value::as_str).unwrap_or("normalized");
+            convert_coord_space_xy(space, cs, nx, ny).ok()
+        } else {
+            None
+        };
         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, Option<AgentShot>)> {
             let msg = run_computer_action(&action_owned, &args_owned)?;
             if wait_after > 0.05 {
@@ -530,7 +727,7 @@ impl ComputerTools {
             let shot = if capture_after {
                 let caps = detect_capabilities(enabled);
                 if let Some(backend) = caps.screenshot_backend {
-                    capture_screen_for_agent(&backend, None).ok()
+                    capture_screen_for_agent_opts(&backend, None, force_full, target_hint).ok()
                 } else {
                     None
                 }
@@ -541,13 +738,15 @@ impl ComputerTools {
         })
         .await;
         match res {
-            Ok(Ok((msg, Some((b64, mime, info))))) => json!({
-                "content": [
-                    { "type": "image", "data": b64, "mimeType": mime },
-                    { "type": "text", "text": format!("{msg}\n{info}") }
-                ],
-                "isError": false
-            }),
+            Ok(Ok((msg, Some(shot)))) => {
+                let mut content: Vec<Value> = shot
+                    .images
+                    .into_iter()
+                    .map(|(data, mime)| json!({ "type": "image", "data": data, "mimeType": mime }))
+                    .collect();
+                content.push(json!({ "type": "text", "text": format!("{msg}\n{}", shot.text) }));
+                json!({ "content": content, "isError": false })
+            }
             Ok(Ok((msg, None))) => mcp_ok(&msg),
             Ok(Err(err)) => mcp_err(&format!("computer_act({action}) failed: {err:#}")),
             Err(err) => mcp_err(&format!("computer_act({action}) panicked: {err}")),
@@ -713,6 +912,11 @@ fn capture_screen_portal() -> anyhow::Result<Vec<u8>> {
 struct GridAndOcrResult {
     jpeg_b64: String,
     jpeg_len: usize,
+    out_w: u32,
+    out_h: u32,
+    frame_hash: String,
+    thumb_b64: Option<String>,
+    used_region: Option<(i64, i64, i64, i64)>,
     clean_b64: Option<String>,
     words: Vec<CachedOcrWord>,
     elements_text: String,
@@ -744,6 +948,7 @@ from PIL import Image, ImageDraw, ImageOps, ImageStat
 last_hash = None
 last_words = []
 last_elements = ''
+last_luma_64 = None
 _pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
 
 def _clamp_region(im_rgb, region):
@@ -755,7 +960,7 @@ def _clamp_region(im_rgb, region):
     rh = max(40, min(sh - ry, rh))
     return rx, ry, rw, rh
 
-def draw_grid_jpeg(im_rgb, region):
+def draw_grid_jpeg(im_rgb, region, force_full=False):
     sw, sh = im_rgb.size
     if region:
         rx, ry, rw, rh = _clamp_region(im_rgb, region)
@@ -766,8 +971,8 @@ def draw_grid_jpeg(im_rgb, region):
             sub = sub.resize((out_w, out_h), Image.Resampling.LANCZOS)
         ox, oy, span_w, span_h = rx, ry, rw, rh
     else:
-        # Compact 896px wide JPEG (~25-45KB) keeps MCP images fast and avoids offload turns.
-        target_w = 896 if sw > 896 else sw
+        # Downscale to <=1280px JPEG quality ~70 (or keep native res when force_full=True).
+        target_w = sw if force_full else (1280 if sw > 1280 else sw)
         scale = target_w / float(sw)
         out_w, out_h = int(round(sw * scale)), int(round(sh * scale))
         sub = im_rgb.resize((out_w, out_h), Image.Resampling.BILINEAR) if out_w != sw else im_rgb
@@ -869,9 +1074,10 @@ def draw_grid_jpeg(im_rgb, region):
 
         im_grid = Image.alpha_composite(rgba, overlay).convert('RGB')
     jpg_buf = io.BytesIO()
-    im_grid.save(jpg_buf, format='JPEG', quality=65, optimize=True)
+    q = 88 if force_full else 70
+    im_grid.save(jpg_buf, format='JPEG', quality=q, optimize=True)
     jpg_raw = jpg_buf.getvalue()
-    return base64.b64encode(jpg_raw).decode('ascii'), len(jpg_raw), sw, sh
+    return base64.b64encode(jpg_raw).decode('ascii'), len(jpg_raw), sw, sh, out_w, out_h
 
 def tesseract_words(gray_img, inv_scale):
     obuf = io.BytesIO()
@@ -1124,6 +1330,57 @@ def encode_preview_jpeg(img, since_hash):
         'data': base64.b64encode(jbuf.getvalue()).decode('ascii'),
     }
 
+def encode_thumb_jpeg_b64(img):
+    sw, sh = img.size
+    tw = 256 if sw > 256 else sw
+    th = max(1, int(round(sh * (tw / float(max(1, sw))))))
+    t = img.resize((tw, th), Image.Resampling.BILINEAR)
+    jbuf = io.BytesIO()
+    t.save(jbuf, format='JPEG', quality=60)
+    return base64.b64encode(jbuf.getvalue()).decode('ascii')
+
+def _compute_frame_luma_and_hash(im_rgb):
+    tiny = im_rgb.convert('L').resize((64, 36), Image.Resampling.BILINEAR)
+    raw_bytes = tiny.tobytes()
+    return raw_bytes, hashlib.md5(raw_bytes).hexdigest()
+
+def _local_action_crop_if_contained(sw, sh, luma_now, target_xy):
+    global last_luma_64
+    if last_luma_64 is None or target_xy is None or len(last_luma_64) != len(luma_now):
+        return None
+    tx, ty = int(target_xy[0]), int(target_xy[1])
+    cw, ch = min(640, sw), min(420, sh)
+    rx = max(0, min(sw - cw, tx - cw // 2))
+    ry = max(0, min(sh - ch, ty - ch // 2))
+    # Expand tolerance band by 1 grid cell around crop when checking outside changes.
+    gx0 = max(0, int((rx / float(sw)) * 64) - 1)
+    gy0 = max(0, int((ry / float(sh)) * 36) - 1)
+    gx1 = min(64, int(((rx + cw) / float(sw)) * 64) + 1)
+    gy1 = min(36, int(((ry + ch) / float(sh)) * 36) + 1)
+    outside_diff = 0
+    outside_cnt = 0
+    inside_diff = 0
+    inside_cnt = 0
+    for y in range(36):
+        row = y * 64
+        for x in range(64):
+            d = abs(luma_now[row + x] - last_luma_64[row + x])
+            if gx0 <= x < gx1 and gy0 <= y < gy1:
+                if d > 8:
+                    inside_diff += 1
+                inside_cnt += 1
+            else:
+                if d > 8:
+                    outside_diff += 1
+                outside_cnt += 1
+    # If dialogs/navigation altered the outside screen (>1.5% cells changed outside crop), use full capture.
+    if outside_cnt > 0 and (outside_diff / float(outside_cnt)) > 0.015:
+        return None
+    # If nothing changed anywhere, return None so caller sees frame_hash unchanged check.
+    if inside_diff == 0:
+        return None
+    return [rx, ry, cw, ch]
+
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1145,20 +1402,39 @@ for line in sys.stdin:
         else:
             region = req.get('region')
             want_clean = bool(req.get('want_clean', False))
+            force_full = bool(req.get('force_full', False))
             hud_rect = req.get('hud_rect')
+            action_target = req.get('action_target')
             sw_hdr, sh_hdr = im_rgb.size
+            luma_64, frame_hash = _compute_frame_luma_and_hash(im_rgb)
+            if not region and not force_full and action_target:
+                region = _local_action_crop_if_contained(sw_hdr, sh_hdr, luma_64, action_target)
+            last_luma_64 = luma_64
             fut_clean = _pool.submit(encode_clean_jpeg_b64, im_rgb) if want_clean else None
+            fut_thumb = _pool.submit(encode_thumb_jpeg_b64, im_rgb) if (region and action_target) else None
             if region:
-                fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, region)
+                fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, region, force_full)
                 fut_ocr = _pool.submit(run_region_ocr, im_rgb, region, sw_hdr, sh_hdr, hud_rect)
-                jpeg_b64, jpeg_len, sw, sh = fut_grid.result()
+                jpeg_b64, jpeg_len, sw, sh, out_w, out_h = fut_grid.result()
                 words, elements_text = fut_ocr.result()
             else:
-                fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, None)
+                fut_grid = _pool.submit(draw_grid_jpeg, im_rgb, None, force_full)
                 fut_ocr = _pool.submit(run_fast_ocr, im_rgb, sw_hdr, sh_hdr, hud_rect)
-                jpeg_b64, jpeg_len, sw, sh = fut_grid.result()
+                jpeg_b64, jpeg_len, sw, sh, out_w, out_h = fut_grid.result()
                 words, elements_text = fut_ocr.result()
-            resp = {'ok': True, 'jpeg_b64': jpeg_b64, 'jpeg_len': jpeg_len, 'words': words, 'elements_text': elements_text}
+            resp = {
+                'ok': True,
+                'jpeg_b64': jpeg_b64,
+                'jpeg_len': jpeg_len,
+                'out_w': out_w,
+                'out_h': out_h,
+                'frame_hash': frame_hash,
+                'used_region': region,
+                'words': words,
+                'elements_text': elements_text,
+            }
+            if fut_thumb is not None:
+                resp['thumb_b64'] = fut_thumb.result()
             if fut_clean is not None:
                 resp['clean_b64'] = fut_clean.result()
     except Exception as e:
@@ -1260,11 +1536,15 @@ fn annotate_grid_and_ocr(
     raw_bytes: &[u8],
     region: Option<(i64, i64, i64, i64)>,
     want_clean: bool,
+    force_full: bool,
+    action_target: Option<(i64, i64)>,
 ) -> Option<GridAndOcrResult> {
     let mut payload = json!({
         "mode": "grid_ocr",
         "region": region.map(|(x, y, w, h)| json!([x, y, w, h])),
         "want_clean": want_clean,
+        "force_full": force_full,
+        "action_target": action_target.map(|(x, y)| json!([x, y])),
     });
     if let Some((hx, hy, hw, hh)) = crate::desktop_overlay::active_hud_rect() {
         payload["hud_rect"] = json!([hx, hy, hw, hh]);
@@ -1276,6 +1556,26 @@ fn annotate_grid_and_ocr(
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .unwrap_or_else(|| (jpeg_b64.len() * 3) / 4);
+    let out_w = parsed.get("out_w").and_then(Value::as_u64).unwrap_or(1280) as u32;
+    let out_h = parsed.get("out_h").and_then(Value::as_u64).unwrap_or(720) as u32;
+    let frame_hash = parsed
+        .get("frame_hash")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let thumb_b64 = parsed.get("thumb_b64").and_then(Value::as_str).map(str::to_string);
+    let used_region = parsed.get("used_region").and_then(Value::as_array).and_then(|arr| {
+        if arr.len() == 4 {
+            Some((
+                arr[0].as_i64()?,
+                arr[1].as_i64()?,
+                arr[2].as_i64()?,
+                arr[3].as_i64()?,
+            ))
+        } else {
+            None
+        }
+    });
     let clean_b64 = parsed.get("clean_b64").and_then(Value::as_str).map(str::to_string);
     let mut words = Vec::new();
     if let Some(arr) = parsed.get("words").and_then(Value::as_array) {
@@ -1307,7 +1607,18 @@ fn annotate_grid_and_ocr(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    Some(GridAndOcrResult { jpeg_b64, jpeg_len, clean_b64, words, elements_text })
+    Some(GridAndOcrResult {
+        jpeg_b64,
+        jpeg_len,
+        out_w,
+        out_h,
+        frame_hash,
+        thumb_b64,
+        used_region,
+        clean_b64,
+        words,
+        elements_text,
+    })
 }
 
 /// macOS `screencapture` still pops the floating thumbnail (and, on some releases, the
@@ -1477,50 +1788,124 @@ fn capture_screen(backend: &str) -> anyhow::Result<(String, String)> {
     Ok((b64, info))
 }
 
-/// Capture desktop screen for an agent: caches clean image for the UI, returns a compact
-/// gridded JPEG AND a text map of visible UI labels + exact `(x, y)` click centers.
 fn capture_screen_for_agent(
     backend: &str,
     region: Option<(i64, i64, i64, i64)>,
-) -> anyhow::Result<(String, &'static str, String)> {
-    let raw_bytes = capture_screen_bytes_fast(backend)?;
+) -> anyhow::Result<AgentShot> {
+    capture_screen_for_agent_opts(backend, region, false, None)
+}
+
+/// Capture desktop screen for an agent: caches clean image for the UI, skips unchanged full
+/// frames (with brief wait-and-retry so slow page transitions settle), supports localized post-action
+/// region crops + thumbnails, and records exact `{image_w, image_h, screen_w, screen_h, scale}` metadata.
+fn capture_screen_for_agent_opts(
+    backend: &str,
+    region: Option<(i64, i64, i64, i64)>,
+    force_full: bool,
+    action_target: Option<(i64, i64)>,
+) -> anyhow::Result<AgentShot> {
+    let mut raw_bytes = capture_screen_bytes_fast(backend)?;
+    let in_virtual = crate::virtual_desktop::active_virtual_display().is_some();
+    let scale = detect_session_scale(in_virtual);
+    let mut res_opt = annotate_grid_and_ocr(&raw_bytes, region, !raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), force_full, action_target);
+
+    // Skip unchanged full frames cleanly — but retry once after 160ms so slow page transitions aren't missed.
+    if region.is_none()
+        && !force_full
+        && let Some(ref res) = res_opt
+        && !res.frame_hash.is_empty()
+    {
+        let prev_hash = LAST_AGENT_FRAME_HASH
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap()
+            .clone();
+        if prev_hash.as_deref() == Some(res.frame_hash.as_str()) {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            if let Ok(retry_bytes) = capture_screen_bytes_fast(backend)
+                && let Some(retry_res) = annotate_grid_and_ocr(
+                    &retry_bytes,
+                    region,
+                    !retry_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    force_full,
+                    action_target,
+                )
+            {
+                raw_bytes = retry_bytes;
+                let still_same = prev_hash.as_deref() == Some(retry_res.frame_hash.as_str());
+                res_opt = Some(retry_res);
+                if still_same {
+                    let space = last_coord_space();
+                    LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
+                    record_capture_time();
+                    return Ok(AgentShot {
+                        images: Vec::new(),
+                        text: format!(
+                            "No visual change since previous frame (image: {}x{}, screen: {}x{}, scale: {scale:.2}x). Pass `full: true` if you want a fresh frame.",
+                            space.image_w, space.image_h, space.screen_w, space.screen_h
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     let is_png = raw_bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    let dims = image_dimensions(&raw_bytes)
-        .map(|(w, h)| {
-            crate::wayland_input::record_screen_dims(w, h);
-            format!("screen: {w}x{h} ")
-        })
-        .unwrap_or_default();
+    let (sw, sh) = image_dimensions(&raw_bytes).unwrap_or((1920, 1080));
+    crate::wayland_input::record_screen_dims(sw, sh);
+    let dims = format!("screen: {sw}x{sh} ");
     let cursor = get_cursor_pos().unwrap_or_else(|_| "cursor: unknown".into());
     let clean_info = format!("Captured screen via {backend} ({dims}{} bytes). {cursor}", raw_bytes.len());
     *LAST_CAPTURE_RAW.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(raw_bytes.clone());
     LAST_CAPTURE_STALE.store(false, Ordering::Relaxed);
     record_capture_time();
 
-    let res_opt = annotate_grid_and_ocr(&raw_bytes, region, !is_png);
     if let Some(clean_j) = res_opt.as_ref().and_then(|r| r.clean_b64.clone()) {
         *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_j, clean_info.clone()));
+    } else if let Some(prev) = preview_via_vision_worker(&raw_bytes, None).and_then(|p| p.data) {
+        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((prev, clean_info.clone()));
     } else if is_png {
         let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
         *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((clean_b64, clean_info.clone()));
-    } else if let Some(prev) = preview_via_vision_worker(&raw_bytes, None).and_then(|p| p.data) {
-        *LAST_CAPTURE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((prev, clean_info.clone()));
     }
 
-    let (agent_b64, encoded_len, mime, elements_text) = match res_opt {
+    let (images, encoded_len, elements_text, out_w, out_h, used_region) = match res_opt {
         Some(res) => {
             if !res.words.is_empty() {
                 set_cached_ocr(res.words);
             } else {
                 clear_cached_ocr();
             }
-            (res.jpeg_b64, res.jpeg_len, "image/jpeg", res.elements_text)
+            if !res.frame_hash.is_empty() {
+                *LAST_AGENT_FRAME_HASH.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(res.frame_hash);
+            }
+            let space = ScreenCoordSpace {
+                image_w: res.out_w,
+                image_h: res.out_h,
+                screen_w: sw,
+                screen_h: sh,
+                scale,
+            };
+            *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(space);
+            let mut imgs = vec![(res.jpeg_b64, "image/jpeg")];
+            if let Some(thumb) = res.thumb_b64 {
+                imgs.push((thumb, "image/jpeg"));
+            }
+            (imgs, res.jpeg_len, res.elements_text, res.out_w, res.out_h, res.used_region)
         }
         None => {
             clear_cached_ocr();
+            let space = ScreenCoordSpace {
+                image_w: sw,
+                image_h: sh,
+                screen_w: sw,
+                screen_h: sh,
+                scale,
+            };
+            *LAST_CAPTURE_SPACE.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(space);
             if is_png {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
-                (b64, raw_bytes.len(), "image/png", String::new())
+                (vec![(b64, "image/png")], raw_bytes.len(), String::new(), sw, sh, region)
             } else {
                 bail!("Vision worker failed to encode screen frame");
             }
@@ -1533,26 +1918,34 @@ fn capture_screen_for_agent(
     } else {
         String::new()
     };
-    let grid_note = if let Some((x, y, w, h)) = region {
+    let space_note = format!(
+        "Coordinates are in {out_w}x{out_h} image (screen: {sw}x{sh}, scale: {scale:.2}x); send 0–1000 normalized (default) or image pixels with coord_space:'image'."
+    );
+    let eff_region = used_region.or(region);
+    let grid_note = if let Some((x, y, w, h)) = eff_region {
+        let thumb_note = if images.len() > 1 { " + full-screen thumbnail" } else { "" };
         if elements_text.is_empty() {
-            format!("Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.{win_ctx}")
+            format!("Focused region ({x},{y} {w}x{h} px{thumb_note}, 50-unit 0–1000 grid). {space_note}{win_ctx}")
         } else {
             format!(
-                "Zoomed region ({x},{y} {w}x{h} px) with 50-unit normalized 0–1000 grid.{win_ctx}\nVisible UI elements (exact 0–1000 full-screen coordinates):\n{elements_text}"
+                "Focused region ({x},{y} {w}x{h} px{thumb_note}, 50-unit 0–1000 grid). {space_note}{win_ctx}\nVisible UI elements (exact 0–1000 full-screen coordinates):\n{elements_text}"
             )
         }
     } else if !elements_text.is_empty() {
         format!(
-            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).{win_ctx}\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
+            "Compact {}KB JPEG ({space_note}).{win_ctx}\nVisible UI elements (exact 0–1000 coordinates — pass directly to click(x,y) or batch; skip read_file unless visual layout is ambiguous):\n{elements_text}",
             encoded_len / 1024
         )
     } else {
         format!(
-            "Compact {}KB normalized 0–1000 grid (0,0 top-left -> 500,500 center -> 999,999 bottom-right).{win_ctx}\nPrefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) or pass 0–1000 coordinates to click(x,y).",
+            "Compact {}KB JPEG ({space_note}).{win_ctx}\nPrefer computer_act(action='click_text', text='...', wait_after=1.0, capture_after=true) or pass 0–1000 coordinates to click(x,y).",
             encoded_len / 1024
         )
     };
-    Ok((agent_b64, mime, format!("{clean_info} {grid_note}")))
+    Ok(AgentShot {
+        images,
+        text: format!("{clean_info} {grid_note}"),
+    })
 }
 
 fn parse_ocr_matches(arr: &[Value], query: &str) -> Vec<OcrMatch> {
@@ -2431,7 +2824,9 @@ pub(crate) fn inspect_point_crop(
     let ch = (crop_h as i64).clamp(80, sh as i64);
     let rx = (px - cw / 2).clamp(0, (sw as i64 - cw).max(0));
     let ry = (py - ch / 2).clamp(0, (sh as i64 - ch).max(0));
-    let (b64, mime, mut info) = capture_screen_for_agent(&backend, Some((rx, ry, cw, ch)))?;
+    let shot = capture_screen_for_agent(&backend, Some((rx, ry, cw, ch)))?;
+    let (b64, mime) = shot.images.into_iter().next().context("inspect crop returned no image")?;
+    let mut info = shot.text;
     if let Some(words) = get_cached_ocr() {
         let near: Vec<String> = words
             .iter()
@@ -2448,6 +2843,90 @@ pub(crate) fn inspect_point_crop(
         }
     }
     Ok((b64, mime, info))
+}
+
+/// Convert input coordinates from `"normalized"` (`0..=1000`), `"image"` (`0..image_w × 0..image_h`),
+/// or `"pixels"` (`0..screen_w × 0..screen_h`) using the single-source-of-truth [`ScreenCoordSpace`],
+/// rejecting out-of-range coordinates with a clear diagnostic error instead of silently clamping garbage.
+pub(crate) fn convert_coord_space_xy(
+    space: ScreenCoordSpace,
+    coord_space: &str,
+    x: f64,
+    y: f64,
+) -> anyhow::Result<(i64, i64)> {
+    if !x.is_finite() || !y.is_finite() {
+        bail!("coordinates ({x}, {y}) must be finite numbers");
+    }
+    let sw = space.screen_w.max(1) as f64;
+    let sh = space.screen_h.max(1) as f64;
+    let iw = space.image_w.max(1) as f64;
+    let ih = space.image_h.max(1) as f64;
+    let (raw_px, raw_py) = match coord_space {
+        "normalized" => {
+            if !(0.0..=1000.0).contains(&x) || !(0.0..=1000.0).contains(&y) {
+                bail!(
+                    "normalized coordinates ({x}, {y}) out of valid 0..=1000 range (image: {}x{}, screen: {}x{}, scale: {:.2}x)",
+                    space.image_w,
+                    space.image_h,
+                    space.screen_w,
+                    space.screen_h,
+                    space.scale
+                );
+            }
+            denorm_xy(x, y, space.screen_w, space.screen_h)
+        }
+        "image" => {
+            if x < 0.0 || y < 0.0 || x > iw || y > ih {
+                bail!(
+                    "image coordinates ({x}, {y}) out of bounds for {}x{} image (screen: {}x{}, scale: {:.2}x)",
+                    space.image_w,
+                    space.image_h,
+                    space.screen_w,
+                    space.screen_h,
+                    space.scale
+                );
+            }
+            let px = ((x * sw) / iw).round() as i64;
+            let py = ((y * sh) / ih).round() as i64;
+            (
+                px.clamp(0, space.screen_w.saturating_sub(1) as i64),
+                py.clamp(0, space.screen_h.saturating_sub(1) as i64),
+            )
+        }
+        _ => {
+            if x < 0.0 || y < 0.0 || x > 16384.0 || y > 16384.0 {
+                bail!("coordinates ({x}, {y}) out of valid screen range 0..=16384");
+            }
+            if space.screen_w > 0 && space.screen_h > 0 && (x > sw + 2.0 || y > sh + 2.0) {
+                bail!(
+                    "pixel coordinates ({x}, {y}) exceed screen {}x{} (image: {}x{}, scale: {:.2}x)",
+                    space.screen_w,
+                    space.screen_h,
+                    space.image_w,
+                    space.image_h,
+                    space.scale
+                );
+            }
+            (
+                x.round().clamp(0.0, (space.screen_w.saturating_sub(1)) as f64) as i64,
+                y.round().clamp(0.0, (space.screen_h.saturating_sub(1)) as f64) as i64,
+            )
+        }
+    };
+    Ok((raw_px, raw_py))
+}
+
+/// Convert captured screen pixel coordinates into logical OS pointer coordinates when the OS
+/// capture API returns Retina physical pixels while the pointer injector expects logical points.
+pub(crate) fn screen_to_os_pointer_xy(px: i64, py: i64, scale: f64) -> (i64, i64) {
+    if cfg!(target_os = "macos") && scale > 1.01 {
+        (
+            (px as f64 / scale).round() as i64,
+            (py as f64 / scale).round() as i64,
+        )
+    } else {
+        (px, py)
+    }
 }
 
 fn denorm_xy(nx: f64, ny: f64, sw: u32, sh: u32) -> (i64, i64) {
@@ -2528,11 +3007,28 @@ fn wait_and_activate_virtual_window(terms: &[String], maximize: bool, timeout_ms
 }
 
 fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
-    let normalized = is_normalized_coords(args);
-    let (sw, sh) = crate::wayland_input::last_screen_dims().unwrap_or((1920, 1080));
+    let mut space = last_coord_space();
+    if let (Some(iw), Some(ih)) = (
+        args.get("image_w").and_then(Value::as_u64),
+        args.get("image_h").and_then(Value::as_u64),
+    ) && iw > 0
+        && ih > 0
+    {
+        space.image_w = iw as u32;
+        space.image_h = ih as u32;
+    }
+    let coord_space = if is_normalized_coords(args) {
+        "normalized"
+    } else if args.get("coord_space").and_then(Value::as_str) == Some("image") {
+        "image"
+    } else {
+        "pixels"
+    };
+    let normalized = coord_space == "normalized";
+    let (sw, sh) = (space.screen_w, space.screen_h);
 
-    // Resolve `box: [left, top, right, bottom]` geometric center, and denormalize `0..1000`
-    // coordinates into real screen pixels when `coord_space == "normalized"`.
+    // Resolve `box: [left, top, right, bottom]` geometric center, validate bounds strictly, and
+    // map normalized / image-space / scaled coordinates into real screen coordinates.
     let mut normalized_args = args.clone();
     if matches!(action, "click" | "move" | "scroll")
         && let Some((cx, cy)) = resolve_box_center(args)
@@ -2541,25 +3037,26 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
         obj.insert("x".into(), json!(cx));
         obj.insert("y".into(), json!(cy));
     }
-    if normalized
-        && matches!(action, "click" | "move" | "scroll" | "drag")
+    if matches!(action, "click" | "move" | "scroll" | "drag")
         && let Some(obj) = normalized_args.as_object_mut()
     {
         if let (Some(nx), Some(ny)) = (
             obj.get("x").and_then(Value::as_f64),
             obj.get("y").and_then(Value::as_f64),
         ) {
-            let (px, py) = denorm_xy(nx, ny, sw, sh);
-            obj.insert("x".into(), json!(px));
-            obj.insert("y".into(), json!(py));
+            let (px, py) = convert_coord_space_xy(space, coord_space, nx, ny)?;
+            let (ox, oy) = screen_to_os_pointer_xy(px, py, space.scale);
+            obj.insert("x".into(), json!(ox));
+            obj.insert("y".into(), json!(oy));
         }
         if let (Some(tnx), Some(tny)) = (
             obj.get("to_x").and_then(Value::as_f64),
             obj.get("to_y").and_then(Value::as_f64),
         ) {
-            let (tpx, tpy) = denorm_xy(tnx, tny, sw, sh);
-            obj.insert("to_x".into(), json!(tpx));
-            obj.insert("to_y".into(), json!(tpy));
+            let (tpx, tpy) = convert_coord_space_xy(space, coord_space, tnx, tny)?;
+            let (tox, toy) = screen_to_os_pointer_xy(tpx, tpy, space.scale);
+            obj.insert("to_x".into(), json!(tox));
+            obj.insert("to_y".into(), json!(toy));
         }
     }
     let args = &normalized_args;
@@ -2585,12 +3082,12 @@ fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
                 std::thread::sleep(std::time::Duration::from_millis(55));
             }
             let mut sub_step = step.clone();
-            if normalized
+            if coord_space != "pixels"
                 && let Some(obj) = sub_step.as_object_mut()
                 && !obj.contains_key("coord_space")
                 && obj.get("normalized").and_then(Value::as_bool) != Some(false)
             {
-                obj.insert("coord_space".into(), json!("normalized"));
+                obj.insert("coord_space".into(), json!(coord_space));
             }
             let r = run_computer_action(sub_act, &sub_step)?;
             results.push(format!("{}. {r}", i + 1));
@@ -3298,6 +3795,10 @@ impl Extension for ComputerTools {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "full": {
+                            "type": "boolean",
+                            "description": "Optional: pass true only when tiny text requires full native resolution instead of fast 1280px JPEG or skipping unchanged frames"
+                        },
                         "region": {
                             "type": "object",
                             "description": "Optional zoom crop in normalized 0–1000 screen units",
@@ -3338,7 +3839,12 @@ impl Extension for ComputerTools {
                         "near_y": { "type": "integer", "description": "Optional approximate normalized Y (0–999) to disambiguate multiple matches for click_text" },
                         "prefer": { "type": "string", "enum": ["right", "left", "top", "bottom"], "description": "Optional tie-breaker when click_text matches multiple spots (e.g. 'right' for right-aligned action buttons)" },
                         "occurrence": { "type": "integer", "description": "Optional 1-based occurrence index (or -1 for last) for click_text" },
-                        "x": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Normalized X coordinate in 0–999 (0=left edge, 500=center, 999=right edge)" },
+                        "coord_space": {
+                            "type": "string",
+                            "enum": ["normalized", "image", "pixels"],
+                            "description": "Coordinate space for x/y/to_x/to_y: `normalized` 0..1000 (default), `image` pixels matching returned image WxH, or raw `pixels` matching screen WxH"
+                        },
+                        "x": { "type": "integer", "minimum": 0, "maximum": 16384, "description": "Coordinate X in selected coord_space (default normalized 0–999)" },
                         "y": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Normalized Y coordinate in 0–999 (0=top edge, 500=center, 999=bottom edge)" },
                         "box": {
                             "type": "array",
@@ -3560,6 +4066,7 @@ mod tests {
 
     #[test]
     fn vision_worker_region_ocr_returns_global_coords() {
+        let _guard = VISION_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
         if !has_bin("python3") || !has_bin("tesseract") {
             return;
         }
@@ -3581,7 +4088,7 @@ mod tests {
         }
         let b64 = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let Ok(png) = base64::engine::general_purpose::STANDARD.decode(&b64) else { return };
-        let res = annotate_grid_and_ocr(&png, Some((600, 350, 380, 220)), false)
+        let res = annotate_grid_and_ocr(&png, Some((600, 350, 380, 220)), false, false, None)
             .expect("vision worker region OCR result");
         assert!(
             res.elements_text.contains("UMass") || res.elements_text.contains("Admit"),
@@ -3592,5 +4099,101 @@ mod tests {
         let w = &res.words[0];
         assert!(w.x >= 600 && w.x < 980, "expected global X inside region, got {}", w.x);
         assert!(w.y >= 350 && w.y < 570, "expected global Y inside region, got {}", w.y);
+    }
+
+    #[test]
+    fn regression_click_scales_from_1536x864_and_image_space_to_1920x1080() {
+        // Reproduces 1536x864 (1.25x scaled desktop) -> 1920x1080 physical screen click scaling bug.
+        let space_scaled = ScreenCoordSpace {
+            image_w: 1536,
+            image_h: 864,
+            screen_w: 1920,
+            screen_h: 1080,
+            scale: 1.25,
+        };
+        let (px, py) = convert_coord_space_xy(space_scaled, "image", 768.0, 432.0).unwrap();
+        assert_eq!((px, py), (960, 540));
+        let (qx, qy) = convert_coord_space_xy(space_scaled, "image", 1200.0, 600.0).unwrap();
+        assert_eq!((qx, qy), (1500, 750));
+
+        // 1280px downscaled model image -> 1920x1080 physical screen.
+        let space_1280 = ScreenCoordSpace {
+            image_w: 1280,
+            image_h: 720,
+            screen_w: 1920,
+            screen_h: 1080,
+            scale: 1.0,
+        };
+        assert_eq!(convert_coord_space_xy(space_1280, "image", 640.0, 360.0).unwrap(), (960, 540));
+
+        // Out-of-range coordinates are strictly rejected instead of silently clamping garbage.
+        assert!(convert_coord_space_xy(space_1280, "normalized", 1500.0, 500.0).is_err());
+        assert!(convert_coord_space_xy(space_1280, "normalized", -5.0, 500.0).is_err());
+        assert!(convert_coord_space_xy(space_1280, "image", 1900.0, 500.0).is_err());
+
+        // XRDB DPI / xrandr scale parsing.
+        assert_eq!(parse_xrdb_dpi_scale("Xft.dpi:\t120\n"), Some(1.25));
+        assert_eq!(parse_xrdb_dpi_scale("Xft.dpi: 192\n"), Some(2.0));
+        assert_eq!(parse_xrandr_scale("eDP-1 connected primary 1920x1080+0+0"), Some(1.0));
+    }
+
+    static VISION_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    #[test]
+    fn vision_worker_downscales_and_localizes_crop() {
+        let _guard = VISION_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap();
+        let render = |cmd: &str| -> Option<Vec<u8>> {
+            let out = Command::new("python3").args(["-c", cmd]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let b64 = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            base64::engine::general_purpose::STANDARD.decode(&b64).ok()
+        };
+        let Some(png1) = render(
+            "import base64, io; from PIL import Image; import cairo; \
+             im = Image.new('RGB', (1920, 1080), (240, 240, 240)); \
+             buf = io.BytesIO(); im.save(buf, format='PNG'); print(base64.b64encode(buf.getvalue()).decode())",
+        ) else {
+            return;
+        };
+        let Some(png2) = render(
+            "import base64, io; from PIL import Image, ImageDraw; import cairo; \
+             im = Image.new('RGB', (1920, 1080), (240, 240, 240)); \
+             ImageDraw.Draw(im).rectangle([860, 480, 980, 560], fill=(20, 20, 20)); \
+             buf = io.BytesIO(); im.save(buf, format='PNG'); print(base64.b64encode(buf.getvalue()).decode())",
+        ) else {
+            return;
+        };
+        let Some(png3) = render(
+            "import base64, io; from PIL import Image, ImageDraw; import cairo; \
+             im = Image.new('RGB', (1920, 1080), (20, 20, 20)); \
+             ImageDraw.Draw(im).rectangle([860, 480, 980, 560], fill=(240, 240, 240)); \
+             buf = io.BytesIO(); im.save(buf, format='PNG'); print(base64.b64encode(buf.getvalue()).decode())",
+        ) else {
+            return;
+        };
+
+        // Default frame: 1920x1080 capture is downscaled to 1280x720 JPEG with frame hash.
+        let r0 = annotate_grid_and_ocr(&png1, None, true, false, None).expect("frame 0");
+        assert_eq!((r0.out_w, r0.out_h), (1280, 720));
+        assert!(!r0.frame_hash.is_empty());
+        assert!(r0.used_region.is_none());
+
+        // On-demand full-resolution capture keeps 1920x1080 native pixels.
+        let r1 = annotate_grid_and_ocr(&png1, None, true, true, None).expect("frame 1");
+        assert_eq!((r1.out_w, r1.out_h), (1920, 1080));
+        assert_eq!(r1.frame_hash, r0.frame_hash);
+
+        // Frame 2: only the area around (920, 520) changed -> localized 640x420 crop + 256px thumb.
+        let r2 = annotate_grid_and_ocr(&png2, None, true, false, Some((920, 520))).expect("frame 2");
+        assert_ne!(r2.frame_hash, r1.frame_hash);
+        let (_, _, cw, ch) = r2.used_region.expect("localized crop expected when outside unchanged");
+        assert_eq!((cw, ch), (640, 420));
+        assert!(r2.thumb_b64.is_some());
+
+        // Frame 3: widespread visual change outside target crop -> automatic fallback to full frame.
+        let r3 = annotate_grid_and_ocr(&png3, None, true, false, Some((920, 520))).expect("frame 3");
+        assert!(r3.used_region.is_none(), "expected full capture fallback on outside change");
     }
 }

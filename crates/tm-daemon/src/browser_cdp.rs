@@ -706,7 +706,7 @@ __COLLECT_ROOTS__
   return {
     url: location.href,
     title: document.title || '',
-    viewport: { w: vw, h: vh, scrollY: Math.round(window.scrollY || 0), scrollHeight: Math.round((document.documentElement && document.documentElement.scrollHeight) || vh) },
+    viewport: { w: vw, h: vh, dpr: Number(window.devicePixelRatio || 1), scrollY: Math.round(window.scrollY || 0), scrollHeight: Math.round((document.documentElement && document.documentElement.scrollHeight) || vh) },
     count: elements.length,
     elements,
     page_text: pageText,
@@ -1556,8 +1556,22 @@ impl BrowserCdpTools {
                     let p = page.as_mut().context("no active browser tab")?;
                     let dx = step.get("delta_x").or_else(|| step.get("dx")).and_then(Value::as_f64).unwrap_or(0.0);
                     let dy = step.get("delta_y").or_else(|| step.get("dy")).and_then(Value::as_f64).unwrap_or(500.0);
-                    let x = step.get("x").and_then(Value::as_f64).unwrap_or(640.0);
-                    let y = step.get("y").and_then(Value::as_f64).unwrap_or(420.0);
+                    let norm = step.get("coord_space").and_then(Value::as_str) == Some("normalized")
+                        || step.get("normalized").and_then(Value::as_bool) == Some(true);
+                    let (mut x, mut y) = (
+                        step.get("x").and_then(Value::as_f64).unwrap_or(if norm { 500.0 } else { 640.0 }),
+                        step.get("y").and_then(Value::as_f64).unwrap_or(if norm { 500.0 } else { 420.0 }),
+                    );
+                    if norm {
+                        let vp = p
+                            .eval_json("[window.innerWidth||1920, window.innerHeight||1080]")
+                            .await
+                            .ok();
+                        let vw = vp.as_ref().and_then(|v| v[0].as_f64()).filter(|&n| n > 0.0).unwrap_or(1920.0);
+                        let vh = vp.as_ref().and_then(|v| v[1].as_f64()).filter(|&n| n > 0.0).unwrap_or(1080.0);
+                        x = ((x.clamp(0.0, 1000.0) / 1000.0) * vw).round();
+                        y = ((y.clamp(0.0, 1000.0) / 1000.0) * vh).round();
+                    }
                     p.dispatch_scroll(dx, dy, x, y).await?;
                     crate::computer_use::mark_capture_stale();
                     results.push(json!({ "step": i, "action": "scroll", "delta_x": dx, "delta_y": dy }));

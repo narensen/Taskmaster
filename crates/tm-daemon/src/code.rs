@@ -1642,6 +1642,17 @@ impl CodeTools {
             .call(grant, mcp_tool, &call_args)
             .await
             .context(format!("`{mcp_tool}` is not available for this role"))?;
+        if let Some(items) = reply["content"].as_array() {
+            for item in items {
+                if item["type"].as_str() == Some("image")
+                    && let Some(data) = item["data"].as_str()
+                    && !data.is_empty()
+                {
+                    let mime = item["mimeType"].as_str().unwrap_or("image/jpeg");
+                    self.push_captured_image(grant, mime.to_string(), data.to_string());
+                }
+            }
+        }
         Self::unwrap_mcp_reply(reply, "computer action failed")
     }
 

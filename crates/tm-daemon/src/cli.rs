@@ -1541,6 +1541,7 @@ fn build_run_config(
     config.offline = opts.offline || offline_env_enabled();
     config.brownfield_scout = settings.scout.enabled;
     config.brownfield_scout_min_files = settings.scout.min_files;
+    config.quota = settings.quota.clone();
     config.prices = load_price_table(settings, project, opts.prices_file)?;
     config.remote = settings.remote();
     Ok(config)
@@ -2062,6 +2063,7 @@ fn format_watch_event(ev: &Event) -> Option<String> {
         Event::FollowUp => Some("[turn]   follow-up".into()),
         Event::AgentTurn { plan } => Some(format!("[turn]   agent turn ({} unit(s))", plan.pages.len())),
         Event::Resumed => Some("[run]    resumed".into()),
+        Event::EscalateToPlanner => Some("[plan]   escalated to planner".into()),
         Event::Cancelled => Some("[run]    cancelled".into()),
     }
 }
@@ -2103,13 +2105,21 @@ async fn run_resume(args: ResumeArgs) -> anyhow::Result<CliResult> {
     let run_id = pick_run_id(&records, args.run_id.as_deref(), |_, phase| phase != RunPhase::Done)?;
 
     let saved_req = records.request(&run_id)?.unwrap_or_default();
+    let saved_state = records.run_state(&run_id).ok().flatten();
     let events = records.events(&run_id)?;
     let status = records.status(&run_id)?;
-    if events.is_empty() && status.is_none() && saved_req.prompt.is_none() && saved_req.plan.is_none() {
+    if events.is_empty() && status.is_none() && saved_state.is_none() && saved_req.prompt.is_none() && saved_req.plan.is_none() {
         bail!("there is no run `{run_id}` in {}", project.display());
     }
-    let was_cancelled = events.last() == Some(&Event::Cancelled)
-        || status.as_ref().and_then(|s| s["cancelled"].as_bool()).unwrap_or(false);
+    let was_paused_or_cancelled = events.last() == Some(&Event::Cancelled)
+        || status.as_ref().and_then(|s| s["cancelled"].as_bool()).unwrap_or(false)
+        || status
+            .as_ref()
+            .and_then(|s| s["state"].as_str())
+            .is_some_and(|st| matches!(st, "paused_quota" | "needs_auth"))
+        || saved_state
+            .as_ref()
+            .is_some_and(|st| matches!(st.status.as_str(), "paused_quota" | "needs_auth"));
 
     let (mut roles, mut models) = fill_roles_and_models(
         &Settings::saved_roles(&project),
@@ -2139,7 +2149,7 @@ async fn run_resume(args: ResumeArgs) -> anyhow::Result<CliResult> {
     config.mode = saved_req.mode;
     config.template = saved_req.template;
     config.yes = args.yes || !matches!(Run::replay(config.parallel, events).phase, RunPhase::AwaitingApproval | RunPhase::Planning);
-    config.resume_cancelled = was_cancelled;
+    config.resume_cancelled = was_paused_or_cancelled;
 
     println!("taskmaster: resuming run `{run_id}`");
     let harnesses = Harnesses::from_roles(&roles, &harness)?;

@@ -14,6 +14,7 @@
 //! runs/<id>/meta.json       settings a resumed run keeps: parallelism, branch, template
 //! runs/<id>/request.json    how the run was asked for, so it can be approved later
 //! runs/<id>/status.json     the outcome and the totals
+//! runs/<id>/state.json      per-run & per-unit resume checkpoint (status, worktree, branch, session, last tool result)
 //! runs/<id>/merged/<page>   a page merged but not yet recorded in the event log
 //! errorography.json         recurring mistakes, per model
 //! citations.json            the Dictionary hashes each page was built against
@@ -527,6 +528,15 @@ impl Records {
         self.save(&format!("runs/{run}/report.json"), report)
     }
 
+    /// Persistent per-unit resume checkpoint saved at `.taskmaster/runs/<id>/state.json`.
+    pub fn run_state(&self, run: &str) -> anyhow::Result<Option<RunCheckpointState>> {
+        self.load(&format!("runs/{run}/state.json"))
+    }
+
+    pub fn save_run_state(&self, run: &str, state: &RunCheckpointState) -> anyhow::Result<()> {
+        self.save(&format!("runs/{run}/state.json"), state)
+    }
+
     /// A damaged line is skipped: losing one price must not stop a run from resuming.
     pub fn ledger(&self, run: &str) -> anyhow::Result<Vec<LedgerEntry>> {
         let Some(bytes) = self.store.read(&format!("runs/{run}/ledger.jsonl"))? else { return Ok(Vec::new()) };
@@ -808,6 +818,31 @@ pub(crate) mod tests {
         records.save_inflight("r1", &[]).unwrap();
         assert!(records.inflight("r1").unwrap().is_none());
         assert_eq!(records.run_ids().unwrap(), vec!["r1".to_string()]);
+        let st = RunCheckpointState {
+            run_id: "r1".into(),
+            phase: "building".into(),
+            status: "paused_quota".into(),
+            paused_reason: Some("rate limited".into()),
+            retry_at_unix: Some(1_900_000_000),
+            units: std::collections::BTreeMap::from([(
+                "home".into(),
+                UnitCheckpointState {
+                    status: "paused_quota".into(),
+                    worktree: Some("/tmp/wt-home".into()),
+                    branch: Some("tm/r1/home".into()),
+                    session_id: Some("sess-1".into()),
+                    harness: Some("codex".into()),
+                    model: Some("gpt-5".into()),
+                    last_tool_result: Some("wrote page.ts".into()),
+                    error: Some("429".into()),
+                    retry_at_unix: Some(1_900_000_000),
+                    updated_at_unix: 1_899_999_900,
+                },
+            )]),
+            updated_at_unix: 1_899_999_900,
+        };
+        records.save_run_state("r1", &st).unwrap();
+        assert_eq!(records.run_state("r1").unwrap().as_ref(), Some(&st));
         let mut book = Book::default();
         book.record("agy", "forgets the route param");
         records.save_book(&book).unwrap();
@@ -831,4 +866,47 @@ pub(crate) mod tests {
         assert!(store.write("/etc/passwd", b"x").is_err());
         assert!(store.read("").is_err());
     }
+}
+
+/// Persisted checkpoint state for a single unit in `.taskmaster/runs/<id>/state.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitCheckpointState {
+    /// `"queued"` | `"building"` | `"paused_quota"` | `"passed"` | `"failed"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
+    #[serde(default)]
+    pub updated_at_unix: u64,
+}
+
+/// Persisted run checkpoint saved to `.taskmaster/runs/<id>/state.json` so `resume` skips
+/// passed units and restores stalled worktrees/branches/sessions cleanly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCheckpointState {
+    pub run_id: String,
+    pub phase: String,
+    /// `"running"` | `"paused_quota"` | `"needs_auth"` | `"needs_approval"` | `"done"` | `"failed"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub units: std::collections::BTreeMap<String, UnitCheckpointState>,
+    #[serde(default)]
+    pub updated_at_unix: u64,
 }

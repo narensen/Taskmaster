@@ -67,6 +67,36 @@ pub struct Settings {
     pub prices_file: String,
     /// True RSI: ask before filing a redacted GitHub issue on errors.
     pub rsi: RsiSettings,
+    /// Quota / rate-limit auto-retry & optional provider fallback settings.
+    pub quota: QuotaSettings,
+}
+
+/// Bounded auto-retry, Retry-After respect, and optional fallback provider when a quota/429 hits.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuotaSettings {
+    /// Automatically pause with backoff and retry transient quota/429 limits when wait <= `max_wait_secs`.
+    pub auto_retry: bool,
+    /// Maximum automatic retry attempts per stalled call/unit before pausing for manual resume/switch.
+    pub max_retries: u32,
+    /// Maximum single backoff wait in seconds to auto-sleep before pausing to checkpoint instead.
+    pub max_wait_secs: u64,
+    /// Optional fallback provider harness id (e.g. `"openrouter"` or `"codex"`) when primary hits quota.
+    pub fallback_harness: String,
+    /// Optional fallback model id used alongside `fallback_harness`.
+    pub fallback_model: String,
+}
+
+impl Default for QuotaSettings {
+    fn default() -> Self {
+        Self {
+            auto_retry: true,
+            max_retries: 3,
+            max_wait_secs: 90,
+            fallback_harness: String::new(),
+            fallback_model: String::new(),
+        }
+    }
 }
 
 /// True RSI: ask the user before filing a redacted GitHub issue when Taskmaster or an

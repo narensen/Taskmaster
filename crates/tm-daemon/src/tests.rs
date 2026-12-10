@@ -57,6 +57,12 @@ enum Mode {
     Refused,
     /// The plan sketches two phases: `a` now, `b` once `a`'s interfaces are locked.
     Phased,
+    /// First fast-path worker calls `escalate_to_planner` via MCP; second run plans normally.
+    EscalateOnce,
+    /// Page `a` hits a short 429 (`retry_after_secs: 1`), pauses, and auto-retries cleanly.
+    QuotaRetryOnce,
+    /// Page `b` writes partial scratch work then hits a long 429 beyond `max_wait_secs` -> paused checkpoint + worktree preserved.
+    QuotaPauseLong,
 }
 
 struct World {
@@ -138,10 +144,51 @@ impl Harness for Fake {
             anyhow::bail!("the planner was never stopped");
         }
         self.0.shells.lock().unwrap().push((task.read_only, task.shell.clone()));
+        if matches!(self.0.mode, Mode::Broke) {
+            // Normal Broke flow handles below in World::respond.
+        }
+        if matches!(self.0.mode, Mode::QuotaPauseLong)
+            && (task.brief.contains("Build page `b`") || task.brief.contains("Build unit `b`"))
+        {
+            std::fs::write(task.cwd.join("partial-b.txt"), "kept across pause\n")?;
+        }
         if matches!(self.0.mode, Mode::Refused) && task.brief.contains("Build page `") {
             let input = serde_json::json!({ "command": "poetry lock" });
             let _ = events.send(HarnessEvent::ToolCall { id: "sh1".into(), name: "Bash".into(), input }).await;
             let _ = events.send(HarnessEvent::PermissionDecided { tool: "Bash".into(), allowed: false }).await;
+        }
+        if matches!(self.0.mode, Mode::EscalateOnce)
+            && (task.brief.contains("Build page `unit`")
+                || task.brief.contains("Build unit `unit`")
+                || task.brief.contains("Build page `edit`")
+                || task.brief.contains("Build unit `edit`"))
+            && self.0.a.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some(dict) = task.dictionary.clone()
+        {
+            tokio::task::spawn_blocking(move || {
+                let resp: serde_json::Value = ureq::post(&dict.url)
+                    .set("Authorization", &format!("Bearer {}", dict.bearer_token))
+                    .set("Content-Type", "application/json")
+                    .send_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mcp_dictionary_escalate_to_planner",
+                            "arguments": {
+                                "reason": "needs separate frontend and backend modules",
+                                "summary": "discovered distinct api and ui subsystems",
+                                "suggested_units": ["api", "ui"],
+                                "files_touched": ["app.py"]
+                            }
+                        }
+                    }))
+                    .expect("MCP escalate_to_planner POST failed")
+                    .into_json()
+                    .expect("invalid MCP JSON");
+                assert!(resp["result"]["content"].is_array(), "escalate MCP failed: {resp}");
+            })
+            .await?;
         }
         let script = self.0.respond(&task).await?;
         // Thoughts and tool calls go to the transcript, never into the answer.
@@ -256,6 +303,24 @@ impl World {
         if let Some(id) = brief.split("Build page `").nth(1).or_else(|| brief.split("Build unit `").nth(1)).and_then(|rest| rest.split('`').next()) {
             if matches!(self.mode, Mode::Broke) && id == "a" && self.a.fetch_add(1, Ordering::SeqCst) == 0 {
                 bail!(r#"`session/prompt` failed: {{"code":-32603,"message":"API error (status 402 Payment Required): Grok Build usage balance exhausted"}}"#);
+            }
+            if matches!(self.mode, Mode::QuotaRetryOnce) && id == "a" && self.a.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(tm_harness::QuotaError {
+                    is_rate_limit: true,
+                    reset: Some("in 1s".into()),
+                    retry_after_secs: Some(1),
+                    raw: "HTTP 429 Too Many Requests".into(),
+                }
+                .into());
+            }
+            if matches!(self.mode, Mode::QuotaPauseLong) && id == "b" && self.b.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(tm_harness::QuotaError {
+                    is_rate_limit: true,
+                    reset: Some("in 200s".into()),
+                    retry_after_secs: Some(200),
+                    raw: "HTTP 429 Too Many Requests".into(),
+                }
+                .into());
             }
             if matches!(self.mode, Mode::Stall) && id == "a" && self.a.load(Ordering::SeqCst) == 0 {
                 assert!(task.stall.is_some(), "a worker runs with a stall limit");
@@ -1655,6 +1720,68 @@ async fn an_empty_balance_is_a_typed_limit_and_the_run_resumes() {
     assert_eq!(outcome, Outcome::Finished { ok: true });
     assert!(read(&tmp.0.join("app/a/page.ts")).contains("\"a\""));
     assert!(again.calls.lock().unwrap().iter().all(|c| !c.contains("Plan this")), "it was not planned again");
+}
+
+#[tokio::test]
+async fn quota_429_auto_retries_then_pauses_preserving_state_json_and_worktree() {
+    // 1. Short Retry-After (1s <= max_wait_secs): pauses, backs off, and auto-retries to completion.
+    let tmp_retry = seeded("quota-retry");
+    let world_retry = World::new(Mode::QuotaRetryOnce);
+    let mut cfg_retry = config(&tmp_retry.0, plan(&[("a", &["greet"])]), true, 1);
+    cfg_retry.quota.auto_retry = true;
+    cfg_retry.quota.max_wait_secs = 10;
+    let ok = run(cfg_retry, &world_retry).await.unwrap();
+    assert_eq!(ok, Outcome::Finished { ok: true });
+    assert_eq!(world_retry.calls.lock().unwrap().len(), 2, "page a should retry once after 429");
+
+    // 2. Fallback provider: when configured, switches immediately without failing.
+    let tmp_fb = seeded("quota-fallback");
+    struct AltOk(Arc<World>);
+    #[async_trait::async_trait]
+    impl Harness for AltOk {
+        fn id(&self) -> &'static str {
+            "openrouter"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            Fake(self.0.clone()).run(task, gate, events).await
+        }
+    }
+    let world_fb = World::new(Mode::Broke);
+    let mut cfg_fb = config(&tmp_fb.0, plan(&[("a", &["greet"])]), true, 1);
+    cfg_fb.quota.fallback_harness = "openrouter".into();
+    cfg_fb.best_of_n_alt = Some(Arc::new(AltOk(world_fb.clone())));
+    let outcome_fb = run(cfg_fb, &world_fb).await.unwrap();
+    assert_eq!(outcome_fb, Outcome::Finished { ok: true });
+
+    // 3. Long Retry-After (> max_wait_secs): pauses cleanly to state.json, preserves worktree, skips passed `a` on resume.
+    let tmp_pause = seeded("quota-pause");
+    let world_pause = World::new(Mode::QuotaPauseLong);
+    let p = plan(&[("a", &["greet"]), ("b", &["greet"])]);
+    let mut cfg_pause = config(&tmp_pause.0, p.clone(), true, 1);
+    cfg_pause.quota.max_wait_secs = 30;
+    let err = run(cfg_pause, &world_pause).await.unwrap_err();
+    assert!(err.downcast_ref::<crate::reply::ReportedLimit>().is_some());
+
+    let records = crate::store::Records::new(Arc::new(crate::store::FileStore::new(tmp_pause.0.join(".taskmaster"))));
+    let state = records.run_state("current").unwrap().expect("expected state.json checkpoint");
+    assert_eq!(state.status, "paused_quota");
+    assert_eq!(state.units["a"].status, "passed");
+    assert_eq!(state.units["b"].status, "paused_quota");
+    let wt_b = PathBuf::from(state.units["b"].worktree.as_ref().expect("worktree preserved"));
+    assert!(wt_b.is_dir(), "stalled worktree must be preserved: {}", wt_b.display());
+    assert!(wt_b.join("partial-b.txt").is_file(), "partial work inside stalled worktree must stay intact");
+
+    // Resume: skips already-passed `a`, builds `b` cleanly.
+    let world_resumed = World::new(Mode::Write);
+    let outcome_resumed = run(config(&tmp_pause.0, p, true, 1), &world_resumed).await.unwrap();
+    assert_eq!(outcome_resumed, Outcome::Finished { ok: true });
+    assert_eq!(world_resumed.a.load(Ordering::SeqCst), 0, "finished unit `a` must be skipped on resume");
+    assert_eq!(world_resumed.b.load(Ordering::SeqCst), 1, "paused unit `b` should run on resume");
 }
 
 #[tokio::test]
@@ -5504,6 +5631,53 @@ async fn direct_fast_path_skips_master_planning_for_scoped_edits_and_keeps_appro
     assert!(calls[0].contains("Repository map"), "shared prefix should include repo map: {}", calls[0]);
     assert!(calls[0].contains("src/greet.ts"), "repo map should list src/greet.ts: {}", calls[0]);
     assert!(calls[0].contains("Build unit `edit`"), "worker should run the direct edit unit: {}", calls[0]);
+}
+
+#[tokio::test]
+async fn greenfield_fast_path_skips_planner_and_escalates_on_demand() {
+    // 1. Greenfield single-unit task skips Master Planning with 0 planner calls.
+    let tmp = repo("greenfield-fast");
+    let world = World::new(Mode::Write);
+    let outcome = run(prompt_config(&tmp.0, "Write a tiny CLI script to reverse strings", true), &world)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Finished { ok: true });
+    assert!(planner_calls(&world).is_empty(), "greenfield fast-path must skip Master Planning");
+    let calls = world.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "expected 1 direct worker call, got: {calls:?}");
+    assert!(calls[0].contains("Build unit `unit`"), "{}", calls[0]);
+
+    // 2. Multi-unit greenfield prompt stays on Master Planning (including ui_fixture style).
+    let tmp_multi = repo("greenfield-multi");
+    let world_multi = World::new(Mode::Write);
+    let mut cfg_multi = prompt_config(
+        &tmp_multi.0,
+        "Plan this small product quickly. A bookshop with home, books, and cart.",
+        true,
+    );
+    cfg_multi.run_id = "multi".into();
+    let _ = run(cfg_multi, &world_multi).await.unwrap();
+    assert!(!planner_calls(&world_multi).is_empty(), "multi-unit greenfield prompt must still plan");
+
+    // 3. `escalate_to_planner` re-enters Master Planning with the worker's handover notes.
+    let tmp_esc = repo("greenfield-escalate");
+    let world_esc = World::new(Mode::EscalateOnce);
+    let outcome_esc = run(prompt_config(&tmp_esc.0, "Write a tiny CLI script to reverse strings", true), &world_esc)
+        .await
+        .unwrap();
+    assert_eq!(outcome_esc, Outcome::Finished { ok: true });
+    let planners = planner_calls(&world_esc);
+    assert_eq!(planners.len(), 1, "escalate_to_planner should run Master Planning once: {planners:?}");
+    assert!(
+        planners[0].contains("escalate_to_planner")
+            && planners[0].contains("discovered distinct api and ui subsystems")
+            && planners[0].contains("Suggested units: api, ui"),
+        "planner brief missing escalation handover: {}",
+        planners[0]
+    );
+    let records = crate::store::Records::new(Arc::new(crate::store::FileStore::new(tmp_esc.0.join(".taskmaster"))));
+    let events = records.events("current").unwrap();
+    assert!(events.iter().any(|e| matches!(e, Event::EscalateToPlanner)), "expected Event::EscalateToPlanner in log");
 }
 
 #[tokio::test]

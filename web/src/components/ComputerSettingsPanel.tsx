@@ -27,6 +27,7 @@ const DEFAULT_COMPUTER_SETTINGS: ComputerSettings = {
   voice_milestone_narration: false,
   voice_cloud_fallback: true,
   voice_endpoint_ms: 320,
+  voice_wake_word: "",
 };
 
 const PPTX_THEME_OPTIONS = [
@@ -408,6 +409,17 @@ export function ComputerSettingsPanel({
               onChange={(e) =>
                 setForm((f) => ({ ...f, voice_endpoint_ms: Number(e.target.value) || 320 }))
               }
+            />
+          </label>
+          <label className="comp-settings-field">
+            <span className="small muted">Optional wake word (hands-free)</span>
+            <input
+              type="text"
+              className="mono"
+              placeholder="e.g. hey taskmaster (blank = off)"
+              value={form.voice_wake_word ?? ""}
+              onChange={(e) => setForm((f) => ({ ...f, voice_wake_word: e.target.value }))}
+              data-testid="voice-wake-word-input"
             />
           </label>
           <div className="comp-settings-field">

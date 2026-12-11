@@ -5,6 +5,8 @@
 
 export type SpokenTurnAction =
   | "barge_in_only"
+  | "wake_ignored"
+  | "wake_ack"
   | "block_secret"
   | "tap_required_to_send"
   | "send_draft_now"
@@ -27,6 +29,7 @@ export interface SpokenTurnInput {
   multi_recipient_or_money?: boolean;
   via_push_to_talk?: boolean;
   ms_since_readback?: number | null;
+  wake_word?: string;
 }
 
 export interface SpokenTurnRoute {
@@ -72,19 +75,53 @@ export function isProgressQuestion(q: string): boolean {
   return PROGRESS_CUES.some((cue) => (cue.length <= 3 ? words.includes(cue) : low.includes(cue)));
 }
 
+export function matchWakeWord(transcript: string, wakeWord: string): string | null {
+  const wakeTokens = (wakeWord.toLowerCase().match(/[a-z0-9]+/g) ?? []);
+  if (!wakeTokens.length) return transcript.trim();
+  const matches = [...transcript.matchAll(/[a-z0-9]+/gi)];
+  if (matches.length < wakeTokens.length) return null;
+  for (let i = 0; i < wakeTokens.length; i++) {
+    if (matches[i]![0].toLowerCase() !== wakeTokens[i]) return null;
+  }
+  const last = matches[wakeTokens.length - 1]!;
+  const endIdx = (last.index ?? 0) + last[0].length;
+  return transcript
+    .slice(endIdx)
+    .replace(/^[\s,.:;!?-]+/, "")
+    .trim();
+}
+
 export function classifySpokenTurn(input: SpokenTurnInput): SpokenTurnRoute {
-  const raw = input.text.trim();
-  const low = raw
+  const initialRaw = input.text.trim();
+  const initialLow = initialRaw
     .toLowerCase()
     .replace(/[.!?]+$/, "")
     .trim();
 
   if (
     input.is_speaking &&
-    ["stop", "wait", "hold on", "pause", "quiet", "shut up", "stop talking"].includes(low)
+    ["stop", "wait", "hold on", "pause", "quiet", "shut up", "stop talking"].includes(initialLow)
   ) {
     return { action: "barge_in_only", payload: "", progress_only: false };
   }
+
+  let raw = initialRaw;
+  const wake = input.wake_word?.trim() ?? "";
+  if (!input.via_push_to_talk && !input.pending_cancel_confirm && wake) {
+    const stripped = matchWakeWord(initialRaw, wake);
+    if (stripped === null) {
+      return { action: "wake_ignored", payload: "", progress_only: false };
+    }
+    if (!stripped) {
+      return { action: "wake_ack", payload: "", spoken_prompt: "Yes?", progress_only: false };
+    }
+    raw = stripped;
+  }
+
+  const low = raw
+    .toLowerCase()
+    .replace(/[.!?]+$/, "")
+    .trim();
 
   const secretCues = [
     "password",

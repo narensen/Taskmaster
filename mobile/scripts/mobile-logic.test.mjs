@@ -231,6 +231,10 @@ test("shared spoken-turn router keeps parity across web and mobile", () => {
     { text: "here is my otp code", job_status: "needs_human", secret_handoff: true },
     { text: "send it now", has_open_draft: true, voice_send_enabled: false, via_push_to_talk: true, ms_since_readback: 2000 },
     { text: "send it now", has_open_draft: true, voice_send_enabled: true, via_push_to_talk: true, ms_since_readback: 2000 },
+    { text: "check my inbox", wake_word: "hey taskmaster", via_push_to_talk: false },
+    { text: "Hey, Taskmaster!", wake_word: "hey taskmaster", via_push_to_talk: false },
+    { text: "Hey Taskmaster: how's it going?", wake_word: "hey taskmaster", via_push_to_talk: false, job_status: "running" },
+    { text: "check my inbox", wake_word: "hey taskmaster", via_push_to_talk: true },
   ];
   for (const c of cases) {
     assert.deepEqual(classifySpokenTurn(c), webClassifySpokenTurn(c));
@@ -243,6 +247,11 @@ test("shared spoken-turn router keeps parity across web and mobile", () => {
   assert.equal(classifySpokenTurn(cases[5]).action, "block_secret");
   assert.equal(classifySpokenTurn(cases[6]).action, "tap_required_to_send");
   assert.equal(classifySpokenTurn(cases[7]).action, "send_draft_now");
+  assert.equal(classifySpokenTurn(cases[8]).action, "wake_ignored");
+  assert.equal(classifySpokenTurn(cases[9]).action, "wake_ack");
+  assert.equal(classifySpokenTurn(cases[10]).action, "ask");
+  assert.equal(classifySpokenTurn(cases[10]).progress_only, true);
+  assert.equal(classifySpokenTurn(cases[11]).action, "start_task");
 
   assert.equal(formatVoiceStateLine("listening", false), "Voice: listening");
   assert.equal(formatVoiceStateLine("speaking", true), "Voice: speaking · cloud fallback");

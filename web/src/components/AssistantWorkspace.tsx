@@ -745,10 +745,18 @@ export function AssistantWorkspace({
       ms_since_readback:
         lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
       via_push_to_talk: meta?.viaPushToTalk ?? true,
+      wake_word: compSettings?.voice_wake_word,
     });
 
     pendingCancelConfirmRef.current = route.action === "confirm_cancel";
 
+    if (route.action === "wake_ignored") {
+      return;
+    }
+    if (route.action === "wake_ack") {
+      if (voiceModeOn) speakShort(route.spoken_prompt || "Yes?");
+      return;
+    }
     if (route.action === "barge_in_only") {
       voiceRef.current?.stopSpeaking();
       return;

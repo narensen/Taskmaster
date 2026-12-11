@@ -161,6 +161,9 @@ pub struct ComputerSettings {
     /// Silero / adaptive VAD silence endpointing threshold in milliseconds.
     #[serde(default = "default_voice_endpoint_ms")]
     pub voice_endpoint_ms: u64,
+    /// Optional local hands-free wake phrase (e.g. `"hey taskmaster"`). Blank disables wake gating.
+    #[serde(default)]
+    pub voice_wake_word: String,
 }
 
 impl Default for ComputerSettings {
@@ -187,6 +190,7 @@ impl Default for ComputerSettings {
             voice_milestone_narration: false,
             voice_cloud_fallback: true,
             voice_endpoint_ms: default_voice_endpoint_ms(),
+            voice_wake_word: String::new(),
         }
     }
 }
@@ -217,6 +221,7 @@ impl ComputerSettings {
         self.stall_secs = self.stall_secs.clamp(20, 300);
         self.capture_settle_ms = self.capture_settle_ms.clamp(0, 2000);
         self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(180, 1500);
+        self.voice_wake_word = self.voice_wake_word.trim().chars().take(64).collect();
         self
     }
 }

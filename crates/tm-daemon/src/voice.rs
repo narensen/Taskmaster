@@ -752,11 +752,13 @@ pub struct SpokenTurnInput {
     pub multi_recipient_or_money: bool,
     pub via_push_to_talk: bool,
     pub ms_since_readback: Option<u64>,
+    #[serde(default)]
+    pub wake_word: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SpokenTurnRoute {
-    /// `"barge_in_only" | "block_secret" | "tap_required_to_send" | "send_draft_now" | "draft_action" | "confirm_cancel" | "cancel_confirmed" | "steer" | "ask" | "start_task"`
+    /// `"barge_in_only" | "wake_ignored" | "wake_ack" | "block_secret" | "tap_required_to_send" | "send_draft_now" | "draft_action" | "confirm_cancel" | "cancel_confirmed" | "steer" | "ask" | "start_task"`
     pub action: String,
     pub payload: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -764,10 +766,51 @@ pub struct SpokenTurnRoute {
     pub progress_only: bool,
 }
 
+fn alnum_word_spans(text: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            out.push((text[s..idx].to_ascii_lowercase(), idx));
+        }
+    }
+    if let Some(s) = start {
+        out.push((text[s..].to_ascii_lowercase(), text.len()));
+    }
+    out
+}
+
+/// Match an optional wake phrase (e.g. `"hey taskmaster"`) against a spoken transcript.
+/// Returns `Some(stripped_command)` when matched (or when `wake_word` is blank), else `None`.
+pub fn match_wake_word(transcript: &str, wake_word: &str) -> Option<String> {
+    let wake_tokens = alnum_word_spans(wake_word);
+    if wake_tokens.is_empty() {
+        return Some(transcript.trim().to_string());
+    }
+    let words = alnum_word_spans(transcript);
+    if words.len() < wake_tokens.len() {
+        return None;
+    }
+    for (w, t) in words.iter().zip(wake_tokens.iter()) {
+        if w.0 != t.0 {
+            return None;
+        }
+    }
+    let end_byte = words[wake_tokens.len() - 1].1;
+    let remainder = transcript[end_byte..]
+        .trim_start_matches(|c: char| matches!(c, ',' | '.' | ':' | ';' | '!' | '?' | '-') || c.is_whitespace())
+        .trim();
+    Some(remainder.to_string())
+}
+
 /// Shared voice turn router mirroring `docs/voice-assistant-plan.md` Sections 3 & 7.2.
 pub fn classify_spoken_turn(input: &SpokenTurnInput) -> SpokenTurnRoute {
-    let raw = input.text.trim();
-    let low = raw
+    let initial_raw = input.text.trim();
+    let initial_low = initial_raw
         .to_ascii_lowercase()
         .trim_end_matches(['.', '!', '?'])
         .trim()
@@ -775,7 +818,7 @@ pub fn classify_spoken_turn(input: &SpokenTurnInput) -> SpokenTurnRoute {
 
     if input.is_speaking
         && matches!(
-            low.as_str(),
+            initial_low.as_str(),
             "stop" | "wait" | "hold on" | "pause" | "quiet" | "shut up" | "stop talking"
         )
     {
@@ -786,6 +829,37 @@ pub fn classify_spoken_turn(input: &SpokenTurnInput) -> SpokenTurnRoute {
             progress_only: false,
         };
     }
+
+    let mut working = initial_raw.to_string();
+    if !input.via_push_to_talk
+        && !input.pending_cancel_confirm
+        && let Some(wake) = input.wake_word.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let Some(stripped) = match_wake_word(initial_raw, wake) else {
+            return SpokenTurnRoute {
+                action: "wake_ignored".into(),
+                payload: String::new(),
+                spoken_prompt: None,
+                progress_only: false,
+            };
+        };
+        if stripped.is_empty() {
+            return SpokenTurnRoute {
+                action: "wake_ack".into(),
+                payload: String::new(),
+                spoken_prompt: Some("Yes?".into()),
+                progress_only: false,
+            };
+        }
+        working = stripped;
+    }
+
+    let raw = working.trim();
+    let low = raw
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_string();
 
     let secret_cues = [
         "password",
@@ -1284,5 +1358,47 @@ mod tests {
         assert!(elapsed_ms < 25.0, "expected sub-25ms debug grounding, got {elapsed_ms}ms");
         assert!(!contains_word_phrase("chatbot jobs rsx", "bot jobs rs"));
         assert!(contains_word_phrase("check bot jobs rs now", "bot jobs rs"));
+    }
+
+    #[test]
+    fn optional_wake_word_gates_hands_free_turns_and_allows_ptt_and_barge_in() {
+        assert_eq!(match_wake_word("Hey Taskmaster, check inbox", "hey taskmaster").as_deref(), Some("check inbox"));
+        assert_eq!(match_wake_word("Hey Taskmaster!", "hey taskmaster").as_deref(), Some(""));
+        assert_eq!(match_wake_word("check inbox", "hey taskmaster"), None);
+
+        let ignored = classify_spoken_turn(&SpokenTurnInput {
+            text: "check my inbox".into(),
+            wake_word: Some("hey taskmaster".into()),
+            via_push_to_talk: false,
+            ..Default::default()
+        });
+        assert_eq!(ignored.action, "wake_ignored");
+
+        let bare = classify_spoken_turn(&SpokenTurnInput {
+            text: "Hey, Taskmaster!".into(),
+            wake_word: Some("hey taskmaster".into()),
+            via_push_to_talk: false,
+            ..Default::default()
+        });
+        assert_eq!(bare.action, "wake_ack");
+        assert_eq!(bare.spoken_prompt.as_deref(), Some("Yes?"));
+
+        let stripped = classify_spoken_turn(&SpokenTurnInput {
+            text: "Hey Taskmaster: how's it going?".into(),
+            wake_word: Some("hey taskmaster".into()),
+            via_push_to_talk: false,
+            job_status: "running".into(),
+            ..Default::default()
+        });
+        assert_eq!(stripped.action, "ask");
+        assert!(stripped.progress_only);
+
+        let ptt = classify_spoken_turn(&SpokenTurnInput {
+            text: "check my inbox".into(),
+            wake_word: Some("hey taskmaster".into()),
+            via_push_to_talk: true,
+            ..Default::default()
+        });
+        assert_eq!(ptt.action, "start_task");
     }
 }

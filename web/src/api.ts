@@ -1991,6 +1991,7 @@ export interface ComputerSettings {
   voice_milestone_narration?: boolean;
   voice_cloud_fallback?: boolean;
   voice_endpoint_ms?: number;
+  voice_wake_word?: string;
 }
 
 export interface SavedMacro {

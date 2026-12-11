@@ -9117,7 +9117,8 @@ button.panel-tab-name:hover:not(:disabled) {
 
 /* 12. Model / Provider / Select Picker stability & polish */
 .prov-pop {
-  z-index: 85;
+  /* Above the Roles and pages dialog (z-index 120), which holds the provider pickers. */
+  z-index: 130;
   animation: tm-pop-fade 110ms var(--ease);
 }
 .prov-cols {

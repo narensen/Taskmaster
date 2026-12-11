@@ -31,6 +31,18 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      # The daemon tests run a real pytest and the doc_tools tests need openpyxl and python-pptx;
+      # the runner ships none. setup-python puts one python3 first on PATH, so pip installs into it.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: python3 -m pip install pytest openpyxl python-pptx
+      # doc_tools builds ~/.taskmaster/doc-venv on first use, and its "venv exists" check passes as
+      # soon as the interpreter is created, before the libraries are installed. Parallel tests then
+      # run against a half-built venv, so build it whole here, with the same libraries, first.
+      - run: |
+          python3 -m venv ~/.taskmaster/doc-venv
+          ~/.taskmaster/doc-venv/bin/pip install python-pptx python-docx matplotlib openpyxl pypdf lxml pillow
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       - run: bash deploy/commons/lib/test-load-env.sh
@@ -45,6 +57,7 @@ jobs:
       # macOS and Windows checkouts are case-insensitive: two paths that differ only by
       # case collapse into one there and break the desktop build.
       - run: scripts/check-case.sh
+        working-directory: .
       # Cargo.toml, the desktop crate, tauri.conf.json and the web app say one version.
       - run: scripts/version.sh check
         working-directory: .

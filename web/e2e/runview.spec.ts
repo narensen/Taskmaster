@@ -140,6 +140,8 @@ test("Ctrl+K finds words said in a run and opens the run at them, marked", async
     .poll(async () => (await (await fetch(`${fixture.url}/api/runs/said-search`, { headers })).json()).active, { timeout: 30_000 })
     .toBe(false);
   await openFixture("/");
+  // The shortcut is bound once the app has mounted; press it after the sidebar search is there.
+  await expect(page.getByRole("button", { name: /^Search/ })).toBeVisible();
   await page.keyboard.press("Control+k");
   const palette = page.getByRole("dialog", { name: "Command palette" });
   await expect(palette).toBeVisible();

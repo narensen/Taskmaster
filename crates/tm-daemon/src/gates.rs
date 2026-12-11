@@ -104,9 +104,37 @@ pub fn mutation_cache_key(
     format!("{contract_hash}:{target_hash}:{}", &cmd_hash[..16])
 }
 
+fn mutation_failure_detail(output: &std::process::Output) -> Option<String> {
+    let stderr = strip_ansi(&String::from_utf8_lossy(&output.stderr));
+    let stderr_lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if !stderr_lines.is_empty() {
+        let pick = if stderr_lines.first().is_some_and(|l| l.starts_with("Traceback")) {
+            stderr_lines
+                .iter()
+                .rev()
+                .find(|l| {
+                    l.contains("No module named")
+                        || l.contains("Error:")
+                        || l.contains("Exception:")
+                })
+                .copied()
+                .unwrap_or_else(|| *stderr_lines.last().unwrap())
+        } else {
+            stderr_lines[0]
+        };
+        let capped: String = pick.chars().take(200).collect();
+        return Some(capped);
+    }
+    let stdout = strip_ansi(&String::from_utf8_lossy(&output.stdout));
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|line| line.chars().take(200).collect())
+}
+
 /// Cached variant of [`contract_mutation_sanity_with_env`]: returns `(verdict, cache_hit)`.
-/// When `(contract hash, target hash, test_cmd)` is already in `cache`, returns the cached
-/// verdict without copying the tree or spawning the test runner.
+/// Never caches `Inconclusive` verdicts so transient/broken environments re-check next run.
 pub fn contract_mutation_sanity_cached(
     worktree: &Path,
     contract_rel_path: &str,
@@ -116,15 +144,44 @@ pub fn contract_mutation_sanity_cached(
     extra_env: &[(String, String)],
     cache: &mut BTreeMap<String, MutationVerdict>,
 ) -> anyhow::Result<(MutationVerdict, bool)> {
+    let (verdict, hit, _) = contract_mutation_sanity_cached_detailed(
+        worktree,
+        contract_rel_path,
+        impl_rel_path,
+        stub_content,
+        test_cmd,
+        extra_env,
+        cache,
+    )?;
+    Ok((verdict, hit))
+}
+
+/// Cached variant returning `(verdict, cache_hit, detail)` without persisting `Inconclusive`
+/// outcomes into `cache`.
+pub fn contract_mutation_sanity_cached_detailed(
+    worktree: &Path,
+    contract_rel_path: &str,
+    impl_rel_path: &str,
+    stub_content: &str,
+    test_cmd: &[&str],
+    extra_env: &[(String, String)],
+    cache: &mut BTreeMap<String, MutationVerdict>,
+) -> anyhow::Result<(MutationVerdict, bool, Option<String>)> {
     let contract_bytes = std::fs::read(worktree.join(contract_rel_path))?;
     let target_bytes = std::fs::read(worktree.join(impl_rel_path))?;
     let key = mutation_cache_key(contract_rel_path, &contract_bytes, impl_rel_path, &target_bytes, test_cmd);
     if let Some(&verdict) = cache.get(&key) {
-        return Ok((verdict, true));
+        if verdict != MutationVerdict::Inconclusive {
+            return Ok((verdict, true, None));
+        }
+        cache.remove(&key);
     }
-    let verdict = contract_mutation_sanity_with_env(worktree, impl_rel_path, stub_content, test_cmd, extra_env)?;
-    cache.insert(key, verdict);
-    Ok((verdict, false))
+    let (verdict, detail) =
+        contract_mutation_sanity_detailed(worktree, impl_rel_path, stub_content, test_cmd, extra_env)?;
+    if verdict != MutationVerdict::Inconclusive {
+        cache.insert(key, verdict);
+    }
+    Ok((verdict, false, detail))
 }
 
 /// Mutation sanity on a contract test: copy `worktree` into an isolated temporary
@@ -150,6 +207,18 @@ pub fn contract_mutation_sanity_with_env(
     test_cmd: &[&str],
     extra_env: &[(String, String)],
 ) -> anyhow::Result<MutationVerdict> {
+    Ok(contract_mutation_sanity_detailed(worktree, impl_rel_path, stub_content, test_cmd, extra_env)?.0)
+}
+
+/// Like [`contract_mutation_sanity_with_env`], also returning a single-line reason (`<= 200` chars)
+/// when the check is `Inconclusive`.
+pub fn contract_mutation_sanity_detailed(
+    worktree: &Path,
+    impl_rel_path: &str,
+    stub_content: &str,
+    test_cmd: &[&str],
+    extra_env: &[(String, String)],
+) -> anyhow::Result<(MutationVerdict, Option<String>)> {
     if test_cmd.is_empty() {
         anyhow::bail!("test command cannot be empty");
     }
@@ -212,10 +281,17 @@ pub fn contract_mutation_sanity_with_env(
     //    (e.g., all tests skipped via skipif), the gate is inconclusive rather than vacuous.
     let baseline = run_cmd_output_with_env(&tmp.0, &effective_refs, &copy_env)?;
     if !baseline.status.success() {
-        return Ok(MutationVerdict::Inconclusive);
+        let reason = mutation_failure_detail(&baseline)
+            .unwrap_or_else(|| format!("baseline exited with status {}", baseline.status));
+        return Ok((MutationVerdict::Inconclusive, Some(reason)));
     }
     if !run_passed_at_least_one_test(&baseline, is_pytest, is_cargo) {
-        return Ok(MutationVerdict::Inconclusive);
+        let detail = mutation_failure_detail(&baseline);
+        let reason = match detail {
+            Some(line) => format!("baseline passed 0 tests ({line})").chars().take(200).collect(),
+            None => "baseline passed 0 tests".to_string(),
+        };
+        return Ok((MutationVerdict::Inconclusive, Some(reason)));
     }
 
     // 2. Replace target implementation with a failing stub and re-run.
@@ -223,12 +299,17 @@ pub fn contract_mutation_sanity_with_env(
     std::fs::write(&target, stub_content)?;
     let mutated = run_cmd_output_with_env(&tmp.0, &effective_refs, &copy_env)?;
     if !mutated.status.success() {
-        return Ok(MutationVerdict::Caught);
+        return Ok((MutationVerdict::Caught, None));
     }
     if !run_passed_at_least_one_test(&mutated, is_pytest, is_cargo) {
-        return Ok(MutationVerdict::Inconclusive);
+        let detail = mutation_failure_detail(&mutated);
+        let reason = match detail {
+            Some(line) => format!("mutated run passed 0 tests ({line})").chars().take(200).collect(),
+            None => "mutated run passed 0 tests".to_string(),
+        };
+        return Ok((MutationVerdict::Inconclusive, Some(reason)));
     }
-    Ok(MutationVerdict::Vacuous)
+    Ok((MutationVerdict::Vacuous, None))
 }
 
 fn is_python_cmd(cmd: &[&str]) -> bool {
@@ -492,6 +573,15 @@ fn copy_tree_for_mutation(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Command and environment variables selected for contract mutation sanity.
 pub type MutationCommand = (Vec<String>, Vec<(String, String)>);
 
+fn python_has_pytest(python: &str) -> bool {
+    Command::new(python)
+        .args(["-c", "import pytest"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Pick the project's proper test command (the same one `verify` uses via `runtime::steps`)
 /// for running W4 contract mutation sanity on `contract_path`.
 pub fn mutation_test_command(
@@ -499,6 +589,18 @@ pub fn mutation_test_command(
     venv: &Path,
     contract_path: &str,
 ) -> Option<MutationCommand> {
+    mutation_test_command_with_pytest_probe(tree, venv, contract_path, || python_has_pytest("python3"))
+}
+
+fn mutation_test_command_with_pytest_probe<F>(
+    tree: &Path,
+    venv: &Path,
+    contract_path: &str,
+    has_system_pytest: F,
+) -> Option<MutationCommand>
+where
+    F: FnOnce() -> bool,
+{
     let steps = crate::runtime::steps(tree, venv);
     if let Some(step) = steps.into_iter().find(|s| s.name == "test") {
         let is_pytest = step.args.iter().any(|a| a == "pytest");
@@ -516,11 +618,16 @@ pub fn mutation_test_command(
             let mut program = step.program;
             let mut args = step.args;
             let mut env = step.env;
-            // If verify's venv wasn't created (e.g. runtime_checks disabled), fall back to system python3.
             let is_missing_path = (program.contains('/') || program.contains('\\')) && !Path::new(&program).is_file();
             if is_missing_path {
                 program = "python3".into();
                 env.retain(|(k, _)| !matches!(k.as_str(), "VIRTUAL_ENV" | "PATH" | "PYTHONNOUSERSITE" | "PIP_USER"));
+            }
+            let is_bare_python = !program.contains('/')
+                && !program.contains('\\')
+                && matches!(program.as_str(), "python" | "python3" | "python.exe" | "python3.exe");
+            if is_bare_python && !has_system_pytest() {
+                return None;
             }
             args.push(contract_path.to_string());
             let mut cmd = Vec::with_capacity(1 + args.len());
@@ -2578,6 +2685,75 @@ def test_isolated_and_catches_stub():
         assert!(!hit4);
         let runs_after_4 = std::fs::read_to_string(&counter).unwrap().lines().count();
         assert_eq!(runs_after_4, 6, "modifying contract must invalidate cache and re-run");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mutation_gate_detailed_reports_inconclusive_reason_and_does_not_cache_it() {
+        let root = std::env::temp_dir().join(format!("tm-mut-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("app.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        std::fs::write(root.join("tests/test_contract.py"), "import nonexistent_mod_xyz\n").unwrap();
+
+        let stub = mutation_stub_for("app.py").unwrap();
+        let cmd = ["python3", "-c", "import nonexistent_mod_xyz"];
+        let (verdict, detail) =
+            contract_mutation_sanity_detailed(&root, "app.py", stub, &cmd, &[]).unwrap();
+        assert_eq!(verdict, MutationVerdict::Inconclusive);
+        let detail = detail.expect("expected inconclusive reason");
+        assert!(
+            detail.contains("No module named"),
+            "expected traceback error line, got: {detail}"
+        );
+        assert!(detail.chars().count() <= 200);
+
+        let mut cache: BTreeMap<String, MutationVerdict> = BTreeMap::new();
+        let (v1, hit1, d1) = contract_mutation_sanity_cached_detailed(
+            &root,
+            "tests/test_contract.py",
+            "app.py",
+            stub,
+            &cmd,
+            &[],
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(v1, MutationVerdict::Inconclusive);
+        assert!(!hit1);
+        assert!(d1.is_some());
+        assert!(cache.is_empty(), "Inconclusive verdict must not be cached: {cache:?}");
+
+        // Repeating the run re-evaluates cleanly instead of returning a cached Inconclusive hit.
+        let (v2, hit2, _) = contract_mutation_sanity_cached_detailed(
+            &root,
+            "tests/test_contract.py",
+            "app.py",
+            stub,
+            &cmd,
+            &[],
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(v2, MutationVerdict::Inconclusive);
+        assert!(!hit2);
+
+        // Missing pytest on bare-python3 fallback returns None.
+        std::fs::write(
+            root.join("tests/test_pytest_req.py"),
+            "def test_dummy():\n    assert True\n",
+        )
+        .unwrap();
+        assert!(
+            mutation_test_command_with_pytest_probe(
+                &root,
+                &root.join(".taskmaster/missing-venv"),
+                "tests/test_pytest_req.py",
+                || false,
+            )
+            .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

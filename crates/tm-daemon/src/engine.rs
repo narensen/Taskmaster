@@ -4612,24 +4612,14 @@ impl Driver {
 
     /// W4: Mutation sanity on locked contract tests — temporarily stub an imported built target
     /// to fail and ensure the contract test actually fails (is not vacuous).
-    /// Contract tests with no import edge to a built file (e.g. subprocess CLI acceptance tests)
-    /// are skipped instead of falling back to arbitrary built files or `plan.pages.first()`.
-    fn check_contract_mutations(&mut self, plan: &Plan, owners: &Owners) -> BTreeMap<PageId, String> {
-        let mut vacuous: BTreeMap<PageId, String> = BTreeMap::new();
-        let test_contracts: Vec<&tm_core::ContractFile> = plan
-            .contracts
-            .iter()
-            .filter(|c| {
-                c.is_test()
-                    && tm_core::effective_contract_phase(c, &plan.phases) <= self.run.phase_at
-                    && self.tree.join(&c.path).is_file()
-            })
-            .collect();
-        if test_contracts.is_empty() {
-            return vacuous;
-        }
-        let sources = load_sources(&self.tree).ok();
-        let graph = sources.as_ref().map(|s| ImportGraph::build(s, ""));
+    /// Non-`Caught` outcomes (`Inconclusive`, `Err`, or skipped contracts) are logged once per
+    /// contract and recorded as `ChangeKind::GateWarning` entries for the run view.
+    fn check_contract_mutations(
+        &mut self,
+        plan: &Plan,
+        owners: &Owners,
+        warnings: &mut Vec<ChangeEntry>,
+    ) -> BTreeMap<PageId, String> {
         let built_files: BTreeSet<String> = self
             .changes
             .iter()
@@ -4637,59 +4627,20 @@ impl Driver {
             .flat_map(|c| c.files.iter().cloned())
             .filter(|f| !crate::gates::is_test_path(f) && self.tree.join(f).is_file())
             .collect();
-
         let venv = self.verify_venv();
-        let mut cache_updated = false;
-        for contract in test_contracts {
-            let Some((cmd, env)) = crate::gates::mutation_test_command(&self.tree, &venv, &contract.path) else {
-                continue;
-            };
-            let targets: Vec<String> = graph
-                .as_ref()
-                .and_then(|g| g.edges.get(&contract.path))
-                .into_iter()
-                .flatten()
-                .filter(|f| {
-                    !crate::gates::is_test_path(f)
-                        && built_files.contains(f.as_str())
-                        && owners.owner(f).is_some()
-                        && self.tree.join(f).is_file()
-                })
-                .cloned()
-                .collect();
-            if targets.is_empty() {
-                continue;
-            }
-            let Some((impl_path, stub)) = targets
-                .into_iter()
-                .find_map(|p| crate::gates::mutation_stub_for(&p).map(|s| (p, s)))
-            else {
-                continue;
-            };
-            let Some(page) = owners.owner(&impl_path).cloned() else {
-                continue;
-            };
-            let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
-            if let Ok((verdict, hit)) = crate::gates::contract_mutation_sanity_cached(
-                &self.tree,
-                &contract.path,
-                &impl_path,
-                stub,
-                &refs,
-                &env,
-                &mut self.mutation_cache,
-            ) {
-                if !hit {
-                    cache_updated = true;
-                }
-                if verdict == crate::gates::MutationVerdict::Vacuous {
-                    let msg = format!(
-                        "Contract test `{}` is vacuous: it still passes when `{}` is replaced with a failing stub.",
-                        contract.path, impl_path
-                    );
-                    eprintln!("taskmaster: {msg}");
-                    vacuous.insert(page, msg);
-                }
+        let (vacuous, new_warnings, cache_updated) = evaluate_contract_mutations(
+            &self.tree,
+            &venv,
+            plan,
+            self.run.phase_at,
+            owners,
+            &built_files,
+            &self.changes,
+            &mut self.mutation_cache,
+        );
+        for warning in new_warnings {
+            if !warnings.iter().any(|w| w.summary == warning.summary) {
+                warnings.push(warning);
             }
         }
         if cache_updated {
@@ -6368,7 +6319,7 @@ impl Driver {
         }
         // W4: Contract mutation sanity — stub the implementation and ensure locked contract tests fail.
         if failing.is_empty() {
-            let vacuous = self.check_contract_mutations(&plan, &owners);
+            let vacuous = self.check_contract_mutations(&plan, &owners, &mut waived_entries);
             self.record_gate_findings("mutation", vacuous, &mut failing, &mut next_fingerprints, &mut waived_entries);
         }
         if let Some(note) = self.run_verify_script().await? {
@@ -12317,6 +12268,150 @@ fn collect_shell_venvs(
     (out, warnings)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_contract_mutations(
+    tree: &Path,
+    venv: &Path,
+    plan: &Plan,
+    phase_at: usize,
+    owners: &Owners,
+    built_files: &BTreeSet<String>,
+    existing_changes: &[ChangeEntry],
+    mutation_cache: &mut BTreeMap<String, crate::gates::MutationVerdict>,
+) -> (BTreeMap<PageId, String>, Vec<ChangeEntry>, bool) {
+    let mut vacuous: BTreeMap<PageId, String> = BTreeMap::new();
+    let mut warnings: Vec<ChangeEntry> = Vec::new();
+    let mut cache_updated = false;
+    let test_contracts: Vec<&tm_core::ContractFile> = plan
+        .contracts
+        .iter()
+        .filter(|c| {
+            c.is_test()
+                && tm_core::effective_contract_phase(c, &plan.phases) <= phase_at
+                && tree.join(&c.path).is_file()
+        })
+        .collect();
+    if test_contracts.is_empty() {
+        return (vacuous, warnings, false);
+    }
+
+    let mut record_warning = |contract_path: &str, page: Option<PageId>, summary: String| {
+        let already_recorded = existing_changes
+            .iter()
+            .chain(warnings.iter())
+            .any(|c| c.kind == ChangeKind::GateWarning && c.summary == summary);
+        if already_recorded {
+            return;
+        }
+        eprintln!("taskmaster: {summary}");
+        warnings.push(ChangeEntry {
+            at: rfc3339_now(),
+            kind: ChangeKind::GateWarning,
+            page,
+            commit: None,
+            model: None,
+            files: vec![contract_path.to_string()],
+            keys: vec![],
+            summary,
+        });
+    };
+
+    let sources = load_sources(tree).ok();
+    let graph = sources.as_ref().map(|s| ImportGraph::build(s, ""));
+    for contract in test_contracts {
+        let Some((cmd, env)) = crate::gates::mutation_test_command(tree, venv, &contract.path) else {
+            record_warning(
+                &contract.path,
+                None,
+                format!("contract test `{}` skipped: pytest is not available", contract.path),
+            );
+            continue;
+        };
+        let targets: Vec<String> = graph
+            .as_ref()
+            .and_then(|g| g.edges.get(&contract.path))
+            .into_iter()
+            .flatten()
+            .filter(|f| {
+                !crate::gates::is_test_path(f)
+                    && built_files.contains(f.as_str())
+                    && owners.owner(f).is_some()
+                    && tree.join(f).is_file()
+            })
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            record_warning(
+                &contract.path,
+                None,
+                format!("contract test `{}` skipped: no non-test target built from it", contract.path),
+            );
+            continue;
+        }
+        let Some((impl_path, stub)) = targets
+            .iter()
+            .find_map(|p| crate::gates::mutation_stub_for(p).map(|s| (p.clone(), s)))
+        else {
+            record_warning(
+                &contract.path,
+                None,
+                format!(
+                    "contract test `{}` skipped: no mutation stub available for [{}]",
+                    contract.path,
+                    targets.join(", ")
+                ),
+            );
+            continue;
+        };
+        let Some(page) = owners.owner(&impl_path).cloned() else {
+            continue;
+        };
+        let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        match crate::gates::contract_mutation_sanity_cached_detailed(
+            tree,
+            &contract.path,
+            &impl_path,
+            stub,
+            &refs,
+            &env,
+            mutation_cache,
+        ) {
+            Ok((crate::gates::MutationVerdict::Caught, hit, _)) => {
+                if !hit {
+                    cache_updated = true;
+                }
+            }
+            Ok((crate::gates::MutationVerdict::Vacuous, hit, _)) => {
+                if !hit {
+                    cache_updated = true;
+                }
+                let msg = format!(
+                    "Contract test `{}` is vacuous: it still passes when `{}` is replaced with a failing stub.",
+                    contract.path, impl_path
+                );
+                eprintln!("taskmaster: {msg}");
+                vacuous.insert(page, msg);
+            }
+            Ok((crate::gates::MutationVerdict::Inconclusive, _hit, detail)) => {
+                let why = detail.unwrap_or_else(|| "baseline failed or ran zero tests".to_string());
+                record_warning(
+                    &contract.path,
+                    Some(page),
+                    format!("contract test `{}` could not be checked ({why})", contract.path),
+                );
+            }
+            Err(err) => {
+                record_warning(
+                    &contract.path,
+                    Some(page),
+                    format!("contract test `{}` could not be checked ({err:#})", contract.path),
+                );
+            }
+        }
+    }
+    (vacuous, warnings, cache_updated)
+}
+
 fn dict_prefixes() -> Vec<String> {
     tm_dictionary::DICT_TOOL_PREFIXES
         .into_iter()
@@ -12725,6 +12820,71 @@ mod engine_coherence_tests {
                 "expected rejection log for {bad}, got: {bad_warnings:?}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inconclusive_contract_mutation_emits_gate_warning_once_and_does_not_update_cache() {
+        let base = std::env::temp_dir().join(format!("tm-engine-mut-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("pkg")).unwrap();
+        std::fs::write(base.join("pkg/__init__.py"), "").unwrap();
+        std::fs::write(base.join("pkg/app.py"), "def add(a, b):\n    return a - b\n").unwrap();
+        std::fs::write(
+            base.join("test_contract.py"),
+            "import sys\nfrom pkg import app\nassert app.add(2, 3) == 5\n",
+        )
+        .unwrap();
+
+        let plan = Plan {
+            contracts: vec![tm_core::ContractFile {
+                path: "test_contract.py".into(),
+                content: String::new(),
+                phase: 0,
+            }],
+            pages: vec![tm_core::PagePlan {
+                id: "core".into(),
+                owned_glob: "pkg/app.py".into(),
+                phase: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let owners = Owners::from_plan(&plan).unwrap();
+        let built = BTreeSet::from(["pkg/app.py".to_string()]);
+        let mut cache = BTreeMap::new();
+        let venv = base.join(".taskmaster/venv");
+
+        let (vacuous, warnings, cache_updated) = evaluate_contract_mutations(
+            &base,
+            &venv,
+            &plan,
+            0,
+            &owners,
+            &built,
+            &[],
+            &mut cache,
+        );
+        assert!(vacuous.is_empty());
+        assert!(!cache_updated);
+        assert!(cache.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, ChangeKind::GateWarning);
+        assert!(warnings[0].summary.contains("contract test `test_contract.py` could not be checked"));
+
+        // Second evaluation with the recorded warning in existing_changes does not duplicate it.
+        let (_, warnings_2, _) = evaluate_contract_mutations(
+            &base,
+            &venv,
+            &plan,
+            0,
+            &owners,
+            &built,
+            &warnings,
+            &mut cache,
+        );
+        assert!(warnings_2.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

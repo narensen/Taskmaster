@@ -750,10 +750,13 @@ fn root_package_steps(tree: &Path, out: &mut Vec<Step>) {
                     out.push(install);
                 }
             }
-            for script in ["build", "test"] {
+            for script in ["lint", "typecheck", "build", "test"] {
                 let Some(body) = package["scripts"][script].as_str() else { continue };
+                if body.trim().is_empty() {
+                    continue;
+                }
                 // What `npm init` writes: a test script that only fails.
-                if body.contains("no test specified") {
+                if script == "test" && body.contains("no test specified") {
                     continue;
                 }
                 if !has_modules && !has_deps && !script_runs_without_modules(body) {
@@ -785,9 +788,11 @@ fn subproject_js_steps(tree: &Path, sub: &str, include_build: bool, out: &mut Ve
     let has_modules = sub_dir.join("node_modules").exists() || tree.join("node_modules").exists();
     let manager = detect_package_manager(&sub_dir, Some(tree));
     let has_typecheck = package["scripts"]["typecheck"].as_str().is_some_and(|s| !s.trim().is_empty());
-    let scripts_to_consider: Vec<&str> = ["typecheck", "build", "test"]
+    let has_lint = package["scripts"]["lint"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let scripts_to_consider: Vec<&str> = ["lint", "typecheck", "build", "test"]
         .into_iter()
         .filter(|&name| match name {
+            "lint" => has_lint,
             "typecheck" => has_typecheck,
             "build" => {
                 package["scripts"]["build"].as_str().is_some_and(|s| !s.trim().is_empty())
@@ -895,6 +900,7 @@ pub fn steps_for_changes(
     let mut rust_all = false;
     let mut want_python = false;
     let mut crates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cargo_subdirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut js_subdirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut node_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut node_root = false;
@@ -945,9 +951,17 @@ pub fn steps_for_changes(
             }
             continue;
         }
-        if f.ends_with(".rs") && tree.join("Cargo.toml").is_file() {
-            rust_all = true;
-            continue;
+        if f.ends_with(".rs") || f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock") {
+            if tree.join("Cargo.toml").is_file() {
+                rust_all = true;
+                continue;
+            }
+            if let Some((top, _)) = f.split_once('/')
+                && tree.join(top).join("Cargo.toml").is_file()
+            {
+                cargo_subdirs.insert(top.to_string());
+                continue;
+            }
         }
         if f.ends_with(".py") {
             want_python = true;
@@ -1024,6 +1038,11 @@ pub fn steps_for_changes(
             args.push("--quiet".into());
             out.push(Step { name: "test".into(), program: "cargo".into(), args, ..Default::default() });
         }
+    } else if !cargo_subdirs.is_empty() && on_path("cargo") {
+        for sub in &cargo_subdirs {
+            let manifest = format!("{sub}/Cargo.toml");
+            out.push(Step::new("test", "cargo", &["test", "--manifest-path", &manifest, "--quiet"]));
+        }
     }
 
     if (full_all || want_python) && python_tests(tree) {
@@ -1036,6 +1055,7 @@ pub fn steps_for_changes(
         || rust_all
         || want_python
         || !crates.is_empty()
+        || !cargo_subdirs.is_empty()
         || !js_subdirs.is_empty()
         || !node_dirs.is_empty()
         || node_root;
@@ -2238,7 +2258,7 @@ pub(crate) fn problems(events: &[Value], session: &str, url: &str, dynamic: bool
 
 /// Wait for in-DOM images to finish loading, then report broken `<img>` tags (`naturalWidth === 0`)
 /// and completely blank rendered pages.
-const DOM_HEALTH_JS: &str = r#"(async () => {
+const DOM_HEALTH_JS: &str = r##"(async () => {
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
   const imgs = [...document.querySelectorAll("img")].filter((img) => (img.getAttribute("src") || "").trim());
   const pending = imgs.filter((img) => !img.complete);
@@ -2281,8 +2301,36 @@ const DOM_HEALTH_JS: &str = r#"(async () => {
   if (textLen === 0 && !hasVisibleMedia) {
     issues.push("BLANK_PAGE: the page rendered completely blank (no visible text or media)");
   }
+  const seenLinks = new Set();
+  const brokenLinks = [];
+  for (const a of document.querySelectorAll("a[href]")) {
+    const raw = (a.getAttribute("href") || "").trim();
+    if (!raw || raw.startsWith("#") || raw.startsWith("mailto:") || raw.startsWith("tel:") || raw.startsWith("javascript:")) continue;
+    let url;
+    try { url = new URL(raw, location.href); } catch { continue; }
+    if (url.origin !== location.origin) continue;
+    const key = url.pathname + url.search;
+    if (seenLinks.has(key) || seenLinks.size >= 20) continue;
+    seenLinks.add(key);
+    try {
+      let res = await fetch(url.href, { method: "HEAD", credentials: "same-origin" });
+      if (res.status === 405 || res.status === 501) {
+        res = await fetch(url.href, { method: "GET", credentials: "same-origin" });
+      }
+      if (res.status >= 400) {
+        brokenLinks.push(`${raw} (HTTP ${res.status})`);
+      }
+    } catch {
+      brokenLinks.push(`${raw} (network error)`);
+    }
+  }
+  if (brokenLinks.length) {
+    const sample = brokenLinks.slice(0, 4).join(", ");
+    const extra = brokenLinks.length > 4 ? ` (+${brokenLinks.length - 4} more)` : "";
+    issues.push(`BROKEN_LINK: ${brokenLinks.length} internal link(s) failed: ${sample}${extra}`);
+  }
   return issues;
-})()"#;
+})()"##;
 
 pub(crate) async fn dom_health_issues(browser: &mut Browser, session: &str) -> Vec<String> {
     let Ok(out) = browser
@@ -3528,6 +3576,40 @@ if __name__ == '__main__':\n\
         assert_eq!(timings[0].status, "timeout");
         let failure = failure.expect("expected timeout failure record");
         assert!(failure.timed_out);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn includes_lint_and_typecheck_scripts_and_subdir_cargo() {
+        let base = std::env::temp_dir().join(format!("tm-steps-lint-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("backend/src")).unwrap();
+        std::fs::create_dir_all(base.join("web/src")).unwrap();
+        std::fs::create_dir_all(base.join("web/node_modules")).unwrap();
+        std::fs::write(
+            base.join("web/package.json"),
+            r#"{"name":"web","scripts":{"lint":"oxlint","typecheck":"tsc -b","test":"vitest"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("backend/Cargo.toml"),
+            "[package]\nname = \"backend\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let venv = base.join("venv");
+        let web_steps = steps_for_changes(&base, &venv, Some(&["web/src/a.ts".into()]), false);
+        let web_lines: Vec<String> = web_steps.iter().map(Step::line).collect();
+        assert!(web_lines.contains(&"npm run lint --prefix web".to_string()), "{web_lines:?}");
+        assert!(web_lines.contains(&"npm run typecheck --prefix web".to_string()), "{web_lines:?}");
+        assert!(web_lines.contains(&"npm run test --prefix web".to_string()), "{web_lines:?}");
+
+        if on_path("cargo") {
+            let rust_steps = steps_for_changes(&base, &venv, Some(&["backend/src/lib.rs".into()]), true);
+            let rust_lines: Vec<String> = rust_steps.iter().map(Step::line).collect();
+            assert_eq!(rust_lines, vec!["cargo test --manifest-path backend/Cargo.toml --quiet"]);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

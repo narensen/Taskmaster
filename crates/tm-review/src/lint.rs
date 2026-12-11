@@ -322,10 +322,18 @@ fn run_with(worktree: &Path, changed: &[String], install: bool, errors_only: boo
             if !note.is_empty() {
                 notes.push(note);
             }
+            if rust && command_ok("cargo", &["--version"]) {
+                findings.extend(run_rust_check(worktree, changed, &changed_set, errors_only, &mut notes, false));
+            }
         }
         Step::InstallThenRun => match install_clippy() {
             Ok(()) => findings.extend(run_clippy(worktree, changed, &changed_set, errors_only, &mut notes)),
-            Err(e) => notes.push(format!("could not install clippy: {e}")),
+            Err(e) => {
+                notes.push(format!("could not install clippy: {e}"));
+                if command_ok("cargo", &["--version"]) {
+                    findings.extend(run_rust_check(worktree, changed, &changed_set, errors_only, &mut notes, false));
+                }
+            }
         },
         Step::Run => findings.extend(run_clippy(worktree, changed, &changed_set, errors_only, &mut notes)),
     }
@@ -336,6 +344,25 @@ fn run_with(worktree: &Path, changed: &[String], install: bool, errors_only: boo
     Report { findings, notes }
 }
 
+fn is_workspace_manifest(manifest: &Path) -> bool {
+    std::fs::read_to_string(manifest).is_ok_and(|raw| raw.contains("[workspace]"))
+}
+
+fn rust_targets_for(worktree: &Path, changed: &[String]) -> Vec<(PathBuf, bool)> {
+    let manifests = manifests_for(worktree, changed);
+    if manifests.is_empty() {
+        return Vec::new();
+    }
+    let root_manifest = worktree.join("Cargo.toml");
+    if root_manifest.is_file()
+        && is_workspace_manifest(&root_manifest)
+        && manifests.iter().any(|m| m.starts_with(worktree))
+    {
+        return vec![(root_manifest, true)];
+    }
+    manifests.into_iter().map(|m| (m, false)).collect()
+}
+
 fn run_clippy(
     worktree: &Path,
     changed: &[String],
@@ -343,64 +370,130 @@ fn run_clippy(
     errors_only: bool,
     notes: &mut Vec<String>,
 ) -> Vec<Finding> {
-    let manifests = manifests_for(worktree, changed);
-    if manifests.is_empty() {
+    run_rust_check(worktree, changed, changed_set, errors_only, notes, true)
+}
+
+fn run_rust_check(
+    worktree: &Path,
+    changed: &[String],
+    changed_set: &BTreeSet<String>,
+    errors_only: bool,
+    notes: &mut Vec<String>,
+    use_clippy: bool,
+) -> Vec<Finding> {
+    let targets = rust_targets_for(worktree, changed);
+    if targets.is_empty() {
         notes.push(
             "Rust files changed, but no Cargo.toml owns them, so clippy was not run.".into(),
         );
         return Vec::new();
     }
+    let tool = if use_clippy { "clippy" } else { "cargo check" };
     let mut found = Vec::new();
-    for manifest in &manifests {
+    for (manifest, is_workspace) in &targets {
         let package = manifest.parent().unwrap_or(worktree);
-        match cargo_clippy(worktree, manifest) {
+        match cargo_rust_cmd(worktree, manifest, *is_workspace, use_clippy) {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let diags = clippy_diags(&stdout, worktree, package, changed_set, errors_only);
                 if diags.is_empty() && !output.status.success() {
                     let err_text = String::from_utf8_lossy(&output.stderr);
-                    let offline = if err_text.contains("offline") {
-                        " Clippy does not download dependencies. Build the crate once in the repository, then review again."
-                    } else {
-                        ""
-                    };
-                    notes.push(format!(
-                        "clippy failed for {}{}{offline}",
-                        manifest.strip_prefix(worktree).unwrap_or(manifest).display(),
-                        tail(&err_text)
-                    ));
+                    let manifest_rel = manifest
+                        .strip_prefix(worktree)
+                        .unwrap_or(manifest)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let target_file = changed
+                        .iter()
+                        .find(|p| is_rust_path(p) && locate(worktree, worktree, p).is_some())
+                        .cloned()
+                        .unwrap_or_else(|| manifest_rel.clone());
+                    let detail = tail(&err_text);
+                    notes.push(format!("{tool} failed for {manifest_rel}{detail}"));
+                    found.push(Finding {
+                        kind: Kind::Lint,
+                        file: target_file,
+                        line: 1,
+                        failure: format!("{tool} failed{detail}"),
+                    });
                 } else {
                     notes.push(format!(
-                        "clippy checked {} ({} finding(s); errors outside the diff are kept because they are connections the change can break)",
+                        "{tool} checked {} ({} finding(s); errors outside the diff are kept because they are connections the change can break)",
                         manifest.strip_prefix(worktree).unwrap_or(manifest).display(),
                         diags.len()
                     ));
                     found.extend(diags);
                 }
             }
-            Err(e) => notes.push(format!("clippy did not finish for {}: {e}", manifest.display())),
+            Err(e) => {
+                let manifest_rel = manifest
+                    .strip_prefix(worktree)
+                    .unwrap_or(manifest)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                notes.push(format!("{tool} did not finish for {manifest_rel}: {e}"));
+                found.push(Finding {
+                    kind: Kind::Lint,
+                    file: manifest_rel,
+                    line: 1,
+                    failure: format!("{tool} did not finish: {e}"),
+                });
+            }
         }
     }
     found
 }
 
-fn cargo_clippy(worktree: &Path, manifest: &Path) -> anyhow::Result<Output> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(worktree)
-        .args(["clippy", "--manifest-path"])
-        .arg(manifest)
-        .args(["--message-format=json", "--no-deps", "--offline"])
-        .env("CARGO_TERM_COLOR", "never");
-    let lock = manifest.parent().is_some_and(|dir| dir.join("Cargo.lock").is_file())
-        || worktree.join("Cargo.lock").is_file();
-    if lock {
-        cmd.arg("--locked");
+fn cargo_rust_cmd(
+    worktree: &Path,
+    manifest: &Path,
+    is_workspace: bool,
+    use_clippy: bool,
+) -> anyhow::Result<Output> {
+    let run_with_offline = |offline: bool| -> anyhow::Result<Output> {
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(worktree)
+            .args([if use_clippy { "clippy" } else { "check" }, "--manifest-path"])
+            .arg(manifest)
+            .args(["--all-targets", "--message-format=json", "--no-deps"])
+            .env("CARGO_TERM_COLOR", "never");
+        if is_workspace {
+            cmd.arg("--workspace");
+        }
+        if offline {
+            cmd.arg("--offline");
+        }
+        let lock = manifest.parent().is_some_and(|dir| dir.join("Cargo.lock").is_file())
+            || worktree.join("Cargo.lock").is_file();
+        if lock {
+            cmd.arg("--locked");
+        }
+        if use_clippy {
+            cmd.arg("--").args(["-W", "clippy::all"]);
+        }
+        if let Some(existing_target) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+            cmd.env("CARGO_TARGET_DIR", existing_target);
+        } else if worktree.join("target").is_dir() {
+            cmd.env("CARGO_TARGET_DIR", worktree.join("target"));
+        } else {
+            // Keep clean temp target dir out of `--keep` checkouts when no target exists yet.
+            let target = std::env::temp_dir().join(format!("tm-clippy-{}", std::process::id()));
+            cmd.env("CARGO_TARGET_DIR", &target);
+        }
+        output_with_timeout(&mut cmd, LINT_TIMEOUT)
+            .with_context(|| format!("failed to start cargo {}", if use_clippy { "clippy" } else { "check" }))
+    };
+
+    let first = run_with_offline(true)?;
+    if !first.status.success() {
+        let stderr_low = String::from_utf8_lossy(&first.stderr).to_ascii_lowercase();
+        let force_offline = std::env::var_os("CARGO_NET_OFFLINE")
+            .is_some_and(|v| v == "true" || v == "1");
+        if !force_offline && (stderr_low.contains("offline") || stderr_low.contains("no matching package")) {
+            return run_with_offline(false);
+        }
     }
-    cmd.arg("--").args(["-W", "clippy::all"]);
-    // Keep the build out of the checkout so `--keep` does not leave a target directory behind.
-    let target = std::env::temp_dir().join(format!("tm-clippy-{}", std::process::id()));
-    cmd.env("CARGO_TARGET_DIR", &target);
-    output_with_timeout(&mut cmd, LINT_TIMEOUT).context("failed to start cargo clippy")
+    Ok(first)
 }
 
 fn install_clippy() -> anyhow::Result<()> {
@@ -413,7 +506,8 @@ fn install_clippy() -> anyhow::Result<()> {
     anyhow::bail!("{}", tail(&String::from_utf8_lossy(&output.stderr)))
 }
 
-/// Project linters. They run only when the repo already configured them.
+/// Project linters. They run across both root and subproject directories (e.g. `web/`, `mobile/`)
+/// whenever the repo or package configured them.
 fn project_lints(worktree: &Path, changed: &[String], errors_only: bool, findings: &mut Vec<Finding>) -> Vec<String> {
     let mut notes = Vec::new();
     let js: Vec<&str> = changed
@@ -421,66 +515,196 @@ fn project_lints(worktree: &Path, changed: &[String], errors_only: bool, finding
         .filter(|p| matches_ext(p, &["js", "jsx", "ts", "tsx", "mjs", "cjs"]))
         .map(String::as_str)
         .collect();
-    let typed = changed.iter().any(|p| matches_ext(p, &["ts", "tsx", "mts", "cts"]));
-    if typed && worktree.join("tsconfig.json").is_file() {
-        match run_tsc(worktree) {
-            Some(text) => {
-                let found = tsc_diagnostics(&text, worktree);
-                notes.push(format!("tsc checked the project ({} type error(s))", found.len()));
+    let ts_roots = discover_pkg_roots(worktree, changed, &["ts", "tsx", "mts", "cts"], |dir| {
+        dir.join("tsconfig.json").is_file()
+    });
+    for pkg_root in ts_roots {
+        match run_tsc(worktree, &pkg_root) {
+            Some((ok, stdout, stderr)) => {
+                let mut found = tsc_diagnostics_in(worktree, &pkg_root, &stdout);
+                if !ok && found.is_empty() {
+                    let rel_cfg = locate(worktree, &pkg_root, "tsconfig.json")
+                        .unwrap_or_else(|| "tsconfig.json".into());
+                    let detail = tail(if stderr.trim().is_empty() { &stdout } else { &stderr });
+                    found.push(Finding {
+                        kind: Kind::Lint,
+                        file: rel_cfg,
+                        line: 1,
+                        failure: format!("tsc failed{detail}"),
+                    });
+                }
+                notes.push(format!(
+                    "tsc checked {} ({} type error(s))",
+                    display_root(worktree, &pkg_root),
+                    found.len()
+                ));
                 findings.extend(found);
             }
-            None => notes.push(
-                "TypeScript files changed, but `node_modules/.bin/tsc` is not in this checkout, so \
-                 types were not checked. Taskmaster does not install dependencies."
-                    .into(),
-            ),
+            None => notes.push(format!(
+                "TypeScript files changed under {}, but `node_modules/.bin/tsc` is not installed; Taskmaster does not install dependencies.",
+                display_root(worktree, &pkg_root)
+            )),
         }
     }
+
     if !js.is_empty() {
-        if eslint_configured(worktree) {
-            match run_eslint(worktree, &js) {
-                Some(json) => {
-                    let found = eslint_diags(&json, worktree, errors_only);
-                    notes.push(format!("eslint checked {} file(s) ({} finding(s))", js.len(), found.len()));
-                    findings.extend(found);
-                }
-                None => notes.push(
-                    "eslint is configured in this repository but is not installed. Taskmaster does \
-                     not install it, because that would change the project."
-                        .into(),
-                ),
-            }
-        } else {
+        let eslint_roots = discover_pkg_roots(
+            worktree,
+            changed,
+            &["js", "jsx", "ts", "tsx", "mjs", "cjs"],
+            eslint_configured,
+        );
+        if eslint_roots.is_empty() {
             notes.push(
                 "JavaScript or TypeScript files changed, and the repository has no eslint config. \
                  Taskmaster does not add one."
                     .into(),
             );
         }
+        for pkg_root in eslint_roots {
+            let root_files = files_under_root(worktree, &pkg_root, &js);
+            if root_files.is_empty() {
+                continue;
+            }
+            match run_eslint(worktree, &pkg_root, &root_files) {
+                Some((code, stdout, stderr)) => {
+                    let mut found = eslint_diags(&stdout, worktree, errors_only);
+                    if code.is_none_or(|c| c > 1 || (c != 0 && found.is_empty() && !stderr.trim().is_empty()))
+                        && found.is_empty()
+                    {
+                        let fallback_file = files_under_worktree_rel(worktree, &pkg_root, &root_files)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| "package.json".into());
+                        let detail = tail(if stderr.trim().is_empty() { &stdout } else { &stderr });
+                        found.push(Finding {
+                            kind: Kind::Lint,
+                            file: fallback_file,
+                            line: 1,
+                            failure: format!("eslint failed{detail}"),
+                        });
+                    }
+                    notes.push(format!(
+                        "eslint checked {} file(s) in {} ({} finding(s))",
+                        root_files.len(),
+                        display_root(worktree, &pkg_root),
+                        found.len()
+                    ));
+                    findings.extend(found);
+                }
+                None => notes.push(format!(
+                    "eslint is configured in {} but is not installed. Taskmaster does not install it, because that would change the project.",
+                    display_root(worktree, &pkg_root)
+                )),
+            }
+        }
+
+        // Oxlint (when configured in package/root and available in node_modules or PATH)
+        let oxlint_roots = discover_pkg_roots(
+            worktree,
+            changed,
+            &["js", "jsx", "ts", "tsx", "mjs", "cjs"],
+            oxlint_configured,
+        );
+        for pkg_root in oxlint_roots {
+            let root_files = files_under_root(worktree, &pkg_root, &js);
+            if root_files.is_empty() {
+                continue;
+            }
+            if let Some((ok, stdout, stderr)) = run_oxlint(worktree, &pkg_root, &root_files) {
+                let mut found = oxlint_diags(&stdout, worktree, &pkg_root, errors_only);
+                if !ok && found.is_empty() {
+                    let fallback = files_under_worktree_rel(worktree, &pkg_root, &root_files)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "package.json".into());
+                    let detail = tail(if stderr.trim().is_empty() { &stdout } else { &stderr });
+                    found.push(Finding {
+                        kind: Kind::Lint,
+                        file: fallback,
+                        line: 1,
+                        failure: format!("oxlint failed{detail}"),
+                    });
+                }
+                notes.push(format!(
+                    "oxlint checked {} file(s) in {} ({} finding(s))",
+                    root_files.len(),
+                    display_root(worktree, &pkg_root),
+                    found.len()
+                ));
+                findings.extend(found);
+            }
+        }
+
+        // Biome (when configured in package/root and available in node_modules or PATH)
+        let biome_roots = discover_pkg_roots(
+            worktree,
+            changed,
+            &["js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css"],
+            biome_configured,
+        );
+        for pkg_root in biome_roots {
+            let root_files = files_under_root(worktree, &pkg_root, &js);
+            if root_files.is_empty() {
+                continue;
+            }
+            if let Some((ok, stdout, stderr)) = run_biome(worktree, &pkg_root, &root_files) {
+                let mut found = biome_diags(&stdout, worktree, &pkg_root, errors_only);
+                if !ok && found.is_empty() {
+                    let fallback = files_under_worktree_rel(worktree, &pkg_root, &root_files)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "biome.json".into());
+                    let detail = tail(if stderr.trim().is_empty() { &stdout } else { &stderr });
+                    found.push(Finding {
+                        kind: Kind::Lint,
+                        file: fallback,
+                        line: 1,
+                        failure: format!("biome failed{detail}"),
+                    });
+                }
+                notes.push(format!(
+                    "biome checked {} file(s) in {} ({} finding(s))",
+                    root_files.len(),
+                    display_root(worktree, &pkg_root),
+                    found.len()
+                ));
+                findings.extend(found);
+            }
+        }
     }
+
     let py: Vec<&str> = changed.iter().filter(|p| p.ends_with(".py")).map(String::as_str).collect();
     if !py.is_empty() {
-        if ruff_configured(worktree) {
+        let mut py_checked_by_tool = false;
+        if ruff_configured(worktree) || command_ok("ruff", &["--version"]) {
             match run_ruff(worktree, &py) {
-                Some(json) => {
-                    let found = ruff_diags(&json, worktree, errors_only);
+                Some((code, stdout, stderr)) => {
+                    py_checked_by_tool = true;
+                    let mut found = ruff_diags(&stdout, worktree, errors_only);
+                    if code.is_none_or(|c| c > 1 || (c != 0 && found.is_empty() && !stderr.trim().is_empty()))
+                        && found.is_empty()
+                    {
+                        let fallback = py.first().copied().unwrap_or("pyproject.toml").to_string();
+                        let detail = tail(if stderr.trim().is_empty() { &stdout } else { &stderr });
+                        found.push(Finding {
+                            kind: Kind::Lint,
+                            file: fallback,
+                            line: 1,
+                            failure: format!("ruff failed{detail}"),
+                        });
+                    }
                     notes.push(format!("ruff checked {} file(s) ({} finding(s))", py.len(), found.len()));
                     findings.extend(found);
                 }
                 None => notes.push(
-                    "ruff is configured in this repository but is not installed. Taskmaster does \
-                     not install it, because that would change the project."
-                        .into(),
+                    if ruff_configured(worktree) {
+                        "ruff is configured in this repository but is not installed. Taskmaster does not install it, because that would change the project."
+                    } else {
+                        "ruff is installed but did not finish."
+                    }
+                    .into(),
                 ),
-            }
-        } else if command_ok("ruff", &["--version"]) {
-            match run_ruff(worktree, &py) {
-                Some(json) => {
-                    let found = ruff_diags(&json, worktree, errors_only);
-                    notes.push(format!("ruff checked {} file(s) ({} finding(s))", py.len(), found.len()));
-                    findings.extend(found);
-                }
-                None => notes.push("ruff is installed but did not finish.".into()),
             }
         } else {
             notes.push(
@@ -489,22 +713,124 @@ fn project_lints(worktree: &Path, changed: &[String], errors_only: bool, finding
                     .into(),
             );
         }
+        // Fallback Python syntax verification when ruff did not run.
+        if !py_checked_by_tool && command_ok("python3", &["--version"]) {
+            let py_syntax = run_py_compile(worktree, &py);
+            notes.push(format!("python3 py_compile checked {} file(s) ({} error(s))", py.len(), py_syntax.len()));
+            findings.extend(py_syntax);
+        }
+        // Optional Python typecheckers when repo configured them and binary is available.
+        if mypy_configured(worktree) && let Some(mypy_found) = run_mypy(worktree, &py) {
+            notes.push(format!("mypy checked {} file(s) ({} finding(s))", py.len(), mypy_found.len()));
+            findings.extend(mypy_found);
+        }
     }
     notes
+}
+
+fn display_root(worktree: &Path, root: &Path) -> String {
+    if root == worktree {
+        ".".into()
+    } else {
+        root.strip_prefix(worktree)
+            .unwrap_or(root)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+}
+
+fn discover_pkg_roots<F>(worktree: &Path, changed: &[String], exts: &[&str], has_cfg: F) -> Vec<PathBuf>
+where
+    F: Fn(&Path) -> bool,
+{
+    let mut roots = BTreeSet::new();
+    for file in changed {
+        if !matches_ext(file, exts) {
+            continue;
+        }
+        let abs = worktree.join(file);
+        let mut dir = if abs.is_dir() { abs } else { abs.parent().unwrap_or(worktree).to_path_buf() };
+        loop {
+            if has_cfg(&dir) {
+                roots.insert(dir.clone());
+                break;
+            }
+            if dir == worktree {
+                break;
+            }
+            let Some(parent) = dir.parent() else { break };
+            if !parent.starts_with(worktree) {
+                break;
+            }
+            dir = parent.to_path_buf();
+        }
+    }
+    roots.into_iter().collect()
+}
+
+fn files_under_root(worktree: &Path, pkg_root: &Path, files: &[&str]) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let abs = worktree.join(f);
+            abs.strip_prefix(pkg_root)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
+}
+
+fn files_under_worktree_rel(worktree: &Path, pkg_root: &Path, rel_files: &[String]) -> Vec<String> {
+    rel_files
+        .iter()
+        .filter_map(|f| {
+            let abs = pkg_root.join(f);
+            abs.strip_prefix(worktree)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
+}
+
+fn find_js_bin(worktree: &Path, pkg_root: &Path, name: &str) -> Option<PathBuf> {
+    [
+        pkg_root.join("node_modules/.bin").join(name),
+        worktree.join("node_modules/.bin").join(name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 fn matches_ext(path: &str, exts: &[&str]) -> bool {
     exts.iter().any(|ext| path.ends_with(&format!(".{ext}")))
 }
 
-fn eslint_configured(worktree: &Path) -> bool {
-    const NAMES: [&str; 6] =
-        ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", ".eslintrc", ".eslintrc.js", ".eslintrc.json"];
-    if NAMES.iter().any(|name| worktree.join(name).is_file()) {
+fn eslint_configured(root: &Path) -> bool {
+    const NAMES: [&str; 7] = [
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        ".eslintrc",
+        ".eslintrc.js",
+        ".eslintrc.json",
+    ];
+    if NAMES.iter().any(|name| root.join(name).is_file()) {
         return true;
     }
-    worktree.join(".eslintrc.yml").is_file()
-        || std::fs::read_to_string(worktree.join("package.json")).is_ok_and(|t| t.contains("\"eslint\""))
+    root.join(".eslintrc.yml").is_file()
+        || root.join(".eslintrc.cjs").is_file()
+        || std::fs::read_to_string(root.join("package.json")).is_ok_and(|t| t.contains("\"eslint\""))
+}
+
+fn oxlint_configured(root: &Path) -> bool {
+    root.join("oxlint.json").is_file()
+        || root.join(".oxlintrc.json").is_file()
+        || std::fs::read_to_string(root.join("package.json")).is_ok_and(|t| t.contains("\"oxlint\""))
+}
+
+fn biome_configured(root: &Path) -> bool {
+    root.join("biome.json").is_file() || root.join("biome.jsonc").is_file()
 }
 
 fn ruff_configured(worktree: &Path) -> bool {
@@ -513,16 +839,36 @@ fn ruff_configured(worktree: &Path) -> bool {
         || std::fs::read_to_string(worktree.join("pyproject.toml")).is_ok_and(|t| t.contains("[tool.ruff]"))
 }
 
+fn mypy_configured(worktree: &Path) -> bool {
+    worktree.join("mypy.ini").is_file()
+        || worktree.join(".mypy.ini").is_file()
+        || std::fs::read_to_string(worktree.join("pyproject.toml")).is_ok_and(|t| t.contains("[tool.mypy]"))
+}
+
+fn tsc_diagnostics_in(worktree: &Path, pkg_root: &Path, text: &str) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some((place, rest)) = line.split_once("): error ") else { continue };
+        let Some((path, position)) = place.rsplit_once('(') else { continue };
+        let Some(row) = position.split(',').next().and_then(|n| n.trim().parse::<u32>().ok()).filter(|n| *n > 0)
+        else {
+            continue;
+        };
+        let Some(rel) = locate(worktree, pkg_root, path.trim()) else { continue };
+        out.push(Finding { kind: Kind::Lint, file: rel, line: row, failure: format!("tsc: {}", one_line(rest)) });
+    }
+    out
+}
+
 /// `None` when the linter cannot be started.
-fn run_eslint(worktree: &Path, files: &[&str]) -> Option<String> {
-    let local = worktree.join("node_modules/.bin/eslint");
-    let mut cmd = if local.is_file() {
+fn run_eslint(worktree: &Path, pkg_root: &Path, files: &[String]) -> Option<(Option<i32>, String, String)> {
+    let mut cmd = if let Some(local) = find_js_bin(worktree, pkg_root, "eslint") {
         let mut cmd = Command::new(local);
-        cmd.current_dir(worktree);
+        cmd.current_dir(pkg_root);
         cmd
     } else if command_ok("eslint", &["--version"]) {
         let mut cmd = Command::new("eslint");
-        cmd.current_dir(worktree);
+        cmd.current_dir(pkg_root);
         cmd
     } else {
         return None;
@@ -530,23 +876,116 @@ fn run_eslint(worktree: &Path, files: &[&str]) -> Option<String> {
     cmd.args(["-f", "json", "--no-error-on-unmatched-pattern"]);
     cmd.args(files);
     let output = output_with_timeout(&mut cmd, LINT_TIMEOUT).ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    Some((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn run_oxlint(worktree: &Path, pkg_root: &Path, files: &[String]) -> Option<(bool, String, String)> {
+    let mut cmd = if let Some(local) = find_js_bin(worktree, pkg_root, "oxlint") {
+        let mut cmd = Command::new(local);
+        cmd.current_dir(pkg_root);
+        cmd
+    } else if command_ok("oxlint", &["--version"]) {
+        let mut cmd = Command::new("oxlint");
+        cmd.current_dir(pkg_root);
+        cmd
+    } else {
+        return None;
+    };
+    cmd.args(["--format", "json"]);
+    cmd.args(files);
+    let output = output_with_timeout(&mut cmd, LINT_TIMEOUT).ok()?;
+    Some((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn oxlint_diags(json: &str, worktree: &Path, pkg_root: &Path, errors_only: bool) -> Vec<Finding> {
+    let Ok(val) = serde_json::from_str::<Value>(json) else { return Vec::new() };
+    let Some(diags) = val["diagnostics"].as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for d in diags {
+        let sev = d["severity"].as_str().unwrap_or("");
+        if errors_only && sev != "error" {
+            continue;
+        }
+        let Some(path) = d["filename"].as_str() else { continue };
+        let Some(rel) = locate(worktree, pkg_root, path) else { continue };
+        let line = d["labels"]
+            .as_array()
+            .and_then(|l| l.first())
+            .and_then(|l| l["span"]["line"].as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(1);
+        let code = d["code"].as_str().unwrap_or("oxlint");
+        let msg = one_line(d["message"].as_str().unwrap_or("lint finding"));
+        out.push(Finding { kind: Kind::Lint, file: rel, line, failure: format!("oxlint: {code}: {msg}") });
+    }
+    out
+}
+
+fn run_biome(worktree: &Path, pkg_root: &Path, files: &[String]) -> Option<(bool, String, String)> {
+    let mut cmd = if let Some(local) = find_js_bin(worktree, pkg_root, "biome") {
+        let mut cmd = Command::new(local);
+        cmd.current_dir(pkg_root);
+        cmd
+    } else if command_ok("biome", &["--version"]) {
+        let mut cmd = Command::new("biome");
+        cmd.current_dir(pkg_root);
+        cmd
+    } else {
+        return None;
+    };
+    cmd.args(["check", "--reporter=json"]);
+    cmd.args(files);
+    let output = output_with_timeout(&mut cmd, LINT_TIMEOUT).ok()?;
+    Some((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn biome_diags(json: &str, worktree: &Path, pkg_root: &Path, errors_only: bool) -> Vec<Finding> {
+    let Ok(val) = serde_json::from_str::<Value>(json) else { return Vec::new() };
+    let Some(diags) = val["diagnostics"].as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for d in diags {
+        let sev = d["severity"].as_str().unwrap_or("");
+        if errors_only && sev != "error" && sev != "fatal" {
+            continue;
+        }
+        let Some(path) = d["location"]["path"]["file"].as_str() else { continue };
+        let Some(rel) = locate(worktree, pkg_root, path) else { continue };
+        let line = 1;
+        let cat = d["category"].as_str().unwrap_or("biome");
+        let msg = one_line(d["description"].as_str().unwrap_or("lint finding"));
+        out.push(Finding { kind: Kind::Lint, file: rel, line, failure: format!("biome: {cat}: {msg}") });
+    }
+    out
 }
 
 /// `None` when the checkout has no TypeScript of its own. A global `tsc` is not used,
 /// because its version decides what counts as an error.
-fn run_tsc(worktree: &Path) -> Option<String> {
-    let local = worktree.join("node_modules/.bin/tsc");
-    if !local.is_file() {
-        return None;
-    }
+fn run_tsc(worktree: &Path, pkg_root: &Path) -> Option<(bool, String, String)> {
+    let local = find_js_bin(worktree, pkg_root, "tsc")?;
     let mut cmd = Command::new(local);
-    cmd.current_dir(worktree).args(["--noEmit", "--pretty", "false"]);
+    cmd.current_dir(pkg_root).args(["--noEmit", "--pretty", "false"]);
     let output = output_with_timeout(&mut cmd, LINT_TIMEOUT).ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    Some((
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
 }
 
-fn run_ruff(worktree: &Path, files: &[&str]) -> Option<String> {
+fn run_ruff(worktree: &Path, files: &[&str]) -> Option<(Option<i32>, String, String)> {
     if !command_ok("ruff", &["--version"]) {
         return None;
     }
@@ -554,7 +993,72 @@ fn run_ruff(worktree: &Path, files: &[&str]) -> Option<String> {
     cmd.current_dir(worktree).args(["check", "--output-format", "json"]);
     cmd.args(files);
     let output = output_with_timeout(&mut cmd, LINT_TIMEOUT).ok()?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    Some((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+fn run_py_compile(worktree: &Path, files: &[&str]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for file in files {
+        let mut cmd = Command::new("python3");
+        cmd.current_dir(worktree)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .args(["-B", "-m", "py_compile", file]);
+        if let Ok(res) = output_with_timeout(&mut cmd, Duration::from_secs(20))
+            && !res.status.success()
+        {
+            let err = String::from_utf8_lossy(&res.stderr);
+            let detail = tail(&err);
+            out.push(Finding {
+                kind: Kind::Lint,
+                file: (*file).to_string(),
+                line: 1,
+                failure: format!("python syntax{detail}"),
+            });
+        }
+    }
+    out
+}
+
+fn run_mypy(worktree: &Path, files: &[&str]) -> Option<Vec<Finding>> {
+    if !command_ok("mypy", &["--version"]) {
+        return None;
+    }
+    let mut cmd = Command::new("mypy");
+    cmd.current_dir(worktree).args(["--no-color-output", "--show-column-numbers"]);
+    cmd.args(files);
+    let output = output_with_timeout(&mut cmd, LINT_TIMEOUT).ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        // Format: path/to/file.py:12:5: error: message
+        let Some((head, msg)) = line.split_once(": error:") else { continue };
+        let mut parts = head.rsplitn(3, ':');
+        let _col = parts.next();
+        let line_no = parts.next().and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(1);
+        let file_raw = parts.next().unwrap_or(head);
+        let Some(rel) = locate(worktree, worktree, file_raw.trim()) else { continue };
+        out.push(Finding {
+            kind: Kind::Lint,
+            file: rel,
+            line: line_no,
+            failure: format!("mypy: {}", one_line(msg.trim())),
+        });
+    }
+    if !output.status.success() && out.is_empty() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let fallback = files.first().copied().unwrap_or("pyproject.toml").to_string();
+        out.push(Finding {
+            kind: Kind::Lint,
+            file: fallback,
+            line: 1,
+            failure: format!("mypy failed{}", tail(if err.trim().is_empty() { &stdout } else { &err })),
+        });
+    }
+    Some(out)
 }
 
 fn command_ok(program: &str, args: &[&str]) -> bool {
@@ -740,6 +1244,33 @@ mod tests {
             assert!(report.notes.iter().any(|n| n.contains("--install-lints")));
             assert!(report.markdown().contains("--install-lints"));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn monorepo_subproject_roots_and_cargo_workspace_targets_are_discovered() {
+        let root = scratch("monorepo-roots");
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::create_dir_all(root.join("crates/core/src")).unwrap();
+        std::fs::write(root.join("crates/core/Cargo.toml"), "[package]\nname = \"core\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(root.join("crates/core/src/lib.rs"), "").unwrap();
+
+        let rust_targets = rust_targets_for(&root, &["crates/core/src/lib.rs".into()]);
+        assert_eq!(rust_targets, vec![(root.join("Cargo.toml"), true)]);
+
+        std::fs::create_dir_all(root.join("web/src")).unwrap();
+        std::fs::write(root.join("web/tsconfig.json"), "{}").unwrap();
+        std::fs::write(root.join("web/eslint.config.mjs"), "export default [];").unwrap();
+        std::fs::write(root.join("web/src/App.tsx"), "export const App = () => null;").unwrap();
+
+        let ts_roots = discover_pkg_roots(&root, &["web/src/App.tsx".into()], &["ts", "tsx"], |d| {
+            d.join("tsconfig.json").is_file()
+        });
+        assert_eq!(ts_roots, vec![root.join("web")]);
+
+        let es_roots = discover_pkg_roots(&root, &["web/src/App.tsx".into()], &["tsx"], eslint_configured);
+        assert_eq!(es_roots, vec![root.join("web")]);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

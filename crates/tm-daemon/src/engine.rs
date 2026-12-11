@@ -7116,7 +7116,10 @@ impl Driver {
         }
         let mut built: BTreeSet<String> = BTreeSet::new();
         for entry in &self.changes {
-            if matches!(entry.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired) {
+            if matches!(
+                entry.kind,
+                ChangeKind::PageBuilt | ChangeKind::PageRepaired | ChangeKind::SharedRepaired
+            ) {
                 built.extend(entry.files.iter().filter(|file| self.tree.join(file).is_file()).cloned());
             }
         }
@@ -7140,11 +7143,16 @@ impl Driver {
         }
         let began = Instant::now();
         self.terminal("command", serde_json::json!({ "command": format!("{} on {} file(s)", picked.join("+"), files.len()), "cwd": project.display().to_string() }));
-        let mut sane = checks::html_sanity(&project, &files);
-        // Quality bars are held only where a page is plain files the checks can read whole.
-        if checks::is_static_site(&project) {
-            sane.extend(checks::html_quality(&project, &files));
-        }
+        // Document sanity and quality bars are held only where a page is plain files the checks can read whole.
+        let mut sane = if checks::is_static_site(&project) {
+            let mut s = checks::html_sanity(&project, &files);
+            s.extend(checks::html_quality(&project, &files));
+            s
+        } else {
+            Vec::new()
+        };
+        sane.extend(checks::html_links(&project, &files));
+        sane.extend(checks::markdown_links(&project, &files));
         let lint_files = files.clone();
         let lint_project = project.clone();
         let linted = if picked == ["html"] {

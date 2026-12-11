@@ -62,27 +62,120 @@ pub fn is_static_site(tree: &Path) -> bool {
     static_site::has_no_scripts(tree) && static_site::start_page(tree).is_some() && !tree.join("Cargo.toml").is_file()
 }
 
+fn has_pkg_tool(tree: &Path, changed: &[String], exts: &[&str], has_cfg: impl Fn(&Path) -> bool, bin_name: &str) -> bool {
+    for file in changed {
+        if !exts.iter().any(|ext| file.ends_with(&format!(".{ext}"))) {
+            continue;
+        }
+        let abs = tree.join(file);
+        let mut dir = if abs.is_dir() { abs } else { abs.parent().unwrap_or(tree).to_path_buf() };
+        loop {
+            if has_cfg(&dir) {
+                let has_bin = dir.join("node_modules/.bin").join(bin_name).exists()
+                    || tree.join("node_modules/.bin").join(bin_name).exists();
+                if has_bin {
+                    return true;
+                }
+                break;
+            }
+            if dir == tree {
+                break;
+            }
+            let Some(parent) = dir.parent() else { break };
+            if !parent.starts_with(tree) {
+                break;
+            }
+            dir = parent.to_path_buf();
+        }
+    }
+    false
+}
+
+fn has_cargo_manifest_for(tree: &Path, changed: &[String]) -> bool {
+    if tree.join("Cargo.toml").is_file() {
+        return true;
+    }
+    changed.iter().any(|file| {
+        if !(file.ends_with(".rs") || file.ends_with("Cargo.toml") || file.ends_with("Cargo.lock")) {
+            return false;
+        }
+        let abs = tree.join(file);
+        let mut dir = if abs.is_dir() { abs } else { abs.parent().unwrap_or(tree).to_path_buf() };
+        loop {
+            if dir.join("Cargo.toml").is_file() {
+                return true;
+            }
+            if dir == tree {
+                return false;
+            }
+            let Some(parent) = dir.parent() else { return false };
+            if !parent.starts_with(tree) {
+                return false;
+            }
+            dir = parent.to_path_buf();
+        }
+    })
+}
+
 /// The checks that apply to `tree`, in the order they are reported. `changed` is what the
 /// run built. Cheap file tests only: no tool is started to find out.
 pub fn select(tree: &Path, changed: &[String]) -> Vec<Check> {
     let mut out = Vec::new();
-    let bin = |name: &str| tree.join("node_modules/.bin").join(name).exists();
     if is_static_site(tree) {
         out.push(Check::Html);
         out.push(Check::Smoke);
         return out;
     }
-    if tree.join("tsconfig.json").is_file() && has(changed, &["ts", "tsx", "mts", "cts"]) && bin("tsc") {
+    if has(changed, &["html", "htm", "md"]) {
+        out.push(Check::Html);
+    }
+    if has_pkg_tool(
+        tree,
+        changed,
+        &["ts", "tsx", "mts", "cts"],
+        |d| d.join("tsconfig.json").is_file(),
+        "tsc",
+    ) {
         out.push(Check::Tsc);
     }
-    let eslint_config = ESLINT_CONFIGS.iter().any(|file| tree.join(file).is_file());
-    if eslint_config && has(changed, &["js", "jsx", "ts", "tsx", "mjs", "cjs"]) && bin("eslint") {
+    let has_eslint_cfg = |d: &Path| {
+        ESLINT_CONFIGS.iter().any(|file| d.join(file).is_file())
+            || std::fs::read_to_string(d.join("package.json")).is_ok_and(|t| t.contains("\"eslint\""))
+    };
+    let has_oxlint_cfg = |d: &Path| {
+        d.join("oxlint.json").is_file()
+            || d.join(".oxlintrc.json").is_file()
+            || std::fs::read_to_string(d.join("package.json")).is_ok_and(|t| t.contains("\"oxlint\""))
+    };
+    let has_biome_cfg = |d: &Path| d.join("biome.json").is_file() || d.join("biome.jsonc").is_file();
+    if has_pkg_tool(
+        tree,
+        changed,
+        &["js", "jsx", "ts", "tsx", "mjs", "cjs"],
+        has_eslint_cfg,
+        "eslint",
+    ) || has_pkg_tool(
+        tree,
+        changed,
+        &["js", "jsx", "ts", "tsx", "mjs", "cjs"],
+        has_oxlint_cfg,
+        "oxlint",
+    ) || has_pkg_tool(
+        tree,
+        changed,
+        &["js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "css"],
+        has_biome_cfg,
+        "biome",
+    ) {
         out.push(Check::Eslint);
     }
-    if tree.join("Cargo.toml").is_file() && has(changed, &["rs"]) && on_path("cargo") {
+    let has_rust_change = changed
+        .iter()
+        .any(|f| f.ends_with(".rs") || f.ends_with("Cargo.toml") || f.ends_with("Cargo.lock"));
+    if has_rust_change && has_cargo_manifest_for(tree, changed) && on_path("cargo") {
         out.push(Check::Clippy);
     }
-    if has(changed, &["py"]) && on_path("ruff") {
+    if has(changed, &["py"]) && (on_path("ruff") || on_path("python3") || on_path("mypy")) {
         out.push(Check::Ruff);
     }
     let scope = (!changed.is_empty()).then_some(changed);
@@ -111,28 +204,73 @@ pub struct Fixed {
 /// run, and only on `changed`; nothing is installed. The caller commits [`Fixed::changed`].
 pub async fn autofix(tree: &Path, changed: &[String]) -> Fixed {
     let mut fixed = Fixed::default();
-    let eslint_bin = tree.join("node_modules/.bin/eslint");
-    let eslint_config = ESLINT_CONFIGS.iter().any(|file| tree.join(file).is_file());
-    let js_files: Vec<&String> = changed
-        .iter()
-        .filter(|f| ["js", "jsx", "ts", "tsx", "mjs", "cjs"].iter().any(|ext| f.ends_with(&format!(".{ext}"))) && tree.join(f).is_file())
-        .collect();
+    let has_eslint_cfg = |d: &Path| {
+        ESLINT_CONFIGS.iter().any(|file| d.join(file).is_file())
+            || std::fs::read_to_string(d.join("package.json")).is_ok_and(|t| t.contains("\"eslint\""))
+    };
+    let mut eslint_batches: std::collections::BTreeMap<(std::path::PathBuf, std::path::PathBuf), Vec<String>> =
+        std::collections::BTreeMap::new();
+    for f in changed {
+        if !["js", "jsx", "ts", "tsx", "mjs", "cjs"]
+            .iter()
+            .any(|ext| f.ends_with(&format!(".{ext}")))
+            || !tree.join(f).is_file()
+        {
+            continue;
+        }
+        let abs = tree.join(f);
+        let mut dir = abs.parent().unwrap_or(tree).to_path_buf();
+        loop {
+            if has_eslint_cfg(&dir) {
+                let bin = [
+                    dir.join("node_modules/.bin/eslint"),
+                    tree.join("node_modules/.bin/eslint"),
+                ]
+                .into_iter()
+                .find(|p| p.exists());
+                if let Some(bin_path) = bin
+                    && let Ok(rel) = abs.strip_prefix(&dir)
+                {
+                    eslint_batches
+                        .entry((dir.clone(), bin_path))
+                        .or_default()
+                        .push(rel.to_string_lossy().replace('\\', "/"));
+                }
+                break;
+            }
+            if dir == tree {
+                break;
+            }
+            let Some(parent) = dir.parent() else { break };
+            if !parent.starts_with(tree) {
+                break;
+            }
+            dir = parent.to_path_buf();
+        }
+    }
     let py_files: Vec<&String> = changed.iter().filter(|f| f.ends_with(".py") && tree.join(f).is_file()).collect();
-    let run_eslint = eslint_config && eslint_bin.exists() && !js_files.is_empty();
+    let run_eslint = !eslint_batches.is_empty();
     let run_ruff = !py_files.is_empty() && on_path("ruff");
     if !run_eslint && !run_ruff {
         return fixed;
     }
     let mut before: Vec<(&String, Vec<u8>)> = Vec::new();
-    for file in js_files.iter().filter(|_| run_eslint).chain(py_files.iter().filter(|_| run_ruff)) {
-        if let Ok(bytes) = std::fs::read(tree.join(file)) {
+    for file in changed {
+        let is_js = ["js", "jsx", "ts", "tsx", "mjs", "cjs"]
+            .iter()
+            .any(|ext| file.ends_with(&format!(".{ext}")));
+        if ((run_eslint && is_js) || (run_ruff && file.ends_with(".py")))
+            && let Ok(bytes) = std::fs::read(tree.join(file))
+        {
             before.push((file, bytes));
         }
     }
     if run_eslint {
-        let mut cmd = tokio::process::Command::new(&eslint_bin);
-        cmd.arg("--fix").args(&js_files).current_dir(tree).kill_on_drop(true);
-        let _ = tokio::time::timeout(Duration::from_secs(25), cmd.output()).await;
+        for ((cwd, bin), batch_files) in eslint_batches {
+            let mut cmd = tokio::process::Command::new(&bin);
+            cmd.arg("--fix").args(&batch_files).current_dir(&cwd).kill_on_drop(true);
+            let _ = tokio::time::timeout(Duration::from_secs(25), cmd.output()).await;
+        }
         fixed.ran.push("eslint --fix");
     }
     if run_ruff {
@@ -217,6 +355,171 @@ pub fn html_sanity(tree: &Path, files: &[String]) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Broken local `<a href>`, `<link href>`, `<script src>`, `<img src>`, `<source src>` targets in HTML files.
+pub fn html_links(tree: &Path, files: &[String]) -> Vec<(String, String)> {
+    let static_mode = is_static_site(tree);
+    let mut out = Vec::new();
+    for file in files.iter().filter(|f| f.ends_with(".html") || f.ends_with(".htm")) {
+        let abs_file = tree.join(file);
+        let Ok(text) = std::fs::read_to_string(&abs_file) else { continue };
+        let base_dir = abs_file.parent().unwrap_or(tree);
+        let lower = text.to_ascii_lowercase();
+        for (tag, attr_name) in [
+            ("<a", "href"),
+            ("<link", "href"),
+            ("<script", "src"),
+            ("<img", "src"),
+            ("<source", "src"),
+        ] {
+            for (at, _) in lower.match_indices(tag) {
+                let next_ch = lower.as_bytes().get(at + tag.len()).copied();
+                if !matches!(next_ch, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+                    continue;
+                }
+                let end = lower[at..].find('>').map_or(lower.len(), |e| at + e);
+                let tag_raw = &text[at..end];
+                let tag_low = &lower[at..end];
+                let Some(val) = attr_preserve_case(tag_raw, tag_low, attr_name) else {
+                    continue;
+                };
+                if !should_check_local_link(&val, tag == "<a", static_mode) {
+                    continue;
+                }
+                if !local_target_exists(tree, base_dir, &val) {
+                    let line = text[..at].matches('\n').count() + 1;
+                    out.push((
+                        file.clone(),
+                        format!("{file}:{line} broken link target `{val}`: file does not exist"),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Broken relative file links (`[text](path)`) inside Markdown files.
+pub fn markdown_links(tree: &Path, files: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for file in files.iter().filter(|f| f.ends_with(".md")) {
+        let abs_file = tree.join(file);
+        let Ok(text) = std::fs::read_to_string(&abs_file) else { continue };
+        let base_dir = abs_file.parent().unwrap_or(tree);
+        let mut in_fence = false;
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(open) = rest.find("](") {
+                let after = &rest[open + 2..];
+                let Some(close) = after.find(')') else { break };
+                let raw_target = after[..close].split_whitespace().next().unwrap_or("");
+                let clean = raw_target.trim_matches(['<', '>']);
+                if !clean.is_empty()
+                    && !clean.contains("://")
+                    && !clean.starts_with('#')
+                    && !clean.starts_with("mailto:")
+                    && !clean.starts_with('{')
+                    && !clean.starts_with('/')
+                    && (clean.contains('/') || clean.contains('.'))
+                    && !local_target_exists(tree, base_dir, clean)
+                {
+                    out.push((
+                        file.clone(),
+                        format!("{file}:{} broken markdown link target `{clean}`", idx + 1),
+                    ));
+                }
+                rest = &after[close + 1..];
+            }
+        }
+    }
+    out
+}
+
+fn attr_preserve_case(raw_tag: &str, low_tag: &str, name: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(i) = low_tag[from..].find(name) {
+        let at = from + i;
+        from = at + name.len();
+        let boundary = at == 0 || low_tag.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest_low = low_tag[at + name.len()..].trim_start();
+        if !boundary || !rest_low.starts_with('=') {
+            continue;
+        }
+        let eq_offset = low_tag[at + name.len()..].find('=')?;
+        let rest_raw = raw_tag[at + name.len() + eq_offset + 1..].trim_start();
+        let value = match rest_raw.chars().next() {
+            Some(q @ ('"' | '\'')) => rest_raw[1..].split(q).next().unwrap_or_default(),
+            _ => rest_raw.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or_default(),
+        };
+        return Some(value.trim().to_string());
+    }
+    None
+}
+
+fn should_check_local_link(target: &str, is_anchor: bool, static_mode: bool) -> bool {
+    let t = target.trim();
+    if t.is_empty() || t.starts_with('#') || t.starts_with("//") || t.contains("{{") || t.contains("${") || t.contains("<%") {
+        return false;
+    }
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("mailto:")
+        || low.starts_with("tel:")
+        || low.starts_with("data:")
+        || low.starts_with("blob:")
+        || low.starts_with("javascript:")
+    {
+        return false;
+    }
+    if t.starts_with('/') && is_anchor && !static_mode {
+        // Avoid false positives on SPA router paths like `/settings` unless referencing an explicit file extension.
+        let path_part = t.split(['?', '#']).next().unwrap_or("");
+        let last_seg = path_part.rsplit('/').next().unwrap_or("");
+        return last_seg.contains('.');
+    }
+    true
+}
+
+fn local_target_exists(tree: &Path, base_dir: &Path, raw: &str) -> bool {
+    let path_only = raw.split(['?', '#']).next().unwrap_or("").trim();
+    if path_only.is_empty() {
+        return true;
+    }
+    let resolved = if let Some(rooted) = path_only.strip_prefix('/') {
+        tree.join(rooted)
+    } else {
+        base_dir.join(path_only)
+    };
+    if resolved.exists() {
+        return true;
+    }
+    if let Ok(resolved_canon) = std::fs::canonicalize(&resolved)
+        && resolved_canon.starts_with(tree)
+    {
+        return true;
+    }
+    let no_slash = path_only.trim_end_matches('/');
+    if !no_slash.is_empty() && !no_slash.rsplit('/').next().unwrap_or("").contains('.') {
+        let base = if let Some(rooted) = no_slash.strip_prefix('/') {
+            tree.join(rooted)
+        } else {
+            base_dir.join(no_slash)
+        };
+        if base.with_extension("html").is_file() || base.join("index.html").is_file() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Quality bars a static page must meet, checked from its files: a viewport meta tag, some
@@ -413,6 +716,52 @@ mod tests {
         assert!(text.iter().any(|l| l.starts_with("bare.html:1 <input type=text> has no label")), "{text:?}");
         assert!(text.iter().any(|l| l.starts_with("a.js:1 an input made in script")), "{text:?}");
         assert!(html_quality(&tree, &["good.html".into(), "b.js".into()]).is_empty());
+        let _ = std::fs::remove_dir_all(tree);
+    }
+
+    #[test]
+    fn html_and_markdown_link_checks_flag_missing_local_targets() {
+        let tree = dir("links");
+        std::fs::write(tree.join("styles.css"), "body{}").unwrap();
+        std::fs::create_dir_all(tree.join("docs")).unwrap();
+        std::fs::write(tree.join("docs/guide.md"), "# guide").unwrap();
+        std::fs::write(
+            tree.join("index.html"),
+            r#"<!doctype html><html><head><link rel="stylesheet" href="styles.css"><script src="./missing.js"></script></head><body><a href="missing.html">broken</a><a href="https://example.com">ok</a></body></html>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tree.join("README.md"),
+            "See [guide](docs/guide.md) and [missing](docs/nope.md).\n",
+        )
+        .unwrap();
+
+        let html_errs = html_links(&tree, &["index.html".into()]);
+        assert_eq!(html_errs.len(), 2, "{html_errs:?}");
+        assert!(html_errs.iter().any(|(_, l)| l.contains("missing.js")));
+        assert!(html_errs.iter().any(|(_, l)| l.contains("missing.html")));
+
+        let md_errs = markdown_links(&tree, &["README.md".into()]);
+        assert_eq!(md_errs.len(), 1, "{md_errs:?}");
+        assert!(md_errs[0].1.contains("docs/nope.md"));
+
+        let _ = std::fs::remove_dir_all(tree);
+    }
+
+    #[test]
+    fn monorepo_subproject_tsc_and_eslint_are_selected() {
+        let tree = dir("monorepo-select");
+        std::fs::create_dir_all(tree.join("web/src")).unwrap();
+        std::fs::create_dir_all(tree.join("web/node_modules/.bin")).unwrap();
+        std::fs::write(tree.join("web/tsconfig.json"), "{}").unwrap();
+        std::fs::write(tree.join("web/eslint.config.mjs"), "export default [];").unwrap();
+        std::fs::write(tree.join("web/node_modules/.bin/tsc"), "").unwrap();
+        std::fs::write(tree.join("web/node_modules/.bin/eslint"), "").unwrap();
+        std::fs::write(tree.join("web/src/App.tsx"), "export const x = 1;").unwrap();
+
+        let picked = select(&tree, &["web/src/App.tsx".into()]);
+        assert!(picked.contains(&Check::Tsc), "{picked:?}");
+        assert!(picked.contains(&Check::Eslint), "{picked:?}");
         let _ = std::fs::remove_dir_all(tree);
     }
 }

@@ -4832,35 +4832,148 @@ impl Driver {
             .last()
             .filter(|c| c.page.as_deref() == Some(page) && matches!(c.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired))?;
         let files: Vec<String> = entry.files.iter().filter(|f| self.tree.join(f).is_file()).cloned().collect();
-        let applies = checks::select(&self.tree, &files).iter().any(|c| c.is_static() && *c != checks::Check::Html);
+        let applies = checks::select(&self.tree, &files).iter().any(|c| c.is_static());
         (applies && !files.is_empty()).then_some(files)
     }
 
-    /// Check a merged page's own files beside the build. The page stays running until the
-    /// check is back, so nothing that depends on it starts on broken files.
+    /// Check a merged page's own files in the background as a dedicated lint subagent while
+    /// remaining units keep building. The page stays settling until checks finish so dependents
+    /// never start on broken files.
     fn start_early(&mut self, page: &str, files: Vec<String>, cmd: Command, settling: Settling) {
         self.running.push(cmd);
         self.settling.insert(page.to_string(), settling);
         let picked: Vec<&str> = checks::select(&self.tree, &files).into_iter().filter(|c| c.is_static()).map(|c| c.name()).collect();
         let picked = picked.join("+");
-        let (tree, slots, page) = (self.tree.clone(), self.early_slots.clone(), page.to_string());
+        let (tree, slots, live, run_id, page) = (
+            self.tree.clone(),
+            self.early_slots.clone(),
+            Arc::clone(&self.live),
+            self.id.clone(),
+            page.to_string(),
+        );
+        let child_id = format!("lint-{page}");
+        let title = format!("Lint & check {page}");
+        let parent_tag = serde_json::json!({
+            "id": format!("page:{page}"),
+            "role": "worker",
+            "page": page,
+        });
+        let child_tag = serde_json::json!({
+            "id": format!("delegate/{child_id}"),
+            "role": "subagent",
+            "title": title,
+            "kind": "test",
+            "parent": format!("page:{page}"),
+            "depth": 1,
+            "harness": "taskmaster",
+            "isolation": "inherit",
+            "call": 1,
+        });
+        live.push(
+            &run_id,
+            &parent_tag,
+            "delegate_start",
+            serde_json::json!({
+                "child": child_id,
+                "title": title,
+                "kind": "test",
+                "depth": 1,
+                "harness": "taskmaster",
+                "isolation": "inherit",
+                "task": format!("Background {picked} on {} file(s)", files.len()),
+            }),
+        );
+        live.push(
+            &run_id,
+            &child_tag,
+            "start",
+            serde_json::json!({
+                "brief": format!("Running `{picked}` on {} file(s) of `{page}`:\n{}", files.len(), files.join("\n")),
+                "title": title,
+                "kind": "test",
+                "parent": format!("page:{page}"),
+                "isolation": "inherit",
+            }),
+        );
         eprintln!("taskmaster: checking {page}'s {} file(s) with {picked} while the other units build", files.len());
         self.early.spawn(async move {
             let _permit = slots.acquire_owned().await.ok();
             let began = Instant::now();
+            live.push(
+                &run_id,
+                &child_tag,
+                "command",
+                serde_json::json!({ "command": format!("{picked} on {} file(s)", files.len()), "cwd": tree.display().to_string() }),
+            );
             let fixed = checks::autofix(&tree, &files).await;
-            let mut lines = checks::html_sanity(&tree, &files);
+            let mut lines = if checks::is_static_site(&tree) {
+                checks::html_sanity(&tree, &files)
+            } else {
+                Vec::new()
+            };
+            lines.extend(checks::html_links(&tree, &files));
+            lines.extend(checks::markdown_links(&tree, &files));
             let count = files.len();
             let linted = tokio::time::timeout(
                 checks::STATIC_TIMEOUT,
-                tokio::task::spawn_blocking(move || tm_review::lint::run_errors(&tree, &files)),
+                tokio::task::spawn_blocking({
+                    let tree = tree.clone();
+                    let files = files.clone();
+                    move || tm_review::lint::run_errors(&tree, &files)
+                }),
             )
             .await;
             let timed_out = linted.is_err();
             if let Ok(Ok(report)) = linted {
                 lines.extend(report.findings.iter().map(|f| (f.file.clone(), format!("{}:{} {}", f.file, f.line, f.failure))));
+                for note in &report.notes {
+                    live.push(
+                        &run_id,
+                        &child_tag,
+                        "status",
+                        serde_json::json!({ "text": note }),
+                    );
+                }
             }
-            EarlyDone { page, picked, files: count, fixed, lines, took: began.elapsed(), timed_out }
+            let summary = if timed_out {
+                format!("timed out after {}s", checks::STATIC_TIMEOUT.as_secs())
+            } else if lines.is_empty() {
+                "no lint or link issues found".to_string()
+            } else {
+                lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n")
+            };
+            live.push(
+                &run_id,
+                &child_tag,
+                "output",
+                serde_json::json!({ "ok": !timed_out && lines.is_empty(), "text": summary }),
+            );
+            let ok = !timed_out && lines.is_empty();
+            let err_opt = (!ok).then(|| summary.lines().next().unwrap_or("checks failed").to_string());
+            let elapsed = began.elapsed();
+            live.push(
+                &run_id,
+                &child_tag,
+                "end",
+                serde_json::json!({
+                    "ok": ok,
+                    "seconds": elapsed.as_secs_f64(),
+                    "error": err_opt,
+                }),
+            );
+            live.push(
+                &run_id,
+                &parent_tag,
+                "delegate_done",
+                serde_json::json!({
+                    "child": format!("lint-{page}"),
+                    "title": format!("Lint & check {page}"),
+                    "kind": "test",
+                    "ok": ok,
+                    "error": err_opt,
+                }),
+            );
+            EarlyDone { page, picked, files: count, fixed, lines, took: elapsed, timed_out }
         });
     }
 

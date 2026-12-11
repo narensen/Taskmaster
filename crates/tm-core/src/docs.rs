@@ -47,7 +47,7 @@ pub fn render_architecture(plan: &Plan) -> String {
     out.push_str(
         "\n## Rules\n\n\
          - A page's worker changes only the files its page owns.\n\
-         - Sibling pages in the same phase share code only through contracts, routes, or a declared `depends_on`; imports into earlier already-passed phases, and imports from package roots (`__init__`) or integration units, are allowed.\n\
+         - Sibling pages in the same phase share code only through contracts, routes, or a declared `depends_on`; imports into earlier already-passed phases, integration units, and importing a package's submodules (`from pkg import sub`) are allowed; importing symbols re-exported from a sibling's package root needs a declared `depends_on`; a package root re-exporting other pages' modules belongs to an integration unit that `depends_on` all of them.\n\
          - Dictionary entries are immutable; a change is a new version, and every page citing it is rebuilt.\n",
     );
     out

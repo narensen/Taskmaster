@@ -118,11 +118,18 @@ impl ImportGraph {
                     );
                     continue;
                 }
-                let _ = writeln!(
-                    out.entry(from_page.clone()).or_default(),
+                let mut msg = format!(
                     "{from} imports {to}, which belongs to page `{to_page}`. Sibling pages in \
                      the same phase may share code only through contracts or a declared `depends_on`."
                 );
+                if is_package_root(to) {
+                    let _ = write!(
+                        msg,
+                        " If `{from}` needs symbols the package re-exports, declare `depends_on: [{to_page}]` \
+                         for page `{from_page}`, or import the defining module instead."
+                    );
+                }
+                let _ = writeln!(out.entry(from_page.clone()).or_default(), "{msg}");
             }
         }
         out
@@ -625,5 +632,52 @@ mod tests {
         assert_eq!(imports(&graph, "src/a.php"), vec!["src/App/Model.php", "src/b.php"]);
         assert_eq!(imports(&graph, "src/A.cs"), vec!["src/B.cs"]);
         assert_eq!(imports(&graph, "web/a.css"), vec!["web/b.css"]);
+    }
+
+    #[test]
+    fn python_submodule_import_is_allowed_and_reexported_symbol_suggests_depends_on() {
+        use tm_core::PagePlan;
+
+        let src = sources(&[
+            ("mdtodo/__init__.py", "from .storage import save\n"),
+            ("mdtodo/storage.py", "def save(): return True\n"),
+            ("tests/test_storage.py", "from mdtodo import storage\n"),
+            ("calcx/__init__.py", "def evaluate(x): return x\n"),
+            ("calcx/cli.py", "from calcx import evaluate\n"),
+        ]);
+        let graph = ImportGraph::build(&src, "");
+
+        let mdtodo_plan = Plan {
+            pages: vec![
+                PagePlan { id: "app".into(), owned_glob: "mdtodo/__init__.py".into(), phase: 0, ..Default::default() },
+                PagePlan { id: "storage".into(), owned_glob: "{mdtodo/storage.py,tests/test_storage.py}".into(), phase: 0, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mdtodo_owners = Owners::from_plan(&mdtodo_plan).unwrap();
+        assert_eq!(mdtodo_owners.owner("tests/test_storage.py").map(String::as_str), Some("storage"));
+        assert_eq!(mdtodo_owners.owner("mdtodo/__init__.py").map(String::as_str), Some("app"));
+        assert!(graph.cross_page_imports(&mdtodo_owners, &mdtodo_plan, &BTreeSet::new()).is_empty());
+
+        let calcx_plan = Plan {
+            pages: vec![
+                PagePlan { id: "engine".into(), owned_glob: "calcx/__init__.py".into(), phase: 0, ..Default::default() },
+                PagePlan { id: "cli".into(), owned_glob: "calcx/cli.py".into(), phase: 0, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let calcx_owners = Owners::from_plan(&calcx_plan).unwrap();
+        let findings = graph.cross_page_imports(&calcx_owners, &calcx_plan, &BTreeSet::new());
+        assert_eq!(findings.keys().collect::<Vec<_>>(), vec!["cli"]);
+        assert!(findings["cli"].contains("declare `depends_on: [engine]` for page `cli`"));
+
+        let calcx_declared = Plan {
+            pages: vec![
+                PagePlan { id: "engine".into(), owned_glob: "calcx/__init__.py".into(), phase: 0, ..Default::default() },
+                PagePlan { id: "cli".into(), owned_glob: "calcx/cli.py".into(), phase: 0, depends_on: vec!["engine".into()], ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(graph.cross_page_imports(&calcx_owners, &calcx_declared, &BTreeSet::new()).is_empty());
     }
 }

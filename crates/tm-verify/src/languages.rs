@@ -312,18 +312,38 @@ fn python_connections(file: &str, source: &str, sources: &BTreeMap<String, Strin
         } else if let Some(rest) = line.strip_prefix("from ") {
             let Some((module, names)) = rest.split_once(" import ") else { continue };
             let (level, module) = dots(module.trim());
-            if let Some(target) = resolve_python(file, module, level, sources) {
-                out.insert(target);
-            }
-            for name in names.split(',') {
-                let name = name.split_whitespace().next().unwrap_or("");
-                if name.is_empty() || name == "*" || name == "(" || name == ")" {
+            let mut needs_module_root = false;
+            for part in names.split(',') {
+                let clean = part
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(|c| c == '(' || c == ')')
+                    .trim();
+                let name = clean
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|c| c == '(' || c == ')');
+                if name.is_empty() {
+                    continue;
+                }
+                if name == "*" {
+                    needs_module_root = true;
                     continue;
                 }
                 let combined = if module.is_empty() { name.to_string() } else { format!("{module}.{name}") };
                 if let Some(target) = resolve_python(file, &combined, level, sources) {
                     out.insert(target);
+                } else {
+                    needs_module_root = true;
                 }
+            }
+            if needs_module_root
+                && let Some(target) = resolve_python(file, module, level, sources)
+            {
+                out.insert(target);
             }
         }
     }
@@ -658,4 +678,43 @@ fn normalize(path: &str) -> Option<String> {
         }
     }
     Some(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn python_from_pkg_import_submodule_does_not_depend_on_package_init() {
+        let sources = map(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/sub.py", "VALUE = 1\n"),
+            ("pkg/other.py", "def f(): pass\n"),
+            ("pkg/rel.py", "from . import sub\nfrom .other import f\n"),
+            ("tests/test_sub.py", "from pkg import sub\n"),
+            ("tests/test_sym.py", "from pkg import Symbol\n"),
+            ("tests/test_mix.py", "from pkg import sub, Symbol\n"),
+        ]);
+
+        assert_eq!(
+            python_connections("tests/test_sub.py", &sources["tests/test_sub.py"], &sources),
+            BTreeSet::from(["pkg/sub.py".to_string()])
+        );
+        assert_eq!(
+            python_connections("tests/test_sym.py", &sources["tests/test_sym.py"], &sources),
+            BTreeSet::from(["pkg/__init__.py".to_string()])
+        );
+        assert_eq!(
+            python_connections("tests/test_mix.py", &sources["tests/test_mix.py"], &sources),
+            BTreeSet::from(["pkg/__init__.py".to_string(), "pkg/sub.py".to_string()])
+        );
+        assert_eq!(
+            python_connections("pkg/rel.py", &sources["pkg/rel.py"], &sources),
+            BTreeSet::from(["pkg/other.py".to_string(), "pkg/sub.py".to_string()])
+        );
+    }
 }

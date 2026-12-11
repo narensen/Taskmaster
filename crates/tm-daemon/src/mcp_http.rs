@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
@@ -673,6 +674,274 @@ fn attach_stateless_meta(mut body: Value) -> Value {
     body
 }
 
+struct SseSession {
+    post_url: String,
+    next_id: Mutex<u64>,
+    pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>>,
+    alive: Arc<AtomicBool>,
+}
+
+fn sse_sessions() -> &'static Mutex<HashMap<String, Arc<SseSession>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Arc<SseSession>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn apply_server_headers(
+    mut req: ureq::Request,
+    server: &UserMcpServer,
+    vault: &dyn SecretVault,
+) -> anyhow::Result<ureq::Request> {
+    let mut has_auth_hdr = false;
+    for (k, raw_v) in &server.headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            has_auth_hdr = true;
+        }
+        let v = crate::mcp_user::expand_server_refs(&server.name, vault, raw_v)
+            .map_err(|var| anyhow::anyhow!("MCP header `{k}` references unset env `{var}`"))?;
+        if looks_secret_header(k) {
+            crate::secrets::register_secret(&v);
+        }
+        req = req.set(k, &v);
+    }
+    if !has_auth_hdr && let Some(tok) = bearer_for_server(server, vault) {
+        req = req.set("Authorization", &format!("Bearer {tok}"));
+    }
+    Ok(req)
+}
+
+fn parse_sse_or_json_body(content_type: &str, text: &str) -> Value {
+    if content_type.to_ascii_lowercase().contains("text/event-stream") {
+        text.lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && *l != "[DONE]")
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .next_back()
+            .unwrap_or(Value::Null)
+    } else {
+        serde_json::from_str(text).unwrap_or(Value::Null)
+    }
+}
+
+fn resolve_sse_endpoint(sse_url: &str, raw_endpoint: &str) -> anyhow::Result<String> {
+    let ep = raw_endpoint.trim();
+    if ep.is_empty() {
+        bail!("legacy SSE server sent empty endpoint");
+    }
+    let resolved = if ep.starts_with("http://") || ep.starts_with("https://") {
+        ep.to_string()
+    } else {
+        let Some((scheme, rest)) = sse_url.trim().split_once("://") else {
+            bail!("invalid SSE base URL `{sse_url}`");
+        };
+        let (host, path_and_q) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+        let origin = format!("{scheme}://{host}");
+        if ep.starts_with('/') {
+            format!("{origin}{ep}")
+        } else {
+            let path_only = path_and_q.split(['?', '#']).next().unwrap_or("");
+            let dir = path_only.rsplit_once('/').map_or("", |(d, _)| d);
+            if dir.is_empty() {
+                format!("{origin}/{ep}")
+            } else {
+                format!("{origin}/{dir}/{ep}")
+            }
+        }
+    };
+    if !crate::mesh::is_allowed_node_url(&resolved) {
+        bail!("SSE message endpoint URL `{resolved}` is not allowed");
+    }
+    Ok(resolved)
+}
+
+fn connect_sse_session(
+    server: &UserMcpServer,
+    vault: &dyn SecretVault,
+    sse_url: &str,
+) -> anyhow::Result<Arc<SseSession>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .build();
+    let req = agent.get(sse_url).set("Accept", "text/event-stream");
+    let req = apply_server_headers(req, server, vault)?;
+    let resp = req
+        .call()
+        .with_context(|| format!("connecting to legacy SSE MCP server {}", server.name))?;
+    let mut reader = BufReader::new(resp.into_reader());
+    let pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let alive = Arc::new(AtomicBool::new(true));
+    let (ep_tx, ep_rx) = mpsc::sync_channel::<anyhow::Result<String>>(1);
+
+    let pending_bg = Arc::clone(&pending);
+    let alive_bg = Arc::clone(&alive);
+    let base_url = sse_url.to_string();
+    std::thread::spawn(move || {
+        let mut event_name = String::new();
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut ep_tx = Some(ep_tx);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = reader.read_line(&mut line) else { break };
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                if !data_lines.is_empty() {
+                    let payload = data_lines.join("\n");
+                    if event_name == "endpoint"
+                        || (ep_tx.is_some() && !payload.trim_start().starts_with('{'))
+                    {
+                        if let Some(tx) = ep_tx.take() {
+                            let _ = tx.send(resolve_sse_endpoint(&base_url, &payload));
+                        }
+                    } else if (event_name.is_empty() || event_name == "message")
+                        && let Ok(val) = serde_json::from_str::<Value>(&payload)
+                        && let Some(id_val) = val.get("id").filter(|v| !v.is_null())
+                    {
+                        let key = id_val.to_string();
+                        if let Some(tx) = pending_bg.lock().unwrap().remove(&key) {
+                            let _ = tx.send(val);
+                        }
+                    }
+                    data_lines.clear();
+                }
+                event_name.clear();
+                continue;
+            }
+            if let Some(ev) = trimmed.strip_prefix("event:") {
+                event_name = ev.trim().to_string();
+            } else if let Some(data) = trimmed.strip_prefix("data:") {
+                data_lines.push(data.strip_prefix(' ').unwrap_or(data).to_string());
+            }
+        }
+        alive_bg.store(false, Ordering::Release);
+        if let Some(tx) = ep_tx.take() {
+            let _ = tx.send(Err(anyhow::anyhow!("SSE stream closed before endpoint event")));
+        }
+    });
+
+    let post_url = ep_rx
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| anyhow::anyhow!("timed out waiting for `endpoint` event from legacy SSE server `{}`", server.name))??;
+
+    Ok(Arc::new(SseSession {
+        post_url,
+        next_id: Mutex::new(1),
+        pending,
+        alive,
+    }))
+}
+
+/// Forward an entire JSON-RPC payload to a Legacy HTTP+SSE (`GET /sse` + `POST <endpoint>`) MCP server.
+pub fn proxy_sse_jsonrpc_raw(
+    server: &UserMcpServer,
+    vault: &dyn SecretVault,
+    body: Value,
+) -> anyhow::Result<Value> {
+    let Some(raw_url) = server.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
+        bail!("MCP server `{}` has no SSE URL", server.name);
+    };
+    let sse_url = expand_env_refs(raw_url)
+        .map_err(|v| anyhow::anyhow!("MCP server `{}` references unset env `{v}`", server.name))?;
+    if !crate::mesh::is_allowed_node_url(&sse_url) {
+        bail!("SSE MCP URL `{sse_url}` is not allowed");
+    }
+    let session_key = format!("sse|{}|{sse_url}", server.name);
+    let session = {
+        let existing = sse_sessions().lock().unwrap().get(&session_key).cloned();
+        match existing {
+            Some(s) if s.alive.load(Ordering::Acquire) => s,
+            _ => {
+                let fresh = connect_sse_session(server, vault, &sse_url)?;
+                sse_sessions().lock().unwrap().insert(session_key.clone(), Arc::clone(&fresh));
+                fresh
+            }
+        }
+    };
+
+    let mut body = attach_stateless_meta(body);
+    let wait_rx = if let Some(obj) = body.as_object_mut()
+        && obj.contains_key("id")
+    {
+        let rpc_id = {
+            let mut g = session.next_id.lock().unwrap();
+            let id = *g;
+            *g += 1;
+            json!(id)
+        };
+        let key = rpc_id.to_string();
+        obj.insert("id".into(), rpc_id);
+        let (tx, rx) = mpsc::sync_channel(1);
+        session.pending.lock().unwrap().insert(key.clone(), tx);
+        Some((key, rx))
+    } else {
+        None
+    };
+
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+    let req = agent
+        .post(&session.post_url)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    let req = apply_server_headers(req, server, vault)?;
+    let send_res = req.send_json(body);
+
+    let (status, ct, text) = match send_res {
+        Ok(resp) => {
+            let status = resp.status();
+            let ct = resp.content_type().to_string();
+            let text = resp.into_string().unwrap_or_default();
+            (status, ct, text)
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let ct = resp.content_type().to_string();
+            let text = resp.into_string().unwrap_or_default();
+            if let Some((ref key, _)) = wait_rx {
+                session.pending.lock().unwrap().remove(key);
+            }
+            let val = parse_sse_or_json_body(&ct, &text);
+            if val.get("error").is_some() {
+                return Ok(val);
+            }
+            bail!("Legacy SSE MCP server `{}` returned POST status {code}", server.name);
+        }
+        Err(err) => {
+            if let Some((ref key, _)) = wait_rx {
+                session.pending.lock().unwrap().remove(key);
+            }
+            return Err(err).with_context(|| format!("POST to legacy SSE endpoint for {}", server.name));
+        }
+    };
+
+    if !text.trim().is_empty() {
+        let parsed = parse_sse_or_json_body(&ct, &text);
+        if parsed.is_object() && (parsed.get("result").is_some() || parsed.get("error").is_some()) {
+            if let Some((ref key, _)) = wait_rx {
+                session.pending.lock().unwrap().remove(key);
+            }
+            return Ok(parsed);
+        }
+    }
+
+    if let Some((key, rx)) = wait_rx {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(val) => Ok(val),
+            Err(_) => {
+                session.pending.lock().unwrap().remove(&key);
+                if !session.alive.load(Ordering::Acquire) {
+                    sse_sessions().lock().unwrap().remove(&session_key);
+                }
+                bail!("timed out waiting for SSE reply from legacy MCP server `{}` (POST status {status})", server.name);
+            }
+        }
+    } else {
+        Ok(json!({ "ok": true }))
+    }
+}
+
 /// Forward an entire JSON-RPC payload to an upstream Streamable HTTP MCP server, managing
 /// `Mcp-Session-Id`, `_meta` stateless capabilities, `${VAR}` expansion, and vaulted auth.
 pub fn proxy_jsonrpc_raw(
@@ -680,6 +949,9 @@ pub fn proxy_jsonrpc_raw(
     vault: &dyn SecretVault,
     body: Value,
 ) -> anyhow::Result<Value> {
+    if server.transport == "sse" {
+        return proxy_sse_jsonrpc_raw(server, vault, body);
+    }
     let Some(raw_url) = server.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
         bail!("MCP server `{}` has no HTTP URL", server.name);
     };
@@ -706,22 +978,7 @@ pub fn proxy_jsonrpc_raw(
         if let Some(sid) = session_hdr {
             req = req.set("Mcp-Session-Id", sid);
         }
-        let mut has_auth_hdr = false;
-        for (k, raw_v) in &server.headers {
-            if k.eq_ignore_ascii_case("authorization") {
-                has_auth_hdr = true;
-            }
-            let v = crate::mcp_user::expand_server_refs(&server.name, vault, raw_v)
-                .map_err(|var| anyhow::anyhow!("MCP header `{k}` references unset env `{var}`"))?;
-            if looks_secret_header(k) {
-                crate::secrets::register_secret(&v);
-            }
-            req = req.set(k, &v);
-        }
-        if !has_auth_hdr && let Some(tok) = bearer_for_server(server, vault) {
-            req = req.set("Authorization", &format!("Bearer {tok}"));
-        }
-        Ok(req)
+        apply_server_headers(req, server, vault)
     };
 
     let send_once = |session_hdr: Option<&str>| -> anyhow::Result<(u16, Option<String>, Value)> {
@@ -738,19 +995,9 @@ pub fn proxy_jsonrpc_raw(
         };
         let status = resp.status();
         let next_sid = resp.header("Mcp-Session-Id").or_else(|| resp.header("mcp-session-id")).map(str::to_string);
-        let ct = resp.content_type().to_ascii_lowercase();
+        let ct = resp.content_type().to_string();
         let text = resp.into_string().unwrap_or_default();
-        let parsed: Value = if ct.contains("text/event-stream") {
-            text.lines()
-                .filter_map(|l| l.strip_prefix("data:"))
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && *l != "[DONE]")
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .next_back()
-                .unwrap_or(Value::Null)
-        } else {
-            serde_json::from_str(&text).unwrap_or(Value::Null)
-        };
+        let parsed = parse_sse_or_json_body(&ct, &text);
         Ok((status, next_sid, parsed))
     };
 
@@ -967,12 +1214,12 @@ fn dispatch_jsonrpc(
     Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
 }
 
-/// Probe a Streamable HTTP MCP server (`initialize` + `tools/list`).
+/// Probe a Streamable HTTP or Legacy HTTP+SSE MCP server (`initialize` + `tools/list`).
 pub fn probe_http_server(
     server: &UserMcpServer,
     vault: &dyn SecretVault,
 ) -> anyhow::Result<Vec<RemoteMcpTool>> {
-    if server.transport == "http" {
+    if matches!(server.transport.as_str(), "http" | "sse") {
         let _ = dispatch_jsonrpc(
             server,
             vault,
@@ -1195,7 +1442,7 @@ impl McpHubExtension {
         let vault = crate::mesh::default_vault();
         let servers: Vec<UserMcpServer> = list_mcp_servers(&self.project)
             .into_iter()
-            .filter(|s| s.enabled && (s.transport == "http" || s.pooled))
+            .filter(|s| s.enabled && (matches!(s.transport.as_str(), "http" | "sse") || s.pooled))
             .collect();
         let mut all = Vec::new();
         for srv in servers {
@@ -1547,6 +1794,105 @@ mod tests {
         vault.set("taskmaster-mcp", "srv:MCP_API_TOKEN", "tok_123").unwrap();
         srv.secret_env_keys.push("MCP_API_TOKEN".into());
         assert_eq!(bearer_for_server(&srv, &vault).as_deref(), Some("tok_123"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_http_sse_two_endpoint_mcp_server_works_end_to_end() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("tm-mcp-sse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::OsKeychain::new(dir.join("vault.json"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sse_tx_holder: Arc<Mutex<Option<mpsc::SyncSender<String>>>> = Arc::new(Mutex::new(None));
+        let sse_tx_clone = Arc::clone(&sse_tx_holder);
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { break };
+                let sse_slot = Arc::clone(&sse_tx_clone);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("GET /sse ") {
+                        let (tx, rx) = mpsc::sync_channel::<String>(8);
+                        *sse_slot.lock().unwrap() = Some(tx);
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\nevent: endpoint\ndata: /messages?session=test1\n\n";
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.flush();
+                        while let Ok(frame) = rx.recv() {
+                            if conn.write_all(frame.as_bytes()).is_err() {
+                                break;
+                            }
+                            let _ = conn.flush();
+                        }
+                    } else if first.starts_with("POST /messages") {
+                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                        let rpc: Value = serde_json::from_str(body.trim_matches('\0').trim()).unwrap_or(Value::Null);
+                        let id = rpc.get("id").cloned().unwrap_or(json!(1));
+                        let method = rpc["method"].as_str().unwrap_or("");
+                        let result = match method {
+                            "initialize" => json!({ "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }),
+                            "tools/list" => json!({
+                                "tools": [{
+                                    "name": "sse_echo",
+                                    "description": "Echo over legacy SSE",
+                                    "inputSchema": { "type": "object", "properties": { "msg": { "type": "string" } } }
+                                }]
+                            }),
+                            "tools/call" => {
+                                let msg = rpc["params"]["arguments"]["msg"].as_str().unwrap_or("");
+                                json!({ "content": [{ "type": "text", "text": format!("sse:{msg}") }], "isError": false })
+                            }
+                            _ => json!({}),
+                        };
+                        let resp_json = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        let frame = format!("event: message\ndata: {}\n\n", resp_json);
+                        if let Some(tx) = sse_slot.lock().unwrap().as_ref() {
+                            let _ = tx.send(frame);
+                        }
+                        let _ = conn.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n");
+                        let _ = conn.flush();
+                    }
+                });
+            }
+        });
+
+        let srv = UserMcpServer {
+            name: "legacy_sse".into(),
+            transport: "sse".into(),
+            command: String::new(),
+            args: vec![],
+            url: Some(format!("http://{addr}/sse")),
+            headers: BTreeMap::new(),
+            oauth: None,
+            oauth_connected: false,
+            env: BTreeMap::new(),
+            secret_env_keys: vec![],
+            roles: vec!["worker".into()],
+            enabled: true,
+            require_approval: false,
+            lazy: false,
+            pooled: false,
+            pinned_schema_hash: None,
+            description: None,
+        };
+
+        let outcome = probe_server(&srv, &vault).expect("SSE probe_server succeeds");
+        assert_eq!(outcome.tools.len(), 1);
+        assert_eq!(outcome.tools[0].name, "sse_echo");
+
+        let reply = call_http_tool(&srv, &vault, "sse_echo", json!({ "msg": "ping" }))
+            .expect("SSE tools/call succeeds");
+        assert_eq!(reply["content"][0]["text"], "sse:ping");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

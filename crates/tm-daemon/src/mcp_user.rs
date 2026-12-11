@@ -31,14 +31,14 @@ fn default_transport() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserMcpServer {
     pub name: String,
-    /// `"stdio"` (default) or `"http"` (Streamable HTTP MCP server).
+    /// `"stdio"` (default), `"http"` (Streamable HTTP MCP server), or `"sse"` (Legacy HTTP+SSE MCP server).
     #[serde(default = "default_transport")]
     pub transport: String,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
-    /// Streamable HTTP endpoint URL when `transport == "http"`.
+    /// HTTP/SSE endpoint URL when `transport == "http"` or `"sse"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// Non-secret HTTP headers for Streamable HTTP servers.
@@ -144,15 +144,16 @@ pub fn upsert_with_client_secret(
     }
     let transport = match server.transport.trim().to_ascii_lowercase().as_str() {
         "http" | "streamable-http" => "http".to_string(),
+        "sse" | "http-sse" | "http+sse" => "sse".to_string(),
         _ => "stdio".to_string(),
     };
     server.transport = transport.clone();
-    if transport == "http" {
+    if matches!(transport.as_str(), "http" | "sse") {
         let Some(url) = server.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) else {
-            anyhow::bail!("HTTP MCP server requires a `url`");
+            anyhow::bail!("{} MCP server requires a `url`", transport.to_ascii_uppercase());
         };
         if !crate::mesh::is_allowed_node_url(url) {
-            anyhow::bail!("HTTP MCP server URL must use https://, Tailscale, or localhost");
+            anyhow::bail!("{} MCP server URL must use https://, Tailscale, or localhost", transport.to_ascii_uppercase());
         }
         server.url = Some(url.to_string());
     } else if server.command.trim().is_empty() {
@@ -382,7 +383,7 @@ pub fn resolved_servers_for_role(
 ) -> Vec<tm_harness::UserMcpSpec> {
     servers_for_role(project, role)
         .into_iter()
-        .filter(|srv| srv.transport != "http" && !srv.pooled)
+        .filter(|srv| !matches!(srv.transport.as_str(), "http" | "sse") && !srv.pooled)
         .filter_map(|srv| {
             let command = match expand_env_refs(&srv.command) {
                 Ok(c) => c,

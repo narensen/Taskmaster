@@ -1738,7 +1738,7 @@ export interface DiscoveredAgentMcp {
 
 export interface UserMcpServer {
   name: string;
-  transport?: "stdio" | "http" | string;
+  transport?: "stdio" | "http" | "sse" | string;
   command: string;
   args: string[];
   url?: string | null;

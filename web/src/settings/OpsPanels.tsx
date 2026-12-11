@@ -250,7 +250,7 @@ export function UserMcpSection() {
   const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
   const discovered = useCachedLoad(keys.mcpDiscover, api.discoverMcp, 60_000);
   const [name, setName] = useState("");
-  const [transport, setTransport] = useState<"stdio" | "http">("stdio");
+  const [transport, setTransport] = useState<"stdio" | "http" | "sse">("stdio");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
   const [httpUrl, setHttpUrl] = useState("");
@@ -294,13 +294,14 @@ export function UserMcpSection() {
   const add = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    const isRemote = transport === "http" || transport === "sse";
     if (transport === "stdio" && !command.trim()) return;
-    if (transport === "http" && !httpUrl.trim()) return;
+    if (isRemote && !httpUrl.trim()) return;
     try {
       const secret_env: Record<string, string> = {};
       if (secretKey.trim() && secretVal) secret_env[secretKey.trim()] = secretVal;
       const oauth =
-        transport === "http" && (oauthClientId.trim() || oauthAuthUrl.trim() || oauthTokenUrl.trim())
+        isRemote && (oauthClientId.trim() || oauthAuthUrl.trim() || oauthTokenUrl.trim())
           ? {
               authorization_url: oauthAuthUrl.trim(),
               token_url: oauthTokenUrl.trim(),
@@ -309,7 +310,7 @@ export function UserMcpSection() {
             }
           : undefined;
       const headers: Record<string, string> = {};
-      if (transport === "http" && headerLine.includes(":")) {
+      if (isRemote && headerLine.includes(":")) {
         const idx = headerLine.indexOf(":");
         const hk = headerLine.slice(0, idx).trim();
         const hv = headerLine.slice(idx + 1).trim();
@@ -320,7 +321,7 @@ export function UserMcpSection() {
         transport,
         command: transport === "stdio" ? command.trim() : "",
         args: transport === "stdio" && argsText.trim() ? argsText.trim().split(/\s+/) : [],
-        url: transport === "http" ? httpUrl.trim() : undefined,
+        url: isRemote ? httpUrl.trim() : undefined,
         headers: Object.keys(headers).length ? headers : undefined,
         oauth,
         oauth_client_secret: oauthClientSecret.trim() || undefined,
@@ -509,7 +510,8 @@ export function UserMcpSection() {
               {group.label && <div className="muted small">{group.label}</div>}
               <ul className="plain-list">
                 {group.items.map((srv) => {
-                  const isHttp = srv.transport === "http";
+                  const isSse = srv.transport === "sse";
+                  const isHttp = srv.transport === "http" || isSse;
                   const probeInfo = probed[srv.name];
                   const tools = probeInfo?.tools;
                   return (
@@ -517,7 +519,7 @@ export function UserMcpSection() {
                       <div className="grow">
                         <div className="row gap wrap">
                           <strong className="mono">{srv.name}</strong>
-                          <span className="small muted">{isHttp ? "HTTP" : "stdio"}</span>
+                          <span className="small muted">{isSse ? "SSE" : isHttp ? "HTTP" : "stdio"}</span>
                           <span className="small muted">
                             {srv.health || (srv.oauth && !srv.oauth_connected ? "disconnected" : "ready")}
                           </span>
@@ -822,8 +824,9 @@ export function UserMcpSection() {
             options={[
               { value: "stdio", label: "stdio command" },
               { value: "http", label: "Streamable HTTP" },
+              { value: "sse", label: "HTTP + SSE (legacy)" },
             ]}
-            onChange={(v) => setTransport(v as "stdio" | "http")}
+            onChange={(v) => setTransport(v as "stdio" | "http" | "sse")}
             testId="mcp-transport-select"
           />
           {transport === "stdio" ? (
@@ -833,7 +836,13 @@ export function UserMcpSection() {
             </>
           ) : (
             <>
-              <input className="mono ops-span-full" placeholder="Streamable HTTP URL (https://...)" value={httpUrl} onChange={(e) => setHttpUrl(e.target.value)} data-testid="mcp-http-url" />
+              <input
+                className="mono ops-span-full"
+                placeholder={transport === "sse" ? "Legacy SSE URL (https://.../sse)" : "Streamable HTTP URL (https://...)"}
+                value={httpUrl}
+                onChange={(e) => setHttpUrl(e.target.value)}
+                data-testid="mcp-http-url"
+              />
               <input type="password" className="mono ops-span-full" placeholder="Optional vaulted HTTP header (e.g. Authorization: Bearer ...)" value={headerLine} onChange={(e) => setHeaderLine(e.target.value)} />
               <input className="mono" placeholder="OAuth client_id (blank = auto DCR/CIMD)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
               <input type="password" placeholder="OAuth client_secret (optional, vaulted)" value={oauthClientSecret} onChange={(e) => setOauthClientSecret(e.target.value)} />

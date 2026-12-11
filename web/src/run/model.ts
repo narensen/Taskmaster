@@ -41,11 +41,18 @@ export interface ToolItem {
   diffBytes?: number;
   at: string;
 }
+export interface SubagentRef {
+  id: string;
+  title: string;
+  kind?: string;
+  state?: "working" | "done" | "failed";
+}
+
 /** A lifecycle line: the agent stalled and was replaced, or was released when done. */
 export type Item =
   | { t: "text"; text: string; at: string }
   | { t: "thought"; text: string; bodyOmitted?: boolean; bodyIndex?: number; textBytes?: number; at: string }
-  | { t: "life"; text: string; at: string }
+  | { t: "life"; text: string; subagent?: SubagentRef; at: string }
   | { t: "html"; title: string; html: string; height: number; at: string }
   | ToolItem;
 
@@ -696,20 +703,52 @@ export class SurfaceBuilder {
             at: e.at,
           });
           break;
-        case "delegate_start":
+        case "delegate_start": {
+          const rawChild = typeof e.child === "string" ? e.child : "";
+          const childId = rawChild
+            ? rawChild.startsWith("delegate/") || rawChild.startsWith("delegate:")
+              ? rawChild
+              : `delegate/${rawChild}`
+            : "";
+          const title = String(e.title ?? (rawChild || "Subagent"));
           call.items.push({
             t: "life",
-            text: `Opened subagent ${e.title ?? e.child ?? ""}${e.isolation === "worktree" ? " (worktree)" : ""}`,
+            text: `Opened subagent ${title}${e.isolation === "worktree" ? " (worktree)" : ""}`,
+            subagent: childId
+              ? {
+                  id: childId,
+                  title,
+                  kind: typeof e.kind === "string" ? e.kind : undefined,
+                  state: "working",
+                }
+              : undefined,
             at: e.at,
           });
           break;
-        case "delegate_done":
+        }
+        case "delegate_done": {
+          const rawChild = typeof e.child === "string" ? e.child : "";
+          const childId = rawChild
+            ? rawChild.startsWith("delegate/") || rawChild.startsWith("delegate:")
+              ? rawChild
+              : `delegate/${rawChild}`
+            : "";
+          const title = String(e.title ?? (rawChild || "Subagent"));
           call.items.push({
             t: "life",
-            text: `Subagent ${e.title ?? e.child ?? ""} ${e.ok === false ? "failed" : "finished"}`,
+            text: `Subagent ${title} ${e.ok === false ? "failed" : "finished"}`,
+            subagent: childId
+              ? {
+                  id: childId,
+                  title,
+                  kind: typeof e.kind === "string" ? e.kind : undefined,
+                  state: e.ok === false ? "failed" : "done",
+                }
+              : undefined,
             at: e.at,
           });
           break;
+        }
         case "interaction_requested":
           call.items.push({
             t: "life",

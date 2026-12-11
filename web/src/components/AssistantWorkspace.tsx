@@ -12,6 +12,7 @@ import {
   AppWindow,
   ArrowLeft,
   ArrowUp,
+  Bot as BotIcon,
   Brain,
   Camera,
   Check,
@@ -89,7 +90,8 @@ import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { refreshProvider, useProviders, useSettings } from "../query";
 import { offeredModel, startingChoice, suggestLineup } from "../rolechoice";
-import { navigate } from "../router";
+import { Link, navigate } from "../router";
+import { botSubagentRoute } from "../run/Flow";
 import { Switch } from "../ui";
 
 const QUICK_APPS = [
@@ -2335,22 +2337,25 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {specialists.length > 0 && !isLive && (
-                            <div className="comp-specialists">
+                          {specialists.length > 0 && (
+                            <div className="comp-specialists-links" data-testid="comp-specialists">
                               {specialists.map((sp) => (
-                                <div key={sp.id} className="comp-specialist-card small">
-                                  <div className="row between">
-                                    <span className="strong">
-                                      {sp.name} <span className="muted">· {sp.role}</span>
-                                    </span>
-                                    <span className={`comp-status-tag comp-status-${sp.status}`}>
-                                      {sp.status}
-                                    </span>
-                                  </div>
+                                <div key={sp.id} className="subagent-row-line">
+                                  <Link
+                                    to={botSubagentRoute(turn.id, sp.id)}
+                                    className={`subagent-inline-link state-${sp.status === "failed" ? "failed" : sp.status === "working" || sp.status === "running" ? "working" : "done"}`}
+                                    data-testid="bot-subagent-link"
+                                    title={`Open ${sp.name} (${sp.role}) in its own page`}
+                                  >
+                                    <BotIcon size={13} strokeWidth={1.85} className="subagent-link-ico" aria-hidden />
+                                    <span className="subagent-inline-title">{sp.name}</span>
+                                    {(sp.status === "working" || sp.status === "running") && (
+                                      <span className="subagent-live-dot" aria-label="running" />
+                                    )}
+                                  </Link>
+                                  <span className="muted small">· {sp.role}</span>
                                   {sp.report && (
-                                    <div className="comp-specialist-report">
-                                      <BotMarkdown text={sp.report} />
-                                    </div>
+                                    <span className="muted small clip">{sp.report.split("\n")[0]}</span>
                                   )}
                                 </div>
                               ))}

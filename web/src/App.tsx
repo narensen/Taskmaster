@@ -203,6 +203,7 @@ const loaders = {
   routines: () => import("./pages/Routines"),
   reviews: () => import("./pages/Reviews"),
   run: () => import("./pages/RunView"),
+  subagent: () => import("./pages/SubagentView"),
   providers: () => import("./pages/Providers"),
   skills: () => import("./pages/Skills"),
   settings: () => import("./pages/Settings"),
@@ -220,6 +221,8 @@ const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Rou
 const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
 const ReviewView = lazy(() => loaders.reviews().then((m) => ({ default: m.ReviewView })));
 const RunView = lazy(() => loaders.run().then((m) => ({ default: m.RunView })));
+const RunSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.RunSubagentView })));
+const BotSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.BotSubagentView })));
 const Providers = lazy(() => loaders.providers().then((m) => ({ default: m.Providers })));
 const Skills = lazy(() => loaders.skills().then((m) => ({ default: m.Skills })));
 const SettingsPage = lazy(() => loaders.settings().then((m) => ({ default: m.Settings })));
@@ -326,6 +329,8 @@ function Screen({ path }: { path: string }) {
   if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
   if (path === "/knowledge") return <Knowledge />;
+  if ((params = match(path, "/runs/:id/subagents/:subId"))) return <RunSubagentView key={`${params.id}:${params.subId}`} runId={params.id!} subId={params.subId!} />;
+  if ((params = match(path, "/bots/subagents/:sessionId/:agentId"))) return <BotSubagentView key={`${params.sessionId}:${params.agentId}`} sessionId={params.sessionId!} agentId={params.agentId!} />;
   if ((params = match(path, "/runs/:id"))) return <RunView key={params.id} id={params.id!} />;
   if (path === "/dictionary") return <Dictionary />;
   if (path === "/errorography") return <Errorography />;
@@ -376,6 +381,18 @@ function crumbsFor(path: string, project: string): Crumb[] {
   if (path === "/computer") return [{ label: "Computer" }];
   if (path === "/bots") return [{ label: "Bots" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
+  if (path.startsWith("/bots/subagents/")) {
+    return [{ label: "Bots", to: "/bots" }, { label: "Subagent" }];
+  }
+  const subMatch = match(path, "/runs/:id/subagents/:subId");
+  if (subMatch) {
+    return [
+      home,
+      { label: "Runs", to: "/" },
+      { label: subMatch.id!, to: `/runs/${encodeURIComponent(subMatch.id!)}` },
+      { label: subMatch.subId!.replace(/^delegate[:/]/, "") },
+    ];
+  }
   if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
   if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: decodeURIComponent(path.slice("/reviews/".length)) }];
   if (path.startsWith("/races/")) return [home, { label: "Runs", to: "/" }, { label: `Race ${decodeURIComponent(path.slice("/races/".length))}` }];

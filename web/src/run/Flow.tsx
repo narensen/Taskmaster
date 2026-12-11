@@ -5,6 +5,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Bot,
   Brain,
   ChevronRight,
   Circle,
@@ -19,16 +20,60 @@ import {
   ListChecks,
   RotateCcw,
   Search,
+  ShieldCheck,
   Square,
   SquareTerminal,
 } from "lucide-react";
 import { api, followCommandOutput, type DiffStat, type DiffStats, type PendingInteraction, type Phase, type Plan, type RunDetail, type ToolApproval } from "../api";
 import { tokens, usd } from "../format";
+import { Link } from "../router";
 import { KnownPath, Rich, looksLikePath } from "../paths";
 import { GlobFiles } from "./GlobFiles";
 import { ReadAloudButton } from "../components/ReadAloudButton";
 import { InteractionCard } from "./InteractionCard";
-import { isAgentUnit, unitPrefix, type Call, type Item, type Surface, type ToolItem } from "./model";
+import { isAgentUnit, unitPrefix, type Call, type Item, type SubagentRef, type Surface, type ToolItem } from "./model";
+
+export function subagentRoute(runId: string, agentId: string): string {
+  return `/runs/${encodeURIComponent(runId)}/subagents/${encodeURIComponent(agentId)}`;
+}
+
+export function botSubagentRoute(sessionId: string, agentId: string): string {
+  return `/bots/subagents/${encodeURIComponent(sessionId)}/${encodeURIComponent(agentId)}`;
+}
+
+function SubagentKindGlyph({ kind }: { kind?: string }) {
+  const k = (kind ?? "").toLowerCase();
+  const Icon =
+    k === "research"
+      ? Search
+      : k === "review"
+        ? ShieldCheck
+        : k === "test" || k === "implementation"
+          ? SquareTerminal
+          : Bot;
+  return <Icon size={13} strokeWidth={1.85} className="subagent-link-ico" aria-hidden />;
+}
+
+export const SubagentInlineLink = memo(function SubagentInlineLink({
+  runId,
+  subagent,
+}: {
+  runId: string;
+  subagent: SubagentRef;
+}) {
+  return (
+    <Link
+      to={subagentRoute(runId, subagent.id)}
+      className={`subagent-inline-link state-${subagent.state ?? "done"}`}
+      data-testid="subagent-inline-link"
+      title={`Open subagent ${subagent.title} in its own page`}
+    >
+      <SubagentKindGlyph kind={subagent.kind} />
+      <span className="subagent-inline-title">{subagent.title}</span>
+      {subagent.state === "working" && <span className="subagent-live-dot" aria-label="running" />}
+    </Link>
+  );
+});
 
 const VERB: [RegExp, string, "read" | "edit" | "run" | "search" | "look"][] = [
   [/edit|write|patch|strreplace|apply_patch|create_file|replace/, "Edit", "edit"],
@@ -118,7 +163,7 @@ export function fileTarget(surface: Surface): string | null {
   return null;
 }
 
-function statusWord(surface: Surface, phase: Phase | undefined): string {
+export function statusWord(surface: Surface, phase: Phase | undefined): string {
   if (surface.id === "master" && phase === "planning" && surface.state !== "failed") return "planning";
   if (surface.id === "master" && phase === "awaiting_approval" && surface.state !== "failed") return "asking";
   if (surface.state === "working") return "working";
@@ -128,7 +173,7 @@ function statusWord(surface: Surface, phase: Phase | undefined): string {
   return "waiting";
 }
 
-function StatusGlyph({ state }: { state: string }) {
+export function StatusGlyph({ state }: { state: string }) {
   if (state === "working" || state === "planning") {
     return <CircleDot size={14} strokeWidth={1.75} className="agent-ico working" aria-hidden />;
   }
@@ -148,7 +193,7 @@ function StatusGlyph({ state }: { state: string }) {
 }
 
 /** How long the agent's open call has run, ticking each second, as `2:05`. */
-const Since = memo(function Since({ at }: { at: string }) {
+export const Since = memo(function Since({ at }: { at: string }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
@@ -166,7 +211,7 @@ const Since = memo(function Since({ at }: { at: string }) {
   );
 });
 
-function formatDuration(start: string | null, end: string | null): string | null {
+export function formatDuration(start: string | null, end: string | null): string | null {
   if (!start || !end) return null;
   const ms = Date.parse(end) - Date.parse(start);
   if (!Number.isFinite(ms) || ms < 0) return null;
@@ -723,7 +768,7 @@ const OverallPlan = memo(function OverallPlan({
   );
 });
 
-function byline(surface: Surface, detail: RunDetail): string {
+export function byline(surface: Surface, detail: RunDetail): string {
   if (surface.tag?.harness) return [surface.tag.harness, surface.tag.model].filter(Boolean).join(" · ");
   const role = surface.page ? (detail.pages.find((p) => p.id === surface.page)?.tier ?? "worker") : surface.role;
   const key = (["worker", "mid", "master", "reviewer", "verifier"].includes(role) ? role : "master") as
@@ -953,7 +998,7 @@ const WorkBurstRow = memo(function WorkBurstRow({
 });
 
 /** Lazy expanded activity inspector: only computed & mounted when the user clicks the headline. */
-const AgentActivity = memo(function AgentActivity({
+export const AgentActivity = memo(function AgentActivity({
   runId,
   surface,
   force,
@@ -1055,7 +1100,20 @@ const AgentActivity = memo(function AgentActivity({
       />
     ) : row.item.t === "life" ? (
       <p key={row.key} className="flow-life">
-        {row.item.text}
+        {row.item.subagent ? (
+          <>
+            <span className="muted">
+              {row.item.subagent.state === "working"
+                ? "Started "
+                : row.item.subagent.state === "failed"
+                  ? "Failed "
+                  : "Finished "}
+            </span>
+            <SubagentInlineLink runId={runId} subagent={row.item.subagent} />
+          </>
+        ) : (
+          row.item.text
+        )}
       </p>
     ) : row.item.t === "html" ? (
       <HtmlPreviewBlock key={row.key} title={row.item.title} html={row.item.html} height={row.item.height} />
@@ -1456,7 +1514,67 @@ export function Flow({
             Subagents ({doneCount}/{kids.length} done{activeCount > 0 ? ` · ${activeCount} active` : ""})
           </span>
         </div>
-        <div className="subagents-stack">{kids.map((kid) => renderBranch(kid))}</div>
+        <div className="subagents-stack">
+          {kids.map((kid) => {
+            const state = statusWord(kid, detail.phase);
+            const expanded = blown.has(kid.id);
+            const openCall = kid.calls.length ? kid.calls[kid.calls.length - 1] : undefined;
+            const running = openCall && !openCall.end && kid.state === "working" ? openCall : undefined;
+            const dur = !running ? formatDuration(kid.summary.latestStart, kid.summary.latestEnd) : null;
+            const mine = onTool && !turn?.past ? pending.filter((a) => ownerOf(a, list) === kid.id) : [];
+            const nested = subagentsByParent.get(kid.id);
+            return (
+              <div
+                key={kid.id}
+                className="subagent-row"
+                data-agent={idPrefix ? undefined : kid.id}
+                data-role={kid.role === "subagent" ? "subagent" : kid.role}
+                data-state={state}
+              >
+                <div className="subagent-row-line">
+                  <StatusGlyph state={state} />
+                  <SubagentInlineLink
+                    runId={detail.id}
+                    subagent={{
+                      id: kid.id,
+                      title: kid.title,
+                      kind: kid.subagentKind,
+                      state: kid.state === "failed" ? "failed" : kid.state === "done" ? "done" : "working",
+                    }}
+                  />
+                  {kid.subagentKind && <span className="muted mono small">{kid.subagentKind}</span>}
+                  {kid.isolation === "worktree" && <span className="muted mono small">worktree</span>}
+                  <button
+                    type="button"
+                    className="subagent-row-expand"
+                    data-testid="agent-headline"
+                    aria-expanded={expanded}
+                    onClick={() => onToggleAgent(kid.id)}
+                    title={kid.summary.headline || `Toggle ${kid.title} activity`}
+                  >
+                    <span className="subagent-row-headline muted clip">
+                      {kid.summary.headline}
+                    </span>
+                    <span className="agent-meta">
+                      {running ? <Since at={running.at} /> : dur && <span className="agent-clock mono">{dur}</span>}
+                      <ChevronRight size={13} className={`agent-chev ${expanded ? "open" : ""}`} aria-hidden />
+                    </span>
+                  </button>
+                </div>
+                {kid.summary.error && !expanded && (
+                  <p className="agent-error-line">
+                    <Rich text={kid.summary.error} />
+                  </p>
+                )}
+                {expanded && <AgentActivity runId={detail.id} surface={kid} force={false} />}
+                {mine.map((a) => (
+                  <ToolAsk key={a.id} approval={a} onAnswer={onTool!} />
+                ))}
+                {nested && nested.length > 0 && renderSubagentGroup(nested)}
+              </div>
+            );
+          })}
+        </div>
       </div>
     );
   };

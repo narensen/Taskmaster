@@ -22,7 +22,7 @@ import { setRunChrome } from "../shell/runChrome";
 import { Problem } from "../ui";
 import { ApprovalDock } from "../run/ApprovalDock";
 import { DiffTab, type Scope } from "../run/Diff";
-import { Flow, FlowSkeleton, fileTarget } from "../run/Flow";
+import { Flow, FlowSkeleton, fileTarget, subagentRoute } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
 import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
@@ -1796,8 +1796,12 @@ export function RunView({ id }: { id: string }) {
                 className="subagent-live-chip"
                 title={w.headline ?? w.label}
                 onClick={() => {
-                  setLens("stream");
-                  inspectAgent(w.id);
+                  if (w.id.startsWith("delegate/") || w.id.startsWith("delegate:")) {
+                    navigate(subagentRoute(id, w.id));
+                  } else {
+                    setLens("stream");
+                    inspectAgent(w.id);
+                  }
                 }}
               >
                 <span className="subagent-live-dot" aria-hidden />

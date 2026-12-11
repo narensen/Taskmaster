@@ -12,6 +12,7 @@ export interface MobileSpeechCapabilities {
 }
 
 let activePlaybackSound: Audio.Sound | null = null;
+let activePlaybackResolve: (() => void) | null = null;
 let playbackGeneration = 0;
 
 export async function probeMobileSpeechCapabilities(): Promise<MobileSpeechCapabilities> {
@@ -66,6 +67,11 @@ export async function stopMobileSpeech(): Promise<void> {
       // Ignore
     }
   }
+  if (activePlaybackResolve) {
+    const resolve = activePlaybackResolve;
+    activePlaybackResolve = null;
+    resolve();
+  }
 }
 
 /**
@@ -108,9 +114,11 @@ export async function speakOnMobile(
     }
     activePlaybackSound = sound;
     await new Promise<void>((resolve) => {
+      activePlaybackResolve = resolve;
       sound.setOnPlaybackStatusUpdate((status) => {
         if ("didJustFinish" in status && status.didJustFinish) {
           if (activePlaybackSound === sound) activePlaybackSound = null;
+          if (activePlaybackResolve === resolve) activePlaybackResolve = null;
           void sound.unloadAsync().catch(() => {});
           resolve();
         }

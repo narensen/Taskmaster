@@ -119,14 +119,18 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         client.listComputerSessions(),
         client.listBotMessages(activeBot.id, 0),
         probeMobileSpeechCapabilities(),
-        client.listBotCards(activeBot.id, "open").catch(() => []),
+        client.listBotCards(activeBot.id).catch(() => []),
         client.listBotPages(activeBot.id).catch(() => []),
         client.listBotTasks(activeBot.id).catch(() => []),
       ]);
       if (botsList.length > 0) setBots(botsList);
       setSessions(sessList);
       setMessages(msgRows);
-      setCards(cardRows);
+      setCards(
+        cardRows.filter(
+          (c) => c.status === "open" || c.kind === "result" || c.kind === "team",
+        ),
+      );
       setPages(pageRows);
       setTasks(taskRows);
       if (msgRows.length > 0) {
@@ -139,6 +143,13 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   }, [client, activeBot.id]);
 
   useEffect(() => {
+    setOpenPage(null);
+    setError(null);
+    setSteeringOpen(false);
+    setSteerInput("");
+    pendingCancelRef.current = false;
+    lastReadbackAtRef.current = null;
+    lastDraftEditedRef.current = false;
     void loadData();
     const timer = setInterval(() => void loadData(), 6000);
     const sub = client.subscribeBotMessages(activeBot.id, {
@@ -339,7 +350,10 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
 
   const voiceLine = formatVoiceStateLine(voicePhase, cloudFallback);
   const liveJob =
-    activeSession && (activeSession.status === "running" || activeSession.status === "needs_human")
+    activeSession &&
+    (activeSession.status === "running" ||
+      activeSession.status === "needs_human" ||
+      activeSession.status === "paused")
       ? activeSession
       : null;
 

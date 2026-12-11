@@ -546,12 +546,9 @@ export function UserMcpSection() {
                               {tools.map((t) => {
                                 const clsList = toolClasses[srv.name] ?? [];
                                 const cur = clsList.find((c) => c.tool === t.name);
-                                const currentClass: "read" | "outbound" =
-                                  cur?.class === "read" || cur?.class === "outbound"
-                                    ? cur.class
-                                    : t.annotations?.readOnlyHint
-                                      ? "read"
-                                      : "outbound";
+                                const rawClass = cur?.class ?? "unknown";
+                                const currentClass: "read" | "outbound" | "unknown" =
+                                  rawClass === "read" || rawClass === "outbound" ? rawClass : "unknown";
                                 const nextClass = currentClass === "read" ? "outbound" : "read";
                                 const uiUri = t._meta?.ui?.resourceUri;
                                 return (
@@ -577,9 +574,13 @@ export function UserMcpSection() {
                                               });
                                             })
                                         }
-                                        title="Toggle Read vs Outbound action class"
+                                        title="Toggle Read vs Outbound action class (unknown is drafted by default)"
                                       >
-                                        {currentClass === "outbound" ? "Outbound (draft)" : "Read"}
+                                        {currentClass === "read"
+                                          ? "Read"
+                                          : currentClass === "unknown"
+                                            ? "Unknown (draft)"
+                                            : "Outbound (draft)"}
                                       </button>
                                       {uiUri && (
                                         <button

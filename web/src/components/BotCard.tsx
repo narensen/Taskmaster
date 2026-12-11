@@ -31,10 +31,13 @@ export function BotCardView({
   const payload = card.payload ?? {};
 
   if (card.kind === "team") {
-    const agent = String(payload.agent ?? payload.name ?? "Team");
-    const detail = String(payload.detail ?? payload.report ?? card.prompt);
+    const summary = String(payload.summary ?? payload.agent ?? card.prompt ?? "Team update");
+    const messages = Array.isArray(payload.messages)
+      ? (payload.messages as Array<{ from?: string; to?: string; text?: string }>)
+      : [];
+    const fallbackDetail = String(payload.detail ?? payload.report ?? card.prompt ?? "");
     return (
-      <div className="bot-card-surface is-team" data-testid={`bot-card-${card.id}`}>
+      <div className="bot-inline-card is-team" data-testid={`bot-card-${card.id}`}>
         <button
           type="button"
           className="bot-card-team-head"
@@ -42,11 +45,22 @@ export function BotCardView({
           aria-expanded={teamExpanded}
         >
           {teamExpanded ? <ChevronDown size={13} aria-hidden /> : <ChevronRight size={13} aria-hidden />}
-          <span className="strong small">{agent}</span>
-          <span className="muted small clip">{card.prompt}</span>
+          <span className="strong small">Team</span>
+          <span className="muted small clip">{summary}</span>
         </button>
         {teamExpanded && (
-          <div className="bot-card-team-body small muted">{detail}</div>
+          <div className="bot-card-team-body small muted">
+            {messages.length > 0
+              ? messages.map((m, idx) => (
+                  <div key={idx} style={{ marginBottom: 4 }}>
+                    <span className="strong">
+                      {m.from || "Bot"} → {m.to || "Bot"}:
+                    </span>{" "}
+                    <span>{m.text || ""}</span>
+                  </div>
+                ))
+              : fallbackDetail}
+          </div>
         )}
       </div>
     );
@@ -55,13 +69,14 @@ export function BotCardView({
   if (card.kind === "result") {
     const pageId = String(payload.page_id ?? "");
     const title = String(payload.title ?? "Result page");
+    const summary = String(payload.summary ?? card.prompt ?? "");
     return (
-      <div className="bot-card-surface" data-testid={`bot-card-${card.id}`}>
+      <div className="bot-inline-card" data-testid={`bot-card-${card.id}`}>
         <div className="bot-card-head">
           <FileText size={14} aria-hidden />
           <span className="strong small">{title}</span>
         </div>
-        <p className="small muted">{card.prompt}</p>
+        {summary && <p className="small muted">{summary}</p>}
         {pageId && onOpenPage && (
           <div className="bot-card-actions">
             <button
@@ -83,7 +98,7 @@ export function BotCardView({
     const preview = String(payload.preview ?? card.prompt);
     const multiOrMoney = Boolean(payload.multi_recipient_or_money);
     return (
-      <div className="bot-card-surface is-draft" data-testid={`bot-card-${card.id}`}>
+      <div className="bot-inline-card is-draft" data-testid={`bot-card-${card.id}`}>
         <div className="bot-card-head row between">
           <div className="row gap small">
             <Send size={13} aria-hidden />
@@ -172,7 +187,7 @@ export function BotCardView({
   if (card.kind === "offer") {
     const schedule = String(payload.schedule ?? "morning");
     return (
-      <div className="bot-card-surface" data-testid={`bot-card-${card.id}`}>
+      <div className="bot-inline-card" data-testid={`bot-card-${card.id}`}>
         <div className="bot-card-head row between">
           <div className="row gap small">
             <Repeat size={13} aria-hidden />
@@ -239,7 +254,7 @@ export function BotCardView({
 
   if (card.kind === "connect") {
     return (
-      <div className="bot-card-surface" data-testid={`bot-card-${card.id}`}>
+      <div className="bot-inline-card" data-testid={`bot-card-${card.id}`}>
         <div className="bot-card-head">
           <Plug size={13} aria-hidden />
           <span className="strong small">Connect tool</span>
@@ -272,13 +287,12 @@ export function BotCardView({
     );
   }
 
-  // Default: "question" card (single or multi-select + custom + skip).
   const toggleMulti = (opt: string) => {
     setSelected((prev) => (prev.includes(opt) ? prev.filter((x) => x !== opt) : [...prev, opt]));
   };
 
   return (
-    <div className="bot-card-surface" data-testid={`bot-card-${card.id}`}>
+    <div className="bot-inline-card" data-testid={`bot-card-${card.id}`}>
       <div className="strong small">{card.prompt}</div>
       {!isOpen ? (
         <div className="small muted">

@@ -3,6 +3,10 @@ import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-na
 import type { ThemePalette } from "../theme";
 import type { BotPage } from "../types";
 
+function isSafeExternalUrl(raw: string): boolean {
+  return /^https?:\/\/\S+$/i.test(raw.trim());
+}
+
 export function PageReaderScreen({
   page,
   theme,
@@ -12,7 +16,7 @@ export function PageReaderScreen({
   theme: ThemePalette;
   onClose: () => void;
 }) {
-  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [citationsOpen, setCitationsOpen] = useState(false);
 
   return (
     <View style={[styles.root, { backgroundColor: theme.bg, borderColor: theme.line }]}>
@@ -31,59 +35,39 @@ export function PageReaderScreen({
           <Text style={[styles.summary, { color: theme.muted }]}>{page.summary}</Text>
         ) : null}
 
-        {page.body_markdown
-          ? page.body_markdown.split(/\n{2,}/).map((para, idx) => (
+        {page.markdown
+          ? page.markdown.split(/\n{2,}/).map((para, idx) => (
               <Text key={idx} style={[styles.para, { color: theme.ink }]}>
                 {para}
               </Text>
             ))
           : null}
 
-        {page.tables?.map((tbl, idx) => (
-          <View
-            key={idx}
-            style={[styles.tableCard, { borderColor: theme.line, backgroundColor: theme.surface }]}
-          >
-            {tbl.title ? (
-              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "700" }}>{tbl.title}</Text>
-            ) : null}
-            {tbl.headers.length > 0 ? (
-              <Text style={{ color: theme.muted, fontSize: 11, fontFamily: "monospace" }}>
-                {tbl.headers.join(" | ")}
-              </Text>
-            ) : null}
-            {tbl.rows.map((row, ri) => (
-              <Text key={ri} style={{ color: theme.ink, fontSize: 12 }}>
-                {row.join(" | ")}
-              </Text>
-            ))}
-          </View>
-        ))}
-
-        {page.sources?.length ? (
+        {page.citations?.length ? (
           <View style={{ marginTop: 8 }}>
-            <Pressable onPress={() => setSourcesOpen((v) => !v)}>
+            <Pressable onPress={() => setCitationsOpen((v) => !v)}>
               <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>
-                {sourcesOpen ? "v" : ">"} Sources ({page.sources.length})
+                {citationsOpen ? "v" : ">"} Sources ({page.citations.length})
               </Text>
             </Pressable>
-            {sourcesOpen
-              ? page.sources.map((src, i) => (
-                  <Pressable
-                    key={i}
-                    onPress={() => {
-                      if (src.url) void Linking.openURL(src.url);
-                    }}
-                    style={{ marginTop: 6 }}
-                  >
-                    <Text style={{ color: theme.ink, fontSize: 12 }}>
-                      {src.title || src.url}
-                    </Text>
-                    {src.snippet ? (
-                      <Text style={{ color: theme.muted, fontSize: 11 }}>{src.snippet}</Text>
-                    ) : null}
-                  </Pressable>
-                ))
+            {citationsOpen
+              ? page.citations.map((cit, i) => {
+                  const linkable = isSafeExternalUrl(cit);
+                  return (
+                    <Pressable
+                      key={i}
+                      disabled={!linkable}
+                      onPress={() => {
+                        if (linkable) void Linking.openURL(cit.trim());
+                      }}
+                      style={{ marginTop: 6 }}
+                    >
+                      <Text style={{ color: linkable ? theme.ink : theme.muted, fontSize: 12 }}>
+                        {cit}
+                      </Text>
+                    </Pressable>
+                  );
+                })
               : null}
           </View>
         ) : null}
@@ -108,5 +92,4 @@ const styles = StyleSheet.create({
   body: { padding: 12, gap: 10 },
   summary: { fontSize: 13, lineHeight: 18 },
   para: { fontSize: 14, lineHeight: 20 },
-  tableCard: { borderWidth: 1, borderRadius: 8, padding: 8, gap: 4 },
 });

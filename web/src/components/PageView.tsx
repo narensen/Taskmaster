@@ -1,6 +1,13 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, FileText, X } from "lucide-react";
 import type { BotPage } from "../api";
+import { BotMarkdown } from "./BotMarkdown";
+
+function safeExternalUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (/^https?:\/\/\S+$/i.test(trimmed)) return trimmed;
+  return null;
+}
 
 export function PageView({
   page,
@@ -9,7 +16,7 @@ export function PageView({
   page: BotPage;
   onClose: () => void;
 }) {
-  const [sourcesOpen, setSourcesOpen] = useState(false);
+  const [citationsOpen, setCitationsOpen] = useState(false);
 
   return (
     <div className="bot-page-reader" data-testid={`bot-page-${page.id}`}>
@@ -33,70 +40,38 @@ export function PageView({
 
       {page.summary && <p className="bot-page-summary small muted">{page.summary}</p>}
 
-      {page.body_markdown && (
+      {page.markdown && (
         <div className="bot-page-body small">
-          {page.body_markdown.split(/\n{2,}/).map((para, idx) => (
-            <p key={idx} className="bot-page-para">
-              {para}
-            </p>
-          ))}
+          <BotMarkdown text={page.markdown} />
         </div>
       )}
 
-      {page.tables && page.tables.length > 0 && (
-        <div className="bot-page-tables">
-          {page.tables.map((tbl, idx) => (
-            <div key={idx} className="bot-page-table-wrap">
-              {tbl.title && <div className="strong small">{tbl.title}</div>}
-              <table className="table small">
-                {tbl.headers.length > 0 && (
-                  <thead>
-                    <tr>
-                      {tbl.headers.map((h, i) => (
-                        <th key={i}>{h}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                )}
-                <tbody>
-                  {tbl.rows.map((row, ri) => (
-                    <tr key={ri}>
-                      {row.map((cell, ci) => (
-                        <td key={ci}>{cell}</td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {page.sources && page.sources.length > 0 && (
+      {page.citations && page.citations.length > 0 && (
         <div className="bot-page-sources">
           <button
             type="button"
             className="bot-page-sources-toggle small"
-            onClick={() => setSourcesOpen((v) => !v)}
+            onClick={() => setCitationsOpen((v) => !v)}
           >
-            {sourcesOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span>Sources ({page.sources.length})</span>
+            {citationsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <span>Sources ({page.citations.length})</span>
           </button>
-          {sourcesOpen && (
+          {citationsOpen && (
             <ul className="bot-page-source-list small">
-              {page.sources.map((src, i) => (
-                <li key={i}>
-                  {src.url ? (
-                    <a href={src.url} target="_blank" rel="noopener noreferrer">
-                      {src.title || src.url} <ExternalLink size={11} aria-hidden />
-                    </a>
-                  ) : (
-                    <span>{src.title}</span>
-                  )}
-                  {src.snippet && <div className="muted small">{src.snippet}</div>}
-                </li>
-              ))}
+              {page.citations.map((cit, i) => {
+                const href = safeExternalUrl(cit);
+                return (
+                  <li key={i}>
+                    {href ? (
+                      <a href={href} target="_blank" rel="noopener noreferrer">
+                        {cit} <ExternalLink size={11} aria-hidden />
+                      </a>
+                    ) : (
+                      <span>{cit}</span>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

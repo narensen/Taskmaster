@@ -166,8 +166,10 @@ export class VoiceController {
   private callbacks: VoiceCallbacks;
   private audioCtx: AudioContext | null = null;
   private workletLoaded = false;
+  private workletLoadPromise: Promise<boolean> | null = null;
   private levelRaf: number | null = null;
   private activeSource: AudioBufferSourceNode | null = null;
+  private activeSourceResolve: (() => void) | null = null;
   private fallbackSpeechTimer: number | null = null;
   private playbackSeq = 0;
   private bargeInStream: MediaStream | null = null;
@@ -244,6 +246,7 @@ export class VoiceController {
     if (!this.audioCtx || this.audioCtx.state === "closed") {
       this.audioCtx = new Ctor();
       this.workletLoaded = false;
+      this.workletLoadPromise = null;
     }
     if (this.audioCtx.state === "suspended") {
       void this.audioCtx.resume().catch(() => {});
@@ -262,18 +265,22 @@ export class VoiceController {
   private async ensureWorkletModule(ctx: AudioContext): Promise<boolean> {
     if (typeof AudioWorkletNode === "undefined" || !ctx.audioWorklet) return false;
     if (this.workletLoaded) return true;
+    if (this.workletLoadPromise) return this.workletLoadPromise;
     const url = URL.createObjectURL(
       new Blob([WORKLET_PROCESSOR_SRC], { type: "application/javascript" }),
     );
-    try {
-      await ctx.audioWorklet.addModule(url);
-      this.workletLoaded = true;
-      return true;
-    } catch {
-      return false;
-    } finally {
-      URL.revokeObjectURL(url);
-    }
+    this.workletLoadPromise = ctx.audioWorklet
+      .addModule(url)
+      .then(() => {
+        this.workletLoaded = true;
+        return true;
+      })
+      .catch(() => false)
+      .finally(() => {
+        URL.revokeObjectURL(url);
+        this.workletLoadPromise = null;
+      });
+    return this.workletLoadPromise;
   }
 
   private teardownBargeInNodes() {
@@ -457,6 +464,11 @@ export class VoiceController {
       }
       this.activeSource = null;
     }
+    if (this.activeSourceResolve) {
+      const done = this.activeSourceResolve;
+      this.activeSourceResolve = null;
+      done();
+    }
     if (this.fallbackSpeechTimer !== null) {
       window.clearInterval(this.fallbackSpeechTimer);
       this.fallbackSpeechTimer = null;
@@ -491,6 +503,7 @@ export class VoiceController {
     let firstAudioMs = 0;
     let lastTtsEngine: string | null = null;
     let usedCloud = false;
+    let remainingSpeech = clean;
 
     const fetchChunk = (clause: string) =>
       api.computerVoiceSpeakMeta({
@@ -508,6 +521,7 @@ export class VoiceController {
           inflight.set(1, fetchChunk(sentences[1]!));
         }
         for (let i = 0; i < sentences.length; i++) {
+          remainingSpeech = sentences.slice(i).join(" ");
           if (seq !== this.playbackSeq || this.phase !== "speaking") return;
           const pending = inflight.get(i) ?? fetchChunk(sentences[i]!);
           inflight.delete(i);
@@ -534,7 +548,11 @@ export class VoiceController {
           this.activeSource = src;
           this.startAnalyserMeter(analyser);
           await new Promise<void>((resolve) => {
-            src.onended = () => resolve();
+            this.activeSourceResolve = resolve;
+            src.onended = () => {
+              if (this.activeSourceResolve === resolve) this.activeSourceResolve = null;
+              resolve();
+            };
             src.start(0);
           });
           if (this.activeSource === src) {
@@ -542,7 +560,7 @@ export class VoiceController {
             this.stopMeter();
           }
         }
-        if (usedCloud) this.setCloudFallback(true);
+        this.setCloudFallback(usedCloud);
         if (firstAudioMs > 0) {
           void api
             .recordVoiceLatency({
@@ -578,7 +596,7 @@ export class VoiceController {
 
     await new Promise<void>((resolve) => {
       try {
-        const utter = new SpeechSynthesisUtterance(clean);
+        const utter = new SpeechSynthesisUtterance(remainingSpeech || clean);
         utter.rate = 1.04;
         const started = performance.now();
         this.fallbackSpeechTimer = window.setInterval(() => {

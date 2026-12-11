@@ -30,20 +30,36 @@ export function BotCardMobile({
   const payload = card.payload ?? {};
 
   if (card.kind === "team") {
-    const agent = String(payload.agent ?? payload.name ?? "Team");
-    const detail = String(payload.detail ?? payload.report ?? card.prompt);
+    const summary = String(payload.summary ?? payload.agent ?? card.prompt ?? "Team update");
+    const messages = Array.isArray(payload.messages)
+      ? (payload.messages as Array<{ from?: string; to?: string; text?: string }>)
+      : [];
+    const fallbackDetail = String(payload.detail ?? payload.report ?? card.prompt ?? "");
     return (
       <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
         <Pressable onPress={() => setTeamExpanded((v) => !v)} style={styles.teamHead}>
           <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "700" }}>
-            {teamExpanded ? "v" : ">"} {agent}
+            {teamExpanded ? "v" : ">"} Team
           </Text>
           <Text style={{ color: theme.muted, fontSize: 12, flex: 1 }} numberOfLines={1}>
-            {card.prompt}
+            {summary}
           </Text>
         </Pressable>
         {teamExpanded ? (
-          <Text style={{ color: theme.muted, fontSize: 12, marginTop: 4 }}>{detail}</Text>
+          messages.length > 0 ? (
+            <View style={{ gap: 4, marginTop: 4 }}>
+              {messages.map((m, i) => (
+                <Text key={i} style={{ color: theme.muted, fontSize: 12 }}>
+                  <Text style={{ color: theme.ink, fontWeight: "600" }}>
+                    {m.from || "Bot"} {"->"} {m.to || "Bot"}:{" "}
+                  </Text>
+                  {m.text || ""}
+                </Text>
+              ))}
+            </View>
+          ) : (
+            <Text style={{ color: theme.muted, fontSize: 12, marginTop: 4 }}>{fallbackDetail}</Text>
+          )
         ) : null}
       </View>
     );

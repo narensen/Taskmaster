@@ -408,16 +408,17 @@ export class TaskmasterClient {
   }
 
   async decideApproval(approvalId: string, decision: "allow" | "deny"): Promise<void> {
+    const mapped = decision === "allow" ? "approve" : "deny";
     await this.withAutoFallback(
       () =>
-        this.directJson(`/api/approvals/${encodeURIComponent(approvalId)}/${decision}`, {
+        this.directJson(`/api/approvals/${encodeURIComponent(approvalId)}/${mapped}`, {
           method: "POST",
           body: {},
         }),
       () =>
         this.sendRelayCommand("approval.decide", {
           approval_id: approvalId,
-          decision,
+          decision: mapped,
         })
     );
   }
@@ -537,11 +538,11 @@ export class TaskmasterClient {
     );
   }
 
-  async listBotCards(botId: string, status = "open"): Promise<BotCard[]> {
+  async listBotCards(botId: string, status = ""): Promise<BotCard[]> {
     return this.withAutoFallback(
       async () => {
         const res = await this.directJson<{ cards: BotCard[] }>(
-          `/api/bots/${encodeURIComponent(botId)}/cards?status=${encodeURIComponent(status)}`
+          `/api/bots/${encodeURIComponent(botId)}/cards${status ? `?status=${encodeURIComponent(status)}` : ""}`
         );
         return res.cards ?? [];
       },
@@ -610,26 +611,66 @@ export class TaskmasterClient {
   }
 
   async listBotPages(botId: string): Promise<BotPage[]> {
-    if (!this.canDirect()) return [];
-    const res = await this.directJson<{ pages: BotPage[] }>(
-      `/api/bots/${encodeURIComponent(botId)}/pages`
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ pages: BotPage[] }>(
+          `/api/bots/${encodeURIComponent(botId)}/pages`
+        );
+        return res.pages ?? [];
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
+            this.machine.supabaseMachineId!
+          )}&namespace=eq.bots&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) return [];
+        const rows = (await res.json()) as Array<{ state_json?: { pages?: BotPage[] } }>;
+        return (rows[0]?.state_json?.pages ?? []).filter((p) => p.bot_id === botId);
+      }
     );
-    return res.pages ?? [];
   }
 
   async getBotPage(botId: string, pageId: string): Promise<BotPage> {
-    const res = await this.directJson<{ page: BotPage }>(
-      `/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}`
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ page: BotPage }>(
+          `/api/bots/${encodeURIComponent(botId)}/pages/${encodeURIComponent(pageId)}`
+        );
+        return res.page;
+      },
+      async () => {
+        const pages = await this.listBotPages(botId);
+        const found = pages.find((p) => p.id === pageId);
+        if (!found) throw new Error(`Page ${pageId} not found`);
+        return found;
+      }
     );
-    return res.page;
   }
 
   async listBotTasks(botId: string): Promise<BotTask[]> {
-    if (!this.canDirect()) return [];
-    const res = await this.directJson<{ tasks: BotTask[] }>(
-      `/api/bots/${encodeURIComponent(botId)}/tasks`
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ tasks: BotTask[] }>(
+          `/api/bots/${encodeURIComponent(botId)}/tasks`
+        );
+        return res.tasks ?? [];
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${encodeURIComponent(
+            this.machine.supabaseMachineId!
+          )}&namespace=eq.bots&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) return [];
+        const rows = (await res.json()) as Array<{ state_json?: { tasks?: BotTask[] } }>;
+        return (rows[0]?.state_json?.tasks ?? []).filter((t) => t.bot_id === botId);
+      }
     );
-    return res.tasks ?? [];
   }
 
   async listComputerSessions(): Promise<ComputerSessionSummary[]> {
@@ -669,10 +710,14 @@ export class TaskmasterClient {
 
   async listBotMessages(botId: string, afterSeq = 0): Promise<BotMessageRow[]> {
     if (this.canDirect()) {
-      const sessions = await this.listComputerSessions();
+      const summaries = await this.listComputerSessions();
+      const matching = summaries.filter((x) => (x.bot_id || "taskmaster-pa") === botId).slice(0, 12);
+      const detailed = await Promise.all(
+        matching.map((s) => this.getComputerSession(s.id).catch(() => s))
+      );
       const rows: BotMessageRow[] = [];
       let seq = 1;
-      for (const s of sessions.filter((x) => (x.bot_id || "taskmaster-pa") === botId).reverse()) {
+      for (const s of detailed.reverse()) {
         rows.push({
           message_key: `${s.id}:task`,
           seq: seq++,
@@ -1002,10 +1047,18 @@ export class TaskmasterClient {
   }
 
   async snoozeRun(runId: string, hours: number | null): Promise<void> {
-    await this.directJson(`/api/runs/${encodeURIComponent(runId)}/flags`, {
-      method: "POST",
-      body: hours === null ? { snoozed_until: null } : { snooze_hours: hours },
-    });
+    await this.withAutoFallback(
+      () =>
+        this.directJson(`/api/runs/${encodeURIComponent(runId)}/flags`, {
+          method: "POST",
+          body: hours === null ? { unsnooze: true } : { snooze_seconds: Math.max(60, Math.round(hours * 3600)) },
+        }),
+      () =>
+        this.sendRelayCommand("run.flags", {
+          run_id: runId,
+          ...(hours === null ? { unsnooze: true } : { snooze_seconds: Math.max(60, Math.round(hours * 3600)) }),
+        })
+    );
   }
 
   async listComputerDocs(): Promise<{ id: string; title: string; kind: string }[]> {

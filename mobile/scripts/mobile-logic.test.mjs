@@ -377,15 +377,21 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
       }
       if (s.endsWith("/pages")) {
         return new Response(
-          JSON.stringify({ pages: [{ id: "pg1", bot_id: "b-watch", title: "Brief", summary: "3 items", body_markdown: "Details", sources: [], tables: [], created_at: 1, updated_at: 1, archived: false }] }),
+          JSON.stringify({ pages: [{ id: "pg1", bot_id: "b-watch", title: "Brief", summary: "3 items", markdown: "Details", citations: ["https://example.com"], created_at: 1 }] }),
           { status: 200 }
         );
       }
       if (s.endsWith("/tasks")) {
         return new Response(
-          JSON.stringify({ tasks: [{ id: "tk1", bot_id: "b-watch", title: "Check AI", status: "done", session_ids: ["s1"], created_at: 1, updated_at: 1 }] }),
+          JSON.stringify({ tasks: [{ id: "tk1", bot_id: "b-watch", title: "Check AI", status: "done", session_id: "s1", body: "Summary body", result_ref: "pg1", created_at: 1, updated_at: 2 }] }),
           { status: 200 }
         );
+      }
+      if (s.includes("/approvals/ap-1/approve")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (s.endsWith("/runs/r1/flags")) {
+        return new Response(JSON.stringify({ ok: true, lastBody: JSON.parse(String(init?.body || "{}")) }), { status: 200 });
       }
       return new Response(JSON.stringify({}), { status: 200 });
     }
@@ -400,9 +406,16 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
   const sent = await client.sendBotDraftCard("b-watch", "c1", { via: "tap" });
   assert.equal(sent.card.status, "sent");
   const pages = await client.listBotPages("b-watch");
-  assert.equal(pages[0].title, "Brief");
+  assert.equal(pages[0].markdown, "Details");
+  assert.deepEqual(pages[0].citations, ["https://example.com"]);
   const tasks = await client.listBotTasks("b-watch");
   assert.equal(tasks[0].status, "done");
+  assert.equal(tasks[0].body, "Summary body");
+  assert.equal(tasks[0].result_ref, "pg1");
+  await client.decideApproval("ap-1", "allow");
+  assert.ok(directUrls.some((u) => u.url.endsWith("/api/approvals/ap-1/approve")));
+  await client.snoozeRun("r1", 2);
+  await client.snoozeRun("r1", null);
   assert.match(directUrls[0].url, /\/api\/bots\/converse$/);
 
   const relayClient = new TaskmasterClient(
@@ -420,7 +433,20 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
     async (url) => {
       if (String(url).includes("tm_cloud_state") && String(url).includes("namespace=eq.bots")) {
         return new Response(
-          JSON.stringify([{ state_json: { cards: [{ id: "rc1", bot_id: "taskmaster-pa", kind: "draft", status: "open", prompt: "Email Sam", options: ["Send"], multi: false, allow_custom: false, allow_skip: true, payload: {} }, { id: "rc2", bot_id: "other", kind: "draft", status: "open", prompt: "Ignore", options: [], multi: false, allow_custom: false, allow_skip: false, payload: {} }] } }]),
+          JSON.stringify([{
+            state_json: {
+              cards: [
+                { id: "rc1", bot_id: "taskmaster-pa", kind: "draft", status: "open", prompt: "Email Sam", options: ["Send"], multi: false, allow_custom: false, allow_skip: true, payload: {} },
+                { id: "rc2", bot_id: "other", kind: "draft", status: "open", prompt: "Ignore", options: [], multi: false, allow_custom: false, allow_skip: false, payload: {} }
+              ],
+              pages: [
+                { id: "rp1", bot_id: "taskmaster-pa", title: "Relay Brief", summary: "Hi", markdown: "Relay md", citations: [], created_at: 1 }
+              ],
+              tasks: [
+                { id: "rt1", bot_id: "taskmaster-pa", title: "Relay task", status: "working", session_id: "s1", body: "step 1", created_at: 1, updated_at: 1 }
+              ]
+            }
+          }]),
           { status: 200 }
         );
       }
@@ -430,4 +456,10 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
   const relayCards = await relayClient.listBotCards("taskmaster-pa", "open");
   assert.equal(relayCards.length, 1);
   assert.equal(relayCards[0].id, "rc1");
+  const relayPages = await relayClient.listBotPages("taskmaster-pa");
+  assert.equal(relayPages.length, 1);
+  assert.equal(relayPages[0].markdown, "Relay md");
+  const relayTasks = await relayClient.listBotTasks("taskmaster-pa");
+  assert.equal(relayTasks.length, 1);
+  assert.equal(relayTasks[0].body, "step 1");
 });

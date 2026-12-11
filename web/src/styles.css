@@ -27027,8 +27027,8 @@ a,
   margin-bottom: 14px;
   padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: var(--r-md, 8px);
-  background: var(--panel);
+  border-radius: var(--r);
+  background: var(--bg-elev);
 }
 .bot-card-stack,
 .bot-noted-stack {
@@ -27042,16 +27042,16 @@ a,
   border-left: 2px solid var(--line-strong);
   color: var(--muted);
 }
-.bot-card-surface {
+.bot-inline-card {
   border: 1px solid var(--line);
-  border-radius: var(--r-md, 8px);
-  background: var(--panel);
+  border-radius: var(--r);
+  background: var(--bg-elev);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.bot-card-surface.is-team {
+.bot-inline-card.is-team {
   padding: 8px 12px;
 }
 .bot-card-team-head {
@@ -27124,8 +27124,8 @@ a,
 }
 .bot-page-reader {
   border: 1px solid var(--line);
-  border-radius: var(--r-md, 8px);
-  background: var(--panel);
+  border-radius: var(--r);
+  background: var(--bg-elev);
   padding: 14px 16px;
   margin-top: 10px;
   display: flex;

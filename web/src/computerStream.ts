@@ -137,8 +137,18 @@ export function applyComputerStreamEvent(
   } else if (kind === "page" && ev.page) {
     pageOut = ev.page as BotPage;
     needsRefresh = true;
-  } else if (kind === "noted" && typeof ev.summary === "string" && ev.summary) {
-    notedOut = ev.summary;
+  } else if (kind === "noted") {
+    const raw =
+      typeof ev.text === "string" && ev.text.trim()
+        ? ev.text.trim()
+        : typeof ev.summary === "string" && ev.summary.trim()
+          ? ev.summary.trim()
+          : typeof (ev.noted as { content?: unknown; text?: unknown } | undefined)?.content === "string"
+            ? String((ev.noted as { content?: string }).content).trim()
+            : typeof (ev.noted as { text?: unknown } | undefined)?.text === "string"
+              ? String((ev.noted as { text?: string }).text).trim()
+              : "";
+    if (raw) notedOut = raw.replace(/^Noted:\s*/i, "");
   } else if (kind === "done") {
     terminal = true;
     needsRefresh = true;

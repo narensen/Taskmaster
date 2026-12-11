@@ -2392,7 +2392,7 @@ export const api = {
       card: BotCard;
       next_card?: BotCard | null;
       routine?: ComputerRoutine | null;
-      noted?: string | null;
+      noted?: { memory_id: string; text: string } | string | null;
     }>("POST", `/api/bots/${enc(botId)}/cards/${enc(cardId)}/answer`, body),
   sendBotDraftCard: (
     botId: string,
@@ -3679,21 +3679,19 @@ export interface Bot {
 }
 
 export interface BotOnboarding {
-  completed?: boolean;
-  step?: string;
-  role_summary?: string;
-  capabilities?: string[];
-  heartbeat_cron?: string | null;
-  connectors?: string[];
-  delivery?: string | null;
+  state: string;
+  step: number;
+  answers?: Record<string, unknown>;
+  asked_at?: number | null;
 }
 
 export interface DraftAuditEntry {
-  ts: number;
-  actor: string;
-  channel: string;
-  decision: string;
-  note?: string | null;
+  at: number;
+  action: "created" | "edited" | "discarded" | "sent" | "send_blocked" | "expired" | string;
+  via: "tap" | "voice" | "typed" | "system" | string;
+  channel?: string;
+  text?: string;
+  transcript?: string | null;
 }
 
 export interface BotCard {
@@ -3702,7 +3700,7 @@ export interface BotCard {
   session_id?: string | null;
   kind: "question" | "draft" | "offer" | "result" | "connect" | "team" | string;
   created_at: number;
-  status: "open" | "answered" | "sent" | "discarded" | "expired" | "dismissed" | string;
+  status: "open" | "answered" | "expired" | "cancelled" | string;
   prompt: string;
   options: string[];
   multi: boolean;
@@ -3720,49 +3718,50 @@ export interface BotPage {
   bot_id: string;
   session_id?: string | null;
   title: string;
+  markdown: string;
   summary: string;
-  body_markdown: string;
-  sources: { title: string; url?: string; snippet?: string }[];
-  tables: { title?: string; headers: string[]; rows: string[][] }[];
+  citations: string[];
   created_at: number;
-  updated_at: number;
-  archived: boolean;
 }
 
 export interface BotTask {
   id: string;
   bot_id: string;
   title: string;
-  status: "queued" | "running" | "waiting" | "done" | "failed" | "stopped" | string;
-  session_ids: string[];
-  result_page_id?: string | null;
-  resume_note?: string | null;
+  status: "working" | "waiting" | "done" | "failed" | "stopped" | string;
+  session_id: string;
+  body: string;
   created_at: number;
   updated_at: number;
+  result_ref?: string | null;
 }
 
 export interface WatchRun {
   id: string;
   routine_id: string;
   bot_id: string;
+  trigger: string;
   started_at: number;
-  finished_at: number;
-  status: "silent" | "digest" | "alert" | "failed" | string;
-  items_fetched: number;
-  items_new: number;
-  items_alerted: number;
-  items_digested: number;
+  ended_at: number;
+  sources: string[];
+  calls: number;
+  scanned: number;
+  new_items: number;
+  cheap_dropped: number;
+  model_scored: number;
+  kept_alert: number;
+  kept_digest: number;
+  outcome: "silent" | "alert" | "digest" | "failed" | "paused" | string;
   error?: string | null;
-  source_names: string[];
+  fallback?: string | null;
 }
 
 export interface ToolClassEntry {
   server: string;
   tool: string;
-  class: "read" | "outbound" | string;
-  source: "preset" | "inferred" | "user_override" | string;
+  class: "read" | "outbound" | "unknown" | string;
+  set_by: "preset" | "inferred" | "user" | "unknown" | string;
   schema_hash?: string | null;
-  updated_at: number;
 }
 
 export interface AvatarPreset {

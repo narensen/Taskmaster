@@ -284,10 +284,12 @@ function buildReasoningHints(turn: ComputerSession): string[] {
 export function AssistantWorkspace({
   mode,
   initialBotId,
+  initialPageId,
   onBackToBots,
 }: {
   mode: "bots" | "computer";
   initialBotId?: string;
+  initialPageId?: string;
   onBackToBots?: () => void;
 }) {
   const settings = useSettings();
@@ -421,24 +423,70 @@ export function AssistantWorkspace({
 
   const threads = useMemo(() => groupThreads(sessions), [sessions]);
   const currentBotId = selectedBotId || "taskmaster-pa";
+  const currentBotIdRef = useRef(currentBotId);
+  currentBotIdRef.current = currentBotId;
+  const botWorkSeqRef = useRef(0);
   const activeOpenDraft = useMemo(
     () => botCards.find((c) => c.kind === "draft" && c.status === "open") ?? null,
     [botCards],
   );
 
   const loadBotWork = (targetBotId = currentBotId) => {
-    void api.botCards(targetBotId, "open").then((r) => setBotCards(r.cards), () => {});
-    void api.botPages(targetBotId).then((r) => setBotPages(r.pages), () => {});
-    void api.botTasks(targetBotId).then((r) => setBotTasks(r.tasks), () => {});
-    void api.botWatchRuns(targetBotId).then((r) => setWatchRuns(r.runs), () => {});
+    const seq = ++botWorkSeqRef.current;
+    void api.botCards(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current !== seq || currentBotIdRef.current !== targetBotId) return;
+        setBotCards(
+          r.cards.filter(
+            (c) =>
+              c.status === "open" ||
+              c.kind === "result" ||
+              c.kind === "team",
+          ),
+        );
+      },
+      () => {},
+    );
+    void api.botPages(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current === seq && currentBotIdRef.current === targetBotId) {
+          setBotPages(r.pages);
+        }
+      },
+      () => {},
+    );
+    void api.botTasks(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current === seq && currentBotIdRef.current === targetBotId) {
+          setBotTasks(r.tasks);
+        }
+      },
+      () => {},
+    );
+    void api.botWatchRuns(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current === seq && currentBotIdRef.current === targetBotId) {
+          setWatchRuns(r.runs);
+        }
+      },
+      () => {},
+    );
   };
 
   useEffect(() => {
     setOpenPage(null);
     setNotedLines([]);
     loadBotWork(currentBotId);
+    if (initialPageId) {
+      void api.botPage(currentBotId, initialPageId).then(
+        (res) => {
+          if (currentBotIdRef.current === currentBotId) setOpenPage(res.page);
+        },
+        () => {},
+      );
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentBotId]);
+  }, [currentBotId, initialPageId]);
   const visibleTurns = useMemo(
     () => turns.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId),
     [turns, currentBotId],
@@ -790,6 +838,9 @@ export function AssistantWorkspace({
     void sendPrompt(route.payload);
   };
 
+  const handleVoiceTranscriptRef = useRef(handleVoiceTranscript);
+  handleVoiceTranscriptRef.current = handleVoiceTranscript;
+
   useEffect(() => {
     const vc = new VoiceController({
       onPhase: setVoicePhase,
@@ -798,7 +849,7 @@ export function AssistantWorkspace({
       onFallbackChange: setVoiceCloudFallback,
       onTranscript: (text, meta) => {
         setInterimSpeech("");
-        void handleVoiceTranscript(text, meta);
+        void handleVoiceTranscriptRef.current(text, meta);
       },
       onError: (msg) => toast("Voice input", msg),
     });
@@ -806,7 +857,7 @@ export function AssistantWorkspace({
     voiceRef.current = vc;
     return () => vc.dispose();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voiceModeOn, currentBotId, activeSession?.id, activeSession?.status, compSettings?.voice_endpoint_ms, compSettings?.voice_send_enabled]);
+  }, [compSettings?.voice_endpoint_ms]);
 
   useEffect(() => {
     if (!activeSession || !isLiveJob(activeSession)) {
@@ -863,30 +914,36 @@ export function AssistantWorkspace({
           const needsRefresh =
             evKind === "handoff" || evKind === "needs_human" || evKind === "done";
           const terminal = evKind === "done";
-          let latestEffect: ReturnType<typeof applyComputerStreamEvent> | null = null;
+          const effCard = evKind === "card" ? (data.card as BotCard | undefined) : undefined;
+          const effPage = evKind === "page" ? (data.page as BotPage | undefined) : undefined;
+          const effNoted =
+            evKind === "noted"
+              ? (
+                  typeof data.text === "string" && data.text.trim()
+                    ? data.text.trim()
+                    : typeof (data.noted as { content?: unknown } | undefined)?.content === "string"
+                      ? String((data.noted as { content?: string }).content).trim()
+                      : ""
+                ).replace(/^Noted:\s*/i, "")
+              : "";
           setTurns((prev) =>
-            prev.map((t) => {
-              if (t.id !== id) return t;
-              latestEffect = applyComputerStreamEvent(t, eventName, data);
-              return latestEffect.next;
-            }),
+            prev.map((t) =>
+              t.id === id ? applyComputerStreamEvent(t, eventName, data).next : t,
+            ),
           );
-          if (latestEffect?.card) {
-            const c = latestEffect.card;
-            setBotCards((prev) => [...prev.filter((x) => x.id !== c.id), c]);
-            if (c.kind === "draft" && (voiceModeOn || activeBot?.auto_speak)) {
+          if (effCard) {
+            setBotCards((prev) => [...prev.filter((x) => x.id !== effCard.id), effCard]);
+            if (effCard.kind === "draft" && (voiceModeOn || activeBot?.auto_speak)) {
               lastReadbackAtRef.current = Date.now();
               lastDraftEditedRef.current = false;
-              speakOnceForEvent(`card:${c.id}`, `Draft ready: ${c.prompt}`);
+              speakOnceForEvent(`card:${effCard.id}`, `Draft ready: ${effCard.prompt}`);
             }
           }
-          if (latestEffect?.page) {
-            const pg = latestEffect.page;
-            setBotPages((prev) => [pg, ...prev.filter((x) => x.id !== pg.id)]);
+          if (effPage) {
+            setBotPages((prev) => [effPage, ...prev.filter((x) => x.id !== effPage.id)]);
           }
-          if (latestEffect?.noted) {
-            const noteLine = latestEffect.noted;
-            setNotedLines((prev) => (prev.includes(noteLine) ? prev : [...prev, noteLine]));
+          if (effNoted) {
+            setNotedLines((prev) => (prev.includes(effNoted) ? prev : [...prev, effNoted]));
           }
           if (terminal || evKind === "card" || evKind === "page") {
             loadBotWork(currentBotId);
@@ -2431,13 +2488,7 @@ export function AssistantWorkspace({
 
                           {!isWorking && (turn.final_reply || turn.verification || turn.model || turn.harness) && (
                             <div className="comp-reply-meta-foot">
-                              {turn.ack_line && !turn.final_reply && (
-                            <div className="comp-bot-reply small muted" data-testid="bot-ack-line">
-                              {turn.ack_line}
-                            </div>
-                          )}
-
-                          {turn.final_reply && (
+                              {turn.final_reply && (
                                 <button
                                   type="button"
                                   className={`comp-info-btn ${copiedTurnId === turn.id ? "is-copied" : ""}`}
@@ -2580,8 +2631,17 @@ export function AssistantWorkspace({
                           setCardBusy(true);
                           try {
                             const res = await api.answerBotCard(currentBotId, card.id, body);
-                            if (res.noted) {
-                              setNotedLines((prev) => [...prev, res.noted!]);
+                            const notedText =
+                              typeof res.noted === "string"
+                                ? res.noted
+                                : res.noted?.text ?? "";
+                            if (notedText) {
+                              const cleanNote = notedText.replace(/^Noted:\s*/i, "").trim();
+                              if (cleanNote) {
+                                setNotedLines((prev) =>
+                                  prev.includes(cleanNote) ? prev : [...prev, cleanNote],
+                                );
+                              }
                             }
                             loadBotWork(currentBotId);
                             loadBots();
@@ -2805,19 +2865,19 @@ export function AssistantWorkspace({
                   <div className="small muted">No background tasks tracked yet.</div>
                 ) : (
                   botTasks.map((tk) => (
-                    <div key={tk.id} className="bot-card-surface">
+                    <div key={tk.id} className="bot-inline-card">
                       <div className="row between gap">
                         <span className="strong small clip">{tk.title}</span>
                         <span className="mono small muted">{tk.status}</span>
                       </div>
-                      {tk.resume_note && <div className="small muted">{tk.resume_note}</div>}
-                      {tk.result_page_id && (
+                      {tk.body && <div className="small muted">{tk.body}</div>}
+                      {tk.result_ref && (
                         <div className="bot-card-actions">
                           <button
                             type="button"
                             className="ghost small"
                             onClick={() =>
-                              void api.botPage(currentBotId, tk.result_page_id!).then((r) => setOpenPage(r.page))
+                              void api.botPage(currentBotId, tk.result_ref!).then((r) => setOpenPage(r.page))
                             }
                           >
                             Open Page
@@ -2832,9 +2892,9 @@ export function AssistantWorkspace({
                     <div className="small strong">Watch history</div>
                     {watchRuns.slice(0, 10).map((wr) => (
                       <div key={wr.id} className="row between gap small muted">
-                        <span className="clip">{wr.source_names.join(", ") || wr.routine_id}</span>
+                        <span className="clip">{(wr.sources ?? []).join(", ") || wr.routine_id}</span>
                         <span className="mono">
-                          {wr.status} ({wr.items_new} new / {wr.items_alerted} alert)
+                          {wr.outcome} ({wr.new_items} new / {wr.kept_alert} alert)
                         </span>
                       </div>
                     ))}

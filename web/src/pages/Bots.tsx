@@ -23,6 +23,7 @@ export function Bots() {
   const search = useSearch();
   const params = useMemo(() => new URLSearchParams(search), [search]);
   const botParam = params.get("bot");
+  const pageParam = params.get("page");
   const openNew = params.get("new") === "1";
   if (botParam) {
     return (
@@ -30,6 +31,7 @@ export function Bots() {
         <AssistantWorkspace
           mode="bots"
           initialBotId={botParam}
+          initialPageId={pageParam || undefined}
           onBackToBots={() => navigate("/bots")}
         />
       </div>

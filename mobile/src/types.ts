@@ -78,8 +78,10 @@ export interface RunSummary {
   limit?: {
     provider?: string;
     kind?: string;
-    reset_at?: string | null;
-    message?: string;
+    reset?: string | null;
+    raw?: string;
+    retry_after_secs?: number | null;
+    role?: string | null;
   } | null;
   pages?: PageStateSummary[];
   spent?: SpendTotals;
@@ -265,7 +267,7 @@ export interface BotCard {
   session_id?: string | null;
   kind: "question" | "draft" | "offer" | "result" | "connect" | "team" | string;
   created_at: number;
-  status: "open" | "answered" | "sent" | "discarded" | "expired" | "dismissed" | string;
+  status: "open" | "answered" | "expired" | "cancelled" | string;
   prompt: string;
   options: string[];
   multi: boolean;
@@ -282,25 +284,22 @@ export interface BotPage {
   bot_id: string;
   session_id?: string | null;
   title: string;
+  markdown: string;
   summary: string;
-  body_markdown: string;
-  sources: { title: string; url?: string; snippet?: string }[];
-  tables: { title?: string; headers: string[]; rows: string[][] }[];
+  citations: string[];
   created_at: number;
-  updated_at: number;
-  archived: boolean;
 }
 
 export interface BotTask {
   id: string;
   bot_id: string;
   title: string;
-  status: string;
-  session_ids: string[];
-  result_page_id?: string | null;
-  resume_note?: string | null;
+  status: "working" | "waiting" | "done" | "failed" | "stopped" | string;
+  session_id: string;
+  body: string;
   created_at: number;
   updated_at: number;
+  result_ref?: string | null;
 }
 
 export interface BotMessageRow {

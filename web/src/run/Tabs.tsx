@@ -32,6 +32,7 @@ export function BrowserTab({
   }, [detail]);
   const [page, setPage] = useState<string>("");
   const [shots, setShots] = useState<string[]>([]);
+  const [variant, setVariant] = useState<"desktop" | "mobile" | "before" | "diff">("desktop");
   const [img, setImg] = useState<string | null>(null);
   const key = `taskmaster.preview.${run}`;
   const [base, setBase] = useState(() => localStorage.getItem(key) ?? "");
@@ -51,12 +52,30 @@ export function BrowserTab({
     const matched = routes.find((r) => r.route === activeRoute);
     if (matched && matched.page !== page) setPage(matched.page);
   }, [activeRoute, page, routes]);
+  const variantKey = (basePage: string, suffix: string) => {
+    const tail = `--${suffix}`;
+    return `${basePage.slice(0, Math.max(0, 64 - tail.length))}${tail}`;
+  };
+  const availableVariants = useMemo(() => {
+    if (!page) return [] as Array<{ id: "desktop" | "mobile" | "before" | "diff"; label: string; key: string }>;
+    const list: Array<{ id: "desktop" | "mobile" | "before" | "diff"; label: string; key: string }> = [];
+    if (shots.includes(page)) list.push({ id: "desktop", label: "Desktop", key: page });
+    const mobileKey = variantKey(page, "mobile");
+    if (shots.includes(mobileKey)) list.push({ id: "mobile", label: "Mobile 390px", key: mobileKey });
+    const beforeKey = variantKey(page, "before");
+    if (shots.includes(beforeKey)) list.push({ id: "before", label: "Before", key: beforeKey });
+    const diffKey = variantKey(page, "diff");
+    if (shots.includes(diffKey)) list.push({ id: "diff", label: "Visual diff", key: diffKey });
+    return list;
+  }, [page, shots]);
+  const activeShotKey = availableVariants.find((v) => v.id === variant)?.key ?? (page && shots.includes(page) ? page : "");
+
   useEffect(() => {
     setImg(null);
-    if (!page || !shots.includes(page)) return;
+    if (!activeShotKey) return;
     let url: string | null = null;
     api
-      .screen(run, page)
+      .screen(run, activeShotKey)
       .then((u) => {
         url = u;
         setImg(u);
@@ -65,7 +84,7 @@ export function BrowserTab({
     return () => {
       if (url) URL.revokeObjectURL(url);
     };
-  }, [run, page, shots]);
+  }, [run, activeShotKey]);
 
   const route = routes.find((r) => r.page === page)?.route ?? "/";
   const address = base ? base.replace(/\/+$/, "") + route : "";
@@ -187,9 +206,24 @@ export function BrowserTab({
           <iframe title="Preview" src={pane} sandbox="allow-scripts allow-same-origin allow-forms" />
         </div>
       )}
+      {availableVariants.length > 1 && (
+        <div className="row gap wrap pad-x" style={{ paddingBottom: 6 }} role="group" aria-label="Screenshot view">
+          {availableVariants.map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              className={`ghost small ${variant === v.id || (variant === "desktop" && activeShotKey === v.key) ? "on" : ""}`}
+              onClick={() => setVariant(v.id)}
+              data-testid={`shot-variant-${v.id}`}
+            >
+              {v.label}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="shot-wrap">
         {img ? (
-          <img className="shot-full" src={img} alt={`Screenshot of ${route}`} />
+          <img className={`shot-full ${variant === "mobile" ? "is-mobile-shot" : ""}`} src={img} alt={`Screenshot of ${route} (${variant})`} />
         ) : (
           <div className="frame typed" data-testid="no-picture">
             <div className="typed-line">{route}</div>

@@ -652,31 +652,39 @@ fn lookup_api_key(names: &[&str]) -> Option<String> {
     None
 }
 
-/// Synthesize speech into a WAV file using OpenAI TTS when configured, else offline `espeak-ng` / `libespeak-ng`.
-pub(crate) fn synthesize_speech_wav(text: &str, voice: Option<&str>, out_wav: &Path) -> anyhow::Result<&'static str> {
-    if !cfg!(test)
-        && let Some(api_key) = lookup_api_key(&["OPENAI_API_KEY"])
-    {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
-        let resp = agent
-            .post("https://api.openai.com/v1/audio/speech")
-            .set("Authorization", &format!("Bearer {api_key}"))
-            .send_json(json!({
-                "model": "gpt-4o-mini-tts",
-                "voice": voice.unwrap_or("alloy"),
-                "input": text,
-                "response_format": "wav",
-            }));
-        if let Ok(r) = resp {
-            let mut buf = Vec::new();
-            use std::io::Read as _;
-            if r.into_reader().take(16 * 1024 * 1024).read_to_end(&mut buf).is_ok() && buf.len() > 44 {
-                std::fs::write(out_wav, &buf)?;
-                return Ok("openai-tts");
-            }
-        }
+pub(crate) fn has_cloud_voice_key() -> bool {
+    lookup_api_key(&["OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]).is_some()
+}
+
+fn voice_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build())
+}
+
+pub(crate) struct SynthesizedSpeech {
+    pub engine: &'static str,
+    pub cloud_fallback: bool,
+    pub synth_ms: f64,
+}
+
+/// Synthesize speech into a WAV file: local Kokoro-82M or `espeak-ng` / `libespeak-ng` first,
+/// falling back to OpenAI TTS only when local TTS is unavailable and `allow_cloud` is true.
+pub(crate) fn synthesize_speech_wav_with_meta(
+    text: &str,
+    voice: Option<&str>,
+    out_wav: &Path,
+    allow_cloud: bool,
+) -> anyhow::Result<SynthesizedSpeech> {
+    if let Some((wav_bytes, synth_ms)) = crate::voice::synthesize_kokoro_wav(text, voice) {
+        std::fs::write(out_wav, &wav_bytes)?;
+        return Ok(SynthesizedSpeech {
+            engine: "kokoro",
+            cloud_fallback: false,
+            synth_ms,
+        });
     }
 
+    let t0 = std::time::Instant::now();
     for cli in ["espeak-ng", "espeak"] {
         if let Ok(bin) = tm_harness::sandbox::resolve_binary(cli) {
             let status = std::process::Command::new(bin)
@@ -688,7 +696,11 @@ pub(crate) fn synthesize_speech_wav(text: &str, voice: Option<&str>, out_wav: &P
                 .stderr(Stdio::null())
                 .status()?;
             if status.success() && out_wav.exists() {
-                return Ok("espeak-cli");
+                return Ok(SynthesizedSpeech {
+                    engine: "espeak-cli",
+                    cloud_fallback: false,
+                    synth_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
             }
         }
     }
@@ -699,12 +711,12 @@ pub(crate) fn synthesize_speech_wav(text: &str, voice: Option<&str>, out_wav: &P
         "/usr/lib/libespeak-ng.so.1",
     ]
     .into_iter()
-    .find(|p| Path::new(p).exists())
-    .ok_or_else(|| anyhow::anyhow!("no offline TTS found (install espeak-ng or set OPENAI_API_KEY)"))?;
+    .find(|p| Path::new(p).exists());
 
-    let txt_tmp = out_wav.with_extension("txt");
-    std::fs::write(&txt_tmp, text)?;
-    let py_script = r#"
+    if let Some(lib_path) = lib_path {
+        let txt_tmp = out_wav.with_extension("txt");
+        std::fs::write(&txt_tmp, text)?;
+        let py_script = r#"
 import ctypes, os, wave
 txt = open(os.environ['TM_TTS_TXT'], 'rb').read()
 lib = ctypes.CDLL(os.environ['TM_ESPEAK_LIB'])
@@ -727,37 +739,115 @@ with wave.open(os.environ['TM_TTS_WAV'], 'wb') as wf:
     wf.setframerate(rate or 22050)
     wf.writeframes(samples)
 "#;
-    let status = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(py_script)
-        .env("TM_TTS_TXT", &txt_tmp)
-        .env("TM_TTS_WAV", out_wav)
-        .env("TM_ESPEAK_LIB", lib_path)
-        .env("TM_TTS_VOICE", voice.unwrap_or("en"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = std::fs::remove_file(&txt_tmp);
-    match status {
-        Ok(s) if s.success() && out_wav.exists() => Ok("libespeak-ng"),
-        _ => anyhow::bail!("failed synthesizing WAV with libespeak-ng"),
+        let status = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(py_script)
+            .env("TM_TTS_TXT", &txt_tmp)
+            .env("TM_TTS_WAV", out_wav)
+            .env("TM_ESPEAK_LIB", lib_path)
+            .env("TM_TTS_VOICE", voice.unwrap_or("en"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = std::fs::remove_file(&txt_tmp);
+        if let Ok(s) = status
+            && s.success()
+            && out_wav.exists()
+        {
+            return Ok(SynthesizedSpeech {
+                engine: "libespeak-ng",
+                cloud_fallback: false,
+                synth_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
     }
+
+    if allow_cloud
+        && !cfg!(test)
+        && let Some(api_key) = lookup_api_key(&["OPENAI_API_KEY"])
+    {
+        let resp = voice_http_agent()
+            .post("https://api.openai.com/v1/audio/speech")
+            .set("Authorization", &format!("Bearer {api_key}"))
+            .send_json(json!({
+                "model": "gpt-4o-mini-tts",
+                "voice": voice.unwrap_or("alloy"),
+                "input": text,
+                "response_format": "wav",
+            }));
+        if let Ok(r) = resp {
+            let mut buf = Vec::new();
+            use std::io::Read as _;
+            if r.into_reader().take(16 * 1024 * 1024).read_to_end(&mut buf).is_ok() && buf.len() > 44 {
+                std::fs::write(out_wav, &buf)?;
+                return Ok(SynthesizedSpeech {
+                    engine: "openai-tts",
+                    cloud_fallback: true,
+                    synth_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                });
+            }
+        }
+    }
+
+    anyhow::bail!("no local TTS available (install kokoro-onnx or espeak-ng, or enable cloud voice fallback)")
 }
 
-/// Transcribe raw audio bytes (`wav`, `webm`, `ogg`, `mp3`, `m4a`) via OpenAI Whisper
-/// or Gemini 2.5 Flash when API keys exist in the environment or OS Keychain vault.
-pub(crate) fn transcribe_audio_bytes(
+/// Synthesize speech into a WAV file using local TTS first, then cloud fallback if configured.
+pub(crate) fn synthesize_speech_wav(text: &str, voice: Option<&str>, out_wav: &Path) -> anyhow::Result<&'static str> {
+    Ok(synthesize_speech_wav_with_meta(text, voice, out_wav, true)?.engine)
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TranscribedAudio {
+    pub text: Option<String>,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub cloud_fallback: bool,
+    pub vad_ms: f64,
+    pub stt_ms: f64,
+}
+
+/// Transcribe raw audio bytes (`wav`, `webm`, `ogg`, `mp3`, `m4a`): local resident `faster-whisper`
+/// / `whisper.cpp` first, falling back to OpenAI Whisper or Gemini Flash only when local cannot run.
+pub(crate) fn transcribe_audio_bytes_with_meta(
     bytes: &[u8],
     mime: &str,
     filename: &str,
-) -> anyhow::Result<Option<String>> {
+    allow_cloud: bool,
+) -> anyhow::Result<TranscribedAudio> {
+    transcribe_audio_bytes_with_opts(bytes, mime, filename, allow_cloud, false)
+}
+
+pub(crate) fn transcribe_audio_bytes_with_opts(
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+    allow_cloud: bool,
+    pre_trimmed: bool,
+) -> anyhow::Result<TranscribedAudio> {
     if bytes.is_empty() {
-        return Ok(None);
+        return Ok(TranscribedAudio::default());
     }
+
     if !cfg!(test)
+        && let Some(local) = crate::voice::transcribe_local_with_opts(bytes, filename, pre_trimmed)
+    {
+        return Ok(TranscribedAudio {
+            text: Some(local.text),
+            engine: Some(local.engine),
+            model: local.model,
+            cloud_fallback: false,
+            vad_ms: local.vad_ms,
+            stt_ms: local.stt_ms,
+        });
+    }
+
+    if allow_cloud
+        && !cfg!(test)
         && let Some(api_key) = lookup_api_key(&["OPENAI_API_KEY"])
     {
+        let t0 = std::time::Instant::now();
         let boundary = format!(
             "tm-voice-{}",
             crate::secret::random_hex(6).unwrap_or_else(|_| "boundary".into())
@@ -779,8 +869,7 @@ pub(crate) fn transcribe_audio_bytes(
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
-        if let Ok(resp) = agent
+        if let Ok(resp) = voice_http_agent()
             .post("https://api.openai.com/v1/audio/transcriptions")
             .set("Authorization", &format!("Bearer {api_key}"))
             .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
@@ -788,21 +877,29 @@ pub(crate) fn transcribe_audio_bytes(
             && let Ok(val) = resp.into_json::<Value>()
             && let Some(txt) = val["text"].as_str().map(str::trim).filter(|s| !s.is_empty())
         {
-            return Ok(Some(txt.to_string()));
+            return Ok(TranscribedAudio {
+                text: Some(txt.to_string()),
+                engine: Some("openai-whisper".into()),
+                model: Some("whisper-1".into()),
+                cloud_fallback: true,
+                vad_ms: 0.0,
+                stt_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
         }
     }
 
-    if !cfg!(test)
+    if allow_cloud
+        && !cfg!(test)
         && let Some(api_key) = lookup_api_key(&["GEMINI_API_KEY", "GOOGLE_API_KEY"])
     {
         use base64::Engine as _;
+        let t0 = std::time::Instant::now();
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
         let safe_mime = if mime.trim().is_empty() { "audio/webm" } else { mime.trim() };
         let endpoint = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
         );
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(25)).build();
-        if let Ok(resp) = agent.post(&endpoint).send_json(json!({
+        if let Ok(resp) = voice_http_agent().post(&endpoint).send_json(json!({
             "contents": [{
                 "parts": [
                     { "text": "Transcribe only the spoken dialogue concisely. Return empty string if no speech." },
@@ -815,16 +912,27 @@ pub(crate) fn transcribe_audio_bytes(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            return Ok(Some(txt.to_string()));
+            return Ok(TranscribedAudio {
+                text: Some(txt.to_string()),
+                engine: Some("gemini-stt".into()),
+                model: Some("gemini-2.5-flash".into()),
+                cloud_fallback: true,
+                vad_ms: 0.0,
+                stt_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            });
         }
     }
 
-    if !cfg!(test) {
-        // No cloud key answered: use a local whisper.cpp / faster-whisper when one is installed.
-        return Ok(crate::voice::transcribe_local(bytes, filename));
-    }
+    Ok(TranscribedAudio::default())
+}
 
-    Ok(None)
+/// Transcribe raw audio bytes using local STT first, then cloud fallback if enabled.
+pub(crate) fn transcribe_audio_bytes(
+    bytes: &[u8],
+    mime: &str,
+    filename: &str,
+) -> anyhow::Result<Option<String>> {
+    Ok(transcribe_audio_bytes_with_meta(bytes, mime, filename, true)?.text)
 }
 
 async fn capture_and_transcribe_audio(secs: u64) -> anyhow::Result<Option<String>> {

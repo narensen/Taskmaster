@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tm_core::Event;
 
 use super::{App, Reply, fail, ok};
+use crate::secrets::SecretVault;
 
 /// `GET /metrics` — Prometheus text format observability endpoint (Item 3.8).
 pub(super) async fn prometheus_metrics(State(app): State<Arc<App>>) -> Response {
@@ -395,7 +396,21 @@ fn default_mcp_transport() -> String {
 }
 
 pub(super) async fn list_mcp(State(app): State<Arc<App>>) -> Reply {
-    ok(json!({ "servers": crate::mcp_user::list(&app.project()) }))
+    let servers = crate::mcp_user::list(&app.project());
+    let enriched: Vec<Value> = servers
+        .iter()
+        .map(|s| {
+            let mut val = serde_json::to_value(s).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "health".into(),
+                    json!(crate::mcp_user::connector_health_label(s, false)),
+                );
+            }
+            val
+        })
+        .collect();
+    ok(json!({ "servers": enriched }))
 }
 
 pub(super) async fn upsert_mcp(State(app): State<Arc<App>>, Json(body): Json<McpBody>) -> Reply {
@@ -491,19 +506,70 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
 /// `POST /api/mcp/{name}/probe` — probe a Streamable HTTP or stdio MCP server, returning tools + schema fingerprint.
 pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
     let srv = find_mcp_server(&app, &name)?;
+    let srv_clone = srv.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let vault = crate::mesh::default_vault();
-        crate::mcp_http::probe_server(&srv, &vault)
+        crate::mcp_http::probe_server(&srv_clone, &vault)
     })
     .await
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+
+    if outcome.rug_pull_changed {
+        crate::bot_cards::ToolClassStore::global()
+            .reset_server_on_schema_change(&name, &outcome.schema_hash);
+    }
+    let classes: Vec<_> = outcome
+        .tools
+        .iter()
+        .map(|t| {
+            let preset_cls = crate::mcp_registry::preset_tool_classification(&name, &t.name);
+            crate::bot_cards::ToolClassStore::global().resolve(
+                &name,
+                &t.name,
+                preset_cls,
+                Some(&outcome.schema_hash),
+            )
+        })
+        .collect();
+    let health = crate::mcp_user::connector_health_label(&srv, outcome.rug_pull_changed);
     ok(json!({
         "server": name,
+        "health": health,
         "tools": outcome.tools,
+        "classes": classes,
         "schema_hash": outcome.schema_hash,
         "rug_pull_changed": outcome.rug_pull_changed,
     }))
+}
+
+pub(super) async fn list_mcp_tool_classes(UrlPath(name): UrlPath<String>) -> Reply {
+    ok(json!({
+        "server": name,
+        "classes": crate::bot_cards::ToolClassStore::global().list_for_server(&name),
+    }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct SetToolClassBody {
+    tool: String,
+    class: String,
+    #[serde(default)]
+    schema_hash: Option<String>,
+}
+
+pub(super) async fn set_mcp_tool_class(
+    UrlPath(name): UrlPath<String>,
+    Json(body): Json<SetToolClassBody>,
+) -> Reply {
+    let tool = body.tool.trim();
+    if tool.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`tool` is required"));
+    }
+    let entry = crate::bot_cards::ToolClassStore::global()
+        .set_class(&name, tool, &body.class, "user", body.schema_hash)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    ok(json!({ "ok": true, "entry": entry }))
 }
 
 /// `POST /api/mcp/{name}/oauth/start` — begin OAuth 2.1 PKCE login (with RFC 7591 DCR/CIMD discovery).
@@ -681,7 +747,14 @@ fn require_computer_screen_allowed(app: &App) -> Result<(), super::ApiError> {
 #[serde(default)]
 pub(crate) struct ScreenPreviewBody {
     compact: bool,
+    full: bool,
     since_hash: Option<String>,
+}
+
+impl ScreenPreviewBody {
+    fn wants_full(&self) -> bool {
+        self.full && !self.compact
+    }
 }
 
 pub(crate) async fn computer_screen(
@@ -690,19 +763,19 @@ pub(crate) async fn computer_screen(
 ) -> Reply {
     require_computer_screen_allowed(&app)?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    if req.compact || req.since_hash.is_some() {
-        let since = req.since_hash;
-        let preview = tokio::task::spawn_blocking(move || crate::computer_use::capture_screen_preview(since.as_deref()))
+    if req.wants_full() {
+        let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
             .await
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-        return ok(json!(preview));
+        return ok(json!({ "mime": "image/png", "data": data, "info": info }));
     }
-    let (data, info) = tokio::task::spawn_blocking(crate::computer_use::capture_screen_now)
+    let since = req.since_hash;
+    let preview = tokio::task::spawn_blocking(move || crate::computer_use::capture_screen_preview(since.as_deref()))
         .await
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    ok(json!({ "mime": "image/png", "data": data, "info": info }))
+    ok(json!(preview))
 }
 
 pub(super) async fn computer_act(
@@ -723,12 +796,8 @@ pub(super) async fn computer_act(
             .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
     let mut payload = json!({ "ok": true, "result": result });
-    if let Some((data, info)) = screen {
-        payload["screen"] = json!({
-            "mime": "image/png",
-            "data": data,
-            "info": info,
-        });
+    if let Some(screen) = screen {
+        payload["screen"] = json!(screen);
     }
     ok(payload)
 }
@@ -902,6 +971,8 @@ pub(super) async fn computer_virtual_login(Json(body): Json<VirtualLoginBody>) -
 #[derive(Deserialize)]
 pub(crate) struct ResumeComputerSessionBody {
     note: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
 }
 
 pub(crate) async fn resume_computer_session(
@@ -927,7 +998,13 @@ pub(crate) async fn resume_computer_session(
         crate::secrets::register_secret(secret_val);
         forwarded_note = Some(format!("Secret `{}` saved securely in OS Keychain.", ho.reason));
     }
-    if !app.computer_team.resume_handoff(&id, forwarded_note) {
+    if let Some(current) = app.computer_team.get(&id)
+        && (current.status == "paused" || (current.status == "failed" && current.limit.is_some()))
+    {
+        if !app.computer_team.resume_paused(&id, body.harness, body.model, forwarded_note) {
+            return Err(fail(StatusCode::CONFLICT, "Could not resume paused computer session."));
+        }
+    } else if !app.computer_team.resume_handoff(&id, forwarded_note) {
         return Err(fail(StatusCode::CONFLICT, "This computer session is not waiting for human intervention."));
     }
     app.supabase.wake_sync();
@@ -946,6 +1023,56 @@ pub(crate) async fn cancel_computer_session(
         return Err(fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")));
     }
     ok(json!({ "ok": true }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AskComputerSessionBody {
+    question: String,
+    /// `false` answers from live state only, with no model call.
+    #[serde(default = "default_true")]
+    allow_model: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Ask a running job a question. Answered by the chat side from the job's live state; the
+/// worker is never interrupted.
+pub(crate) async fn ask_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<AskComputerSessionBody>,
+) -> Reply {
+    let aside = app
+        .computer_team
+        .ask(&id, &body.question, body.allow_model)
+        .await
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown computer session `{id}`")))?;
+    let session = app.computer_team.get(&id).map(|mut s| {
+        s.latest_screen = None;
+        s
+    });
+    ok(json!({ "aside": aside, "session": session }))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SteerComputerSessionBody {
+    text: String,
+}
+
+/// Steer a running job: the instruction reaches the worker with its next tool result.
+pub(crate) async fn steer_computer_session(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<SteerComputerSessionBody>,
+) -> Reply {
+    let outcome = app.computer_team.steer(&id, body.text);
+    if outcome == crate::computer_team::SteerOutcome::Rejected {
+        return Err(fail(StatusCode::CONFLICT, "This job isn't running, so there is nothing to steer."));
+    }
+    app.supabase.wake_sync();
+    ok(json!({ "outcome": outcome }))
 }
 
 #[derive(Deserialize)]
@@ -1753,17 +1880,35 @@ pub(super) async fn pr_sync(
         .or_else(|| flags.pr_url.clone())
         .or_else(|| meta.and_then(|m| m.branch));
 
-    let checks = if req.checks.is_empty() {
+    let (checks, comments) = if req.checks.is_empty() || req.comments.is_empty() {
         let project = app.project();
         let pr = default_pr.clone();
-        tokio::task::spawn_blocking(move || crate::pr_loop::fetch_gh_checks(&project, pr.as_deref()))
-            .await
-            .unwrap_or_default()
+        let need_checks = req.checks.is_empty();
+        let need_comments = req.comments.is_empty();
+        let (fetched_checks, fetched_comments) = tokio::task::spawn_blocking(move || {
+            let chk = if need_checks {
+                crate::pr_loop::fetch_gh_checks(&project, pr.as_deref())
+            } else {
+                Vec::new()
+            };
+            let cmts = if need_comments {
+                crate::pr_loop::fetch_gh_comments(&project, pr.as_deref())
+            } else {
+                Vec::new()
+            };
+            (chk, cmts)
+        })
+        .await
+        .unwrap_or_default();
+        (
+            if req.checks.is_empty() { fetched_checks } else { req.checks },
+            if req.comments.is_empty() { fetched_comments } else { req.comments },
+        )
     } else {
-        req.checks
+        (req.checks, req.comments)
     };
 
-    let queued = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &req.comments);
+    let queued = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &comments);
     for note in &queued {
         let _ = app.live().add_note(&id, &note.target, &note.text);
     }
@@ -1778,7 +1923,7 @@ pub(super) async fn pr_sync(
     let report = crate::pr_loop::PrSyncReport {
         checks,
         failing_checks,
-        comments_synced: req.comments.len(),
+        comments_synced: comments.len(),
         queued_notes: queued,
     };
     ok(json!({ "sync": report }))
@@ -2266,6 +2411,9 @@ pub(crate) async fn update_bot(
     UrlPath(id): UrlPath<String>,
     Json(mut body): Json<crate::bots::BotUpsert>,
 ) -> Reply {
+    if crate::bots::BotStore::global().get(&id).is_none() {
+        return Err(fail(StatusCode::NOT_FOUND, format!("bot `{id}` not found")));
+    }
     body.id = Some(id);
     let saved = crate::bots::BotStore::global()
         .upsert(body)
@@ -2334,13 +2482,361 @@ pub(crate) async fn delete_bot(State(app): State<Arc<App>>, UrlPath(id): UrlPath
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+pub(crate) struct ConverseBotBody {
+    prompt: String,
+    harness: Option<String>,
+    model: Option<String>,
+}
+
+/// `POST /api/bots/converse` — create a companion bot from natural speech/chat, either starting an
+/// immediate assignment or beginning 1-card-at-a-time conversational onboarding.
+pub(crate) async fn create_bot_converse(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ConverseBotBody>,
+) -> Reply {
+    let prompt = body.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`prompt` is required"));
+    }
+    let (mut bot, direct_task) = crate::bots::BotStore::global()
+        .create_from_conversation(&prompt)
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+
+    let mut card = None;
+    let mut session = None;
+    if let Some(task) = direct_task {
+        let harness = crate::computer_team::resolve_default_harness(&app.project(), body.harness.as_deref());
+        let model = crate::computer_team::resolve_default_model(body.model.as_deref());
+        let sess = app
+            .computer_team
+            .start_for_bot(
+                task,
+                harness,
+                model,
+                None,
+                Vec::new(),
+                app.project(),
+                app.live(),
+                app.records(),
+                0,
+                Some(bot.id.clone()),
+            )
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        session = Some(sess);
+    } else {
+        if let Some(updated) = crate::bots::BotStore::global().update_onboarding(&bot.id, "active", 1, None) {
+            bot = updated;
+        }
+        let c = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+            id: String::new(),
+            bot_id: bot.id.clone(),
+            session_id: None,
+            kind: "question".into(),
+            created_at: 0,
+            status: "open".into(),
+            prompt: bot.greeting.clone(),
+            options: if bot.starters.is_empty() {
+                vec!["Research & monitor".into(), "Draft replies".into(), "Something else".into()]
+            } else {
+                bot.starters.clone()
+            },
+            multi: true,
+            allow_custom: true,
+            allow_skip: true,
+            payload: json!({ "onboarding_step": 1 }),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        card = Some(c);
+    }
+    app.supabase.wake_sync();
+    ok(json!({ "ok": true, "bot": bot, "card": card, "session": session }))
+}
+
+pub(crate) async fn list_bot_cards(
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let status = query.get("status").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let cards = crate::bot_cards::BotCardsStore::global().list_for_bot(&id, status);
+    ok(json!({ "cards": cards }))
+}
+
+pub(crate) async fn answer_bot_card(
+    State(app): State<Arc<App>>,
+    UrlPath((bot_id, card_id)): UrlPath<(String, String)>,
+    Json(body): Json<crate::bot_cards::CardAnswerRequest>,
+) -> Reply {
+    let answered = crate::bot_cards::BotCardsStore::global()
+        .answer(&bot_id, &card_id, body.clone())
+        .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+
+    let mut next_card = None;
+    let mut created_routine = None;
+    let mut noted = None;
+
+    if answered.kind == "question" && answered.payload["onboarding_step"].as_u64().is_some() {
+        let step = answered.payload["onboarding_step"].as_u64().unwrap_or(1) as u32;
+        let combined = [
+            answered.answer.as_ref().and_then(|a| a["choice"].as_array()).map(|arr| {
+                arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+            }).unwrap_or_default(),
+            answered.answer.as_ref().and_then(|a| a["text"].as_str()).unwrap_or("").to_string(),
+        ]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" — ");
+        if !combined.is_empty()
+            && !body.skipped
+            && let Ok(mem) = crate::user_memory::UserMemoryStore::global().upsert(
+                None,
+                Some("preference"),
+                &format!("Bot preference ({bot_id}): {combined}"),
+                Some(false),
+                Some(3),
+                "onboarding",
+            )
+        {
+            noted = Some(json!({ "memory_id": mem.id, "text": format!("Noted: {}", mem.content) }));
+        }
+        if step == 1 && !body.skipped {
+            let _ = crate::bots::BotStore::global().update_onboarding(&bot_id, "active", 2, Some(&combined));
+            next_card = Some(crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                id: String::new(),
+                bot_id: bot_id.clone(),
+                session_id: None,
+                kind: "question".into(),
+                created_at: 0,
+                status: "open".into(),
+                prompt: "Which niche or topics should I focus on?".into(),
+                options: vec!["Tech & AI".into(), "Finance & markets".into(), "Startups".into()],
+                multi: true,
+                allow_custom: true,
+                allow_skip: true,
+                payload: json!({ "onboarding_step": 2 }),
+                answer: None,
+                answered_by: None,
+                answered_at: None,
+                audit_log: Vec::new(),
+            }));
+        } else {
+            let _ = crate::bots::BotStore::global().update_onboarding(
+                &bot_id,
+                if body.skipped { "skipped" } else { "done" },
+                step,
+                (!combined.is_empty()).then_some(combined.as_str()),
+            );
+        }
+    } else if answered.kind == "offer"
+        && answered.status == "answered"
+        && !answered
+            .answer
+            .as_ref()
+            .and_then(|a| a["choice"].as_array())
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("not now"))))
+    {
+        let p = &answered.payload;
+        let kind = p["kind"].as_str().unwrap_or("cron").to_string();
+        let name = p["name"].as_str().unwrap_or("Watch").to_string();
+        let custom_schedule = answered
+            .answer
+            .as_ref()
+            .and_then(|a| a["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let schedule = custom_schedule
+            .unwrap_or_else(|| p["schedule"].as_str().unwrap_or("*/30 * * * *"))
+            .to_string();
+        let prompt = p["prompt"].as_str().unwrap_or(&answered.prompt).to_string();
+        let sources: Vec<crate::watch_engine::WatchSourceSpec> = p["sources"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|u| crate::watch_engine::WatchSourceSpec {
+                        kind: "rss".into(),
+                        connector: None,
+                        tool: None,
+                        url: Some(u.to_string()),
+                        query: None,
+                        cursor: None,
+                        etag: None,
+                        last_modified: None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let digest_times: Vec<String> = p["digest_times"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let watch = if kind == "feed" || !sources.is_empty() {
+            Some(crate::watch_engine::WatchSpec {
+                routine_id: String::new(),
+                sources,
+                include: Vec::new(),
+                exclude: Vec::new(),
+                authors_allow: Vec::new(),
+                authors_block: Vec::new(),
+                max_age_hours: 24,
+                caps: crate::watch_engine::WatchCaps::default(),
+                thresholds: crate::watch_engine::WatchThresholds::default(),
+                digest_times,
+                quiet_hours: None,
+                output: "draft".into(),
+                retention_days: 14,
+                backoff: crate::watch_engine::WatchBackoff::default(),
+            })
+        } else {
+            None
+        };
+        let mut rt = crate::scheduler::ComputerRoutine {
+            id: String::new(),
+            name,
+            kind: if watch.is_some() { "feed".into() } else { kind },
+            schedule,
+            prompt,
+            bot_id: Some(bot_id.clone()),
+            created_by: "user".into(),
+            enabled: true,
+            notify: true,
+            watch,
+            ..Default::default()
+        };
+        let saved = crate::scheduler::upsert_routine(rt.clone())
+            .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        if let Some(mut w) = saved.watch.clone()
+            && w.routine_id.is_empty()
+        {
+            w.routine_id = saved.id.clone();
+            rt = saved.clone();
+            rt.watch = Some(w);
+            let _ = crate::scheduler::upsert_routine(rt);
+        }
+        created_routine = Some(saved);
+    }
+
+    app.supabase.wake_sync();
+    ok(json!({
+        "ok": true,
+        "card": answered,
+        "next_card": next_card,
+        "routine": created_routine,
+        "noted": noted,
+    }))
+}
+
+/// `POST /api/bots/{id}/cards/{card}/send` — execute an approved `draft` card safely via daemon MCP replay.
+pub(crate) async fn send_bot_draft_card(
+    State(app): State<Arc<App>>,
+    UrlPath((bot_id, card_id)): UrlPath<(String, String)>,
+    Json(body): Json<crate::bot_cards::DraftSendRequest>,
+) -> Reply {
+    let settings = crate::computer_team::load_computer_settings();
+    let card = crate::bot_cards::BotCardsStore::global()
+        .authorize_draft_send(&bot_id, &card_id, &body, settings.voice_send_enabled)
+        .map_err(|err| {
+            let msg = format!("{err:#}");
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("cannot be sent in status") || msg.contains("only `draft`") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            fail(code, msg)
+        })?;
+
+    let server_name = match card.payload["server"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::BAD_REQUEST, "draft card missing connector server"));
+        }
+    };
+    let tool_name = match card.payload["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::BAD_REQUEST, "draft card missing connector tool"));
+        }
+    };
+    let args = card.payload["arguments"].clone();
+    let srv = match find_mcp_server(&app, &server_name) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(e);
+        }
+    };
+    if !srv.enabled {
+        crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+        return Err(fail(StatusCode::BAD_REQUEST, format!("connector `{server_name}` is disabled")));
+    }
+
+    let call_res = match tokio::task::spawn_blocking(move || {
+        let vault = crate::mesh::default_vault();
+        crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args)
+    })
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::BAD_GATEWAY, format!("{e:#}")));
+        }
+        Err(e) => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+    };
+
+    let summary = call_res.to_string().chars().take(240).collect::<String>();
+    let updated = crate::bot_cards::BotCardsStore::global()
+        .complete_draft_send(&bot_id, &card_id, &body, &summary)
+        .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    app.supabase.wake_sync();
+    ok(json!({ "ok": true, "card": updated, "result": call_res }))
+}
+
+pub(crate) async fn list_bot_pages(UrlPath(id): UrlPath<String>) -> Reply {
+    ok(json!({ "pages": crate::bot_cards::BotPagesStore::global().list_for_bot(&id) }))
+}
+
+pub(crate) async fn get_bot_page(UrlPath((bot_id, page_id)): UrlPath<(String, String)>) -> Reply {
+    let page = crate::bot_cards::BotPagesStore::global()
+        .get_for_bot(&bot_id, &page_id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "page not found"))?;
+    ok(json!({ "page": page }))
+}
+
+pub(crate) async fn list_bot_tasks(UrlPath(id): UrlPath<String>) -> Reply {
+    ok(json!({ "tasks": crate::bot_cards::BotTasksStore::global().list_for_bot(&id) }))
+}
+
+pub(crate) async fn list_bot_watch_runs(
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Reply {
+    let rid = query.get("routine_id").map(|s| s.trim()).filter(|s| !s.is_empty());
+    let runs = crate::watch_engine::WatchEngineStore::global().list_runs(rid, Some(&id));
+    ok(json!({ "runs": runs }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct VoiceSpeakBody {
     text: String,
     voice: Option<String>,
     bot_id: Option<String>,
+    cloud_fallback: Option<bool>,
 }
 
-/// `POST /api/computer/voice/speak` — synthesize spoken audio WAV (OpenAI TTS or espeak-ng).
+/// `POST /api/computer/voice/speak` — synthesize spoken audio WAV (local Kokoro / espeak-ng first,
+/// falling back to cloud TTS only when local is unavailable and cloud fallback is permitted).
 pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Response {
     let text: String = body.text.trim().chars().take(2000).collect();
     if text.is_empty() {
@@ -2359,25 +2855,36 @@ pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Re
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .or(bot_voice);
+    let allow_cloud = body
+        .cloud_fallback
+        .unwrap_or_else(|| crate::computer_team::load_computer_settings().voice_cloud_fallback);
 
-    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, &'static str)> {
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<u8>, crate::meet::SynthesizedSpeech)> {
         let wav = std::env::temp_dir().join(format!(
             "tm-voice-{}.wav",
             crate::secret::random_hex(4).unwrap_or_else(|_| "tts".into())
         ));
-        let engine = crate::meet::synthesize_speech_wav(&text, voice.as_deref(), &wav)?;
+        let meta = crate::meet::synthesize_speech_wav_with_meta(&text, voice.as_deref(), &wav, allow_cloud)?;
         let bytes = std::fs::read(&wav)?;
         let _ = std::fs::remove_file(&wav);
-        Ok((bytes, engine))
+        Ok((bytes, meta))
     })
     .await;
 
     match res {
-        Ok(Ok((bytes, engine))) => (
+        Ok(Ok((bytes, meta))) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "audio/wav".to_string()),
-                (header::HeaderName::from_static("x-tm-tts-engine"), engine.to_string()),
+                (header::HeaderName::from_static("x-tm-tts-engine"), meta.engine.to_string()),
+                (
+                    header::HeaderName::from_static("x-tm-voice-fallback"),
+                    if meta.cloud_fallback { "cloud".to_string() } else { "local".to_string() },
+                ),
+                (
+                    header::HeaderName::from_static("x-tm-tts-ms"),
+                    format!("{:.1}", meta.synth_ms),
+                ),
             ],
             bytes,
         )
@@ -2390,13 +2897,21 @@ pub(crate) async fn computer_voice_speak(Json(body): Json<VoiceSpeakBody>) -> Re
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct VoiceTranscribeBody {
-    audio_base64: String,
-    mime: Option<String>,
-    filename: Option<String>,
+    pub(crate) audio_base64: String,
+    pub(crate) mime: Option<String>,
+    pub(crate) filename: Option<String>,
+    pub(crate) ground: Option<bool>,
+    pub(crate) cloud_fallback: Option<bool>,
+    pub(crate) pre_trimmed: Option<bool>,
 }
 
-/// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via OpenAI Whisper or Gemini Flash.
-pub(crate) async fn computer_voice_transcribe(Json(body): Json<VoiceTranscribeBody>) -> Reply {
+/// `POST /api/computer/voice/transcribe` — transcribe recorded mic audio via local resident speech worker
+/// (`faster-whisper` / `whisper.cpp`) first, falling back to cloud only when permitted, then grounding
+/// transcripts against repository file paths.
+pub(crate) async fn computer_voice_transcribe(
+    State(app): State<Arc<App>>,
+    Json(body): Json<VoiceTranscribeBody>,
+) -> Reply {
     use base64::Engine as _;
     let b64 = body.audio_base64.trim();
     if b64.is_empty() {
@@ -2411,18 +2926,51 @@ pub(crate) async fn computer_voice_transcribe(Json(body): Json<VoiceTranscribeBo
     }
     let mime = body.mime.unwrap_or_else(|| "audio/webm".into());
     let filename = body.filename.unwrap_or_else(|| "speech.webm".into());
+    let allow_cloud = body
+        .cloud_fallback
+        .unwrap_or_else(|| crate::computer_team::load_computer_settings().voice_cloud_fallback);
+    let should_ground = body.ground.unwrap_or(true);
+    let pre_trimmed = body.pre_trimmed.unwrap_or(false);
+    let project = app.project();
 
-    let text = tokio::task::spawn_blocking(move || {
-        crate::meet::transcribe_audio_bytes(&bytes, &mime, &filename)
+    let (meta, grounded) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let meta = crate::meet::transcribe_audio_bytes_with_opts(
+            &bytes,
+            &mime,
+            &filename,
+            allow_cloud,
+            pre_trimmed,
+        )?;
+        let raw = meta.text.clone().unwrap_or_default();
+        let grounded = if should_ground && !raw.trim().is_empty() {
+            crate::voice::ground_transcript_for_project(&raw, &project)
+        } else {
+            crate::voice::GroundedTranscript {
+                text: raw.clone(),
+                raw_text: raw,
+                matched_paths: Vec::new(),
+                grounding_ms: 0,
+            }
+        };
+        Ok((meta, grounded))
     })
     .await
     .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err}")))?
     .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
 
+    let has_text = !grounded.raw_text.trim().is_empty();
     ok(json!({
         "ok": true,
-        "text": text.clone().unwrap_or_default(),
-        "fallback": if text.is_some() { Value::Null } else { json!("browser") },
+        "text": grounded.text,
+        "raw_text": grounded.raw_text,
+        "matched_paths": grounded.matched_paths,
+        "grounding_ms": grounded.grounding_ms,
+        "engine": meta.engine,
+        "model": meta.model,
+        "vad_ms": meta.vad_ms,
+        "stt_ms": meta.stt_ms,
+        "cloud_fallback": meta.cloud_fallback,
+        "fallback": if has_text { Value::Null } else { json!("browser") },
     }))
 }
 
@@ -3089,12 +3637,28 @@ pub(super) async fn discover_hosts() -> Reply {
     ok(json!({ "hosts": hosts }))
 }
 
-/// `GET /api/voice/status` — which offline speech-to-text engine, model and TTS this machine has.
+/// `GET /api/voice/status` — local speech engines, loaded models, and latency summary.
 pub(super) async fn voice_status() -> Reply {
     let voice = tokio::task::spawn_blocking(crate::voice::status)
         .await
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ok(json!({ "voice": voice }))
+}
+
+/// `POST /api/voice/route` — shared spoken-turn router (ask / steer / cancel / barge-in / send guard).
+pub(super) async fn voice_route(Json(input): Json<crate::voice::SpokenTurnInput>) -> Reply {
+    ok(json!(crate::voice::classify_spoken_turn(&input)))
+}
+
+/// `POST /api/voice/latency` — record per-turn end-of-speech-to-first-audio latency metrics.
+pub(super) async fn record_voice_latency(Json(rec): Json<crate::voice::VoiceLatencyRecord>) -> Reply {
+    let summary = tokio::task::spawn_blocking(move || {
+        crate::voice::record_latency_turn(rec);
+        crate::voice::summarize_latency_file(&crate::voice::latency_log_path())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "ok": true, "latency": summary }))
 }
 
 /// `GET /api/ops/snapshot/windows` — list visible OS windows for targeted snapshot capture.
@@ -3197,3 +3761,328 @@ pub(super) async fn storage_cleanup(
     .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     ok(json!({ "cleanup": clean }))
 }
+
+/// `GET /api/history/external` — discover external Claude Code and Codex CLI sessions on this machine.
+pub(super) async fn list_external_sessions(Query(query): Query<HashMap<String, String>>) -> Reply {
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(40);
+    let sessions = tokio::task::spawn_blocking(move || crate::history_import::discover_external_sessions(limit))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "sessions": sessions }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct ImportHistoryBody {
+    source: String,
+    id: String,
+}
+
+/// `POST /api/history/import` — import a Claude Code or Codex CLI session into Taskmaster runs.
+pub(super) async fn import_external_session(
+    State(app): State<Arc<App>>,
+    Json(body): Json<ImportHistoryBody>,
+) -> Reply {
+    let source = body.source.trim().to_string();
+    let id = body.id.trim().to_string();
+    if id.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "`id` is required"));
+    }
+    let project = app.project();
+    let records = app.records();
+    let run_id = tokio::task::spawn_blocking(move || {
+        crate::history_import::import_session_by_path(&project, &records, &source, &id, None)
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "ok": true, "run_id": run_id }))
+}
+
+// ---------------------------------------------------------------------------
+// Durable Custom Workflows Engine + HMAC Webhook Triggers
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_workflows(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let workflows = crate::workflows::list_workflows(&project);
+    let logs = crate::workflows::list_workflow_logs(&project);
+    ok(json!({ "workflows": workflows, "logs": logs }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct UpsertWorkflowBody {
+    #[serde(flatten)]
+    workflow: crate::workflows::WorkflowDef,
+    webhook_secret: Option<String>,
+}
+
+pub(super) async fn upsert_workflow(
+    State(app): State<Arc<App>>,
+    Json(body): Json<UpsertWorkflowBody>,
+) -> Reply {
+    let wf = crate::workflows::upsert_workflow(
+        &app.project(),
+        body.workflow,
+        body.webhook_secret.as_deref(),
+    )
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "workflow": wf, "workflows": crate::workflows::list_workflows(&app.project()) }))
+}
+
+pub(super) async fn delete_workflow(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let deleted = crate::workflows::delete_workflow(&app.project(), &id)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !deleted {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow `{id}`")));
+    }
+    ok(json!({ "ok": true, "deleted": id }))
+}
+
+async fn run_workflow_steps(
+    app: &Arc<App>,
+    mut wf: crate::workflows::WorkflowDef,
+    trigger: &str,
+    payload: &Value,
+) -> Result<crate::workflows::WorkflowExecutionLog, super::ApiError> {
+    let project = app.project();
+    let started_at = crate::time::rfc3339_now();
+    let mut step_outputs = Vec::new();
+    let mut overall_ok = true;
+
+    for step in &wf.steps {
+        if !crate::workflows::condition_matches(step.condition.as_deref(), overall_ok, payload) {
+            step_outputs.push(json!({ "step": step.id, "skipped": true }));
+            continue;
+        }
+        let step_res = match step.kind.as_str() {
+            "shell" => crate::workflows::run_shell_step(&project, &step.command_or_prompt).await,
+            "notify" => {
+                crate::notify::push_inbox("workflow", &wf.name, &step.command_or_prompt, None);
+                json!({ "ok": true, "notified": true })
+            }
+            _ => {
+                let sched = crate::scheduler::ScheduledRun {
+                    name: wf.name.clone(),
+                    prompt: step.command_or_prompt.clone(),
+                    auto_approve: step.auto_approve,
+                    ..Default::default()
+                };
+                match app.launch_scheduled_run(sched).await {
+                    Ok(run_id) => json!({ "ok": true, "run_id": run_id }),
+                    Err(e) => json!({ "ok": false, "error": e.1 }),
+                }
+            }
+        };
+        let step_ok = step_res["ok"].as_bool().unwrap_or(false);
+        if !step_ok {
+            overall_ok = false;
+        }
+        step_outputs.push(json!({
+            "step": step.id,
+            "name": step.name,
+            "kind": step.kind,
+            "result": step_res,
+        }));
+    }
+
+    let finished_at = crate::time::rfc3339_now();
+    wf.run_count = wf.run_count.saturating_add(1);
+    wf.last_run_at = Some(finished_at.clone());
+    wf.last_status = Some(if overall_ok { "ok".into() } else { "failed".into() });
+    let _ = crate::workflows::upsert_workflow(&project, wf.clone(), None);
+
+    let log = crate::workflows::WorkflowExecutionLog {
+        id: format!("wfr-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())),
+        workflow_id: wf.id,
+        trigger: trigger.to_string(),
+        ok: overall_ok,
+        started_at,
+        finished_at,
+        step_outputs,
+    };
+    let _ = crate::workflows::record_workflow_log(&project, log.clone());
+    Ok(log)
+}
+
+pub(super) async fn trigger_workflow(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<Value>>,
+) -> Reply {
+    let list = crate::workflows::list_workflows(&app.project());
+    let Some(wf) = list.into_iter().find(|w| w.id == id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow `{id}`")));
+    };
+    let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let log = run_workflow_steps(&app, wf, "manual", &payload).await?;
+    ok(json!({ "execution": log }))
+}
+
+/// Public `POST /api/workflows/{id}/webhook` — HMAC-SHA256 verified trigger.
+pub(super) async fn webhook_workflow(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    headers: axum::http::HeaderMap,
+    raw: axum::body::Bytes,
+) -> Reply {
+    let list = crate::workflows::list_workflows(&app.project());
+    let Some(wf) = list.into_iter().find(|w| w.id == id && w.enabled) else {
+        return Err(fail(StatusCode::NOT_FOUND, "workflow not found or disabled"));
+    };
+    let sig_hdr = headers
+        .get("x-hub-signature-256")
+        .or_else(|| headers.get("x-taskmaster-signature"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let secret = crate::web_access::default_vault()
+        .get("taskmaster-wf-webhook", &wf.id)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if secret.is_empty() || !crate::workflows::verify_webhook_hmac(&secret, &raw, sig_hdr) {
+        return Err(fail(StatusCode::UNAUTHORIZED, "invalid or missing HMAC webhook signature"));
+    }
+    let payload: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+    let log = run_workflow_steps(&app, wf, "webhook", &payload).await?;
+    ok(json!({ "execution": log }))
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Credential Proxy
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_cred_rules(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "rules": crate::cred_proxy::list_rules(&app.project()) }))
+}
+
+pub(super) async fn upsert_cred_rule(
+    State(app): State<Arc<App>>,
+    Json(body): Json<crate::cred_proxy::CredRule>,
+) -> Reply {
+    let rule = crate::cred_proxy::upsert_rule(&app.project(), body)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "rule": rule, "rules": crate::cred_proxy::list_rules(&app.project()) }))
+}
+
+pub(super) async fn delete_cred_rule(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let ok_del = crate::cred_proxy::delete_rule(&app.project(), &id)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !ok_del {
+        return Err(fail(StatusCode::NOT_FOUND, "unknown credential rule"));
+    }
+    ok(json!({ "ok": true, "deleted": id }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(super) struct CredProxyRequestBody {
+    url: String,
+    method: Option<String>,
+    body: Option<Value>,
+}
+
+pub(super) async fn cred_proxy_request(
+    State(app): State<Arc<App>>,
+    Json(req): Json<CredProxyRequestBody>,
+) -> Reply {
+    let project = app.project();
+    let method = req.method.unwrap_or_else(|| "GET".into());
+    let res = tokio::task::spawn_blocking(move || {
+        crate::cred_proxy::execute_proxied_request(&project, &req.url, &method, req.body.as_ref())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(res)
+}
+
+// ---------------------------------------------------------------------------
+// Custom Model Pricing & Alias Overrides
+// ---------------------------------------------------------------------------
+
+pub(super) async fn list_pricing(State(app): State<Arc<App>>) -> Reply {
+    ok(json!({ "rules": crate::pricing::load_rules_for(&app.project()) }))
+}
+
+pub(super) async fn upsert_pricing(
+    State(app): State<Arc<App>>,
+    Json(rule): Json<crate::pricing::ModelPricingRule>,
+) -> Reply {
+    let path = crate::pricing::project_pricing_path(&app.project());
+    let rules = crate::pricing::upsert_rule_at(&path, rule)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "rules": rules }))
+}
+
+pub(super) async fn delete_pricing(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let path = crate::pricing::project_pricing_path(&app.project());
+    let rules = crate::pricing::delete_rule_at(&path, &id)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!({ "rules": rules }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_preview_defaults_compact_unless_explicit_full() {
+        let empty: ScreenPreviewBody = serde_json::from_str("{}").unwrap();
+        assert!(!empty.wants_full());
+
+        let legacy_host: ScreenPreviewBody = serde_json::from_str(r#"{"compact":false}"#).unwrap();
+        assert!(!legacy_host.wants_full());
+
+        let polling: ScreenPreviewBody = serde_json::from_str(r#"{"since_hash":"abc123"}"#).unwrap();
+        assert!(!polling.wants_full());
+
+        let conflict: ScreenPreviewBody = serde_json::from_str(r#"{"full":true,"compact":true}"#).unwrap();
+        assert!(!conflict.wants_full());
+
+        let explicit_full: ScreenPreviewBody = serde_json::from_str(r#"{"full":true}"#).unwrap();
+        assert!(explicit_full.wants_full());
+    }
+
+    #[test]
+    fn screen_preview_payload_preserves_mime_hash_and_unchanged() {
+        let preview = crate::computer_use::ScreenPreview {
+            mime: "image/jpeg".into(),
+            data: Some("Zm9v".into()),
+            info: "ok".into(),
+            hash: "deadbeef".into(),
+            unchanged: false,
+        };
+        let v = json!(preview);
+        assert_eq!(v["mime"], "image/jpeg");
+        assert_eq!(v["data"], "Zm9v");
+        assert_eq!(v["hash"], "deadbeef");
+        assert_eq!(v["unchanged"], false);
+
+        let unchanged = crate::computer_use::ScreenPreview {
+            mime: "image/jpeg".into(),
+            data: None,
+            info: "ok".into(),
+            hash: "deadbeef".into(),
+            unchanged: true,
+        };
+        let u = json!(unchanged);
+        assert_eq!(u["mime"], "image/jpeg");
+        assert!(u.get("data").is_none());
+        assert_eq!(u["unchanged"], true);
+    }
+}
+

@@ -67,6 +67,36 @@ pub struct Settings {
     pub prices_file: String,
     /// True RSI: ask before filing a redacted GitHub issue on errors.
     pub rsi: RsiSettings,
+    /// Quota / rate-limit auto-retry & optional provider fallback settings.
+    pub quota: QuotaSettings,
+}
+
+/// Bounded auto-retry, Retry-After respect, and optional fallback provider when a quota/429 hits.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct QuotaSettings {
+    /// Automatically pause with backoff and retry transient quota/429 limits when wait <= `max_wait_secs`.
+    pub auto_retry: bool,
+    /// Maximum automatic retry attempts per stalled call/unit before pausing for manual resume/switch.
+    pub max_retries: u32,
+    /// Maximum single backoff wait in seconds to auto-sleep before pausing to checkpoint instead.
+    pub max_wait_secs: u64,
+    /// Optional fallback provider harness id (e.g. `"openrouter"` or `"codex"`) when primary hits quota.
+    pub fallback_harness: String,
+    /// Optional fallback model id used alongside `fallback_harness`.
+    pub fallback_model: String,
+}
+
+impl Default for QuotaSettings {
+    fn default() -> Self {
+        Self {
+            auto_retry: true,
+            max_retries: 3,
+            max_wait_secs: 90,
+            fallback_harness: String::new(),
+            fallback_model: String::new(),
+        }
+    }
 }
 
 /// True RSI: ask the user before filing a redacted GitHub issue when Taskmaster or an
@@ -250,6 +280,10 @@ pub struct AgentSettings {
     pub timeout_secs: u64,
     /// Optional per-run USD spend cap. 0 means no limit.
     pub budget_usd: f64,
+    /// Pause with a continue/switch/stop card when spend reaches this multiple of the plan
+    /// estimate (default 2.0; <= 0 disables).
+    #[serde(default = "default_estimate_budget_multiplier")]
+    pub estimate_budget_multiplier: f64,
     /// Seconds a warm builder session may sit idle before being released (O7). 0 disables idle release.
     pub warm_idle_secs: u64,
     /// Route worker thinking effort from unit difficulty (`easy` -> `-low`, `normal` -> `-medium`,
@@ -258,11 +292,16 @@ pub struct AgentSettings {
     pub effort_routing: bool,
 }
 
+fn default_estimate_budget_multiplier() -> f64 {
+    2.0
+}
+
 impl Default for AgentSettings {
     fn default() -> Self {
         AgentSettings {
             timeout_secs: DEFAULT_AGENT_SECS,
             budget_usd: 0.0,
+            estimate_budget_multiplier: default_estimate_budget_multiplier(),
             warm_idle_secs: DEFAULT_WARM_IDLE_SECS,
             effort_routing: true,
         }
@@ -624,7 +663,7 @@ mod tests {
         .unwrap();
         let settings = Settings::load(&dir).unwrap();
         let records = settings.records(&dir).unwrap();
-        records.save_meta("r", &crate::store::Meta { parallel: 1, branch: None, base: None, template: None, focused: false }).unwrap();
+        records.save_meta("r", &crate::store::Meta { parallel: 1, branch: None, base: None, template: None, focused: false, computer_use: None }).unwrap();
         assert!(dir.join(".taskmaster/taskmaster.db").is_file());
         assert!(!dir.join(".taskmaster/runs").exists());
         let (auth, _) = settings.auth(records).unwrap();

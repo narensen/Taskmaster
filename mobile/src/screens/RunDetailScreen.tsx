@@ -317,6 +317,11 @@ export function RunDetailScreen({
                     {(e.agent?.role || e.agent?.id || "agent").toUpperCase()} · {e.kind}
                     {e.tool ? ` · ${e.tool}` : ""}
                   </Text>
+                  {(e.kind === "html_render" || e.kind === "document" || e.tool === "render_ui_preview") ? (
+                    <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600", marginTop: 2 }}>
+                      [Interactive Preview / Document Artifact]
+                    </Text>
+                  ) : null}
                   <Text style={[styles.entryText, { color: theme.ink }]} numberOfLines={10}>
                     {e.text || e.command || e.output || e.reason || ""}
                   </Text>

@@ -641,6 +641,21 @@ export function ReviewLens({
             </button>
           </span>
         ))}
+        {(runLinks?.runs ?? []).map((lr) => (
+          <span key={lr.run_id} className="chip small">
+            <a href={`/runs/${encodeURIComponent(lr.run_id)}`} className="mono">
+              {lr.relation}: {lr.run_id}
+            </a>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Unlink run ${lr.run_id}`}
+              onClick={() => void api.unlinkRunRun(id, lr.run_id).then(setRunLinks).catch(() => null)}
+            >
+              <X size={11} />
+            </button>
+          </span>
+        ))}
         <form
           className="row"
           style={{ gap: 6, marginLeft: "auto" }}
@@ -648,13 +663,18 @@ export function ReviewLens({
             e.preventDefault();
             const raw = linkInput.trim();
             if (!raw) return;
+            const isRun = /^run-[A-Za-z0-9_-]+$/.test(raw);
             const isPr = /\/pull\/|\/merge_requests\/|\/pull-requests\/|\/pulls\//i.test(raw);
-            const p = isPr ? api.linkRunPr(id, { url: raw }) : api.linkRunIssue(id, raw);
+            const p = isRun
+              ? api.linkRunRun(id, { target_run: raw })
+              : isPr
+                ? api.linkRunPr(id, { url: raw })
+                : api.linkRunIssue(id, raw);
             void p
               .then((res) => {
                 setRunLinks(res);
                 setLinkInput("");
-                toast(isPr ? "Linked pull request" : "Linked issue");
+                toast(isRun ? "Linked run" : isPr ? "Linked pull request" : "Linked issue");
               })
               .catch((err) => toast("Link failed", err instanceof Error ? err.message : String(err)));
           }}
@@ -662,8 +682,8 @@ export function ReviewLens({
           <input
             value={linkInput}
             onChange={(e) => setLinkInput(e.target.value)}
-            placeholder="Link issue URL/key or PR URL…"
-            style={{ width: 220 }}
+            placeholder="Link issue URL/key, PR URL, or run-id…"
+            style={{ width: 240 }}
           />
           <button type="submit" className="ghost small">Link</button>
         </form>

@@ -1,5 +1,29 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import * as moduleApi from "node:module";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Resolve extensionless TypeScript imports (like `../store/machineLogic`) when running `.ts` sources directly under Node ESM.
+if (typeof moduleApi.registerHooks === "function") {
+  moduleApi.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (
+        (specifier.startsWith("./") || specifier.startsWith("../")) &&
+        !/\.[a-z0-9]+$/i.test(specifier) &&
+        context.parentURL?.startsWith("file://")
+      ) {
+        const candidate = resolve(dirname(fileURLToPath(context.parentURL)), `${specifier}.ts`);
+        if (existsSync(candidate)) {
+          return nextResolve(`${specifier}.ts`, context);
+        }
+      }
+      return nextResolve(specifier, context);
+    },
+  });
+}
+
 import { parseUnifiedDiff, classifyFlowLayer, detectRiskTag } from "../src/components/diffParser.ts";
 import { parseDesignMessage, formatDesignSteeringNote } from "../src/components/PreviewDesignBridge.ts";
 import {
@@ -9,6 +33,12 @@ import {
   detectLidCloseFailover,
 } from "../src/store/machineLogic.ts";
 import { buildRepoSymbolIndex, groundVoiceTranscript } from "../src/voice/symbolGrounding.ts";
+import { classifySpokenTurn, formatVoiceStateLine, splitSpeechSentences as mobileSplitSpeechSentences } from "../src/voice/voiceRouting.ts";
+import {
+  classifySpokenTurn as webClassifySpokenTurn,
+  splitSpeechSentences,
+} from "../../web/src/voiceRouting.ts";
+const { TaskmasterClient } = await import("../src/transport/client.ts");
 
 test("parsePairingUri parses taskmaster:// deep links, Tailscale URLs, and Oracle VM JSON", () => {
   const ts = parsePairingUri("http://100.88.12.5:8737/pair#code=ABCD-1234");
@@ -189,4 +219,247 @@ test("PreviewDesignBridge parses selection payload and formats grounded note", (
   assert.match(note, /140x44/);
   assert.match(note, /Increase tap target height to 48px/);
   assert.equal(parseDesignMessage('{"type":"other"}'), null);
+});
+
+test("shared spoken-turn router keeps parity across web and mobile", () => {
+  const cases = [
+    { text: "stop", is_speaking: true, job_status: "running" },
+    { text: "how's it going?", job_status: "running" },
+    { text: "also skip crypto accounts", job_status: "running" },
+    { text: "stop", job_status: "running" },
+    { text: "yes", pending_cancel_confirm: true, job_status: "running" },
+    { text: "here is my otp code", job_status: "needs_human", secret_handoff: true },
+    { text: "send it now", has_open_draft: true, voice_send_enabled: false, via_push_to_talk: true, ms_since_readback: 2000 },
+    { text: "send it now", has_open_draft: true, voice_send_enabled: true, via_push_to_talk: true, ms_since_readback: 2000 },
+  ];
+  for (const c of cases) {
+    assert.deepEqual(classifySpokenTurn(c), webClassifySpokenTurn(c));
+  }
+  assert.equal(classifySpokenTurn(cases[0]).action, "barge_in_only");
+  assert.equal(classifySpokenTurn(cases[1]).progress_only, true);
+  assert.equal(classifySpokenTurn(cases[2]).action, "steer");
+  assert.equal(classifySpokenTurn(cases[3]).spoken_prompt, "Stop the job, yes?");
+  assert.equal(classifySpokenTurn(cases[4]).action, "cancel_confirmed");
+  assert.equal(classifySpokenTurn(cases[5]).action, "block_secret");
+  assert.equal(classifySpokenTurn(cases[6]).action, "tap_required_to_send");
+  assert.equal(classifySpokenTurn(cases[7]).action, "send_draft_now");
+
+  assert.equal(formatVoiceStateLine("listening", false), "Voice: listening");
+  assert.equal(formatVoiceStateLine("speaking", true), "Voice: speaking · cloud fallback");
+  assert.deepEqual(
+    splitSpeechSentences("First short clause is ready. Second sentence follows cleanly!"),
+    ["First short clause is ready.", "Second sentence follows cleanly!"]
+  );
+  assert.deepEqual(
+    mobileSplitSpeechSentences("First short clause is ready. Second sentence follows cleanly!"),
+    splitSpeechSentences("First short clause is ready. Second sentence follows cleanly!")
+  );
+});
+
+test("TaskmasterClient supports direct bot job routes and Supabase relay catch-up", async () => {
+  const directCalls = [];
+  const directClient = new TaskmasterClient(
+    {
+      id: "m1",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://192.168.1.50:8737",
+      token: "tok-1",
+      tier: "direct",
+      online: true,
+    },
+    async (url, init) => {
+      directCalls.push({ url: String(url), method: init?.method, body: init?.body });
+      if (String(url).endsWith("/ask")) {
+        return new Response(
+          JSON.stringify({ aside: { ts: 1, question: "status?", answer: "Working (5s).", source: "digest" } }),
+          { status: 200 }
+        );
+      }
+      if (String(url).endsWith("/steer")) {
+        return new Response(JSON.stringify({ outcome: "queued" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+  );
+
+  const askRes = await directClient.askComputerSession("cs-1", "status?");
+  assert.equal(askRes.aside.answer, "Working (5s).");
+  const steerRes = await directClient.steerComputerSession("cs-1", "focus on docs");
+  assert.equal(steerRes.outcome, "queued");
+  assert.match(directCalls[0].url, /\/api\/computer\/sessions\/cs-1\/ask$/);
+  assert.match(directCalls[1].url, /\/api\/computer\/sessions\/cs-1\/steer$/);
+
+  const relayUrls = [];
+  const relayClient = new TaskmasterClient(
+    {
+      id: "m2",
+      name: "Laptop",
+      role: "laptop",
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "anon-key",
+      supabaseMachineId: "mach-1",
+      supabasePhoneToken: "jwt-1",
+      tier: "relay",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      relayUrls.push({ url: s, method: init?.method, body: init?.body });
+      if (s.includes("/rest/v1/tm_bot_messages")) {
+        return new Response(
+          JSON.stringify([{ message_key: "cs-1:reply", seq: 6, bot_id: "taskmaster-pa", session_id: "cs-1", role: "assistant", text: "Done." }]),
+          { status: 200 }
+        );
+      }
+      if (init?.method === "POST" && s.includes("/rest/v1/tm_commands")) {
+        return new Response(JSON.stringify([{ id: "cmd-99" }]), { status: 201 });
+      }
+      if (s.includes("/rest/v1/tm_commands?id=eq.cmd-99")) {
+        return new Response(
+          JSON.stringify([{ status: "done", result_json: { ok: true, wav_base64: "UklGRg==", cloud_fallback: true } }]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+  );
+
+  const catchup = await relayClient.listBotMessages("taskmaster-pa", 5);
+  assert.equal(catchup.length, 1);
+  assert.equal(catchup[0].text, "Done.");
+  assert.match(relayUrls[0].url, /seq=gt\.5/);
+
+  const tts = await relayClient.synthesizeSpeech("Hello phone");
+  assert.equal(tts.wavBase64, "UklGRg==");
+  assert.equal(tts.cloudFallback, true);
+  assert.match(String(relayUrls[1].body), /voice\.speak/);
+});
+
+test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, and relay catch-up", async () => {
+  const directUrls = [];
+  const client = new TaskmasterClient(
+    {
+      id: "m-cards",
+      name: "Laptop",
+      role: "laptop",
+      directUrl: "http://192.168.1.50:8737",
+      token: "tok-1",
+      tier: "direct",
+      online: true,
+    },
+    async (url, init) => {
+      const s = String(url);
+      directUrls.push({ url: s, method: init?.method });
+      if (s.endsWith("/api/bots/converse")) {
+        return new Response(
+          JSON.stringify({ ok: true, bot: { id: "b-watch", name: "AI Watch" }, card: { id: "c1", kind: "question", status: "open", prompt: "Frequency?", options: ["Morning"], multi: false, allow_custom: true, allow_skip: true, payload: {} } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/cards/c1/send")) {
+        return new Response(
+          JSON.stringify({ ok: true, card: { id: "c1", status: "sent" }, result: { sent: true } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/cards/c1/answer")) {
+        return new Response(
+          JSON.stringify({ ok: true, card: { id: "c1", status: "answered" } }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/cards")) {
+        return new Response(
+          JSON.stringify({ cards: [{ id: "c1", bot_id: "b-watch", kind: "draft", status: "open", prompt: "Post reply", options: ["Send", "Edit", "Discard"], multi: false, allow_custom: true, allow_skip: true, payload: {} }] }),
+          { status: 200 }
+        );
+      }
+      if (s.endsWith("/pages")) {
+        return new Response(
+          JSON.stringify({ pages: [{ id: "pg1", bot_id: "b-watch", title: "Brief", summary: "3 items", markdown: "Details", citations: ["https://example.com"], created_at: 1 }] }),
+          { status: 200 }
+        );
+      }
+      if (s.endsWith("/tasks")) {
+        return new Response(
+          JSON.stringify({ tasks: [{ id: "tk1", bot_id: "b-watch", title: "Check AI", status: "done", session_id: "s1", body: "Summary body", result_ref: "pg1", created_at: 1, updated_at: 2 }] }),
+          { status: 200 }
+        );
+      }
+      if (s.includes("/approvals/ap-1/approve")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (s.endsWith("/runs/r1/flags")) {
+        return new Response(JSON.stringify({ ok: true, lastBody: JSON.parse(String(init?.body || "{}")) }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }
+  );
+
+  const conv = await client.converseBot("Watch AI news");
+  assert.equal(conv.bot.id, "b-watch");
+  const cards = await client.listBotCards("b-watch", "open");
+  assert.equal(cards.length, 1);
+  const ans = await client.answerBotCard("b-watch", "c1", { choice: ["Morning"], via: "tap" });
+  assert.equal(ans.card.status, "answered");
+  const sent = await client.sendBotDraftCard("b-watch", "c1", { via: "tap" });
+  assert.equal(sent.card.status, "sent");
+  const pages = await client.listBotPages("b-watch");
+  assert.equal(pages[0].markdown, "Details");
+  assert.deepEqual(pages[0].citations, ["https://example.com"]);
+  const tasks = await client.listBotTasks("b-watch");
+  assert.equal(tasks[0].status, "done");
+  assert.equal(tasks[0].body, "Summary body");
+  assert.equal(tasks[0].result_ref, "pg1");
+  await client.decideApproval("ap-1", "allow");
+  assert.ok(directUrls.some((u) => u.url.endsWith("/api/approvals/ap-1/approve")));
+  await client.snoozeRun("r1", 2);
+  await client.snoozeRun("r1", null);
+  assert.match(directUrls[0].url, /\/api\/bots\/converse$/);
+
+  const relayClient = new TaskmasterClient(
+    {
+      id: "m-relay-cards",
+      name: "Laptop",
+      role: "laptop",
+      supabaseUrl: "https://demo.supabase.co",
+      supabaseAnonKey: "anon-key",
+      supabaseMachineId: "mach-1",
+      supabasePhoneToken: "jwt-1",
+      tier: "relay",
+      online: true,
+    },
+    async (url) => {
+      if (String(url).includes("tm_cloud_state") && String(url).includes("namespace=eq.bots")) {
+        return new Response(
+          JSON.stringify([{
+            state_json: {
+              cards: [
+                { id: "rc1", bot_id: "taskmaster-pa", kind: "draft", status: "open", prompt: "Email Sam", options: ["Send"], multi: false, allow_custom: false, allow_skip: true, payload: {} },
+                { id: "rc2", bot_id: "other", kind: "draft", status: "open", prompt: "Ignore", options: [], multi: false, allow_custom: false, allow_skip: false, payload: {} }
+              ],
+              pages: [
+                { id: "rp1", bot_id: "taskmaster-pa", title: "Relay Brief", summary: "Hi", markdown: "Relay md", citations: [], created_at: 1 }
+              ],
+              tasks: [
+                { id: "rt1", bot_id: "taskmaster-pa", title: "Relay task", status: "working", session_id: "s1", body: "step 1", created_at: 1, updated_at: 1 }
+              ]
+            }
+          }]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+  );
+  const relayCards = await relayClient.listBotCards("taskmaster-pa", "open");
+  assert.equal(relayCards.length, 1);
+  assert.equal(relayCards[0].id, "rc1");
+  const relayPages = await relayClient.listBotPages("taskmaster-pa");
+  assert.equal(relayPages.length, 1);
+  assert.equal(relayPages[0].markdown, "Relay md");
+  const relayTasks = await relayClient.listBotTasks("taskmaster-pa");
+  assert.equal(relayTasks.length, 1);
+  assert.equal(relayTasks[0].body, "step 1");
 });

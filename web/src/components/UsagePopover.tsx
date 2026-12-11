@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import {
   api,
+  type ModelPricingRuleView,
   type ProviderUsageEntry,
   type ProviderUsageSnapshot,
   type ProviderUsageWindow,
@@ -225,8 +226,14 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
   const [data, setData] = useState<ProviderUsageSnapshot | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [timeframe, setTimeframe] = useState<Timeframe>("7d");
+  const [pricingRules, setPricingRules] = useState<ModelPricingRuleView[]>([]);
   const autoAdjustedRef = useRef(false);
   const autoProbedRef = useRef(false);
+
+  useEffect(() => {
+    if (!signedIn) return;
+    void api.pricingRules().then(setPricingRules).catch(() => {});
+  }, [signedIn]);
 
   const adjustTimeframeIfNeeded = useCallback((res: ProviderUsageSnapshot) => {
     if (!autoAdjustedRef.current && res.activity?.windows) {
@@ -427,7 +434,14 @@ export const UsageMeter = memo(function UsageMeter({ signedIn }: { signedIn: boo
         ) : (
           providers.map(({ id, quota, activity }) => {
             const label = providerName(id, id);
-            const topModel = compactModel(activity?.top_model);
+            const topModelRaw = compactModel(activity?.top_model);
+            const aliasRule = topModelRaw
+              ? pricingRules.find((r) => {
+                  const pat = r.model_pattern.replace(/\*/g, "");
+                  return pat && (activity?.top_model?.includes(pat) || topModelRaw.includes(pat));
+                })
+              : undefined;
+            const topModel = aliasRule?.alias || topModelRaw;
             const lastUsed = formatRelativeAgo(activity?.last_used_at);
             const hasBars = Boolean(quota?.window_5h || quota?.window_7d);
             const balanceText = formatRemainingBalance(quota);

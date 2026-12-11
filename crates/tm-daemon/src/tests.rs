@@ -57,6 +57,12 @@ enum Mode {
     Refused,
     /// The plan sketches two phases: `a` now, `b` once `a`'s interfaces are locked.
     Phased,
+    /// First fast-path worker calls `escalate_to_planner` via MCP; second run plans normally.
+    EscalateOnce,
+    /// Page `a` hits a short 429 (`retry_after_secs: 1`), pauses, and auto-retries cleanly.
+    QuotaRetryOnce,
+    /// Page `b` writes partial scratch work then hits a long 429 beyond `max_wait_secs` -> paused checkpoint + worktree preserved.
+    QuotaPauseLong,
 }
 
 struct World {
@@ -138,10 +144,51 @@ impl Harness for Fake {
             anyhow::bail!("the planner was never stopped");
         }
         self.0.shells.lock().unwrap().push((task.read_only, task.shell.clone()));
+        if matches!(self.0.mode, Mode::Broke) {
+            // Normal Broke flow handles below in World::respond.
+        }
+        if matches!(self.0.mode, Mode::QuotaPauseLong)
+            && (task.brief.contains("Build page `b`") || task.brief.contains("Build unit `b`"))
+        {
+            std::fs::write(task.cwd.join("partial-b.txt"), "kept across pause\n")?;
+        }
         if matches!(self.0.mode, Mode::Refused) && task.brief.contains("Build page `") {
             let input = serde_json::json!({ "command": "poetry lock" });
             let _ = events.send(HarnessEvent::ToolCall { id: "sh1".into(), name: "Bash".into(), input }).await;
             let _ = events.send(HarnessEvent::PermissionDecided { tool: "Bash".into(), allowed: false }).await;
+        }
+        if matches!(self.0.mode, Mode::EscalateOnce)
+            && (task.brief.contains("Build page `unit`")
+                || task.brief.contains("Build unit `unit`")
+                || task.brief.contains("Build page `edit`")
+                || task.brief.contains("Build unit `edit`"))
+            && self.0.a.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some(dict) = task.dictionary.clone()
+        {
+            tokio::task::spawn_blocking(move || {
+                let resp: serde_json::Value = ureq::post(&dict.url)
+                    .set("Authorization", &format!("Bearer {}", dict.bearer_token))
+                    .set("Content-Type", "application/json")
+                    .send_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "mcp_dictionary_escalate_to_planner",
+                            "arguments": {
+                                "reason": "needs separate frontend and backend modules",
+                                "summary": "discovered distinct api and ui subsystems",
+                                "suggested_units": ["api", "ui"],
+                                "files_touched": ["app.py"]
+                            }
+                        }
+                    }))
+                    .expect("MCP escalate_to_planner POST failed")
+                    .into_json()
+                    .expect("invalid MCP JSON");
+                assert!(resp["result"]["content"].is_array(), "escalate MCP failed: {resp}");
+            })
+            .await?;
         }
         let script = self.0.respond(&task).await?;
         // Thoughts and tool calls go to the transcript, never into the answer.
@@ -256,6 +303,24 @@ impl World {
         if let Some(id) = brief.split("Build page `").nth(1).or_else(|| brief.split("Build unit `").nth(1)).and_then(|rest| rest.split('`').next()) {
             if matches!(self.mode, Mode::Broke) && id == "a" && self.a.fetch_add(1, Ordering::SeqCst) == 0 {
                 bail!(r#"`session/prompt` failed: {{"code":-32603,"message":"API error (status 402 Payment Required): Grok Build usage balance exhausted"}}"#);
+            }
+            if matches!(self.mode, Mode::QuotaRetryOnce) && id == "a" && self.a.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(tm_harness::QuotaError {
+                    is_rate_limit: true,
+                    reset: Some("in 1s".into()),
+                    retry_after_secs: Some(1),
+                    raw: "HTTP 429 Too Many Requests".into(),
+                }
+                .into());
+            }
+            if matches!(self.mode, Mode::QuotaPauseLong) && id == "b" && self.b.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(tm_harness::QuotaError {
+                    is_rate_limit: true,
+                    reset: Some("in 200s".into()),
+                    retry_after_secs: Some(200),
+                    raw: "HTTP 429 Too Many Requests".into(),
+                }
+                .into());
             }
             if matches!(self.mode, Mode::Stall) && id == "a" && self.a.load(Ordering::SeqCst) == 0 {
                 assert!(task.stall.is_some(), "a worker runs with a stall limit");
@@ -705,6 +770,200 @@ async fn a_failing_contract_test_goes_to_the_unit_it_imports_not_to_the_master()
     assert!(builds[1].contains("TS2305") && builds[1].contains("Never edit the test"), "{}", builds[1]);
     assert!(!briefs.iter().any(|b| b.contains("Shared files this run wrote fail")), "the master was not asked to rewrite the test");
     assert_eq!(read(&tmp.0.join("tests/contract/a.test.ts")), test_source);
+}
+
+/// A builder that relocates `.git` into scratch and commits there on its first turn, then
+/// passes checks on repair without crashing `sync_worktree` or `git worktree add`.
+struct RelocatedThenRepair {
+    inner: Fake,
+    proj: PathBuf,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl Harness for RelocatedThenRepair {
+    fn id(&self) -> &'static str {
+        "fake"
+    }
+
+    async fn run_kept(
+        &self,
+        task: WorkerTask,
+        gate: Arc<dyn PermissionGate>,
+        events: mpsc::Sender<HarnessEvent>,
+    ) -> (anyhow::Result<RunSummary>, Option<Box<dyn tm_harness::Session>>) {
+        if !task.brief.contains("Build page `a`") {
+            return (self.inner.run(task, gate, events).await, None);
+        }
+        let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+        let file = task.cwd.join("app/a/page.ts");
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if n == 0 {
+            let _ = std::fs::write(&file, "export const count = 0;\n");
+            // Relocate `.git` to a private scratch copy and commit there (trust-trial failure mode).
+            let dot_git = std::fs::read_to_string(task.cwd.join(".git")).unwrap();
+            let own = PathBuf::from(dot_git.lines().next().unwrap().strip_prefix("gitdir:").unwrap().trim());
+            let scratch = self.proj.join(".scratch-git");
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir_all(&scratch).unwrap();
+            assert!(std::process::Command::new("cp").arg("-a").arg(self.proj.join(".git")).arg(scratch.join("git-common")).status().unwrap().success());
+            assert!(std::process::Command::new("cp").arg("-a").arg(&own).arg(scratch.join("git-wt")).status().unwrap().success());
+            std::fs::write(scratch.join("git-wt/commondir"), "../git-common\n").unwrap();
+            std::fs::write(task.cwd.join(".git"), format!("gitdir: {}\n", scratch.join("git-wt").display())).unwrap();
+            git(&task.cwd, &["add", "app/a/page.ts"]);
+            git(&task.cwd, &["commit", "-q", "-m", "relocated worker commit"]);
+        } else {
+            let _ = std::fs::write(&file, "export const total = (n: number[]) => n.length;\n");
+        }
+        let res = Ok(RunSummary {
+            ok: true,
+            usage: Usage { input: 100, output: 20, cache_read: 0, cache_write: 0 },
+            cost_usd: Some(0.01),
+            denied: 0,
+            freed: None,
+            requests: None,
+        });
+        struct KeptRepair(PathBuf);
+        #[async_trait]
+        impl tm_harness::Session for KeptRepair {
+            async fn follow_up(&mut self, _text: String, _events: mpsc::Sender<HarnessEvent>, _timeout: Duration) -> anyhow::Result<RunSummary> {
+                std::fs::create_dir_all(self.0.join("app/a"))?;
+                std::fs::write(self.0.join("app/a/page.ts"), "export const total = (n: number[]) => n.length;\n")?;
+                Ok(RunSummary { ok: true, usage: Usage { input: 20, output: 10, cache_read: 0, cache_write: 0 }, cost_usd: Some(0.002), denied: 0, freed: None, requests: None })
+            }
+            async fn close(self: Box<Self>) -> tm_harness::Freed {
+                tm_harness::Freed::default()
+            }
+        }
+        (res, Some(Box::new(KeptRepair(task.cwd))))
+    }
+
+    async fn run(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+        self.run_kept(task, gate, events).await.0
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relocated_git_worker_recovers_and_repairs_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = seeded("reloc-repair");
+    std::fs::write(tmp.0.join("tsconfig.json"), "{}\n").unwrap();
+    std::fs::write(tmp.0.join(".gitignore"), "node_modules/\n.scratch-git/\n").unwrap();
+    git(&tmp.0, &["add", "-A"]);
+    git(&tmp.0, &["commit", "-q", "-m", "typescript"]);
+    let bin = tmp.0.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tsc = bin.join("tsc");
+    std::fs::write(
+        &tsc,
+        "#!/bin/sh\ngrep -q 'export const total' app/a/page.ts 2>/dev/null || echo \"tests/contract/a.test.ts(1,10): error TS2305: Module '../../app/a/page' has no exported member 'total'.\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let test_source = "import { total } from \"../../app/a/page\";\nexport const checks = total([1, 2]) === 2;\n";
+    let mut plan = plan(&[("a", &[])]);
+    plan.contracts.push(ContractFile { path: "tests/contract/a.test.ts".into(), content: test_source.into(), phase: 0 });
+    let world = World::new(Mode::Write);
+    let harness: Arc<dyn Harness> = Arc::new(RelocatedThenRepair {
+        inner: Fake(world.clone()),
+        proj: tmp.0.clone(),
+        attempts: AtomicUsize::new(0),
+    });
+    let harnesses = Harnesses { worker: harness.clone(), mid: harness.clone(), master: harness.clone(), reviewer: harness.clone(), verifier: harness };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), drive(config(&tmp.0, plan, true, 1), harnesses))
+        .await
+        .expect("the run finished")
+        .unwrap();
+    assert_eq!(outcome, Outcome::Finished { ok: true });
+    assert!(read(&tmp.0.join("app/a/page.ts")).contains("export const total"));
+    let agents = read(&run_directory(&tmp.0, "current").join("agents.jsonl"));
+    assert!(agents.contains("\"kind\":\"git_relocated\""), "{agents}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_relocated_git_discarded_attempt_reports_evidence_and_recovery_hint() {
+    struct RelocateOutsideOnce {
+        inner: Fake,
+        proj: PathBuf,
+        attempts: AtomicUsize,
+    }
+    #[async_trait]
+    impl Harness for RelocateOutsideOnce {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        async fn run(&self, task: WorkerTask, gate: Arc<dyn PermissionGate>, events: mpsc::Sender<HarnessEvent>) -> anyhow::Result<RunSummary> {
+            if !task.brief.contains("Build page `a`") {
+                return self.inner.run(task, gate, events).await;
+            }
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Write outside `app/a/**` and commit into a relocated `.git` so the attempt
+                // is discarded as having no owned changes, testing Fix 5's evidence + recovery hint.
+                let stray = task.cwd.join("other/stray.txt");
+                std::fs::create_dir_all(stray.parent().unwrap())?;
+                std::fs::write(&stray, "stray\n")?;
+                let dot_git = std::fs::read_to_string(task.cwd.join(".git")).unwrap();
+                let own = PathBuf::from(dot_git.lines().next().unwrap().strip_prefix("gitdir:").unwrap().trim());
+                let scratch = self.proj.join(".scratch-discarded");
+                let _ = std::fs::remove_dir_all(&scratch);
+                std::fs::create_dir_all(&scratch).unwrap();
+                assert!(std::process::Command::new("cp").arg("-a").arg(self.proj.join(".git")).arg(scratch.join("git-common")).status().unwrap().success());
+                assert!(std::process::Command::new("cp").arg("-a").arg(&own).arg(scratch.join("git-wt")).status().unwrap().success());
+                std::fs::write(scratch.join("git-wt/commondir"), "../git-common\n").unwrap();
+                std::fs::write(task.cwd.join(".git"), format!("gitdir: {}\n", scratch.join("git-wt").display())).unwrap();
+                git(&task.cwd, &["add", "other/stray.txt"]);
+                git(&task.cwd, &["commit", "-q", "-m", "relocated stray commit"]);
+            } else {
+                let file = task.cwd.join("app/a/page.ts");
+                std::fs::create_dir_all(file.parent().unwrap())?;
+                std::fs::write(file, "export const a = 1;\n")?;
+            }
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage { input: 50, output: 10, cache_read: 0, cache_write: 0 },
+                cost_usd: Some(0.01),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    let tmp = seeded("reloc-recovery");
+    std::fs::write(tmp.0.join(".gitignore"), ".scratch-discarded/\n").unwrap();
+    git(&tmp.0, &["add", "-A"]);
+    git(&tmp.0, &["commit", "-q", "-m", "ignore scratch"]);
+    let harness: Arc<dyn Harness> = Arc::new(RelocateOutsideOnce {
+        inner: Fake(World::new(Mode::Write)),
+        proj: tmp.0.clone(),
+        attempts: AtomicUsize::new(0),
+    });
+    let harnesses = Harnesses { worker: harness.clone(), mid: harness.clone(), master: harness.clone(), reviewer: harness.clone(), verifier: harness };
+    let outcome = tokio::time::timeout(Duration::from_secs(30), drive(config(&tmp.0, plan(&[("a", &[])]), true, 1), harnesses))
+        .await
+        .expect("the run finished")
+        .unwrap();
+    assert_eq!(outcome, Outcome::Finished { ok: true });
+
+    let run_dir = run_directory(&tmp.0, "current");
+    let events = read(&run_dir.join("events.jsonl"));
+    assert!(events.contains("0 files differ from base"), "{events}");
+    assert!(events.contains("in git dir"), "{events}");
+    assert!(events.contains("Worker relocated `.git` to"), "{events}");
+
+    let agents = read(&run_dir.join("agents.jsonl"));
+    assert!(agents.contains("\"kind\":\"recovery_hint\""), "{agents}");
+    assert!(agents.contains("git --git-dir="), "{agents}");
+    assert!(agents.contains("attempts/a.jsonl"), "{agents}");
+
+    let attempts = read(&run_dir.join("attempts/a.jsonl"));
+    assert!(attempts.contains("\"outcome\":\"discarded\""), "{attempts}");
+    assert!(attempts.contains("other/stray.txt"), "{attempts}");
 }
 
 /// The project's test script fails the first time it runs and passes after that.
@@ -1655,6 +1914,68 @@ async fn an_empty_balance_is_a_typed_limit_and_the_run_resumes() {
     assert_eq!(outcome, Outcome::Finished { ok: true });
     assert!(read(&tmp.0.join("app/a/page.ts")).contains("\"a\""));
     assert!(again.calls.lock().unwrap().iter().all(|c| !c.contains("Plan this")), "it was not planned again");
+}
+
+#[tokio::test]
+async fn quota_429_auto_retries_then_pauses_preserving_state_json_and_worktree() {
+    // 1. Short Retry-After (1s <= max_wait_secs): pauses, backs off, and auto-retries to completion.
+    let tmp_retry = seeded("quota-retry");
+    let world_retry = World::new(Mode::QuotaRetryOnce);
+    let mut cfg_retry = config(&tmp_retry.0, plan(&[("a", &["greet"])]), true, 1);
+    cfg_retry.quota.auto_retry = true;
+    cfg_retry.quota.max_wait_secs = 10;
+    let ok = run(cfg_retry, &world_retry).await.unwrap();
+    assert_eq!(ok, Outcome::Finished { ok: true });
+    assert_eq!(world_retry.calls.lock().unwrap().len(), 2, "page a should retry once after 429");
+
+    // 2. Fallback provider: when configured, switches immediately without failing.
+    let tmp_fb = seeded("quota-fallback");
+    struct AltOk(Arc<World>);
+    #[async_trait::async_trait]
+    impl Harness for AltOk {
+        fn id(&self) -> &'static str {
+            "openrouter"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            Fake(self.0.clone()).run(task, gate, events).await
+        }
+    }
+    let world_fb = World::new(Mode::Broke);
+    let mut cfg_fb = config(&tmp_fb.0, plan(&[("a", &["greet"])]), true, 1);
+    cfg_fb.quota.fallback_harness = "openrouter".into();
+    cfg_fb.best_of_n_alt = Some(Arc::new(AltOk(world_fb.clone())));
+    let outcome_fb = run(cfg_fb, &world_fb).await.unwrap();
+    assert_eq!(outcome_fb, Outcome::Finished { ok: true });
+
+    // 3. Long Retry-After (> max_wait_secs): pauses cleanly to state.json, preserves worktree, skips passed `a` on resume.
+    let tmp_pause = seeded("quota-pause");
+    let world_pause = World::new(Mode::QuotaPauseLong);
+    let p = plan(&[("a", &["greet"]), ("b", &["greet"])]);
+    let mut cfg_pause = config(&tmp_pause.0, p.clone(), true, 1);
+    cfg_pause.quota.max_wait_secs = 30;
+    let err = run(cfg_pause, &world_pause).await.unwrap_err();
+    assert!(err.downcast_ref::<crate::reply::ReportedLimit>().is_some());
+
+    let records = crate::store::Records::new(Arc::new(crate::store::FileStore::new(tmp_pause.0.join(".taskmaster"))));
+    let state = records.run_state("current").unwrap().expect("expected state.json checkpoint");
+    assert_eq!(state.status, "paused_quota");
+    assert_eq!(state.units["a"].status, "passed");
+    assert_eq!(state.units["b"].status, "paused_quota");
+    let wt_b = PathBuf::from(state.units["b"].worktree.as_ref().expect("worktree preserved"));
+    assert!(wt_b.is_dir(), "stalled worktree must be preserved: {}", wt_b.display());
+    assert!(wt_b.join("partial-b.txt").is_file(), "partial work inside stalled worktree must stay intact");
+
+    // Resume: skips already-passed `a`, builds `b` cleanly.
+    let world_resumed = World::new(Mode::Write);
+    let outcome_resumed = run(config(&tmp_pause.0, p, true, 1), &world_resumed).await.unwrap();
+    assert_eq!(outcome_resumed, Outcome::Finished { ok: true });
+    assert_eq!(world_resumed.a.load(Ordering::SeqCst), 0, "finished unit `a` must be skipped on resume");
+    assert_eq!(world_resumed.b.load(Ordering::SeqCst), 1, "paused unit `b` should run on resume");
 }
 
 #[tokio::test]
@@ -4692,6 +5013,100 @@ mod http {
     }
 
     #[tokio::test]
+    async fn project_server_lifecycle_starts_proxies_and_stops() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let tmp = seeded("project-server-api");
+        std::fs::create_dir_all(tmp.0.join("dist")).unwrap();
+        std::fs::write(tmp.0.join("dist/index.html"), "<html><body><h1>Workspace Dev Server</h1></body></html>").unwrap();
+        let world = World::new(Mode::Write);
+        let (_server, mut client, code) = server(&tmp, &world).await;
+        let token = client.post("/api/pair", json!({ "code": code })).await.1["token"].as_str().unwrap().to_string();
+        client.token = Some(token.clone());
+
+        let (st_get, init) = client.get("/api/server").await;
+        assert_eq!(st_get, 200);
+        assert_eq!(init["state"], "none");
+
+        let (st_start, started) = client.post("/api/server/start", json!({})).await;
+        assert_eq!(st_start, 202, "{started}");
+        until("project server running", || async { client.get("/api/server").await.1["state"] == "running" }).await;
+
+        let (_, info) = client.get("/api/server").await;
+        let port = info["port"].as_u64().unwrap() as u16;
+        assert!(fetch(port, "/").await.is_some());
+
+        let mut stream = tokio::net::TcpStream::connect(&client.addr).await.unwrap();
+        let req = format!("GET /api/server/proxy/?token={token} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", client.addr);
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200") && raw.contains("Workspace Dev Server"), "unexpected proxy response:\n{raw}");
+
+        let (st_stop, stopped) = client.post("/api/server/stop", json!({})).await;
+        assert_eq!(st_stop, 200, "{stopped}");
+        assert_eq!(stopped["state"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn ship_targets_preview_capture_metadata_and_live_osv_parser_work() {
+        let tmp = seeded("api-ship-and-visual-capture");
+        std::fs::write(
+            tmp.0.join("package.json"),
+            r#"{"name":"tm-demo-pkg","version":"1.0.0","private":false}"#,
+        )
+        .unwrap();
+        let (_server, mut client, code) = server(&tmp, &World::new(Mode::Write)).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        // 1. Ship inspect lists npm target & git status; publish refuses dirty tree by default
+        let (st_ship, ship) = client.get("/api/ship").await;
+        assert_eq!(st_ship, 200, "{ship}");
+        assert!(
+            ship["targets"].as_array().unwrap().iter().any(|t| t["id"] == "npm" && t["name"] == "tm-demo-pkg"),
+            "{ship}"
+        );
+        let (st_pub, pub_err) = client.post("/api/ship/publish", json!({ "target": "npm" })).await;
+        assert_eq!(st_pub, 409, "{pub_err}");
+        assert!(pub_err["error"].as_str().unwrap().contains("uncommitted"), "{pub_err}");
+
+        // 2. Preview capture preserves Design Mode 2.0 instruction note & region rect
+        let planned = serde_json::to_value(plan(&[("ui", &[])])).unwrap();
+        let (st_run, _) = client.post("/api/runs", json!({ "id": "vis1", "plan": planned, "yes": true })).await;
+        assert_eq!(st_run, 202);
+        let _ = client.settled("vis1", "done").await;
+        let (st_cap, cap) = client
+            .post(
+                "/api/runs/vis1/preview/capture",
+                json!({
+                    "selector": ".hero-card [region 240x120]",
+                    "outer_html": "<div class=\"hero-card\">Hi</div>",
+                    "styles": { "width": "240px", "height": "120px" },
+                    "path": "/",
+                    "note": "Tighten card padding on desktop",
+                    "region": { "x": 10, "y": 20, "width": 240, "height": 120 }
+                }),
+            )
+            .await;
+        assert_eq!(st_cap, 200, "{cap}");
+        assert_eq!(cap["note"], "Tighten card padding on desktop");
+        assert_eq!(cap["region"]["width"], 240);
+
+        // 3. Live OSV response parser parses structured vulnerability records
+        let osv_sample = json!({
+            "vulns": [{
+                "id": "GHSA-test-1234",
+                "summary": "Prototype pollution in test fixture",
+                "database_specific": { "severity": "CRITICAL" }
+            }]
+        });
+        let parsed = crate::supply_chain::parse_osv_response_advisories(&osv_sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "GHSA-test-1234");
+        assert_eq!(parsed[0].severity, "critical");
+    }
+
+    #[tokio::test]
     async fn two_mode_cancel_escalates_and_resumes_a_cancelled_run_keeping_passed_pages() {
         let tmp = seeded("api-two-mode-cancel");
         // Worker blocks on a barrier nobody else reaches, proving Force interrupts it immediately.
@@ -5413,6 +5828,53 @@ async fn direct_fast_path_skips_master_planning_for_scoped_edits_and_keeps_appro
 }
 
 #[tokio::test]
+async fn greenfield_fast_path_skips_planner_and_escalates_on_demand() {
+    // 1. Greenfield single-unit task skips Master Planning with 0 planner calls.
+    let tmp = repo("greenfield-fast");
+    let world = World::new(Mode::Write);
+    let outcome = run(prompt_config(&tmp.0, "Write a tiny CLI script to reverse strings", true), &world)
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Finished { ok: true });
+    assert!(planner_calls(&world).is_empty(), "greenfield fast-path must skip Master Planning");
+    let calls = world.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "expected 1 direct worker call, got: {calls:?}");
+    assert!(calls[0].contains("Build unit `unit`"), "{}", calls[0]);
+
+    // 2. Multi-unit greenfield prompt stays on Master Planning (including ui_fixture style).
+    let tmp_multi = repo("greenfield-multi");
+    let world_multi = World::new(Mode::Write);
+    let mut cfg_multi = prompt_config(
+        &tmp_multi.0,
+        "Plan this small product quickly. A bookshop with home, books, and cart.",
+        true,
+    );
+    cfg_multi.run_id = "multi".into();
+    let _ = run(cfg_multi, &world_multi).await.unwrap();
+    assert!(!planner_calls(&world_multi).is_empty(), "multi-unit greenfield prompt must still plan");
+
+    // 3. `escalate_to_planner` re-enters Master Planning with the worker's handover notes.
+    let tmp_esc = repo("greenfield-escalate");
+    let world_esc = World::new(Mode::EscalateOnce);
+    let outcome_esc = run(prompt_config(&tmp_esc.0, "Write a tiny CLI script to reverse strings", true), &world_esc)
+        .await
+        .unwrap();
+    assert_eq!(outcome_esc, Outcome::Finished { ok: true });
+    let planners = planner_calls(&world_esc);
+    assert_eq!(planners.len(), 1, "escalate_to_planner should run Master Planning once: {planners:?}");
+    assert!(
+        planners[0].contains("escalate_to_planner")
+            && planners[0].contains("discovered distinct api and ui subsystems")
+            && planners[0].contains("Suggested units: api, ui"),
+        "planner brief missing escalation handover: {}",
+        planners[0]
+    );
+    let records = crate::store::Records::new(Arc::new(crate::store::FileStore::new(tmp_esc.0.join(".taskmaster"))));
+    let events = records.events("current").unwrap();
+    assert!(events.iter().any(|e| matches!(e, Event::EscalateToPlanner)), "expected Event::EscalateToPlanner in log");
+}
+
+#[tokio::test]
 async fn agent_mode_builds_with_one_agent_and_code_mode_always_plans() {
     let tmp = repo("agent-mode");
     std::fs::create_dir_all(tmp.0.join("src")).unwrap();
@@ -5484,6 +5946,177 @@ async fn max_cost_usd_stops_the_run_cleanly_once_budget_is_reached() {
     assert!(calls.iter().any(|c| c.contains("Build page `a`")), "{calls:?}");
     assert!(!calls.iter().any(|c| c.contains("Build page `b`")), "budget cap must prevent building page b: {calls:?}");
     assert!(git_out(&tmp.0, &["show", "taskmaster/current:app/a/page.ts"]).contains("\"a\""));
+}
+
+#[tokio::test]
+async fn estimate_budget_guard_pauses_at_2x_not_1_5x_and_warns_when_continued() {
+    let tmp = seeded("estimate-guard");
+    // Ensure a sequential 3-unit plan so after `a` finishes we can observe 1.5x (continues) vs
+    // >= 2x (pauses before `c`), then continuing with `continue_over_budget = true` finishes.
+    struct MeteredHarness {
+        usage_per_call: u64,
+        cost_per_call: f64,
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Harness for MeteredHarness {
+        fn id(&self) -> &'static str {
+            "metered"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn tm_harness::PermissionGate>,
+            events: tokio::sync::mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.lock().unwrap().push(task.brief.clone());
+            for id in ["a", "b", "c"] {
+                if task.brief.contains(&format!("Build page `{id}`")) {
+                    let f = task.cwd.join(format!("app/{id}/page.ts"));
+                    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                    std::fs::write(&f, format!("export const {id} = 1;\n")).unwrap();
+                }
+            }
+            let _ = events.send(HarnessEvent::Text { text: "ok".into() }).await;
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage { input: self.usage_per_call, output: 0, cache_read: 0, cache_write: 0 },
+                cost_usd: Some(self.cost_per_call),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    // 3 units -> `forecast` estimates 90_000 fresh tokens total.
+    // Spend 135_000 tokens (1.5x of 90_000) in unpriced mode (estimate.usd = 0) across `a` (`67_500`)
+    // and `b` (`67_500`? Wait: check 1.5x after `a` -> `135_000` is 1.5x before `b` spawns if `a` = 135_000!).
+    let p = plan(&[("a", &[]), ("b", &["a"]), ("c", &["b"])]);
+    let h = Arc::new(MeteredHarness {
+        usage_per_call: 135_000, // after `a`: 135_000 (1.5x -> < 2.0x = 180_000); after `b`: 270_000 (>= 2.0x!)
+        cost_per_call: 0.0,
+        calls: Mutex::new(Vec::new()),
+    });
+    let harnesses = Harnesses {
+        worker: h.clone(),
+        mid: h.clone(),
+        master: h.clone(),
+        reviewer: h.clone(),
+        verifier: h.clone(),
+    };
+    let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::in_project(&tmp.0));
+    let live = Arc::new(crate::live::Live::new(store.clone()));
+    let records = Records::new(store);
+
+    let mut cfg = config(&tmp.0, p.clone(), true, 1);
+    cfg.checks = false;
+    cfg.runtime_checks = false;
+    cfg.code_mode = false;
+    cfg.worker_shell = false;
+    cfg.browser = false;
+    cfg.live = Some(live.clone());
+
+    let out = crate::drive(cfg.clone(), harnesses.clone()).await.unwrap();
+    assert_eq!(out, Outcome::Finished { ok: false });
+    {
+        let seen = h.calls.lock().unwrap();
+        assert!(seen.iter().any(|b| b.contains("Build page `a`")), "{seen:?}");
+        assert!(seen.iter().any(|b| b.contains("Build page `b`")), "1.5x estimate must NOT stop page b: {seen:?}");
+        assert!(!seen.iter().any(|b| b.contains("Build page `c`")), "2x estimate guard must pause before page c: {seen:?}");
+    }
+    let st = records.status("current").unwrap().unwrap();
+    assert_eq!(st["state"], "paused_budget");
+    assert_eq!(st["budget_guard"]["active"], true);
+
+    // Resuming with `continue_over_budget = true` finishes page `c` and logs `budget_warning`.
+    let mut resume_cfg = config(&tmp.0, p, true, 1);
+    resume_cfg.plan = None;
+    resume_cfg.resume_cancelled = true;
+    resume_cfg.continue_over_budget = true;
+    resume_cfg.checks = false;
+    resume_cfg.runtime_checks = false;
+    resume_cfg.code_mode = false;
+    resume_cfg.worker_shell = false;
+    resume_cfg.browser = false;
+    resume_cfg.live = Some(live.clone());
+
+    let resumed = crate::drive(resume_cfg, harnesses).await.unwrap();
+    assert_eq!(resumed, Outcome::Finished { ok: true });
+    live.flush("current");
+    let (_, entries) = live.read("current", 0);
+    assert!(entries.iter().any(|e| e["kind"] == "budget_exceeded"));
+    assert!(entries.iter().any(|e| e["kind"] == "budget_warning"));
+}
+
+#[tokio::test]
+async fn fast_path_long_prompt_with_known_targets_skips_planner_and_scout() {
+    let tmp = seeded("fast-path-known-targets");
+    // Create 30 brownfield files so brownfield scout would trigger if not bypassed.
+    std::fs::create_dir_all(tmp.0.join("mobile/src")).unwrap();
+    std::fs::create_dir_all(tmp.0.join("mobile/tests")).unwrap();
+    std::fs::write(tmp.0.join("mobile/src/session.js"), "export const v = 1;\n").unwrap();
+    std::fs::write(tmp.0.join("mobile/tests/session.test.mjs"), "import assert from 'node:assert';\n").unwrap();
+    let mut paths = vec!["mobile/src/session.js".to_string(), "mobile/tests/session.test.mjs".to_string()];
+    for i in 0..28 {
+        let p = format!("mobile/src/mod_{i}.js");
+        std::fs::write(tmp.0.join(&p), format!("export const m{i} = {i};\n")).unwrap();
+        paths.push(p);
+    }
+    let _ = crate::git::commit_paths(&tmp.0, "seed 30 files", &paths);
+
+    struct CountingHarness {
+        calls: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Harness for CountingHarness {
+        fn id(&self) -> &'static str {
+            "counting"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn tm_harness::PermissionGate>,
+            events: tokio::sync::mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.lock().unwrap().push(task.brief.clone());
+            std::fs::write(task.cwd.join("mobile/src/session.js"), "export const v = 2;\n").unwrap();
+            let _ = events.send(HarnessEvent::Text { text: "ok".into() }).await;
+            Ok(RunSummary { ok: true, usage: Usage::default(), cost_usd: Some(0.01), denied: 0, freed: None, requests: None })
+        }
+    }
+
+    let h = Arc::new(CountingHarness { calls: Mutex::new(Vec::new()) });
+    let harnesses = Harnesses {
+        worker: h.clone(),
+        mid: h.clone(),
+        master: h.clone(),
+        reviewer: h.clone(),
+        verifier: h.clone(),
+    };
+    let mut cfg = Config::new(&tmp.0);
+    cfg.run_id = "fast-scope".into();
+    cfg.prompt = Some(format!(
+        "Update mobile/src/session.js and mobile/tests/session.test.mjs so resume persists cleanly.\n\
+         Details:\n- Keep storage atomic.\n- Preserve backward compatibility.\n{}",
+        "Extra requirement detail sentence about validation and recovery; ".repeat(14)
+    ));
+    cfg.yes = true;
+    cfg.mode = crate::RunMode::Auto;
+    cfg.fast_path = true;
+    cfg.brownfield_scout = true;
+    cfg.brownfield_scout_min_files = 25;
+    cfg.checks = false;
+    cfg.runtime_checks = false;
+    cfg.code_mode = false;
+    cfg.worker_shell = false;
+    cfg.browser = false;
+
+    let out = crate::drive(cfg, harnesses).await.unwrap();
+    assert_eq!(out, Outcome::Finished { ok: true });
+    let calls = h.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "expected only 1 fast-path worker call (no scout or planner): {calls:?}");
+    assert!(!calls[0].contains("repository scope"), "must skip brownfield scout: {calls:?}");
 }
 
 #[tokio::test]
@@ -10178,6 +10811,8 @@ async fn flow_env_json_records_after_verify_injects_stable_prefix_hint_and_share
         install_cmd: None,
     };
     tm_flow::write_env(&tmp.0, &seeded_facts).unwrap();
+    // The committed copy is portable; this machine's venv lives in the local copy.
+    tm_flow::write_env_file(&tmp.0.join(".taskmaster/env.local.json"), &seeded_facts).unwrap();
     let _ = crate::git::commit_paths(&tmp.0, "seed flow env fixture", &[".flow/env.json".into()]);
 
     let seen2 = Arc::new(Mutex::new(Vec::new()));
@@ -11410,6 +12045,7 @@ async fn flow_audit_commit_paths_flag_repair_and_race_merge() {
                 base: Some(base_sha),
                 template: None,
                 focused: false,
+                computer_use: None,
             },
         )
         .unwrap();
@@ -12882,6 +13518,7 @@ async fn tok12_dedupes_context_dict_contracts_uses_repo_relative_env_and_shorten
         install_cmd: None,
     };
     tm_flow::write_env(&tmp.0, &rel_facts).unwrap();
+    tm_flow::write_env_file(&tmp.0.join(".taskmaster/env.local.json"), &rel_facts).unwrap();
     git(&tmp.0, &["add", ".flow/env.json"]);
     git(&tmp.0, &["commit", "-q", "-m", "env"]);
 
@@ -16613,6 +17250,7 @@ async fn t3_inspired_etag_thought_preview_pressure_and_mcp_gateway_round_trip() 
                 base: Some(head_sha),
                 template: None,
                 focused: false,
+                computer_use: None,
             },
         )
         .unwrap();

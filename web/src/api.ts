@@ -153,6 +153,18 @@ export interface BlockedAgent {
   reason: string;
 }
 
+export interface BudgetGuard {
+  active: boolean;
+  kind?: string;
+  sentence: string;
+  spent_usd?: number;
+  budget_usd?: number;
+  estimate_usd?: number;
+  spent_tokens?: number;
+  budget_tokens?: number;
+  estimate_tokens?: number;
+}
+
 export interface RunSummary {
   id: string;
   phase: Phase;
@@ -172,6 +184,8 @@ export interface RunSummary {
   error: string | null;
   /** A quota, rate-limit, or sign-in stop, when the daemon classified one. */
   limit?: RunLimit | null;
+  /** Estimate-relative 2x budget pause state, when the daemon paused for Continue/Switch/Stop. */
+  budget_guard?: BudgetGuard | null;
   branch: string | null;
   merged: boolean | null;
   /** The branch the run was merged into, and the short merge commit. */
@@ -892,6 +906,14 @@ export interface PreviewView {
   started?: string | null;
 }
 
+export interface ServerView extends PreviewView {
+  proxy_url?: string | null;
+  detected_command?: string | null;
+  dir?: string | null;
+  actions?: ProjectAction[];
+  t3_json_available?: boolean;
+}
+
 export interface PreviewCapture {
   owner: string;
   page?: string | null;
@@ -900,6 +922,8 @@ export interface PreviewCapture {
   outer_html: string;
   styles: Record<string, string>;
   path: string;
+  note?: string | null;
+  region?: { x: number; y: number; width: number; height: number } | null;
   screenshot_data_url?: string | null;
 }
 
@@ -1184,6 +1208,7 @@ export interface RunLinksPayload {
     until?: string | null;
   }[];
   pr_guides: { key: string; url?: string | null; number?: number | null; summary: string; layers: unknown; updated_at: string }[];
+  runs?: { run_id: string; relation: string; title?: string | null; created_at?: string | null }[];
 }
 
 export interface ProjectConfigPayload {
@@ -1289,6 +1314,7 @@ export interface Device {
   created: string;
   last_seen: string | null;
   current: boolean;
+  scopes?: string[];
 }
 
 export interface SupabasePhone {
@@ -1717,6 +1743,7 @@ export interface UserMcpServer {
   args: string[];
   url?: string | null;
   headers?: Record<string, string>;
+  health?: string | null;
   oauth?: McpOAuthConfig | null;
   oauth_connected?: boolean;
   env: Record<string, string>;
@@ -1960,6 +1987,10 @@ export interface ComputerSettings {
   capture_settle_ms: number;
   strict_verification: boolean;
   allow_terminal?: boolean;
+  voice_send_enabled?: boolean;
+  voice_milestone_narration?: boolean;
+  voice_cloud_fallback?: boolean;
+  voice_endpoint_ms?: number;
 }
 
 export interface SavedMacro {
@@ -2119,8 +2150,11 @@ export const api = {
   createPairing: (body: { label?: string; kind?: DeviceKind; ttl_secs?: number }) => call<PairingOffer>("POST", "/api/pairing", body),
   devices: () => call<{ devices: Device[] }>("GET", "/api/devices").then((r) => r.devices),
   renameDevice: (id: string, label: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/rename`, { label }),
+  setDeviceScopes: (id: string, scopes: string[]) =>
+    call<{ ok: boolean; scopes: string[] }>("POST", `/api/devices/${enc(id)}/scopes`, { scopes }),
   revokeDevice: (id: string) => call<{ ok: boolean }>("POST", `/api/devices/${enc(id)}/revoke`, {}),
-  mintAgent: (label: string) => call<{ token: string; id: string; mcp_url: string }>("POST", "/api/devices/agent", { label }),
+  mintAgent: (label: string, scopes?: string[]) =>
+    call<{ token: string; id: string; mcp_url: string }>("POST", "/api/devices/agent", { label, scopes: scopes ?? [] }),
 
   runs: () => call<{ runs: RunSummary[]; seq?: number }>("GET", "/api/runs").then((r) => r.runs),
   runsDelta: (since?: number) =>
@@ -2153,7 +2187,8 @@ export const api = {
   },
   approve: (id: string, note?: string) => call("POST", `/api/runs/${enc(id)}/approve`, note ? { note } : {}),
   reject: (id: string, prompt?: string) => call("POST", `/api/runs/${enc(id)}/reject`, { prompt }),
-  resume: (id: string) => call("POST", `/api/runs/${enc(id)}/resume`, {}),
+  resume: (id: string, body?: { override_budget?: boolean }) =>
+    call("POST", `/api/runs/${enc(id)}/resume`, body ?? {}),
   /** One commit that puts back every file a merged run changed. 409 says why it cannot. */
   undo: (id: string) => call<{ id: string; commit: string; files: number }>("POST", `/api/runs/${enc(id)}/undo`, {}),
   cancel: (id: string, mode?: CancelMode) =>
@@ -2248,7 +2283,7 @@ export const api = {
       "/api/computer/wayland/connect",
       {},
     ),
-  computerScreen: (opts?: { compact?: boolean; since_hash?: string }) =>
+  computerScreen: (opts?: { compact?: boolean; full?: boolean; since_hash?: string }) =>
     call<{ mime: string; data?: string; info: string; hash?: string; unchanged?: boolean }>(
       "POST",
       "/api/computer/screen",
@@ -2258,7 +2293,13 @@ export const api = {
     call<{
       ok: boolean;
       result: string;
-      screen?: { mime: string; data: string; info: string };
+      screen?: {
+        mime: string;
+        data?: string;
+        info: string;
+        hash?: string;
+        unchanged?: boolean;
+      };
     }>("POST", "/api/computer/act", body),
   computerSessions: () =>
     call<{ sessions: ComputerSessionSummary[] }>("GET", "/api/computer/sessions"),
@@ -2282,7 +2323,12 @@ export const api = {
     const base = `${server()}/api/computer/sessions/${enc(id)}/stream`;
     return t ? `${base}?token=${enc(t)}` : base;
   },
-  computerVoiceSpeak: async (body: { text: string; voice?: string; bot_id?: string }): Promise<Blob> => {
+  computerVoiceSpeakMeta: async (body: {
+    text: string;
+    voice?: string;
+    bot_id?: string;
+    cloud_fallback?: boolean;
+  }): Promise<{ blob: Blob; engine: string | null; cloudFallback: boolean; synthMs: number }> => {
     const headers: Record<string, string> = { "content-type": "application/json" };
     const t = token();
     if (t) headers.authorization = `Bearer ${t}`;
@@ -2294,11 +2340,87 @@ export const api = {
     if (!res.ok) {
       throw new ApiError(res.status, `Voice synth failed (${res.status})`);
     }
-    return res.blob();
+    const engine = res.headers.get("x-tm-tts-engine");
+    const cloudFallback = res.headers.get("x-tm-voice-fallback") === "cloud";
+    const synthMs = Number(res.headers.get("x-tm-tts-ms") || 0) || 0;
+    return { blob: await res.blob(), engine, cloudFallback, synthMs };
   },
-  computerVoiceTranscribe: (body: { audio_base64: string; mime?: string; filename?: string }) =>
-    call<{ ok: boolean; text: string; fallback: string | null }>("POST", "/api/computer/voice/transcribe", body),
+  computerVoiceSpeak: async (body: { text: string; voice?: string; bot_id?: string }): Promise<Blob> => {
+    const res = await api.computerVoiceSpeakMeta(body);
+    return res.blob;
+  },
+  computerVoiceTranscribe: (body: {
+    audio_base64: string;
+    mime?: string;
+    filename?: string;
+    ground?: boolean;
+    cloud_fallback?: boolean;
+    pre_trimmed?: boolean;
+  }) =>
+    call<{
+      ok: boolean;
+      text: string;
+      raw_text?: string;
+      matched_paths?: string[];
+      grounding_ms?: number;
+      engine?: string | null;
+      model?: string | null;
+      vad_ms?: number;
+      stt_ms?: number;
+      cloud_fallback?: boolean;
+      fallback: string | null;
+    }>("POST", "/api/computer/voice/transcribe", body),
   bots: () => call<BotsListResponse>("GET", "/api/bots"),
+  converseBot: (body: { prompt: string; harness?: string; model?: string }) =>
+    call<{ ok: boolean; bot: Bot; card?: BotCard | null; session?: ComputerSession | null }>(
+      "POST",
+      "/api/bots/converse",
+      body,
+    ),
+  botCards: (botId: string, status?: string) =>
+    call<{ cards: BotCard[] }>(
+      "GET",
+      `/api/bots/${enc(botId)}/cards${status ? `?status=${enc(status)}` : ""}`,
+    ),
+  answerBotCard: (
+    botId: string,
+    cardId: string,
+    body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string },
+  ) =>
+    call<{
+      ok: boolean;
+      card: BotCard;
+      next_card?: BotCard | null;
+      routine?: ComputerRoutine | null;
+      noted?: { memory_id: string; text: string } | string | null;
+    }>("POST", `/api/bots/${enc(botId)}/cards/${enc(cardId)}/answer`, body),
+  sendBotDraftCard: (
+    botId: string,
+    cardId: string,
+    body: {
+      via: "tap" | "voice" | "typed";
+      transcript?: string;
+      via_push_to_talk?: boolean;
+      ms_since_readback?: number;
+      draft_changed_since_readback?: boolean;
+    },
+  ) =>
+    call<{ ok: boolean; card: BotCard; result: unknown }>(
+      "POST",
+      `/api/bots/${enc(botId)}/cards/${enc(cardId)}/send`,
+      body,
+    ),
+  botPages: (botId: string) =>
+    call<{ pages: BotPage[] }>("GET", `/api/bots/${enc(botId)}/pages`),
+  botPage: (botId: string, pageId: string) =>
+    call<{ page: BotPage }>("GET", `/api/bots/${enc(botId)}/pages/${enc(pageId)}`),
+  botTasks: (botId: string) =>
+    call<{ tasks: BotTask[] }>("GET", `/api/bots/${enc(botId)}/tasks`),
+  botWatchRuns: (botId: string, routineId?: string) =>
+    call<{ runs: WatchRun[] }>(
+      "GET",
+      `/api/bots/${enc(botId)}/watches/runs${routineId ? `?routine_id=${enc(routineId)}` : ""}`,
+    ),
   saveBot: (body: BotUpsertPayload) =>
     call<{ ok: boolean; bot: Bot }>("POST", "/api/bots", body),
   updateBot: (id: string, body: BotUpsertPayload) =>
@@ -2324,10 +2446,24 @@ export const api = {
   },
   getComputerSession: (id: string) =>
     call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`),
-  resumeComputerSession: (id: string, note?: string) =>
-    call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, { note }),
+  resumeComputerSession: (id: string, note?: string, opts?: { harness?: string; model?: string }) =>
+    call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, {
+      note,
+      ...(opts?.harness ? { harness: opts.harness } : {}),
+      ...(opts?.model ? { model: opts.model } : {}),
+    }),
   cancelComputerSession: (id: string) =>
     call<{ ok: boolean }>("POST", `/api/computer/sessions/${enc(id)}/cancel`, {}),
+  /** Ask a running job a question; answered from its live state without interrupting it. */
+  askComputerSession: (id: string, question: string, allowModel = true) =>
+    call<{ aside: BotAside; session: ComputerSession | null }>(
+      "POST",
+      `/api/computer/sessions/${enc(id)}/ask`,
+      { question, allow_model: allowModel },
+    ),
+  /** Steer a running job; the instruction reaches the worker with its next step. */
+  steerComputerSession: (id: string, text: string) =>
+    call<{ outcome: "queued" | "resumed" }>("POST", `/api/computer/sessions/${enc(id)}/steer`, { text }),
   computerLogs: (opts?: { limit?: number; session_id?: string; only_issues?: boolean; issue?: string }) => {
     const q = new URLSearchParams();
     if (opts?.limit) q.set("limit", String(opts.limit));
@@ -2522,6 +2658,48 @@ export const api = {
   startPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview`, {}),
   restartPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/restart`, {}),
   stopPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/stop`, {}),
+  projectServer: () => call<ServerView>("GET", "/api/server"),
+  startProjectServer: (body?: { command?: string; port?: number }) => call<ServerView>("POST", "/api/server/start", body ?? {}),
+  restartProjectServer: (body?: { command?: string; port?: number }) => call<ServerView>("POST", "/api/server/restart", body ?? {}),
+  stopProjectServer: () => call<ServerView>("POST", "/api/server/stop", {}),
+  serverProxyUrl: (route = "/") => {
+    const t = token();
+    const trimmed = route.trim() || "/";
+    const [rawPath, rawSearch] = trimmed.split("?", 2);
+    const normPath = rawPath!.startsWith("/") ? rawPath! : `/${rawPath}`;
+    const params = new URLSearchParams(rawSearch ?? "");
+    if (t) params.set("token", t);
+    const qs = params.toString();
+    return `${server()}/api/server/proxy${normPath}${qs ? `?${qs}` : ""}`;
+  },
+  ship: () =>
+    call<{
+      project: string;
+      git: { branch: string | null; clean: boolean; dirty_count: number; remote: string | null };
+      targets: Array<{
+        id: string;
+        ecosystem: string;
+        name: string;
+        version?: string | null;
+        manifest: string;
+        private: boolean;
+        dry_run_command: string;
+        publish_command: string;
+        notes?: string | null;
+      }>;
+    }>("GET", "/api/ship"),
+  shipDryRun: (target: string) =>
+    call<{ ok: boolean; target: string; command: string; exit_code: number | null; duration_ms: number; output: string }>(
+      "POST",
+      "/api/ship/dry-run",
+      { target },
+    ),
+  shipPublish: (target: string, otp?: string, allow_dirty = false) =>
+    call<{ ok: boolean; target: string; command: string; exit_code: number | null; duration_ms: number; output: string }>(
+      "POST",
+      "/api/ship/publish",
+      { target, ...(otp ? { otp } : {}), allow_dirty },
+    ),
   previewProxyUrl: (id: string, route = "/") => {
     const t = token();
     const trimmed = route.trim() || "/";
@@ -2541,6 +2719,8 @@ export const api = {
       path: string;
       source_file?: string | null;
       text?: string | null;
+      note?: string | null;
+      region?: { x: number; y: number; width: number; height: number } | null;
       screenshot_data_url?: string | null;
     },
   ) => call<PreviewCapture>("POST", `/api/runs/${enc(id)}/preview/capture`, body),
@@ -2714,11 +2894,23 @@ export const api = {
   },
   removeMcp: (name: string) => call<{ removed: boolean }>("POST", `/api/mcp/${enc(name)}/remove`, {}),
   probeMcp: (name: string) =>
-    call<{ server: string; tools: McpToolInfo[]; schema_hash?: string; rug_pull_changed?: boolean }>(
-      "POST",
-      `/api/mcp/${enc(name)}/probe`,
-      {},
+    call<{
+      server: string;
+      health?: string;
+      tools: McpToolInfo[];
+      classes?: ToolClassEntry[];
+      schema_hash?: string;
+      rug_pull_changed?: boolean;
+    }>("POST", `/api/mcp/${enc(name)}/probe`, {}),
+  mcpToolClasses: (name: string) =>
+    call<{ server: string; classes: ToolClassEntry[] }>(
+      "GET",
+      `/api/mcp/${enc(name)}/tools/classes`,
     ),
+  setMcpToolClass: (
+    name: string,
+    body: { tool: string; class: "read" | "outbound"; schema_hash?: string },
+  ) => call<{ ok: boolean; entry: ToolClassEntry }>("POST", `/api/mcp/${enc(name)}/tools/class`, body),
   pinMcpSchema: (name: string, schema_hash?: string) =>
     call<{ server?: UserMcpServer | null }>("POST", `/api/mcp/${enc(name)}/pin`, schema_hash ? { schema_hash } : {}),
   callMcpTool: (name: string, tool: string, argumentsObj: Record<string, unknown> = {}) =>
@@ -2920,12 +3112,39 @@ export const api = {
   revokePreviewPortal: (runId: string, portalId: string) =>
     call<{ ok: boolean }>("POST", `/api/runs/${enc(runId)}/preview/portals/${enc(portalId)}/revoke`, {}),
 
-  createShareLink: (id: string, body?: { title?: string; ttl_secs?: number }) =>
+  createShareLink: (id: string, body?: { title?: string; ttl_secs?: number; interactive?: boolean }) =>
     call<{ share: ShareMeta; path: string; url: string }>("POST", `/api/runs/${enc(id)}/share`, body ?? {}),
   listShares: () => call<{ shares: ShareMeta[] }>("GET", "/api/shares").then((r) => r.shares),
   revokeShare: (id: string) => call<{ ok: boolean }>("POST", `/api/shares/${enc(id)}/revoke`, {}),
   readPublicShare: (id: string, sig: string) =>
-    call<{ meta: ShareMeta; bundle: Record<string, unknown> }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`),
+    call<{ meta: ShareMeta; bundle: Record<string, unknown>; comments?: ShareCommentView[] }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`),
+  postShareComment: (id: string, sig: string, body: { author: string; kind: "comment" | "prompt"; text: string }) =>
+    call<{ comment: ShareCommentView; comments: ShareCommentView[] }>("POST", `/api/share/${enc(id)}/comments?sig=${enc(sig)}`, body),
+
+  linkRunRun: (id: string, body: { target_run: string; relation?: string; title?: string }) =>
+    call<RunLinksPayload>("POST", `/api/runs/${enc(id)}/links/run`, body),
+  unlinkRunRun: (id: string, target_run: string) =>
+    call<RunLinksPayload>("DELETE", `/api/runs/${enc(id)}/links/run`, { target_run }),
+
+  externalSessions: (limit = 40) =>
+    call<{ sessions: ExternalSessionSummary[] }>("GET", `/api/history/external?limit=${limit}`).then((r) => r.sessions),
+  importExternalSession: (body: { source: string; id: string }) =>
+    call<{ ok: boolean; run_id: string }>("POST", "/api/history/import", body),
+
+  nativeProviders: (probeLocal = true) =>
+    call<{ providers: NativeProviderProfileView[] }>("GET", `/api/native-providers?probe_local=${probeLocal ? "1" : "0"}`).then((r) => r.providers),
+  upsertNativeProvider: (body: {
+    id: string;
+    name: string;
+    kind: "open_ai_compat" | "anthropic" | "gemini";
+    base_url: string;
+    default_model: string;
+    api_key?: string;
+    local?: boolean;
+    enabled?: boolean;
+  }) => call<{ ok: boolean; id: string; has_key: boolean }>("POST", "/api/native-providers", body),
+  deleteNativeProvider: (id: string) =>
+    call<{ ok: boolean; deleted: string }>("POST", "/api/native-providers/delete", { id }),
 
   enrollRunner: (body?: { label?: string; labels?: string[]; max_parallel?: number; ttl_secs?: number }) =>
     call<{ enrollment: { id: string; token: string; expires_at: string }; hub_url: string; join_command: string }>(
@@ -2977,6 +3196,14 @@ export const api = {
 
   discoverHosts: () => call<{ hosts: DiscoveredHost[] }>("GET", "/api/hosts/discover").then((r) => r.hosts),
   voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status").then((r) => r.voice),
+  routeVoiceTurn: (body: Record<string, unknown>) =>
+    call<{ action: string; payload: string; spoken_prompt?: string | null; progress_only: boolean }>(
+      "POST",
+      "/api/voice/route",
+      body,
+    ),
+  recordVoiceLatency: (body: VoiceLatencyRecordView) =>
+    call<{ ok: boolean; latency: VoiceLatencySummaryView }>("POST", "/api/voice/latency", body),
   simulators: () => call<SimulatorListPayload>("GET", "/api/simulators"),
   simulatorOpen: (body: { platform: string; target: string }) =>
     call<{ ok: boolean }>("POST", "/api/simulators/open", body),
@@ -3005,6 +3232,25 @@ export const api = {
     call<{ forward: SshForwardView }>("POST", `/api/runs/${enc(id)}/preview/forwards`, body).then((r) => r.forward),
   stopPreviewForward: (id: string, fid: string) =>
     call<{ stopped: string }>("POST", `/api/runs/${enc(id)}/preview/forwards/${enc(fid)}/stop`, {}),
+
+  workflows: () => call<{ workflows: WorkflowDefView[]; logs: WorkflowExecutionView[] }>("GET", "/api/workflows"),
+  upsertWorkflow: (body: Partial<WorkflowDefView> & { name: string; webhook_secret?: string }) =>
+    call<{ workflow: WorkflowDefView; workflows: WorkflowDefView[] }>("POST", "/api/workflows", body),
+  deleteWorkflow: (id: string) => call<{ ok: boolean }>("DELETE", `/api/workflows/${enc(id)}`),
+  triggerWorkflow: (id: string, payload?: Record<string, unknown>) =>
+    call<{ execution: WorkflowExecutionView }>("POST", `/api/workflows/${enc(id)}/trigger`, payload ?? {}),
+
+  credProxyRules: () => call<{ rules: CredRuleView[] }>("GET", "/api/ops/cred-proxy/rules").then((r) => r.rules),
+  upsertCredProxyRule: (body: Partial<CredRuleView> & { host_pattern: string; secret_key: string }) =>
+    call<{ rule: CredRuleView; rules: CredRuleView[] }>("POST", "/api/ops/cred-proxy/rules", body),
+  deleteCredProxyRule: (id: string) =>
+    call<{ ok: boolean }>("DELETE", `/api/ops/cred-proxy/rules/${enc(id)}`),
+
+  pricingRules: () => call<{ rules: ModelPricingRuleView[] }>("GET", "/api/providers/pricing").then((r) => r.rules),
+  upsertPricingRule: (body: Partial<ModelPricingRuleView> & { model_pattern: string }) =>
+    call<{ rules: ModelPricingRuleView[] }>("POST", "/api/providers/pricing", body).then((r) => r.rules),
+  deletePricingRule: (id: string) =>
+    call<{ rules: ModelPricingRuleView[] }>("DELETE", `/api/providers/pricing/${enc(id)}`).then((r) => r.rules),
 };
 
 export interface RsiDraft {
@@ -3185,6 +3431,8 @@ export interface ComputerLimit {
   provider: string;
   sentence: string;
   reset?: string | null;
+  retry_at_unix?: number | null;
+  disposition?: "retryable" | "fatal_auth" | string | null;
 }
 
 export interface ComputerSessionSummary {
@@ -3201,6 +3449,8 @@ export interface ComputerSessionSummary {
   agent_count: number;
   step_count: number;
   error?: string | null;
+  status_line?: string;
+  latest_milestone?: string | null;
 }
 
 export interface ComputerVerification {
@@ -3270,8 +3520,42 @@ export interface ComputerSession {
   attachments?: DocArtifact[];
   artifacts?: DocArtifact[];
   ui_previews?: UiPreviewCard[];
+  ack_line?: string | null;
+  is_inline?: boolean;
+  task_id?: string | null;
   stream_text?: string;
   stream_thought?: string;
+  job?: BotJobState;
+}
+
+export interface BotMilestone {
+  seq: number;
+  ts: number;
+  text: string;
+  /** "progress" | "blocked" | "steer" | "done" | "failed" | "stopped" */
+  kind: string;
+}
+
+export interface BotAside {
+  ts: number;
+  question: string;
+  answer: string;
+  /** "digest" | "model" */
+  source: string;
+}
+
+export interface BotSteerNote {
+  ts: number;
+  text: string;
+  /** "queued" | "delivered" | "restarted" | "resumed" */
+  state: string;
+}
+
+export interface BotJobState {
+  milestones: BotMilestone[];
+  asides: BotAside[];
+  steers: BotSteerNote[];
+  status_line?: string;
 }
 
 export interface DocArtifact {
@@ -3389,8 +3673,95 @@ export interface Bot {
   voice?: string;
   auto_speak?: boolean;
   starters: string[];
+  onboarding?: BotOnboarding;
   created_at: string;
   updated_at: string;
+}
+
+export interface BotOnboarding {
+  state: string;
+  step: number;
+  answers?: Record<string, unknown>;
+  asked_at?: number | null;
+}
+
+export interface DraftAuditEntry {
+  at: number;
+  action: "created" | "edited" | "discarded" | "sent" | "send_blocked" | "expired" | string;
+  via: "tap" | "voice" | "typed" | "system" | string;
+  channel?: string;
+  text?: string;
+  transcript?: string | null;
+}
+
+export interface BotCard {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  kind: "question" | "draft" | "offer" | "result" | "connect" | "team" | string;
+  created_at: number;
+  status: "open" | "answered" | "expired" | "cancelled" | string;
+  prompt: string;
+  options: string[];
+  multi: boolean;
+  allow_custom: boolean;
+  allow_skip: boolean;
+  payload: Record<string, unknown>;
+  answer?: unknown;
+  answered_by?: string | null;
+  answered_at?: number | null;
+  audit_log?: DraftAuditEntry[];
+}
+
+export interface BotPage {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  title: string;
+  markdown: string;
+  summary: string;
+  citations: string[];
+  created_at: number;
+}
+
+export interface BotTask {
+  id: string;
+  bot_id: string;
+  title: string;
+  status: "working" | "waiting" | "done" | "failed" | "stopped" | string;
+  session_id: string;
+  body: string;
+  created_at: number;
+  updated_at: number;
+  result_ref?: string | null;
+}
+
+export interface WatchRun {
+  id: string;
+  routine_id: string;
+  bot_id: string;
+  trigger: string;
+  started_at: number;
+  ended_at: number;
+  sources: string[];
+  calls: number;
+  scanned: number;
+  new_items: number;
+  cheap_dropped: number;
+  model_scored: number;
+  kept_alert: number;
+  kept_digest: number;
+  outcome: "silent" | "alert" | "digest" | "failed" | "paused" | string;
+  error?: string | null;
+  fallback?: string | null;
+}
+
+export interface ToolClassEntry {
+  server: string;
+  tool: string;
+  class: "read" | "outbound" | "unknown" | string;
+  set_by: "preset" | "inferred" | "user" | "unknown" | string;
+  schema_hash?: string | null;
 }
 
 export interface AvatarPreset {
@@ -3437,6 +3808,7 @@ export interface BotUpsertPayload {
   voice?: string;
   auto_speak?: boolean;
   starters?: string[];
+  onboarding?: BotOnboarding;
 }
 
 export interface OwnerSessionView {
@@ -3516,12 +3888,46 @@ export interface PreviewPortalView {
   expires_at: string;
 }
 
+export interface ShareCommentView {
+  id: string;
+  author: string;
+  kind: "comment" | "prompt";
+  text: string;
+  created_at: string;
+}
+
+export interface ExternalSessionSummary {
+  source: string;
+  id: string;
+  title: string;
+  project?: string | null;
+  path: string;
+  message_count: number;
+  updated_at?: string | null;
+  preview: string;
+}
+
+export interface NativeProviderProfileView {
+  id: string;
+  name: string;
+  kind: "open_ai_compat" | "anthropic" | "gemini" | string;
+  base_url: string;
+  default_model: string;
+  models: string[];
+  local: boolean;
+  enabled: boolean;
+  has_key: boolean;
+  preset?: boolean;
+  local_models?: string[];
+}
+
 export interface ShareMeta {
   id: string;
   run_id: string;
   title: string;
   created_at: string;
   expires_at: string;
+  interactive?: boolean;
   signature: string;
 }
 
@@ -3636,6 +4042,29 @@ export interface DiscoveredHost {
   port?: number | null;
 }
 
+export interface VoiceLatencyRecordView {
+  ts_unix: number;
+  device: string;
+  vad_ms: number;
+  stt_ms: number;
+  grounding_ms: number;
+  llm_first_sentence_ms: number;
+  tts_first_audio_ms: number;
+  total_ms: number;
+  stt_engine?: string | null;
+  tts_engine?: string | null;
+  cloud_fallback: boolean;
+}
+
+export interface VoiceLatencySummaryView {
+  count: number;
+  p50_total_ms: number;
+  p50_stt_ms: number;
+  p50_tts_ms: number;
+  p50_grounding_ms: number;
+  last_turn?: VoiceLatencyRecordView | null;
+}
+
 export interface VoiceStatusView {
   engine: string | null;
   model: string | null;
@@ -3644,6 +4073,15 @@ export interface VoiceStatusView {
   ffmpeg: boolean;
   tts: string | null;
   ready: boolean;
+  resident_running?: boolean;
+  stt_engine?: string | null;
+  stt_model?: string | null;
+  tts_engine?: string | null;
+  tts_model?: string | null;
+  vad_engine?: string | null;
+  cuda?: boolean;
+  cloud_fallback_configured?: boolean;
+  latency?: VoiceLatencySummaryView;
 }
 
 export interface SimulatorListPayload {
@@ -3658,6 +4096,55 @@ export interface SshForwardView {
   local_port: number;
   remote_port: number;
   pid: number;
+}
+
+export interface WorkflowStepView {
+  id: string;
+  name: string;
+  kind: "run" | "shell" | "notify" | string;
+  command_or_prompt: string;
+  condition?: string | null;
+  auto_approve: boolean;
+}
+
+export interface WorkflowDefView {
+  id: string;
+  name: string;
+  trigger: "manual" | "webhook" | "run_done" | "pr_opened" | string;
+  enabled: boolean;
+  webhook_secret_hint?: string;
+  steps: WorkflowStepView[];
+  run_count: number;
+  last_run_at?: string | null;
+  last_status?: string | null;
+}
+
+export interface WorkflowExecutionView {
+  id: string;
+  workflow_id: string;
+  trigger: string;
+  ok: boolean;
+  started_at: string;
+  finished_at: string;
+  step_outputs: unknown[];
+}
+
+export interface CredRuleView {
+  id: string;
+  host_pattern: string;
+  header_name: string;
+  secret_key: string;
+  scheme_prefix: string;
+  enabled: boolean;
+}
+
+export interface ModelPricingRuleView {
+  id: string;
+  model_pattern: string;
+  alias?: string | null;
+  input_per_1m?: number | null;
+  output_per_1m?: number | null;
+  cache_read_per_1m?: number | null;
 }
 
 export interface EvalRunSummary {

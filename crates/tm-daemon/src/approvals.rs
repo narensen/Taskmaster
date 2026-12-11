@@ -101,6 +101,17 @@ pub struct Approvals {
     stopped: Mutex<std::collections::BTreeSet<String>>,
 }
 
+struct PendingPrompt<'a> {
+    live: &'a Live,
+    run: &'a str,
+    agent: &'a Value,
+    tool: &'a str,
+    kind: ToolKind,
+    command: Option<&'a str>,
+    paths: Vec<String>,
+    reason: &'a str,
+}
+
 impl Approvals {
     pub fn policy(&self) -> Policy {
         *self.policy.read().unwrap()
@@ -200,31 +211,21 @@ impl Approvals {
         }
     }
 
-    /// Ask a person about an off-allowlist `web_fetch` / `web_search` call (Item 1.3).
-    /// In `Never` mode, returns `false` immediately; in `Risky` or `Always` mode, pauses
-    /// as a pending `ToolKind::Fetch` approval until answered, cancelled, or timed out.
-    pub async fn ask_fetch(&self, live: &Live, run: &str, agent: &Value, tool: &str, url: &str, reason: &str) -> bool {
+    async fn ask_pending(&self, req: PendingPrompt<'_>) -> bool {
         let policy = self.policy();
-        let (mode, full_access) = self.effective_mode(run);
-        if full_access {
-            return true;
-        }
-        if ask_reason(mode, ToolKind::Fetch, false).is_none() {
-            return false;
-        }
-        if self.stopped.lock().unwrap().contains(run) {
+        if self.stopped.lock().unwrap().contains(req.run) {
             return false;
         }
         let Ok(id) = random_hex(6) else { return false };
         let view = json!({
             "id": id,
-            "run": run,
-            "agent": agent,
-            "tool": tool,
-            "kind": kind_name(ToolKind::Fetch),
-            "command": url,
-            "paths": [url],
-            "reason": reason,
+            "run": req.run,
+            "agent": req.agent,
+            "tool": req.tool,
+            "kind": kind_name(req.kind),
+            "command": req.command,
+            "paths": req.paths,
+            "reason": req.reason,
             "at": rfc3339_now(),
             "timeout_secs": policy.timeout.as_secs(),
         });
@@ -232,8 +233,8 @@ impl Approvals {
         self.pending
             .lock()
             .unwrap()
-            .insert(id.clone(), Pending { view: view.clone(), run: run.to_string(), answer: tx });
-        live.push(run, agent, "approval_requested", view);
+            .insert(id.clone(), Pending { view: view.clone(), run: req.run.to_string(), answer: tx });
+        req.live.push(req.run, req.agent, "approval_requested", view);
         let (allowed, by) = match tokio::time::timeout(policy.timeout, rx).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => (false, "cancelled".to_string()),
@@ -242,8 +243,68 @@ impl Approvals {
                 (false, "timeout".to_string())
             }
         };
-        live.push(run, agent, "approval_resolved", json!({ "id": id, "tool": tool, "allowed": allowed, "by": by }));
+        req.live.push(req.run, req.agent, "approval_resolved", json!({ "id": id, "tool": req.tool, "allowed": allowed, "by": by }));
         allowed
+    }
+
+    /// Ask a person about an off-allowlist `web_fetch` / `web_search` call (Item 1.3).
+    /// In `Never` mode, returns `false` immediately; in `Risky` or `Always` mode, pauses
+    /// as a pending `ToolKind::Fetch` approval until answered, cancelled, or timed out.
+    pub async fn ask_fetch(&self, live: &Live, run: &str, agent: &Value, tool: &str, url: &str, reason: &str) -> bool {
+        let (mode, full_access) = self.effective_mode(run);
+        if full_access {
+            return true;
+        }
+        if ask_reason(mode, ToolKind::Fetch, false).is_none() {
+            return false;
+        }
+        self.ask_pending(PendingPrompt {
+            live,
+            run,
+            agent,
+            tool,
+            kind: ToolKind::Fetch,
+            command: Some(url),
+            paths: vec![url.to_string()],
+            reason,
+        })
+        .await
+    }
+
+    /// Gate a host-side `host_exec` or ship command under the approval policy.
+    /// When `always_ask_sensitive` is true, prompts even in `Mode::Never` unless the run has
+    /// explicit `FullAccess`; read-only / non-sensitive probes pass in `Mode::Never`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_command(
+        &self,
+        live: &Live,
+        run: &str,
+        agent: &Value,
+        tool: &str,
+        command: &str,
+        cwd: &str,
+        reason: &str,
+        always_ask_sensitive: bool,
+    ) -> bool {
+        let (mode, full_access) = self.effective_mode(run);
+        if full_access {
+            return true;
+        }
+        let policy_asks = ask_reason(mode, ToolKind::Execute, false).is_some();
+        if !always_ask_sensitive && !policy_asks {
+            return true;
+        }
+        self.ask_pending(PendingPrompt {
+            live,
+            run,
+            agent,
+            tool,
+            kind: ToolKind::Execute,
+            command: Some(command),
+            paths: vec![cwd.to_string()],
+            reason,
+        })
+        .await
     }
 }
 

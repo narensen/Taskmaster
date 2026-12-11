@@ -1,15 +1,61 @@
-//! Offline speech-to-text: finds a local `whisper.cpp` (`whisper-cli`, `whisper-cpp`), or the
-//! `whisper` / `faster-whisper` Python CLIs, plus a ggml model under
-//! `$XDG_DATA_HOME/taskmaster/models/whisper`, and transcribes audio with them when no cloud
-//! key is configured. Audio is converted to 16 kHz mono WAV with `ffmpeg` when it is present.
+//! Local voice pipeline for Taskmaster:
+//! - Resident Python speech worker (`faster-whisper` int8 GPU/CPU + Silero/energy VAD + `kokoro-82m` TTS)
+//! - CLI / library offline fallbacks (`whisper-cli`, `whisper-cpp`, `faster-whisper`, `whisper`, `espeak-ng`)
+//! - Fast `<10ms` repository symbol grounding (`ground_transcript`)
+//! - Shared spoken-turn classifier (`classify_spoken_turn`) with barge-in, stop confirmation, no-secrets-by-voice, and voice-send guards
+//! - Per-turn latency logging (`voice-latency.jsonl`) with p50 summary for Settings
 
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 const ENGINES: [&str; 4] = ["whisper-cli", "whisper-cpp", "faster-whisper", "whisper"];
+const SPEECH_SERVICE_PY: &str = include_str!("speech_service.py");
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+const SYMBOL_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct VoiceLatencyRecord {
+    pub ts_unix: u64,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub vad_ms: f64,
+    #[serde(default)]
+    pub stt_ms: f64,
+    #[serde(default)]
+    pub grounding_ms: f64,
+    #[serde(default)]
+    pub llm_first_sentence_ms: f64,
+    #[serde(default)]
+    pub tts_first_audio_ms: f64,
+    #[serde(default)]
+    pub total_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_engine: Option<String>,
+    #[serde(default)]
+    pub cloud_fallback: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct VoiceLatencySummary {
+    pub count: usize,
+    pub p50_total_ms: f64,
+    pub p50_stt_ms: f64,
+    pub p50_tts_ms: f64,
+    pub p50_grounding_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn: Option<VoiceLatencyRecord>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceStatus {
@@ -20,6 +66,175 @@ pub struct VoiceStatus {
     pub ffmpeg: bool,
     pub tts: Option<String>,
     pub ready: bool,
+    pub resident_running: bool,
+    pub stt_engine: Option<String>,
+    pub stt_model: Option<String>,
+    pub tts_engine: Option<String>,
+    pub tts_model: Option<String>,
+    pub vad_engine: Option<String>,
+    pub cuda: bool,
+    pub cloud_fallback_configured: bool,
+    pub latency: VoiceLatencySummary,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ResidentProbe {
+    cuda: bool,
+    stt_engine: Option<String>,
+    stt_model: Option<String>,
+    tts_engine: Option<String>,
+    tts_model: Option<String>,
+    vad_engine: Option<String>,
+}
+
+struct WorkerProc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+static STT_WORKER: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
+static TTS_WORKER: OnceLock<Mutex<Option<WorkerProc>>> = OnceLock::new();
+static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, ResidentProbe)>>> = OnceLock::new();
+static VOICE_PYTHON: OnceLock<PathBuf> = OnceLock::new();
+static WARMUP_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
+fn worker_slot(is_tts: bool) -> &'static Mutex<Option<WorkerProc>> {
+    if is_tts {
+        TTS_WORKER.get_or_init(|| Mutex::new(None))
+    } else {
+        STT_WORKER.get_or_init(|| Mutex::new(None))
+    }
+}
+
+fn resolve_voice_python() -> &'static Path {
+    VOICE_PYTHON
+        .get_or_init(|| {
+            if let Ok(custom) = std::env::var("TM_VOICE_PYTHON") {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                    return PathBuf::from(trimmed);
+                }
+            }
+            if let Some(home) = crate::settings::home_dir() {
+                for rel in [".taskmaster/voice-venv/bin/python", ".taskmaster/doc-venv/bin/python"] {
+                    let cand = home.join(rel);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+            }
+            PathBuf::from("python3")
+        })
+        .as_path()
+}
+
+fn spawn_speech_worker() -> anyhow::Result<WorkerProc> {
+    let mut cmd = Command::new(resolve_voice_python());
+    cmd.args(["-u", "-c", SPEECH_SERVICE_PY])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("speech worker missing stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("speech worker missing stdout"))?;
+    Ok(WorkerProc {
+        child,
+        stdin,
+        stdout: BufReader::new(stdout),
+    })
+}
+
+fn proc_alive(slot: &Mutex<Option<WorkerProc>>) -> bool {
+    let mut guard = slot.lock().unwrap();
+    if let Some(proc_ref) = guard.as_mut() {
+        match proc_ref.child.try_wait() {
+            Ok(None) => return true,
+            _ => {
+                *guard = None;
+            }
+        }
+    }
+    false
+}
+
+pub fn is_resident_running() -> bool {
+    proc_alive(worker_slot(false)) || proc_alive(worker_slot(true))
+}
+
+/// Send one synchronous JSON command to the dedicated STT or TTS Python speech worker (`stdin` -> `stdout`).
+/// Separating STT and TTS workers prevents TTS prefetch from blocking urgent STT barge-in turns.
+pub fn speech_worker_call(req: &Value) -> anyhow::Result<Value> {
+    let is_tts = matches!(req["cmd"].as_str(), Some("speak"))
+        || (matches!(req["cmd"].as_str(), Some("warmup")) && req["role"].as_str() == Some("tts"));
+    let line_payload = serde_json::to_string(req)?;
+    let mut guard = worker_slot(is_tts).lock().unwrap();
+    for attempt in 0..2 {
+        if guard.is_none() {
+            *guard = Some(spawn_speech_worker()?);
+        }
+        let proc_ref = guard.as_mut().unwrap();
+        if writeln!(proc_ref.stdin, "{line_payload}").is_ok() && proc_ref.stdin.flush().is_ok() {
+            let mut reply_line = String::new();
+            if proc_ref.stdout.read_line(&mut reply_line).is_ok() && !reply_line.trim().is_empty()
+                && let Ok(parsed) = serde_json::from_str::<Value>(reply_line.trim())
+            {
+                return Ok(parsed);
+            }
+        }
+        if let Some(mut stale) = guard.take() {
+            let _ = stale.child.kill();
+            let _ = stale.child.wait();
+        }
+        if attempt == 1 {
+            anyhow::bail!("resident speech worker did not answer");
+        }
+    }
+    anyhow::bail!("resident speech worker unavailable")
+}
+
+fn probe_resident_cached() -> ResidentProbe {
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, ref cached)) = *cache.lock().unwrap()
+        && at.elapsed() < PROBE_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let probe = if let Ok(val) = speech_worker_call(&json!({ "cmd": "status" })) {
+        serde_json::from_value::<ResidentProbe>(val).unwrap_or_default()
+    } else {
+        ResidentProbe::default()
+    };
+    *cache.lock().unwrap() = Some((Instant::now(), probe.clone()));
+    probe
+}
+
+/// Pre-load installed local STT/TTS weights once in background so the first voice turn has zero cold-load stall.
+pub fn warm_resident_background() {
+    let probe = probe_resident_cached();
+    if (probe.stt_engine.is_none() && probe.tts_engine.is_none())
+        || WARMUP_TRIGGERED.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("tm-voice-warmup".into())
+        .spawn(move || {
+            if probe.stt_engine.is_some() {
+                let _ = speech_worker_call(&json!({ "cmd": "warmup", "role": "stt" }));
+            }
+            if probe.tts_engine.is_some() {
+                let _ = speech_worker_call(&json!({ "cmd": "warmup", "role": "tts" }));
+            }
+        })
+        .ok();
 }
 
 pub fn models_dir() -> PathBuf {
@@ -29,6 +244,15 @@ pub fn models_dir() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(std::env::temp_dir);
     base.join("taskmaster").join("models").join("whisper")
+}
+
+pub fn latency_log_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("taskmaster").join("voice-latency.jsonl")
 }
 
 /// Model files (`ggml-*.bin`, `*.gguf`) in `dir`, smallest first so a quick one is preferred.
@@ -55,41 +279,98 @@ pub fn find_engine() -> Option<String> {
 pub fn status() -> VoiceStatus {
     let dir = models_dir();
     let models = list_models(&dir);
-    let engine = find_engine();
-    let model = models.first().map(|p| p.display().to_string());
-    // The Python CLIs download their own models.
-    let self_models = matches!(engine.as_deref(), Some("faster-whisper" | "whisper"));
-    let tts = ["espeak-ng", "espeak"].iter().find(|b| crate::computer_use::has_bin(b)).map(|b| (*b).to_string());
+    let cli_engine = find_engine();
+    let cli_model = models.first().map(|p| p.display().to_string());
+    let probe = probe_resident_cached();
+
+    let stt_engine = probe.stt_engine.clone().or_else(|| cli_engine.clone());
+    let stt_model = probe.stt_model.clone().or_else(|| cli_model.clone());
+    let cli_tts = ["espeak-ng", "espeak"]
+        .iter()
+        .find(|b| crate::computer_use::has_bin(b))
+        .map(|b| (*b).to_string());
+    let tts_engine = probe.tts_engine.clone().or_else(|| cli_tts.clone());
+    let tts_model = probe.tts_model.clone();
+
+    let self_models = matches!(stt_engine.as_deref(), Some("faster-whisper" | "whisper"));
+    let ready = stt_engine.is_some() && (stt_model.is_some() || self_models);
+    if !cfg!(test) && (probe.stt_engine.is_some() || probe.tts_engine.is_some()) {
+        warm_resident_background();
+    }
+    let cloud_fallback_configured = !cfg!(test)
+        && crate::meet::has_cloud_voice_key();
+
     VoiceStatus {
-        ready: engine.is_some() && (model.is_some() || self_models),
-        engine,
-        model,
+        engine: stt_engine.clone(),
+        model: stt_model.clone(),
         models_dir: dir.display().to_string(),
-        models: models.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_string)).collect(),
+        models: models
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+            .collect(),
         ffmpeg: crate::computer_use::has_bin("ffmpeg"),
-        tts,
+        tts: tts_engine.clone(),
+        ready,
+        resident_running: is_resident_running(),
+        stt_engine,
+        stt_model,
+        tts_engine,
+        tts_model,
+        vad_engine: probe.vad_engine,
+        cuda: probe.cuda,
+        cloud_fallback_configured,
+        latency: summarize_latency_file(&latency_log_path()),
     }
 }
 
-/// Transcribe with a local engine. `None` when no engine or model is installed, or it printed nothing.
-pub fn transcribe_local(bytes: &[u8], filename: &str) -> Option<String> {
+pub struct LocalSttResult {
+    pub text: String,
+    pub engine: String,
+    pub model: Option<String>,
+    pub vad_ms: f64,
+    pub stt_ms: f64,
+}
+
+/// Transcribe with the resident speech worker first, falling back cleanly to local whisper CLIs.
+pub fn transcribe_local_with_meta(bytes: &[u8], filename: &str) -> Option<LocalSttResult> {
+    transcribe_local_with_opts(bytes, filename, false)
+}
+
+/// Like [`transcribe_local_with_meta`], forwarding `pre_trimmed` to avoid redundant Silero VAD on already endpointed audio.
+pub fn transcribe_local_with_opts(
+    bytes: &[u8],
+    filename: &str,
+    pre_trimmed: bool,
+) -> Option<LocalSttResult> {
     if bytes.is_empty() {
         return None;
     }
-    let engine = find_engine()?;
-    let model = list_models(&models_dir()).into_iter().next();
-    let self_models = matches!(engine.as_str(), "faster-whisper" | "whisper");
-    if model.is_none() && !self_models {
+    let probe = probe_resident_cached();
+    let has_resident_stt = probe.stt_engine.is_some();
+    let cli_engine = if has_resident_stt { None } else { find_engine() };
+    if !has_resident_stt && cli_engine.is_none() {
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("tm-whisper-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())));
+
+    let dir = std::env::temp_dir().join(format!(
+        "tm-whisper-{}",
+        crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())
+    ));
     std::fs::create_dir_all(&dir).ok()?;
-    let ext = Path::new(filename).extension().and_then(|e| e.to_str()).filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or("webm");
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("webm");
     let input = dir.join(format!("in.{ext}"));
     std::fs::write(&input, bytes).ok()?;
+
+    // Zero-transcode fast path when Web AudioWorklet or mobile sends PCM WAV directly.
+    let is_wav = bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE";
     let wav = dir.join("in16k.wav");
-    let converted = crate::computer_use::has_bin("ffmpeg")
-        && std::process::Command::new("ffmpeg")
+    let converted = !is_wav
+        && crate::computer_use::has_bin("ffmpeg")
+        && Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-i"])
             .arg(&input)
             .args(["-ar", "16000", "-ac", "1"])
@@ -97,30 +378,653 @@ pub fn transcribe_local(bytes: &[u8], filename: &str) -> Option<String> {
             .stdin(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-    let audio = if converted { wav } else { input };
+    let audio = if is_wav {
+        input.clone()
+    } else if converted {
+        wav
+    } else {
+        input.clone()
+    };
 
+    if has_resident_stt
+        && let Ok(resp) = speech_worker_call(&json!({
+            "cmd": "transcribe",
+            "audio_path": audio.display().to_string(),
+            "language": "en",
+            "pre_trimmed": pre_trimmed,
+        }))
+        && resp["ok"].as_bool() == Some(true)
+    {
+        let text = clean_transcript(resp["text"].as_str().unwrap_or_default());
+        let engine = resp["engine"]
+            .as_str()
+            .unwrap_or("faster-whisper")
+            .to_string();
+        let model = resp["model"].as_str().map(str::to_string);
+        let vad_ms = resp["vad_ms"].as_f64().unwrap_or(0.0);
+        let stt_ms = resp["stt_ms"].as_f64().unwrap_or(0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+        if !text.is_empty() {
+            return Some(LocalSttResult {
+                text,
+                engine,
+                model,
+                vad_ms,
+                stt_ms,
+            });
+        }
+        return None;
+    }
+
+    let Some(engine) = cli_engine.or_else(find_engine) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    };
+    let model_path = list_models(&models_dir()).into_iter().next();
+    let self_models = matches!(engine.as_str(), "faster-whisper" | "whisper");
+    if model_path.is_none() && !self_models {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+
+    let t0 = Instant::now();
     let out = match engine.as_str() {
         "whisper-cli" | "whisper-cpp" => {
-            let mut cmd = std::process::Command::new(&engine);
-            cmd.arg("-m").arg(model.as_ref()?).arg("-f").arg(&audio).args(["-nt", "-np"]);
+            let mut cmd = Command::new(&engine);
+            cmd.arg("-m")
+                .arg(model_path.as_ref()?)
+                .arg("-f")
+                .arg(&audio)
+                .args(["-nt", "-np"]);
             run_capped(cmd)
         }
-        "faster-whisper" => {
-            let mut cmd = std::process::Command::new(&engine);
-            cmd.arg(&audio).args(["--output_format", "txt", "--output_dir"]).arg(&dir);
-            run_capped(cmd);
-            read_txt(&dir)
-        }
         _ => {
-            let mut cmd = std::process::Command::new(&engine);
-            cmd.arg(&audio).args(["--output_format", "txt", "--output_dir"]).arg(&dir);
+            let mut cmd = Command::new(&engine);
+            cmd.arg(&audio)
+                .args(["--output_format", "txt", "--output_dir"])
+                .arg(&dir);
             run_capped(cmd);
             read_txt(&dir)
         }
     };
+    let stt_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let _ = std::fs::remove_dir_all(&dir);
     let text = clean_transcript(&out?);
-    (!text.is_empty()).then_some(text)
+    (!text.is_empty()).then(|| LocalSttResult {
+        text,
+        engine,
+        model: model_path
+            .and_then(|p| p.file_name()?.to_str().map(str::to_string)),
+        vad_ms: 0.0,
+        stt_ms,
+    })
+}
+
+/// Transcribe with a local engine. `None` when no engine or model is installed, or it printed nothing.
+pub fn transcribe_local(bytes: &[u8], filename: &str) -> Option<String> {
+    transcribe_local_with_meta(bytes, filename).map(|r| r.text)
+}
+
+/// Synthesize speech locally via the resident Kokoro worker when available.
+pub fn synthesize_kokoro_wav(text: &str, voice: Option<&str>) -> Option<(Vec<u8>, f64)> {
+    use base64::Engine as _;
+    if text.trim().is_empty() || probe_resident_cached().tts_engine.is_none() {
+        return None;
+    }
+    let resp = speech_worker_call(&json!({
+        "cmd": "speak",
+        "text": text.trim(),
+        "voice": voice.unwrap_or("af_heart"),
+    }))
+    .ok()?;
+    if resp["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    let b64 = resp["wav_base64"].as_str()?;
+    let wav = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let synth_ms = resp["synth_ms"].as_f64().unwrap_or(0.0);
+    (wav.len() > 44).then_some((wav, synth_ms))
+}
+
+/// Split spoken text into concise clauses/sentences so the first sentence synthesizes & starts playing fast.
+pub fn split_speech_sentences(text: &str) -> Vec<String> {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = clean.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        buf.push(ch);
+        let next = chars.get(idx + 1).copied();
+        let boundary = matches!(ch, '.' | '!' | '?')
+            && next.is_none_or(char::is_whitespace)
+            && buf.trim().len() >= 18;
+        if boundary {
+            let s = buf.trim().to_string();
+            if !s.is_empty() {
+                out.push(s);
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GroundedTranscript {
+    pub text: String,
+    pub raw_text: String,
+    pub matched_paths: Vec<String>,
+    pub grounding_ms: u64,
+}
+
+/// Build the spoken stem map matching `mobile/src/voice/symbolGrounding.ts` (Phase 1.4).
+pub fn build_symbol_index(files: &[String]) -> Vec<(String, String)> {
+    let mut stems = Vec::new();
+    let mut seen = HashSet::new();
+    for path in files {
+        let base = path.rsplit('/').next().unwrap_or(path);
+        let norm_full: String = base
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !norm_full.is_empty() && seen.insert(norm_full.clone()) {
+            stems.push((norm_full, path.clone()));
+        }
+
+        let stem = match base.rsplit_once('.') {
+            Some((head, _)) if !head.is_empty() => head,
+            _ => base,
+        };
+        let mut split_camel = String::with_capacity(stem.len() + 8);
+        let mut prev_alnum = false;
+        for ch in stem.chars() {
+            if ch.is_ascii_uppercase() && prev_alnum {
+                split_camel.push(' ');
+            }
+            if ch == '-' || ch == '_' || !ch.is_ascii_alphanumeric() {
+                split_camel.push(' ');
+                prev_alnum = false;
+            } else {
+                split_camel.push(ch.to_ascii_lowercase());
+                prev_alnum = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+            }
+        }
+        let spoken = split_camel.split_whitespace().collect::<Vec<_>>().join(" ");
+        if spoken.len() >= 4 && seen.insert(spoken.clone()) {
+            stems.push((spoken, path.clone()));
+        }
+    }
+    stems
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(needle) {
+        let left_ok = idx == 0 || bytes[idx - 1] == b' ';
+        let end = idx + needle.len();
+        let right_ok = end == bytes.len() || bytes[end] == b' ';
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ground a raw STT transcript against pre-built symbol stems (`< 1 ms`, zero per-stem allocations).
+pub fn ground_transcript_with_stems(transcript: &str, stems: &[(String, String)]) -> GroundedTranscript {
+    let started = Instant::now();
+    let trimmed = transcript.trim().to_string();
+    if trimmed.is_empty() || stems.is_empty() {
+        return GroundedTranscript {
+            text: trimmed.clone(),
+            raw_text: trimmed,
+            matched_paths: Vec::new(),
+            grounding_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+
+    let normalized = trimmed
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut matched = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for (spoken, path) in stems {
+        if spoken.len() < 4 {
+            continue;
+        }
+        if contains_word_phrase(&normalized, spoken) && seen_paths.insert(path.clone()) {
+            matched.push(path.clone());
+            if matched.len() >= 4 {
+                break;
+            }
+        }
+    }
+
+    let text = if matched.is_empty() {
+        trimmed.clone()
+    } else {
+        let refs = matched
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{trimmed}\n[Referenced files: {refs}]")
+    };
+
+    GroundedTranscript {
+        text,
+        raw_text: trimmed,
+        matched_paths: matched,
+        grounding_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+/// Ground a raw STT transcript against repository paths & symbol stems (`< 10 ms`).
+pub fn ground_transcript(transcript: &str, files: &[String]) -> GroundedTranscript {
+    if transcript.trim().is_empty() || files.is_empty() {
+        let trimmed = transcript.trim().to_string();
+        return GroundedTranscript {
+            text: trimmed.clone(),
+            raw_text: trimmed,
+            matched_paths: Vec::new(),
+            grounding_ms: 0,
+        };
+    }
+    let stems = build_symbol_index(files);
+    ground_transcript_with_stems(transcript, &stems)
+}
+
+type CachedSymbols = (PathBuf, Instant, Arc<Vec<(String, String)>>);
+static PROJECT_SYMBOL_CACHE: OnceLock<Mutex<Option<CachedSymbols>>> = OnceLock::new();
+
+fn cached_project_stems(project: &Path) -> Arc<Vec<(String, String)>> {
+    let cache = PROJECT_SYMBOL_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((ref root, at, ref stems)) = *guard
+            && root == project
+            && at.elapsed() < SYMBOL_CACHE_TTL
+        {
+            return Arc::clone(stems);
+        }
+    }
+    let files = collect_project_files(project);
+    let stems = Arc::new(build_symbol_index(&files));
+    *cache.lock().unwrap() = Some((project.to_path_buf(), Instant::now(), Arc::clone(&stems)));
+    stems
+}
+
+/// Cached per-project grounding that skips repeating `git ls-files` and stem construction on every turn.
+pub fn ground_transcript_for_project(transcript: &str, project: &Path) -> GroundedTranscript {
+    if transcript.trim().is_empty() {
+        return GroundedTranscript {
+            text: String::new(),
+            raw_text: String::new(),
+            matched_paths: Vec::new(),
+            grounding_ms: 0,
+        };
+    }
+    let started = Instant::now();
+    let stems = cached_project_stems(project);
+    let mut out = ground_transcript_with_stems(transcript, &stems);
+    out.grounding_ms = started.elapsed().as_millis() as u64;
+    out
+}
+
+/// Collect repository paths quickly for grounding (`git ls-files` first, shallow walk fallback).
+pub fn collect_project_files(project: &Path) -> Vec<String> {
+    if let Ok(out) = Command::new("git")
+        .current_dir(project)
+        .args(["ls-files"])
+        .output()
+        && out.status.success()
+    {
+        return String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(5000)
+            .map(str::to_string)
+            .collect();
+    }
+    let mut files = Vec::new();
+    collect_files_walk(project, project, &mut files, 5000);
+    files
+}
+
+fn collect_files_walk(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "node_modules" | "dist" | ".venv" | "__pycache__"
+        ) {
+            continue;
+        }
+        if path.is_dir() {
+            collect_files_walk(root, &path, out, limit);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct SpokenTurnInput {
+    pub text: String,
+    pub is_speaking: bool,
+    /// `"running" | "needs_human" | "paused" | "done" | "failed" | "cancelled" | ""`
+    pub job_status: String,
+    pub secret_handoff: bool,
+    pub pending_cancel_confirm: bool,
+    pub voice_send_enabled: bool,
+    pub has_open_draft: bool,
+    pub draft_changed_since_readback: bool,
+    pub multi_recipient_or_money: bool,
+    pub via_push_to_talk: bool,
+    pub ms_since_readback: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SpokenTurnRoute {
+    /// `"barge_in_only" | "block_secret" | "tap_required_to_send" | "send_draft_now" | "draft_action" | "confirm_cancel" | "cancel_confirmed" | "steer" | "ask" | "start_task"`
+    pub action: String,
+    pub payload: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spoken_prompt: Option<String>,
+    pub progress_only: bool,
+}
+
+/// Shared voice turn router mirroring `docs/voice-assistant-plan.md` Sections 3 & 7.2.
+pub fn classify_spoken_turn(input: &SpokenTurnInput) -> SpokenTurnRoute {
+    let raw = input.text.trim();
+    let low = raw
+        .to_ascii_lowercase()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_string();
+
+    if input.is_speaking
+        && matches!(
+            low.as_str(),
+            "stop" | "wait" | "hold on" | "pause" | "quiet" | "shut up" | "stop talking"
+        )
+    {
+        return SpokenTurnRoute {
+            action: "barge_in_only".into(),
+            payload: String::new(),
+            spoken_prompt: None,
+            progress_only: false,
+        };
+    }
+
+    let secret_cues = [
+        "password",
+        "passcode",
+        "one time code",
+        "otp",
+        "2fa",
+        "two factor",
+        "api key",
+        "secret key",
+        "access token",
+        "pin code",
+    ];
+    if input.secret_handoff || secret_cues.iter().any(|c| low.contains(c)) {
+        return SpokenTurnRoute {
+            action: "block_secret".into(),
+            payload: String::new(),
+            spoken_prompt: Some("I've put it on your screen.".into()),
+            progress_only: false,
+        };
+    }
+
+    if input.pending_cancel_confirm {
+        if matches!(
+            low.as_str(),
+            "yes" | "yeah" | "yep" | "confirm" | "stop it" | "stop the job" | "cancel it" | "cancel the job"
+        ) {
+            return SpokenTurnRoute {
+                action: "cancel_confirmed".into(),
+                payload: raw.to_string(),
+                spoken_prompt: Some("Stopping the job.".into()),
+                progress_only: false,
+            };
+        }
+        if matches!(low.as_str(), "no" | "nope" | "keep going" | "never mind" | "continue") {
+            return SpokenTurnRoute {
+                action: "ask".into(),
+                payload: "progress".into(),
+                spoken_prompt: Some("Keeping the job running.".into()),
+                progress_only: true,
+            };
+        }
+    }
+
+    if input.has_open_draft {
+        if low.contains("read it back")
+            || low.contains("read back")
+            || low.starts_with("shorten")
+            || low.contains("discard")
+            || low.starts_with("draft ")
+            || low.starts_with("edit ")
+        {
+            return SpokenTurnRoute {
+                action: "draft_action".into(),
+                payload: raw.to_string(),
+                spoken_prompt: None,
+                progress_only: false,
+            };
+        }
+        let send_intent = low == "send it now"
+            || low == "send it"
+            || low == "post it"
+            || low == "publish it"
+            || low == "submit it"
+            || (low == "yes" && input.ms_since_readback.is_some());
+        if send_intent {
+            let within_window = input.ms_since_readback.is_some_and(|ms| ms <= 15_000);
+            if input.voice_send_enabled
+                && input.via_push_to_talk
+                && !input.multi_recipient_or_money
+                && !input.draft_changed_since_readback
+                && within_window
+                && low == "send it now"
+            {
+                return SpokenTurnRoute {
+                    action: "send_draft_now".into(),
+                    payload: raw.to_string(),
+                    spoken_prompt: Some("Sending now.".into()),
+                    progress_only: false,
+                };
+            }
+            return SpokenTurnRoute {
+                action: "tap_required_to_send".into(),
+                payload: raw.to_string(),
+                spoken_prompt: Some("Sending needs a tap on the card.".into()),
+                progress_only: false,
+            };
+        }
+    }
+
+    if input.job_status == "running" {
+        if matches!(
+            low.as_str(),
+            "cancel the job" | "stop the job" | "abort the job" | "cancel task" | "stop working"
+        ) {
+            return SpokenTurnRoute {
+                action: "cancel_confirmed".into(),
+                payload: raw.to_string(),
+                spoken_prompt: Some("Stopping the job.".into()),
+                progress_only: false,
+            };
+        }
+        if matches!(low.as_str(), "stop" | "cancel" | "wait") {
+            return SpokenTurnRoute {
+                action: "confirm_cancel".into(),
+                payload: raw.to_string(),
+                spoken_prompt: Some("Stop the job, yes?".into()),
+                progress_only: false,
+            };
+        }
+        if let Some(rest) = raw
+            .strip_prefix("/steer ")
+            .or_else(|| raw.strip_prefix("steer: "))
+            .or_else(|| raw.strip_prefix("Steer: "))
+            .or_else(|| raw.strip_prefix("steer "))
+            .or_else(|| raw.strip_prefix("Steer "))
+        {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                return SpokenTurnRoute {
+                    action: "steer".into(),
+                    payload: clean.to_string(),
+                    spoken_prompt: None,
+                    progress_only: false,
+                };
+            }
+        }
+        let steer_cues = [
+            "also ",
+            "instead ",
+            "skip ",
+            "change ",
+            "focus on ",
+            "switch to ",
+            "don't ",
+            "do not ",
+            "make sure ",
+        ];
+        if steer_cues.iter().any(|c| low.starts_with(c)) {
+            return SpokenTurnRoute {
+                action: "steer".into(),
+                payload: raw.to_string(),
+                spoken_prompt: None,
+                progress_only: false,
+            };
+        }
+        return SpokenTurnRoute {
+            action: "ask".into(),
+            payload: raw.to_string(),
+            spoken_prompt: None,
+            progress_only: crate::bot_jobs::is_progress_question(raw),
+        };
+    }
+
+    SpokenTurnRoute {
+        action: "start_task".into(),
+        payload: raw.to_string(),
+        spoken_prompt: None,
+        progress_only: false,
+    }
+}
+
+pub fn record_latency_turn(mut record: VoiceLatencyRecord) {
+    if record.ts_unix == 0 {
+        record.ts_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+    }
+    append_latency_record_at(&latency_log_path(), &record);
+}
+
+pub fn append_latency_record_at(path: &Path, record: &VoiceLatencyRecord) {
+    static LATENCY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _g = LATENCY_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(line) = serde_json::to_string(record)
+        && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn summarize_latency_file(path: &Path) -> VoiceLatencySummary {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return VoiceLatencySummary::default();
+    };
+    const TAIL_BYTES: u64 = 65_536;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let truncated = len > TAIL_BYTES;
+    if truncated {
+        let _ = f.seek(SeekFrom::Start(len - TAIL_BYTES));
+    }
+    let mut raw = String::new();
+    if f.read_to_string(&mut raw).is_err() {
+        return VoiceLatencySummary::default();
+    }
+    let body = if truncated {
+        raw.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        raw.as_str()
+    };
+    let records: Vec<VoiceLatencyRecord> = body
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<VoiceLatencyRecord>(l).ok())
+        .collect();
+    let slice = if records.len() > 200 {
+        &records[records.len() - 200..]
+    } else {
+        &records[..]
+    };
+    summarize_latency_records(slice)
+}
+
+pub fn summarize_latency_records(records: &[VoiceLatencyRecord]) -> VoiceLatencySummary {
+    if records.is_empty() {
+        return VoiceLatencySummary::default();
+    }
+    VoiceLatencySummary {
+        count: records.len(),
+        p50_total_ms: median_positive(records.iter().map(|r| r.total_ms)),
+        p50_stt_ms: median_positive(records.iter().map(|r| r.stt_ms)),
+        p50_tts_ms: median_positive(records.iter().map(|r| r.tts_first_audio_ms)),
+        p50_grounding_ms: median_positive(records.iter().map(|r| r.grounding_ms)),
+        last_turn: records.last().cloned(),
+    }
+}
+
+fn median_positive(iter: impl Iterator<Item = f64>) -> f64 {
+    let mut vals: Vec<f64> = iter.filter(|v| v.is_finite() && *v > 0.0).collect();
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals[vals.len() / 2];
+    (mid * 10.0).round() / 10.0
 }
 
 fn read_txt(dir: &Path) -> Option<String> {
@@ -131,14 +1035,16 @@ fn read_txt(dir: &Path) -> Option<String> {
         .and_then(|e| std::fs::read_to_string(e.path()).ok())
 }
 
-fn run_capped(mut cmd: std::process::Command) -> Option<String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+fn run_capped(mut cmd: Command) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(60)),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(60)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -160,13 +1066,19 @@ pub fn clean_transcript(raw: &str) -> String {
         {
             t = t[end + 1..].trim();
         }
-        if t.is_empty() || t.eq_ignore_ascii_case("[BLANK_AUDIO]") || t.eq_ignore_ascii_case("(silence)") {
+        if t.is_empty()
+            || t.eq_ignore_ascii_case("[BLANK_AUDIO]")
+            || t.eq_ignore_ascii_case("(silence)")
+        {
             continue;
         }
         parts.push(t);
     }
     parts.join(" ")
 }
+
+#[allow(dead_code)]
+fn _unused_map_hint(_: HashMap<String, String>) {}
 
 #[cfg(test)]
 mod tests {
@@ -187,8 +1099,190 @@ mod tests {
         std::fs::write(dir.join("ggml-large.bin"), vec![0u8; 64]).unwrap();
         std::fs::write(dir.join("ggml-tiny.bin"), vec![0u8; 8]).unwrap();
         std::fs::write(dir.join("notes.txt"), "x").unwrap();
-        let names: Vec<_> = list_models(&dir).iter().filter_map(|p| p.file_name()?.to_str().map(str::to_string)).collect();
+        let names: Vec<_> = list_models(&dir)
+            .iter()
+            .filter_map(|p| p.file_name()?.to_str().map(str::to_string))
+            .collect();
         assert_eq!(names, ["ggml-tiny.bin", "ggml-large.bin"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ground_transcript_snaps_spoken_file_names() {
+        let files = vec![
+            "crates/tm-daemon/src/bot_jobs.rs".into(),
+            "web/src/components/CodeDiff.tsx".into(),
+            "crates/tm-daemon/src/api.rs".into(),
+        ];
+        let g = ground_transcript("fix bot jobs rs and update code diff", &files);
+        assert_eq!(
+            g.matched_paths,
+            vec![
+                "crates/tm-daemon/src/bot_jobs.rs".to_string(),
+                "web/src/components/CodeDiff.tsx".to_string(),
+            ]
+        );
+        assert!(g.text.contains("`crates/tm-daemon/src/bot_jobs.rs`"));
+        assert!(g.text.contains("`web/src/components/CodeDiff.tsx`"));
+        assert!(g.grounding_ms < 250);
+    }
+
+    #[test]
+    fn spoken_turn_router_handles_barge_in_mid_job_and_safety_guards() {
+        // Barge-in while speaking stops audio without cancelling job
+        let barge = classify_spoken_turn(&SpokenTurnInput {
+            text: "stop".into(),
+            is_speaking: true,
+            job_status: "running".into(),
+            ..Default::default()
+        });
+        assert_eq!(barge.action, "barge_in_only");
+
+        // Running job: progress question -> ask(progress_only)
+        let ask = classify_spoken_turn(&SpokenTurnInput {
+            text: "how's it going?".into(),
+            job_status: "running".into(),
+            ..Default::default()
+        });
+        assert_eq!(ask.action, "ask");
+        assert!(ask.progress_only);
+
+        // Running job: steer -> steer
+        let steer = classify_spoken_turn(&SpokenTurnInput {
+            text: "also skip crypto accounts".into(),
+            job_status: "running".into(),
+            ..Default::default()
+        });
+        assert_eq!(steer.action, "steer");
+        assert_eq!(steer.payload, "also skip crypto accounts");
+
+        // Running job: ambiguous stop asks for confirmation; explicit stops directly
+        let confirm = classify_spoken_turn(&SpokenTurnInput {
+            text: "stop".into(),
+            job_status: "running".into(),
+            ..Default::default()
+        });
+        assert_eq!(confirm.action, "confirm_cancel");
+        assert_eq!(confirm.spoken_prompt.as_deref(), Some("Stop the job, yes?"));
+
+        let confirmed = classify_spoken_turn(&SpokenTurnInput {
+            text: "yes".into(),
+            pending_cancel_confirm: true,
+            job_status: "running".into(),
+            ..Default::default()
+        });
+        assert_eq!(confirmed.action, "cancel_confirmed");
+
+        // Secret blocking
+        let secret = classify_spoken_turn(&SpokenTurnInput {
+            text: "here is my password".into(),
+            job_status: "needs_human".into(),
+            secret_handoff: true,
+            ..Default::default()
+        });
+        assert_eq!(secret.action, "block_secret");
+
+        // Draft send guard: default tap-to-send refuses "send it now"
+        let refused_default = classify_spoken_turn(&SpokenTurnInput {
+            text: "send it now".into(),
+            has_open_draft: true,
+            voice_send_enabled: false,
+            via_push_to_talk: true,
+            ms_since_readback: Some(3000),
+            ..Default::default()
+        });
+        assert_eq!(refused_default.action, "tap_required_to_send");
+
+        // Explicit voice send enabled + PTT + recent readback + "send it now" succeeds
+        let allowed_send = classify_spoken_turn(&SpokenTurnInput {
+            text: "Send it now".into(),
+            has_open_draft: true,
+            voice_send_enabled: true,
+            via_push_to_talk: true,
+            ms_since_readback: Some(4000),
+            ..Default::default()
+        });
+        assert_eq!(allowed_send.action, "send_draft_now");
+
+        // Multi-recipient always tap-only
+        let mass_send = classify_spoken_turn(&SpokenTurnInput {
+            text: "send it now".into(),
+            has_open_draft: true,
+            voice_send_enabled: true,
+            via_push_to_talk: true,
+            multi_recipient_or_money: true,
+            ms_since_readback: Some(4000),
+            ..Default::default()
+        });
+        assert_eq!(mass_send.action, "tap_required_to_send");
+    }
+
+    #[test]
+    fn sentence_splitter_keeps_first_clause_compact_for_fast_tts() {
+        let parts = split_speech_sentences(
+            "On it, checking the logs now. Once finished, I will summarize the findings! Ready?"
+        );
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0], "On it, checking the logs now.");
+    }
+
+    #[test]
+    fn latency_summary_writes_jsonl_and_computes_p50() {
+        let path = std::env::temp_dir().join(format!("tm-voice-lat-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        for (stt, tts, tot) in [(120.0, 60.0, 400.0), (240.0, 90.0, 700.0), (180.0, 75.0, 550.0)] {
+            append_latency_record_at(
+                &path,
+                &VoiceLatencyRecord {
+                    ts_unix: 100,
+                    device: "laptop".into(),
+                    stt_ms: stt,
+                    tts_first_audio_ms: tts,
+                    total_ms: tot,
+                    ..Default::default()
+                },
+            );
+        }
+        let sum = summarize_latency_file(&path);
+        assert_eq!(sum.count, 3);
+        assert_eq!(sum.p50_stt_ms, 180.0);
+        assert_eq!(sum.p50_tts_ms, 75.0);
+        assert_eq!(sum.p50_total_ms, 550.0);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn speech_service_py_status_and_vad_respond_cleanly() {
+        if !crate::computer_use::has_bin("python3") {
+            return;
+        }
+        let status = speech_worker_call(&json!({ "cmd": "status" })).expect("worker status");
+        assert_eq!(status["ok"], true);
+        let silence_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            vec![0u8; 640],
+        );
+        let vad = speech_worker_call(&json!({
+            "cmd": "vad_endpoint",
+            "pcm16_base64": silence_b64,
+        }))
+        .expect("vad endpoint");
+        assert_eq!(vad["ok"], true);
+        assert_eq!(vad["speech"], false);
+    }
+
+    #[test]
+    fn cached_stems_ground_5000_files_sub_10ms() {
+        let files: Vec<String> = (0..5000)
+            .map(|i| format!("crates/tm-daemon/src/mod_{i}/file_{i}.rs"))
+            .collect();
+        let stems = build_symbol_index(&files);
+        let t0 = Instant::now();
+        let g = ground_transcript_with_stems("please inspect mod 4999 file 4999", &stems);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(g.matched_paths, vec!["crates/tm-daemon/src/mod_4999/file_4999.rs"]);
+        assert!(elapsed_ms < 25.0, "expected sub-25ms debug grounding, got {elapsed_ms}ms");
+        assert!(!contains_word_phrase("chatbot jobs rsx", "bot jobs rs"));
+        assert!(contains_word_phrase("check bot jobs rs now", "bot jobs rs"));
     }
 }

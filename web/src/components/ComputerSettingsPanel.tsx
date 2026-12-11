@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, RefreshCw, Save } from "lucide-react";
-import { api, type ComputerSettings, type Provider } from "../api";
+import { api, type ComputerSettings, type Provider, type VoiceStatusView } from "../api";
 import { toast } from "../overlay";
 import { refreshProvider, useProviders } from "../query";
 import { Switch } from "../ui";
@@ -23,6 +23,10 @@ const DEFAULT_COMPUTER_SETTINGS: ComputerSettings = {
   capture_settle_ms: 120,
   strict_verification: true,
   allow_terminal: true,
+  voice_send_enabled: false,
+  voice_milestone_narration: false,
+  voice_cloud_fallback: true,
+  voice_endpoint_ms: 320,
 };
 
 const PPTX_THEME_OPTIONS = [
@@ -51,12 +55,17 @@ export function ComputerSettingsPanel({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [openingLogin, setOpeningLogin] = useState(false);
+  const [voiceInfo, setVoiceInfo] = useState<VoiceStatusView | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const s = await api.computerSettings();
+      const [s, v] = await Promise.all([
+        api.computerSettings(),
+        api.voiceStatus().catch(() => null),
+      ]);
       setForm(s);
+      if (v) setVoiceInfo(v);
     } catch (err) {
       toast("Could not load Computer settings", err instanceof Error ? err.message : String(err));
     } finally {
@@ -343,6 +352,82 @@ export function ComputerSettingsPanel({
             />
           </label>
         </div>
+      </div>
+
+      <div className="comp-settings-group">
+        <div className="comp-settings-title">Local Voice &amp; Speech Latency</div>
+        <div className="comp-settings-toggles">
+          <div className="row between gap small">
+            <div>
+              <div className="small strong">Sending by voice</div>
+              <div className="small muted">
+                Default is tap-to-send. When enabled, sending requires push-to-talk, a read-back, and saying &ldquo;send it now&rdquo; within 15s.
+              </div>
+            </div>
+            <Switch
+              on={Boolean(form.voice_send_enabled)}
+              label="Sending by voice"
+              testId="voice-send-enabled-switch"
+              onChange={(v) => setForm((f) => ({ ...f, voice_send_enabled: v }))}
+            />
+          </div>
+          <div className="row between gap small">
+            <div>
+              <div className="small strong">Speak milestones while working</div>
+              <div className="small muted">Narrate major checkpoints aloud during background jobs (rate-limited; off by default).</div>
+            </div>
+            <Switch
+              on={Boolean(form.voice_milestone_narration)}
+              label="Speak milestones while working"
+              testId="voice-milestone-narration-switch"
+              onChange={(v) => setForm((f) => ({ ...f, voice_milestone_narration: v }))}
+            />
+          </div>
+          <div className="row between gap small">
+            <div>
+              <div className="small strong">Cloud provider voice fallback</div>
+              <div className="small muted">Fall back to configured provider STT/TTS only when local speech engines cannot run.</div>
+            </div>
+            <Switch
+              on={form.voice_cloud_fallback !== false}
+              label="Cloud provider voice fallback"
+              testId="voice-cloud-fallback-switch"
+              onChange={(v) => setForm((f) => ({ ...f, voice_cloud_fallback: v }))}
+            />
+          </div>
+        </div>
+        <div className="comp-settings-grid">
+          <label className="comp-settings-field">
+            <span className="small muted">VAD silence endpoint (ms, 180–1500)</span>
+            <input
+              type="number"
+              min={180}
+              max={1500}
+              className="mono"
+              value={form.voice_endpoint_ms ?? 320}
+              onChange={(e) =>
+                setForm((f) => ({ ...f, voice_endpoint_ms: Number(e.target.value) || 320 }))
+              }
+            />
+          </label>
+          <div className="comp-settings-field">
+            <span className="small muted">Local speech engines</span>
+            <div className="small mono" data-testid="voice-engine-summary">
+              {voiceInfo
+                ? `STT: ${voiceInfo.stt_engine ?? "none"}${voiceInfo.stt_model ? ` (${voiceInfo.stt_model})` : ""} · TTS: ${voiceInfo.tts_engine ?? "none"} · VAD: ${voiceInfo.vad_engine ?? "energy"}${voiceInfo.cuda ? " · CUDA" : ""}`
+                : "Checking local engines…"}
+            </div>
+          </div>
+        </div>
+        {voiceInfo?.latency && (
+          <div className="voice-latency-grid small mono" data-testid="voice-latency-summary">
+            <span>Turns: {voiceInfo.latency.count}</span>
+            <span>p50 total: {voiceInfo.latency.p50_total_ms} ms</span>
+            <span>p50 STT: {voiceInfo.latency.p50_stt_ms} ms</span>
+            <span>p50 TTS: {voiceInfo.latency.p50_tts_ms} ms</span>
+            <span>p50 ground: {voiceInfo.latency.p50_grounding_ms} ms</span>
+          </div>
+        )}
       </div>
 
       <div className="comp-settings-group">

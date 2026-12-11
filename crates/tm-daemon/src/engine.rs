@@ -133,6 +133,31 @@ struct ParkedPage {
     was_race: bool,
 }
 
+/// Typed error returned when creating or recovering a worker git worktree fails even after
+/// pruning stale registrations and trying a fallback worktree label.
+#[derive(Debug, Clone)]
+pub struct WorktreeSetupError {
+    pub label: String,
+    pub path: PathBuf,
+    pub detail: String,
+    pub next_step: String,
+}
+
+impl std::fmt::Display for WorktreeSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not prepare worktree `{}` at {}: {}. Next step: {}",
+            self.label,
+            self.path.display(),
+            self.detail,
+            self.next_step
+        )
+    }
+}
+
+impl std::error::Error for WorktreeSetupError {}
+
 /// What [`Driver::join_one`] woke up for.
 enum Joined {
     Job(Result<(PageId, usize, WorkerJob), tokio::task::JoinError>),
@@ -560,6 +585,9 @@ struct Driver {
     /// Untracked files created by `taskmaster.yaml` setup/copy before the worker ran, so
     /// ownership checks do not reject setup artifacts like `.ready`.
     setup_artifacts: HashMap<PathBuf, HashMap<String, Option<String>>>,
+    /// Worktrees whose `.git` was relocated by a worker and restored by Taskmaster, kept so
+    /// failure messages and discarded-attempt logs can name the foreign git dir and commits.
+    relocated_git: HashMap<PathBuf, git::Relocated>,
     /// Guards [`Driver::finalize`] so end-of-run cleanup/delivery/reporting runs once per turn.
     finalized: bool,
     /// Pages whose most recent repair produced no diff and was counted as passed.
@@ -597,6 +625,42 @@ struct Driver {
     brownfield_scope_brief: String,
     /// Check timings from the latest verification barrier pass, saved into `report.json`.
     last_timings: Vec<Timing>,
+    /// Run started via deterministic fast-path (single-unit worker without Master Planning).
+    fast_path_active: bool,
+    /// Worker escalated from fast-path back to Master Planning; do not re-enter fast-path.
+    fast_path_escalated: bool,
+    /// Worker partial-work handover notes captured on `escalate_to_planner`.
+    fast_path_handover: Option<String>,
+    /// Original user prompt retained across fast-path -> full planner escalation.
+    original_prompt: Option<String>,
+    /// Tracks whether `prepare_run_env` has already run in this phase (supports lazy fast-path deferral).
+    verify_venv_prepared: bool,
+    /// Quota / rate-limit retry attempts already taken per unit in this driver invocation.
+    quota_retries: HashMap<PageId, u32>,
+    /// Units that already switched to configured fallback harness after a quota/auth limit.
+    quota_fallbacks: BTreeSet<PageId>,
+    /// Per-unit harness+model override when a unit fails over to `quota.fallback_harness`.
+    page_harness_overrides: HashMap<PageId, (Arc<dyn Harness>, Option<String>)>,
+    /// Preserved worktree directories from paused/limit-stopped units so resume picks up without losing work.
+    preserved_worktrees: HashMap<PageId, PathBuf>,
+    /// Latest per-unit checkpoint metadata mirrored into `.taskmaster/runs/<id>/state.json`.
+    unit_checkpoints: BTreeMap<String, crate::store::UnitCheckpointState>,
+    /// Optional quota/auth pause status recorded on terminal stop `(paused_reason, retry_at_unix)`.
+    last_limit_pause: Option<(String, Option<u64>)>,
+    /// Pause state when the estimate-relative budget guard stops the run so the UI can show Continue/Switch/Stop.
+    last_budget_pause: Option<BudgetPause>,
+}
+
+#[derive(Debug, Clone)]
+struct BudgetPause {
+    kind: &'static str,
+    spent_usd: f64,
+    budget_usd: f64,
+    estimate_usd: f64,
+    spent_tokens: u64,
+    budget_tokens: u64,
+    estimate_tokens: u64,
+    sentence: String,
 }
 
 /// Context token guard above which a warm worker session is retired rather than reused for a
@@ -672,6 +736,9 @@ impl Drop for Driver {
             return;
         }
         for path in std::mem::take(&mut self.trees) {
+            if self.preserved_worktrees.values().any(|p| p == &path) {
+                continue;
+            }
             let _ = git::remove_worktree(&self.project, &path);
             let _ = fs::remove_dir_all(&path);
         }
@@ -830,8 +897,15 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     );
     agent_tools.attach_dev_tools(dev_tools.clone());
     agent_tools.attach_status_tools(status_tools.clone());
+    if let Some(launcher) = &config.run_launcher {
+        agent_tools.attach_run_launcher(launcher.clone());
+    }
+    if let Some(invalidator) = &config.flags_invalidator {
+        agent_tools.attach_flags_invalidator(invalidator.clone());
+    }
     if let Some(code) = &code {
         code.attach_agent_tools(agent_tools.clone());
+        code.attach_dev_tools(dev_tools.clone());
     }
     let swarm_tools = crate::swarm::SwarmTools::new(
         project.clone(),
@@ -842,8 +916,11 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
     // Local computer use (`computer_screen`, `computer_act`) + Virtual Chrome CDP DOM bridge
     // (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_click`, `browser_eval`) so coding
     // runs can set up local services, dashboards, or desktop dependencies while coding.
-    let computer_enabled =
-        config.computer_use.unwrap_or(loaded_settings.computer_use) || crate::computer_use::computer_use_env_enabled();
+    let computer_enabled = meta
+        .computer_use
+        .or(config.computer_use)
+        .unwrap_or(loaded_settings.computer_use)
+        || crate::computer_use::computer_use_env_enabled();
     agent_tools.set_computer_use(computer_enabled);
     let computer_tools = crate::computer_use::ComputerTools::new(computer_enabled, live.clone());
     let browser_cdp_tools = crate::browser_cdp::BrowserCdpTools::for_coding_run(computer_enabled);
@@ -920,11 +997,46 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         }
     }
 
-    let resumed_sessions = if !events.is_empty() {
+    let mut resumed_sessions = if !events.is_empty() {
         recover_resumed_sessions(&live, &id)
     } else {
         HashMap::new()
     };
+    let loaded_checkpoint = records.run_state(&id).ok().flatten();
+    let mut preserved_worktrees: HashMap<PageId, PathBuf> = HashMap::new();
+    let mut unit_checkpoints: BTreeMap<String, crate::store::UnitCheckpointState> = BTreeMap::new();
+    if let Some(ref st) = loaded_checkpoint {
+        let mut passed_count = 0usize;
+        for (unit_id, unit_st) in &st.units {
+            unit_checkpoints.insert(unit_id.clone(), unit_st.clone());
+            if unit_st.status == "passed" {
+                passed_count += 1;
+                continue;
+            }
+            if matches!(unit_st.status.as_str(), "paused_quota" | "needs_auth" | "failed" | "building") {
+                if let Some(ref raw_wt) = unit_st.worktree {
+                    let wt = PathBuf::from(raw_wt);
+                    if wt.is_dir() {
+                        preserved_worktrees.insert(unit_id.clone(), wt);
+                    }
+                }
+                if let Some(ref sess) = unit_st.session_id
+                    && let Some(ref h) = unit_st.harness
+                {
+                    let canonical = crate::usage::canonical_provider(h);
+                    resumed_sessions
+                        .entry((format!("page:{unit_id}"), canonical))
+                        .or_insert_with(|| sess.clone());
+                }
+            }
+        }
+        if passed_count > 0 || !preserved_worktrees.is_empty() {
+            eprintln!(
+                "taskmaster: loaded state.json (skipping {passed_count} finished unit(s), restoring {} preserved worktree(s))",
+                preserved_worktrees.len()
+            );
+        }
+    }
     let open_calls = if held.is_empty() { HashMap::new() } else { open_calls(&live, &id) };
 
     let mut driver = Driver {
@@ -997,6 +1109,7 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         race_pages: HashMap::new(),
         project_config,
         setup_artifacts: HashMap::new(),
+        relocated_git: HashMap::new(),
         finalized: false,
         noop_repairs: BTreeSet::new(),
         last_gate_findings: BTreeMap::new(),
@@ -1012,6 +1125,18 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         brownfield_scope: None,
         brownfield_scope_brief: String::new(),
         last_timings: Vec::new(),
+        fast_path_active: false,
+        fast_path_escalated: false,
+        fast_path_handover: None,
+        original_prompt: None,
+        verify_venv_prepared: false,
+        quota_retries: HashMap::new(),
+        quota_fallbacks: BTreeSet::new(),
+        page_harness_overrides: HashMap::new(),
+        preserved_worktrees,
+        unit_checkpoints,
+        last_limit_pause: None,
+        last_budget_pause: None,
     };
     driver.open_tree(meta.base.as_deref())?;
     driver.flow_tools.set_flow_root(driver.tree.clone());
@@ -1048,7 +1173,9 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
             if let Err(err) = driver.finalize(false).await {
                 eprintln!("taskmaster: finalize error: {err:#}");
             }
-            if let Ok(line) = driver.spend_line() {
+            if !driver.config.quiet
+                && let Ok(line) = driver.spend_line()
+            {
                 println!("taskmaster: {line}");
             }
         }
@@ -1215,12 +1342,99 @@ impl Driver {
         Ok(())
     }
 
-    /// Returns `Some((spent_usd, cap_usd))` when this run has reached its configured USD budget.
-    fn budget_exceeded(&self) -> Option<(f64, f64)> {
-        let cap = self.config.max_cost_usd.filter(|c| c.is_finite() && *c > 0.0)?;
+    /// Check both explicit USD budget (`max_cost_usd`) and estimate-relative budget guard.
+    fn budget_breach(&self) -> Option<BudgetPause> {
         let ledger = self.records.ledger(&self.id).ok()?;
-        let spent = totals(&ledger).cost_usd;
-        (spent >= cap).then_some((spent, cap))
+        let sum = totals(&ledger);
+        if let Some(cap) = self.config.max_cost_usd.filter(|c| c.is_finite() && *c > 0.0)
+            && sum.cost_usd >= cap
+        {
+            return Some(BudgetPause {
+                kind: "budget_cap",
+                spent_usd: sum.cost_usd,
+                budget_usd: cap,
+                estimate_usd: self.run.plan.as_ref().map_or(0.0, |p| p.estimate.usd),
+                spent_tokens: sum.fresh,
+                budget_tokens: 0,
+                estimate_tokens: self.run.plan.as_ref().map_or(0, |p| p.estimate.tokens),
+                sentence: format!("Spend (${:.2}) reached the ${:.2} budget cap.", sum.cost_usd, cap),
+            });
+        }
+        if self.config.continue_over_budget {
+            return None;
+        }
+        let mult = self.config.estimate_budget_multiplier;
+        if !mult.is_finite() || mult <= 0.0 {
+            return None;
+        }
+        const MIN_GUARD_ESTIMATE_USD: f64 = 0.05;
+        const MIN_GUARD_ESTIMATE_TOKENS: u64 = 1_000;
+        let plan = self.run.plan.as_ref()?;
+        let est = &plan.estimate;
+        if est.priced && est.usd >= MIN_GUARD_ESTIMATE_USD {
+            let cap_usd = est.usd * mult;
+            if sum.cost_usd >= cap_usd {
+                return Some(BudgetPause {
+                    kind: "estimate_guard",
+                    spent_usd: sum.cost_usd,
+                    budget_usd: cap_usd,
+                    estimate_usd: est.usd,
+                    spent_tokens: sum.fresh,
+                    budget_tokens: 0,
+                    estimate_tokens: est.tokens,
+                    sentence: format!(
+                        "Spend (${:.2}) reached {mult:.1}× the plan estimate (${:.2}).",
+                        sum.cost_usd, est.usd
+                    ),
+                });
+            }
+        } else if est.tokens >= MIN_GUARD_ESTIMATE_TOKENS {
+            let cap_tokens = ((est.tokens as f64) * mult).round().max(1.0) as u64;
+            if sum.fresh >= cap_tokens {
+                return Some(BudgetPause {
+                    kind: "estimate_guard",
+                    spent_usd: sum.cost_usd,
+                    budget_usd: 0.0,
+                    estimate_usd: est.usd,
+                    spent_tokens: sum.fresh,
+                    budget_tokens: cap_tokens,
+                    estimate_tokens: est.tokens,
+                    sentence: format!(
+                        "Token usage ({}) reached {mult:.1}× the plan estimate ({} tokens).",
+                        sum.fresh, est.tokens
+                    ),
+                });
+            }
+        }
+        None
+    }
+
+    /// Returns `Some((spent, cap))` when this run has reached its budget guardrail.
+    fn budget_exceeded(&self) -> Option<(f64, f64)> {
+        self.budget_breach().map(|b| (b.spent_usd, b.budget_usd))
+    }
+
+    fn estimate_overrun_warning(&self) -> Option<String> {
+        const MIN_WARN_ESTIMATE_USD: f64 = 0.05;
+        const MIN_WARN_ESTIMATE_TOKENS: u64 = 1_000;
+        let plan = self.run.plan.as_ref()?;
+        let ledger = self.records.ledger(&self.id).ok()?;
+        let sum = totals(&ledger);
+        let est = &plan.estimate;
+        if est.priced && est.usd >= MIN_WARN_ESTIMATE_USD {
+            if sum.cost_usd > 2.0 * est.usd {
+                return Some(format!(
+                    "actual spend (${:.2}) exceeded 2× the plan estimate (${:.2})",
+                    sum.cost_usd, est.usd
+                ));
+            }
+        } else if est.tokens >= MIN_WARN_ESTIMATE_TOKENS && (sum.fresh as f64) > 2.0 * (est.tokens as f64) {
+            return Some(format!(
+                "actual token usage ({}) exceeded 2× the plan estimate ({} tokens)",
+                sum.fresh, est.tokens
+            ));
+        }
+        None
     }
 
     async fn r#loop(&mut self) -> anyhow::Result<Outcome> {
@@ -1263,15 +1477,35 @@ impl Driver {
             }
             if !budget_stopped
                 && !matches!(self.run.phase, RunPhase::Done | RunPhase::Failed)
-                && let Some((spent, cap)) = self.budget_exceeded()
+                && let Some(breach) = self.budget_breach()
             {
                 budget_stopped = true;
-                eprintln!("taskmaster: budget cap reached (${spent:.4} >= ${cap:.2}); stopping new work");
+                if breach.kind == "estimate_guard" {
+                    self.last_budget_pause = Some(breach.clone());
+                    eprintln!(
+                        "taskmaster: estimate budget guard paused run — {} Choose Continue, Switch provider, or Stop.",
+                        breach.sentence
+                    );
+                } else {
+                    eprintln!(
+                        "taskmaster: budget cap reached (${:.4} >= ${:.2}); stopping new work",
+                        breach.spent_usd, breach.budget_usd
+                    );
+                }
                 self.live.push(
                     &self.id,
                     &serde_json::json!({ "id": "master", "role": "master" }),
                     "budget_exceeded",
-                    serde_json::json!({ "spent_usd": spent, "budget_usd": cap }),
+                    serde_json::json!({
+                        "kind": breach.kind,
+                        "spent_usd": breach.spent_usd,
+                        "budget_usd": breach.budget_usd,
+                        "estimate_usd": breach.estimate_usd,
+                        "spent_tokens": breach.spent_tokens,
+                        "budget_tokens": breach.budget_tokens,
+                        "estimate_tokens": breach.estimate_tokens,
+                        "sentence": breach.sentence,
+                    }),
                 );
                 self.next_plan = None;
                 self.checks.abort_all();
@@ -1419,6 +1653,9 @@ impl Driver {
                     (plan, false)
                 } else if self.config.prompt.as_ref().is_some_and(|prompt| !prompt.trim().is_empty()) {
                     let prompt = self.config.prompt.clone().unwrap_or_default();
+                    if self.original_prompt.is_none() {
+                        self.original_prompt = Some(prompt.clone());
+                    }
                     let plan = self.draft_plan(&prompt).await?;
                     review_prompt = Some(prompt);
                     self.config.prompt = None;
@@ -1466,8 +1703,23 @@ impl Driver {
                 let ok = self.run.phase == RunPhase::Done;
                 self.finalize(ok).await?;
                 self.records.save_inflight(&self.id, &[])?;
-                println!("taskmaster: run {} {}", self.config.run_id, if ok { "finished" } else { "failed" });
-                println!("taskmaster: {}", self.spend_line()?);
+                let overrun = self.estimate_overrun_warning();
+                if let Some(ref warn) = overrun {
+                    eprintln!("taskmaster: WARNING: {warn}");
+                    self.live.push(
+                        &self.id,
+                        &serde_json::json!({ "id": "master", "role": "master" }),
+                        "budget_warning",
+                        serde_json::json!({ "text": warn }),
+                    );
+                }
+                if !self.config.quiet {
+                    println!("taskmaster: run {} {}", self.config.run_id, if ok { "finished" } else { "failed" });
+                    println!("taskmaster: {}", self.spend_line()?);
+                    if let Some(ref warn) = overrun {
+                        println!("taskmaster: WARNING: {warn}");
+                    }
+                }
                 Ok(Step::Stop(Outcome::Finished { ok }))
             }
             _ => bail!("run is {:?} with nothing left to do", self.run.phase),
@@ -1480,7 +1732,10 @@ impl Driver {
     async fn draft_plan(&mut self, prompt: &str) -> anyhow::Result<Plan> {
         let mut errors: Vec<String> = Vec::new();
         let mut rejected: Option<String> = None;
-        let master_notes = self.live.take_notes(&self.id, &["master"]);
+        let mut master_notes = self.live.take_notes(&self.id, &["master"]);
+        if let Some(handover) = self.fast_path_handover.take() {
+            master_notes.insert(0, handover);
+        }
         if self.config.mode == crate::RunMode::Agent {
             let mut plan = crate::turns::agent_plan(prompt, &master_notes, self.existing_files());
             self.promote_existing_web_plan(&mut plan);
@@ -1489,13 +1744,54 @@ impl Driver {
             eprintln!("taskmaster: agent mode: one agent owns the project (no master planning)");
             return Ok(plan);
         }
-        if self.config.mode != crate::RunMode::Code && self.lite_edit_pass(prompt) && master_notes.is_empty() {
-            let mut plan = crate::small::lite_edit_plan(prompt);
-            self.promote_existing_web_plan(&mut plan);
-            self.settle_skills(&mut plan, prompt);
-            self.records.save_plan(&self.id, &plan)?;
-            eprintln!("taskmaster: direct fast-path edit (skipped master planning; 1 worker + free checks)");
-            return Ok(plan);
+        if self.config.mode != crate::RunMode::Code
+            && !self.fast_path_escalated
+            && self.config.fast_path
+            && self.template.is_none()
+            && !self.computer_use_enabled
+            && master_notes.is_empty()
+        {
+            let existing = self.existing_files();
+            let take_fast = match crate::small::classify_fast_path_heuristic(prompt, existing) {
+                crate::small::FastPathDecision::SingleUnit => true,
+                crate::small::FastPathDecision::MultiUnit => false,
+                crate::small::FastPathDecision::Ambiguous => {
+                    if self.harnesses.master.id() == "fake" {
+                        false
+                    } else {
+                        let scratch = self.planner_dir()?;
+                        let clean_scratch = scratch != self.tree;
+                        let (decision, entry) = crate::small::classify_fast_path_with_model(
+                            self.harnesses.master.clone(),
+                            self.config.models.master.clone(),
+                            &scratch,
+                            prompt,
+                            existing,
+                        )
+                        .await;
+                        if clean_scratch {
+                            self.drop_worktree(&scratch);
+                        }
+                        if let Some(entry) = entry {
+                            let _ = self.records.charge(&self.id, &entry);
+                        }
+                        decision.unwrap_or(false)
+                    }
+                }
+            };
+            if take_fast {
+                let mut plan = crate::small::fast_single_unit_plan(prompt, existing);
+                self.promote_existing_web_plan(&mut plan);
+                self.settle_skills(&mut plan, prompt);
+                self.fast_path_active = true;
+                self.agent_tools.set_fast_path_escalation(true);
+                self.records.save_plan(&self.id, &plan)?;
+                let scope_kind = if existing > 0 { "scoped edit" } else { "greenfield single-unit" };
+                eprintln!(
+                    "taskmaster: direct fast-path {scope_kind} (skipped master planning; 1 worker + free checks)"
+                );
+                return Ok(plan);
+            }
         }
         // Threshold-gated read-only brownfield scope scout: runs after `.flow` build and before
         // `ask_planner` on repos >= `brownfield_scout_min_files` (default 25). Any error falls
@@ -1600,7 +1896,11 @@ impl Driver {
     /// and deterministically hydrates referenced `.flow` node IDs for the planner. Any error,
     /// timeout, or malformed reply falls back silently to deterministic `.flow` packing.
     async fn run_brownfield_scout(&mut self, prompt: &str) {
-        if self.small_pass(prompt) || self.quick_edit_pass(prompt) {
+        if self.fast_path_active
+            || self.small_pass(prompt)
+            || self.quick_edit_pass(prompt)
+            || crate::small::has_known_file_targets(prompt)
+        {
             return;
         }
         if self.fresh_project(prompt).unwrap_or(true) {
@@ -1733,7 +2033,7 @@ impl Driver {
         let fresh = self.fresh_project(prompt)?;
         let has_flow_summary = !self.small && !fresh && !self.planner_flow_summary(prompt).is_empty();
         let no_tools_plan =
-            self.small || (fresh && !self.web_access.planner_can_research() && !self.computer_use_enabled);
+            !self.computer_use_enabled && (self.small || (fresh && !self.web_access.planner_can_research()));
         brief.push_str(
             "\n\nResponse format: write a concise explanation in normal markdown prose so the user can follow your architecture and decisions, \
              then emit the structured plan inside `<tm_plan>...</tm_plan>` tags — containing either one valid JSON plan object (without code fences) \
@@ -1757,7 +2057,7 @@ impl Driver {
             // reading (`read_file`/`ls`/`grep`/`readMany`) so the planner plans directly from
             // the graph summary instead of burning turns reading source files.
             request.no_file_reads = true;
-        } else if !fresh {
+        } else if !fresh || self.computer_use_enabled {
             self.offer_code_readonly("master", &cwd, &mut request);
         }
         // Antigravity planners stay at the configured model (typically `-high`) so planning
@@ -1775,7 +2075,7 @@ impl Driver {
         request.commit = Some(self.commit_budget(self.small || fresh || single_phase));
         self.tag(&mut request, "master", "planner", None, None);
         let bill = request.bill(Role::Planner, None);
-        let mut asked = ask(request).await;
+        let mut asked = self.ask_with_quota_retry(request).await;
         if let Some(code) = &self.code {
             code.detach("master");
         }
@@ -1793,7 +2093,7 @@ impl Driver {
                 Some(crate::small::SMALL_EFFORT.to_string())
             };
             self.tag(&mut quick_req, "master", "planner", None, None);
-            asked = ask(quick_req).await;
+            asked = self.ask_with_quota_retry(quick_req).await;
         }
         let answer = match asked {
             Ok(ans) => ans,
@@ -1880,11 +2180,11 @@ impl Driver {
                         };
                         cold.commit = Some(self.commit_budget(true));
                         self.tag(&mut cold, "master", "planner", None, None);
-                        ask(cold).await
+                        self.ask_with_quota_retry(cold).await
                     }
                 }
             }
-            None => ask(request).await,
+            None => self.ask_with_quota_retry(request).await,
         };
         let answer = match asked {
             Ok(ans) => ans,
@@ -2318,19 +2618,13 @@ impl Driver {
     /// Small prompts on an empty project take the light planning pass. Stored Dictionary
     /// entries go into its brief in full, so they do not force the slow, tool-driven pass.
     fn small_pass(&self, prompt: &str) -> bool {
-        crate::small::is_small_prompt(prompt, self.existing_files())
+        !self.computer_use_enabled && crate::small::is_small_prompt(prompt, self.existing_files())
     }
 
     /// Single-package CLI/library prompts that fit in one parallel phase skip phased sketching
     /// and cap master planning thinking effort.
     fn single_phase_pass(&self, prompt: &str) -> bool {
         crate::small::is_single_phase_prompt(prompt, self.existing_files(), self.parallel)
-    }
-
-    /// Direct / Lite Fast-Path: scoped bug fixes and small edits in existing repos skip
-    /// Master Planning altogether (0 planner tokens -> 1 Code-Mode worker -> free checks).
-    fn lite_edit_pass(&self, prompt: &str) -> bool {
-        self.config.fast_path && self.template.is_none() && crate::small::is_lite_edit(prompt, self.existing_files())
     }
 
     /// Short, focused edits in an existing repo take the repo-map fast planning pass.
@@ -2372,10 +2666,23 @@ impl Driver {
         }
         brief.push_str(&self.skills_offer(prompt));
         if self.computer_use_enabled {
-            brief.push_str(
-                "\nComputer & Virtual Browser access is enabled for this run (`computer_screen`, `computer_act`, Virtual Chrome CDP `browser_tabs`/`browser_dom`/`browser_fill`/`browser_cdp_click`/`browser_batch`/`browser_eval`/`browser_extract`). \
-                 If planning or implementation requires external dashboard/service setup, OAuth/API key provisioning, installing/configuring desktop apps, or interactive browser verification, you can delegate immediately to a specialist Computer Operator subagent (`delegate_task(type=\"computer\", role=\"Computer Setup Operator\", task=...)` or in `run_code` `computerAgent(task)`) or assign setup steps to coding workers (prefer CLI/shell when faster, and call `ask_user` / `request_secret` whenever login, 2FA, CAPTCHA, or billing confirmation are needed).\n",
-            );
+            let mid = self.harnesses.master.id();
+            let screen_tool = tm_harness::mcp_tool_name(mid, "dictionary", "computer_screen");
+            let act_tool = tm_harness::mcp_tool_name(mid, "dictionary", "computer_act");
+            let tabs_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_tabs");
+            let dom_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_dom");
+            let fill_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_fill");
+            let click_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_cdp_click");
+            let batch_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_batch");
+            let eval_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_eval");
+            let extract_tool = tm_harness::mcp_tool_name(mid, "dictionary", "browser_extract");
+            let del_tool = tm_harness::mcp_tool_name(mid, "dictionary", "delegate_task");
+            let ask_tool = tm_harness::mcp_tool_name(mid, "dictionary", "ask_user");
+            let secret_tool = tm_harness::mcp_tool_name(mid, "dictionary", "request_secret");
+            brief.push_str(&format!(
+                "\nComputer & Virtual Browser access is enabled for this run (`{screen_tool}`, `{act_tool}`, Virtual Chrome CDP `{tabs_tool}`/`{dom_tool}`/`{fill_tool}`/`{click_tool}`/`{batch_tool}`/`{eval_tool}`/`{extract_tool}`). \
+                 If planning or implementation requires external dashboard/service setup, OAuth/API key provisioning, installing/configuring desktop apps, or interactive browser verification, you can delegate immediately to a specialist Computer Operator subagent (`{del_tool}({{type:\"computer\", role:\"Computer Setup Operator\", task:...}})` or in `run_code` `computerAgent(task)`) or assign setup steps to coding workers (prefer CLI/shell when faster, and call `{ask_tool}` / `{secret_tool}` whenever login, 2FA, CAPTCHA, or billing confirmation are needed).\n",
+            ));
         }
         Ok(brief)
     }
@@ -2504,22 +2811,33 @@ impl Driver {
             }
             return Ok(brief);
         }
-        let look = if self.fresh_project(prompt)? {
+        let look: String = if self.fresh_project(prompt)? {
             if self.web_access.planner_can_research() {
                 "The project is empty and every Dictionary entry already stored is listed below. \
                  For standard-library or self-contained tasks, call no tools and plan from this brief alone; \
                  only use web search or `web_fetch` when the request requires unfamiliar third-party APIs or versions."
+                    .into()
+            } else if self.computer_use_enabled {
+                "The project is empty and every Dictionary entry already stored is listed below. \
+                 Use Computer / Browser / `delegate_task` tools below only when external dashboard, OAuth, API key, or environment setup is needed before planning; otherwise plan directly from this brief."
+                    .into()
             } else {
                 "The project is empty and every Dictionary entry already stored is listed below, so you need no tools: \
                  do not call any, and plan from this brief alone."
+                    .into()
             }
         } else if has_flow_summary {
-            "The `.flow` repository summary and touched-symbol map above already cover the existing codebase and target symbols. \
-             Plan directly from it without reading repo files (`read_file`, `ls`, `grep`, and `readMany` are disabled for planning); \
-             before locking the plan, deliberate thoroughly and verify any uncertain implementation, caller, or edge case via `flow_query` (`source`, `neighbors`, `impact`, `find`) or parallel read-only `delegate_tasks`. \
-             Search the Dictionary before inventing a key."
+            let mid = self.harnesses.master.id();
+            let flow_tool = tm_harness::mcp_tool_name(mid, "dictionary", "flow_query");
+            let dels_tool = tm_harness::mcp_tool_name(mid, "dictionary", "delegate_tasks");
+            format!(
+                "The `.flow` repository summary and touched-symbol map above already cover the existing codebase and target symbols. \
+                 Plan directly from it without reading repo files (`read_file`, `ls`, `grep`, and `readMany` are disabled for planning); \
+                 before locking the plan, deliberate thoroughly and verify any uncertain implementation, caller, or edge case via `{flow_tool}` (`source`, `neighbors`, `impact`, `find`) or parallel read-only `{dels_tool}`. \
+                 Search the Dictionary before inventing a key."
+            )
         } else {
-            "Search the Dictionary before inventing a key."
+            "Search the Dictionary before inventing a key.".into()
         };
         let pool = crate::small::worker_pool_rule(self.parallel, Some(&worker));
         let mut brief = format!(
@@ -2692,7 +3010,11 @@ impl Driver {
             Command::RequestApproval => self.approve(),
             Command::LockContracts => {
                 self.lock()?;
-                self.prepare_run_env().await;
+                // On fast-path single-unit runs, defer creating Python venv/pytest until verify or
+                // test time (cached shared venv hits still run in ~1ms when needed).
+                if !self.fast_path_active {
+                    self.prepare_run_env().await;
+                }
                 self.persist()?;
                 // The next phase depends only on the interfaces just locked: plan it while
                 // this one builds.
@@ -2775,6 +3097,7 @@ impl Driver {
             self.refresh_flow_and_commit();
         }
         self.write_status(ok)?;
+        let _ = self.run_lifecycle_hooks("on_finish", None, None);
         let summary_report = crate::report::compile_run_summary(&self.tree, &self.records, &self.id, &self.run, &self.last_timings);
         let _ = self.records.save_run_report(&self.id, &summary_report);
         self.persist()?;
@@ -2794,7 +3117,9 @@ impl Driver {
             self.pending.push_front(Command::RequestApproval);
             self.persist()?;
             let summary = self.plan_summary();
-            println!("{summary}");
+            if !self.config.quiet {
+                println!("{summary}");
+            }
             return Ok(Step::Stop(Outcome::NeedsApproval { summary }));
         }
         if self.config.plan.is_some() {
@@ -2915,7 +3240,8 @@ impl Driver {
                 let warm = if errors.is_some() { self.take_warm(&key, tier) } else { None };
                 if let Some(warm) = warm {
                     let follow_prompt = self.follow_up_brief(&page, index, units.len(), errors.as_deref().unwrap_or(""));
-                    let step = git::sync_worktree(&warm.worktree, &self.tree)
+                    let step = self
+                        .prepare_session_worktree(&page, &key, &warm.worktree)
                         .and_then(|()| self.worker_request(&page, index, units.len(), tier, errors.as_deref(), warm.worktree.clone()));
                     match step {
                         Ok(request) => {
@@ -2933,7 +3259,8 @@ impl Driver {
                 let hib = if errors.is_some() { self.take_hibernated(&key, tier) } else { None };
                 if let Some(hib) = hib {
                     let follow_prompt = self.follow_up_brief(&page, index, units.len(), errors.as_deref().unwrap_or(""));
-                    let step = git::sync_worktree(&hib.worktree, &self.tree)
+                    let step = self
+                        .prepare_session_worktree(&page, &key, &hib.worktree)
                         .and_then(|()| self.worker_request(&page, index, units.len(), tier, errors.as_deref(), hib.worktree.clone()));
                     match step {
                         Ok(request) => {
@@ -2975,6 +3302,7 @@ impl Driver {
                     let model = self.model_for(tier);
                     let effort = self.worker_effort(&page, h.id(), None);
                     if let Some(warm) = self.take_reusable_warm(tier, h.id(), &model, &effort) {
+                        self.restore_relocated_git(&page, &warm.worktree);
                         let reused_step = git::reset_worktree(&warm.worktree, &self.tree).and_then(|()| {
                             let yaml_cfg = self.project_config.as_ref().map(|l| &l.config);
                             crate::project_config::apply_shared_and_copy(&self.project, &warm.worktree, yaml_cfg);
@@ -3017,22 +3345,52 @@ impl Driver {
                         }
                     }
                 }
-                let step = self.fresh_worktree(&label).and_then(|worktree| {
+                let reused_or_fresh = if let Some(preserved) = self.preserved_worktrees.remove(&page).filter(|p| p.is_dir()) {
+                    if !self.trees.contains(&preserved) {
+                        self.trees.push(preserved.clone());
+                    }
+                    Ok(preserved)
+                } else {
+                    self.fresh_worktree(&label)
+                };
+                let step = reused_or_fresh.and_then(|worktree| {
                     let built = self.worker_request(&page, index, units.len(), tier, errors.as_deref(), worktree.clone());
                     if built.is_err() {
                         self.drop_worktree(&worktree);
                     }
                     built.map(|request| {
+                        // Record initial unit checkpoint state when spawning so partial failures
+                        // or interruptions always leave worktree, branch, and harness tracked.
+                        let unit_branch = git::current_branch(&worktree);
+                        let h_id = crate::usage::canonical_provider(request.harness.id());
+                        let m_id = request.model.clone();
                         // H2: After a daemon restart, resume the unit's recorded provider session id
                         // with a short continuation turn instead of resending the full brief.
-                        let harness_id = crate::usage::canonical_provider(request.harness.id());
-                        let exec = match self.resumed_sessions.remove(&(agent_key.clone(), harness_id)) {
+                        let exec = match self.resumed_sessions.remove(&(agent_key.clone(), h_id.clone())) {
                             Some(session_id) => WorkerExec::Resume {
                                 session_id,
                                 prompt: "the daemon restarted; continue".to_string(),
                             },
                             None => WorkerExec::Fresh,
                         };
+                        self.unit_checkpoints.insert(
+                            page.clone(),
+                            crate::store::UnitCheckpointState {
+                                status: "building".into(),
+                                worktree: Some(worktree.display().to_string()),
+                                branch: unit_branch,
+                                session_id: match &exec {
+                                    WorkerExec::Resume { session_id, .. } => Some(session_id.clone()),
+                                    _ => None,
+                                },
+                                harness: Some(h_id),
+                                model: m_id,
+                                last_tool_result: None,
+                                error: None,
+                                retry_at_unix: None,
+                                updated_at_unix: now_unix_secs(),
+                            },
+                        );
                         (request, worktree, exec)
                     })
                 });
@@ -3238,6 +3596,7 @@ impl Driver {
             WorkerJob::Finished(product) => {
                 let mut product = *product;
                 self.charge(&product.bill, &product.answer)?;
+                self.restore_relocated_git(&page, &product.worktree);
                 // Recovery follow-ups when a Code Mode worker ends right after a `run_code` error
                 // or a refused native tool (`(use run_code)`), then W1 release gate if it changed
                 // files and skipped running tests. Keep run_code attached until after follow-ups.
@@ -3306,7 +3665,6 @@ impl Driver {
                 return Ok(());
             }
             WorkerJob::Failed { err, worktree } => {
-                self.drop_worktree(&worktree);
                 let current_tier = self
                     .running
                     .iter()
@@ -3315,7 +3673,168 @@ impl Driver {
                         _ => None,
                     })
                     .unwrap_or(Tier::Worker);
-                let is_limit = err.downcast_ref::<crate::reply::ReportedLimit>().is_some();
+                let reported_limit = err.downcast_ref::<crate::reply::ReportedLimit>().cloned();
+                let is_limit = reported_limit.is_some();
+                if let Some(ref reported) = reported_limit {
+                    let branch = git::current_branch(&worktree);
+                    let agent_id = self.agent_id(&page, None);
+                    let last_tool = extract_last_tool_result(&self.live, &self.id, &agent_id);
+                    let recovered = recover_resumed_sessions(&self.live, &self.id);
+                    let canon = crate::usage::canonical_provider(&reported.provider);
+                    let sess_id = recovered.get(&(agent_id.clone(), canon)).cloned();
+                    self.preserved_worktrees.insert(page.clone(), worktree.clone());
+
+                    // 1) Configurable fallback provider / model switch when primary hits quota/auth limit.
+                    let fb_raw = self.config.quota.fallback_harness.trim().to_string();
+                    if !fb_raw.is_empty()
+                        && reported.provider != fb_raw
+                        && !self.quota_fallbacks.contains(&page)
+                        && let Some(fb_harness) = self.resolve_fallback_harness(&fb_raw)
+                    {
+                        self.quota_fallbacks.insert(page.clone());
+                        let fb_model = (!self.config.quota.fallback_model.trim().is_empty())
+                            .then(|| self.config.quota.fallback_model.trim().to_string());
+                        self.page_harness_overrides.insert(page.clone(), (fb_harness, fb_model.clone()));
+                        if let Some(browsers) = &self.browsers {
+                            browsers.detach(&page);
+                        }
+                        if let Some(code) = &self.code {
+                            code.detach_page(&page);
+                        }
+                        self.active_syncs.remove(&page);
+                        self.race_pages.remove(&page);
+                        self.batch_errors.remove(&page);
+                        if let Some(cmd) = self.take_running(&page) {
+                            eprintln!(
+                                "taskmaster: {page} hit provider limit ({}); switching to fallback provider `{fb_raw}` and preserving worktree",
+                                reported.provider
+                            );
+                            self.live.push(
+                                &self.id,
+                                &serde_json::json!({ "id": agent_id, "role": "worker", "page": page }),
+                                "provider_fallback",
+                                serde_json::json!({
+                                    "from": reported.provider,
+                                    "to": fb_raw,
+                                    "model": fb_model,
+                                    "reason": reported.sentence(),
+                                }),
+                            );
+                            self.pending.push_front(cmd);
+                        }
+                        self.persist()?;
+                        return Ok(());
+                    }
+
+                    // 2) Classify Retryable (429 / quota) vs FatalAuth, with Retry-After + backoff + jitter.
+                    let attempt = self.quota_retries.get(&page).copied().unwrap_or(0);
+                    let disp = reported.provider_limit().disposition(attempt, self.config.quota.max_wait_secs);
+                    match disp {
+                        crate::reply::LimitDisposition::Retryable {
+                            after_secs,
+                            retry_at_unix,
+                            retry_at_label,
+                            ..
+                        } => {
+                            let can_auto_retry = self.config.quota.auto_retry
+                                && attempt < self.config.quota.max_retries
+                                && after_secs <= self.config.quota.max_wait_secs;
+                            self.unit_checkpoints.insert(
+                                page.clone(),
+                                crate::store::UnitCheckpointState {
+                                    status: "paused_quota".into(),
+                                    worktree: Some(worktree.display().to_string()),
+                                    branch: branch.clone(),
+                                    session_id: sess_id,
+                                    harness: Some(reported.provider.clone()),
+                                    model: None,
+                                    last_tool_result: last_tool,
+                                    error: Some(reported.sentence()),
+                                    retry_at_unix: Some(retry_at_unix),
+                                    updated_at_unix: now_unix_secs(),
+                                },
+                            );
+                            self.save_checkpoint_state(
+                                Some("paused_quota"),
+                                Some(&format!("Paused: provider quota, retrying at {retry_at_label}")),
+                                Some(retry_at_unix),
+                            )?;
+                            if can_auto_retry {
+                                self.quota_retries.insert(page.clone(), attempt + 1);
+                                if let Some(browsers) = &self.browsers {
+                                    browsers.detach(&page);
+                                }
+                                if let Some(code) = &self.code {
+                                    code.detach_page(&page);
+                                }
+                                self.active_syncs.remove(&page);
+                                self.race_pages.remove(&page);
+                                self.batch_errors.remove(&page);
+                                eprintln!(
+                                    "taskmaster: {page} paused for provider quota/rate limit (retry {} in {after_secs}s at {retry_at_label})",
+                                    attempt + 1
+                                );
+                                self.live.push(
+                                    &self.id,
+                                    &serde_json::json!({ "id": agent_id, "role": "worker", "page": page }),
+                                    "quota_paused",
+                                    serde_json::json!({
+                                        "page": page,
+                                        "attempt": attempt + 1,
+                                        "after_secs": after_secs,
+                                        "retry_at_unix": retry_at_unix,
+                                        "retry_at": retry_at_label,
+                                        "reason": reported.sentence(),
+                                    }),
+                                );
+                                let mut force_rx = self.force_watcher();
+                                let interrupted = tokio::select! {
+                                    _ = tokio::time::sleep(Duration::from_secs(after_secs)) => false,
+                                    _ = wait_for_force(&mut force_rx) => true,
+                                };
+                                if interrupted {
+                                    self.force_cancel().await?;
+                                    return Ok(());
+                                }
+                                if let Some(cmd) = self.take_running(&page) {
+                                    self.live.push(
+                                        &self.id,
+                                        &serde_json::json!({ "id": agent_id, "role": "worker", "page": page }),
+                                        "quota_resumed",
+                                        serde_json::json!({ "page": page, "attempt": attempt + 1 }),
+                                    );
+                                    self.pending.push_front(cmd);
+                                }
+                                self.persist()?;
+                                return Ok(());
+                            }
+                            self.last_limit_pause = Some((
+                                format!("Paused: provider quota, retrying at {retry_at_label}"),
+                                Some(retry_at_unix),
+                            ));
+                        }
+                        crate::reply::LimitDisposition::FatalAuth { .. } => {
+                            self.unit_checkpoints.insert(
+                                page.clone(),
+                                crate::store::UnitCheckpointState {
+                                    status: "needs_auth".into(),
+                                    worktree: Some(worktree.display().to_string()),
+                                    branch: branch.clone(),
+                                    session_id: sess_id,
+                                    harness: Some(reported.provider.clone()),
+                                    model: None,
+                                    last_tool_result: last_tool,
+                                    error: Some(reported.sentence()),
+                                    retry_at_unix: None,
+                                    updated_at_unix: now_unix_secs(),
+                                },
+                            );
+                            self.last_limit_pause = Some((reported.sentence(), None));
+                        }
+                    }
+                } else {
+                    self.drop_worktree(&worktree);
+                }
                 let is_stalled = err.downcast_ref::<tm_harness::Stalled>().is_some();
                 let can_escalate = !self.run.focused && current_tier != Tier::Master;
                 let in_race = self.race_pages.contains_key(&page);
@@ -3384,6 +3903,56 @@ impl Driver {
         let was_race = self.race_pages.remove(&page).is_some();
         if let Some(map) = &self.config.worker_restarts {
             map.lock().unwrap().remove(&page);
+        }
+        if self.fast_path_active
+            && self.agent_tools.has_escalation()
+            && let Some(esc) = self.agent_tools.take_escalation()
+        {
+            self.active_syncs.remove(&page);
+            let mut diff_summary = Vec::new();
+            for (_, product) in &products {
+                if let Ok(out) = git::git_readonly(&product.worktree, &["status", "--short"]) {
+                    let s = out.trim();
+                    if !s.is_empty() {
+                        diff_summary.push(s.to_string());
+                    }
+                }
+                self.drop_worktree(&product.worktree);
+            }
+            self.race_pages.remove(&page);
+            self.batch_errors.remove(&page);
+            self.batches.clear();
+            self.running.clear();
+            self.pending.clear();
+            self.settling.clear();
+            self.parked_waiters.clear();
+            let mut handover = format!(
+                "Worker on fast-path unit `{}` called `escalate_to_planner` and handed back control for multi-unit planning.\n\
+                 Reason: {}\n\
+                 Summary: {}",
+                esc.page, esc.reason, esc.summary
+            );
+            if !esc.suggested_units.is_empty() {
+                handover.push_str(&format!("\nSuggested units: {}", esc.suggested_units.join(", ")));
+            }
+            if !esc.files_touched.is_empty() {
+                handover.push_str(&format!("\nFiles inspected/touched: {}", esc.files_touched.join(", ")));
+            }
+            if !diff_summary.is_empty() {
+                let joined = diff_summary.join("\n");
+                let clipped: String = joined.chars().take(1500).collect();
+                handover.push_str(&format!("\nPartial scratch diff summary:\n{clipped}"));
+            }
+            self.fast_path_handover = Some(handover);
+            self.fast_path_active = false;
+            self.fast_path_escalated = true;
+            self.agent_tools.set_fast_path_escalation(false);
+            self.verify_venv_prepared = false;
+            self.config.prompt = self.original_prompt.clone();
+            self.config.plan = None;
+            eprintln!("taskmaster: fast-path worker escalated `{page}` back to Master Planning");
+            self.push_event(Event::EscalateToPlanner)?;
+            return Ok(());
         }
         if self.is_stale(&page) {
             self.active_syncs.remove(&page);
@@ -3653,6 +4222,7 @@ impl Driver {
             }
         };
         self.charge(&bill, &ans)?;
+        self.restore_relocated_git(page, &product.worktree);
         product.prior_clean = false;
         product.prev_context = estimate_session_context(product.prev_context, &ans.usage, ans.requests);
         product.answer.ok = ans.ok;
@@ -4622,15 +5192,18 @@ impl Driver {
     /// Keep what this attempt did, so the next one on this page knows. A change that was
     /// thrown away is kept as a diff, since it is not in the tree.
     fn note_attempt(&self, page: &str, tier: Tier, fixing: Option<&str>, product: &Product, outcome: &WorkerOutcome) {
-        let files: Vec<String> = git::worktree_changes(&product.worktree)
-            .map(|changes| {
-                changes
-                    .into_iter()
+        let ignored = self.setup_artifacts.get(&product.worktree);
+        let changes: Vec<git::Change> = git::worktree_changes(&product.worktree)
+            .map(|list| {
+                list.into_iter()
                     .filter(|c| !self.is_synced_or_unchanged(&product.worktree, c))
-                    .map(|c| c.path)
+                    .filter(|c| ignored.is_none_or(|map| !is_unchanged_setup_artifact(&product.worktree, c, map)))
+                    .filter(|c| !tm_verify::is_flow_path(&c.path))
                     .collect()
             })
             .unwrap_or_default();
+        let diffstat = git::summarize_changes(&product.worktree, &changes);
+        let files: Vec<String> = changes.into_iter().map(|c| c.path).collect();
         let (label, failure, diff) = match outcome {
             WorkerOutcome::Passed => ("merged", None, None),
             WorkerOutcome::CheckFailed { errors } => {
@@ -4652,11 +5225,87 @@ impl Driver {
             failure,
             files,
             said: clip(product.answer.text.trim(), 1500),
-            diff,
+            diff: diff.clone(),
         };
-        if let Err(err) = self.records.note_attempt(&self.id, page, &attempt) {
-            eprintln!("taskmaster: the attempt at {page} was not recorded: {err:#}");
+        let attempt_path = crate::run_directory(&self.project, &self.id)
+            .join("attempts")
+            .join(format!("{page}.jsonl"));
+        match self.records.note_attempt(&self.id, page, &attempt) {
+            Ok(()) => {
+                eprintln!(
+                    "taskmaster: {page} ({label}): {diffstat}; attempt saved to {}",
+                    attempt_path.display()
+                );
+            }
+            Err(err) => {
+                eprintln!("taskmaster: the attempt at {page} was not recorded: {err:#}");
+            }
         }
+        if label == "discarded" {
+            if let Some(rel) = self.relocated_git.get(&product.worktree) {
+                let hint = if rel.foreign.exists() {
+                    format!(
+                        "discarded attempt for `{page}` had a relocated `.git` at `{}` ({} commit(s)); recover commits with `git --git-dir={} log -n 5 --stat` or saved diff in `{}`",
+                        rel.foreign.display(),
+                        rel.commits,
+                        rel.foreign.display(),
+                        attempt_path.display()
+                    )
+                } else {
+                    format!(
+                        "discarded attempt for `{page}` had a relocated `.git` at `{}` ({} commit(s)); recover saved diff from `{}`",
+                        rel.foreign.display(),
+                        rel.commits,
+                        attempt_path.display()
+                    )
+                };
+                eprintln!("taskmaster: {hint}");
+                self.live.push(
+                    &self.id,
+                    &serde_json::json!({ "id": self.agent_id(page, None), "page": page }),
+                    "recovery_hint",
+                    serde_json::json!({
+                        "text": hint,
+                        "attempt": attempt_path.display().to_string(),
+                        "foreign": rel.foreign.display().to_string(),
+                        "commits": rel.commits,
+                    }),
+                );
+            } else if diff.is_some() {
+                eprintln!(
+                    "taskmaster: {page} attempt was discarded with changes; inspect saved `.diff` in {}",
+                    attempt_path.display()
+                );
+            }
+        }
+    }
+
+    fn no_change_evidence(&self, products: &[(usize, Product)]) -> String {
+        let mut parts = Vec::new();
+        for (_, product) in products {
+            let wt = &product.worktree;
+            let base = git::head(wt).unwrap_or_else(|_| "unknown".into());
+            let short = &base[..base.len().min(12)];
+            let git_dir = git::git_dir_path(wt);
+            let mut line = format!(
+                "0 files differ from base `{short}` in git dir `{}`.",
+                git_dir.display()
+            );
+            if let Some(rel) = self.relocated_git.get(wt) {
+                let cmd = if rel.foreign.exists() {
+                    format!(" Inspect commits with `git --git-dir={} log -n 5 --stat`.", rel.foreign.display())
+                } else {
+                    String::new()
+                };
+                line.push_str(&format!(
+                    " Worker relocated `.git` to `{}` ({} commit(s) there); restored original git dir before diffing.{cmd}",
+                    rel.foreign.display(),
+                    rel.commits
+                ));
+            }
+            parts.push(line);
+        }
+        parts.join(" ")
     }
 
     async fn judge_inner(
@@ -4805,10 +5454,11 @@ impl Driver {
             )));
         }
         if all.is_empty() {
+            let evidence = self.no_change_evidence(products);
             if !dropped_stray.is_empty() {
                 let glob = self.page(page)?.owned_glob.clone();
                 return Ok(failed(format!(
-                    "these files are outside `{glob}` and were not merged (no owned files were changed): {}",
+                    "these files are outside `{glob}` and were not merged (no owned files were changed): {}\nEvidence: {evidence}",
                     dropped_stray.join(", ")
                 )));
             }
@@ -4821,7 +5471,7 @@ impl Driver {
             let run_code_tool = tm_harness::run_code_tool_name(self.harness_for(tier).id(), "dictionary");
             if let Some(redirect) = tm_harness::code_mode_redirect_message(&refused, &run_code_tool) {
                 return Ok(failed(format!(
-                    "The last attempt changed none of your owned files after a native tool was refused in Code Mode.\n{redirect}"
+                    "The last attempt changed none of your owned files after a native tool was refused in Code Mode.\n{redirect}\nEvidence: {evidence}"
                 )));
             }
             if ok && self.config.incremental && self.owned_files_exist(page) {
@@ -4833,7 +5483,7 @@ impl Driver {
                     if let Some(err) = last_run_code_error_needs_followup(&live_entries, &aid) {
                         return Ok(failed(format!(
                             "The last attempt changed none of your owned files after `{run_code_tool}` errored ({err}). \
-                             Fix the script, implement the required changes, and verify tests pass."
+                             Fix the script, implement the required changes, and verify tests pass.\nEvidence: {evidence}"
                         )));
                     }
                 }
@@ -4847,7 +5497,7 @@ impl Driver {
                     eprintln!("taskmaster: {page} changed nothing and its checks failed; sending it back for repair");
                     return Ok(failed(format!(
                         "The last attempt changed none of your owned files, and checks failed:\n{test_err}\n\
-                         Implement the required changes in your owned files and verify tests pass."
+                         Implement the required changes in your owned files and verify tests pass.\nEvidence: {evidence}"
                     )));
                 }
                 // On a repair turn for a concrete non-gate failure, changing nothing cannot fix
@@ -4869,6 +5519,7 @@ impl Driver {
                     if !said.is_empty() {
                         why.push_str(&format!("\nWhat it said last:\n{said}"));
                     }
+                    why.push_str(&format!("\nEvidence: {evidence}"));
                     eprintln!("taskmaster: {page}: the repair changed no files; the failure stands");
                     return Ok(failed(why));
                 }
@@ -4886,7 +5537,7 @@ impl Driver {
                     eprintln!("taskmaster: {page} is a brownfield edit whose task requires changes, but its agent changed nothing; sending it back");
                     return Ok(failed(format!(
                         "The last attempt changed none of your owned files (`{}`), even though your task requires implementing changes: {}. \
-                         Edit your owned files directly and verify tests pass before releasing.",
+                         Edit your owned files directly and verify tests pass before releasing.\nEvidence: {evidence}",
                         unit_plan.owned_glob,
                         clip(unit_plan.brief.trim(), 240)
                     )));
@@ -4896,7 +5547,7 @@ impl Driver {
                     eprintln!("taskmaster: {page} changed nothing while owned file(s) are missing: {}", missing.join(", "));
                     return Ok(failed(format!(
                         "The last attempt changed none of your files, and required owned file(s) do not exist yet: {}. \
-                         Create and verify them before releasing.",
+                         Create and verify them before releasing.\nEvidence: {evidence}",
                         missing.join(", ")
                     )));
                 }
@@ -4912,7 +5563,7 @@ impl Driver {
             if !needs.is_empty() {
                 let reason = format!(
                     "{page} needs what this run cannot give it, so it was not retried: the agent changed nothing after these calls were refused: {}. \
-                     Turn on the sandboxed shell (sandbox.shell) or use a harness that runs in the sandbox.",
+                     Turn on the sandboxed shell (sandbox.shell) or use a harness that runs in the sandbox.\nEvidence: {evidence}",
                     needs.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ")
                 );
                 return Ok(WorkerOutcome::Blocked { reason });
@@ -4929,6 +5580,7 @@ impl Driver {
             if !said.is_empty() {
                 why.push_str(&format!("\nWhat it said last:\n{said}"));
             }
+            why.push_str(&format!("\nEvidence: {evidence}"));
             return Ok(failed(why));
         }
         // W2: Red/green proof for Agent-mode turns and bug-fix prompts when a new test file is added.
@@ -4972,7 +5624,8 @@ impl Driver {
             summary,
         };
         let Some(hash) = self.commit_entries(vec![entry], files.clone(), &message)? else {
-            return Ok(failed("worker produced no changes under its owned files"));
+            let evidence = self.no_change_evidence(products);
+            return Ok(failed(format!("worker produced no changes under its owned files\nEvidence: {evidence}")));
         };
         if let Err(err) = tm_flow::update_files(&self.tree, &files) {
             eprintln!("taskmaster: flow update failed: {err:#}");
@@ -5396,19 +6049,10 @@ impl Driver {
         // Run zero-cost deterministic auto-fixers (eslint --fix, ruff --fix) on what the
         // builders wrote before running linters, so trivial lint issues never burn a repair
         // turn. Locked contracts are left as they were locked.
-        if self.config.checks {
-            let changed: Vec<String> = self
-                .changes
-                .iter()
-                .filter(|c| matches!(c.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired))
-                .flat_map(|c| c.files.iter().cloned())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if !changed.is_empty() {
-                let fixed = checks::autofix(&self.tree, &changed).await;
-                self.commit_autofix(&fixed);
-            }
+        let changed = self.changed_files();
+        if self.config.checks && !changed.is_empty() {
+            let fixed = checks::autofix(&self.tree, &changed).await;
+            self.commit_autofix(&fixed);
         }
         if self.check_flow_staleness("final_verify") > 0 {
             self.commit_flow_update();
@@ -5420,6 +6064,9 @@ impl Driver {
             .filter(|(_, p)| p.state == tm_core::PageState::Passed)
             .map(|(id, _)| id.clone())
             .collect();
+        if self.config.runtime_checks && !self.verify_venv_prepared {
+            self.prepare_run_env().await;
+        }
         let mut failing: BTreeMap<PageId, String> = BTreeMap::new();
         let mut next_fingerprints: BTreeMap<PageId, BTreeSet<String>> = BTreeMap::new();
         let mut waived_entries: Vec<ChangeEntry> = Vec::new();
@@ -5431,9 +6078,17 @@ impl Driver {
             timings.push(Timing::new("imports", imports_began.elapsed(), "failed"));
         }
         // The static checks and the project's own build and tests do not wait for each other.
-        let mut steps = if self.config.runtime_checks { runtime::steps(&self.tree, &self.verify_venv()) } else { Vec::new() };
+        let mut steps = if self.config.runtime_checks {
+            let scope = (!changed.is_empty()).then_some(changed.as_slice());
+            let mut list = runtime::steps_for_changes(&self.tree, &self.verify_venv(), scope, true);
+            self.apply_cargo_target_dir(&mut list);
+            list
+        } else {
+            Vec::new()
+        };
         let later_tests = self.later_phase_test_contracts();
         runtime::deselect_test_paths(&mut steps, &later_tests);
+        let steps_planned = steps.clone();
         let (checked, built) = {
             let tree = self.tree.clone();
             let build = async {
@@ -5555,9 +6210,18 @@ impl Driver {
                 self.commit_entries(vec![entry], vec![], "taskmaster: record verification failure")?;
                 return Ok((false, BTreeMap::new()));
             }
-            // A project with tests whose tests never ran has not been verified.
+            // A project with tests whose tests never ran has not been verified, unless scoped checks
+            // covered every changed area (or skipped cleanly with a reason such as missing node_modules).
             let tested = timings.iter().any(|t| t.name == "test" && matches!(t.status, "ok" | "failed"));
-            if failing.is_empty() && !tested && runtime::has_tests(&self.tree) {
+            let has_unskipped_test_step = steps_planned.iter().any(|s| s.name == "test" && s.skip_reason.is_none());
+            let all_planned_ran_or_skipped = !steps_planned.is_empty()
+                && steps_planned.iter().all(|s| {
+                    timings.iter().any(|t| t.name == s.name && matches!(t.status, "ok" | "skipped"))
+                });
+            if failing.is_empty()
+                && !tested
+                && (has_unskipped_test_step || (!all_planned_ran_or_skipped && runtime::has_tests(&self.tree)))
+            {
                 self.commit_gate_warnings(waived_entries)?;
                 self.last_gate_findings = next_fingerprints;
                 let why = if timings.iter().any(|t| t.name == "test" && t.status == "timeout") {
@@ -5659,10 +6323,16 @@ impl Driver {
         let mut ran = Ran::default();
         let later_tests = self.later_phase_test_contracts();
         let later_set: BTreeSet<String> = later_tests.iter().cloned().collect();
-        let mut steps = runtime::steps(&self.tree, &self.verify_venv());
+        let changed = self.changed_files();
+        let scope = (!changed.is_empty()).then_some(changed.as_slice());
+        let mut steps = runtime::steps_for_changes(&self.tree, &self.verify_venv(), scope, true);
+        self.apply_cargo_target_dir(&mut steps);
         let raw_steps = steps.clone();
         runtime::deselect_test_paths(&mut steps, &later_tests);
         for step in &steps {
+            if step.skip_reason.is_some() {
+                continue;
+            }
             self.terminal(
                 "command",
                 serde_json::json!({ "command": step.line(), "cwd": self.tree.display().to_string() }),
@@ -5671,7 +6341,8 @@ impl Driver {
         // A static site's smoke check does not need a build, so it runs alongside one. A plan
         // with nothing shown in a browser has no smoke check at all.
         let alongside = !routes.is_empty() && checks::is_static_site(&self.tree);
-        let (steps_timed, failed, early_smoke) = match built {
+        let parallel_built = built.is_some();
+        let (mut steps_timed, mut failed, early_smoke) = match built {
             Some((timed, failed)) => (timed, failed, None),
             None if alongside => {
                 let (steps_run, smoke) = tokio::join!(
@@ -5685,7 +6356,19 @@ impl Driver {
                 (timed, failed, None)
             }
         };
-        let timed_out = steps_timed.iter().any(|t| t.name == "test" && t.status == "timeout");
+        if parallel_built
+            && let Some(ref fail) = failed
+            && fail.timed_out
+            && let Some(idx) = steps.iter().position(|s| s.name == fail.step)
+        {
+            let step = &steps[idx];
+            eprintln!("taskmaster: `{}` timed out during parallel verify; retrying once on its own", step.line());
+            let (retry_timed, retry_failed) = runtime::run_steps(&self.tree, &steps[idx..], checks::STEP_TIMEOUT).await;
+            steps_timed.extend(retry_timed);
+            failed = retry_failed;
+        }
+        let timed_out = failed.as_ref().is_some_and(|f| f.timed_out)
+            || (failed.is_some() && steps_timed.iter().any(|t| t.name == "test" && t.status == "timeout"));
         ran.timings.extend(steps_timed);
         // Treat a failure that only names later-phase contract tests as expected red, not repairable.
         let failed = match failed {
@@ -5816,10 +6499,30 @@ impl Driver {
         }
         match browsed {
             Ok(Some(browsed)) => {
+                let mut visual_diffs = Vec::new();
                 for (page, png) in &browsed.screenshots {
+                    if let Ok(Some(prior)) = self.records.screenshot(&self.id, page)
+                        && prior != *png
+                    {
+                        let before_key = crate::runtime::screen_variant_key(page, "before");
+                        let _ = self.records.save_screenshot(&self.id, &before_key, &prior);
+                        if let Some((pct, diff_png)) = crate::runtime::compute_visual_diff(&prior, png).await {
+                            let diff_key = crate::runtime::screen_variant_key(page, "diff");
+                            let _ = self.records.save_screenshot(&self.id, &diff_key, &diff_png);
+                            visual_diffs.push(serde_json::json!({ "page": page, "changed_pct": pct }));
+                        }
+                    }
                     if let Err(err) = self.records.save_screenshot(&self.id, page, png) {
                         eprintln!("taskmaster: the screenshot of {page} was not kept: {err:#}");
                     }
+                }
+                for (key, png) in &browsed.extra_screenshots {
+                    if let Err(err) = self.records.save_screenshot(&self.id, key, png) {
+                        eprintln!("taskmaster: extra screenshot `{key}` was not kept: {err:#}");
+                    }
+                }
+                if !visual_diffs.is_empty() {
+                    self.terminal("preview", serde_json::json!({ "visual_diffs": visual_diffs }));
                 }
                 for note in &browsed.notes {
                     eprintln!("taskmaster: browser check: {note}");
@@ -5877,6 +6580,13 @@ impl Driver {
                     );
                 }
             }
+        }
+        if let Some(hook_err) = self.run_lifecycle_hooks("post_verify", None, None) {
+            let entry = ran.unowned.get_or_insert_with(String::new);
+            if !entry.is_empty() {
+                entry.push('\n');
+            }
+            entry.push_str(&hook_err);
         }
         Ok(ran)
     }
@@ -6108,6 +6818,34 @@ impl Driver {
     /// The run's own Python environment for verify, made on first use and kept for the run.
     fn verify_venv(&self) -> PathBuf {
         crate::run_directory(&self.project, &self.id).join("venv")
+    }
+
+    /// Shared Cargo build directory under this run's writable cache so worker worktrees and
+    /// daemon verify steps reuse compiled dependencies instead of cold-building per worktree.
+    fn shared_cargo_target_dir(&self) -> PathBuf {
+        crate::run_directory(&self.project, &self.id).join("cache").join("target")
+    }
+
+    fn apply_cargo_target_dir(&self, steps: &mut [runtime::Step]) {
+        let dir = self.shared_cargo_target_dir();
+        if runtime::attach_cargo_target_dir(steps, &dir) {
+            let _ = fs::create_dir_all(&dir);
+        }
+    }
+
+    fn changed_files(&self) -> Vec<String> {
+        self.changes
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    ChangeKind::PageBuilt | ChangeKind::PageRepaired | ChangeKind::SharedRepaired
+                )
+            })
+            .flat_map(|c| c.files.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     /// Ask the master to fix a build or test failure no unit owns. It may change any file of
@@ -6554,12 +7292,16 @@ impl Driver {
         } else {
             self.tokens.get(page).cloned().context("no dictionary token for this page")?
         };
-        let harness = self.harness_for(tier);
+        let (harness, model) = if let Some((h_arc, m_opt)) = self.page_harness_overrides.get(page) {
+            (h_arc.clone(), m_opt.clone().or_else(|| self.model_for(tier)))
+        } else {
+            (self.harness_for(tier), self.model_for(tier))
+        };
         let label = if units > 1 { format!("{page}-{unit}") } else { page.to_string() };
         let shell = self.shell_for(&harness, &label, &cwd);
         let effort = self.worker_effort(page, harness.id(), errors);
         Ok(AgentRequest {
-            model: self.model_for(tier),
+            model,
             effort,
             dictionary: Some(self.access(&token)),
             shell,
@@ -6670,8 +7412,8 @@ impl Driver {
             ("UV_CACHE_DIR".into(), at(&cache.join("uv"))),
             ("POETRY_CACHE_DIR".into(), at(&cache.join("poetry"))),
             ("npm_config_cache".into(), at(&cache.join("npm"))),
-            // Build products stay out of the worktree, so they are never taken for the unit's work.
-            ("CARGO_TARGET_DIR".into(), at(&scratch.join("target"))),
+            // Build products stay out of the worktree and share one target cache across worktrees.
+            ("CARGO_TARGET_DIR".into(), at(&self.shared_cargo_target_dir())),
             ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
             ("PYTEST_ADDOPTS".into(), "-p no:cacheprovider".into()),
             ("PIP_DISABLE_PIP_VERSION_CHECK".into(), "1".into()),
@@ -6680,20 +7422,26 @@ impl Driver {
         // sandbox so workers can execute pytest directly without recreating a venv per unit.
         // If no venv exists yet (or the recorded path is gone), workers fall back to $TASKMASTER_SCRATCH/venv.
         let mut candidate_venvs: Vec<PathBuf> = Vec::new();
+        let mut push_venv = |p: PathBuf| {
+            let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !candidate_venvs.contains(&p) {
+                candidate_venvs.push(p);
+            }
+            if !candidate_venvs.contains(&real) {
+                candidate_venvs.push(real);
+            }
+        };
         let verify_venv = self.verify_venv();
         if verify_venv.is_dir() && verify_venv.join(".taskmaster-deps").is_file() {
-            candidate_venvs.push(verify_venv);
+            push_venv(verify_venv);
         }
-        let loaded_env = tm_flow::read_env(&self.tree)
-            .ok()
-            .flatten()
-            .or_else(|| tm_flow::read_env(&self.project).ok().flatten());
+        let loaded_env = self.load_env_facts().map(|(facts, _)| facts);
         if let Some(facts) = loaded_env
             && let Some(raw_v) = facts.venv.as_deref().filter(|s| !s.is_empty())
         {
             let vp = resolve_env_path(raw_v, &self.project, &self.tree);
-            if vp.is_dir() && !candidate_venvs.contains(&vp) {
-                candidate_venvs.push(vp);
+            if vp.is_dir() {
+                push_venv(vp);
             }
         }
         if let Some(first) = candidate_venvs.first() {
@@ -6941,35 +7689,63 @@ impl Driver {
         targets
     }
 
-    /// Run runtime test steps in `root`, scoping pytest steps to `targets` when non-empty.
-    /// Returns `None` when runtime checks are disabled, no test runner applies, or tests pass.
-    async fn run_scoped_tests(&self, root: &Path, targets: &[String]) -> Option<runtime::Failure> {
+    /// Run runtime test steps in `root`, scoping steps to `changed` directories/files and
+    /// narrowing test filters to `targets` when non-empty. Timeouts are retried once with full
+    /// `checks::STEP_TIMEOUT` and never fail a passing unit if a broad suite still hits the cap.
+    async fn run_scoped_tests(&self, root: &Path, targets: &[String], changed: &[String]) -> Option<runtime::Failure> {
         if !self.config.runtime_checks {
             return None;
         }
         if !runtime::has_tests(root) && !runtime::python_tests(root) {
             return None;
         }
-        let mut steps = runtime::steps(root, &self.verify_venv());
-        if !steps.iter().any(|s| !s.setup) {
+        let mut scope_files: Vec<String> = changed.to_vec();
+        for t in targets {
+            if !scope_files.contains(t) {
+                scope_files.push(t.clone());
+            }
+        }
+        let scope = (!scope_files.is_empty()).then_some(scope_files.as_slice());
+        let mut steps = runtime::steps_for_changes(root, &self.verify_venv(), scope, false);
+        self.apply_cargo_target_dir(&mut steps);
+        if !steps.iter().any(|s| !s.setup && s.skip_reason.is_none()) {
             return None;
         }
         let later_tests = self.later_phase_test_contracts();
         runtime::deselect_test_paths(&mut steps, &later_tests);
         if !targets.is_empty() {
-            for step in &mut steps {
-                if runtime::is_pytest_step(step) {
-                    step.args.extend(targets.iter().cloned());
-                }
-            }
+            runtime::filter_test_steps(&mut steps, targets);
         }
-        let (_, failure) = runtime::run_steps(
-            root,
-            &steps,
-            checks::STEP_TIMEOUT.min(Duration::from_secs(90)),
-        )
-        .await;
-        failure
+        let quick = checks::STEP_TIMEOUT.min(Duration::from_secs(90));
+        let (_, failure) = runtime::run_steps(root, &steps, quick).await;
+        match failure {
+            None => None,
+            Some(fail) if fail.timed_out => {
+                if checks::STEP_TIMEOUT > quick
+                    && let Some(idx) = steps.iter().position(|s| s.name == fail.step)
+                {
+                    eprintln!(
+                        "taskmaster: scoped check `{}` timed out after {}s; retrying once with {}s timeout",
+                        steps[idx].line(),
+                        quick.as_secs(),
+                        checks::STEP_TIMEOUT.as_secs()
+                    );
+                    let (_, retry_fail) =
+                        runtime::run_steps(root, &steps[idx..], checks::STEP_TIMEOUT).await;
+                    match retry_fail {
+                        None => return None,
+                        Some(r) if !r.timed_out => return Some(r),
+                        Some(_) => {}
+                    }
+                }
+                eprintln!(
+                    "taskmaster: scoped check `{}` timed out after retry; leaving full check for final verify",
+                    fail.step
+                );
+                None
+            }
+            Some(fail) => Some(fail),
+        }
     }
 
     /// Run locked acceptance contract tests that reach `page` as soon as `page` finishes
@@ -6991,7 +7767,7 @@ impl Driver {
                 "cwd": root.display().to_string(),
             }),
         );
-        let failure = self.run_scoped_tests(root, &targets).await;
+        let failure = self.run_scoped_tests(root, &targets, &targets).await;
         match failure {
             None => {
                 self.terminal(
@@ -7034,18 +7810,27 @@ impl Driver {
             return None;
         }
         let mut targets: Vec<String> = Vec::new();
+        let mut owned_scope: Vec<String> = Vec::new();
         if let Ok(plan) = self.plan()
             && let Ok(unit) = self.page(page)
             && let Ok(glob) = globset::Glob::new(&unit.owned_glob)
         {
             let matcher = glob.compile_matcher();
+            let tracked = git::tracked_files(worktree).unwrap_or_default();
+            owned_scope = tracked
+                .iter()
+                .filter(|f| matcher.is_match(f))
+                .cloned()
+                .collect();
+            if owned_scope.is_empty() {
+                owned_scope = crate::gates::concrete_paths_in_glob(&unit.owned_glob);
+            }
             let unbuilt_siblings = plan
                 .pages
                 .iter()
                 .any(|p| p.id != page && p.phase == unit.phase && !self.unit_has_landed(&p.id));
             if unbuilt_siblings {
-                targets = git::tracked_files(worktree)
-                    .unwrap_or_default()
+                targets = tracked
                     .into_iter()
                     .filter(|f| matcher.is_match(f) && tm_core::is_test_path(f))
                     .collect();
@@ -7056,7 +7841,7 @@ impl Driver {
                 }
             }
         }
-        let failure = self.run_scoped_tests(worktree, &targets).await?;
+        let failure = self.run_scoped_tests(worktree, &targets, &owned_scope).await?;
         Some(format!("`{}` failed:\n{}", failure.step, clip(&failure.output, 2500)))
     }
 
@@ -7239,8 +8024,13 @@ impl Driver {
             let dom_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_dom");
             let fill_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_fill");
             let click_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_cdp_click");
+            let batch_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_batch");
+            let eval_tool = tm_harness::mcp_tool_name(wid, "dictionary", "browser_eval");
+            let del_tool = tm_harness::mcp_tool_name(wid, "dictionary", "delegate_task");
+            let ask_tool = tm_harness::mcp_tool_name(wid, "dictionary", "ask_user");
+            let secret_tool = tm_harness::mcp_tool_name(wid, "dictionary", "request_secret");
             out.push_str(&format!(
-                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `browser_batch`, `browser_eval`), and `run_code` helpers `computer(op, args)` / `computerAgent(task)` (or `delegate_task(type=\"computer\")` / `subagent({{type:\"computer\",role:\"Computer Setup Operator\",task}})`) are available to configure local services, dashboards, OAuth/API keys, or desktop apps while coding. Prefer shell/CLI first; delegate UI/dashboard setup to a `type=\"computer\"` subagent so coding stays focused; call `ask_user` or `request_secret` for login, 2FA, or billing."
+                "\n- Computer & Virtual Browser setup: `{screen_tool}`, `{act_tool}` (normalized 0–1000 coords), Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `{batch_tool}`, `{eval_tool}`), and `run_code` helpers `computer(op, args)` / `computerAgent(task)` (or `{del_tool}({{type:\"computer\",role:\"Computer Setup Operator\",task}})` / `subagent({{type:\"computer\",role:\"Computer Setup Operator\",task}})`) are available to configure local services, dashboards, OAuth/API keys, or desktop apps while coding. Prefer shell/CLI first; delegate UI/dashboard setup to a `type=\"computer\"` subagent so coding stays focused; call `{ask_tool}` or `{secret_tool}` for login, 2FA, or billing."
             ));
         }
         out.push('\n');
@@ -7358,7 +8148,8 @@ impl Driver {
             )
         };
         brief.push_str(&format!(
-            "{opening}\nYou may create or edit only files matching `{active_glob}`.\n",
+            "{opening}\nYou may create or edit only files matching `{active_glob}`.\n\
+             Do not run `git commit`, and do not create or repoint `.git`. Taskmaster commits your work.\n",
         ));
         if needs_abs_paths {
             let targets = expand_glob_in_worktree(&abs_worktree, active_glob);
@@ -8391,10 +9182,7 @@ impl Driver {
     /// If a recorded venv path no longer exists on disk, drop the stale venv fields and keep
     /// only the runner/test command as a sensible fallback.
     fn refresh_env_hint(&mut self) {
-        let loaded = tm_flow::read_env(&self.tree)
-            .ok()
-            .flatten()
-            .or_else(|| tm_flow::read_env(&self.project).ok().flatten());
+        let loaded = self.load_env_facts().map(|(facts, _)| facts);
         let Some(raw_facts) = loaded else {
             self.env_hint.clear();
             return;
@@ -8440,18 +9228,17 @@ impl Driver {
     /// wave-1 worker gets the verified environment hint in its byte-identical shared prefix and
     /// can reuse the shared venv instead of building its own.
     async fn prepare_run_env(&mut self) {
-        if !self.config.runtime_checks {
+        if self.verify_venv_prepared || !self.config.runtime_checks {
             return;
         }
+        self.verify_venv_prepared = true;
         // If `.flow/env.json` already exists with a valid resolved environment, reuse it as-is.
-        if let Some(existing) = tm_flow::read_env(&self.tree)
-            .ok()
-            .flatten()
-            .or_else(|| tm_flow::read_env(&self.project).ok().flatten())
-        {
+        if let Some((existing, local)) = self.load_env_facts() {
             let venv_ok = match existing.venv.as_deref().filter(|s| !s.is_empty()) {
                 Some(v) => resolve_env_path(v, &self.project, &self.tree).is_dir(),
-                None => !existing.test_cmd.trim().is_empty(),
+                // The committed copy carries no venv (it is portable); a pytest project still
+                // needs one built on this machine before it can be reused.
+                None => !existing.test_cmd.trim().is_empty() && (local || existing.runner != "pytest"),
             };
             if venv_ok {
                 self.refresh_env_hint();
@@ -8472,12 +9259,41 @@ impl Driver {
         )
         .await
         {
-            match tm_flow::write_env(&self.tree, &facts) {
-                Ok(true) => self.commit_flow_update(),
-                Ok(false) => {}
-                Err(err) => eprintln!("taskmaster: could not write .flow/env.json: {err:#}"),
-            }
+            self.write_env_facts(&facts);
             self.refresh_env_hint();
+        }
+    }
+
+    /// Machine-local environment facts (with this machine's venv paths). Lives in
+    /// `.taskmaster/env.local.json`, which git ignores; `.flow/env.json` holds the portable form.
+    fn local_env_path(&self) -> PathBuf {
+        self.project.join(".taskmaster").join("env.local.json")
+    }
+
+    /// Environment facts to use for this run: the machine-local copy first, then the committed
+    /// `.flow/env.json` from the run tree or project. The flag says whether they came from the
+    /// machine-local copy.
+    fn load_env_facts(&self) -> Option<(tm_flow::EnvFacts, bool)> {
+        if let Some(facts) = tm_flow::read_env_file(&self.local_env_path()).ok().flatten() {
+            return Some((facts, true));
+        }
+        tm_flow::read_env(&self.tree)
+            .ok()
+            .flatten()
+            .or_else(|| tm_flow::read_env(&self.project).ok().flatten())
+            .map(|facts| (facts, false))
+    }
+
+    /// Write environment facts: the portable form to `.flow/env.json` (committed) and the full
+    /// form to the machine-local copy.
+    fn write_env_facts(&self, facts: &tm_flow::EnvFacts) {
+        if let Err(err) = tm_flow::write_env_file(&self.local_env_path(), facts) {
+            eprintln!("taskmaster: could not write local env facts: {err:#}");
+        }
+        match tm_flow::write_env(&self.tree, facts) {
+            Ok(true) => self.commit_flow_update(),
+            Ok(false) => {}
+            Err(err) => eprintln!("taskmaster: could not write .flow/env.json: {err:#}"),
         }
     }
 
@@ -8487,11 +9303,7 @@ impl Driver {
         let Some(facts) = runtime::env_facts_from_steps_rel(steps, venv, &self.project) else {
             return;
         };
-        match tm_flow::write_env(&self.tree, &facts) {
-            Ok(true) => self.commit_flow_update(),
-            Ok(false) => {}
-            Err(err) => eprintln!("taskmaster: could not write .flow/env.json: {err:#}"),
-        }
+        self.write_env_facts(&facts);
     }
 
     /// Incrementally refresh `.flow/` against the current tree and commit if any shards/meta changed.
@@ -8522,7 +9334,127 @@ impl Driver {
     fn persist(&self) -> anyhow::Result<()> {
         let mut commands = self.running.clone();
         commands.extend(self.pending.iter().cloned());
-        self.records.save_inflight(&self.id, &commands)
+        self.records.save_inflight(&self.id, &commands)?;
+        self.save_checkpoint_state(None, None, None)
+    }
+
+    fn resolve_fallback_harness(&self, fb: &str) -> Option<Arc<dyn Harness>> {
+        if let Some(alt) = &self.config.best_of_n_alt
+            && alt.id() == fb
+        {
+            return Some(alt.clone());
+        }
+        if self.harnesses.mid.id() == fb {
+            return Some(self.harnesses.mid.clone());
+        }
+        if self.harnesses.master.id() == fb {
+            return Some(self.harnesses.master.clone());
+        }
+        tm_harness::harness(fb).ok()
+    }
+
+    async fn ask_with_quota_retry(&self, mut req: AgentRequest) -> anyhow::Result<Answer> {
+        let mut attempt = 0u32;
+        let mut fell_back = false;
+        loop {
+            match ask_mut(&mut req).await {
+                Ok(ans) => return Ok(ans),
+                Err(err) => {
+                    let Some(reported) = err.downcast_ref::<crate::reply::ReportedLimit>().cloned() else {
+                        return Err(err);
+                    };
+                    let fb = self.config.quota.fallback_harness.trim().to_string();
+                    if !fell_back
+                        && !fb.is_empty()
+                        && reported.provider != fb
+                        && let Some(fb_harness) = self.resolve_fallback_harness(&fb)
+                    {
+                        fell_back = true;
+                        eprintln!(
+                            "taskmaster: planner hit provider limit ({}); switching to fallback harness `{fb}`",
+                            reported.provider
+                        );
+                        req.harness = fb_harness;
+                        if !self.config.quota.fallback_model.trim().is_empty() {
+                            req.model = Some(self.config.quota.fallback_model.trim().to_string());
+                        }
+                        continue;
+                    }
+                    let disp = reported.provider_limit().disposition(attempt, self.config.quota.max_wait_secs);
+                    match disp {
+                        crate::reply::LimitDisposition::Retryable {
+                            after_secs,
+                            retry_at_label,
+                            ..
+                        } if self.config.quota.auto_retry
+                            && attempt < self.config.quota.max_retries
+                            && after_secs <= self.config.quota.max_wait_secs =>
+                        {
+                            attempt += 1;
+                            eprintln!(
+                                "taskmaster: planner paused for provider quota (retry {attempt} in {after_secs}s at {retry_at_label})"
+                            );
+                            tokio::time::sleep(Duration::from_secs(after_secs)).await;
+                        }
+                        _ => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    fn save_checkpoint_state(
+        &self,
+        status_override: Option<&str>,
+        paused_reason: Option<&str>,
+        retry_at_unix: Option<u64>,
+    ) -> anyhow::Result<()> {
+        let mut units = self.unit_checkpoints.clone();
+        for (page_id, page_run) in &self.run.pages {
+            let entry = units.entry(page_id.clone()).or_default();
+            if entry.status != "paused_quota" && entry.status != "needs_auth" {
+                entry.status = match page_run.state {
+                    tm_core::PageState::Queued => "queued",
+                    tm_core::PageState::Building => "building",
+                    tm_core::PageState::Passed => "passed",
+                    tm_core::PageState::Flagged => "flagged",
+                    tm_core::PageState::Failed => "failed",
+                }
+                .to_string();
+            }
+            if page_run.state == tm_core::PageState::Passed {
+                entry.status = "passed".into();
+                entry.retry_at_unix = None;
+                entry.error = None;
+            }
+            if entry.last_tool_result.is_none() {
+                let agent_id = self.agent_id(page_id, None);
+                entry.last_tool_result = extract_last_tool_result(&self.live, &self.id, &agent_id);
+            }
+            entry.updated_at_unix = now_unix_secs();
+        }
+        let default_status = match (&self.last_limit_pause, self.run.phase) {
+            (Some((_, Some(_))), _) => "paused_quota",
+            (Some((_, None)), _) => "needs_auth",
+            (None, RunPhase::Planning) => "planning",
+            (None, RunPhase::AwaitingApproval) => "needs_approval",
+            (None, RunPhase::Done) => "done",
+            (None, RunPhase::Failed) => "failed",
+            _ => "running",
+        };
+        let state = crate::store::RunCheckpointState {
+            run_id: self.id.clone(),
+            phase: format!("{:?}", self.run.phase).to_lowercase(),
+            status: status_override.unwrap_or(default_status).to_string(),
+            paused_reason: paused_reason
+                .map(str::to_string)
+                .or_else(|| self.last_limit_pause.as_ref().map(|(r, _)| r.clone())),
+            retry_at_unix: retry_at_unix
+                .or_else(|| self.last_limit_pause.as_ref().and_then(|(_, t)| *t)),
+            units,
+            updated_at_unix: now_unix_secs(),
+        };
+        self.records.save_run_state(&self.id, &state)
     }
 
     fn save_events(&self) -> anyhow::Result<()> {
@@ -8562,6 +9494,32 @@ impl Driver {
             "estimate": estimate,
             "timing": timing,
         });
+        if !ok && let Some((ref reason, retry_at)) = self.last_limit_pause {
+            body["state"] = serde_json::json!(if retry_at.is_some() { "paused_quota" } else { "needs_auth" });
+            body["paused_reason"] = serde_json::json!(reason);
+            if let Some(ts) = retry_at {
+                body["retry_at_unix"] = serde_json::json!(ts);
+            }
+        }
+        if !ok && let Some(ref pause) = self.last_budget_pause {
+            body["state"] = serde_json::json!("paused_budget");
+            body["paused_reason"] = serde_json::json!(pause.sentence);
+            body["error"] = serde_json::json!(pause.sentence);
+            body["budget_guard"] = serde_json::json!({
+                "active": true,
+                "kind": pause.kind,
+                "sentence": pause.sentence,
+                "spent_usd": pause.spent_usd,
+                "budget_usd": pause.budget_usd,
+                "estimate_usd": pause.estimate_usd,
+                "spent_tokens": pause.spent_tokens,
+                "budget_tokens": pause.budget_tokens,
+                "estimate_tokens": pause.estimate_tokens,
+            });
+            let _ = self.save_checkpoint_state(Some("paused_budget"), Some(&pause.sentence), None);
+        } else {
+            let _ = self.save_checkpoint_state(None, None, None);
+        }
         match &self.delivery {
             Some((branch, merged)) => {
                 body["branch"] = serde_json::json!(branch);
@@ -8587,20 +9545,55 @@ impl Driver {
         self.records.save_status(&self.id, &body)
     }
 
+    /// A worker that could not write to the project's `.git` may have committed into a copy
+    /// and repointed its worktree at it. Put the worktree back, so collecting its changes
+    /// diffs against the unit base and keeps the work, and say so in the run's feed.
+    fn restore_relocated_git(&mut self, page: &str, worktree: &Path) {
+        match git::restore_worktree_git(&self.project, worktree) {
+            Ok(None) => {}
+            Ok(Some(found)) => {
+                self.relocated_git.insert(worktree.to_path_buf(), found.clone());
+                eprintln!(
+                    "taskmaster: {page} relocated its worktree's .git to {}; restored it and kept its files ({} commit(s) there)",
+                    found.foreign.display(),
+                    found.commits
+                );
+                self.live.push(
+                    &self.id,
+                    &serde_json::json!({ "id": self.agent_id(page, None), "page": page }),
+                    "git_relocated",
+                    serde_json::json!({
+                        "foreign": found.foreign.display().to_string(),
+                        "commits": found.commits,
+                        "text": format!(
+                            "The worker moved its .git to {}. Taskmaster restored it and kept the files in the worktree.",
+                            found.foreign.display()
+                        ),
+                    }),
+                );
+            }
+            Err(err) => eprintln!("taskmaster: could not check {page}'s worktree git dir: {err:#}"),
+        }
+    }
+
+    /// Check git identity before syncing a kept/hibernated session worktree for repair.
+    /// If the worktree's `HEAD` still is not an object in `self.tree`, skip syncing so the
+    /// caller drops it and starts a fresh agent in a clean worktree instead of crashing.
+    fn prepare_session_worktree(&mut self, page: &str, key: &str, worktree: &Path) -> anyhow::Result<()> {
+        self.restore_relocated_git(page, worktree);
+        let wt_head = git::head(worktree)?;
+        if !git::has_object(&self.tree, &wt_head) {
+            bail!("worktree HEAD `{wt_head}` for `{key}` is not an object in the project");
+        }
+        git::sync_worktree(worktree, &self.tree)
+    }
+
     fn fresh_worktree(&mut self, label: &str) -> anyhow::Result<PathBuf> {
         if !git::has_head(&self.tree) {
             bail!("the project has no commits yet");
         }
-        let path = git::worktree_dir(&self.project, &self.config.run_id, label);
-        if path.exists() {
-            let _ = git::remove_worktree(&self.project, &path);
-            let _ = fs::remove_dir_all(&path);
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let head = git::head(&self.tree)?;
-        git::add_worktree(&self.project, &path, &head)?;
+        let path = open_worktree_with_fallback(&self.project, &self.config.run_id, label, &head)?;
         self.trees.push(path.clone());
         let yaml_cfg = self.project_config.as_ref().map(|l| &l.config);
         crate::project_config::apply_shared_and_copy(&self.project, &path, yaml_cfg);
@@ -8633,6 +9626,7 @@ impl Driver {
             crate::project_config::run_archive(path, archive_cmd);
         }
         self.setup_artifacts.remove(path);
+        self.relocated_git.remove(path);
         self.worktree_syncs.remove(path);
         let _ = git::remove_worktree(&self.project, path);
         let _ = fs::remove_dir_all(path);
@@ -8976,15 +9970,21 @@ impl Driver {
             self.delivery = Some((branch, false));
             return;
         }
+        if let Some(hook_err) = self.run_lifecycle_hooks("pre_merge", None, Some(&branch)) {
+            eprintln!("taskmaster: pre_merge hook held `{branch}`:\n{hook_err}");
+            self.delivery = Some((branch, false));
+            return;
+        }
         // Item 3.3: inspect newly added dependencies for typosquats, advisories, or disallowed licenses.
         if std::env::var_os("TASKMASTER_ALLOW_UNVERIFIED_DEPS").is_none()
             && let Ok(diff) = git::git(&self.project, &["diff", &format!("HEAD..{branch}")])
         {
             let added = crate::supply_chain::parse_added_dependencies(&diff);
             if !added.is_empty() {
+                let oracle = crate::supply_chain::LiveOsvOracle::new(&self.project);
                 let verdict = crate::supply_chain::evaluate_dependencies(
                     &added,
-                    &crate::supply_chain::OfflineOracle,
+                    &oracle,
                     crate::supply_chain::DEFAULT_ALLOWED_LICENSES,
                 );
                 if !verdict.allowed {
@@ -9032,6 +10032,7 @@ impl Driver {
             let _ = git::git(&self.project, &["branch", "-D", &branch]);
             self.branch = None;
             eprintln!("taskmaster: merged `{branch}` into the project");
+            let _ = self.run_lifecycle_hooks("post_merge", None, Some(&branch));
             if let Err(err) = self.flush_citations() {
                 eprintln!("taskmaster: citations were not recorded, so these pages rebuild next time: {err:#}");
             }
@@ -9042,6 +10043,39 @@ impl Driver {
             );
         }
         self.delivery = Some((branch, merged));
+    }
+
+    /// Execute trusted `taskmaster.yaml` lifecycle hooks matching `event`, returning blocking error text if halted.
+    fn run_lifecycle_hooks(&self, event: &str, tool: Option<&str>, target: Option<&str>) -> Option<String> {
+        let Some(cfg) = &self.project_config else { return None };
+        if !cfg.trusted || !cfg.config.hooks.iter().any(|h| h.event.eq_ignore_ascii_case(event)) {
+            return None;
+        }
+        let ctx = crate::hooks::HookContext {
+            worktree: &self.tree,
+            run_id: &self.id,
+            event,
+            tool,
+            target,
+        };
+        match crate::hooks::run_hooks(cfg, &ctx) {
+            Ok(outcomes) => {
+                let mut blocked = Vec::new();
+                for o in &outcomes {
+                    let line = format!("[hook {}:{}] {} ({}ms)", event, o.name, if o.ok { "ok" } else { o.fail_mode.as_str() }, o.duration_ms);
+                    self.terminal("output", serde_json::json!({ "ok": o.ok || !o.blocked, "text": line }));
+                    if o.blocked {
+                        let detail = if o.stderr.trim().is_empty() { o.stdout.trim() } else { o.stderr.trim() };
+                        blocked.push(format!("Hook `{}` ({event}) blocked execution: {detail}", o.name));
+                    }
+                }
+                (!blocked.is_empty()).then(|| blocked.join("\n"))
+            }
+            Err(err) => {
+                eprintln!("taskmaster: lifecycle hook `{event}` failed to run: {err:#}");
+                None
+            }
+        }
     }
 
     /// Offer a promoted entry to the shared Commons. Promotion already happened here, so
@@ -9113,6 +10147,40 @@ fn agent_lines(plan: &Plan) -> String {
         out.push_str(&format!("  design: {}\n", clip(&plan.design.split_whitespace().collect::<Vec<_>>().join(" "), 240)));
     }
     out
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn extract_last_tool_result(live: &Live, run: &str, agent_id: &str) -> Option<String> {
+    let (_, entries) = live.read(run, 0);
+    for entry in entries.iter().rev() {
+        let matches_agent = match entry.get("agent") {
+            Some(serde_json::Value::Object(obj)) => obj.get("id").and_then(|v| v.as_str()) == Some(agent_id),
+            Some(serde_json::Value::String(s)) => s == agent_id || s.starts_with(&format!("{agent_id}#")),
+            _ => false,
+        };
+        if !matches_agent {
+            continue;
+        }
+        let kind = entry.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if kind == "tool_result" {
+            let text = entry["data"]["text"].as_str().unwrap_or("").trim();
+            if !text.is_empty() {
+                return Some(text.chars().take(300).collect());
+            }
+        } else if kind == "tool" {
+            let name = entry["data"]["name"].as_str().unwrap_or("");
+            if !name.is_empty() {
+                return Some(format!("called tool `{name}`"));
+            }
+        }
+    }
+    None
 }
 
 fn role_label(role: &str) -> &'static str {
@@ -9953,13 +11021,17 @@ pub(crate) fn resolve_stall_timeout(configured: Option<Duration>, env_val: Optio
 /// Run one agent. One that stalls is stopped and replaced by a fresh agent with the same brief.
 /// The final attempt gets a wider—but still finite—stall bound so a hung agent can never hang forever.
 async fn ask(mut request: AgentRequest) -> anyhow::Result<Answer> {
+    ask_mut(&mut request).await
+}
+
+async fn ask_mut(request: &mut AgentRequest) -> anyhow::Result<Answer> {
     let base_stall = request.stall.unwrap_or(STALL);
     let final_stall = base_stall.saturating_mul(2);
     for restart in 0..=STALL_RESTARTS {
         if restart == STALL_RESTARTS {
             request.stall = Some(final_stall);
         }
-        match ask_once(&request).await {
+        match ask_once(request).await {
             Err(err) if restart < STALL_RESTARTS && err.downcast_ref::<tm_harness::Stalled>().is_some() => {
                 let who = request.feed.as_ref().and_then(|f| f.agent["id"].as_str().map(str::to_string)).unwrap_or_else(|| "an agent".into());
                 eprintln!("taskmaster: {who} stalled ({err}); starting a fresh agent");
@@ -9969,13 +11041,13 @@ async fn ask(mut request: AgentRequest) -> anyhow::Result<Answer> {
             }
             Err(err) => {
                 if let Some(hit) = reply::limit_from_error(&err) {
-                    return Err(reported_limit(&request, hit).into());
+                    return Err(reported_limit(request, hit).into());
                 }
                 return Err(err);
             }
             Ok(answer) => {
                 if let Some(hit) = reply::limit_of(&answer.text) {
-                    return Err(reported_limit(&request, hit).into());
+                    return Err(reported_limit(request, hit).into());
                 }
                 return Ok(answer);
             }
@@ -11008,6 +12080,44 @@ async fn ask_once(request: &AgentRequest) -> anyhow::Result<Answer> {
     })
 }
 
+/// Open a detached worktree at `label`, falling back to a unique suffixed label if the
+/// primary path cannot be prepared (for example a locked or stuck worktree directory).
+fn open_worktree_with_fallback(project: &Path, run_id: &str, label: &str, head: &str) -> anyhow::Result<PathBuf> {
+    let try_open = |lbl: &str| -> anyhow::Result<PathBuf> {
+        let p = git::worktree_dir(project, run_id, lbl);
+        if p.exists() {
+            let _ = git::remove_worktree(project, &p);
+            if p.exists() {
+                fs::remove_dir_all(&p)?;
+            }
+        }
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        git::add_worktree(project, &p, head)?;
+        Ok(p)
+    };
+    match try_open(label) {
+        Ok(p) => Ok(p),
+        Err(first_err) => {
+            let suffix = random_hex(3).unwrap_or_else(|_| format!("r{}", now_unix_secs()));
+            let alt_label = format!("{label}-{suffix}");
+            eprintln!("taskmaster: worktree `{label}` failed ({first_err:#}); trying fallback worktree `{alt_label}`");
+            try_open(&alt_label).map_err(|second_err| {
+                anyhow::Error::new(WorktreeSetupError {
+                    label: label.to_string(),
+                    path: git::worktree_dir(project, run_id, label),
+                    detail: format!("{first_err:#}; fallback `{alt_label}` also failed: {second_err:#}"),
+                    next_step: format!(
+                        "run `git worktree prune` in {} and retry",
+                        project.display()
+                    ),
+                })
+            })
+        }
+    }
+}
+
 fn resolve_env_path(raw: &str, project: &Path, tree: &Path) -> PathBuf {
     let p = Path::new(raw);
     if p.is_absolute() {
@@ -11150,9 +12260,13 @@ fn has_web_project_files(tree: &Path) -> bool {
 
 fn load_meta(records: &Records, project: &Path, config: &Config, resuming: bool, focused: bool) -> anyhow::Result<Meta> {
     let requested = config.parallel.max(1);
-    if let Some(meta) = records.meta(&config.run_id)? {
+    if let Some(mut meta) = records.meta(&config.run_id)? {
         if resuming && meta.parallel.max(1) != requested {
             eprintln!("taskmaster: resuming with parallel {} from the run record", meta.parallel.max(1));
+        }
+        if config.computer_use.is_some() && meta.computer_use != config.computer_use {
+            meta.computer_use = config.computer_use;
+            let _ = records.save_meta(&config.run_id, &meta);
         }
         return Ok(meta);
     }
@@ -11175,6 +12289,7 @@ fn load_meta(records: &Records, project: &Path, config: &Config, resuming: bool,
         base: resolved_base,
         template: config.template.clone(),
         focused,
+        computer_use: config.computer_use,
     };
     if focused {
         eprintln!("taskmaster: worker, mid and master are one model, so a failing unit gets focused repairs instead of an escalation ladder");
@@ -11321,6 +12436,47 @@ mod engine_coherence_tests {
         let new_change = git::Change { status: 'A', path: ".env.prod".into() };
         assert!(!is_unchanged_setup_artifact(&root, &new_change, &snap));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_worktree_falls_back_to_new_label_and_errors_typed_when_unrecoverable() {
+        let root = std::env::temp_dir().join(format!("tm-engine-wt-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::process::Command::new("git").args(["init", "-q", "-b", "main"]).current_dir(&proj).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.name", "Test"]).current_dir(&proj).status().unwrap();
+        std::process::Command::new("git").args(["config", "user.email", "t@e.com"]).current_dir(&proj).status().unwrap();
+        std::fs::write(proj.join("README.md"), "hi\n").unwrap();
+        std::process::Command::new("git").args(["add", "."]).current_dir(&proj).status().unwrap();
+        std::process::Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(&proj).status().unwrap();
+        let sha = git::head(&proj).unwrap();
+
+        let run_id = format!("wt-fb-{}", std::process::id());
+        let label = "page-voice-route";
+        let primary = git::worktree_dir(&proj, &run_id, label);
+        let _ = std::fs::remove_dir_all(&primary);
+        git::add_worktree(&proj, &primary, &sha).unwrap();
+        // Lock the primary worktree so `remove_worktree` refuses to remove it and `add_worktree`
+        // on the same label fails; fallback to a fresh label must still succeed.
+        git::git(&proj, &["worktree", "lock", primary.to_str().unwrap()]).unwrap();
+        let opened = open_worktree_with_fallback(&proj, &run_id, label, &sha).unwrap();
+        assert_ne!(opened, primary);
+        assert!(opened.join("README.md").is_file());
+
+        // Bad revision makes even fallback fail with typed WorktreeSetupError + next_step.
+        let err = open_worktree_with_fallback(&proj, &run_id, "page-broken", "0000000000000000000000000000000000000000")
+            .unwrap_err();
+        let typed = err.downcast_ref::<WorktreeSetupError>().expect("expected typed WorktreeSetupError");
+        assert_eq!(typed.label, "page-broken");
+        assert!(typed.next_step.contains("git worktree prune"));
+
+        let _ = git::git(&proj, &["worktree", "unlock", primary.to_str().unwrap()]);
+        let _ = git::remove_worktree(&proj, &primary);
+        let _ = git::remove_worktree(&proj, &opened);
+        let _ = std::fs::remove_dir_all(&primary);
+        let _ = std::fs::remove_dir_all(&opened);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -495,7 +495,7 @@ impl OwnerAuth {
             .find(|s| !s.revoked && s.expires_at_unix > now && s.token_hash == hash)?;
         session.last_seen_at = Some(rfc3339_now());
         Some(AuthIdentity {
-            principal: Principal { id: session.id.clone(), kind: session.kind.clone() },
+            principal: Principal::full(session.id.clone(), session.kind.clone()),
             username: session.username.clone(),
             session_id: session.id.clone(),
             csrf_token: session.csrf_token.clone(),
@@ -528,7 +528,7 @@ impl OwnerAuth {
             .find(|s| s.id == id && !s.revoked && s.expires_at_unix > now)?;
         session.last_seen_at = Some(rfc3339_now());
         Some(AuthIdentity {
-            principal: Principal { id: session.id.clone(), kind: session.kind.clone() },
+            principal: Principal::full(session.id.clone(), session.kind.clone()),
             username: session.username.clone(),
             session_id: session.id.clone(),
             csrf_token: session.csrf_token.clone(),

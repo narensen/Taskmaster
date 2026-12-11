@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Camera, HardDrive, RefreshCw, Skull, Trash2 } from "lucide-react";
-import { api, type OsSnapshotResult, type OsWindowInfo, type ProcessEntryView, type StorageReportView } from "../api";
+import { Camera, Download, HardDrive, RefreshCw, Skull, Trash2 } from "lucide-react";
+import { api, type ExternalSessionSummary, type OsSnapshotResult, type OsWindowInfo, type ProcessEntryView, type StorageReportView } from "../api";
 import { toast } from "../overlay";
+import { navigate } from "../router";
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -20,16 +21,20 @@ export function DiagnosticsStorageSection() {
   const [procs, setProcs] = useState<ProcessEntryView[]>([]);
   const [storage, setStorage] = useState<StorageReportView | null>(null);
   const [cleaning, setCleaning] = useState(false);
+  const [extSessions, setExtSessions] = useState<ExternalSessionSummary[]>([]);
+  const [importingId, setImportingId] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [w, p, s] = await Promise.allSettled([
+    const [w, p, s, ex] = await Promise.allSettled([
       api.osWindows(),
       api.processes(procQuery, 40),
       api.storageReport(),
+      api.externalSessions(25),
     ]);
     if (w.status === "fulfilled") setWindows(w.value);
     if (p.status === "fulfilled") setProcs(p.value);
     if (s.status === "fulfilled") setStorage(s.value);
+    if (ex.status === "fulfilled") setExtSessions(ex.value);
   }, [procQuery]);
 
   useEffect(() => {
@@ -177,6 +182,48 @@ export function DiagnosticsStorageSection() {
               </div>
             ))}
           </div>
+        </div>
+
+        <div className="card stack" style={{ gap: 8 }} data-testid="external-cli-import">
+          <div className="row between gap wrap">
+            <div>
+              <strong className="small">Import External CLI Sessions ({extSessions.length})</strong>
+              <div className="muted small">Import Claude Code (`~/.claude/projects`) or Codex CLI (`~/.codex/sessions`) transcripts as searchable runs.</div>
+            </div>
+          </div>
+          {extSessions.length === 0 ? (
+            <p className="muted small">No external CLI session transcripts detected in home directory.</p>
+          ) : (
+            <div className="diag-proc-list">
+              {extSessions.slice(0, 12).map((es) => (
+                <div key={`${es.source}:${es.id}`} className="diag-proc-row">
+                  <span className="badge quiet">{es.source}</span>
+                  <span className="small strong clip" style={{ flex: 1 }} title={es.preview}>
+                    {es.title}
+                  </span>
+                  <span className="small muted mono">{es.message_count} msgs</span>
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={importingId === es.id}
+                    onClick={() => {
+                      setImportingId(es.id);
+                      void api
+                        .importExternalSession({ source: es.source, id: es.id })
+                        .then((r) => {
+                          toast("Session imported", r.run_id);
+                          navigate(`/runs/${encodeURIComponent(r.run_id)}`);
+                        })
+                        .catch((err) => toast("Import failed", err instanceof Error ? err.message : String(err)))
+                        .finally(() => setImportingId(null));
+                    }}
+                  >
+                    <Download size={12} aria-hidden /> {importingId === es.id ? "Importing…" : "Import"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </section>

@@ -8,6 +8,7 @@ import { Link } from "../router";
 import { MOD, isDesktop, isMac, ownTitleBar, windowControls } from "../desktop";
 import { Tip } from "../components/Tip";
 import { NotificationsButton } from "../components/NotificationsControl";
+import { ServerButton } from "../components/ServerControl";
 import { UsageButton } from "../components/UsageControl";
 import { setPrefs, usePrefs } from "../prefs";
 
@@ -115,6 +116,7 @@ export function TitleBar({
       <div className="tb-fill" {...drag} />
       <div className="tb-actions">
         {extra}
+        <ServerButton />
         <NotificationsButton />
         <UsageButton placement="top" showLabel />
         {onToggleSplit && (

@@ -24,14 +24,18 @@ pub mod auth;
 mod browser;
 pub mod browser_cdp;
 pub mod audit;
+pub mod bot_cards;
+pub mod bot_jobs;
 pub mod bots;
 pub mod checkpoints;
 pub mod commons;
+pub mod cred_proxy;
 pub mod computer_access;
 pub mod computer_logs;
 pub mod computer_platform;
 pub mod computer_team;
 pub mod computer_use;
+pub mod preview_codec;
 pub mod desktop_capture;
 pub mod desktop_overlay;
 pub mod dev_tools;
@@ -50,6 +54,7 @@ pub mod cli;
 mod git;
 pub mod goals;
 pub mod handoff;
+pub mod history_import;
 pub mod hooks;
 pub mod host_discovery;
 pub mod hosts;
@@ -72,6 +77,7 @@ pub mod plan_tools;
 pub mod policy;
 pub mod pr_loop;
 pub mod preview;
+pub mod pricing;
 pub mod project_config;
 pub mod repomap;
 pub mod reply;
@@ -86,6 +92,8 @@ pub mod scout;
 pub mod settling;
 pub mod suggest;
 pub mod voice;
+pub mod watch_engine;
+pub mod workflows;
 pub mod retention;
 mod runtime;
 pub mod scheduler;
@@ -96,6 +104,7 @@ mod static_site;
 pub mod search;
 pub mod settings;
 pub mod share;
+pub mod ship;
 pub mod skills;
 pub mod swarm;
 pub mod updater;
@@ -354,6 +363,12 @@ pub struct RunRequest {
     pub timeout_secs: Option<u64>,
     /// Optional per-run USD budget cap; overrides `settings.agents.budget_usd`.
     pub max_cost_usd: Option<f64>,
+    /// Multiplier above plan estimate before pausing (e.g. 2.0 = 2x estimate; <= 0 disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_budget_multiplier: Option<f64>,
+    /// True once a person chose to continue past an estimate-guard pause.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_over_budget: bool,
     /// `next`, or a directory. See [`template`].
     pub template: Option<String>,
     /// Who does the work: see [`RunMode`]. Runs saved before modes existed are `Auto`.
@@ -457,6 +472,10 @@ pub struct Config {
     pub cancel_mode: Option<watch::Receiver<CancelMode>>,
     /// Optional USD budget guardrail for this run; once reached, no new repairs/units spawn.
     pub max_cost_usd: Option<f64>,
+    /// Multiplier above plan estimate before pausing with a continue/switch/stop card (default 2.0; <= 0 disables).
+    pub estimate_budget_multiplier: f64,
+    /// True once a person chose to continue past an estimate-guard pause.
+    pub continue_over_budget: bool,
     /// True when resuming a previously cancelled run (`Event::Resumed`).
     pub resume_cancelled: bool,
     /// Seconds a `run_code` script, and one `sh`/`test` call in it, may run (0 = default).
@@ -502,7 +521,32 @@ pub struct Config {
     pub computer_use: Option<bool>,
     /// Run directly in the project working tree instead of opening an isolated git worktree branch.
     pub workspace_local: bool,
+    /// Optional daemon hook allowing `thread_launch` to create and start new top-level runs.
+    pub run_launcher: Option<RunLauncher>,
+    /// Optional cache invalidation callback called when `thread_organize` mutates run flags.
+    pub flags_invalidator: Option<RunFlagsInvalidator>,
+    /// Quota / rate-limit retry, backoff, and fallback provider settings.
+    pub quota: crate::settings::QuotaSettings,
+    /// Suppress human-readable stdout summaries (used by `taskmaster run --json`).
+    pub quiet: bool,
 }
+
+/// Parameters accepted when an agent launches a new top-level run via `thread_launch`.
+#[derive(Debug, Clone, Default)]
+pub struct RunLaunchRequest {
+    pub id: Option<String>,
+    pub prompt: String,
+    pub mode: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub workspace: Option<String>,
+    pub base_ref: Option<String>,
+    pub yes: bool,
+}
+
+pub type RunLaunchFuture = std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send>>;
+pub type RunLauncher = Arc<dyn Fn(RunLaunchRequest) -> RunLaunchFuture + Send + Sync>;
+pub type RunFlagsInvalidator = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// How an active run should stop when cancelled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -571,6 +615,8 @@ impl Config {
             mode: RunMode::Auto,
             cancel_mode: None,
             max_cost_usd: None,
+            estimate_budget_multiplier: 2.0,
+            continue_over_budget: false,
             resume_cancelled: false,
             code_script_secs: 0,
             code_sh_secs: 0,
@@ -591,6 +637,10 @@ impl Config {
             brownfield_scout_min_files: crate::scout::DEFAULT_MIN_FILES,
             computer_use: None,
             workspace_local: false,
+            run_launcher: None,
+            flags_invalidator: None,
+            quota: crate::settings::QuotaSettings::default(),
+            quiet: false,
         }
     }
 }

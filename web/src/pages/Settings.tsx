@@ -22,6 +22,9 @@ import { RoleMark } from "../marks";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { SelectMenu } from "../components/SelectMenu";
 import { DiagnosticsStorageSection } from "../components/DiagnosticsStorageSection";
+import { CredProxyPricingSection } from "../components/CredProxyPricingSection";
+import { ThemeEditorPanel } from "../components/ThemeEditorPanel";
+import { SUPPORTED_LOCALES, type LocaleCode } from "../i18n";
 import { ALL_ROLES, rememberChoice, savedChoice } from "../rolechoice";
 import { useCachedLoad, useHealth, useProviders, useSettings, queryClient, keys as qk } from "../query";
 import { allowNotifications, chime, tick } from "../notify";
@@ -39,6 +42,7 @@ import { WebAccessSection } from "../settings/WebAccessSection";
 import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { UserMemoryPanel } from "../components/UserMemoryPanel";
 import { Problem, Switch } from "../ui";
+import { useSearch } from "../router";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
@@ -1050,6 +1054,7 @@ const OperationsTab = memo(function OperationsTab() {
       <SchedulesSection />
       <RemoteMeshSection />
       <DiagnosticsStorageSection />
+      <CredProxyPricingSection />
       <OperationsSection />
     </>
   );
@@ -1189,6 +1194,25 @@ const AppearanceTab = memo(function AppearanceTab() {
             onChange={(on) => setPrefs({ showBots: on })}
           />
         </div>
+      </Section>
+
+      <Section title="Theme Studio" note="Customize CSS surface tokens and syntax highlighting presets (pitch-black monochrome by default).">
+        <ThemeEditorPanel />
+      </Section>
+
+      <Section title="Language" note="Interface language and RTL direction (11 locales supported).">
+        <select
+          aria-label="Interface language"
+          data-testid="locale-selector"
+          value={p.locale ?? "en"}
+          onChange={(e) => setPrefs({ locale: e.target.value as LocaleCode })}
+        >
+          {SUPPORTED_LOCALES.map((loc) => (
+            <option key={loc.code} value={loc.code}>
+              {loc.label} ({loc.code}){loc.rtl ? " · RTL" : ""}
+            </option>
+          ))}
+        </select>
       </Section>
     </>
   );
@@ -1713,9 +1737,20 @@ function prefetchTabData(id: TabId) {
 }
 
 export function Settings() {
+  const search = useSearch();
   const [tab, setTab] = useState<TabId>(initialTab);
   const [paneTab, setPaneTab] = useState<TabId>(initialTab);
   const [visited, setVisited] = useState<Set<TabId>>(() => new Set([initialTab()]));
+
+  useEffect(() => {
+    const params = new URLSearchParams(search);
+    const rawTab = params.get("tab") as TabId | null;
+    if (rawTab && TABS.some((t) => t.id === rawTab) && rawTab !== tab) {
+      setTab(rawTab);
+      setVisited((prev) => (prev.has(rawTab) ? prev : new Set(prev).add(rawTab)));
+      setPaneTab(rawTab);
+    }
+  }, [search, tab]);
   const [filter, setFilter] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);

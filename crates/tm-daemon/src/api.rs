@@ -655,6 +655,13 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/project-config/extras", get(desk::get_project_extras).post(desk::save_project_extras))
         .route("/api/project-config/import-t3", post(desk::import_t3_actions_route))
         .route("/api/project-config/actions/{action_id}/run", post(desk::run_project_action))
+        .route("/api/server", get(desk::get_server))
+        .route("/api/server/start", post(desk::start_server))
+        .route("/api/server/restart", post(desk::restart_server))
+        .route("/api/server/stop", post(desk::stop_server))
+        .route("/api/ship", get(desk::get_ship))
+        .route("/api/ship/dry-run", post(desk::ship_dry_run))
+        .route("/api/ship/publish", post(desk::ship_publish))
         .route("/api/hooks", get(desk::list_hooks))
         .route("/api/hooks/test", post(desk::test_hooks))
         .route("/api/dictionary", get(search_dictionary))
@@ -674,6 +681,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/links", get(desk::run_links))
         .route("/api/runs/{id}/links/issue", post(desk::link_run_issue).delete(desk::unlink_run_issue))
         .route("/api/runs/{id}/links/pr", post(desk::link_run_pr).delete(desk::unlink_run_pr))
+        .route("/api/runs/{id}/links/run", post(desk::link_run_run).delete(desk::unlink_run_run))
         .route("/api/commons/entries", get(commons_entries).post(commons_add))
         .route("/api/runs/{id}/agents", get(desk::agents_cached))
         .route("/api/runs/{id}/agents/{index}", get(desk::agent_entry))
@@ -800,6 +808,8 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/api/computer/sessions/{id}/resume", post(ops::resume_computer_session))
         .route("/api/computer/sessions/{id}/cancel", post(ops::cancel_computer_session))
+        .route("/api/computer/sessions/{id}/ask", post(ops::ask_computer_session))
+        .route("/api/computer/sessions/{id}/steer", post(ops::steer_computer_session))
         .route(
             "/api/computer/logs",
             get(ops::get_computer_logs).delete(ops::clear_computer_logs),
@@ -835,6 +845,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/mcp/{name}/remove", post(ops::remove_mcp))
         .route("/api/mcp/{name}/probe", post(ops::probe_mcp))
         .route("/api/mcp/{name}/pin", post(ops::pin_mcp_schema))
+        .route("/api/mcp/{name}/tools/classes", get(ops::list_mcp_tool_classes))
+        .route("/api/mcp/{name}/tools/class", post(ops::set_mcp_tool_class))
         .route("/api/mcp/{name}/tools/call", post(ops::call_mcp_tool_api))
         .route("/api/mcp/{name}/resources", get(ops::list_mcp_resources))
         .route("/api/mcp/{name}/resources/read", post(ops::read_mcp_resource))
@@ -870,16 +882,27 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
         .route("/api/computer/open-file", post(ops::open_computer_file))
         .route("/api/computer/voice/speak", post(ops::computer_voice_speak))
-        .route("/api/computer/voice/transcribe", post(ops::computer_voice_transcribe))
+        .route(
+            "/api/computer/voice/transcribe",
+            post(ops::computer_voice_transcribe).layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route("/api/issues/parse", post(ops::parse_issue))
         .route("/api/memories", get(ops::list_user_memories).post(ops::upsert_user_memory))
         .route("/api/memories/{id}/delete", post(ops::delete_user_memory))
         .route("/api/bots", get(ops::list_bots).post(ops::upsert_bot))
+        .route("/api/bots/converse", post(ops::create_bot_converse))
         .route("/api/bots/{id}", post(ops::update_bot))
         .route("/api/bots/{id}/clone", post(ops::clone_bot))
         .route("/api/bots/{id}/pin", post(ops::pin_bot))
         .route("/api/bots/{id}/reset", post(ops::reset_bot))
         .route("/api/bots/{id}/delete", post(ops::delete_bot))
+        .route("/api/bots/{id}/cards", get(ops::list_bot_cards))
+        .route("/api/bots/{id}/cards/{card}/answer", post(ops::answer_bot_card))
+        .route("/api/bots/{id}/cards/{card}/send", post(ops::send_bot_draft_card))
+        .route("/api/bots/{id}/pages", get(ops::list_bot_pages))
+        .route("/api/bots/{id}/pages/{page}", get(ops::get_bot_page))
+        .route("/api/bots/{id}/tasks", get(ops::list_bot_tasks))
+        .route("/api/bots/{id}/watches/runs", get(ops::list_bot_watch_runs))
         .route("/api/runs/{id}/attachments", get(ops::list_attachments).post(ops::add_attachment))
         .route("/api/runs/{id}/pr/status", get(ops::pr_status))
         .route("/api/runs/{id}/pr/sync", post(ops::pr_sync))
@@ -887,6 +910,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/scorecard/stratified", get(ops::stratified_scorecard))
         .route("/api/ops/pressure", get(ops::host_pressure))
         .route("/api/voice/status", get(ops::voice_status))
+        .route("/api/voice/route", post(ops::voice_route))
+        .route("/api/voice/latency", post(ops::record_voice_latency))
         .route("/api/hosts/discover", get(ops::discover_hosts))
         .route("/api/ops/snapshot/windows", get(ops::os_windows))
         .route("/api/ops/snapshot", post(ops::os_snapshot))
@@ -894,6 +919,16 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/ops/processes/{pid}/signal", post(ops::signal_process))
         .route("/api/ops/storage", get(ops::storage_report))
         .route("/api/ops/storage/cleanup", post(ops::storage_cleanup))
+        .route("/api/history/external", get(ops::list_external_sessions))
+        .route("/api/history/import", post(ops::import_external_session))
+        .route("/api/workflows", get(ops::list_workflows).post(ops::upsert_workflow))
+        .route("/api/workflows/{id}", axum::routing::delete(ops::delete_workflow))
+        .route("/api/workflows/{id}/trigger", post(ops::trigger_workflow))
+        .route("/api/ops/cred-proxy/rules", get(ops::list_cred_rules).post(ops::upsert_cred_rule))
+        .route("/api/ops/cred-proxy/rules/{id}", axum::routing::delete(ops::delete_cred_rule))
+        .route("/api/ops/cred-proxy/request", post(ops::cred_proxy_request))
+        .route("/api/providers/pricing", get(ops::list_pricing).post(ops::upsert_pricing))
+        .route("/api/providers/pricing/{id}", axum::routing::delete(ops::delete_pricing))
         .route("/api/simulators", get(desk::simulators_list))
         .route("/api/simulators/open", post(desk::simulators_open))
         .route("/api/simulators/close", post(desk::simulators_close))
@@ -928,6 +963,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/devices", get(connect::devices))
         .route("/api/devices/agent", post(connect::mint_agent))
         .route("/api/devices/{id}/rename", post(connect::rename_device))
+        .route("/api/devices/{id}/scopes", post(connect::set_device_scopes).patch(connect::set_device_scopes))
         .route("/api/devices/{id}/revoke", post(connect::revoke_device))
         .route("/api/auth/password", post(auth_api::change_password))
         .route("/api/auth/sessions", get(auth_api::list_sessions))
@@ -947,11 +983,15 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/preview/proxy", get(desk::preview_proxy_root))
         .route("/api/runs/{id}/preview/proxy/", get(desk::preview_proxy_root))
         .route("/api/runs/{id}/preview/proxy/{*path}", get(desk::preview_proxy_path))
+        .route("/api/server/proxy", get(desk::server_proxy_root))
+        .route("/api/server/proxy/", get(desk::server_proxy_root))
+        .route("/api/server/proxy/{*path}", get(desk::server_proxy_path))
         .route("/api/setup/jobs/{id}/stream", get(setup::stream_job))
         .route("/api/terminals/{id}/stream", get(terms::stream))
         .route("/api/computer/docs/{id}/pages/{page}", get(ops::computer_doc_page))
         .route("/api/computer/docs/{id}/download", get(ops::download_computer_doc))
         .route("/api/computer/triggers/{token}", post(ops::fire_computer_webhook))
+        .route("/api/workflows/{id}/webhook", post(ops::webhook_workflow))
         .route("/api/health", get(health))
         .route("/api/pair", post(pair))
         .route("/api/auth/status", get(auth_api::status))
@@ -959,6 +999,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/auth/login", post(auth_api::login))
         .route("/api/auth/logout", post(auth_api::logout))
         .route("/api/share/{id}", get(studio::read_public_share))
+        .route("/api/share/{id}/comments", post(studio::post_public_share_comment))
         .route("/api/mcp/oauth/callback", get(ops::mcp_oauth_callback))
         .route("/api/mcp/oauth/client-metadata.json", get(ops::mcp_client_metadata))
         .route("/api/runners/register", post(ops::register_runner))
@@ -978,6 +1019,24 @@ fn router(app: Arc<App>) -> Router {
 
 // Access.
 
+fn required_scope(method: &Method, path: &str) -> &'static str {
+    if *method == Method::GET || *method == Method::HEAD || path == "/api/auth/logout" {
+        return "read";
+    }
+    if path.starts_with("/api/approvals") || path.starts_with("/api/interactions") {
+        return "approve";
+    }
+    if path.starts_with("/api/devices")
+        || path == "/api/pairing"
+        || path.starts_with("/api/auth/")
+        || path.starts_with("/api/settings")
+        || path == "/api/policy"
+    {
+        return "admin";
+    }
+    "runs:write"
+}
+
 async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
     match auth_api::identify_request(&app, request.headers()) {
         // An outside agent's token is for the MCP server only: it cannot pair devices,
@@ -988,6 +1047,16 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
                 && !request.uri().path().starts_with("/mcp/up/") =>
         {
             fail(StatusCode::FORBIDDEN, "an agent token works only on /mcp").into_response()
+        }
+        Some((principal, _))
+            if !principal.allows(required_scope(request.method(), request.uri().path())) =>
+        {
+            let scope = required_scope(request.method(), request.uri().path());
+            fail(
+                StatusCode::FORBIDDEN,
+                format!("token lacks `{scope}` permission scope for this action"),
+            )
+            .into_response()
         }
         Some((_, Some(id)))
             if request.method() == Method::POST && !auth_api::csrf_ok_for_cookie(request.headers(), &id) =>
@@ -1569,6 +1638,11 @@ impl App {
             }));
         }
         let has_limit = status.get("limit").is_some_and(|v| !v.is_null());
+        let has_budget_guard = status
+            .get("budget_guard")
+            .and_then(|v| v.get("active"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let (state, needs_you, state_reason) = if let Some(first) = blocked_agents.first() {
             (
                 "blocked",
@@ -1577,14 +1651,21 @@ impl App {
             )
         } else if run.phase == RunPhase::AwaitingApproval && !is_active {
             ("blocked", true, "waiting on plan approval".to_string())
-        } else if has_limit && !is_active {
+        } else if (has_limit || has_budget_guard) && !is_active {
             (
                 "blocked",
                 true,
                 status
-                    .get("error")
+                    .get("budget_guard")
+                    .filter(|_| has_budget_guard)
+                    .and_then(|b| b.get("sentence"))
                     .and_then(|v| v.as_str())
-                    .unwrap_or("paused on provider limit")
+                    .or_else(|| status.get("error").and_then(|v| v.as_str()))
+                    .unwrap_or(if has_budget_guard {
+                        "paused on estimate budget guard"
+                    } else {
+                        "paused on provider limit"
+                    })
                     .to_string(),
             )
         } else if cancelled {
@@ -1644,6 +1725,7 @@ impl App {
             "pending_elicitations": pending_elicitations,
             "error": status.get("error"),
             "limit": status.get("limit"),
+            "budget_guard": status.get("budget_guard").filter(|b| b.get("active").and_then(Value::as_bool).unwrap_or(false)),
             "branch": branch_val,
             "merged": status.get("merged"),
             "base": status.get("base").filter(|v| !v.is_null()).cloned().or_else(|| meta.and_then(|m| m.base).map(Value::String)),
@@ -1708,6 +1790,7 @@ impl App {
         config.browser = self.browser;
         config.brownfield_scout = saved.scout.enabled;
         config.brownfield_scout_min_files = saved.scout.min_files;
+        config.quota = saved.quota.clone();
         let policy = crate::policy::Policy::load(&ctx.path);
         let policy_cap = policy.max_run_cost_usd.filter(|v| v.is_finite() && *v > 0.0);
         let req_or_saved = request
@@ -1721,6 +1804,10 @@ impl App {
             (None, None) => None,
         };
         config.max_cost_usd = budget_usd;
+        config.estimate_budget_multiplier = request
+            .estimate_budget_multiplier
+            .unwrap_or(saved.agents.estimate_budget_multiplier);
+        config.continue_over_budget = request.continue_over_budget;
         config.run_id = id.to_string();
         config.plan = request.plan;
         config.prompt = request.prompt;
@@ -1749,6 +1836,15 @@ impl App {
         config.commons = Some(ctx.commons.clone());
         config.store = self.store.clone();
         config.remote = self.remote.clone();
+        let launcher_app = Arc::clone(self);
+        config.run_launcher = Some(Arc::new(move |req| {
+            let app = Arc::clone(&launcher_app);
+            Box::pin(async move { app.launch_from_agent(req).await })
+        }));
+        let inv_app = Arc::clone(self);
+        config.flags_invalidator = Some(Arc::new(move |run_id| {
+            inv_app.summary_cache.lock().unwrap().remove(&(inv_app.project(), run_id.to_string()));
+        }));
         config.cancel = cancelled;
         config.cancel_mode = Some(cancel_mode_rx);
         let worker_restarts: crate::WorkerRestarts = Arc::new(Mutex::new(HashMap::new()));
@@ -2192,6 +2288,7 @@ pub(crate) struct NewRun {
     timeout_secs: Option<u64>,
     template: Option<String>,
     max_cost_usd: Option<f64>,
+    estimate_budget_multiplier: Option<f64>,
     /// `auto` (the default), `code` (master and workers) or `agent` (one agent).
     mode: Option<String>,
     /// Per-run permission mode (`supervised`, `auto_edits`, `auto`, `full_access`) (A3).
@@ -2275,82 +2372,90 @@ fn with_defaults<T: serde::Serialize + serde::de::DeserializeOwned>(saved: &T, c
 }
 
 pub(crate) async fn create_run(State(app): State<Arc<App>>, Json(body): Json<NewRun>) -> Reply {
-    let id = match body.id {
-        Some(id) => id,
-        None => format!("run-{}", random_hex(4)?),
-    };
-    if !valid_key(&id) {
-        return Err(fail(StatusCode::BAD_REQUEST, "a run id uses letters, digits, `_` and `-`"));
-    }
-    if app.replay(&id)?.is_some() {
-        return Err(fail(StatusCode::CONFLICT, format!("run `{id}` already exists")));
-    }
-    let raw_prompt = body.prompt.filter(|text| !text.trim().is_empty());
-    if raw_prompt.is_some() == body.plan.is_some() {
-        return Err(fail(StatusCode::BAD_REQUEST, "send a prompt or a plan, and not both"));
-    }
-    let (prompt, goal) = prompt_and_goal(raw_prompt, body.goal.as_deref(), body.goal_max_turns);
-    let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
-    let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
-    // A request that names roles but no models does not inherit the saved models, which belong to the saved harnesses.
-    let mut models: Models = if body.roles.is_empty() { with_defaults(&saved.models, body.models).map_err(bad_request)? } else { with_defaults(&Models::default(), body.models).map_err(bad_request)? };
-    let mut roles = Roles::resolve(&crate::settings::Settings::saved_roles(&app.project()), &body.roles).map_err(bad_request)?;
-    roles.resolve_auto_with_usage(
-        &app.records(),
-        &mut models,
-        "normal",
-        "general",
-        &app.live().usage.near_limit(),
-    );
-    app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    if let Some(name) = &body.template {
-        crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-    }
-    let permission_mode = permission_mode_of(body.permission_mode.as_deref())?;
-    let mode = mode_of(body.mode.as_deref())?;
-    let workspace = workspace_of(body.workspace.as_deref())?;
-    let base_ref = body.base_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let has_custom_plan = body.plan.is_some();
-    let auto_parallel = body.parallel.or_else(|| {
-        crate::api::desk::machine()["max_parallel"]
-            .as_u64()
-            .map(|n| (n as usize).clamp(1, 6))
-    });
-    let request = RunRequest {
-        prompt,
-        plan: body.plan,
-        roles,
-        models,
-        parallel: auto_parallel,
-        timeout_secs: body.timeout_secs,
-        template: body.template,
-        max_cost_usd: body.max_cost_usd,
-        mode,
-        permission_mode,
-        goal: goal.clone(),
-        hold: body.hold,
-        race: None,
-        computer_use: body.computer_use,
-        workspace,
-        base_ref,
-    };
-    let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
-    let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
-    app.records().save_request(&id, &request)?;
-    for att in &body.attachments {
-        if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
-            let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
-            let _ = crate::attachments::save(&app.project(), &id, &att.name, mime, &bytes);
-        }
-    }
-    if let Some(spec) = &goal {
-        app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
-    }
-    app.start(&id, request, decision)?;
+    let id = app.launch_new_run(body).await?;
     accepted(json!({ "id": id }))
 }
 
 impl App {
+    pub(crate) async fn launch_new_run(self: &Arc<Self>, body: NewRun) -> Result<String, ApiError> {
+        let app = self;
+        let id = match body.id {
+            Some(id) => id,
+            None => format!("run-{}", random_hex(4)?),
+        };
+        if !valid_key(&id) {
+            return Err(fail(StatusCode::BAD_REQUEST, "a run id uses letters, digits, `_` and `-`"));
+        }
+        if app.replay(&id)?.is_some() {
+            return Err(fail(StatusCode::CONFLICT, format!("run `{id}` already exists")));
+        }
+        let raw_prompt = body.prompt.filter(|text| !text.trim().is_empty());
+        if raw_prompt.is_some() == body.plan.is_some() {
+            return Err(fail(StatusCode::BAD_REQUEST, "send a prompt or a plan, and not both"));
+        }
+        let (prompt, goal) = prompt_and_goal(raw_prompt, body.goal.as_deref(), body.goal_max_turns);
+        let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
+        let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+        // A request that names roles but no models does not inherit the saved models, which belong to the saved harnesses.
+        let mut models: Models = if body.roles.is_empty() { with_defaults(&saved.models, body.models).map_err(bad_request)? } else { with_defaults(&Models::default(), body.models).map_err(bad_request)? };
+        let mut roles = Roles::resolve(&crate::settings::Settings::saved_roles(&app.project()), &body.roles).map_err(bad_request)?;
+        roles.resolve_auto_with_usage(
+            &app.records(),
+            &mut models,
+            "normal",
+            "general",
+            &app.live().usage.near_limit(),
+        );
+        app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        if let Some(name) = &body.template {
+            crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        }
+        let permission_mode = permission_mode_of(body.permission_mode.as_deref())?;
+        let mode = mode_of(body.mode.as_deref())?;
+        let workspace = workspace_of(body.workspace.as_deref())?;
+        let base_ref = body.base_ref.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let has_custom_plan = body.plan.is_some();
+        let auto_parallel = body.parallel.or_else(|| {
+            crate::api::desk::machine()["max_parallel"]
+                .as_u64()
+                .map(|n| (n as usize).clamp(1, 6))
+        });
+        let request = RunRequest {
+            prompt,
+            plan: body.plan,
+            roles,
+            models,
+            parallel: auto_parallel,
+            timeout_secs: body.timeout_secs,
+            template: body.template,
+            max_cost_usd: body.max_cost_usd,
+            estimate_budget_multiplier: body.estimate_budget_multiplier,
+            continue_over_budget: false,
+            mode,
+            permission_mode,
+            goal: goal.clone(),
+            hold: body.hold,
+            race: None,
+            computer_use: body.computer_use,
+            workspace,
+            base_ref,
+        };
+        let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
+        let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
+        app.records().save_request(&id, &request)?;
+        for att in &body.attachments {
+            if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
+                let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
+                let _ = crate::attachments::save(&app.project(), &id, &att.name, mime, &bytes);
+            }
+        }
+        if let Some(spec) = &goal {
+            app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
+        }
+        app.start(&id, request, decision)?;
+        Ok(id)
+    }
+
     /// Launch a project run triggered by a due or manually-run [`crate::scheduler::ScheduledRun`].
     pub(crate) async fn launch_scheduled_run(
         self: &Arc<Self>,
@@ -2358,28 +2463,45 @@ impl App {
     ) -> Result<String, ApiError> {
         let id = format!("sched-{}", random_hex(4)?);
         let body = NewRun {
-            id: Some(id.clone()),
+            id: Some(id),
             prompt: Some(sched.prompt),
-            plan: None,
             yes: sched.auto_approve,
-            roles: serde_json::Map::new(),
-            models: serde_json::Map::new(),
-            parallel: None,
-            timeout_secs: None,
-            template: None,
             max_cost_usd: sched.max_cost_usd,
-            mode: None,
-            permission_mode: None,
-            goal: None,
-            goal_max_turns: None,
-            computer_use: None,
-            hold: false,
-            workspace: None,
-            base_ref: None,
-            attachments: Vec::new(),
+            ..Default::default()
         };
-        let _ = create_run(State(Arc::clone(self)), Json(body)).await?;
-        Ok(id)
+        self.launch_new_run(body).await
+    }
+
+    /// Launch a new top-level run requested by an agent via the `thread_launch` MCP tool.
+    pub(crate) async fn launch_from_agent(
+        self: &Arc<Self>,
+        req: crate::RunLaunchRequest,
+    ) -> anyhow::Result<String> {
+        let mut roles = serde_json::Map::new();
+        if let Some(h) = req.harness.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            roles.insert("master".into(), Value::String(h.to_string()));
+            roles.insert("mid".into(), Value::String(h.to_string()));
+            roles.insert("worker".into(), Value::String(h.to_string()));
+        }
+        let mut models = serde_json::Map::new();
+        if let Some(m) = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            models.insert("master".into(), Value::String(m.to_string()));
+            models.insert("worker".into(), Value::String(m.to_string()));
+        }
+        let body = NewRun {
+            id: req.id,
+            prompt: Some(req.prompt),
+            yes: req.yes,
+            roles,
+            models,
+            mode: req.mode,
+            workspace: req.workspace,
+            base_ref: req.base_ref,
+            ..Default::default()
+        };
+        self.launch_new_run(body)
+            .await
+            .map_err(|ApiError(status, msg)| anyhow::anyhow!("HTTP {status}: {msg}"))
     }
 }
 
@@ -2395,11 +2517,12 @@ pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
     view["race"] = json!(request.race);
     view["roles"] = json!(request.roles);
     view["models"] = json!(request.models);
+    let meta_computer = app.records().meta(&id).ok().flatten().and_then(|m| m.computer_use);
     let saved_computer = crate::settings::Settings::load(&app.project())
         .map(|s| s.computer_use)
         .unwrap_or(false);
     view["computer_use"] = json!(
-        request.computer_use.unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
+        request.computer_use.or(meta_computer).unwrap_or(saved_computer) || crate::computer_use::computer_use_env_enabled()
     );
     let status = app.records().status(&id).ok().flatten().unwrap_or(Value::Null);
     let base_report = app
@@ -2920,14 +3043,47 @@ struct CancelBody {
     mode: Option<String>,
 }
 
-pub(crate) async fn resume_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ResumeBody {
+    override_budget: Option<bool>,
+}
+
+pub(crate) async fn resume_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    body: Option<Json<ResumeBody>>,
+) -> Reply {
     let run = app.known(&id)?;
     let cancelled = run.phase == RunPhase::Failed && app.records().events(&id)?.last() == Some(&tm_core::Event::Cancelled);
     if matches!(run.phase, RunPhase::Done | RunPhase::Failed) && !cancelled {
         return Err(fail(StatusCode::CONFLICT, "this run is over"));
     }
+    let mut request = app.request_for(&id)?;
+    let override_req = body.and_then(|Json(b)| b.override_budget).unwrap_or(false);
+    if let Ok(Some(mut st)) = app.records().status(&id) {
+        let guard_active = st
+            .get("budget_guard")
+            .and_then(|g| g.get("active"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if override_req || guard_active {
+            request.continue_over_budget = true;
+            let _ = app.records().save_request(&id, &request);
+            if let Some(obj) = st.as_object_mut() {
+                obj.remove("budget_guard");
+                obj.remove("error");
+                obj.remove("paused_reason");
+                obj.remove("state");
+            }
+            let _ = app.records().save_status(&id, &st);
+        }
+    } else if override_req {
+        request.continue_over_budget = true;
+        let _ = app.records().save_request(&id, &request);
+    }
     let decision = if cancelled { Decision::ResumeCancelled } else { Decision::Continue };
-    app.start(&id, app.request_for(&id)?, decision)?;
+    app.start(&id, request, decision)?;
     accepted(json!({ "id": id }))
 }
 
@@ -3016,6 +3172,25 @@ pub(crate) async fn cancel_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath
         }
     }
     if matches!(run.phase, RunPhase::Done | RunPhase::Failed) {
+        if let Ok(Some(mut st)) = app.records().status(&id)
+            && st
+                .get("budget_guard")
+                .and_then(|g| g.get("active"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            if let Some(obj) = st.as_object_mut() {
+                if let Some(guard) = obj.get_mut("budget_guard").and_then(Value::as_object_mut) {
+                    guard.insert("active".into(), json!(false));
+                }
+                obj.insert("state".into(), json!("stopped"));
+                obj.remove("paused_reason");
+            }
+            let _ = app.records().save_status(&id, &st);
+            app.summary_cache.lock().unwrap().remove(&(app.project(), id.clone()));
+            app.live().notify_events(&id);
+            return ok(json!({ "id": id, "mode": "stopped" }));
+        }
         return Err(fail(StatusCode::CONFLICT, "this run is over"));
     }
     // Not running: drive it once with the cancel flag set, so the log records the end.
@@ -3125,6 +3300,7 @@ struct NewProject {
     timeout_secs: Option<u64>,
     template: Option<String>,
     max_cost_usd: Option<f64>,
+    estimate_budget_multiplier: Option<f64>,
     /// `auto`, `code` or `agent`, as on a new run.
     mode: Option<String>,
     /// As on a new run (A3).
@@ -3278,6 +3454,8 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
                 timeout_secs: body.timeout_secs,
                 template: body.template,
                 max_cost_usd: body.max_cost_usd,
+            estimate_budget_multiplier: body.estimate_budget_multiplier,
+            continue_over_budget: false,
                 mode,
                 permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
                 goal: goal.clone(),

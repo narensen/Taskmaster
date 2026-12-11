@@ -31,8 +31,10 @@ import { MachinesScreen } from "./src/screens/MachinesScreen";
 import { RunsScreen } from "./src/screens/RunsScreen";
 import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
+import { IssuesScreen } from "./src/screens/IssuesScreen";
+import { BotsScreen } from "./src/screens/BotsScreen";
 
-type RootTab = "runs" | "files" | "machines";
+type RootTab = "bots" | "runs" | "issues" | "files" | "machines";
 
 export default function App() {
   const scheme = useColorScheme();
@@ -315,6 +317,8 @@ export default function App() {
             onBack={() => setSelectedRunId(null)}
             onRefreshParent={refreshActiveData}
           />
+        ) : tab === "bots" ? (
+          <BotsScreen theme={theme} client={client} repoFiles={repoFiles} />
         ) : tab === "runs" ? (
           <RunsScreen
             theme={theme}
@@ -327,6 +331,20 @@ export default function App() {
             onDismissFailover={() => setFailoverBanner(null)}
             onOpenRun={(id) => setSelectedRunId(id)}
             onRefresh={refreshActiveData}
+          />
+        ) : tab === "issues" ? (
+          <IssuesScreen
+            theme={theme}
+            client={client}
+            onStartFixRun={async (iss) => {
+              const created = await client.createRun({
+                prompt: `Fix issue ${iss.key}: ${iss.title}\n${iss.url}`,
+                mode: "auto",
+              });
+              await refreshActiveData();
+              setTab("runs");
+              setSelectedRunId(created.id);
+            }}
           />
         ) : tab === "files" ? (
           <FilesScreen
@@ -358,7 +376,9 @@ export default function App() {
         <View style={[styles.bottomNav, { backgroundColor: theme.surface, borderTopColor: theme.line }]}>
           {(
             [
+              { id: "bots", label: "Bots" },
               { id: "runs", label: approvals.length > 0 ? `Runs (${approvals.length})` : "Runs" },
+              { id: "issues", label: "Issues" },
               { id: "files", label: "Files" },
               { id: "machines", label: "Machines" },
             ] as Array<{ id: RootTab; label: string }>

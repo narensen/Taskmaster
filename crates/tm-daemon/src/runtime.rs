@@ -44,6 +44,8 @@ pub struct Step {
     pub setup: bool,
     /// Written once the step succeeds, so an unchanged environment is not prepared twice.
     pub stamp: Option<(PathBuf, String)>,
+    /// When set, `run_steps` records a `skipped` timing with this reason instead of running.
+    pub skip_reason: Option<String>,
 }
 
 impl Step {
@@ -57,10 +59,12 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Failure {
     pub step: String,
     pub output: String,
+    /// True when the step hit the timeout limit rather than exiting with a non-zero status.
+    pub timed_out: bool,
 }
 
 /// Variables that tie a process to someone else's Python or Conda environment. Verify and the
@@ -128,7 +132,7 @@ pub fn node_test_files(tree: &Path) -> Vec<String> {
     if tree.join("package.json").is_file() {
         return Vec::new();
     }
-    let mut found: Vec<String> = walk(tree, 3)
+    let mut found: Vec<String> = walk(tree, 4)
         .into_iter()
         .filter_map(|p| {
             let rel = p.strip_prefix(tree).ok()?;
@@ -682,31 +686,54 @@ fn script_runs_without_modules(body: &str) -> bool {
     !first.is_empty() && on_path(first)
 }
 
-/// What to run in `tree`, in order. A step whose tool is missing is left out. Python runs in
-/// `venv`, an environment of the run's own that is made and filled on first use.
-pub fn steps(tree: &Path, venv: &Path) -> Vec<Step> {
-    let mut out = Vec::new();
-    if let Ok(Some(loaded)) = crate::project_config::load(tree)
-        && loaded.trusted
-        && let Some(test_cmd) = loaded.config.test.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        out.push(Step::new("test", "sh", &["-c", test_cmd]));
-        return out;
+fn detect_package_manager(dir: &Path, fallback_root: Option<&Path>) -> &'static str {
+    let check = |d: &Path| -> Option<&'static str> {
+        if d.join("pnpm-lock.yaml").is_file() {
+            Some("pnpm")
+        } else if d.join("yarn.lock").is_file() {
+            Some("yarn")
+        } else if d.join("bun.lockb").is_file() || d.join("bun.lock").is_file() {
+            Some("bun")
+        } else {
+            None
+        }
+    };
+    check(dir)
+        .or_else(|| fallback_root.and_then(check))
+        .unwrap_or("npm")
+}
+
+fn crate_package_name(tree: &Path, dir_name: &str) -> String {
+    let manifest = tree.join("crates").join(dir_name).join("Cargo.toml");
+    if let Ok(raw) = std::fs::read_to_string(manifest) {
+        let mut in_package = false;
+        for line in raw.lines() {
+            let trimmed = strip_toml_comment(line).trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_package = trimmed == "[package]";
+                continue;
+            }
+            if in_package
+                && let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "name"
+            {
+                let name = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
     }
+    dir_name.to_string()
+}
+
+fn root_package_steps(tree: &Path, out: &mut Vec<Step>) {
     if let Ok(text) = std::fs::read_to_string(tree.join("package.json"))
         && let Ok(package) = serde_json::from_str::<Value>(&text)
     {
         let has_deps = package_has_deps(&package);
         let has_modules = tree.join("node_modules").exists();
-        let manager = if tree.join("pnpm-lock.yaml").is_file() {
-            "pnpm"
-        } else if tree.join("yarn.lock").is_file() {
-            "yarn"
-        } else if tree.join("bun.lockb").is_file() || tree.join("bun.lock").is_file() {
-            "bun"
-        } else {
-            "npm"
-        };
+        let manager = detect_package_manager(tree, None);
         if on_path(manager) {
             if has_deps {
                 let stamp = node_stamp(tree);
@@ -736,6 +763,64 @@ pub fn steps(tree: &Path, venv: &Path) -> Vec<Step> {
             }
         }
     }
+}
+
+fn subproject_script_args(manager: &str, sub: &str, script: &str) -> Vec<String> {
+    match manager {
+        "pnpm" => vec!["--dir".into(), sub.into(), "run".into(), script.into()],
+        "yarn" | "bun" => vec!["--cwd".into(), sub.into(), "run".into(), script.into()],
+        _ => vec!["run".into(), script.into(), "--prefix".into(), sub.into()],
+    }
+}
+
+fn subproject_js_steps(tree: &Path, sub: &str, include_build: bool, out: &mut Vec<Step>) {
+    let sub_dir = tree.join(sub);
+    let Ok(text) = std::fs::read_to_string(sub_dir.join("package.json")) else {
+        return;
+    };
+    let Ok(package) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let has_deps = package_has_deps(&package);
+    let has_modules = sub_dir.join("node_modules").exists() || tree.join("node_modules").exists();
+    let manager = detect_package_manager(&sub_dir, Some(tree));
+    let has_typecheck = package["scripts"]["typecheck"].as_str().is_some_and(|s| !s.trim().is_empty());
+    let scripts_to_consider: Vec<&str> = ["typecheck", "build", "test"]
+        .into_iter()
+        .filter(|&name| match name {
+            "typecheck" => has_typecheck,
+            "build" => {
+                package["scripts"]["build"].as_str().is_some_and(|s| !s.trim().is_empty())
+                    && (include_build || !has_typecheck)
+            }
+            "test" => package["scripts"]["test"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && !s.contains("no test specified")),
+            _ => false,
+        })
+        .collect();
+    for script in scripts_to_consider {
+        let body = package["scripts"][script].as_str().unwrap_or("");
+        let skip_reason = if !on_path(manager) {
+            Some(format!("{manager} is not on PATH"))
+        } else if !has_modules && (has_deps || !script_runs_without_modules(body)) {
+            Some(format!("{sub}/node_modules is missing"))
+        } else {
+            None
+        };
+        out.push(Step {
+            name: script.to_string(),
+            program: manager.to_string(),
+            args: subproject_script_args(manager, sub, script),
+            skip_reason,
+            ..Default::default()
+        });
+    }
+}
+
+fn default_steps(tree: &Path, venv: &Path) -> Vec<Step> {
+    let mut out = Vec::new();
+    root_package_steps(tree, &mut out);
     let node_tests = node_test_files(tree);
     if !node_tests.is_empty() && on_path("node") {
         let mut args: Vec<String> = vec!["--test".into()];
@@ -749,6 +834,238 @@ pub fn steps(tree: &Path, venv: &Path) -> Vec<Step> {
         out.extend(python_steps(tree, venv));
     }
     out
+}
+
+/// What to run in `tree`, in order. A step whose tool is missing is left out. Python runs in
+/// `venv`, an environment of the run's own that is made and filled on first use.
+pub fn steps(tree: &Path, venv: &Path) -> Vec<Step> {
+    steps_for_changes(tree, venv, None, true)
+}
+
+/// Directory- and file-aware variant of [`steps`] when changed paths are known.
+/// Falls back to full-project steps when `changed` is `None` or empty, or when root config /
+/// lockfiles changed. Reads trusted `taskmaster.yaml` overrides (`checks:` / `test:`) first.
+pub fn steps_for_changes(
+    tree: &Path,
+    venv: &Path,
+    changed: Option<&[String]>,
+    include_build: bool,
+) -> Vec<Step> {
+    let mut out = Vec::new();
+    if let Ok(Some(loaded)) = crate::project_config::load(tree)
+        && loaded.trusted
+    {
+        if !loaded.config.checks.is_empty() {
+            let matched = crate::project_config::matching_check_commands(&loaded.config.checks, changed);
+            if !matched.is_empty() {
+                for cmd in matched {
+                    out.push(Step::new("test", "sh", &["-c", &cmd]));
+                }
+                return out;
+            }
+        } else if let Some(test_cmd) = loaded.config.test.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push(Step::new("test", "sh", &["-c", test_cmd]));
+            return out;
+        }
+    }
+
+    let files: Vec<String> = changed
+        .unwrap_or(&[])
+        .iter()
+        .map(|f| f.trim().trim_start_matches("./").replace('\\', "/"))
+        .filter(|f| !f.is_empty())
+        .collect();
+    if files.is_empty() {
+        return default_steps(tree, venv);
+    }
+
+    let meaningful: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !tm_verify::is_flow_path(f) && !f.starts_with(".taskmaster/"))
+        .collect();
+    if meaningful.is_empty() {
+        return out;
+    }
+
+    let all_node_tests = node_test_files(tree);
+    let mut full_all = false;
+    let mut full_js = false;
+    let mut root_js = false;
+    let mut rust_all = false;
+    let mut want_python = false;
+    let mut crates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut js_subdirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut node_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut node_root = false;
+
+    for f in &meaningful {
+        if *f == "taskmaster.yaml"
+            || *f == ".gitignore"
+            || f.starts_with(".github/")
+            || *f == "Makefile"
+            || *f == "justfile"
+        {
+            full_all = true;
+            continue;
+        }
+        if matches!(*f, "Cargo.toml" | "Cargo.lock" | ".cargo/config.toml") {
+            rust_all = true;
+            continue;
+        }
+        if matches!(
+            *f,
+            "package.json"
+                | "package-lock.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "bun.lock"
+                | "bun.lockb"
+                | "tsconfig.json"
+        ) {
+            root_js = true;
+            full_js = true;
+            continue;
+        }
+        if matches!(
+            *f,
+            "pyproject.toml" | "setup.py" | "setup.cfg" | "poetry.lock" | "uv.lock" | "Pipfile.lock"
+        ) || (f.starts_with("requirements") && f.ends_with(".txt"))
+        {
+            want_python = true;
+            continue;
+        }
+        if let Some(rest) = f.strip_prefix("crates/") {
+            if let Some((dir_name, _)) = rest.split_once('/')
+                && tree.join("crates").join(dir_name).join("Cargo.toml").is_file()
+            {
+                crates.insert(crate_package_name(tree, dir_name));
+            } else {
+                rust_all = true;
+            }
+            continue;
+        }
+        if f.ends_with(".rs") && tree.join("Cargo.toml").is_file() {
+            rust_all = true;
+            continue;
+        }
+        if f.ends_with(".py") {
+            want_python = true;
+            continue;
+        }
+        if let Some((top, _)) = f.split_once('/') {
+            let sub_pkg = tree.join(top).join("package.json");
+            if sub_pkg.is_file() {
+                js_subdirs.insert(top.to_string());
+            }
+            let prefix = format!("{top}/");
+            if all_node_tests.iter().any(|t| t.starts_with(&prefix)) {
+                node_dirs.insert(top.to_string());
+            } else if !sub_pkg.is_file() && tree.join("package.json").is_file() {
+                root_js = true;
+            }
+        } else {
+            if tree.join("package.json").is_file()
+                && [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".css", ".html"]
+                    .iter()
+                    .any(|ext| f.ends_with(ext))
+            {
+                root_js = true;
+            }
+            if all_node_tests.iter().any(|t| !t.contains('/') || t == f) {
+                node_root = true;
+            }
+        }
+    }
+
+    if full_all || root_js {
+        root_package_steps(tree, &mut out);
+    }
+    if full_all || full_js {
+        for candidate in ["web", "frontend", "site"] {
+            if tree.join(candidate).join("package.json").is_file() {
+                js_subdirs.insert(candidate.to_string());
+            }
+        }
+    }
+    for sub in &js_subdirs {
+        subproject_js_steps(tree, sub, include_build, &mut out);
+    }
+
+    if !all_node_tests.is_empty() && on_path("node") {
+        let selected: Vec<String> = if full_all || full_js {
+            all_node_tests
+        } else {
+            all_node_tests
+                .into_iter()
+                .filter(|t| {
+                    node_dirs.iter().any(|d| t.starts_with(&format!("{d}/")))
+                        || (node_root && !t.contains('/'))
+                        || meaningful.iter().any(|f| *f == t)
+                })
+                .collect()
+        };
+        if !selected.is_empty() {
+            let mut args: Vec<String> = vec!["--test".into()];
+            args.extend(selected);
+            out.push(Step { name: "test".into(), program: "node".into(), args, ..Default::default() });
+        }
+    }
+
+    if tree.join("Cargo.toml").is_file() && on_path("cargo") {
+        if full_all || rust_all {
+            out.push(Step::new("test", "cargo", &["test", "--quiet"]));
+        } else if !crates.is_empty() {
+            let mut args: Vec<String> = vec!["test".into()];
+            for pkg in &crates {
+                args.push("-p".into());
+                args.push(pkg.clone());
+            }
+            args.push("--quiet".into());
+            out.push(Step { name: "test".into(), program: "cargo".into(), args, ..Default::default() });
+        }
+    }
+
+    if (full_all || want_python) && python_tests(tree) {
+        out.extend(python_steps(tree, venv));
+    }
+
+    let handled_area = full_all
+        || full_js
+        || root_js
+        || rust_all
+        || want_python
+        || !crates.is_empty()
+        || !js_subdirs.is_empty()
+        || !node_dirs.is_empty()
+        || node_root;
+    if out.is_empty() && !handled_area {
+        return default_steps(tree, venv);
+    }
+
+    out
+}
+
+/// Inject a shared `CARGO_TARGET_DIR` onto Cargo runtime steps so worktrees share compiled
+/// artifacts instead of cold-rebuilding dependencies per worktree. Returns `true` if any
+/// step was modified (or already configured with `CARGO_TARGET_DIR`).
+pub fn attach_cargo_target_dir(steps: &mut [Step], target_dir: &Path) -> bool {
+    let dir = target_dir.display().to_string();
+    let mut attached = false;
+    for step in steps.iter_mut() {
+        if step.skip_reason.is_some() {
+            continue;
+        }
+        let is_cargo = step.program == "cargo"
+            || (step.program == "sh" && step.args.iter().any(|a| a.contains("cargo")));
+        if is_cargo {
+            if !step.env.iter().any(|(k, _)| k == "CARGO_TARGET_DIR") {
+                step.env.push(("CARGO_TARGET_DIR".into(), dir.clone()));
+            }
+            attached = true;
+        }
+    }
+    attached
 }
 
 /// Derive `.flow/env.json` facts from a set of verified [`Step`]s that just passed.
@@ -822,6 +1139,44 @@ pub fn env_facts_from_steps_rel(steps: &[Step], venv: &Path, base: &Path) -> Opt
     env_facts_from_steps(steps, venv).map(|facts| facts.relativize(base))
 }
 
+/// Default user cache root for reusable Python venvs keyed by dependency stamp:
+/// `$XDG_CACHE_HOME/taskmaster/venvs` (or `~/.cache/taskmaster/venvs`).
+pub fn default_venv_cache_root() -> Option<PathBuf> {
+    if std::env::var_os("TASKMASTER_DISABLE_VENV_CACHE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|s| !s.is_empty()).map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("taskmaster").join("venvs"))
+}
+
+fn step_has_editable_install(step: &Step) -> bool {
+    step.args.iter().any(|a| a == "-e" || a == "--editable")
+        || step.program == "poetry"
+        || step.program == "uv"
+        || step.program == "hatch"
+}
+
+fn link_cached_venv(cached: &Path, venv: &Path) -> bool {
+    if venv.exists() || venv.symlink_metadata().is_ok() {
+        return false;
+    }
+    if let Some(parent) = venv.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(cached, venv).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cached;
+        false
+    }
+}
+
 /// Prepare the run's test/runtime environment BEFORE wave 1 starts (creating and verifying the
 /// shared Python venv if needed, without running the project's tests themselves yet) and return
 /// relative [`tm_flow::EnvFacts`] ready to commit into `.flow/env.json`.
@@ -832,6 +1187,19 @@ pub async fn prepare_env(
     plan_has_python: bool,
     timeout: Duration,
 ) -> Option<tm_flow::EnvFacts> {
+    let cache_root = if cfg!(test) { None } else { default_venv_cache_root() };
+    prepare_env_with_cache(tree, venv, project_root, plan_has_python, timeout, cache_root.as_deref()).await
+}
+
+/// Variant of [`prepare_env`] allowing callers/tests to inject an explicit shared cache directory.
+pub async fn prepare_env_with_cache(
+    tree: &Path,
+    venv: &Path,
+    project_root: &Path,
+    plan_has_python: bool,
+    timeout: Duration,
+    cache_root: Option<&Path>,
+) -> Option<tm_flow::EnvFacts> {
     let mut all_steps = steps(tree, venv);
     if all_steps.is_empty() && plan_has_python {
         all_steps = python_steps(tree, venv);
@@ -841,6 +1209,80 @@ pub async fn prepare_env(
     }
 
     let is_python_plan = all_steps.iter().any(is_pytest_step);
+    let cacheable = is_python_plan
+        && !all_steps.iter().any(step_has_editable_install)
+        && !venv.exists()
+        && cache_root.is_some();
+    if cacheable
+        && let Some(cache_root) = cache_root
+    {
+        let stamp = python_stamp(tree);
+        let cached = cache_root.join(format!("py-{stamp}"));
+        let cached_stamp = cached.join(".taskmaster-deps");
+        let cached_bin = cached.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+        // Fast path: cached venv already exists for this exact dependency signature and pytest imports cleanly.
+        if std::fs::read_to_string(&cached_stamp).is_ok_and(|have| have == stamp)
+            && cached_bin.is_file()
+            && venv_has_pytest(&cached).await
+            && link_cached_venv(&cached, venv)
+        {
+            let mut cached_steps = steps(tree, &cached);
+            if cached_steps.is_empty() && plan_has_python {
+                cached_steps = python_steps(tree, &cached);
+            }
+            return env_facts_from_steps_rel(&cached_steps, &cached, project_root);
+        }
+        // Cache miss: build directly inside `cached` (so shebangs/pyvenv.cfg use the permanent path)
+        // under a simple create_new lockfile, then symlink `venv -> cached`.
+        let _ = std::fs::create_dir_all(cache_root);
+        let lock_path = cache_root.join(format!(".lock-py-{stamp}"));
+        let locked = std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path);
+        if locked.is_ok() {
+            drop(locked);
+            let mut c_steps = steps(tree, &cached);
+            if c_steps.is_empty() && plan_has_python {
+                c_steps = python_steps(tree, &cached);
+            }
+            let setup: Vec<Step> = c_steps.iter().filter(|s| s.setup).cloned().collect();
+            for step in &setup {
+                let is_bare_pytest_install = step.args.iter().any(|a| a == "pip")
+                    && step.args.iter().any(|a| a == "pytest")
+                    && !step.args.iter().any(|a| a == "-e" || a == "-r");
+                if is_bare_pytest_install && venv_has_pytest(&cached).await {
+                    if let Some((file, st)) = &step.stamp {
+                        let _ = std::fs::write(file, st);
+                    }
+                    continue;
+                }
+                let _ = run_steps(tree, std::slice::from_ref(step), timeout).await;
+            }
+            let ready = venv_has_pytest(&cached).await;
+            if ready {
+                let _ = std::fs::write(&cached_stamp, &stamp);
+            }
+            let _ = std::fs::remove_file(&lock_path);
+            if ready && link_cached_venv(&cached, venv) {
+                return env_facts_from_steps_rel(&c_steps, &cached, project_root);
+            }
+        } else {
+            // Another worker/daemon is building this exact signature; wait briefly for it to finish.
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if std::fs::read_to_string(&cached_stamp).is_ok_and(|have| have == stamp)
+                    && cached_bin.is_file()
+                    && venv_has_pytest(&cached).await
+                    && link_cached_venv(&cached, venv)
+                {
+                    let mut cached_steps = steps(tree, &cached);
+                    if cached_steps.is_empty() && plan_has_python {
+                        cached_steps = python_steps(tree, &cached);
+                    }
+                    return env_facts_from_steps_rel(&cached_steps, &cached, project_root);
+                }
+            }
+        }
+    }
+
     let stamp_file = venv.join(".taskmaster-deps");
     // Self-heal a stale `.taskmaster-deps` stamp (e.g. created when host `~/.local/lib` masked a
     // missing venv pytest): clear the stamp and re-generate setup steps so pytest is installed
@@ -915,7 +1357,8 @@ pub(crate) async fn venv_has_pytest(venv: &Path) -> bool {
 }
 
 async fn venv_has_pytest_with_home(venv: &Path, home: Option<&Path>) -> bool {
-    let bin = venv.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+    let ro_venv = std::fs::canonicalize(venv).unwrap_or_else(|_| venv.to_path_buf());
+    let bin = ro_venv.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
     if !bin.is_file() {
         return false;
     }
@@ -929,7 +1372,7 @@ async fn venv_has_pytest_with_home(venv: &Path, home: Option<&Path>) -> bool {
         let args = sandbox.bwrap_ro_probe_args(
             &bin,
             &["-s".into(), "-m".into(), "pytest".into(), "--version".into()],
-            &[venv.to_path_buf()],
+            std::slice::from_ref(&ro_venv),
             &[
                 ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
                 ("PYTHONNOUSERSITE".into(), "1".into()),
@@ -1007,7 +1450,10 @@ pub fn filter_test_steps(steps: &mut [Step], targets: &[String]) {
         } else if step.program == "cargo" && step.args.first().is_some_and(|a| a == "test") {
             for t in &unique {
                 let norm = t.trim_start_matches("./");
-                if let Some(rest) = norm.strip_prefix("tests/").and_then(|s| s.strip_suffix(".rs"))
+                if let Some(rest) = norm
+                    .strip_prefix("tests/")
+                    .or_else(|| norm.split_once("/tests/").map(|(_, r)| r))
+                    .and_then(|s| s.strip_suffix(".rs"))
                     && !rest.is_empty()
                     && !rest.contains('/')
                 {
@@ -1021,6 +1467,16 @@ pub fn filter_test_steps(steps: &mut [Step], targets: &[String]) {
                         .unwrap_or(norm);
                     step.args.push(filter.to_string());
                 }
+            }
+        } else if step.program == "node" && step.args.first().is_some_and(|a| a == "--test") {
+            let matching: Vec<String> = unique
+                .iter()
+                .map(|t| t.trim_start_matches("./").replace('\\', "/"))
+                .filter(|t| step.args.iter().any(|existing| existing == t))
+                .collect();
+            if !matching.is_empty() {
+                step.args.truncate(1);
+                step.args.extend(matching);
             }
         } else if matches!(step.program.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
             if step.program == "npm" && !step.args.iter().any(|a| a == "--") {
@@ -1127,15 +1583,7 @@ pub fn missing_runner(tree: &Path) -> Option<String> {
         && let Some(body) = package["scripts"]["test"].as_str()
         && !body.contains("no test specified")
     {
-        let manager = if tree.join("pnpm-lock.yaml").is_file() {
-            "pnpm"
-        } else if tree.join("yarn.lock").is_file() {
-            "yarn"
-        } else if tree.join("bun.lockb").is_file() || tree.join("bun.lock").is_file() {
-            "bun"
-        } else {
-            "npm"
-        };
+        let manager = detect_package_manager(tree, None);
         if !on_path(manager) {
             return Some(format!("the project has a test script, but {manager} is not on PATH"));
         }
@@ -1166,6 +1614,11 @@ pub async fn run_steps(tree: &Path, steps: &[Step], timeout: Duration) -> (Vec<T
     let mut timings = Vec::new();
     let mut setup_said = String::new();
     for step in steps {
+        if let Some(reason) = &step.skip_reason {
+            eprintln!("taskmaster: skipping `{}` ({reason})", step.line());
+            timings.push(Timing::with_reason(&step.name, Duration::ZERO, "skipped", reason.clone()));
+            continue;
+        }
         let began = Instant::now();
         eprintln!("taskmaster: running `{}`", step.line());
         let mut cmd = Command::new(&step.program);
@@ -1190,7 +1643,14 @@ pub async fn run_steps(tree: &Path, steps: &[Step], timeout: Duration) -> (Vec<T
                     setup_said.push_str(&format!("`{}` failed: {said}\n", step.line()));
                     continue;
                 }
-                return (timings, Some(Failure { step: step.name.clone(), output: format!("{setup_said}{said}") }));
+                return (
+                    timings,
+                    Some(Failure {
+                        step: step.name.clone(),
+                        output: format!("{setup_said}{said}"),
+                        timed_out: false,
+                    }),
+                );
             }
         };
         let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -1214,7 +1674,14 @@ pub async fn run_steps(tree: &Path, steps: &[Step], timeout: Duration) -> (Vec<T
                     setup_said.push_str(&format!("`{}` failed:\n{}\n", step.line(), tail(text.trim())));
                     continue;
                 }
-                return (timings, Some(Failure { step: step.name.clone(), output: tail(&format!("{setup_said}{}", text.trim())) }));
+                return (
+                    timings,
+                    Some(Failure {
+                        step: step.name.clone(),
+                        output: tail(&format!("{setup_said}{}", text.trim())),
+                        timed_out: false,
+                    }),
+                );
             }
             Err(_) => {
                 timings.push(Timing::new(&step.name, began.elapsed(), "timeout"));
@@ -1223,7 +1690,14 @@ pub async fn run_steps(tree: &Path, steps: &[Step], timeout: Duration) -> (Vec<T
                     setup_said.push_str(&format!("{said}\n"));
                     continue;
                 }
-                return (timings, Some(Failure { step: step.name.clone(), output: format!("{setup_said}{said}") }));
+                return (
+                    timings,
+                    Some(Failure {
+                        step: step.name.clone(),
+                        output: format!("{setup_said}{said}"),
+                        timed_out: true,
+                    }),
+                );
             }
         }
     }
@@ -1511,6 +1985,8 @@ pub struct Browsed {
     /// What the free UI checks found on each page (see `audit.rs`).
     pub audits: BTreeMap<PageId, crate::audit::Audit>,
     pub screenshots: Vec<(PageId, Vec<u8>)>,
+    /// Multi-viewport / visual-diff captures (`<page>--mobile`, etc.).
+    pub extra_screenshots: Vec<(String, Vec<u8>)>,
     /// What could not be checked, and why.
     pub notes: Vec<String>,
 }
@@ -1928,6 +2404,13 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         for domain in ["Page.enable", "Runtime.enable", "Log.enable", "Network.enable"] {
             browser.call(domain, json!({}), Some(&session)).await?;
         }
+        let _ = browser
+            .call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }),
+                Some(&session),
+            )
+            .await;
         browser.events.clear();
         browser.call("Page.navigate", json!({ "url": url }), Some(&session)).await?;
         let mine = session.clone();
@@ -1976,6 +2459,26 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
                 Ok(Err(err)) => browsed.notes.push(format!("the UI checks of {path} did not finish: {err:#}")),
                 Err(_) => browsed.notes.push(format!("the UI checks of {path} took longer than {} seconds", AUDIT_TIMEOUT.as_secs())),
             }
+            // Capture mobile viewport (`390x844`) for responsive visual verification.
+            if browser
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": true }),
+                    Some(&session),
+                )
+                .await
+                .is_ok()
+            {
+                browser.wait_for(Duration::from_millis(120), |_| false).await;
+                if let Ok(mshot) = browser.call("Page.captureScreenshot", json!({ "format": "png" }), Some(&session)).await
+                    && let Some(data) = mshot["data"].as_str()
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                {
+                    let key = screen_variant_key(page, "mobile");
+                    browsed.extra_screenshots.push((key, bytes));
+                }
+                let _ = browser.call("Emulation.clearDeviceMetricsOverride", json!({}), Some(&session)).await;
+            }
         }
         if !found.is_empty() {
             let text = found.iter().map(|p| format!("In the browser at {path}: {p}")).collect::<Vec<_>>().join("\n");
@@ -1988,6 +2491,88 @@ pub async fn browse(tree: &Path, routes: &[(PageId, String)]) -> anyhow::Result<
         let _ = browser.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
     }
     Ok(Some(browsed))
+}
+
+/// Format a valid screen key variant (`<page>--<suffix>`) within the 64-char `valid_key` budget.
+pub fn screen_variant_key(page: &str, suffix: &str) -> String {
+    let tail = format!("--{suffix}");
+    let max_head = 64usize.saturating_sub(tail.len());
+    let head: String = page.chars().take(max_head).collect();
+    format!("{head}{tail}")
+}
+
+/// Compute a perceptual pixel diff percentage and highlighted magenta diff PNG using headless
+/// Chrome Canvas when Chrome is available. Returns `None` smoothly when Chrome is absent or fails.
+pub async fn compute_visual_diff(before_png: &[u8], after_png: &[u8]) -> Option<(f64, Vec<u8>)> {
+    if before_png.is_empty() || after_png.is_empty() || before_png == after_png {
+        return None;
+    }
+    let chrome = chrome()?;
+    let mut browser = tokio::time::timeout(Duration::from_secs(6), Browser::launch(&chrome))
+        .await
+        .ok()?
+        .ok()?;
+    let target = browser.call("Target.createTarget", json!({ "url": "about:blank" }), None).await.ok()?;
+    let target_id = target["targetId"].as_str()?.to_string();
+    let attached = browser
+        .call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None)
+        .await
+        .ok()?;
+    let session = attached["sessionId"].as_str()?.to_string();
+    browser.call("Runtime.enable", json!({}), Some(&session)).await.ok()?;
+
+    let b_before = base64::engine::general_purpose::STANDARD.encode(before_png);
+    let b_after = base64::engine::general_purpose::STANDARD.encode(after_png);
+    let expr = format!(
+        r#"(async () => {{
+          const load = (b64) => new Promise((resolve, reject) => {{
+            const img = new Image();
+            img.onload = () => resolve(img);
+            img.onerror = reject;
+            img.src = "data:image/png;base64," + b64;
+          }});
+          const [a, b] = await Promise.all([load("{b_before}"), load("{b_after}")]);
+          const w = Math.min(Math.max(a.width, b.width), 1600);
+          const h = Math.min(Math.max(a.height, b.height), 1600);
+          const cA = document.createElement("canvas");
+          const cB = document.createElement("canvas");
+          const cD = document.createElement("canvas");
+          cA.width = cB.width = cD.width = w;
+          cA.height = cB.height = cD.height = h;
+          const xA = cA.getContext("2d"), xB = cB.getContext("2d"), xD = cD.getContext("2d");
+          xA.drawImage(a, 0, 0); xB.drawImage(b, 0, 0);
+          const dA = xA.getImageData(0, 0, w, h).data;
+          const dB = xB.getImageData(0, 0, w, h).data;
+          const out = xD.createImageData(w, h);
+          let diffPixels = 0;
+          for (let i = 0; i < dB.length; i += 4) {{
+            const delta = Math.abs(dA[i] - dB[i]) + Math.abs(dA[i+1] - dB[i+1]) + Math.abs(dA[i+2] - dB[i+2]);
+            if (delta > 36) {{
+              diffPixels++;
+              out.data[i] = 244; out.data[i+1] = 63; out.data[i+2] = 94; out.data[i+3] = 255;
+            }} else {{
+              out.data[i] = dB[i] * 0.35; out.data[i+1] = dB[i+1] * 0.35; out.data[i+2] = dB[i+2] * 0.35; out.data[i+3] = 255;
+            }}
+          }}
+          xD.putImageData(out, 0, 0);
+          const pct = Number(((diffPixels / Math.max(1, w * h)) * 100).toFixed(2));
+          const png = cD.toDataURL("image/png").split(",")[1] || "";
+          return {{ pct, png }};
+        }})()"#
+    );
+    let eval = tokio::time::timeout(
+        Duration::from_secs(6),
+        browser.call("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }), Some(&session)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = browser.call("Target.closeTarget", json!({ "targetId": target_id }), None).await;
+    let val = &eval["result"]["value"];
+    let pct = val["pct"].as_f64()?;
+    let png_b64 = val["png"].as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(png_b64).ok()?;
+    Some((pct, bytes))
 }
 
 #[cfg(test)]
@@ -2162,6 +2747,7 @@ mod tests {
             env: vec![("VIRTUAL_ENV".into(), venv.display().to_string())],
             setup: false,
             stamp: None,
+            ..Default::default()
         };
         let facts = env_facts_from_steps(&[py_step], &venv).unwrap();
         assert_eq!(facts.runner, "pytest");
@@ -2793,5 +3379,156 @@ if __name__ == '__main__':\n\
         assert!(targeted[0].line().contains("e2e/login.spec.ts"), "{}", targeted[0].line());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_venv_cache_links_across_runs_without_rebuilding() {
+        let base = std::env::temp_dir().join(format!("tm-venv-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let tree = base.join("repo");
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::write(tree.join("pyproject.toml"), "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+
+        let stamp = python_stamp(&tree);
+        let prewarmed = cache.join(format!("py-{stamp}"));
+        let bin_dir = prewarmed.join(if cfg!(windows) { "Scripts" } else { "bin" });
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let py_bin = bin_dir.join(if cfg!(windows) { "python.exe" } else { "python" });
+        // Minimal fake python binary inside prewarmed cache so venv_has_pytest succeeds offline.
+        std::fs::write(&py_bin, "#!/bin/sh\nif [ \"$2\" = \"-m\" ] || [ \"$1\" = \"-s\" ]; then exit 0; fi\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&py_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(prewarmed.join(".taskmaster-deps"), &stamp).unwrap();
+
+        let run_venv = base.join("runs/r1/venv");
+        let facts = prepare_env_with_cache(&tree, &run_venv, &tree, true, Duration::from_secs(5), Some(&cache))
+            .await
+            .expect("expected env facts from shared cache");
+        assert!(facts.venv.as_deref().is_some_and(|v| v.contains(&format!("py-{stamp}"))));
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(&run_venv).expect("expected run venv symlink to shared cache");
+            assert_eq!(target, prewarmed);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn steps_for_changes_scopes_by_directory_and_skips_missing_node_modules() {
+        let base = std::env::temp_dir().join(format!("tm-steps-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("crates/tm-daemon/src")).unwrap();
+        std::fs::create_dir_all(base.join("crates/tm-core/src")).unwrap();
+        std::fs::create_dir_all(base.join("web/src")).unwrap();
+        std::fs::create_dir_all(base.join("mobile/tests")).unwrap();
+        std::fs::create_dir_all(base.join("sdk/tests")).unwrap();
+        std::fs::write(base.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(
+            base.join("crates/tm-daemon/Cargo.toml"),
+            "[package]\nname = \"tm-daemon\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("crates/tm-core/Cargo.toml"),
+            "[package]\nname = \"tm-core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("web/package.json"),
+            r#"{"name":"web","scripts":{"typecheck":"tsc -b","build":"vite build"},"dependencies":{"react":"19.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(base.join("mobile/tests/a.test.mjs"), "import test from 'node:test';\n").unwrap();
+        std::fs::write(base.join("sdk/tests/b.test.mjs"), "import test from 'node:test';\n").unwrap();
+
+        let venv = base.join("venv");
+
+        // 1. Web edit without web/node_modules skips cleanly with reason and does not run cargo or node --test.
+        let web_only = steps_for_changes(&base, &venv, Some(&["web/src/botJob.ts".into()]), false);
+        assert_eq!(web_only.len(), 1);
+        assert_eq!(web_only[0].line(), "npm run typecheck --prefix web");
+        assert_eq!(web_only[0].skip_reason.as_deref(), Some("web/node_modules is missing"));
+
+        // With web/node_modules present, web typecheck is runnable cleanly.
+        std::fs::create_dir_all(base.join("web/node_modules")).unwrap();
+        let web_ready = steps_for_changes(&base, &venv, Some(&["web/src/botJob.ts".into()]), false);
+        assert_eq!(web_ready.len(), 1);
+        assert_eq!(web_ready[0].skip_reason, None);
+
+        // 2. Single crate edit scopes cargo test with -p <crate>.
+        if on_path("cargo") {
+            let crate_only = steps_for_changes(
+                &base,
+                &venv,
+                Some(&["crates/tm-daemon/src/cli.rs".into()]),
+                true,
+            );
+            assert_eq!(crate_only.iter().map(Step::line).collect::<Vec<_>>(), vec!["cargo test -p tm-daemon --quiet"]);
+        }
+
+        // 3. Mobile edit picks mobile's node --test file and skips sdk's.
+        if on_path("node") {
+            let mobile_only = steps_for_changes(&base, &venv, Some(&["mobile/index.js".into()]), true);
+            assert_eq!(
+                mobile_only.iter().map(Step::line).collect::<Vec<_>>(),
+                vec!["node --test mobile/tests/a.test.mjs"]
+            );
+        }
+
+        // 4. Multi-area edit covers both touched areas.
+        let mut multi = steps_for_changes(
+            &base,
+            &venv,
+            Some(&["web/src/botJob.ts".into(), "crates/tm-core/src/lib.rs".into()]),
+            false,
+        );
+        attach_cargo_target_dir(&mut multi, &base.join("shared-target"));
+        let lines: Vec<String> = multi.iter().map(Step::line).collect();
+        assert!(lines.contains(&"npm run typecheck --prefix web".to_string()), "{lines:?}");
+        if on_path("cargo") {
+            assert!(lines.contains(&"cargo test -p tm-core --quiet".to_string()), "{lines:?}");
+            let cargo_step = multi.iter().find(|s| s.program == "cargo").unwrap();
+            assert!(cargo_step.env.iter().any(|(k, v)| k == "CARGO_TARGET_DIR" && v.ends_with("shared-target")));
+        }
+
+        // 5. Root Cargo.lock runs full cargo test without -p.
+        if on_path("cargo") {
+            let lock = steps_for_changes(&base, &venv, Some(&["Cargo.lock".into()]), true);
+            assert_eq!(lock.iter().map(Step::line).collect::<Vec<_>>(), vec!["cargo test --quiet"]);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_steps_separates_skip_and_timeout_from_failure() {
+        let base = std::env::temp_dir().join(format!("tm-run-steps-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let skip_step = Step {
+            name: "typecheck".into(),
+            program: "npm".into(),
+            args: vec!["run".into(), "typecheck".into()],
+            skip_reason: Some("web/node_modules is missing".into()),
+            ..Default::default()
+        };
+        let (timings, failure) = run_steps(&base, &[skip_step], Duration::from_secs(5)).await;
+        assert!(failure.is_none());
+        assert_eq!(timings[0].status, "skipped");
+        assert_eq!(timings[0].reason.as_deref(), Some("web/node_modules is missing"));
+
+        let slow_step = Step::new("test", "sh", &["-c", "sleep 2"]);
+        let (timings, failure) = run_steps(&base, &[slow_step], Duration::from_millis(80)).await;
+        assert_eq!(timings[0].status, "timeout");
+        let failure = failure.expect("expected timeout failure record");
+        assert!(failure.timed_out);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

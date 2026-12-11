@@ -2232,6 +2232,139 @@ pub async fn stop_preview(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Stri
     ok(preview_view(&app, &id))
 }
 
+fn server_view(app: &App) -> Value {
+    let key = crate::preview::PROJECT_SERVER_KEY;
+    let status = app.ctx().previews.status(key);
+    let project = app.project();
+    let detected = app.ctx().previews.detect_project_command().map(|(_, c)| c);
+    let extras = crate::project_config::load_extras(&project);
+    let running_or_failed = status
+        .as_ref()
+        .is_some_and(|s| matches!(s.state, "starting" | "running" | "failed"));
+    json!({
+        "available": app.ctx().previews.available(),
+        "state": status.as_ref().map(|s| s.state).unwrap_or("none"),
+        "url": status.as_ref().filter(|s| matches!(s.state, "starting" | "running")).map(|s| s.url.clone()),
+        "proxy_url": status.as_ref().filter(|s| s.state == "running").map(|_| "/api/server/proxy/"),
+        "port": status.as_ref().map(|s| s.port),
+        "command": status.as_ref().map(|s| s.command.clone()),
+        "detected_command": detected,
+        "dir": status.as_ref().map(|s| s.dir.clone()).unwrap_or_else(|| project.display().to_string()),
+        "started": status.as_ref().map(|s| s.started.clone()),
+        "reason": status.as_ref().and_then(|s| s.reason.clone()),
+        "output": if running_or_failed { app.ctx().previews.output(key) } else { String::new() },
+        "actions": extras.actions,
+        "t3_json_available": crate::project_config::find_t3_json(&project).is_some(),
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct StartServerBody {
+    pub command: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// `GET /api/server` — inspect the workspace dev server status, detected command, and `t3.json`/project scripts.
+pub async fn get_server(State(app): State<Arc<App>>) -> Reply {
+    ok(server_view(&app))
+}
+
+/// `POST /api/server/start` — launch the project dev server (or a custom/script command) in the project root.
+pub async fn start_server(
+    State(app): State<Arc<App>>,
+    body: Option<Json<StartServerBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let key = crate::preview::PROJECT_SERVER_KEY;
+    let cmd = body.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let should_restart = cmd.is_some()
+        && app
+            .ctx()
+            .previews
+            .status(key)
+            .is_some_and(|s| matches!(s.state, "starting" | "running"));
+    let res = if should_restart {
+        app.ctx().previews.restart_with_command(key, None, cmd, body.port).await
+    } else {
+        app.ctx().previews.start_with_command(key, None, cmd, body.port).await
+    };
+    match res {
+        Ok(_) => accepted(server_view(&app)),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
+/// `POST /api/server/restart` — restart the workspace dev server.
+pub async fn restart_server(
+    State(app): State<Arc<App>>,
+    body: Option<Json<StartServerBody>>,
+) -> Reply {
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let key = crate::preview::PROJECT_SERVER_KEY;
+    let cmd = body.command.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match app.ctx().previews.restart_with_command(key, None, cmd, body.port).await {
+        Ok(_) => accepted(server_view(&app)),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
+/// `POST /api/server/stop` — stop the workspace dev server.
+pub async fn stop_server(State(app): State<Arc<App>>) -> Reply {
+    app.ctx().previews.stop(crate::preview::PROJECT_SERVER_KEY);
+    ok(server_view(&app))
+}
+
+#[derive(Deserialize, Default)]
+pub struct ShipTargetBody {
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub otp: Option<String>,
+    #[serde(default)]
+    pub allow_dirty: bool,
+}
+
+/// `GET /api/ship` — inspect detected package/deploy targets and git readiness.
+pub async fn get_ship(State(app): State<Arc<App>>) -> Reply {
+    ok(crate::ship::inspect_ship_targets(&app.project()))
+}
+
+/// `POST /api/ship/dry-run` — run a non-mutating publish dry-run preflight.
+pub async fn ship_dry_run(State(app): State<Arc<App>>, Json(body): Json<ShipTargetBody>) -> Reply {
+    match crate::ship::run_ship_dry_run(&app.project(), &body.target).await {
+        Ok(res) => ok(res),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
+/// `POST /api/ship/publish` — execute an explicitly user-confirmed publish command.
+pub async fn ship_publish(State(app): State<Arc<App>>, Json(body): Json<ShipTargetBody>) -> Reply {
+    match crate::ship::run_ship_publish(&app.project(), &body.target, body.otp.as_deref(), body.allow_dirty).await {
+        Ok(res) => ok(res),
+        Err(err) => Err(fail(StatusCode::CONFLICT, format!("{err:#}"))),
+    }
+}
+
+pub async fn server_proxy_root(
+    State(app): State<Arc<App>>,
+    Query(query): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    preview_proxy_inner(app, crate::preview::PROJECT_SERVER_KEY.to_string(), String::new(), query, uri.query().map(str::to_string), headers).await
+}
+
+pub async fn server_proxy_path(
+    State(app): State<Arc<App>>,
+    UrlPath(path): UrlPath<String>,
+    Query(query): Query<HashMap<String, String>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    preview_proxy_inner(app, crate::preview::PROJECT_SERVER_KEY.to_string(), path, query, uri.query().map(str::to_string), headers).await
+}
+
 /// O2: Same-origin proxy for the run's running preview server so Design Mode can inspect,
 /// highlight, and capture DOM elements inside the iframe without cross-origin restrictions.
 pub async fn preview_proxy_root(
@@ -2260,8 +2393,13 @@ fn mint_preview_proxy_cookie(app: &App, run_id: &str) -> String {
     let exp = crate::owner_auth::unix_now().saturating_add(3600);
     let payload = format!("{run_id}.{exp}");
     let sig = app.owner_auth.sign_blob("tm-prev-proxy-v1", payload.as_bytes());
+    let cookie_path = if run_id == crate::preview::PROJECT_SERVER_KEY {
+        "/api/server/proxy".to_string()
+    } else {
+        format!("/api/runs/{run_id}/preview/proxy")
+    };
     format!(
-        "{PREVIEW_PROXY_COOKIE}=v1.{payload}.{sig}; Path=/api/runs/{run_id}/preview/proxy; HttpOnly; SameSite=Lax; Max-Age=3600"
+        "{PREVIEW_PROXY_COOKIE}=v1.{payload}.{sig}; Path={cookie_path}; HttpOnly; SameSite=Lax; Max-Age=3600"
     )
 }
 
@@ -2330,13 +2468,19 @@ async fn preview_proxy_inner(
                 .unwrap_or(cur)
         }
     };
-    if super::SCOPED_PROJECT.sync_scope(Arc::clone(&ctx), || app.known(&id)).is_err() {
+    if id != crate::preview::PROJECT_SERVER_KEY
+        && super::SCOPED_PROJECT.sync_scope(Arc::clone(&ctx), || app.known(&id)).is_err()
+    {
         return fail(StatusCode::NOT_FOUND, "run not found").into_response();
     }
     let Some(status) = ctx.previews.status(&id).filter(|s| s.state == "running") else {
         return fail(StatusCode::CONFLICT, "the preview is not running").into_response();
     };
-    let proxy_prefix = format!("/api/runs/{id}/preview/proxy");
+    let proxy_prefix = if id == crate::preview::PROJECT_SERVER_KEY {
+        "/api/server/proxy".to_string()
+    } else {
+        format!("/api/runs/{id}/preview/proxy")
+    };
     let mut response = proxy_to_local_port(
         status.port,
         "GET",
@@ -2670,6 +2814,10 @@ pub struct PreviewCaptureBody {
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    region: Option<Value>,
+    #[serde(default)]
     screenshot_data_url: Option<String>,
 }
 
@@ -2707,6 +2855,8 @@ pub async fn preview_capture(
         "outer_html": outer_html,
         "styles": body.styles,
         "path": body.path,
+        "note": body.note,
+        "region": body.region,
         "screenshot_data_url": body.screenshot_data_url,
     }))
 }
@@ -3592,6 +3742,53 @@ pub async fn unlink_run_pr(
     app.known(&id)?;
     let key = body.url.unwrap_or_else(|| body.number.map(|n| n.to_string()).unwrap_or_default());
     let (_, links) = crate::issues::unlink_pr_from_run(&app.project(), &id, &key)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct LinkRunBody {
+    target_run: String,
+    relation: Option<String>,
+    title: Option<String>,
+}
+
+pub async fn link_run_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkRunBody>,
+) -> Reply {
+    app.known(&id)?;
+    let target = body.target_run.trim();
+    if target.is_empty() || !valid_key(target) {
+        return Err(fail(StatusCode::BAD_REQUEST, "valid `target_run` is required"));
+    }
+    app.known(target)?;
+    let linked = crate::issues::LinkedRun {
+        run_id: target.to_string(),
+        relation: body
+            .relation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("relates_to")
+            .to_string(),
+        title: body.title,
+        created_at: Some(crate::time::rfc3339_now()),
+    };
+    let links = crate::issues::link_run_to_run(&app.project(), &id, linked)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!(links))
+}
+
+pub async fn unlink_run_run(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<LinkRunBody>,
+) -> Reply {
+    app.known(&id)?;
+    let (_, links) = crate::issues::unlink_run_from_run(&app.project(), &id, body.target_run.trim())
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     ok(json!(links))
 }

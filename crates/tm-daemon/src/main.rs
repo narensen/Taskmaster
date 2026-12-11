@@ -462,6 +462,7 @@ async fn run() -> anyhow::Result<MainResult> {
     config.offline = args.offline || tm_daemon::settings::offline_env_enabled();
     config.brownfield_scout = settings.scout.enabled;
     config.brownfield_scout_min_files = settings.scout.min_files;
+    config.quota = settings.quota.clone();
     config.prices = tm_daemon::settings::load_price_table(&settings, &project_root, args.prices.as_deref())?;
     config.remote = settings.remote();
     let phone = if args.pair {
@@ -632,12 +633,17 @@ fn detect_interrupted_runs(records: &tm_daemon::store::Records) -> Vec<String> {
     let Ok(runs) = records.run_ids() else { return Vec::new() };
     runs.into_iter()
         .filter(|id| {
+            if let Ok(Some(st)) = records.run_state(id)
+                && matches!(st.status.as_str(), "running" | "paused_quota" | "needs_auth" | "needs_approval")
+            {
+                return true;
+            }
             if let Ok(Some(status)) = records.status(id) {
                 if let Some(phase) = status["phase"].as_str() {
                     return !matches!(phase, "Done" | "Failed" | "done" | "failed");
                 }
                 if let Some(state) = status["state"].as_str() {
-                    return matches!(state, "running" | "stopped" | "interrupted");
+                    return matches!(state, "running" | "stopped" | "interrupted" | "paused_quota" | "needs_auth");
                 }
             }
             match records.events(id) {

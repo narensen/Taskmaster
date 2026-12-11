@@ -665,6 +665,117 @@ export function Providers() {
           <Loading rows={3} label="Checking runtimes" />
         )}
       </section>
+
+      <NativeProfilesSection />
     </div>
+  );
+}
+
+function NativeProfilesSection() {
+  const [profiles, setProfiles] = useState<import("../api").NativeProviderProfileView[]>([]);
+  const [id, setId] = useState("");
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"open_ai_compat" | "anthropic" | "gemini">("open_ai_compat");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [model, setModel] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const load = () => {
+    void api.nativeProviders(true).then(setProfiles).catch(() => setProfiles([]));
+  };
+  useEffect(load, []);
+
+  const addProfile = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!id.trim() || !baseUrl.trim() || !model.trim()) return;
+    setSaving(true);
+    try {
+      await api.upsertNativeProvider({
+        id: id.trim().toLowerCase(),
+        name: name.trim() || id.trim(),
+        kind,
+        base_url: baseUrl.trim(),
+        default_model: model.trim(),
+        api_key: apiKey.trim() || undefined,
+        local: /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(baseUrl.trim()),
+        enabled: true,
+      });
+      setId("");
+      setName("");
+      setBaseUrl("");
+      setModel("");
+      setApiKey("");
+      toast("Saved provider profile");
+      load();
+    } catch (err) {
+      toast("Could not save profile", err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <section className="runtimes-section" aria-labelledby="native-profiles-h" data-testid="native-provider-profiles">
+      <div className="row between gap wrap">
+        <div>
+          <h2 id="native-profiles-h">Multi-Instance &amp; Local Provider Profiles</h2>
+          <p className="muted small">Register multiple named endpoints (OpenAI-compatible, Anthropic, Gemini, Ollama, vLLM, OpenRouter) with encrypted `0600` keys.</p>
+        </div>
+        <button type="button" className="ghost small" onClick={load}>
+          <RefreshCw size={12} aria-hidden /> Probe local models
+        </button>
+      </div>
+      <div className="stack" style={{ gap: 10 }}>
+        {profiles.length > 0 && (
+          <ul className="runtimes card">
+            {profiles.map((p) => (
+              <li key={p.id} className="runtime-row">
+                <span className="strong">{p.name}</span>
+                <span className="badge quiet">{p.kind}</span>
+                <span className="small muted mono clip">{p.base_url}</span>
+                <span className="small mono">{p.default_model}</span>
+                {p.local_models && p.local_models.length > 0 && (
+                  <span className="small muted">({p.local_models.length} local)</span>
+                )}
+                {p.has_key && <span className="good small">key saved</span>}
+                {!p.preset && (
+                  <button
+                    type="button"
+                    className="ghost small"
+                    onClick={() =>
+                      void api
+                        .deleteNativeProvider(p.id)
+                        .then(() => {
+                          toast("Removed profile", p.name);
+                          load();
+                        })
+                        .catch((err) => toast("Delete failed", String(err)))
+                    }
+                  >
+                    Remove
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+        <form className="card row gap wrap" onSubmit={(e) => void addProfile(e)}>
+          <input placeholder="profile-id (e.g. ollama-coder)" value={id} onChange={(e) => setId(e.target.value)} style={{ width: 170 }} />
+          <input placeholder="Display name" value={name} onChange={(e) => setName(e.target.value)} style={{ width: 140 }} />
+          <select aria-label="Protocol" value={kind} onChange={(e) => setKind(e.target.value as "open_ai_compat" | "anthropic" | "gemini")}>
+            <option value="open_ai_compat">OpenAI-compatible</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="gemini">Gemini</option>
+          </select>
+          <input placeholder="Base URL (https://…)" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
+          <input placeholder="Default model" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 150 }} />
+          <input type="password" placeholder="API key (optional)" value={apiKey} onChange={(e) => setApiKey(e.target.value)} style={{ width: 150 }} />
+          <button type="submit" className="btn small" disabled={saving || !id.trim() || !baseUrl.trim() || !model.trim()}>
+            {saving ? "Saving…" : "Add profile"}
+          </button>
+        </form>
+      </div>
+    </section>
   );
 }

@@ -1,0 +1,217 @@
+package com.taskmaster.localvoice
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import expo.modules.kotlin.Promise
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+import kotlin.math.sqrt
+
+/**
+ * Local Android speech module backed by sherpa-onnx AAR classes when present in the dev build
+ * (`OfflineTts` Kokoro-82M, `OnlineRecognizer` Zipformer int8, `Vad` Silero VAD) plus
+ * low-latency 16 kHz AudioRecord capture & AudioTrack playback with <150 ms barge-in.
+ */
+class TaskmasterLocalVoiceModule : Module() {
+  private val listening = AtomicBoolean(false)
+  private val speaking = AtomicBoolean(false)
+  @Volatile private var audioTrack: AudioTrack? = null
+  @Volatile private var audioRecord: AudioRecord? = null
+
+  private fun modelsRoot(): File {
+    val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
+    return File(ctx.filesDir, "taskmaster-models")
+  }
+
+  private fun hasSherpaClass(name: String): Boolean =
+    try {
+      Class.forName(name)
+      true
+    } catch (_: Throwable) {
+      false
+    }
+
+  override fun definition() = ModuleDefinition {
+    Name("TaskmasterLocalVoice")
+
+    Events("onVoiceLevel", "onInterimText", "onBargeIn")
+
+    AsyncFunction("getStatus") {
+      val root = modelsRoot()
+      val asrDir = File(root, "asr")
+      val vadFile = File(root, "vad/silero_vad.onnx")
+      val kokoroDir = File(root, "kokoro")
+      val hasSherpa = hasSherpaClass("com.k2fsa.sherpa.onnx.OnlineRecognizer")
+      val sttReady = hasSherpa && (asrDir.listFiles()?.isNotEmpty() == true)
+      val vadReady = hasSherpaClass("com.k2fsa.sherpa.onnx.Vad") && vadFile.isFile
+      val ttsReady = hasSherpaClass("com.k2fsa.sherpa.onnx.OfflineTts") && (kokoroDir.listFiles()?.isNotEmpty() == true)
+      mapOf(
+        "nativeModule" to true,
+        "sherpaLinked" to hasSherpa,
+        "sttReady" to sttReady,
+        "vadReady" to vadReady,
+        "ttsReady" to ttsReady,
+        "modelsDir" to root.absolutePath,
+      )
+    }
+
+    AsyncFunction("downloadModelFile") { urlStr: String, relPath: String, promise: Promise ->
+      thread(start = true) {
+        try {
+          val dest = File(modelsRoot(), relPath)
+          dest.parentFile?.mkdirs()
+          val tmp = File(dest.parentFile, "${dest.name}.tmp")
+          val conn = URL(urlStr).openConnection() as HttpURLConnection
+          conn.connectTimeout = 15000
+          conn.readTimeout = 60000
+          conn.inputStream.use { input ->
+            tmp.outputStream().use { out -> input.copyTo(out) }
+          }
+          if (!tmp.renameTo(dest)) {
+            tmp.copyTo(dest, overwrite = true)
+            tmp.delete()
+          }
+          promise.resolve(mapOf("ok" to true, "path" to dest.absolutePath, "bytes" to dest.length()))
+        } catch (t: Throwable) {
+          promise.reject("DOWNLOAD_ERR", t.message ?: "model download failed", t)
+        }
+      }
+    }
+
+    Function("stopSpeaking") {
+      speaking.set(false)
+      try {
+        audioTrack?.pause()
+        audioTrack?.flush()
+        audioTrack?.stop()
+        audioTrack?.release()
+      } catch (_: Throwable) {
+      } finally {
+        audioTrack = null
+      }
+      true
+    }
+
+    AsyncFunction("playPcmFloat") { samples: List<Double>, sampleRate: Int, promise: Promise ->
+      speaking.set(true)
+      thread(start = true) {
+        try {
+          val pcm = ShortArray(samples.size) { i ->
+            (samples[i].coerceIn(-1.0, 1.0) * 32767.0).toInt().toShort()
+          }
+          val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+          )
+          val track = AudioTrack(
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_ASSISTANT)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build(),
+            AudioFormat.Builder()
+              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+              .setSampleRate(sampleRate)
+              .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+              .build(),
+            maxOf(minBuf, pcm.size * 2),
+            AudioTrack.MODE_STREAM,
+            AudioManager.AUDIO_SESSION_ID_GENERATE,
+          )
+          audioTrack = track
+          track.play()
+          var offset = 0
+          val step = 1024
+          while (speaking.get() && offset < pcm.size) {
+            val count = minOf(step, pcm.size - offset)
+            track.write(pcm, offset, count)
+            offset += count
+          }
+          speaking.set(false)
+          track.stop()
+          track.release()
+          audioTrack = null
+          promise.resolve(mapOf("interrupted" to (offset < pcm.size)))
+        } catch (t: Throwable) {
+          speaking.set(false)
+          promise.reject("PLAY_ERR", t.message ?: "playback failed", t)
+        }
+      }
+    }
+
+    Function("startVadMonitor") { silenceEndpointMs: Int ->
+      if (listening.getAndSet(true)) return@Function true
+      thread(start = true) {
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+          sampleRate,
+          AudioFormat.CHANNEL_IN_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val rec = AudioRecord(
+          MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+          sampleRate,
+          AudioFormat.CHANNEL_IN_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+          maxOf(minBuf, 4096),
+        )
+        audioRecord = rec
+        val buf = ShortArray(512) // 32 ms @ 16kHz
+        var heardSpeech = false
+        var silenceMs = 0
+        try {
+          rec.startRecording()
+          while (listening.get()) {
+            val n = rec.read(buf, 0, buf.size)
+            if (n <= 0) continue
+            var sum = 0.0
+            for (i in 0 until n) {
+              val v = buf[i] / 32768.0
+              sum += v * v
+            }
+            val rms = sqrt(sum / n)
+            sendEvent("onVoiceLevel", mapOf("level" to minOf(1.0, rms * 4.5)))
+            if (rms > 0.035) {
+              if (speaking.get()) {
+                speaking.set(false)
+                audioTrack?.pause()
+                audioTrack?.flush()
+                sendEvent("onBargeIn", mapOf("rms" to rms))
+              }
+              heardSpeech = true
+              silenceMs = 0
+            } else if (heardSpeech) {
+              silenceMs += 32
+              if (silenceMs >= silenceEndpointMs) {
+                listening.set(false)
+              }
+            }
+          }
+        } catch (_: Throwable) {
+        } finally {
+          try {
+            rec.stop()
+            rec.release()
+          } catch (_: Throwable) {
+          }
+          audioRecord = null
+        }
+      }
+      true
+    }
+
+    Function("stopVadMonitor") {
+      listening.set(false)
+      true
+    }
+  }
+}

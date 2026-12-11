@@ -195,6 +195,13 @@ fn default_hook_fail_mode() -> String {
     "block".into()
 }
 
+/// One path-scoped check override under `checks:` in `taskmaster.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckOverride {
+    pub pattern: String,
+    pub command: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectConfig {
@@ -204,6 +211,8 @@ pub struct ProjectConfig {
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<CheckOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -235,6 +244,7 @@ impl ProjectConfig {
             || self.preview.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.test.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.archive.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || !self.checks.is_empty()
             || !self.hooks.is_empty()
     }
 
@@ -249,6 +259,9 @@ impl ProjectConfig {
         if let Some(cmd) = self.test.as_deref().filter(|s| !s.trim().is_empty()) {
             parts.push(format!("test: `{cmd}`"));
         }
+        for ov in &self.checks {
+            parts.push(format!("check.{}: `{}`", ov.pattern, ov.command));
+        }
         if let Some(cmd) = self.archive.as_deref().filter(|s| !s.trim().is_empty()) {
             parts.push(format!("archive: `{cmd}`"));
         }
@@ -258,35 +271,79 @@ impl ProjectConfig {
         parts.join(", ")
     }
 
-    /// Canonical SHA-256 digest of all executable command fields (including lifecycle hooks).
+    /// Canonical SHA-256 digest of all executable command fields (including check overrides and lifecycle hooks).
     pub fn commands_hash(&self) -> String {
-        let canonical = if self.hooks.is_empty() {
-            serde_json::json!({
-                "setup": self.setup.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "preview": self.preview.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "test": self.test.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "archive": self.archive.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-            })
-        } else {
-            serde_json::json!({
-                "setup": self.setup.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "preview": self.preview.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "test": self.test.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "archive": self.archive.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-                "hooks": self.hooks,
-            })
-        };
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "setup".into(),
+            serde_json::json!(self.setup.as_deref().map(str::trim).filter(|s| !s.is_empty())),
+        );
+        obj.insert(
+            "preview".into(),
+            serde_json::json!(self.preview.as_deref().map(str::trim).filter(|s| !s.is_empty())),
+        );
+        obj.insert(
+            "test".into(),
+            serde_json::json!(self.test.as_deref().map(str::trim).filter(|s| !s.is_empty())),
+        );
+        obj.insert(
+            "archive".into(),
+            serde_json::json!(self.archive.as_deref().map(str::trim).filter(|s| !s.is_empty())),
+        );
+        if !self.checks.is_empty() {
+            obj.insert("checks".into(), serde_json::json!(self.checks));
+        }
+        if !self.hooks.is_empty() {
+            obj.insert("hooks".into(), serde_json::json!(self.hooks));
+        }
+        let canonical = serde_json::Value::Object(obj);
         let mut hasher = Sha256::new();
         hasher.update(canonical.to_string().as_bytes());
         format!("{:x}", hasher.finalize())
     }
 }
 
+/// Return deduplicated check commands matching `changed` paths (or all check overrides when
+/// `changed` is `None` or empty).
+pub fn matching_check_commands(checks: &[CheckOverride], changed: Option<&[String]>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let files: Vec<String> = changed
+        .unwrap_or(&[])
+        .iter()
+        .map(|f| f.trim().trim_start_matches("./").replace('\\', "/"))
+        .filter(|f| !f.is_empty())
+        .collect();
+    for ov in checks {
+        let cmd = ov.command.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        let matched = if files.is_empty() {
+            true
+        } else {
+            let pat = ov.pattern.trim().trim_start_matches("./").replace('\\', "/");
+            if let Ok(glob) = globset::Glob::new(&pat) {
+                let matcher = glob.compile_matcher();
+                files.iter().any(|f| matcher.is_match(f))
+            } else {
+                let prefix = format!("{}/", pat.trim_end_matches('/'));
+                files.iter().any(|f| f == &pat || f.starts_with(&prefix))
+            }
+        };
+        if matched && !out.iter().any(|c| c == cmd) {
+            out.push(cmd.to_string());
+        }
+    }
+    out
+}
+
 /// Parse the YAML subset used by `taskmaster.yaml`: scalar keys (`setup`, `preview`,
-/// `test`, `archive`), string list keys (`shared`, `copy`), and nested `hooks:` entries.
+/// `test`, `archive`), string list keys (`shared`, `copy`), `checks:` path overrides,
+/// and nested `hooks:` entries.
 pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
     let mut cfg = ProjectConfig::default();
     let mut current_list: Option<&'static str> = None;
+    let mut in_checks = false;
     let mut in_hooks = false;
     let mut current_hook_event: Option<String> = None;
     let mut pending_hook: Option<LifecycleHook> = None;
@@ -308,8 +365,19 @@ pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
         }
         if indent == 0 {
             flush_pending(&mut pending_hook, &mut cfg.hooks);
+            in_checks = false;
             in_hooks = false;
             current_hook_event = None;
+        }
+        if in_checks && indent > 0 {
+            if let Some((pat, cmd)) = trimmed.split_once(':') {
+                let pattern = unquote_scalar(pat);
+                let command = unquote_scalar(cmd);
+                if !pattern.is_empty() && !command.is_empty() {
+                    cfg.checks.push(CheckOverride { pattern, command });
+                }
+            }
+            continue;
         }
         if in_hooks && indent > 0 {
             if let Some(item) = trimmed.strip_prefix("- ") {
@@ -394,6 +462,9 @@ pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
             "preview" => cfg.preview = non_empty(unquote_scalar(val)),
             "test" => cfg.test = non_empty(unquote_scalar(val)),
             "archive" => cfg.archive = non_empty(unquote_scalar(val)),
+            "checks" => {
+                in_checks = true;
+            }
             "hooks" => {
                 in_hooks = true;
                 current_hook_event = None;
@@ -757,6 +828,33 @@ archive: ""
         let mut cfg2 = cfg.clone();
         cfg2.setup = Some("touch .ready".into());
         assert_ne!(cfg.commands_hash(), cfg2.commands_hash());
+    }
+
+    #[test]
+    fn parses_and_matches_check_overrides() {
+        let yaml = r#"
+checks:
+  "web/**": "npm run typecheck --prefix web"
+  crates/**: cargo test -p tm-daemon --quiet
+"#;
+        let cfg = parse_yaml(yaml).unwrap();
+        assert_eq!(cfg.checks.len(), 2);
+        assert!(cfg.has_commands());
+        assert_eq!(
+            matching_check_commands(&cfg.checks, Some(&["web/src/botJob.ts".into()])),
+            vec!["npm run typecheck --prefix web"]
+        );
+        assert_eq!(
+            matching_check_commands(
+                &cfg.checks,
+                Some(&["web/src/botJob.ts".into(), "crates/tm-daemon/src/cli.rs".into()])
+            ),
+            vec![
+                "npm run typecheck --prefix web",
+                "cargo test -p tm-daemon --quiet"
+            ]
+        );
+        assert_eq!(matching_check_commands(&cfg.checks, None).len(), 2);
     }
 
     #[test]

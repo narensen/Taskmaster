@@ -1,4 +1,11 @@
-import { api, type ComputerSession, type DocArtifact, type UiPreviewCard } from "./api";
+import {
+  api,
+  type BotCard,
+  type BotPage,
+  type ComputerSession,
+  type DocArtifact,
+  type UiPreviewCard,
+} from "./api";
 
 const STREAM_EVENTS = [
   "text_reset",
@@ -9,22 +16,45 @@ const STREAM_EVENTS = [
   "step_failed",
   "artifact",
   "ui_preview",
+  "card",
+  "page",
+  "noted",
   "handoff",
   "needs_human",
+  "milestone",
+  "aside",
+  "steer_delivered",
   "done",
 ] as const;
+
+export interface StreamEventEffect {
+  next: ComputerSession;
+  openedCanvas: boolean;
+  needsRefresh: boolean;
+  terminal: boolean;
+  card?: BotCard;
+  page?: BotPage;
+  noted?: string;
+}
+
+function jobOf(turn: ComputerSession) {
+  return turn.job ?? { milestones: [], asides: [], steers: [] };
+}
 
 /** Apply a single decoded SSE event payload from `/api/computer/sessions/{id}/stream` onto a session copy. */
 export function applyComputerStreamEvent(
   turn: ComputerSession,
   eventName: string,
   ev: Record<string, unknown>,
-): { next: ComputerSession; openedCanvas: boolean; needsRefresh: boolean; terminal: boolean } {
+): StreamEventEffect {
   const kind = String(ev.kind ?? ev.type ?? eventName);
   let next = turn;
   let openedCanvas = false;
   let needsRefresh = false;
   let terminal = false;
+  let cardOut: BotCard | undefined;
+  let pageOut: BotPage | undefined;
+  let notedOut: string | undefined;
 
   if (kind === "text_reset") {
     next = { ...turn, stream_text: "" };
@@ -78,12 +108,61 @@ export function applyComputerStreamEvent(
     const ho = (ev.handoff as ComputerSession["handoff"] | undefined) ?? turn.handoff;
     next = { ...turn, status: "needs_human", handoff: ho ?? null };
     needsRefresh = true;
+  } else if (kind === "milestone" && typeof ev.summary === "string" && ev.summary) {
+    const job = jobOf(turn);
+    const seq = Number(ev.seq ?? job.milestones.length + 1);
+    if (!job.milestones.some((m) => m.seq === seq)) {
+      const milestone = {
+        seq,
+        ts: Math.floor(Date.now() / 1000),
+        text: ev.summary,
+        kind: typeof ev.status === "string" ? ev.status : "progress",
+      };
+      next = { ...turn, job: { ...job, milestones: [...job.milestones.slice(-39), milestone] } };
+    }
+  } else if (kind === "aside" && typeof ev.text === "string") {
+    const job = jobOf(turn);
+    const question = String(ev.summary ?? "");
+    if (!job.asides.some((a) => a.question === question && a.answer === ev.text)) {
+      const aside = { ts: Math.floor(Date.now() / 1000), question, answer: ev.text, source: "digest" };
+      next = { ...turn, job: { ...job, asides: [...job.asides, aside] } };
+    }
+  } else if (kind === "steer_delivered") {
+    const job = jobOf(turn);
+    const steers = job.steers.map((s) => (s.state === "queued" ? { ...s, state: "delivered" } : s));
+    next = { ...turn, job: { ...job, steers } };
+  } else if (kind === "card" && ev.card) {
+    cardOut = ev.card as BotCard;
+    needsRefresh = true;
+  } else if (kind === "page" && ev.page) {
+    pageOut = ev.page as BotPage;
+    needsRefresh = true;
+  } else if (kind === "noted") {
+    const raw =
+      typeof ev.text === "string" && ev.text.trim()
+        ? ev.text.trim()
+        : typeof ev.summary === "string" && ev.summary.trim()
+          ? ev.summary.trim()
+          : typeof (ev.noted as { content?: unknown; text?: unknown } | undefined)?.content === "string"
+            ? String((ev.noted as { content?: string }).content).trim()
+            : typeof (ev.noted as { text?: unknown } | undefined)?.text === "string"
+              ? String((ev.noted as { text?: string }).text).trim()
+              : "";
+    if (raw) notedOut = raw.replace(/^Noted:\s*/i, "");
   } else if (kind === "done") {
     terminal = true;
     needsRefresh = true;
   }
 
-  return { next, openedCanvas, needsRefresh, terminal };
+  return {
+    next,
+    openedCanvas,
+    needsRefresh,
+    terminal,
+    ...(cardOut ? { card: cardOut } : {}),
+    ...(pageOut ? { page: pageOut } : {}),
+    ...(notedOut ? { noted: notedOut } : {}),
+  };
 }
 
 /** Subscribe to both named (`snapshot`, `text_delta`, …) and default SSE events for one session. */

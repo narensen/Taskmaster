@@ -211,6 +211,63 @@ pub fn fetch_gh_checks(project: &Path, pr_ref: Option<&str>) -> Vec<CiCheck> {
         .collect()
 }
 
+/// Fetch unresolved GitHub PR review comments via `gh api` when `gh` is available.
+pub fn fetch_gh_comments(project: &Path, pr_ref: Option<&str>) -> Vec<PrReviewComment> {
+    let mut view_args = vec!["pr", "view"];
+    if let Some(r) = pr_ref.filter(|s| !s.is_empty()) {
+        view_args.push(r);
+    }
+    view_args.extend(["--json", "number,url"]);
+    let Ok(meta_out) = std::process::Command::new("gh")
+        .args(&view_args)
+        .current_dir(project)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !meta_out.status.success() {
+        return Vec::new();
+    }
+    let Ok(meta) = serde_json::from_slice::<serde_json::Value>(&meta_out.stdout) else {
+        return Vec::new();
+    };
+    let Some(num) = meta["number"].as_u64() else {
+        return Vec::new();
+    };
+    let api_path = format!("repos/{{owner}}/{{repo}}/pulls/{num}/comments");
+    let Ok(comments_out) = std::process::Command::new("gh")
+        .args(["api", &api_path])
+        .current_dir(project)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !comments_out.status.success() {
+        return Vec::new();
+    }
+    let Ok(items) = serde_json::from_slice::<Vec<serde_json::Value>>(&comments_out.stdout) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| {
+            let id = v["id"].as_u64()?.to_string();
+            let path = v["path"].as_str()?.to_string();
+            let body = v["body"].as_str()?.trim().to_string();
+            if body.is_empty() {
+                return None;
+            }
+            Some(PrReviewComment {
+                id,
+                author: v["user"]["login"].as_str().unwrap_or("reviewer").to_string(),
+                path,
+                line: v["line"].as_u64().or_else(|| v["original_line"].as_u64()).map(|n| n as u32),
+                body,
+            })
+        })
+        .collect()
+}
+
 /// Multi-forge REST helper (GitLab, Bitbucket, Gitea/Codeberg, Azure DevOps) alongside GitHub.
 /// Uses saved host credentials from `~/.taskmaster/hosts.json` when available.
 pub async fn fetch_forge_pr_by_url(pr_url: &str) -> anyhow::Result<serde_json::Value> {

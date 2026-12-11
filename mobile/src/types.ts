@@ -78,11 +78,26 @@ export interface RunSummary {
   limit?: {
     provider?: string;
     kind?: string;
-    reset_at?: string | null;
-    message?: string;
+    reset?: string | null;
+    raw?: string;
+    retry_after_secs?: number | null;
+    role?: string | null;
   } | null;
   pages?: PageStateSummary[];
   spent?: SpendTotals;
+  flags?: {
+    snoozed_until?: string | null;
+    unread?: boolean;
+  };
+}
+
+export interface IssueSummary {
+  key: string;
+  host: string;
+  title: string;
+  state: string;
+  url: string;
+  labels: string[];
 }
 
 export interface RunDetail extends RunSummary {
@@ -187,4 +202,113 @@ export interface NativeProviderInfo {
   enabled: boolean;
   has_key: boolean;
   preset: boolean;
+}
+
+export interface BotSummary {
+  id: string;
+  name: string;
+  tagline?: string;
+  avatar?: string;
+  voice?: string;
+  auto_speak?: boolean;
+  pinned?: boolean;
+}
+
+export interface BotMilestone {
+  seq: number;
+  ts: number;
+  text: string;
+  kind: string;
+}
+
+export interface BotAside {
+  ts: number;
+  question: string;
+  answer: string;
+  source: string;
+}
+
+export interface BotSteerNote {
+  ts: number;
+  text: string;
+  state: string;
+}
+
+export interface BotJobState {
+  milestones: BotMilestone[];
+  asides: BotAside[];
+  steers: BotSteerNote[];
+  status_line?: string;
+}
+
+export interface ComputerSessionSummary {
+  id: string;
+  bot_id?: string;
+  bot_name?: string;
+  task: string;
+  status: "running" | "needs_human" | "paused" | "done" | "failed" | "cancelled" | string;
+  created_at: number;
+  parent_session_id?: string | null;
+  final_reply?: string;
+  error?: string | null;
+  handoff?: {
+    id: string;
+    category: string;
+    reason: string;
+    instructions: string;
+    options?: string[];
+  } | null;
+  job?: BotJobState;
+}
+
+export interface BotCard {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  kind: "question" | "draft" | "offer" | "result" | "connect" | "team" | string;
+  created_at: number;
+  status: "open" | "answered" | "expired" | "cancelled" | string;
+  prompt: string;
+  options: string[];
+  multi: boolean;
+  allow_custom: boolean;
+  allow_skip: boolean;
+  payload: Record<string, unknown>;
+  answer?: unknown;
+  answered_by?: string | null;
+  answered_at?: number | null;
+}
+
+export interface BotPage {
+  id: string;
+  bot_id: string;
+  session_id?: string | null;
+  title: string;
+  markdown: string;
+  summary: string;
+  citations: string[];
+  created_at: number;
+}
+
+export interface BotTask {
+  id: string;
+  bot_id: string;
+  title: string;
+  status: "working" | "waiting" | "done" | "failed" | "stopped" | string;
+  session_id: string;
+  body: string;
+  created_at: number;
+  updated_at: number;
+  result_ref?: string | null;
+}
+
+export interface BotMessageRow {
+  message_key: string;
+  seq: number;
+  bot_id: string;
+  session_id: string;
+  role: "user" | "assistant" | "aside" | "steer" | "milestone" | "handoff" | "system" | string;
+  text: string;
+  via?: string;
+  created_at?: string;
 }

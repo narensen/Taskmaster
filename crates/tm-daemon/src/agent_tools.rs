@@ -4,10 +4,10 @@
 //! - `delegate_task`: run a read-only specialist subagent on any configured harness & model
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use tm_dictionary::{Extension, Grant, McpState};
 use tm_harness::{DictionaryAccess, Harness, HarnessEvent, PermissionGate, PermissionMode, WorkerTask, WorktreeGate};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::computer_access::TerminalRisk;
 use crate::live::Live;
 use crate::secrets::SecretVault;
 use crate::web_access::{WebRole, mcp_err, mcp_ok};
@@ -171,8 +172,18 @@ impl InteractionBroker {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FastPathEscalation {
+    pub page: String,
+    pub reason: String,
+    pub summary: String,
+    pub suggested_units: Vec<String>,
+    pub files_touched: Vec<String>,
+}
+
 /// Daemon MCP extension exposing `ask_user`, `request_secret`, `render_ui_preview`, and recursive `delegate_task`.
 pub struct AgentTools {
+    project_root: PathBuf,
     root: RwLock<PathBuf>,
     live: Arc<Live>,
     default_harness: Arc<dyn Harness>,
@@ -182,7 +193,11 @@ pub struct AgentTools {
     mcp_ctx: RwLock<Option<(Arc<McpState>, String)>>,
     dev_tools: RwLock<Option<Arc<crate::dev_tools::DevTools>>>,
     status_tools: RwLock<Option<Arc<crate::code::StatusTools>>>,
+    run_launcher: RwLock<Option<crate::RunLauncher>>,
+    flags_invalidator: RwLock<Option<crate::RunFlagsInvalidator>>,
     computer_use_enabled: RwLock<bool>,
+    fast_path_escalation_enabled: RwLock<bool>,
+    fast_path_escalation: Mutex<Option<FastPathEscalation>>,
     max_depth: usize,
     delegate_seq: AtomicU64,
     expected_schemas: Mutex<HashMap<String, Value>>,
@@ -197,6 +212,7 @@ impl AgentTools {
         default_model: Option<String>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            project_root: project.clone(),
             root: RwLock::new(project),
             live,
             default_harness,
@@ -206,7 +222,11 @@ impl AgentTools {
             mcp_ctx: RwLock::new(None),
             dev_tools: RwLock::new(None),
             status_tools: RwLock::new(None),
+            run_launcher: RwLock::new(None),
+            flags_invalidator: RwLock::new(None),
             computer_use_enabled: RwLock::new(false),
+            fast_path_escalation_enabled: RwLock::new(false),
+            fast_path_escalation: Mutex::new(None),
             max_depth: 3,
             delegate_seq: AtomicU64::new(1),
             expected_schemas: Mutex::new(HashMap::new()),
@@ -226,6 +246,14 @@ impl AgentTools {
         *self.status_tools.write().unwrap() = Some(status);
     }
 
+    pub fn attach_run_launcher(&self, launcher: crate::RunLauncher) {
+        *self.run_launcher.write().unwrap() = Some(launcher);
+    }
+
+    pub fn attach_flags_invalidator(&self, invalidator: crate::RunFlagsInvalidator) {
+        *self.flags_invalidator.write().unwrap() = Some(invalidator);
+    }
+
     /// Enable or disable delegating specialist Computer Operator subagents (`type="computer"`
     /// or `computer_use=true`) for the active project or run.
     pub fn set_computer_use(&self, enabled: bool) {
@@ -234,6 +262,22 @@ impl AgentTools {
 
     pub fn has_computer_access(&self) -> bool {
         *self.computer_use_enabled.read().unwrap() || crate::computer_use::computer_use_env_enabled()
+    }
+
+    /// Enable or disable the `escalate_to_planner` tool for workers running under fast-path routing.
+    pub fn set_fast_path_escalation(&self, enabled: bool) {
+        *self.fast_path_escalation_enabled.write().unwrap() = enabled;
+        if !enabled {
+            *self.fast_path_escalation.lock().unwrap() = None;
+        }
+    }
+
+    pub fn has_escalation(&self) -> bool {
+        self.fast_path_escalation.lock().unwrap().is_some()
+    }
+
+    pub fn take_escalation(&self) -> Option<FastPathEscalation> {
+        self.fast_path_escalation.lock().unwrap().take()
     }
 
     fn parent_tag(&self, grant: &Grant) -> Value {
@@ -337,6 +381,152 @@ impl AgentTools {
                 self.broker.cancel(&info.id);
                 mcp_err("timed out waiting for secret")
             }
+        }
+    }
+
+    async fn prompt_inline_interaction(
+        &self,
+        grant: &Grant,
+        kind: &str,
+        prompt: String,
+        options: Vec<String>,
+        secret_name: Option<String>,
+    ) -> Option<String> {
+        let (info, rx) = self.broker.open_with_file(
+            &grant.run,
+            kind,
+            prompt,
+            options,
+            secret_name,
+            false,
+        );
+        self.live.push(
+            &grant.run,
+            &self.parent_tag(grant),
+            "interaction_requested",
+            json!(info),
+        );
+        match tokio::time::timeout(self.interaction_timeout, rx).await {
+            Ok(Ok(val)) => Some(val),
+            _ => {
+                self.broker.cancel(&info.id);
+                None
+            }
+        }
+    }
+
+    async fn handle_cred_fetch(&self, grant: &Grant, args: &Value) -> Value {
+        let _ = grant;
+        let Some(url) = args.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`url` is required");
+        };
+        let method = args.get("method").and_then(Value::as_str).unwrap_or("GET").to_string();
+        let body = args.get("body").cloned();
+        let url = url.to_string();
+        let project = self.project_root.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::cred_proxy::execute_proxied_request(&project, &url, &method, body.as_ref())
+        })
+        .await
+        {
+            Ok(Ok(res)) => mcp_ok(&crate::secrets::redact_text(&res.to_string())),
+            Ok(Err(err)) => mcp_err(&crate::secrets::redact_text(&format!("cred_fetch failed: {err:#}"))),
+            Err(err) => mcp_err(&format!("cred_fetch task failed: {err}")),
+        }
+    }
+
+    async fn handle_host_exec(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`command` is required");
+        };
+        let timeout_secs = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(120).clamp(5, 600);
+        let dry_run_command = args.get("dry_run_command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let reason = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+        let cwd = match resolve_host_cwd(&self.root.read().unwrap().clone(), args.get("cwd").and_then(Value::as_str)) {
+            Ok(p) => p,
+            Err(err) => return mcp_err(&err),
+        };
+        let risk = crate::computer_access::classify_terminal_command(command);
+        let sensitive_why = match &risk {
+            TerminalRisk::Blocked(why) => return mcp_err(&format!("host_exec blocked by safety policy: {why}")),
+            TerminalRisk::Sensitive(why) => Some(*why),
+            TerminalRisk::ReadOnly | TerminalRisk::Standard => None,
+        };
+
+        let dry_preview = if let Some(dry) = dry_run_command {
+            if matches!(crate::computer_access::classify_terminal_command(dry), TerminalRisk::Blocked(_) | TerminalRisk::Sensitive(_)) {
+                Some("[dry-run skipped: dry_run_command itself is sensitive/blocked]".to_string())
+            } else {
+                match run_plain_host_dry_run(dry, &cwd).await {
+                    Ok(preview) if !preview.is_empty() => Some(preview),
+                    Ok(_) => Some("(dry-run passed with empty output)".to_string()),
+                    Err(err) => Some(format!("dry-run warning: {err}")),
+                }
+            }
+        } else {
+            None
+        };
+
+        let reason_text = match (reason, sensitive_why, &dry_preview) {
+            (Some(r), _, Some(d)) => format!("{r}\nDry-run preview:\n{d}"),
+            (Some(r), Some(w), None) => format!("{r} ({w})"),
+            (Some(r), None, None) => r.to_string(),
+            (None, Some(w), Some(d)) => format!("Host execution ({w})\nDry-run preview:\n{d}"),
+            (None, Some(w), None) => format!("Host execution ({w})"),
+            (None, None, Some(d)) => format!("Host execution requested\nDry-run preview:\n{d}"),
+            (None, None, None) => "Run host command outside worker bwrap sandbox".to_string(),
+        };
+
+        let allowed = self
+            .live
+            .approvals
+            .ask_command(
+                &self.live,
+                &grant.run,
+                &self.parent_tag(grant),
+                "host_exec",
+                command,
+                &cwd.display().to_string(),
+                &reason_text,
+                sensitive_why.is_some(),
+            )
+            .await;
+        if !allowed {
+            return mcp_err("host_exec denied or timed out awaiting approval");
+        }
+
+        match execute_host_pty(self, grant, command, &cwd, Duration::from_secs(timeout_secs)).await {
+            Ok(mut out) => {
+                if let Some(preview) = dry_preview
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert("dry_run_preview".into(), json!(preview));
+                }
+                mcp_ok(&out.to_string())
+            }
+            Err(err) => mcp_err(&crate::secrets::redact_text(&format!("host_exec failed: {err:#}"))),
+        }
+    }
+
+    async fn handle_ship_preflight(&self, args: &Value) -> Value {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("inspect")
+            .trim()
+            .to_ascii_lowercase();
+        let root = self.project_root.clone();
+        match action.as_str() {
+            "inspect" => mcp_ok(&crate::ship::inspect_ship_targets(&root).to_string()),
+            "dry_run" => {
+                let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+                match crate::ship::run_ship_dry_run(&root, target).await {
+                    Ok(res) => mcp_ok(&res.to_string()),
+                    Err(err) => mcp_err(&format!("ship_preflight dry_run failed: {err:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown ship_preflight action `{other}` (use inspect | dry_run)")),
         }
     }
 
@@ -642,7 +832,7 @@ impl AgentTools {
                 },
             );
             DictionaryAccess {
-                name: "taskmaster".into(),
+                name: "dictionary".into(),
                 url: url.clone(),
                 bearer_token: tok,
             }
@@ -708,14 +898,33 @@ impl AgentTools {
         } else {
             String::new()
         };
+        let cid = harness.id();
+        let flow_tool = tm_harness::mcp_tool_name(cid, "dictionary", "flow_query");
+        let tabs_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_tabs");
+        let dom_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_dom");
+        let fill_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_fill");
+        let click_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_cdp_click");
+        let batch_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_batch");
+        let eval_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_eval");
+        let extract_tool = tm_harness::mcp_tool_name(cid, "dictionary", "browser_extract");
+        let screen_tool = tm_harness::mcp_tool_name(cid, "dictionary", "computer_screen");
+        let act_tool = tm_harness::mcp_tool_name(cid, "dictionary", "computer_act");
+        let ask_tool = tm_harness::mcp_tool_name(cid, "dictionary", "ask_user");
+        let secret_tool = tm_harness::mcp_tool_name(cid, "dictionary", "request_secret");
         let role_instructions = if wants_computer {
             if writable {
-                "Focus strictly on the assigned task below using workspace tools, `.flow` (`flow_query`), LSP/dev tools, Virtual Chrome CDP (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_cdp_click`, `browser_batch`, `browser_eval`, `browser_extract`), and desktop automation (`computer_screen`, `computer_act` with normalized 0–1000 coords). Call `ask_user` or `request_secret` if login, 2FA, CAPTCHA, or billing confirmation is needed, and never echo raw secrets in your report."
+                format!(
+                    "Focus strictly on the assigned task below using workspace tools, `.flow` (`{flow_tool}`), LSP/dev tools, Virtual Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `{batch_tool}`, `{eval_tool}`, `{extract_tool}`), and desktop automation (`{screen_tool}`, `{act_tool}` with normalized 0–1000 coords). Call `{ask_tool}` or `{secret_tool}` if login, 2FA, CAPTCHA, or billing confirmation is needed, and never echo raw secrets in your report."
+                )
             } else {
-                "Focus strictly on accomplishing this setup/verification task using Virtual Chrome CDP (`browser_tabs`, `browser_dom`, `browser_fill`, `browser_cdp_click`, `browser_batch`, `browser_eval`, `browser_extract`) for web dashboards/OAuth portals and desktop automation (`computer_screen`, `computer_act` with normalized 0–1000 coords) for local desktop apps. Call `ask_user` or `request_secret` whenever login, 2FA, CAPTCHA, or billing confirmation is needed. Return a concise, factual report of actions verified and non-secret outputs (never echo raw secrets)."
+                format!(
+                    "Focus strictly on accomplishing this setup/verification task using Virtual Chrome CDP (`{tabs_tool}`, `{dom_tool}`, `{fill_tool}`, `{click_tool}`, `{batch_tool}`, `{eval_tool}`, `{extract_tool}`) for web dashboards/OAuth portals and desktop automation (`{screen_tool}`, `{act_tool}` with normalized 0–1000 coords) for local desktop apps. Call `{ask_tool}` or `{secret_tool}` whenever login, 2FA, CAPTCHA, or billing confirmation is needed. Return a concise, factual report of actions verified and non-secret outputs (never echo raw secrets)."
+                )
             }
         } else {
-            "Focus strictly on the assigned task below using `.flow` (`flow_query`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names."
+            format!(
+                "Focus strictly on the assigned task below using `.flow` (`{flow_tool}`), LSP/dev tools, and workspace tools available to you. Return a concise, factual report with exact file paths and symbol names."
+            )
         };
         let brief = format!(
             "[Subagent {child_id} | role: {display_title} ({kind_label}) | depth: {}/{}]\n\
@@ -750,6 +959,10 @@ impl AgentTools {
             "mcp__dictionary__".into(),
             "mcp_dictionary_".into(),
             "dictionary_".into(),
+            "taskmaster__".into(),
+            "mcp__taskmaster__".into(),
+            "mcp_taskmaster_".into(),
+            "taskmaster_".into(),
         ];
         let mut wgate = WorktreeGate::new(&cwd, dict_prefixes).with_public_https_fetch();
         if !writable {
@@ -1338,14 +1551,397 @@ impl AgentTools {
             "worktree_handoff",
             json!({ "branch": branch, "worktree": wt_path }),
         );
+        mcp_ok(&json!({ "ok": true, "branch": branch, "worktree": wt_path }).to_string())
+    }
+
+    async fn handle_thread_launch(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(prompt) = args.get("prompt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`prompt` is required");
+        };
+        let id = args.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mode = args.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(m) = mode.as_deref()
+            && crate::RunMode::parse(m).is_none()
+        {
+            return mcp_err(&format!("invalid `mode` `{m}`: use `auto`, `agent`, or `code`"));
+        }
+        let workspace = args
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ws) = workspace.as_deref()
+            && !matches!(ws, "worktree" | "local")
+        {
+            return mcp_err(&format!("invalid `workspace` `{ws}`: use `worktree` or `local`"));
+        }
+        let harness = args.get("harness").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let model = args.get("model").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let base_ref = args.get("base_ref").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(true);
+
+        let launcher = self.run_launcher.read().unwrap().as_ref().cloned();
+        let Some(launcher) = launcher else {
+            return mcp_err("`thread_launch` requires an active Taskmaster daemon HTTP runtime (`tm-daemon serve`)");
+        };
+        let req = crate::RunLaunchRequest {
+            id,
+            prompt: prompt.to_string(),
+            mode: mode.clone(),
+            harness,
+            model,
+            workspace: workspace.clone(),
+            base_ref,
+            yes,
+        };
+        match launcher(req).await {
+            Ok(run_id) => {
+                let url = format!("/runs/{run_id}");
+                self.live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "thread_launched",
+                    json!({
+                        "launched_run": run_id,
+                        "url": url,
+                        "mode": mode,
+                        "workspace": workspace,
+                    }),
+                );
+                mcp_ok(
+                    &json!({
+                        "ok": true,
+                        "run": run_id,
+                        "url": url,
+                        "link": format!("[run:{run_id}]({url})"),
+                    })
+                    .to_string(),
+                )
+            }
+            Err(err) => mcp_err(&format!("failed to launch thread: {err:#}")),
+        }
+    }
+
+    fn handle_thread_organize(&self, grant: &Grant, args: &Value) -> Value {
+        let target_run = args
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&grant.run);
+        let Some(action) = args.get("action").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`action` is required (settle|unsettle|archive|unarchive|pin|unpin|snooze|unsnooze|mark_unread|mark_read)");
+        };
+        let records = crate::store::Records::new(self.live.store());
+        let mut flags = records.flags(target_run).ok().flatten().unwrap_or_default();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match action {
+            "settle" => {
+                flags.settled = true;
+                flags.settled_by = Some("agent".to_string());
+                flags.settled_reason = reason;
+                flags.settled_at = Some(crate::time::rfc3339_now());
+            }
+            "unsettle" => {
+                flags.settled = false;
+                flags.settled_by = None;
+                flags.settled_reason = None;
+                flags.settled_at = None;
+            }
+            "archive" => flags.archived = true,
+            "unarchive" => flags.archived = false,
+            "pin" => flags.pinned = true,
+            "unpin" => flags.pinned = false,
+            "snooze" => {
+                let hours = args.get("snooze_hours").and_then(Value::as_u64).unwrap_or(24).clamp(1, 24 * 365);
+                flags.snoozed_until = Some(crate::time::rfc3339_after(Duration::from_secs(hours * 3600)));
+                flags.unread = false;
+            }
+            "unsnooze" => flags.snoozed_until = None,
+            "mark_unread" => flags.unread = true,
+            "mark_read" => flags.unread = false,
+            other => {
+                return mcp_err(&format!(
+                    "unknown `thread_organize` action `{other}`: use settle|unsettle|archive|unarchive|pin|unpin|snooze|unsnooze|mark_unread|mark_read"
+                ));
+            }
+        }
+        if let Err(err) = records.save_flags(target_run, &flags) {
+            return mcp_err(&format!("failed to save flags for `{target_run}`: {err:#}"));
+        }
+        if let Some(inv) = self.flags_invalidator.read().unwrap().as_ref() {
+            inv(target_run);
+        }
+        self.live.notify_events(target_run);
+        self.live.push(
+            &grant.run,
+            &WebRole::agent_tag(grant),
+            "thread_organized",
+            json!({
+                "target_run": target_run,
+                "action": action,
+                "flags": flags,
+            }),
+        );
+        mcp_ok(&json!({ "ok": true, "run": target_run, "action": action, "flags": flags }).to_string())
+    }
+
+    async fn handle_environment_links(&self, args: &Value) -> Value {
+        let kind = args.get("kind").and_then(Value::as_str).map(str::trim).unwrap_or("all");
+        if !matches!(kind, "all" | "environment" | "runner") {
+            return mcp_err(&format!("invalid `kind` `{kind}`: use `all`, `environment`, or `runner`"));
+        }
+        let probe = args.get("probe").and_then(Value::as_bool).unwrap_or(false);
+        let root = &self.project_root;
+        let envs = if matches!(kind, "all" | "environment") {
+            crate::mesh::list_nodes(root, "environments.json")
+        } else {
+            Vec::new()
+        };
+        let runners = if matches!(kind, "all" | "runner") {
+            crate::mesh::list_nodes(root, "runners.json")
+        } else {
+            Vec::new()
+        };
+        let enrolled = if matches!(kind, "all" | "runner") {
+            crate::mesh::list_enrolled_runners(root)
+        } else {
+            Vec::new()
+        };
+        let mut health = Vec::new();
+        if probe {
+            for node in envs.iter().chain(runners.iter()).filter(|n| n.enabled) {
+                health.push(crate::mesh::probe_node(node).await);
+            }
+        }
         mcp_ok(
             &json!({
-                "ok": true,
-                "branch": branch,
-                "worktree": wt_path,
+                "environments": envs,
+                "runners": runners,
+                "enrolled_runners": enrolled,
+                "health": health,
             })
             .to_string(),
         )
+    }
+
+    async fn handle_environment_handoff(&self, grant: &Grant, args: &Value) -> Value {
+        let Some(env_id) = args
+            .get("environment_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`environment_id` is required");
+        };
+        let Some(prompt) = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return mcp_err("`prompt` is required");
+        };
+        let target_run = args
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&grant.run);
+        let kind = args.get("kind").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("handoff");
+        if !matches!(kind, "handoff" | "run" | "command") {
+            return mcp_err(&format!("invalid `kind` `{kind}`: use `handoff`, `run`, or `command`"));
+        }
+        let mode = args.get("mode").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("agent");
+        if crate::RunMode::parse(mode).is_none() {
+            return mcp_err(&format!("invalid `mode` `{mode}`: use `auto`, `agent`, or `code`"));
+        }
+        let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(true);
+
+        let root = &self.project_root;
+        let enrolled = crate::mesh::list_enrolled_runners(root);
+        if let Some(runner) = enrolled.into_iter().find(|r| r.id == env_id || r.name == env_id) {
+            if !runner.enabled {
+                return mcp_err(&format!("runner `{}` is currently disabled", runner.name));
+            }
+            let payload = json!({
+                "source_run": target_run,
+                "mode": mode,
+                "yes": yes,
+                "requested_by": WebRole::agent_tag(grant),
+            });
+            return match crate::mesh::enqueue_job(root, &runner.id, Some(target_run.to_string()), kind, prompt, payload) {
+                Ok(job) => {
+                    self.live.push(
+                        &grant.run,
+                        &WebRole::agent_tag(grant),
+                        "environment_handoff",
+                        json!({
+                            "transport": "runner_queue",
+                            "target_id": runner.id,
+                            "target_name": runner.name,
+                            "job_id": job.id,
+                        }),
+                    );
+                    mcp_ok(
+                        &json!({
+                            "ok": true,
+                            "transport": "runner_queue",
+                            "environment_id": runner.id,
+                            "environment_name": runner.name,
+                            "job": job,
+                        })
+                        .to_string(),
+                    )
+                }
+                Err(err) => mcp_err(&format!("failed to enqueue runner job: {err:#}")),
+            };
+        }
+
+        let nodes = crate::mesh::list_nodes(root, "environments.json")
+            .into_iter()
+            .chain(crate::mesh::list_nodes(root, "runners.json"));
+        let Some(node) = nodes.into_iter().find(|n| n.id == env_id || n.name == env_id) else {
+            return mcp_err(&format!(
+                "unknown environment or runner `{env_id}`; call `environment_links` first or link one in Settings"
+            ));
+        };
+        if !node.enabled {
+            return mcp_err(&format!("environment `{}` is currently disabled", node.name));
+        }
+        if !crate::mesh::is_allowed_node_url(&node.url) {
+            return mcp_err("environment URL violates transport policy (must use https://, Tailscale, or localhost)");
+        }
+        let post_url = format!("{}/api/runs", node.url.trim_end_matches('/'));
+        let node_id = node.id.clone();
+        let body_json = json!({
+            "prompt": prompt,
+            "mode": mode,
+            "yes": yes,
+        });
+        let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+            let vault = crate::mesh::default_vault();
+            let token = vault.get("taskmaster-node", &node_id).ok().flatten();
+            let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+            let mut req = agent.post(&post_url);
+            if let Some(tok) = token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                req = req.set("Authorization", &format!("Bearer {tok}"));
+            }
+            match req.send_json(body_json) {
+                Ok(resp) => Ok(resp.into_json::<Value>().unwrap_or_else(|_| json!({}))),
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    anyhow::bail!("HTTP {code}: {}", detail.trim());
+                }
+                Err(ureq::Error::Transport(err)) => anyhow::bail!("{err}"),
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(reply)) => {
+                let remote_run = reply.get("id").and_then(Value::as_str).map(str::to_string);
+                self.live.push(
+                    &grant.run,
+                    &WebRole::agent_tag(grant),
+                    "environment_handoff",
+                    json!({
+                        "transport": "remote_daemon",
+                        "target_id": node.id,
+                        "target_name": node.name,
+                        "remote_run": remote_run,
+                    }),
+                );
+                mcp_ok(
+                    &json!({
+                        "ok": true,
+                        "transport": "remote_daemon",
+                        "environment_id": node.id,
+                        "environment_name": node.name,
+                        "remote_run": remote_run,
+                    })
+                    .to_string(),
+                )
+            }
+            Ok(Err(err)) => mcp_err(&format!("remote environment handoff failed: {err:#}")),
+            Err(err) => mcp_err(&format!("remote environment handoff join error: {err}")),
+        }
+    }
+
+    fn handle_escalate_to_planner(&self, grant: &Grant, args: &Value) -> Value {
+        if WebRole::from_grant(grant) != WebRole::Worker || !*self.fast_path_escalation_enabled.read().unwrap() {
+            return mcp_err("`escalate_to_planner` is only available to workers on a direct fast-path run.");
+        }
+        let Some(reason) = args.get("reason").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`reason` is required for escalate_to_planner");
+        };
+        let Some(summary) = args.get("summary").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            return mcp_err("`summary` is required for escalate_to_planner");
+        };
+        let suggested_units: Vec<String> = args
+            .get("suggested_units")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(12).collect())
+            .unwrap_or_default();
+        let files_touched: Vec<String> = args
+            .get("files_touched")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(40).collect())
+            .unwrap_or_default();
+        let esc = FastPathEscalation {
+            page: grant.page.clone(),
+            reason: reason.to_string(),
+            summary: summary.to_string(),
+            suggested_units,
+            files_touched,
+        };
+        self.live.push(
+            &grant.run,
+            &self.parent_tag(grant),
+            "escalated_to_planner",
+            json!({
+                "page": esc.page,
+                "reason": esc.reason,
+                "suggested_units": esc.suggested_units,
+                "files_touched": esc.files_touched,
+            }),
+        );
+        *self.fast_path_escalation.lock().unwrap() = Some(esc);
+        mcp_ok(&json!({
+            "ok": true,
+            "escalated": true,
+            "message": "Escalation recorded. Stop editing and summarize what was already inspected or started so Master Planning can decompose the task."
+        }).to_string())
+    }
+
+    fn handle_run_import(&self, args: &Value) -> Value {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+        match action {
+            "list" => {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let sessions = crate::history_import::discover_external_sessions(limit);
+                mcp_ok(&json!({ "sessions": sessions }).to_string())
+            }
+            "import" => {
+                let source = args.get("source").and_then(Value::as_str).unwrap_or("");
+                let Some(session_id) = args.get("session_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return mcp_err("`session_id` is required for action='import'");
+                };
+                let root = self.root.read().unwrap().clone();
+                let records = crate::store::Records::new(Arc::new(crate::store::FileStore::new(&root)));
+                match crate::history_import::import_session_by_path(&root, &records, source, session_id, None) {
+                    Ok(run_id) => mcp_ok(&json!({ "ok": true, "run_id": run_id }).to_string()),
+                    Err(e) => mcp_err(&format!("run_import failed: {e:#}")),
+                }
+            }
+            other => mcp_err(&format!("unknown run_import action `{other}`")),
+        }
     }
 
     fn handle_mcp_servers_read(&self) -> Value {
@@ -1587,7 +2183,7 @@ impl Extension for AgentTools {
             }),
             json!({
                 "name": "request_secret",
-                "description": "Request a private secret (API key, token, or sudo/CLI password) via a secure popup card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs. For `sudo` commands: check `sudo -n <cmd>` first; if it needs a password, request `SUDO_PASSWORD` with `delivery='file'` and run `sudo -S -p '' <cmd> < \"<file>\"`.",
+                "description": "Request a private secret (API key, token, or sudo/CLI password) via a secure popup card. Stored in the OS keychain ('vault', default) or a 0600 file ('file') and never echoed in logs. For host commands/sudo/publish outside bwrap, prefer `host_exec` which also handles interactive password/OTP prompts automatically.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["name", "label", "reason"],
@@ -1595,7 +2191,46 @@ impl Extension for AgentTools {
                         "name": { "type": "string", "description": "Secret key name, e.g. STRIPE_API_KEY or SUDO_PASSWORD" },
                         "label": { "type": "string" },
                         "reason": { "type": "string" },
-                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path (use 'file' for `sudo -S -p ''` stdin)" }
+                        "delivery": { "type": "string", "enum": ["vault", "file"], "description": "Store in keychain ('vault') or write a 0600 file ('file') returning only its path" }
+                    }
+                }
+            }),
+            json!({
+                "name": "cred_fetch",
+                "description": "Call an external API host using vaulted credentials injected host-side (configured via Settings/Cred Proxy) without exposing tokens to prompts or sandboxed code.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "url": { "type": "string" },
+                        "method": { "type": "string", "description": "HTTP method (GET, POST, PUT, PATCH, DELETE; default GET)" },
+                        "body": { "type": "object", "description": "Optional JSON request body object" }
+                    }
+                }
+            }),
+            json!({
+                "name": "host_exec",
+                "description": "Run an audited command on the host PTY outside bwrap (sudo/apt/npm publish/cargo publish/gh/docker/deploy). Supports optional safe dry_run_command preview, enforces approval policy, and opens live UI cards for password/OTP/[y/N] prompts.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["command"],
+                    "properties": {
+                        "command": { "type": "string" },
+                        "cwd": { "type": "string", "description": "Optional working directory (default active workspace)" },
+                        "dry_run_command": { "type": "string", "description": "Optional non-mutating preview command shown in the approval card" },
+                        "reason": { "type": "string" },
+                        "timeout_secs": { "type": "integer", "description": "Timeout in seconds (5-600, default 120)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "ship_preflight",
+                "description": "Inspect publishable targets (npm/cargo/pypi/docker + git cleanliness) or run non-mutating dry-run preflights before asking user confirmation to publish.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["inspect", "dry_run"] },
+                        "target": { "type": "string", "description": "Target id (e.g. npm, cargo, pypi)" }
                     }
                 }
             }),
@@ -1638,6 +2273,24 @@ impl Extension for AgentTools {
                     }
                 }
             }),
+        ];
+        if matches!(role, WebRole::Worker) && *self.fast_path_escalation_enabled.read().unwrap() {
+            tools.push(json!({
+                "name": "escalate_to_planner",
+                "description": "Escalate a fast-path single-unit task back to Master Planning when you discover multiple independent subsystems, shared contracts, or broad changes needing parallel planning. Pass partial-work findings and stop.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["reason", "summary"],
+                    "properties": {
+                        "reason": { "type": "string", "description": "Why multiple planned units are needed" },
+                        "summary": { "type": "string", "description": "Handover summary of findings, architecture discovered, and partial work already completed" },
+                        "suggested_units": { "type": "array", "items": { "type": "string" } },
+                        "files_touched": { "type": "array", "items": { "type": "string" } }
+                    }
+                }
+            }));
+        }
+        tools.extend([
             json!({
                 "name": "thread_read",
                 "description": "Read recent live events and follow-up notes for this run or another run id.",
@@ -1675,7 +2328,7 @@ impl Extension for AgentTools {
                         "run": { "type": "string", "description": "Run id (defaults to current run)" },
                         "note_id": { "type": "string", "description": "Queued note id" },
                         "text": { "type": "string", "description": "Replacement text for action='edit'" },
-                        "before_id": { "type": "string", "description": "Target note id to insert before for action='reorder' (omit to move to end)" }
+                        "before_id": { "type": "string", "description": "Target note id to insert before for action='reorder' (omit or empty moves to end)" }
                     }
                 }
             }),
@@ -1709,9 +2362,85 @@ impl Extension for AgentTools {
                 }
             }),
             json!({
+                "name": "thread_launch",
+                "description": "Create and launch a new top-level Taskmaster run (separate thread/task with its own workspace/worktree and agent). Use delegate_task for subagents.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["prompt"],
+                    "properties": {
+                        "prompt": { "type": "string", "description": "Initial prompt or task description for the new top-level run" },
+                        "id": { "type": "string", "description": "Optional custom run id (letters, digits, '_', '-')" },
+                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "Run mode: 'auto' (default), 'agent' (single agent), or 'code' (orchestrated swarm)" },
+                        "harness": { "type": "string", "description": "Optional provider harness id" },
+                        "model": { "type": "string", "description": "Optional model id for the new run" },
+                        "workspace": { "type": "string", "enum": ["worktree", "local"], "description": "Workspace mode: 'worktree' (default) or 'local'" },
+                        "base_ref": { "type": "string", "description": "Optional base branch or commit SHA when starting a worktree" },
+                        "yes": { "type": "boolean", "description": "Auto-approve and start building immediately (default true)" }
+                    }
+                }
+            }),
+            json!({
+                "name": "thread_organize",
+                "description": "Organize a run thread: settle, unsettle, archive, unarchive, pin, unpin, snooze, unsnooze, or mark unread/read.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "run": { "type": "string", "description": "Target run id (defaults to current run)" },
+                        "action": {
+                            "type": "string",
+                            "enum": ["settle", "unsettle", "archive", "unarchive", "pin", "unpin", "snooze", "unsnooze", "mark_unread", "mark_read"],
+                            "description": "Thread organization action"
+                        },
+                        "snooze_hours": { "type": "integer", "description": "Hours to snooze when action='snooze' (default 24, clamped 1..=8760)" },
+                        "reason": { "type": "string", "description": "Optional note stored when settling a run" }
+                    }
+                }
+            }),
+            json!({
+                "name": "environment_links",
+                "description": "List linked remote environments and enrolled remote runners (safe metadata only, never exposes secrets), optionally probing health.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "probe": { "type": "boolean", "description": "Probe configured HTTP nodes for reachability and version (default false)" },
+                        "kind": { "type": "string", "enum": ["all", "environment", "runner"], "description": "Filter link kind (default 'all')" }
+                    }
+                }
+            }),
+            json!({
+                "name": "environment_handoff",
+                "description": "Hand off or queue continuation work onto a linked remote environment daemon or enrolled remote runner.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["environment_id", "prompt"],
+                    "properties": {
+                        "environment_id": { "type": "string", "description": "Target environment id, runner id, or exact name from environment_links" },
+                        "prompt": { "type": "string", "description": "Continuation instruction or task brief to execute remotely" },
+                        "run": { "type": "string", "description": "Source run id (defaults to current run)" },
+                        "kind": { "type": "string", "enum": ["handoff", "run", "command"], "description": "Job kind when queueing on an enrolled runner (default 'handoff')" },
+                        "mode": { "type": "string", "enum": ["auto", "agent", "code"], "description": "Run mode on a remote daemon (default 'agent')" },
+                        "yes": { "type": "boolean", "description": "Auto-approve on remote daemon (default true)" }
+                    }
+                }
+            }),
+            json!({
                 "name": "mcp_servers_read",
                 "description": "List configured project MCP servers (secret keys appear only as names, never values).",
                 "inputSchema": { "type": "object", "properties": {} }
+            }),
+            json!({
+                "name": "run_import",
+                "description": "List or import external Claude Code / Codex CLI session history into searchable Taskmaster runs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "import"] },
+                        "source": { "type": "string", "enum": ["claude", "codex"] },
+                        "session_id": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
             }),
             json!({
                 "name": "mcp_server_update",
@@ -1735,7 +2464,7 @@ impl Extension for AgentTools {
                     }
                 }
             }),
-        ];
+        ]);
         if Self::current_depth(grant) < self.max_depth {
             let single_task_schema = json!({
                 "type": "object",
@@ -1788,6 +2517,9 @@ impl Extension for AgentTools {
         match tm_dictionary::strip_dict_prefix(name) {
             "ask_user" => Some(self.handle_ask_user(grant, args).await),
             "request_secret" => Some(self.handle_request_secret(grant, args).await),
+            "cred_fetch" => Some(self.handle_cred_fetch(grant, args).await),
+            "host_exec" => Some(self.handle_host_exec(grant, args).await),
+            "ship_preflight" => Some(self.handle_ship_preflight(args).await),
             "html_preview" => Some(self.handle_html_preview(grant, args).await),
             "render_ui_preview" => Some(self.handle_render_ui_preview(grant, args)),
             "delegate_task" => Some(self.handle_delegate_task(grant, args).await),
@@ -1798,11 +2530,311 @@ impl Extension for AgentTools {
             "queue_control" => Some(self.handle_queue_control(grant, args)),
             "thread_transfer" => Some(self.handle_thread_transfer(grant, args)),
             "worktree_handoff" => Some(self.handle_worktree_handoff(grant, args)),
+            "thread_launch" => Some(self.handle_thread_launch(grant, args).await),
+            "thread_organize" => Some(self.handle_thread_organize(grant, args)),
+            "environment_links" => Some(self.handle_environment_links(args).await),
+            "environment_handoff" => Some(self.handle_environment_handoff(grant, args).await),
             "mcp_servers_read" => Some(self.handle_mcp_servers_read()),
             "mcp_server_update" => Some(self.handle_mcp_server_update(args)),
+            "run_import" => Some(self.handle_run_import(args)),
+            "escalate_to_planner" => Some(self.handle_escalate_to_planner(grant, args)),
             _ => None,
         }
     }
+}
+
+fn resolve_host_cwd(default_root: &Path, raw_cwd: Option<&str>) -> Result<PathBuf, String> {
+    let dir = match raw_cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() { p } else { default_root.join(p) }
+        }
+        None => default_root.to_path_buf(),
+    };
+    let canonical = dir.canonicalize().map_err(|e| format!("invalid cwd `{}`: {e}", dir.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("cwd is not a directory: {}", canonical.display()));
+    }
+    if crate::computer_platform::is_sensitive_path(&canonical) {
+        return Err(format!("cwd points to a sensitive path: {}", canonical.display()));
+    }
+    Ok(canonical)
+}
+
+async fn run_plain_host_dry_run(command: &str, cwd: &Path) -> Result<String, String> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "dry-run timed out after 15s".to_string())?
+        .map_err(|e| format!("failed spawning dry-run: {e}"))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    let scrubbed = crate::secrets::redact_text(&text);
+    Ok(scrubbed.chars().take(1_200).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PtyPromptKind {
+    Secret { key: &'static str, label: &'static str },
+    Confirm { options: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PtyPrompt {
+    pub kind: PtyPromptKind,
+    pub prompt: String,
+    pub fingerprint: String,
+}
+
+pub(crate) fn detect_pty_prompt(screen_text: &str) -> Option<PtyPrompt> {
+    let tail_lines: Vec<&str> = screen_text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let last = tail_lines.last()?.trim();
+    if last.is_empty() {
+        return None;
+    }
+    let window = tail_lines.join("\n");
+    let low = window.to_ascii_lowercase();
+    let last_low = last.to_ascii_lowercase();
+
+    if low.contains("one-time password")
+        || low.contains("enter otp")
+        || low.contains("2fa code")
+        || low.contains("verification code")
+        || low.contains("authenticator code")
+        || last_low.ends_with("otp:")
+    {
+        return Some(PtyPrompt {
+            kind: PtyPromptKind::Secret {
+                key: "HOST_OTP_CODE",
+                label: "Enter 2FA / One-Time Password (OTP)",
+            },
+            prompt: window.clone(),
+            fingerprint: format!("otp:{last}"),
+        });
+    }
+
+    if low.contains("[sudo] password")
+        || low.contains("enter sudo password")
+        || low.contains("enter passphrase")
+        || low.contains("passphrase for")
+        || last_low.ends_with("password:")
+        || last_low.ends_with("password for:")
+        || last_low.contains("password:") && last_low.len() < 80
+    {
+        let key = if low.contains("sudo") { "SUDO_PASSWORD" } else { "HOST_AUTH_SECRET" };
+        let label = if low.contains("sudo") { "Sudo password required" } else { "Password / passphrase required" };
+        return Some(PtyPrompt {
+            kind: PtyPromptKind::Secret { key, label },
+            prompt: window.clone(),
+            fingerprint: format!("secret:{last}"),
+        });
+    }
+
+    if last_low.contains("(y/n)")
+        || last_low.contains("[y/n]")
+        || last_low.contains("(yes/no)")
+        || last_low.contains("press enter to continue")
+        || last_low.contains("press <enter>")
+    {
+        let options = if last_low.contains("press") {
+            vec!["".into(), "Cancel".into()]
+        } else {
+            vec!["y".into(), "n".into()]
+        };
+        return Some(PtyPrompt {
+            kind: PtyPromptKind::Confirm { options },
+            prompt: window.clone(),
+            fingerprint: format!("confirm:{last}"),
+        });
+    }
+
+    None
+}
+
+fn scrub_inline_secrets(mut text: String, secrets: &[String]) -> String {
+    for sec in secrets {
+        let trimmed = sec.trim();
+        if !trimmed.is_empty() {
+            text = text.replace(trimmed, "•••");
+        }
+    }
+    crate::secrets::redact_text(&text)
+}
+
+pub(crate) async fn execute_host_pty(
+    tools: &AgentTools,
+    grant: &Grant,
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> anyhow::Result<Value> {
+    if !tm_harness::pty::AVAILABLE {
+        anyhow::bail!("{}", tm_harness::pty::UNAVAILABLE);
+    }
+    let started = Instant::now();
+    let (program, args_owned): (&str, Vec<&str>) = if cfg!(windows) {
+        ("powershell", vec!["-NoProfile", "-Command", command])
+    } else {
+        ("sh", vec!["-c", command])
+    };
+    let mut pty = tm_harness::pty::spawn(
+        Path::new(program),
+        &args_owned,
+        cwd,
+        [("TERM", "xterm-256color"), ("NO_COLOR", "1")],
+        36,
+        120,
+    )?;
+
+    let mut screen = tm_harness::screen::Screen::new(36, 120);
+    let mut raw_buf: Vec<u8> = Vec::new();
+    let mut handled_prompts: usize = 0;
+    let mut last_fingerprint = String::new();
+    let mut inline_secrets: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+    let mut child_done = false;
+    let mut idle_pending = false;
+    let idle_sleep = tokio::time::sleep(Duration::from_millis(220));
+    tokio::pin!(idle_sleep);
+
+    loop {
+        if child_done {
+            while let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(30), pty.output.recv()).await {
+                if raw_buf.len() < 128 * 1024 {
+                    raw_buf.extend_from_slice(&chunk);
+                }
+                screen.feed(&chunk);
+            }
+            break;
+        }
+        tokio::select! {
+            res = pty.child.wait() => {
+                exit_code = res.ok().and_then(|s| s.code());
+                child_done = true;
+            }
+            maybe = pty.output.recv() => {
+                match maybe {
+                    Some(chunk) => {
+                        if raw_buf.len() < 128 * 1024 {
+                            raw_buf.extend_from_slice(&chunk);
+                        }
+                        screen.feed(&chunk);
+                        idle_pending = true;
+                        idle_sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(220));
+                    }
+                    None => {
+                        if let Ok(st) = tokio::time::timeout(Duration::from_secs(2), pty.child.wait()).await {
+                            exit_code = st.ok().and_then(|s| s.code());
+                        }
+                        child_done = true;
+                    }
+                }
+            }
+            () = &mut idle_sleep, if idle_pending && handled_prompts < 4 => {
+                idle_pending = false;
+                let scrubbed_screen = scrub_inline_secrets(screen.text(), &inline_secrets);
+                if let Some(prompt) = detect_pty_prompt(&scrubbed_screen)
+                    && prompt.fingerprint != last_fingerprint
+                {
+                    last_fingerprint = prompt.fingerprint.clone();
+                    handled_prompts += 1;
+                    let answer = match prompt.kind {
+                        PtyPromptKind::Secret { key, label } => {
+                            tools
+                                .prompt_inline_interaction(
+                                    grant,
+                                    "secret",
+                                    format!("{label}\n\n{}", prompt.prompt),
+                                    Vec::new(),
+                                    Some(key.to_string()),
+                                )
+                                .await
+                        }
+                        PtyPromptKind::Confirm { options } => {
+                            tools
+                                .prompt_inline_interaction(
+                                    grant,
+                                    "question",
+                                    prompt.prompt,
+                                    options,
+                                    None,
+                                )
+                                .await
+                        }
+                    };
+                    if let Some(val) = answer {
+                        if val != "Cancel" && !val.is_empty() {
+                            inline_secrets.push(val.clone());
+                        }
+                        if val == "Cancel" {
+                            let _ = pty.writer.write(b"\x03");
+                        } else {
+                            let line = format!("{val}\r");
+                            let _ = pty.writer.write(line.as_bytes());
+                        }
+                    } else {
+                        let _ = pty.writer.write(b"\x03");
+                    }
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
+                let _ = pty.writer.write(b"\x03");
+                break;
+            }
+        }
+    }
+
+    drop(pty.guard);
+    let rendered = screen.text();
+    let combined = if rendered.trim().is_empty() {
+        String::from_utf8_lossy(&raw_buf).into_owned()
+    } else {
+        rendered
+    };
+    let clean = scrub_inline_secrets(combined, &inline_secrets);
+    let clipped: String = clean.chars().rev().take(12_000).collect::<Vec<_>>().into_iter().rev().collect();
+    let ok = !timed_out && exit_code == Some(0);
+    Ok(json!({
+        "ok": ok,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "cwd": cwd.display().to_string(),
+        "command": command,
+        "prompts_answered": handled_prompts,
+        "output": clipped,
+    }))
 }
 
 fn format_subagent_title(raw: &str) -> String {
@@ -2009,6 +3041,13 @@ mod tests {
                 events: mpsc::Sender<HarnessEvent>,
             ) -> anyhow::Result<tm_harness::RunSummary> {
                 *self.seen_framed.lock().unwrap() = Some(task.framed_brief());
+                if let Some(d) = task.dictionary.as_ref() {
+                    assert_eq!(
+                        d.name.as_str(),
+                        "dictionary",
+                        "delegated child must mount Taskmaster MCP under `dictionary` so prefixes match WorktreeGate"
+                    );
+                }
                 let decision = gate
                     .decide_async(&tm_harness::PermissionRequest {
                         tool: "mcp_dictionary_browser_cdp_click".into(),
@@ -2112,6 +3151,279 @@ mod tests {
             .unwrap();
         assert_ne!(cancelled["isError"], true);
         assert_eq!(live.notes("r-q").len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_strict_gemini_schema_node(schema: &Value, path: &str) {
+        let Some(obj) = schema.as_object() else {
+            return;
+        };
+        if let Some(ty) = obj.get("type") {
+            assert!(
+                ty.is_string(),
+                "{path}: Gemini strict schema requires string `type`, got {ty}"
+            );
+            if ty.as_str() == Some("array") {
+                let items = obj.get("items").unwrap_or_else(|| panic!("{path}: array schema must define `items`"));
+                assert_strict_gemini_schema_node(items, &format!("{path}[]"));
+            }
+        }
+        if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                let prop_ty = v.get("type").unwrap_or_else(|| panic!("{path}.properties.{k}: missing `type`"));
+                assert!(
+                    prop_ty.is_string(),
+                    "{path}.properties.{k}: expected string `type`, got {prop_ty}"
+                );
+                assert_strict_gemini_schema_node(v, &format!("{path}.{k}"));
+            }
+        }
+    }
+
+    #[test]
+    fn agent_tools_schemas_pass_strict_gemini_validation() {
+        let dir = std::env::temp_dir().join(format!("tm-agent-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live, harness, None);
+        let grant = Grant { run: "r-schema".into(), page: "master".into(), unit: String::new() };
+        let list = tools.tools(&grant);
+        for name in ["thread_launch", "thread_organize", "environment_links", "environment_handoff"] {
+            assert!(
+                list.iter().any(|t| t["name"].as_str() == Some(name)),
+                "missing expected tool schema `{name}`"
+            );
+        }
+        for tool in list {
+            let tname = tool["name"].as_str().unwrap_or("<unnamed>");
+            assert_strict_gemini_schema_node(&tool["inputSchema"], tname);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_launch_validates_and_invokes_launcher() {
+        let dir = std::env::temp_dir().join(format!("tm-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let grant = Grant { run: "r-main".into(), page: "master".into(), unit: String::new() };
+
+        // Without daemon launcher, reports clear error.
+        let no_daemon = tools
+            .call(&grant, "thread_launch", &json!({ "prompt": "Build auth" }))
+            .await
+            .unwrap();
+        assert_eq!(no_daemon["isError"], true);
+
+        // With launcher attached, forwards fields and emits live event.
+        let captured = Arc::new(Mutex::new(None));
+        let cap_ref = Arc::clone(&captured);
+        tools.attach_run_launcher(Arc::new(move |req| {
+            let cap = Arc::clone(&cap_ref);
+            Box::pin(async move {
+                *cap.lock().unwrap() = Some(req);
+                Ok("run-child-99".to_string())
+            })
+        }));
+
+        let res = tools
+            .call(
+                &grant,
+                "thread_launch",
+                &json!({
+                    "prompt": "Audit API rate limiter",
+                    "mode": "agent",
+                    "harness": "codex",
+                    "model": "gpt-5.2-codex",
+                    "workspace": "worktree",
+                    "base_ref": "main",
+                    "yes": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(res["isError"], true, "{res}");
+        let payload: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["run"], "run-child-99");
+        assert_eq!(payload["url"], "/runs/run-child-99");
+        let sent = captured.lock().unwrap().take().unwrap();
+        assert_eq!(sent.prompt, "Audit API rate limiter");
+        assert_eq!(sent.mode.as_deref(), Some("agent"));
+        assert_eq!(sent.harness.as_deref(), Some("codex"));
+        assert_eq!(sent.workspace.as_deref(), Some("worktree"));
+
+        let (_, entries) = live.read("r-main", 0);
+        assert!(entries.iter().any(|e| e["kind"] == "thread_launched" && e["launched_run"] == "run-child-99"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn thread_organize_persists_flags_and_snooze_hours() {
+        let dir = std::env::temp_dir().join(format!("tm-org-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.clone()));
+        let records = crate::store::Records::new(Arc::clone(&store));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live, harness, None);
+        let inv_count = Arc::new(AtomicU64::new(0));
+        let inv_ref = Arc::clone(&inv_count);
+        tools.attach_flags_invalidator(Arc::new(move |_| {
+            inv_ref.fetch_add(1, Ordering::Relaxed);
+        }));
+        let grant = Grant { run: "r-org".into(), page: "master".into(), unit: String::new() };
+
+        for (args, check) in [
+            (json!({ "action": "pin" }), "pin"),
+            (json!({ "action": "snooze", "snooze_hours": 12 }), "snooze"),
+            (json!({ "action": "settle", "reason": "Merged cleanly" }), "settle"),
+        ] {
+            let res = tools.call(&grant, "thread_organize", &args).await.unwrap();
+            assert_ne!(res["isError"], true, "{check}: {res}");
+        }
+        let flags = records.flags("r-org").unwrap().unwrap();
+        assert!(flags.pinned);
+        assert!(flags.settled);
+        assert_eq!(flags.settled_reason.as_deref(), Some("Merged cleanly"));
+        assert!(flags.snoozed_until.is_some());
+        assert_eq!(inv_count.load(Ordering::Relaxed), 3);
+
+        let _ = tools.call(&grant, "thread_organize", &json!({ "action": "unsnooze" })).await.unwrap();
+        let _ = tools.call(&grant, "thread_organize", &json!({ "action": "mark_unread" })).await.unwrap();
+        let _ = tools.call(&grant, "thread_organize", &json!({ "action": "archive" })).await.unwrap();
+        let flags = records.flags("r-org").unwrap().unwrap();
+        assert!(flags.snoozed_until.is_none());
+        assert!(flags.unread);
+        assert!(flags.archived);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn environment_links_and_handoff_queue_and_redact_secrets() {
+        let dir = std::env::temp_dir().join(format!("tm-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let grant = Grant { run: "r-env".into(), page: "master".into(), unit: String::new() };
+
+        // Register an enrolled runner and enqueue a continuation handoff without exposing tokens.
+        let enroll = crate::mesh::create_enrollment(&dir, "buildbox", vec!["linux".into()], Some(2), None).unwrap();
+        let (runner, runner_token) = crate::mesh::register_runner(
+            &dir,
+            crate::mesh::RegisterRunnerRequest {
+                enrollment_token: enroll.token,
+                name: "buildbox".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                cpus: 8,
+                harnesses: vec!["claude".into()],
+                labels: vec!["linux".into()],
+                max_parallel: Some(2),
+                public_url: None,
+            },
+        )
+        .unwrap();
+
+        let links_res = tools.call(&grant, "environment_links", &json!({ "probe": false })).await.unwrap();
+        assert_ne!(links_res["isError"], true, "{links_res}");
+        let links_txt = links_res["content"][0]["text"].as_str().unwrap();
+        assert!(!links_txt.contains(&runner_token), "runner secret token must never leak");
+        let links_json: Value = serde_json::from_str(links_txt).unwrap();
+        assert_eq!(links_json["enrolled_runners"][0]["id"], runner.id);
+
+        let handoff_res = tools
+            .call(
+                &grant,
+                "environment_handoff",
+                &json!({
+                    "environment_id": runner.id,
+                    "prompt": "Continue GPU benchmark suite"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(handoff_res["isError"], true, "{handoff_res}");
+        let h_json: Value = serde_json::from_str(handoff_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(h_json["transport"], "runner_queue");
+        assert_eq!(h_json["job"]["prompt"], "Continue GPU benchmark suite");
+
+        let jobs = crate::mesh::list_jobs(&dir, Some(&runner.id));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].kind, "handoff");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_pty_prompt_recognizes_passwords_otp_and_confirmations() {
+        let sudo = detect_pty_prompt("[sudo] password for alice:").expect("sudo prompt");
+        assert!(matches!(sudo.kind, PtyPromptKind::Secret { key: "SUDO_PASSWORD", .. }));
+
+        let otp = detect_pty_prompt("Publishing pkg@1.0.0\nEnter OTP:").expect("otp prompt");
+        assert!(matches!(otp.kind, PtyPromptKind::Secret { key: "HOST_OTP_CODE", .. }));
+
+        let confirm = detect_pty_prompt("Proceed with release? [y/N]").expect("confirm prompt");
+        assert!(matches!(confirm.kind, PtyPromptKind::Confirm { .. }));
+
+        assert!(detect_pty_prompt("Compiled tm-daemon v2.1.0\nFinished release target").is_none());
+    }
+
+    #[tokio::test]
+    async fn host_exec_rejects_blocked_and_handles_interactive_pty_prompt() {
+        let dir = std::env::temp_dir().join(format!("tm-host-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store: Arc<dyn crate::store::Store> = Arc::new(crate::store::FileStore::new(dir.join("runs")));
+        let live = Arc::new(Live::new(store));
+        let harness = tm_harness::harness("claude").unwrap();
+        let tools = AgentTools::new(dir.clone(), live.clone(), harness, None);
+        let run_id = format!("r-host-exec-{}", std::process::id());
+        let grant = Grant { run: run_id.clone(), page: "master".into(), unit: String::new() };
+
+        // 1. Blocked catastrophic command is rejected before approval or spawning.
+        let blocked = tools.call(&grant, "host_exec", &json!({ "command": "rm -rf /" })).await.unwrap();
+        assert_eq!(blocked["isError"], true);
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("blocked"));
+
+        // 2. Interactive OTP prompt on host PTY pauses for InteractionBroker, feeds stdin, and scrubs OTP.
+        if tm_harness::pty::AVAILABLE {
+            live.approvals.set_run_mode(&run_id, Some(PermissionMode::FullAccess));
+            let run_for_responder = run_id.clone();
+            let responder = tokio::spawn(async move {
+                for _ in 0..80 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let pending = InteractionBroker::global().pending(Some(&run_for_responder));
+                    if let Some(item) = pending.into_iter().next() {
+                        let _ = InteractionBroker::global().respond(&item.id, "492817".into());
+                        return;
+                    }
+                }
+            });
+            let cmd = "printf 'Enter OTP: '; IFS= read -r otp; printf 'otp_len=%s ok\\n' \"${#otp}\"";
+            let res = tools.call(&grant, "host_exec", &json!({ "command": cmd, "timeout_secs": 15 })).await.unwrap();
+            let _ = responder.await;
+            assert_ne!(res["isError"], true, "{res}");
+            let payload: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["ok"], true, "{payload}");
+            assert_eq!(payload["prompts_answered"], 1, "{payload}");
+            let out = payload["output"].as_str().unwrap();
+            assert!(out.contains("otp_len=6 ok"), "{out}");
+            assert!(!out.contains("492817"), "OTP secret must be scrubbed from output: {out}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -33,6 +33,27 @@ const SEEN_FLUSH: Duration = Duration::from_secs(5 * 60);
 /// The kinds of device a person can pair. Anything else is kept as `browser`.
 pub const DEVICE_KINDS: [&str; 5] = ["browser", "phone", "desktop", "machine", "agent"];
 
+/// Permission scopes assignable per paired client or outside agent token.
+pub const ALL_SCOPES: [&str; 4] = ["read", "runs:write", "approve", "admin"];
+
+pub fn default_scopes() -> Vec<String> {
+    ALL_SCOPES.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub fn sanitize_scopes(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in raw {
+        let norm = s.trim().to_ascii_lowercase();
+        if ALL_SCOPES.contains(&norm.as_str()) && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    if out.is_empty() {
+        out.push("read".into());
+    }
+    out
+}
+
 fn kind_of(kind: &str) -> String {
     let kind = kind.trim().to_ascii_lowercase();
     if DEVICE_KINDS.contains(&kind.as_str()) { kind } else { "browser".into() }
@@ -66,6 +87,8 @@ pub struct DeviceRecord {
     pub created: String,
     #[serde(default)]
     pub last_seen: Option<String>,
+    #[serde(default = "default_scopes")]
+    pub scopes: Vec<String>,
 }
 
 impl DeviceRecord {
@@ -75,7 +98,14 @@ impl DeviceRecord {
     }
 
     pub fn view(&self) -> DeviceView {
-        DeviceView { id: self.id(), label: self.label.clone(), kind: self.kind.clone(), created: self.created.clone(), last_seen: self.last_seen.clone() }
+        DeviceView {
+            id: self.id(),
+            label: self.label.clone(),
+            kind: self.kind.clone(),
+            created: self.created.clone(),
+            last_seen: self.last_seen.clone(),
+            scopes: if self.scopes.is_empty() { default_scopes() } else { self.scopes.clone() },
+        }
     }
 }
 
@@ -87,6 +117,7 @@ pub struct DeviceView {
     pub kind: String,
     pub created: String,
     pub last_seen: Option<String>,
+    pub scopes: Vec<String>,
 }
 
 /// A one-time pairing code with the name and kind the device will get.
@@ -107,12 +138,24 @@ pub struct Principal {
     pub id: String,
     /// The paired device's kind, or `account`. An `agent` token may use only `/mcp`.
     pub kind: String,
+    /// Fine-grained permission scopes granted to this client (`read`, `runs:write`, `approve`, `admin`).
+    pub scopes: Vec<String>,
 }
 
 impl Principal {
+    /// Construct a full-access principal with standard scopes.
+    pub fn full(id: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self { id: id.into(), kind: kind.into(), scopes: default_scopes() }
+    }
+
     /// An outside agent's token: it reaches the MCP server and nothing else.
     pub fn is_agent(&self) -> bool {
         self.kind == "agent"
+    }
+
+    /// Whether this principal is allowed to perform `scope` (`admin` implies every scope).
+    pub fn allows(&self, scope: &str) -> bool {
+        self.scopes.is_empty() || self.scopes.iter().any(|s| s == "admin" || s == scope)
     }
 }
 
@@ -159,6 +202,10 @@ pub trait Auth: Send + Sync {
     }
 
     fn rename(&self, _id: &str, _label: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    fn set_scopes(&self, _id: &str, _scopes: &[String]) -> anyhow::Result<bool> {
         Ok(false)
     }
 }
@@ -237,7 +284,7 @@ impl Auth for AccountAuth {
         if !claims.allowed_by(&self.allow) {
             return None;
         }
-        Some(Principal { id: claims.sub, kind: "account".into() })
+        Some(Principal::full(claims.sub, "account"))
     }
 
     /// The credential is the token the service handed over. A good one is the bearer
@@ -333,6 +380,15 @@ impl Auth for AnyAuth {
         Ok(false)
     }
 
+    fn set_scopes(&self, id: &str, scopes: &[String]) -> anyhow::Result<bool> {
+        for auth in &self.0 {
+            if auth.set_scopes(id, scopes)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn describe(&self) -> Value {
         let mut methods = Vec::new();
         let mut sign_in = Value::Null;
@@ -386,6 +442,7 @@ impl PairingAuth {
             kind,
             created: crate::time::rfc3339_now(),
             last_seen: Some(crate::time::rfc3339_now()),
+            scopes: default_scopes(),
         };
         let mut devices = self.devices.lock().unwrap();
         devices.push(record);
@@ -401,6 +458,7 @@ impl Auth for PairingAuth {
         let device = devices.iter_mut().find(|device| device.hash == hash)?;
         let id = device.id();
         let kind = device.kind.clone();
+        let scopes = if device.scopes.is_empty() { default_scopes() } else { device.scopes.clone() };
         device.last_seen = Some(crate::time::rfc3339_now());
         // Last-seen is a hint: it is written now and then, not on every request.
         let mut flushed = self.flushed.lock().unwrap();
@@ -408,7 +466,7 @@ impl Auth for PairingAuth {
             *flushed = Instant::now();
             let _ = self.records.save_devices(&devices);
         }
-        Some(Principal { id, kind })
+        Some(Principal { id, kind, scopes })
     }
 
     fn enroll(&self, credential: &str) -> anyhow::Result<Option<String>> {
@@ -497,6 +555,14 @@ impl Auth for PairingAuth {
         self.records.save_devices(&devices)?;
         Ok(true)
     }
+
+    fn set_scopes(&self, id: &str, scopes: &[String]) -> anyhow::Result<bool> {
+        let mut devices = self.devices.lock().unwrap();
+        let Some(device) = devices.iter_mut().find(|device| device.id() == id) else { return Ok(false) };
+        device.scopes = sanitize_scopes(scopes);
+        self.records.save_devices(&devices)?;
+        Ok(true)
+    }
 }
 
 /// Compare without stopping at the first difference.
@@ -565,7 +631,7 @@ mod tests {
         let later = tm_token::now() + 600;
         let auth = accounts(&["github:naren"]);
         let good = token(&signer, "https://commons.test", "naren", later);
-        assert_eq!(auth.identify(&good), Some(Principal { id: "github:42".into(), kind: "account".into() }));
+        assert_eq!(auth.identify(&good), Some(Principal::full("github:42", "account")));
         assert_eq!(auth.enroll(&good).unwrap().as_deref(), Some(good.as_str()));
         assert_eq!(auth.describe()["sign_in"], "https://commons.test");
 
@@ -667,6 +733,25 @@ mod tests {
         }
         let closed = auth.enroll(auth.code()).unwrap_err().to_string();
         assert!(closed.contains("too many"), "{closed}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn device_scopes_restrict_principals_and_persist() {
+        let (records_inst, dir) = records("scopes");
+        let auth = PairingAuth::new(records_inst.clone()).unwrap();
+        let token = auth.mint("CI reader", "browser").unwrap().unwrap();
+        let full = auth.identify(&token).unwrap();
+        assert!(full.allows("read") && full.allows("runs:write") && full.allows("approve") && full.allows("admin"));
+
+        assert!(auth.set_scopes(&full.id, &["read".into()]).unwrap());
+        let limited = auth.identify(&token).unwrap();
+        assert!(limited.allows("read"));
+        assert!(!limited.allows("runs:write"));
+        assert!(!limited.allows("admin"));
+
+        let restarted = PairingAuth::new(records_inst).unwrap();
+        assert_eq!(restarted.identify(&token).unwrap().scopes, vec!["read".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

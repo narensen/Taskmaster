@@ -145,6 +145,11 @@ const computer = (op, args = {}) => call("computer", { op, ...(args && typeof ar
 const queue = (action, opts = {}) => call("queue", { action, ...(opts && typeof opts === "object" ? opts : {}) });
 const askUser = (question, options) => call("askUser", question && typeof question === "object" ? question : { question: String(question ?? ""), options: Array.isArray(options) ? options : [] });
 const requestSecret = (name, label, reason, delivery = "file") => call("requestSecret", name && typeof name === "object" ? name : { name, ...(label ? { label } : {}), ...(reason ? { reason } : {}), delivery });
+const credFetch = (url, opts = {}) => call("credFetch", typeof url === "object" ? url : { url: String(url ?? ""), ...(opts && typeof opts === "object" ? opts : {}) });
+const hostExec = (command, opts = {}) => call("hostExec", typeof command === "object" ? command : { command: String(command ?? ""), ...(opts && typeof opts === "object" ? opts : {}) });
+const htmlPreview = (html, opts = {}) => call("htmlPreview", typeof html === "object" ? html : { html: String(html ?? ""), ...(opts && typeof opts === "object" ? opts : {}) });
+const proc = (op, args = {}) => call("procOp", { op: String(op ?? "list"), ...(args && typeof args === "object" ? args : {}) });
+const lspRename = (symbol, newName, opts = {}) => call("lspRename", { symbol: String(symbol ?? ""), new_name: String(newName ?? ""), ...(opts && typeof opts === "object" ? opts : {}) });
 
 async function runBody(code) {
   const logs = [];
@@ -156,7 +161,7 @@ async function runBody(code) {
     fn = new AsyncFunction(
       "read", "write", "writeFile", "edit", "patch", "applyPatch", "tryPatch", "grep", "ls", "diff", "symbols", "flow",
       "readMany", "test", "testAffected", "e2e", "probe", "diagnostics", "outline", "definition", "references",
-      "sh", "check", "browser", "computer", "queue", "status", "wait", "subagent", "computerAgent", "delegate", "subagents", "askUser", "requestSecret", "console", "require",
+      "sh", "check", "browser", "computer", "queue", "status", "wait", "subagent", "computerAgent", "delegate", "subagents", "askUser", "requestSecret", "credFetch", "hostExec", "htmlPreview", "proc", "lspRename", "console", "require",
       `return (async () => {\n${code}\n})();`
     );
   } catch (err) {
@@ -169,7 +174,7 @@ async function runBody(code) {
     const result = await fn(
       read, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow,
       readMany, test, testAffected, e2e, probe, diagnostics, outline, definition, references,
-      sh, check, browser, computer, queue, status, wait, subagent, computerAgent, delegate, subagents, askUser, requestSecret, scopedConsole, require
+      sh, check, browser, computer, queue, status, wait, subagent, computerAgent, delegate, subagents, askUser, requestSecret, credFetch, hostExec, htmlPreview, proc, lspRename, scopedConsole, require
     );
     if (state.pending.length > 0) {
       await Promise.all(state.pending);
@@ -544,6 +549,9 @@ pub struct CodeTools {
     browsers: Option<Arc<crate::browser::PageBrowsers>>,
     runtime: Mutex<Option<CodeRuntimeCtx>>,
     agent_tools: Mutex<Option<Arc<crate::agent_tools::AgentTools>>>,
+    dev_tools: Mutex<Option<Arc<crate::dev_tools::DevTools>>>,
+    lsp: Mutex<Option<Arc<crate::lsp::LspManager>>>,
+    captured_images: Mutex<HashMap<String, Vec<(String, String)>>>,
     computer_tools: Mutex<Option<Arc<crate::computer_use::ComputerTools>>>,
     browser_cdp: Mutex<Option<Arc<crate::browser_cdp::BrowserCdpTools>>>,
     flow_root: Mutex<Option<PathBuf>>,
@@ -566,6 +574,9 @@ impl CodeTools {
             browsers,
             runtime: Mutex::new(None),
             agent_tools: Mutex::new(None),
+            dev_tools: Mutex::new(None),
+            lsp: Mutex::new(None),
+            captured_images: Mutex::new(HashMap::new()),
             computer_tools: Mutex::new(None),
             browser_cdp: Mutex::new(None),
             flow_root: Mutex::new(None),
@@ -590,9 +601,15 @@ impl CodeTools {
         *self.runtime.lock().unwrap() = Some(CodeRuntimeCtx { live, records, status });
     }
 
-    /// Attach [`AgentTools`] so `run_code` scripts can call `subagent`/`computerAgent`/`subagents`, `askUser`, and `requestSecret` directly.
+    /// Attach [`AgentTools`] so `run_code` scripts can call `subagent`/`computerAgent`/`subagents`, `askUser`, `requestSecret`, `credFetch`, and `hostExec` directly.
     pub fn attach_agent_tools(&self, tools: Arc<crate::agent_tools::AgentTools>) {
         *self.agent_tools.lock().unwrap() = Some(tools);
+    }
+
+    /// Attach shared daemon [`DevTools`] + warm [`LspManager`] so `diagnostics` and `proc` reuse warm processes cleanly.
+    pub fn attach_dev_tools(&self, dev: Arc<crate::dev_tools::DevTools>) {
+        *self.lsp.lock().unwrap() = Some(dev.lsp_manager());
+        *self.dev_tools.lock().unwrap() = Some(dev);
     }
 
     /// Attach computer desktop & Virtual Chrome CDP tools so `run_code` scripts can drive `computer(op, args)`.
@@ -832,7 +849,7 @@ impl CodeTools {
                         || lower.contains("permission denied")));
             if sudo_blocked {
                 text.push_str(
-                    "\n[sudo/auth hint] Interactive password or privilege escalation needed. Call `request_secret(name=\"SUDO_PASSWORD\", label=\"Sudo password\", reason=..., delivery=\"file\")` and retry `sudo -S -p '' <cmd> < \"<file>\"`, or avoid root inside the sandbox.",
+                    "\n[host escalation hint] Inside the bwrap sandbox, root/sudo and external registry/deploy egress are disabled (`no new privileges`). Call `hostExec(...)` (or `host_exec`) with a `dry_run_command` when root/host packages/publishing or interactive OTP/password prompts are needed.",
                 );
             }
         }
@@ -1216,7 +1233,19 @@ impl CodeTools {
                     bail!("{}", reply["content"][0]["text"].as_str().unwrap_or("the browser refused"));
                 }
                 let first = &reply["content"][0];
-                Ok(if first["type"] == "image" { json!("(a screenshot was taken; call browser_screenshot yourself to see it)") } else { first["text"].clone() })
+                if first["type"] == "image" {
+                    let mime = first["mimeType"].as_str().unwrap_or("image/jpeg").to_string();
+                    let data = first["data"].as_str().unwrap_or("").to_string();
+                    let idx = self.push_captured_image(grant, mime.clone(), data);
+                    Ok(json!({
+                        "ok": true,
+                        "captured_image_index": idx,
+                        "mimeType": mime,
+                        "note": "Screenshot captured and attached inline to this run_code response."
+                    }))
+                } else {
+                    Ok(first["text"].clone())
+                }
             }
             "tryPatch" => {
                 let raw = args["diff"].as_str().filter(|d| !d.trim().is_empty()).context("`diff` is required")?;
@@ -1380,9 +1409,21 @@ impl CodeTools {
                 if files.is_empty() {
                     files = crate::lsp::workspace_source_files(&scope.cwd).into_iter().take(25).collect();
                 }
-                let mgr = crate::lsp::LspManager::new();
-                let diags = mgr.diagnostics_for_files(&scope.cwd, &files);
-                mgr.shutdown_root(&scope.cwd);
+                let shared_lsp = self.lsp.lock().unwrap().clone();
+                let diags = match shared_lsp {
+                    Some(mgr) => {
+                        let cwd = scope.cwd.clone();
+                        tokio::task::spawn_blocking(move || mgr.diagnostics_for_files(&cwd, &files))
+                            .await
+                            .unwrap_or_default()
+                    }
+                    None => {
+                        let mgr = crate::lsp::LspManager::new();
+                        let out = mgr.diagnostics_for_files(&scope.cwd, &files);
+                        mgr.shutdown_root(&scope.cwd);
+                        out
+                    }
+                };
                 Ok(serde_json::to_value(diags)?)
             }
             "outline" => {
@@ -1420,8 +1461,101 @@ impl CodeTools {
             "delegateTasks" => self.call_agent_tool(grant, "delegate_tasks", args).await,
             "askUser" => self.call_agent_tool(grant, "ask_user", args).await,
             "requestSecret" => self.call_agent_tool(grant, "request_secret", args).await,
+            "credFetch" => self.call_agent_tool(grant, "cred_fetch", args).await,
+            "hostExec" => {
+                if scope.read_only {
+                    bail!("refused: `hostExec` is disabled in a read-only scope");
+                }
+                self.call_agent_tool(grant, "host_exec", args).await
+            }
+            "htmlPreview" => {
+                let res = self.call_agent_tool(grant, "html_preview", args).await?;
+                if let Some(url) = res.get("data_url").and_then(Value::as_str)
+                    && let Some((_, b64)) = url.split_once(";base64,")
+                {
+                    let idx = self.push_captured_image(grant, "image/png".to_string(), b64.to_string());
+                    let mut out = res.clone();
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.remove("data_url");
+                        obj.insert("captured_image_index".into(), json!(idx));
+                    }
+                    return Ok(out);
+                }
+                Ok(res)
+            }
+            "procOp" => self.call_proc_tool(grant, scope, args).await,
+            "lspRename" => {
+                let sym = args["symbol"].as_str().unwrap_or("").trim();
+                let new_name = args["new_name"].as_str().unwrap_or("").trim();
+                let glob = args["glob"].as_str();
+                let dry_run = args["dry_run"].as_bool().unwrap_or(scope.read_only);
+                if scope.read_only && !dry_run {
+                    bail!("refused: non-dry-run `lspRename` is disabled in a read-only scope");
+                }
+                if !dry_run {
+                    self.allowed(scope, "lspRename", ToolKind::Edit, Some(&scope.cwd), None).await?;
+                } else {
+                    self.allowed(scope, "lspRename", ToolKind::Read, None, None).await?;
+                }
+                crate::lsp::rename_symbol(&scope.cwd, sym, new_name, glob, dry_run)
+            }
             other => bail!("no function `{other}`"),
         }
+    }
+
+    fn push_captured_image(&self, grant: &Grant, mime: String, data: String) -> Option<usize> {
+        if data.is_empty() {
+            return None;
+        }
+        let mut map = self.captured_images.lock().unwrap();
+        let vec = map.entry(grant.agent()).or_default();
+        if vec.len() >= 4 {
+            return None;
+        }
+        let idx = vec.len();
+        vec.push((mime, data));
+        Some(idx)
+    }
+
+    fn take_captured_images(&self, grant: &Grant) -> Vec<(String, String)> {
+        self.captured_images.lock().unwrap().remove(&grant.agent()).unwrap_or_default()
+    }
+
+    async fn call_proc_tool(&self, grant: &Grant, scope: &Scope, args: &Value) -> anyhow::Result<Value> {
+        let dev = self
+            .dev_tools
+            .lock()
+            .unwrap()
+            .clone()
+            .context("`proc` requires DevTools attached to this run")?;
+        let op = args["op"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("list");
+        let tool_name = match op {
+            "start" => {
+                if scope.read_only {
+                    bail!("refused: `proc('start', ...)` is disabled in a read-only scope");
+                }
+                self.allowed(scope, "proc_start", ToolKind::Execute, None, None).await?;
+                "proc_start"
+            }
+            "status" => "proc_status",
+            "list" => "proc_list",
+            "kill" | "stop" => {
+                if scope.read_only {
+                    bail!("refused: `proc('kill', ...)` is disabled in a read-only scope");
+                }
+                "proc_kill"
+            }
+            other => bail!("unknown proc op `{other}` (use start | status | list | kill)"),
+        };
+        let mut forwarded = args.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            obj.remove("op");
+        }
+        let reply = dev
+            .call(grant, tool_name, &forwarded)
+            .await
+            .context(format!("`{tool_name}` is not available for this role"))?;
+        Self::unwrap_mcp_reply(reply, "proc tool call failed")
     }
 
     fn unwrap_mcp_reply(reply: Value, fallback_err: &str) -> anyhow::Result<Value> {
@@ -1508,6 +1642,17 @@ impl CodeTools {
             .call(grant, mcp_tool, &call_args)
             .await
             .context(format!("`{mcp_tool}` is not available for this role"))?;
+        if let Some(items) = reply["content"].as_array() {
+            for item in items {
+                if item["type"].as_str() == Some("image")
+                    && let Some(data) = item["data"].as_str()
+                    && !data.is_empty()
+                {
+                    let mime = item["mimeType"].as_str().unwrap_or("image/jpeg");
+                    self.push_captured_image(grant, mime.to_string(), data.to_string());
+                }
+            }
+        }
         Self::unwrap_mcp_reply(reply, "computer action failed")
     }
 
@@ -2351,9 +2496,9 @@ impl Extension for CodeTools {
             return Vec::new();
         };
         let description = if scope.read_only {
-            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, flow(op, args), probe.ast, check, computer, queue, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log."
+            "Async JS over repo. Helpers: read, readMany, grep, ls, diff, symbols, outline, definition, references, diagnostics, flow(op, args), probe.ast, check, credFetch, htmlPreview, computer, queue, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log."
         } else {
-            "Async JS over worktree (await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, computer, queue, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log. End with return await test() or e2e()."
+            "Async JS over worktree (await/return). Helpers: read, readMany, write, writeFile, edit, patch, applyPatch, tryPatch, grep, ls, diff, symbols, outline, definition, references, diagnostics, lspRename, flow(op, args), probe.ast, sh, test, testAffected, e2e, check, browser, htmlPreview, proc, credFetch, hostExec, computer, queue, status, wait, subagent, computerAgent, subagents, askUser, requestSecret, console.log."
         };
         let properties = if scope.read_only {
             json!({
@@ -2497,19 +2642,32 @@ impl Extension for CodeTools {
                 "isError": false
             }));
         }
+        let _ = self.take_captured_images(grant);
         Some(match self.run(grant, code).await {
             Ok(text) => {
+                let images = self.take_captured_images(grant);
                 let is_err = text.contains("\nError: ") || text.starts_with("Error: ");
                 let body = if sanitized_notes.is_empty() {
                     text
                 } else {
                     format!("note: sanitized quoted/padded path key(s): {}\n{text}", sanitized_notes.join(", "))
                 };
-                json!({ "content": [{ "type": "text", "text": body }], "isError": is_err })
+                build_run_code_reply(body, images, is_err)
             }
-            Err(err) => json!({ "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true }),
+            Err(err) => {
+                let _ = self.take_captured_images(grant);
+                json!({ "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true })
+            }
         })
     }
+}
+
+fn build_run_code_reply(body: String, images: Vec<(String, String)>, is_err: bool) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": body })];
+    for (mime, data) in images {
+        content.push(json!({ "type": "image", "data": data, "mimeType": mime }));
+    }
+    json!({ "content": content, "isError": is_err })
 }
 
 /// Several extensions behind one MCP server: each is asked in turn.
@@ -3813,6 +3971,54 @@ mod tests {
         assert_eq!(parsed["type"], "computer", "{parsed}");
         assert_eq!(parsed["role"], "Computer Operator", "{parsed}");
         assert_eq!(parsed["reply"], "computer-ready", "{parsed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_code_supports_lsp_rename_proc_and_multimodal_images() {
+        let Some(code) = CodeTools::new(None) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tm-code-v2-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/mod.ts"),
+            "export function oldWidget() { return 1; }\nconst other_oldWidget = oldWidget();\n",
+        )
+        .unwrap();
+
+        let dev = crate::dev_tools::DevTools::new(dir.clone());
+        code.attach_dev_tools(dev);
+        let gate = Arc::new(WorktreeGate::new(&dir, vec![]));
+        code.attach("agent", &dir, gate, None);
+        let grant = Grant { run: "r-code-v2".into(), page: "agent".into(), unit: String::new() };
+
+        // 1. lspRename respects word boundaries and does not corrupt `other_oldWidget`
+        let res = code
+            .run(
+                &grant,
+                r#"return await lspRename("oldWidget", "newWidget", { dry_run: false });"#,
+            )
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&res).expect("lspRename JSON");
+        assert_eq!(parsed["occurrences"], 2, "{parsed}");
+        let after = std::fs::read_to_string(dir.join("src/mod.ts")).unwrap();
+        assert!(after.contains("export function newWidget()"), "{after}");
+        assert!(after.contains("const other_oldWidget = newWidget()"), "{after}");
+
+        // 2. proc("list") reuses DevTools cleanly inside run_code
+        let plist = code.run(&grant, r#"return await proc("list");"#).await.unwrap();
+        assert_eq!(plist.trim(), "[]", "{plist}");
+
+        // 3. Attached screenshots surface inline as MCP image blocks in run_code response
+        code.push_captured_image(&grant, "image/png".into(), "iVBORw0KGgo=".into());
+        let imgs = code.take_captured_images(&grant);
+        let reply = build_run_code_reply("ok".into(), imgs, false);
+        assert_eq!(reply["content"][0]["type"], "text");
+        assert_eq!(reply["content"][1]["type"], "image");
+        assert_eq!(reply["content"][1]["mimeType"], "image/png");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

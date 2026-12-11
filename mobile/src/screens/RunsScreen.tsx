@@ -307,8 +307,23 @@ export function RunsScreen({
               </Text>
               <View style={styles.runBottom}>
                 <Text style={[styles.runState, { color }]} numberOfLines={1}>
+                  {item.flags?.snoozed_until ? "Snoozed · " : ""}
                   {item.state_reason || item.phase}
                 </Text>
+                <Pressable
+                  onPress={async () => {
+                    try {
+                      await client.snoozeRun(item.id, item.flags?.snoozed_until ? null : 1);
+                      await onRefresh();
+                    } catch {
+                      // Non-fatal in offline mode.
+                    }
+                  }}
+                >
+                  <Text style={[styles.runMeta, { color: theme.ink }]}>
+                    {item.flags?.snoozed_until ? "Wake" : "1h"}
+                  </Text>
+                </Pressable>
                 {pages.length > 0 ? (
                   <Text style={[styles.runMeta, { color: theme.muted }]}>
                     {passed}/{pages.length} pages

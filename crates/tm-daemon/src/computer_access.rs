@@ -1532,6 +1532,24 @@ pub fn classify_terminal_command(command: &str) -> TerminalRisk {
     {
         return TerminalRisk::Sensitive("remote git push or destructive working-tree operation");
     }
+    let dry_run = norm.contains("--dry-run") || norm.contains(" -n ") || norm.ends_with(" -n");
+    if !dry_run
+        && (norm.contains("npm publish")
+            || norm.contains("pnpm publish")
+            || norm.contains("yarn publish")
+            || norm.contains("cargo publish")
+            || norm.contains("twine upload")
+            || norm.contains("docker push")
+            || norm.contains("vercel deploy")
+            || norm.contains("vercel --prod")
+            || norm.contains("wrangler deploy")
+            || norm.contains("fly deploy")
+            || norm.contains("flyctl deploy")
+            || norm.contains("gh pr merge")
+            || norm.contains("gh release create"))
+    {
+        return TerminalRisk::Sensitive("external package publish, deploy, or remote release operation");
+    }
     if (has_word(&norm, "curl") || has_word(&norm, "wget"))
         && norm.contains('|')
         && ["| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh", "| python", "|python", "| perl", "| node"]

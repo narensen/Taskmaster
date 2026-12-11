@@ -15,6 +15,7 @@ import {
   type NotificationConfig,
   type RegistryServerEntry,
   type RemoteRunnerJob,
+  type ToolClassEntry,
 } from "../api";
 import { McpAppFrame } from "../run/McpAppFrame";
 import { Problem, Switch } from "../ui";
@@ -260,12 +261,14 @@ export function UserMcpSection() {
   const [rolesText, setRolesText] = useState("worker");
   const [secretKey, setSecretKey] = useState("");
   const [secretVal, setSecretVal] = useState("");
+  const [headerLine, setHeaderLine] = useState("");
   const [requireApproval, setRequireApproval] = useState(true);
   const [lazy, setLazy] = useState(false);
   const [pooled, setPooled] = useState(false);
   const [probed, setProbed] = useState<
     Record<string, { tools: McpToolInfo[]; schema_hash?: string; rug_pull_changed?: boolean }>
   >({});
+  const [toolClasses, setToolClasses] = useState<Record<string, ToolClassEntry[]>>({});
   const [importing, setImporting] = useState<string | null>(null);
   const [presets, setPresets] = useState<CuratedMcpPreset[]>([]);
   const [packs, setPacks] = useState<McpStarterPack[]>([]);
@@ -305,12 +308,20 @@ export function UserMcpSection() {
               scopes: [],
             }
           : undefined;
+      const headers: Record<string, string> = {};
+      if (transport === "http" && headerLine.includes(":")) {
+        const idx = headerLine.indexOf(":");
+        const hk = headerLine.slice(0, idx).trim();
+        const hv = headerLine.slice(idx + 1).trim();
+        if (hk && hv) headers[hk] = hv;
+      }
       await api.upsertMcp({
         name: name.trim(),
         transport,
         command: transport === "stdio" ? command.trim() : "",
         args: transport === "stdio" && argsText.trim() ? argsText.trim().split(/\s+/) : [],
         url: transport === "http" ? httpUrl.trim() : undefined,
+        headers: Object.keys(headers).length ? headers : undefined,
         oauth,
         oauth_client_secret: oauthClientSecret.trim() || undefined,
         roles: rolesText.split(",").map((r) => r.trim()).filter(Boolean),
@@ -323,6 +334,7 @@ export function UserMcpSection() {
       setCommand("");
       setArgsText("");
       setHttpUrl("");
+      setHeaderLine("");
       setOauthAuthUrl("");
       setOauthTokenUrl("");
       setOauthClientId("");
@@ -425,6 +437,15 @@ export function UserMcpSection() {
         ...prev,
         [srvName]: { tools: res.tools, schema_hash: res.schema_hash, rug_pull_changed: res.rug_pull_changed },
       }));
+      if (res.classes) {
+        setToolClasses((prev) => ({ ...prev, [srvName]: res.classes ?? [] }));
+      } else {
+        void api.mcpToolClasses(srvName).then(
+          (c) => setToolClasses((prev) => ({ ...prev, [srvName]: c.classes })),
+          () => {},
+        );
+      }
+      await loaded.reload();
       if (res.rug_pull_changed) {
         toast("Schema changed on " + srvName, "Pinned MCP schema hash differs from live server. Review before pinning.", 5000);
       } else {
@@ -496,18 +517,19 @@ export function UserMcpSection() {
                       <div className="grow">
                         <div className="row gap wrap">
                           <strong className="mono">{srv.name}</strong>
-                          <span className="studio-pill">{isHttp ? "HTTP" : "stdio"}</span>
-                          {srv.lazy && <span className="studio-pill">Tool Search (lazy)</span>}
-                          {!isHttp && srv.pooled && <span className="studio-pill">Pooled</span>}
-                          {srv.pinned_schema_hash && <span className="studio-pill">Schema pinned</span>}
+                          <span className="small muted">{isHttp ? "HTTP" : "stdio"}</span>
+                          <span className="small muted">
+                            {srv.health || (srv.oauth && !srv.oauth_connected ? "disconnected" : "ready")}
+                          </span>
+                          {srv.lazy && <span className="small muted">deferred</span>}
+                          {!isHttp && srv.pooled && <span className="small muted">pooled</span>}
+                          {srv.pinned_schema_hash && <span className="small muted">schema pinned</span>}
                           {probeInfo?.rug_pull_changed && (
-                            <span className="studio-pill tone-amber">Schema changed!</span>
+                            <span className="small" style={{ color: "var(--bad)" }}>Schema changed — review tools</span>
                           )}
                           <span className="mono small muted">
                             {isHttp ? srv.url : `${srv.command} ${srv.args.join(" ")}`}
                           </span>
-                          {srv.oauth_connected && <span className="studio-pill">Signed in</span>}
-                          {srv.oauth && !srv.oauth_connected && <span className="studio-pill">Needs sign-in</span>}
                         </div>
                         <div className="muted small">
                           Roles: {srv.roles.length ? srv.roles.join(", ") : "all (except verifier)"}
@@ -518,34 +540,68 @@ export function UserMcpSection() {
                         {tools && (
                           <div className="mcp-probed-tools">
                             <div className="muted small mono">
-                              Tools ({tools.length}): {tools.map((t) => t.name).join(", ") || "none"}
+                              Tools ({tools.length}) — outbound tools always create a draft card
                             </div>
-                            <div className="row gap wrap">
-                              {tools
-                                .filter((t) => t._meta?.ui?.resourceUri || t.annotations?.destructiveHint || t.annotations?.readOnlyHint)
-                                .slice(0, 6)
-                                .map((t) => {
-                                  const uiUri = t._meta?.ui?.resourceUri;
-                                  return (
-                                    <span key={t.name} className="row gap">
-                                      <span className="studio-pill mono">
-                                        {t.name}
-                                        {t.annotations?.readOnlyHint ? " · read-only" : ""}
-                                        {t.annotations?.destructiveHint ? " · destructive" : ""}
-                                      </span>
+                            <ul className="plain-list">
+                              {tools.map((t) => {
+                                const clsList = toolClasses[srv.name] ?? [];
+                                const cur = clsList.find((c) => c.tool === t.name);
+                                const rawClass = cur?.class ?? "unknown";
+                                const currentClass: "read" | "outbound" | "unknown" =
+                                  rawClass === "read" || rawClass === "outbound" ? rawClass : "unknown";
+                                const nextClass = currentClass === "read" ? "outbound" : "read";
+                                const uiUri = t._meta?.ui?.resourceUri;
+                                return (
+                                  <li key={t.name} className="row between gap small">
+                                    <span className="mono">{t.name}</span>
+                                    <span className="row gap small">
+                                      <button
+                                        type="button"
+                                        className="ghost small"
+                                        onClick={() =>
+                                          void api
+                                            .setMcpToolClass(srv.name, {
+                                              tool: t.name,
+                                              class: nextClass,
+                                              schema_hash: probeInfo?.schema_hash,
+                                            })
+                                            .then((res) => {
+                                              setToolClasses((prev) => {
+                                                const list = (prev[srv.name] ?? []).filter(
+                                                  (x) => x.tool !== t.name,
+                                                );
+                                                return { ...prev, [srv.name]: [...list, res.entry] };
+                                              });
+                                            })
+                                        }
+                                        title="Toggle Read vs Outbound action class (unknown is drafted by default)"
+                                      >
+                                        {currentClass === "read"
+                                          ? "Read"
+                                          : currentClass === "unknown"
+                                            ? "Unknown (draft)"
+                                            : "Outbound (draft)"}
+                                      </button>
                                       {uiUri && (
                                         <button
                                           type="button"
                                           className="ghost small"
-                                          onClick={() => setActiveApp({ server: srv.name, uri: uiUri, title: `${srv.name}: ${t.name}` })}
+                                          onClick={() =>
+                                            setActiveApp({
+                                              server: srv.name,
+                                              uri: uiUri,
+                                              title: `${srv.name}: ${t.name}`,
+                                            })
+                                          }
                                         >
                                           Launch UI
                                         </button>
                                       )}
                                     </span>
-                                  );
-                                })}
-                            </div>
+                                  </li>
+                                );
+                              })}
+                            </ul>
                           </div>
                         )}
                       </div>
@@ -562,9 +618,9 @@ export function UserMcpSection() {
                             {probeInfo.rug_pull_changed ? "Approve & Re-pin" : "Pin schema"}
                           </button>
                         )}
-                        {isHttp && (srv.oauth || !srv.oauth_connected) && (
-                          <button type="button" className="small" onClick={() => void connectOAuth(srv.name)}>
-                            {srv.oauth ? "Sign in" : "OAuth Connect"}
+                        {isHttp && (srv.oauth || !srv.oauth_connected || srv.health === "needs_reconnect") && (
+                          <button type="button" className="small" onClick={() => void (srv.oauth ? connectOAuth(srv.name) : probe(srv.name))}>
+                            {srv.health === "needs_reconnect" ? "Reconnect" : srv.oauth ? "Sign in" : "OAuth Connect"}
                           </button>
                         )}
                         {isHttp && srv.oauth_connected && (
@@ -778,6 +834,7 @@ export function UserMcpSection() {
           ) : (
             <>
               <input className="mono ops-span-full" placeholder="Streamable HTTP URL (https://...)" value={httpUrl} onChange={(e) => setHttpUrl(e.target.value)} data-testid="mcp-http-url" />
+              <input type="password" className="mono ops-span-full" placeholder="Optional vaulted HTTP header (e.g. Authorization: Bearer ...)" value={headerLine} onChange={(e) => setHeaderLine(e.target.value)} />
               <input className="mono" placeholder="OAuth client_id (blank = auto DCR/CIMD)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
               <input type="password" placeholder="OAuth client_secret (optional, vaulted)" value={oauthClientSecret} onChange={(e) => setOauthClientSecret(e.target.value)} />
               <input className="mono" placeholder="OAuth authorize URL (optional override)" value={oauthAuthUrl} onChange={(e) => setOauthAuthUrl(e.target.value)} />

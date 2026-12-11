@@ -349,6 +349,32 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
           {device.created ? ` · paired ${ago(device.created)}` : ""}
           {device.last_seen ? ` · seen ${ago(device.last_seen)}` : ""}
         </span>
+        <div className="row gap wrap" style={{ marginTop: 4 }} data-testid="device-scopes">
+          {(["read", "runs:write", "approve", "admin"] as const).map((sc) => {
+            const list = device.scopes ?? ["read", "runs:write", "approve", "admin"];
+            const active = list.includes(sc);
+            return (
+              <button
+                key={sc}
+                type="button"
+                className={`chip small ${active ? "on" : ""}`}
+                title={`Toggle ${sc} permission`}
+                onClick={() => {
+                  const next = active ? list.filter((x) => x !== sc) : [...list, sc];
+                  void api
+                    .setDeviceScopes(device.id, next.length ? next : ["read"])
+                    .then(() => {
+                      toast("Updated permissions", `${device.label}: ${(next.length ? next : ["read"]).join(", ")}`);
+                      onChange();
+                    })
+                    .catch((e) => toast("Failed to update scopes", String(e)));
+                }}
+              >
+                {sc}
+              </button>
+            );
+          })}
+        </div>
       </span>
       <span className="connect-device-actions">
         <button type="button" className="icon" aria-label={`Rename ${device.label}`} title="Rename" onClick={() => setEditing(true)}>
@@ -474,7 +500,7 @@ function MachinesCard() {
   );
 }
 
-type Client = "claude" | "codex" | "json" | "curl";
+type Client = "claude" | "codex" | "vscode" | "cursor" | "windsurf" | "zed" | "curl";
 
 function snippet(client: Client, url: string, token: string): string {
   switch (client) {
@@ -482,8 +508,42 @@ function snippet(client: Client, url: string, token: string): string {
       return `claude mcp add --transport http taskmaster ${url} --header "Authorization: Bearer ${token}"`;
     case "codex":
       return `# ~/.codex/config.toml\n[mcp_servers.taskmaster]\nurl = "${url}"\nbearer_token_env_var = "TASKMASTER_TOKEN"\n\n# then, in the shell that runs codex:\nexport TASKMASTER_TOKEN=${token}`;
-    case "json":
-      return JSON.stringify({ mcpServers: { taskmaster: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2);
+    case "vscode":
+      return JSON.stringify(
+        {
+          "//": "Save to .vscode/mcp.json",
+          servers: { taskmaster: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } },
+        },
+        null,
+        2,
+      );
+    case "cursor":
+      return JSON.stringify(
+        {
+          "//": "Save to ~/.cursor/mcp.json",
+          mcpServers: { taskmaster: { url, headers: { Authorization: `Bearer ${token}` } } },
+        },
+        null,
+        2,
+      );
+    case "windsurf":
+      return JSON.stringify(
+        {
+          "//": "Save to ~/.codeium/windsurf/mcp_config.json",
+          mcpServers: { taskmaster: { serverUrl: url, headers: { Authorization: `Bearer ${token}` } } },
+        },
+        null,
+        2,
+      );
+    case "zed":
+      return JSON.stringify(
+        {
+          "//": "Add to ~/.config/zed/settings.json",
+          context_servers: { taskmaster: { url, headers: { Authorization: `Bearer ${token}` } } },
+        },
+        null,
+        2,
+      );
     case "curl":
       return `curl -s ${url} -H "Authorization: Bearer ${token}" -H "content-type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`;
   }
@@ -492,8 +552,11 @@ function snippet(client: Client, url: string, token: string): string {
 const CLIENTS: { id: Client; label: string }[] = [
   { id: "claude", label: "Claude Code" },
   { id: "codex", label: "Codex" },
-  { id: "json", label: "Cursor and others" },
-  { id: "curl", label: "Test with curl" },
+  { id: "vscode", label: "VS Code" },
+  { id: "cursor", label: "Cursor" },
+  { id: "windsurf", label: "Windsurf" },
+  { id: "zed", label: "Zed" },
+  { id: "curl", label: "curl" },
 ];
 
 function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; devices: Device[] | null; onChange: () => void }) {

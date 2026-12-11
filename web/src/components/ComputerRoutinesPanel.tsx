@@ -391,40 +391,55 @@ export function ComputerRoutinesPanel({
         )}
 
         <div className="comp-routine-inputs">
-          <input
-            placeholder="Title (optional)"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
+          <label className="comp-routine-field">
+            <span className="comp-routine-field-label">Title</span>
+            <input
+              placeholder="Title (optional)"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
           {kind === "once" ? (
-            <input
-              className="mono"
-              placeholder="20m | 18:30 | tomorrow 09:00"
-              value={when}
-              onChange={(e) => setWhen(e.target.value)}
-            />
+            <label className="comp-routine-field">
+              <span className="comp-routine-field-label">Run after / time</span>
+              <input
+                className="mono"
+                placeholder="20m | 18:30 | tomorrow 09:00"
+                value={when}
+                onChange={(e) => setWhen(e.target.value)}
+              />
+            </label>
           ) : kind === "watch" ? (
-            <input
-              className="mono"
-              placeholder="~/Downloads or /path/to/inbox.txt"
-              value={watchPath}
-              onChange={(e) => setWatchPath(e.target.value)}
-              data-testid="routine-watch-path"
-            />
+            <label className="comp-routine-field">
+              <span className="comp-routine-field-label">Path to watch</span>
+              <input
+                className="mono"
+                placeholder="~/Downloads or /path/to/inbox.txt"
+                value={watchPath}
+                onChange={(e) => setWatchPath(e.target.value)}
+                data-testid="routine-watch-path"
+              />
+            </label>
           ) : kind === "webhook" ? (
-            <input
-              className="mono"
-              readOnly
-              value="Token generated on save"
-              aria-label="Webhook URL token"
-            />
+            <label className="comp-routine-field">
+              <span className="comp-routine-field-label">Webhook endpoint</span>
+              <input
+                className="mono"
+                readOnly
+                value="Token generated on save"
+                aria-label="Webhook URL token"
+              />
+            </label>
           ) : (
-            <input
-              className="mono"
-              placeholder="morning | weekdays | 0 9 * * 1-5"
-              value={schedule}
-              onChange={(e) => setSchedule(e.target.value)}
-            />
+            <label className="comp-routine-field">
+              <span className="comp-routine-field-label">Schedule (cron)</span>
+              <input
+                className="mono"
+                placeholder="morning | weekdays | 0 9 * * 1-5"
+                value={schedule}
+                onChange={(e) => setSchedule(e.target.value)}
+              />
+            </label>
           )}
         </div>
 

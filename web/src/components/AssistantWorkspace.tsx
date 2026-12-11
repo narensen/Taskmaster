@@ -37,7 +37,6 @@ import {
   Paperclip,
   PictureInPicture2,
   Play,
-  Plus,
   Power,
   RefreshCw,
   RotateCcw,
@@ -54,6 +53,9 @@ import {
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
+  type BotCard,
+  type BotPage,
+  type BotTask,
   type ColorThemePreset,
   type ComputerSession,
   type ComputerSessionSummary,
@@ -62,12 +64,17 @@ import {
   type ProviderStatus,
   type Skill,
   type UiPreviewCard,
+  type WatchRun,
 } from "../api";
 import { SelectMenu } from "./SelectMenu";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./BotAvatar";
 import type { BotModel3D, BotMood } from "./BotScene3D";
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
+import { BotJobCard } from "./BotJobCard";
+import { BotCardView } from "./BotCard";
+import { PageView } from "./PageView";
+import { isLiveJob, jobStatusLine, parseSteerCommand } from "../botJob";
 import { ComputerLogsPanel } from "./ComputerLogsPanel";
 import { ComputerRoutinesPanel } from "./ComputerRoutinesPanel";
 import { ComputerSettingsPanel } from "./ComputerSettingsPanel";
@@ -76,6 +83,7 @@ import { MuseCanvasPanel } from "./MuseCanvasPanel";
 import { UserMemoryPanel } from "./UserMemoryPanel";
 import { isDesktop, toggleOrbWindow } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
+import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
@@ -276,10 +284,12 @@ function buildReasoningHints(turn: ComputerSession): string[] {
 export function AssistantWorkspace({
   mode,
   initialBotId,
+  initialPageId,
   onBackToBots,
 }: {
   mode: "bots" | "computer";
   initialBotId?: string;
+  initialPageId?: string;
   onBackToBots?: () => void;
 }) {
   const settings = useSettings();
@@ -312,8 +322,17 @@ export function AssistantWorkspace({
   const [resuming, setResuming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<
-    "screen" | "canvas" | "memory" | "routines" | "settings" | "logs"
+    "screen" | "canvas" | "pages" | "tasks" | "memory" | "routines" | "settings" | "logs"
   >(mode === "bots" ? "canvas" : "screen");
+  const [botCards, setBotCards] = useState<BotCard[]>([]);
+  const [botPages, setBotPages] = useState<BotPage[]>([]);
+  const [botTasks, setBotTasks] = useState<BotTask[]>([]);
+  const [watchRuns, setWatchRuns] = useState<WatchRun[]>([]);
+  const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const [notedLines, setNotedLines] = useState<string[]>([]);
+  const [cardBusy, setCardBusy] = useState(false);
+  const lastReadbackAtRef = useRef<number | null>(null);
+  const lastDraftEditedRef = useRef(false);
   const [activeRoutineCount, setActiveRoutineCount] = useState(0);
   const [compSettings, setCompSettings] = useState<ComputerSettings | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
@@ -334,13 +353,16 @@ export function AssistantWorkspace({
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
   const [voiceModeOn, setVoiceModeOn] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [interimSpeech, setInterimSpeech] = useState("");
-  const [queuedPrompt, setQueuedPrompt] = useState<string | null>(null);
   const [acIdx, setAcIdx] = useState(0);
   const historyCursorRef = useRef<number | null>(null);
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenSessionRef = useRef<string | null>(null);
+  const spokenEventsRef = useRef<Set<string>>(new Set());
+  const pendingCancelConfirmRef = useRef(false);
+  const lastMilestoneSpokenAtRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const turnsCacheRef = useRef<Map<string, ComputerSession[]>>(new Map());
   const initialLoaded = useRef(false);
@@ -401,12 +423,79 @@ export function AssistantWorkspace({
 
   const threads = useMemo(() => groupThreads(sessions), [sessions]);
   const currentBotId = selectedBotId || "taskmaster-pa";
+  const currentBotIdRef = useRef(currentBotId);
+  currentBotIdRef.current = currentBotId;
+  const botWorkSeqRef = useRef(0);
+  const activeOpenDraft = useMemo(
+    () => botCards.find((c) => c.kind === "draft" && c.status === "open") ?? null,
+    [botCards],
+  );
+
+  const loadBotWork = (targetBotId = currentBotId) => {
+    const seq = ++botWorkSeqRef.current;
+    void api.botCards(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current !== seq || currentBotIdRef.current !== targetBotId) return;
+        setBotCards(
+          r.cards.filter(
+            (c) =>
+              c.status === "open" ||
+              c.kind === "result" ||
+              c.kind === "team",
+          ),
+        );
+      },
+      () => {},
+    );
+    void api.botPages(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current === seq && currentBotIdRef.current === targetBotId) {
+          setBotPages(r.pages);
+        }
+      },
+      () => {},
+    );
+    void api.botTasks(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current === seq && currentBotIdRef.current === targetBotId) {
+          setBotTasks(r.tasks);
+        }
+      },
+      () => {},
+    );
+    void api.botWatchRuns(targetBotId).then(
+      (r) => {
+        if (botWorkSeqRef.current === seq && currentBotIdRef.current === targetBotId) {
+          setWatchRuns(r.runs);
+        }
+      },
+      () => {},
+    );
+  };
+
+  useEffect(() => {
+    setOpenPage(null);
+    setNotedLines([]);
+    loadBotWork(currentBotId);
+    if (initialPageId) {
+      void api.botPage(currentBotId, initialPageId).then(
+        (res) => {
+          if (currentBotIdRef.current === currentBotId) setOpenPage(res.page);
+        },
+        () => {},
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentBotId, initialPageId]);
   const visibleTurns = useMemo(
     () => turns.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId),
     [turns, currentBotId],
   );
   const activeSession = visibleTurns.length > 0 ? visibleTurns[visibleTurns.length - 1] : null;
-  const inSandbox = activeSession?.status === "running" || activeSession?.status === "needs_human";
+  const inSandbox =
+    activeSession?.status === "running" ||
+    activeSession?.status === "needs_human" ||
+    activeSession?.status === "paused";
   const isVirtual = caps?.mode === "virtual" && Boolean(caps.virtual_desktop?.running);
 
   useEffect(() => {
@@ -620,32 +709,170 @@ export function AssistantWorkspace({
     return "idle";
   }, [voicePhase, inSandbox, activeSession?.status]);
 
+  const speakShort = (text: string) => {
+    void voiceRef.current?.speak(text, {
+      voice: activeBot?.voice,
+      botId: activeBot?.id,
+    });
+  };
+
+  const handleVoiceTranscript = async (
+    text: string,
+    meta?: { viaPushToTalk: boolean; cloudFallback: boolean },
+  ) => {
+    const clean = text.trim();
+    if (!clean) return;
+    if (meta?.cloudFallback) setVoiceCloudFallback(true);
+
+    if (!voiceModeOn && activeSession?.status !== "running" && activeSession?.status !== "needs_human") {
+      setDraft((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
+      textareaRef.current?.focus();
+      return;
+    }
+
+    const route = classifySpokenTurn({
+      text: clean,
+      is_speaking: voicePhase === "speaking",
+      job_status: activeSession?.status ?? "",
+      secret_handoff: activeSession?.status === "needs_human" && activeSession?.handoff?.category === "secret",
+      pending_cancel_confirm: pendingCancelConfirmRef.current,
+      voice_send_enabled: Boolean(compSettings?.voice_send_enabled),
+      has_open_draft: Boolean(activeOpenDraft),
+      multi_recipient_or_money: Boolean(activeOpenDraft?.payload?.multi_recipient_or_money),
+      draft_changed_since_readback: lastDraftEditedRef.current,
+      ms_since_readback:
+        lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
+      via_push_to_talk: meta?.viaPushToTalk ?? true,
+    });
+
+    pendingCancelConfirmRef.current = route.action === "confirm_cancel";
+
+    if (route.action === "barge_in_only") {
+      voiceRef.current?.stopSpeaking();
+      return;
+    }
+    if (route.action === "block_secret") {
+      const msg = route.spoken_prompt || "I've put it on your screen.";
+      toast("Secret stays on screen", msg);
+      speakShort(msg);
+      return;
+    }
+    if (route.action === "send_draft_now" && activeOpenDraft) {
+      try {
+        await api.sendBotDraftCard(currentBotId, activeOpenDraft.id, {
+          via: "voice",
+          transcript: text,
+          via_push_to_talk: meta?.viaPushToTalk ?? true,
+          ms_since_readback:
+            lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : undefined,
+          draft_changed_since_readback: lastDraftEditedRef.current,
+        });
+        toast("Sent", "Draft dispatched");
+        speakShort(route.spoken_prompt || "Sent.");
+        loadBotWork(currentBotId);
+      } catch (err) {
+        const m = err instanceof Error ? err.message : String(err);
+        toast("Not sent", m);
+        speakShort(m);
+      }
+      return;
+    }
+    if (route.action === "draft_action" && activeOpenDraft) {
+      const low = text.toLowerCase();
+      if (low.includes("read")) {
+        const preview = String(activeOpenDraft.payload?.preview ?? activeOpenDraft.prompt);
+        lastReadbackAtRef.current = Date.now();
+        lastDraftEditedRef.current = false;
+        speakShort(preview);
+      } else if (low.includes("discard")) {
+        await api.answerBotCard(currentBotId, activeOpenDraft.id, {
+          action: "discard",
+          via: "voice",
+        });
+        speakShort("Draft discarded.");
+        loadBotWork(currentBotId);
+      } else {
+        await api.answerBotCard(currentBotId, activeOpenDraft.id, {
+          action: "edit",
+          text: route.payload,
+          via: "voice",
+        });
+        lastDraftEditedRef.current = true;
+        speakShort("Updated the draft.");
+        loadBotWork(currentBotId);
+      }
+      return;
+    }
+    if (route.action === "tap_required_to_send") {
+      const msg = route.spoken_prompt || "Sending needs a tap on the card.";
+      toast("Tap to send", msg);
+      speakShort(msg);
+      return;
+    }
+    if (route.action === "confirm_cancel") {
+      speakShort(route.spoken_prompt || "Stop the job, yes?");
+      return;
+    }
+    if (route.action === "cancel_confirmed") {
+      await stopSession();
+      speakShort(route.spoken_prompt || "Stopped the job.");
+      return;
+    }
+    if (route.action === "steer") {
+      await steerJob(route.payload);
+      if (voiceModeOn) speakShort("Steer sent.");
+      return;
+    }
+    if (route.action === "ask") {
+      const answer = await askJob(route.payload);
+      if (answer && (voiceModeOn || meta?.viaPushToTalk)) {
+        speakShort(answer);
+      } else if (route.spoken_prompt) {
+        speakShort(route.spoken_prompt);
+      }
+      return;
+    }
+    if (voiceModeOn) {
+      speakShort("On it.");
+    }
+    void sendPrompt(route.payload);
+  };
+
+  const handleVoiceTranscriptRef = useRef(handleVoiceTranscript);
+  handleVoiceTranscriptRef.current = handleVoiceTranscript;
+
   useEffect(() => {
     const vc = new VoiceController({
       onPhase: setVoicePhase,
       onLevel: setAudioLevel,
       onInterim: setInterimSpeech,
-      onTranscript: (text) => {
+      onFallbackChange: setVoiceCloudFallback,
+      onTranscript: (text, meta) => {
         setInterimSpeech("");
-        if (voiceModeOn) {
-          void sendPrompt(text);
-        } else {
-          setDraft((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
-          textareaRef.current?.focus();
-        }
+        void handleVoiceTranscriptRef.current(text, meta);
       },
       onError: (msg) => toast("Voice input", msg),
     });
+    vc.setVadEndpointMs(compSettings?.voice_endpoint_ms ?? 320);
     voiceRef.current = vc;
     return () => vc.dispose();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [voiceModeOn, currentBotId, activeSession?.id]);
+  }, [compSettings?.voice_endpoint_ms]);
 
   useEffect(() => {
-    if (!activeSession || (activeSession.status !== "running" && activeSession.status !== "needs_human")) {
+    if (!activeSession || !isLiveJob(activeSession)) {
       return;
     }
     const id = activeSession.id;
+    const speakOnceForEvent = (key: string, message: string) => {
+      if (!(voiceModeOn || activeBot?.auto_speak)) return;
+      if (spokenEventsRef.current.has(key)) return;
+      spokenEventsRef.current.add(key);
+      void voiceRef.current?.speak(message, {
+        voice: activeBot?.voice,
+        botId: activeBot?.id,
+      });
+    };
     const handleTerminal = (full: ComputerSession) => {
       if (
         full.final_reply &&
@@ -653,10 +880,13 @@ export function AssistantWorkspace({
         lastSpokenSessionRef.current !== full.id
       ) {
         lastSpokenSessionRef.current = full.id;
+        spokenEventsRef.current.add(`${full.id}:${full.status}`);
         void voiceRef.current?.speak(full.final_reply, {
           voice: activeBot?.voice,
           botId: activeBot?.id,
         });
+      } else if (full.status === "failed") {
+        speakOnceForEvent(`${full.id}:failed`, full.error ? `The job failed: ${full.error}` : "The job failed.");
       }
     };
 
@@ -665,7 +895,14 @@ export function AssistantWorkspace({
       closeStream = subscribeComputerStream(id, {
         onSnapshot: (snap) => {
           setTurns((prev) => prev.map((t) => (t.id === snap.id ? snap : t)));
-          if (snap.status !== "running" && snap.status !== "needs_human") {
+          if (snap.status === "needs_human") {
+            const msg =
+              snap.handoff?.category === "secret"
+                ? "I've put it on your screen."
+                : `Waiting on you: ${snap.handoff?.reason || "needs your input"}`;
+            speakOnceForEvent(`${snap.id}:needs_human:${snap.handoff?.id ?? ""}`, msg);
+          }
+          if (!isLiveJob(snap)) {
             loadSessions();
             handleTerminal(snap);
             closeStream?.();
@@ -677,11 +914,56 @@ export function AssistantWorkspace({
           const needsRefresh =
             evKind === "handoff" || evKind === "needs_human" || evKind === "done";
           const terminal = evKind === "done";
+          const effCard = evKind === "card" ? (data.card as BotCard | undefined) : undefined;
+          const effPage = evKind === "page" ? (data.page as BotPage | undefined) : undefined;
+          const effNoted =
+            evKind === "noted"
+              ? (
+                  typeof data.text === "string" && data.text.trim()
+                    ? data.text.trim()
+                    : typeof (data.noted as { content?: unknown } | undefined)?.content === "string"
+                      ? String((data.noted as { content?: string }).content).trim()
+                      : ""
+                ).replace(/^Noted:\s*/i, "")
+              : "";
           setTurns((prev) =>
             prev.map((t) =>
               t.id === id ? applyComputerStreamEvent(t, eventName, data).next : t,
             ),
           );
+          if (effCard) {
+            setBotCards((prev) => [...prev.filter((x) => x.id !== effCard.id), effCard]);
+            if (effCard.kind === "draft" && (voiceModeOn || activeBot?.auto_speak)) {
+              lastReadbackAtRef.current = Date.now();
+              lastDraftEditedRef.current = false;
+              speakOnceForEvent(`card:${effCard.id}`, `Draft ready: ${effCard.prompt}`);
+            }
+          }
+          if (effPage) {
+            setBotPages((prev) => [effPage, ...prev.filter((x) => x.id !== effPage.id)]);
+          }
+          if (effNoted) {
+            setNotedLines((prev) => (prev.includes(effNoted) ? prev : [...prev, effNoted]));
+          }
+          if (terminal || evKind === "card" || evKind === "page") {
+            loadBotWork(currentBotId);
+          }
+          if (
+            evKind === "milestone" &&
+            voiceModeOn &&
+            compSettings?.voice_milestone_narration &&
+            typeof data.summary === "string" &&
+            data.summary.trim()
+          ) {
+            const now = Date.now();
+            if (now - lastMilestoneSpokenAtRef.current >= 8000 && voicePhase === "idle") {
+              lastMilestoneSpokenAtRef.current = now;
+              void voiceRef.current?.speak(data.summary.trim(), {
+                voice: activeBot?.voice,
+                botId: activeBot?.id,
+              });
+            }
+          }
           if (hasPreview) {
             setDrawerOpen(true);
             setDrawerTab("canvas");
@@ -690,7 +972,13 @@ export function AssistantWorkspace({
             void api.getComputerSession(id).then((full) => {
               setTurns((prev) => prev.map((t) => (t.id === full.id ? full : t)));
               loadSessions();
-              if (full.status !== "running" && full.status !== "needs_human") {
+              if (full.status === "needs_human") {
+                const msg =
+                  full.handoff?.category === "secret"
+                    ? "I've put it on your screen."
+                    : `Waiting on you: ${full.handoff?.reason || "needs your input"}`;
+                speakOnceForEvent(`${full.id}:needs_human:${full.handoff?.id ?? ""}`, msg);
+              } else if (full.status !== "running" && full.status !== "needs_human") {
                 handleTerminal(full);
               }
             });
@@ -903,7 +1191,7 @@ export function AssistantWorkspace({
     setCapturing(true);
     setError(null);
     try {
-      const shot = await api.computerScreen({ compact: isVirtual });
+      const shot = await api.computerScreen({ compact: true });
       if (shot.hash) lastMonitorHash.current = shot.hash;
       if (shot.data) setScreen({ mime: shot.mime, data: shot.data, info: shot.info });
       if (openDrawer) toggleDrawer(true, "screen");
@@ -918,7 +1206,10 @@ export function AssistantWorkspace({
     setError(null);
     try {
       const res = await api.computerAct(body);
-      if (res.screen) setScreen(res.screen);
+      if (res.screen?.hash) lastMonitorHash.current = res.screen.hash;
+      if (res.screen?.data) {
+        setScreen({ mime: res.screen.mime, data: res.screen.data, info: res.screen.info });
+      }
       if (doneToast) toast(doneToast, res.result);
       return res.result;
     } catch (err) {
@@ -1047,9 +1338,16 @@ export function AssistantWorkspace({
         attachments: attachmentIds.length > 0 ? attachmentIds : undefined,
       });
       setTurns((prev) => [...prev.filter((t) => (t.bot_id || "taskmaster-pa") === currentBotId), started]);
+      if (started.is_inline === false && started.ack_line && voiceModeOn) {
+        void voiceRef.current?.speak(started.ack_line, {
+          voice: activeBot?.voice,
+          botId: activeBot?.id,
+        });
+      }
       setDraft("");
       setAttachedDocs([]);
       loadSessions();
+      loadBotWork(currentBotId);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1063,23 +1361,18 @@ export function AssistantWorkspace({
     if (!trimmed) return;
     if (executeSlashIfExact(trimmed)) return;
     if (activeSession?.status === "running") {
-      setQueuedPrompt(trimmed);
-      setDraft("");
-      toast("Message queued", "Will send automatically after this turn finishes");
+      const steer = parseSteerCommand(trimmed);
+      if (steer) {
+        setDraft("");
+        void steerJob(steer);
+      } else {
+        void askJob(trimmed);
+      }
       return;
     }
     historyCursorRef.current = null;
     void sendPrompt(draft);
   };
-
-  useEffect(() => {
-    if (queuedPrompt && activeSession?.status !== "running" && !launching) {
-      const next = queuedPrompt;
-      setQueuedPrompt(null);
-      void sendPrompt(next);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [queuedPrompt, activeSession?.status, launching]);
 
   const executeSlashIfExact = (text: string): boolean => {
     const cmd = text.trim().toLowerCase();
@@ -1285,9 +1578,13 @@ export function AssistantWorkspace({
       if (!trimmed) return;
       if (executeSlashIfExact(trimmed)) return;
       if (activeSession?.status === "running") {
-        setQueuedPrompt(trimmed);
-        setDraft("");
-        toast("Message queued", "Will send automatically after this turn finishes");
+        const steer = parseSteerCommand(trimmed);
+        if (steer) {
+          setDraft("");
+          void steerJob(steer);
+        } else {
+          void askJob(trimmed);
+        }
         return;
       }
       if (!launching) {
@@ -1333,6 +1630,42 @@ export function AssistantWorkspace({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setResuming(false);
+    }
+  };
+
+  /** Ask the running job a question. The worker keeps going; the chat side answers. */
+  const askJob = async (question: string): Promise<string | null> => {
+    if (!activeSession) return null;
+    setDraft("");
+    try {
+      const res = await api.askComputerSession(activeSession.id, question);
+      setTurns((prev) =>
+        prev.map((t) => {
+          if (t.id !== activeSession.id) return t;
+          const job = t.job ?? { milestones: [], asides: [], steers: [] };
+          const seen = job.asides.some((a) => a.ts === res.aside.ts && a.question === res.aside.question);
+          const base = res.session ? { ...res.session, latest_screen: t.latest_screen } : t;
+          const baseJob = base.job ?? job;
+          return seen || res.session ? base : { ...base, job: { ...baseJob, asides: [...baseJob.asides, res.aside] } };
+        }),
+      );
+      return res.aside?.answer ?? null;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  /** Steer the running job: the instruction reaches the worker with its next step. */
+  const steerJob = async (text: string) => {
+    if (!activeSession) return;
+    try {
+      const res = await api.steerComputerSession(activeSession.id, text);
+      toast(res.outcome === "resumed" ? "Sent, and it picked back up" : "Steer sent", text);
+      const updated = await api.getComputerSession(activeSession.id);
+      setTurns((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -1391,21 +1724,6 @@ export function AssistantWorkspace({
           ))}
         </div>
       )}
-      {queuedPrompt && (
-        <div className="comp-queued-bar small row between gap" data-testid="comp-queued-bar">
-          <span className="clip">
-            <strong>Queued next:</strong> {queuedPrompt}
-          </span>
-          <button
-            type="button"
-            className="comp-attach-rm"
-            onClick={() => setQueuedPrompt(null)}
-            aria-label="Cancel queued message"
-          >
-            <X size={11} />
-          </button>
-        </div>
-      )}
       {interimSpeech && (
         <div className="comp-voice-interim small muted">
           <Mic size={11} aria-hidden /> <span>{interimSpeech}</span>
@@ -1446,7 +1764,9 @@ export function AssistantWorkspace({
         placeholder={
           attachedDocs.length > 0
             ? "Describe how to edit or reformat the attached file(s)…"
-            : `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @bot, $skill)`
+            : activeSession?.status === "running"
+              ? "Ask how it's going. It keeps working. /steer to redirect"
+              : `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @bot, $skill)`
         }
         aria-label={mode === "computer" ? "Computer message" : "Bot message"}
         disabled={launching}
@@ -1556,11 +1876,11 @@ export function AssistantWorkspace({
             <button
               type="submit"
               className="comp-send-btn"
-              title="Queue follow-up message (Enter)"
-              aria-label="Queue message"
-              data-testid="comp-queue-btn"
+              title="Ask without interrupting (Enter). /steer to redirect it."
+              aria-label="Ask the running job"
+              data-testid="comp-ask-btn"
             >
-              <Plus size={15} />
+              <ArrowUp size={15} />
             </button>
           ) : activeSession?.status === "running" ? (
             <button
@@ -1634,32 +1954,9 @@ export function AssistantWorkspace({
               )}
             </div>
             {inSandbox && activeSession && (
-              <div className="comp-live-pill" role="status" aria-live="polite">
-                <span
-                  className={`comp-dot ${
-                    activeSession.status === "needs_human" ? "comp-dot-needs_human" : "comp-dot-running"
-                  }`}
-                />
-                <span>{activeSession.status === "needs_human" ? "Human needed" : "Working"}</span>
-                {activeSession.status === "needs_human" ? (
-                  <button
-                    type="button"
-                    className="comp-pill-action"
-                    disabled={resuming}
-                    onClick={() => void resumeHandoff()}
-                  >
-                    <Play size={10} /> {resuming ? "Resuming…" : "Done"}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="comp-pill-action"
-                    onClick={() => void stopSession()}
-                  >
-                    <Square size={10} /> Stop
-                  </button>
-                )}
-              </div>
+              <span className="comp-live-status small" role="status" aria-live="polite" data-testid="bot-live-status">
+                {jobStatusLine(activeSession, Math.floor(Date.now() / 1000))}
+              </span>
             )}
           </div>
 
@@ -1925,6 +2222,8 @@ export function AssistantWorkspace({
                       : undefined);
                   const hasReasoningTrail = Boolean(turn.stream_thought?.trim()) || reasoningHints.length > 0;
                   const isWorking = turn.status === "running";
+                  const isLive = isLiveJob(turn);
+                  const asides = turn.job?.asides ?? [];
                   const isFailed = turn.status === "failed";
                   const isLimit = Boolean(turn.limit);
 
@@ -1962,22 +2261,38 @@ export function AssistantWorkspace({
                               flat
                             />
                             <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
-                            {(isWorking || isFailed || turn.status === "needs_human") && (
-                              <span className={`comp-status-tag comp-status-${turn.status}`}>
-                                {isWorking && <span className="spin" aria-hidden />}
-                                {turn.status.replace("_", " ")}
-                              </span>
+                            {isFailed && (
+                              <span className={`comp-status-tag comp-status-${turn.status}`}>failed</span>
                             )}
                           </div>
 
-                          {isWorking && latestHint && (
-                            <div className="comp-live-activity small">
-                              <span className="spin" aria-hidden />
-                              <span>{latestHint}…</span>
+                          {isLive && !turn.is_inline && (turn.id === activeSession?.id || turn.status === "paused") && (
+                            <BotJobCard
+                              turn={turn}
+                              onSteer={steerJob}
+                              onStop={stopSession}
+                              voiceStateLine={formatVoiceStateLine(voicePhase, voiceCloudFallback)}
+                              onResume={async () => {
+                                const next = await api.resumeComputerSession(turn.id);
+                                setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
+                              }}
+                              onSwitchProvider={() => navigate("/providers")}
+                            />
+                          )}
+
+                          {asides.length > 0 && (
+                            <div className="job-asides" data-testid="bot-job-asides">
+                              {asides.map((a) => (
+                                <div key={`${a.ts}-${a.question}`} className="job-aside">
+                                  <div className="job-aside-q">{a.question}</div>
+                                  <div className="job-aside-a">{a.answer}</div>
+                                </div>
+                              ))}
                             </div>
                           )}
 
-                          {hasReasoningTrail && (
+
+                          {hasReasoningTrail && !isLive && (
                             <details
                               className={`comp-reasoning-drop ${turn.stream_thought?.trim() ? "comp-thought-stream" : ""}`}
                               data-testid="comp-reasoning-trail"
@@ -2020,7 +2335,7 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {specialists.length > 0 && (
+                          {specialists.length > 0 && !isLive && (
                             <div className="comp-specialists">
                               {specialists.map((sp) => (
                                 <div key={sp.id} className="comp-specialist-card small">
@@ -2042,7 +2357,7 @@ export function AssistantWorkspace({
                             </div>
                           )}
 
-                          {turn.latest_screen && (
+                          {turn.latest_screen && !isLive && (
                             <button
                               type="button"
                               className="comp-inline-shot"
@@ -2071,8 +2386,8 @@ export function AssistantWorkspace({
                                 <div className="row gap small">
                                   <Hand size={14} aria-hidden />
                                   <span className="strong">Human action needed</span>
-                                  <span className="comp-handoff-pill mono">
-                                    {turn.handoff.category}
+                                  <span className="mono small muted">
+                                    · {turn.handoff.category}
                                   </span>
                                 </div>
                                 <span className="small muted">{turn.handoff.agent_name}</span>
@@ -2136,6 +2451,12 @@ export function AssistantWorkspace({
                                   }}
                                 />
                               ))}
+                            </div>
+                          )}
+
+                          {turn.ack_line && !turn.final_reply && (
+                            <div className="comp-bot-reply small muted" data-testid="bot-ack-line">
+                              {turn.ack_line}
                             </div>
                           )}
 
@@ -2282,6 +2603,82 @@ export function AssistantWorkspace({
                     </div>
                   );
                 })}
+                {notedLines.length > 0 && (
+                  <div className="bot-noted-stack" data-testid="bot-noted-list">
+                    {notedLines.map((line, i) => (
+                      <div key={i} className="bot-noted-row small muted row between gap">
+                        <span>Noted: {line}</span>
+                        <button
+                          type="button"
+                          className="ghost small"
+                          onClick={() => toggleDrawer(true, "memory")}
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {openPage && <PageView page={openPage} onClose={() => setOpenPage(null)} />}
+                {botCards.length > 0 && (
+                  <div className="bot-card-stack" data-testid="bot-card-stack">
+                    {botCards.map((c) => (
+                      <BotCardView
+                        key={c.id}
+                        card={c}
+                        busy={cardBusy}
+                        onAnswer={async (card, body) => {
+                          setCardBusy(true);
+                          try {
+                            const res = await api.answerBotCard(currentBotId, card.id, body);
+                            const notedText =
+                              typeof res.noted === "string"
+                                ? res.noted
+                                : res.noted?.text ?? "";
+                            if (notedText) {
+                              const cleanNote = notedText.replace(/^Noted:\s*/i, "").trim();
+                              if (cleanNote) {
+                                setNotedLines((prev) =>
+                                  prev.includes(cleanNote) ? prev : [...prev, cleanNote],
+                                );
+                              }
+                            }
+                            loadBotWork(currentBotId);
+                            loadBots();
+                          } catch (err) {
+                            toast("Card update failed", err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setCardBusy(false);
+                          }
+                        }}
+                        onSendDraft={async (card) => {
+                          setCardBusy(true);
+                          try {
+                            await api.sendBotDraftCard(currentBotId, card.id, { via: "tap" });
+                            toast("Sent");
+                            loadBotWork(currentBotId);
+                          } catch (err) {
+                            toast("Send failed", err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setCardBusy(false);
+                          }
+                        }}
+                        onOpenPage={(pageId) => {
+                          const existing = botPages.find((p) => p.id === pageId);
+                          if (existing) {
+                            setOpenPage(existing);
+                          } else {
+                            void api.botPage(currentBotId, pageId).then(
+                              (res) => setOpenPage(res.page),
+                              (err) => toast("Could not open Page", err instanceof Error ? err.message : String(err)),
+                            );
+                          }
+                        }}
+                        onOpenConnectors={() => navigate("/settings?tab=tools#mcp-servers")}
+                      />
+                    ))}
+                  </div>
+                )}
                 <div ref={messagesEndRef} />
               </div>
             </div>
@@ -2320,6 +2717,24 @@ export function AssistantWorkspace({
                   onClick={() => setDrawerTab("canvas")}
                 >
                   Canvas{sessionCanvasPreviews.length > 0 ? ` (${sessionCanvasPreviews.length})` : ""}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "pages"}
+                  className={`comp-drawer-tab ${drawerTab === "pages" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("pages")}
+                >
+                  Pages{botPages.length > 0 ? ` (${botPages.length})` : ""}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "tasks"}
+                  className={`comp-drawer-tab ${drawerTab === "tasks" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("tasks")}
+                >
+                  Tasks{botTasks.length > 0 ? ` (${botTasks.length})` : ""}
                 </button>
                 <button
                   type="button"
@@ -2424,6 +2839,68 @@ export function AssistantWorkspace({
           <div className="comp-drawer-body">
             {drawerTab === "canvas" ? (
               <MuseCanvasPanel previews={sessionCanvasPreviews} />
+            ) : drawerTab === "pages" ? (
+              <div className="ops-stack" data-testid="bot-pages-list">
+                {botPages.length === 0 ? (
+                  <div className="small muted">No saved pages yet for {activeBot?.name || "this bot"}.</div>
+                ) : (
+                  botPages.map((pg) => (
+                    <button
+                      key={pg.id}
+                      type="button"
+                      className="bot-card-row"
+                      onClick={() => setOpenPage(pg)}
+                    >
+                      <div className="stack" style={{ textAlign: "left" }}>
+                        <span className="strong small">{pg.title}</span>
+                        {pg.summary && <span className="muted small clip">{pg.summary}</span>}
+                      </div>
+                    </button>
+                  ))
+                )}
+              </div>
+            ) : drawerTab === "tasks" ? (
+              <div className="ops-stack" data-testid="bot-tasks-list">
+                {botTasks.length === 0 ? (
+                  <div className="small muted">No background tasks tracked yet.</div>
+                ) : (
+                  botTasks.map((tk) => (
+                    <div key={tk.id} className="bot-inline-card">
+                      <div className="row between gap">
+                        <span className="strong small clip">{tk.title}</span>
+                        <span className="mono small muted">{tk.status}</span>
+                      </div>
+                      {tk.body && <div className="small muted">{tk.body}</div>}
+                      {tk.result_ref && (
+                        <div className="bot-card-actions">
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() =>
+                              void api.botPage(currentBotId, tk.result_ref!).then((r) => setOpenPage(r.page))
+                            }
+                          >
+                            Open Page
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+                {watchRuns.length > 0 && (
+                  <div className="ops-stack" style={{ marginTop: 12 }}>
+                    <div className="small strong">Watch history</div>
+                    {watchRuns.slice(0, 10).map((wr) => (
+                      <div key={wr.id} className="row between gap small muted">
+                        <span className="clip">{(wr.sources ?? []).join(", ") || wr.routine_id}</span>
+                        <span className="mono">
+                          {wr.outcome} ({wr.new_items} new / {wr.kept_alert} alert)
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             ) : drawerTab === "memory" ? (
               <UserMemoryPanel />
             ) : drawerTab === "logs" ? (

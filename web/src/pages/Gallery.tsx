@@ -119,7 +119,8 @@ function useShot(run: RunSummary, visible: boolean): { shot: string | null | und
       api
         .screens(run.id)
         .then(async (pages) => {
-          const last = pages[pages.length - 1];
+          const primary = pages.filter((p) => !p.includes("--"));
+          const last = primary[primary.length - 1] ?? pages[pages.length - 1];
           const url = last ? await api.screen(run.id, last) : null;
           shots.set(key, url);
           if (!stale) setShot(url);

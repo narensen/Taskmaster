@@ -135,6 +135,8 @@ pub enum Event {
     /// A cancelled run was resumed: pages that already passed stay passed, and only
     /// unfinished pages are queued again.
     Resumed,
+    /// A fast-path worker escalated back to full Master Planning with partial-work handover.
+    EscalateToPlanner,
     Cancelled,
 }
 
@@ -251,6 +253,15 @@ impl Run {
                 self.phase = RunPhase::Planning;
                 self.plan = None;
                 self.pages.clear();
+            }
+            (RunPhase::Building, Event::EscalateToPlanner) => {
+                self.phase = RunPhase::Planning;
+                self.plan = None;
+                self.pages.clear();
+                self.dirty.clear();
+                self.pending_findings.clear();
+                self.phase_at = 0;
+                self.next_phase = None;
             }
             (RunPhase::Building, Event::PageFresh { page }) => {
                 let Some(p) = self.pages.get_mut(&page) else { return out };

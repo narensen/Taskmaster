@@ -175,7 +175,9 @@ pub fn upsert_with_client_secret(
         .flatten()
         .is_some_and(|v| !v.trim().is_empty());
     server.name = name.clone();
-    for (k, v) in secret_env {
+    let mut moved_secrets = secret_env.clone();
+    server.headers = vault_secret_headers(&server.headers, &mut moved_secrets);
+    for (k, v) in &moved_secrets {
         if !v.trim().is_empty() {
             crate::secrets::register_secret(v);
             vault.set("taskmaster-mcp", &format!("{name}:{k}"), v)?;
@@ -234,6 +236,20 @@ pub fn pin_schema_hash(project: &Path, name: &str, hash: Option<String>) -> anyh
     let updated = srv.clone();
     save_all(project, &servers)?;
     Ok(Some(updated))
+}
+
+/// Plain-text connector health status per Section 4.13 (`connected`, `needs sign-in`, `tools changed`, `disabled`).
+pub fn connector_health_label(server: &UserMcpServer, schema_changed: bool) -> &'static str {
+    if !server.enabled {
+        return "disabled";
+    }
+    if schema_changed {
+        return "tools changed";
+    }
+    if server.oauth.is_some() && !server.oauth_connected {
+        return "needs sign-in";
+    }
+    "connected"
 }
 
 /// Persist an auto-registered OAuth `client_id` (from RFC 7591 DCR or CIMD) alongside any client secret.
@@ -339,6 +355,23 @@ pub fn expand_env_refs(input: &str) -> Result<String, String> {
     expand_env_refs_with(input, &|k| std::env::var(k).ok())
 }
 
+/// Expand `${NAME}`, checking the server's vaulted secrets in `SecretVault` before OS env vars.
+pub fn expand_server_refs(
+    server_name: &str,
+    vault: &dyn SecretVault,
+    input: &str,
+) -> Result<String, String> {
+    expand_env_refs_with(input, &|k| {
+        if let Ok(Some(v)) = vault.get("taskmaster-mcp", &format!("{server_name}:{k}"))
+            && !v.trim().is_empty()
+        {
+            crate::secrets::register_secret(&v);
+            return Some(v);
+        }
+        std::env::var(k).ok()
+    })
+}
+
 /// Resolve enabled user MCP servers for `role` into harness-ready specs, hydrating any
 /// secret environment variables from `vault`, expanding `${VAR}` / `${env:VAR}` / `${VAR:-default}`
 /// references, and registering resolved secrets for log redaction.
@@ -428,6 +461,48 @@ fn looks_secret_key(k: &str) -> bool {
         || lower.contains("key")
         || lower.contains("pass")
         || lower.contains("auth")
+}
+
+/// True when an HTTP header name can carry credentials, cookies, or request signatures.
+pub fn looks_secret_header_name(k: &str) -> bool {
+    let lower = k.trim().to_ascii_lowercase();
+    looks_secret_key(&lower)
+        || lower.contains("cookie")
+        || lower.contains("signature")
+        || lower.ends_with("-sig")
+        || lower == "sig"
+}
+
+fn vault_secret_headers(
+    raw_headers: &BTreeMap<String, String>,
+    secret_env: &mut BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut sanitized = BTreeMap::new();
+    for (hk, hv) in raw_headers {
+        let trimmed = hv.trim();
+        if looks_secret_header_name(hk) && !hv.contains("${") && !trimmed.is_empty() {
+            let clean_key: String = hk
+                .trim()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+                .collect();
+            let env_key = format!("HEADER_{clean_key}");
+            if let Some(bearer) = trimmed.strip_prefix("Bearer ").or_else(|| trimmed.strip_prefix("bearer ")) {
+                let tok = bearer.trim();
+                if !tok.is_empty() {
+                    secret_env.insert(env_key.clone(), tok.to_string());
+                    sanitized.insert(hk.clone(), format!("Bearer ${{{env_key}}}"));
+                    continue;
+                }
+            } else {
+                secret_env.insert(env_key.clone(), trimmed.to_string());
+                sanitized.insert(hk.clone(), format!("${{{env_key}}}"));
+                continue;
+            }
+        }
+        sanitized.insert(hk.clone(), hv.clone());
+    }
+    sanitized
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -666,15 +741,7 @@ pub fn import_agent_mcp_from(
             secret_env.insert(k, v);
         }
     }
-    let mut headers = BTreeMap::new();
-    for (k, v) in raw.headers {
-        if looks_secret_key(&k) && !v.contains("${") {
-            let trimmed = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).unwrap_or(&v);
-            secret_env.insert(k, trimmed.to_string());
-        } else {
-            headers.insert(k, v);
-        }
-    }
+    let headers = vault_secret_headers(&raw.headers, &mut secret_env);
     let srv = UserMcpServer {
         name: raw.meta.name,
         transport: raw.meta.transport,
@@ -780,5 +847,66 @@ mod tests {
         assert_eq!(vault.get("taskmaster-mcp", "linear:LINEAR_API_KEY").unwrap().as_deref(), Some("lin_secret_xyz"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http_header_vaulting_preserves_shape_cookies_and_non_bearer_keys() {
+        let dir = std::env::temp_dir().join(format!("tm-mcp-hdrs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = OsKeychain::new(dir.join("vault.json"));
+
+        let srv = UserMcpServer {
+            name: "stripe".into(),
+            transport: "http".into(),
+            command: String::new(),
+            url: Some("https://mcp.stripe.com".into()),
+            headers: BTreeMap::from([
+                ("X-API-Key".into(), "sk_live_abc123".into()),
+                ("Cookie".into(), "sid=topsecret".into()),
+                ("Authorization".into(), "Bearer tok_bearer_999".into()),
+                ("X-Env-Header".into(), "${EXISTING_ENV}".into()),
+            ]),
+            oauth: None,
+            oauth_connected: false,
+            args: vec![],
+            env: BTreeMap::new(),
+            secret_env_keys: vec![],
+            roles: vec!["worker".into()],
+            enabled: true,
+            require_approval: true,
+            lazy: false,
+            pooled: false,
+            pinned_schema_hash: None,
+            description: None,
+        };
+        let saved = upsert(&dir, &vault, srv, &BTreeMap::new()).unwrap();
+        assert_eq!(saved.headers.get("X-API-Key").map(String::as_str), Some("${HEADER_X_API_KEY}"));
+        assert_eq!(saved.headers.get("Cookie").map(String::as_str), Some("${HEADER_COOKIE}"));
+        assert_eq!(
+            saved.headers.get("Authorization").map(String::as_str),
+            Some("Bearer ${HEADER_AUTHORIZATION}")
+        );
+        assert_eq!(saved.headers.get("X-Env-Header").map(String::as_str), Some("${EXISTING_ENV}"));
+
+        let raw = std::fs::read_to_string(dir.join(".taskmaster/mcp_servers.json")).unwrap();
+        assert!(!raw.contains("sk_live_abc123"));
+        assert!(!raw.contains("sid=topsecret"));
+        assert!(!raw.contains("tok_bearer_999"));
+
+        assert_eq!(
+            expand_server_refs("stripe", &vault, saved.headers.get("X-API-Key").unwrap()).unwrap(),
+            "sk_live_abc123"
+        );
+        assert_eq!(
+            expand_server_refs("stripe", &vault, saved.headers.get("Cookie").unwrap()).unwrap(),
+            "sid=topsecret"
+        );
+        assert_eq!(
+            expand_server_refs("stripe", &vault, saved.headers.get("Authorization").unwrap()).unwrap(),
+            "Bearer tok_bearer_999"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,6 +35,44 @@ const MAX_SESSIONS: usize = 30;
 const MAX_ACTIVITY_PER_AGENT: usize = 40;
 const MAX_STEPS_PER_SESSION: usize = 80;
 const MAX_SPECIALISTS_PER_SESSION: usize = 4;
+/// A steer not picked up by the worker's next Taskmaster tool call within this long falls
+/// back to redirecting the run as a chained turn.
+const STEER_FALLBACK_SECS: u64 = 45;
+const ASK_MODEL_TIMEOUT_SECS: u64 = 30;
+
+/// What happened to a steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerOutcome {
+    /// Queued for the running worker's next tool result.
+    Queued,
+    /// The job was waiting on the human; the steer was the reply and it resumed.
+    Resumed,
+    /// Nothing to steer (unknown, finished, or empty).
+    Rejected,
+}
+
+fn job_view<'a>(s: &'a ComputerSession, now: u64, screen_info: Option<&'a str>) -> crate::bot_jobs::JobView<'a> {
+    let end = if s.status == "running" || s.status == "needs_human" || s.status == "paused" {
+        now
+    } else {
+        s.steps.last().map(|st| st.ts).unwrap_or(now).max(s.created_at)
+    };
+    crate::bot_jobs::JobView {
+        status: s.status.as_str(),
+        elapsed_secs: end.saturating_sub(s.created_at),
+        action_count: s.steps.len(),
+        handoff_reason: s.handoff.as_ref().map(|h| h.reason.as_str()),
+        error: s.error.as_deref(),
+        last_step: s.steps.last().map(|st| (normalize_tool_name(&st.tool), st.summary.as_str())),
+        screen_info,
+        limit_reset: s.limit.as_ref().and_then(|l| l.reset.as_deref()),
+    }
+}
+
+fn compute_status_line(s: &ComputerSession) -> String {
+    crate::bot_jobs::status_line(&job_view(s, unix_now(), None))
+}
 
 fn computer_settings_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -74,6 +112,9 @@ fn default_stall_secs() -> u64 {
 fn default_settle_ms() -> u64 {
     120
 }
+fn default_voice_endpoint_ms() -> u64 {
+    320
+}
 
 /// Dedicated settings for Computer Team & Routines, completely separate from coding worker roles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +149,18 @@ pub struct ComputerSettings {
     pub strict_verification: bool,
     #[serde(default = "default_true")]
     pub allow_terminal: bool,
+    /// Voice assistant: require explicit read-back + PTT + "send it now" when true; default off (tap-to-send).
+    #[serde(default)]
+    pub voice_send_enabled: bool,
+    /// Opt-in spoken milestone narration during running background jobs.
+    #[serde(default)]
+    pub voice_milestone_narration: bool,
+    /// Fallback to configured cloud provider STT/TTS only when local speech engine cannot run.
+    #[serde(default = "default_true")]
+    pub voice_cloud_fallback: bool,
+    /// Silero / adaptive VAD silence endpointing threshold in milliseconds.
+    #[serde(default = "default_voice_endpoint_ms")]
+    pub voice_endpoint_ms: u64,
 }
 
 impl Default for ComputerSettings {
@@ -130,6 +183,10 @@ impl Default for ComputerSettings {
             capture_settle_ms: default_settle_ms(),
             strict_verification: true,
             allow_terminal: true,
+            voice_send_enabled: false,
+            voice_milestone_narration: false,
+            voice_cloud_fallback: true,
+            voice_endpoint_ms: default_voice_endpoint_ms(),
         }
     }
 }
@@ -159,6 +216,7 @@ impl ComputerSettings {
         self.timeout_secs = self.timeout_secs.clamp(60, 1800);
         self.stall_secs = self.stall_secs.clamp(20, 300);
         self.capture_settle_ms = self.capture_settle_ms.clamp(0, 2000);
+        self.voice_endpoint_ms = self.voice_endpoint_ms.clamp(180, 1500);
         self
     }
 }
@@ -276,6 +334,10 @@ pub struct ComputerLimit {
     pub sentence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<String>,
 }
 
 impl ComputerLimit {
@@ -291,7 +353,16 @@ impl ComputerLimit {
             provider: r.provider.clone(),
             sentence: r.sentence(),
             reset: r.reset.clone(),
+            retry_at_unix: None,
+            disposition: None,
         }
+    }
+
+    fn from_reported_with_retry(r: &reply::ReportedLimit, retry_at_unix: Option<u64>, disposition: &str) -> Self {
+        let mut out = Self::from_reported(r);
+        out.retry_at_unix = retry_at_unix;
+        out.disposition = Some(disposition.to_string());
+        out
     }
 }
 
@@ -340,6 +411,12 @@ pub struct ComputerStreamEvent {
     pub artifact: Option<DocArtifact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HumanHandoff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card: Option<crate::bot_cards::Card>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<crate::bot_cards::BotPage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noted: Option<Value>,
 }
 
 impl ComputerStreamEvent {
@@ -358,6 +435,9 @@ impl ComputerStreamEvent {
             preview: None,
             artifact: None,
             handoff: None,
+            card: None,
+            page: None,
+            noted: None,
         }
     }
 }
@@ -413,6 +493,15 @@ pub struct ComputerSession {
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_line: Option<String>,
+    #[serde(default)]
+    pub is_inline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Background-job state: milestones, mid-run questions, and steers.
+    #[serde(default)]
+    pub job: crate::bot_jobs::JobState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -432,6 +521,9 @@ pub struct ComputerSessionSummary {
     pub step_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub status_line: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_milestone: Option<String>,
 }
 
 struct SteerLaunchCtx {
@@ -448,6 +540,10 @@ pub struct ComputerTeamManager {
     handles: Mutex<HashMap<String, AbortHandle>>,
     handoffs: Mutex<HashMap<String, oneshot::Sender<HandoffDecision>>>,
     steer_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
+    /// Saved launch context for quota-paused sessions so UI Resume/Switch can relaunch after wait/exit.
+    paused_ctx: Mutex<HashMap<String, SteerLaunchCtx>>,
+    /// Steers waiting to ride along with the worker's next Taskmaster tool result.
+    steer_inbox: Mutex<HashMap<String, Vec<String>>>,
     stream_tx: broadcast::Sender<(String, ComputerStreamEvent)>,
 }
 
@@ -484,6 +580,8 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
+            paused_ctx: Mutex::new(HashMap::new()),
+            steer_inbox: Mutex::new(HashMap::new()),
             stream_tx,
         }
     }
@@ -498,6 +596,8 @@ impl ComputerTeamManager {
             handles: Mutex::new(HashMap::new()),
             handoffs: Mutex::new(HashMap::new()),
             steer_ctx: Mutex::new(HashMap::new()),
+            paused_ctx: Mutex::new(HashMap::new()),
+            steer_inbox: Mutex::new(HashMap::new()),
             stream_tx,
         }
     }
@@ -661,6 +761,8 @@ impl ComputerTeamManager {
                     agent_count: s.agents.len(),
                     step_count: s.steps.len(),
                     error: s.error.clone(),
+                    status_line: compute_status_line(s),
+                    latest_milestone: s.job.latest_milestone().map(|m| m.text.clone()),
                 })
             })
             .collect()
@@ -672,6 +774,7 @@ impl ComputerTeamManager {
 
     pub fn get(&self, id: &str) -> Option<ComputerSession> {
         let mut s = self.sessions.lock().unwrap().get(id).cloned()?;
+        s.job.status_line = compute_status_line(&s);
         if let Some((b64, info)) = crate::computer_use::last_capture() {
             let mime = if b64.starts_with("/9j/") { "image/jpeg" } else { "image/png" };
             s.latest_screen = Some(ScreenSnapshot {
@@ -732,6 +835,15 @@ impl ComputerTeamManager {
                                 agent.report = "Cancelled by user.".into();
                             }
                         }
+                    }
+                    let ts = unix_now();
+                    let got_to = session.job.latest_milestone().map(|m| m.text.clone());
+                    session.job.push_milestone(ts, "Stopped", "stopped");
+                    if session.final_reply.trim().is_empty() {
+                        session.final_reply = match got_to {
+                            Some(m) => format!("Stopped. Got as far as: {m}."),
+                            None => "Stopped before the first checkpoint.".into(),
+                        };
                     }
                     cancelled_snapshot = Some(session.clone());
                 }
@@ -795,6 +907,9 @@ impl ComputerTeamManager {
     /// Resume a session paused for human intervention (login, credit card, CAPTCHA, etc.).
     pub fn resume_handoff(&self, id: &str, note: Option<String>) -> bool {
         let tx = self.handoffs.lock().unwrap().remove(id);
+        if tx.is_some() {
+            self.add_milestone(id, "Back to work after your reply", "progress");
+        }
         crate::desktop_overlay::set_state("running", "");
         crate::desktop_overlay::set_next_act("Resuming", "Continuing task…");
         self.update_session(id, |s| {
@@ -817,22 +932,187 @@ impl ComputerTeamManager {
     }
 
     /// Handle a steering prompt submitted from the live desktop overlay's bottom prompt bar.
-    /// If paused for human input, resumes that handoff directly; otherwise redirects the active
-    /// session into a seamless chained follow-up turn while keeping the overlay open.
+    /// Same path as the chat's Steer: a paused handoff resumes with it, a running worker gets
+    /// it with its next tool result (no restart).
     pub fn steer_from_overlay(self: &Arc<Self>, id: &str, raw_prompt: String) -> bool {
+        !matches!(self.steer(id, raw_prompt), SteerOutcome::Rejected)
+    }
+
+    /// Steer a job: inject an instruction into the running worker without stopping it.
+    ///
+    /// - Paused for the human: the steer is the human's reply, and the worker resumes.
+    /// - Running: the steer is queued and appended to the worker's next Taskmaster tool
+    ///   result. If the worker makes no Taskmaster tool call within [`STEER_FALLBACK_SECS`]
+    ///   (a harness busy in its own tools), the run is redirected as a chained turn instead.
+    pub fn steer(self: &Arc<Self>, id: &str, raw_prompt: String) -> SteerOutcome {
         let prompt = raw_prompt.trim().to_string();
         if prompt.is_empty() {
-            return false;
+            return SteerOutcome::Rejected;
         }
-        let is_handoff = self
+        let (status, secret_handoff) = self
             .sessions
             .lock()
             .unwrap()
             .get(id)
-            .is_some_and(|s| s.status == "needs_human");
-        if is_handoff {
-            return self.resume_handoff(id, Some(prompt));
+            .map(|s| (Some(s.status.clone()), s.handoff.as_ref().is_some_and(|h| h.category == "secret")))
+            .unwrap_or((None, false));
+        if secret_handoff {
+            // Secrets go through the handoff form, which stores them in the keychain.
+            return SteerOutcome::Rejected;
         }
+        match status.as_deref() {
+            Some("needs_human") => {
+                self.update_session(id, |s| {
+                    s.job.steers.push(crate::bot_jobs::SteerNote {
+                        ts: unix_now(),
+                        text: prompt.clone(),
+                        state: "resumed".into(),
+                    });
+                });
+                if self.resume_handoff(id, Some(prompt)) {
+                    SteerOutcome::Resumed
+                } else {
+                    SteerOutcome::Rejected
+                }
+            }
+            Some("running") => {
+                self.steer_inbox.lock().unwrap().entry(id.to_string()).or_default().push(prompt.clone());
+                self.update_session(id, |s| {
+                    s.job.steers.push(crate::bot_jobs::SteerNote {
+                        ts: unix_now(),
+                        text: prompt.clone(),
+                        state: "queued".into(),
+                    });
+                });
+                let clip: String = prompt.chars().take(60).collect();
+                self.add_milestone(id, &format!("Steered: {clip}"), "steer");
+                crate::desktop_overlay::set_next_act("Steer queued", &prompt);
+                self.persist_history();
+                let rt = self.steer_ctx.lock().unwrap().get(id).map(|c| c.rt.clone());
+                if let Some(rt) = rt {
+                    let mgr = Arc::clone(self);
+                    let sid = id.to_string();
+                    rt.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(STEER_FALLBACK_SECS)).await;
+                        mgr.redirect_if_steer_undelivered(&sid, &prompt);
+                    });
+                }
+                SteerOutcome::Queued
+            }
+            _ => SteerOutcome::Rejected,
+        }
+    }
+
+    /// Queued steers for `id`, marked delivered. Called after each Taskmaster tool call.
+    pub fn take_steers(&self, id: &str) -> Vec<String> {
+        let taken = self.steer_inbox.lock().unwrap().remove(id).unwrap_or_default();
+        if !taken.is_empty() {
+            self.update_session(id, |s| {
+                for note in s.job.steers.iter_mut().filter(|n| n.state == "queued") {
+                    note.state = "delivered".into();
+                }
+            });
+            let mut ev = ComputerStreamEvent::of(id, "steer_delivered");
+            ev.text = Some(taken.join(" | "));
+            self.emit_stream(ev);
+        }
+        taken
+    }
+
+    fn redirect_if_steer_undelivered(self: &Arc<Self>, id: &str, prompt: &str) {
+        let still_queued = {
+            let mut inbox = self.steer_inbox.lock().unwrap();
+            match inbox.get_mut(id) {
+                Some(list) if list.iter().any(|p| p == prompt) => {
+                    inbox.remove(id);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !still_queued {
+            return;
+        }
+        let running = self.sessions.lock().unwrap().get(id).is_some_and(|s| s.status == "running");
+        if !running {
+            return;
+        }
+        crate::log::note(&format!("computer {id}: steer not picked up in {STEER_FALLBACK_SECS}s; redirecting"));
+        self.restart_with_prompt(id, prompt.to_string());
+    }
+
+    /// Resume a quota-paused (or provider-limited) session, optionally switching provider/model.
+    pub fn resume_paused(
+        self: &Arc<Self>,
+        id: &str,
+        harness_override: Option<String>,
+        model_override: Option<String>,
+        note: Option<String>,
+    ) -> bool {
+        let session_meta = self.sessions.lock().unwrap().get(id).and_then(|s| {
+            (s.status == "paused" || (s.status == "failed" && s.limit.is_some())).then(|| {
+                (
+                    s.bot_id.clone(),
+                    s.task.clone(),
+                    s.harness.clone(),
+                    s.model.clone(),
+                    s.chain_depth,
+                )
+            })
+        });
+        let Some((bot_id, orig_task, harness_id, orig_model, chain_depth)) = session_meta else {
+            return false;
+        };
+        let ctx = self
+            .paused_ctx
+            .lock()
+            .unwrap()
+            .remove(id)
+            .or_else(|| self.steer_ctx.lock().unwrap().remove(id));
+        let Some(ctx) = ctx else {
+            return false;
+        };
+        let chosen_harness = harness_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::usage::canonical_provider)
+            .unwrap_or_else(|| crate::usage::canonical_provider(&harness_id));
+        if tm_harness::harness(&chosen_harness).is_err() {
+            crate::log::note(&format!("computer {id}: cannot resume paused session, unknown provider `{chosen_harness}`"));
+            self.paused_ctx.lock().unwrap().insert(id.to_string(), ctx);
+            return false;
+        }
+        let chosen_model = model_override
+            .filter(|m| !m.trim().is_empty())
+            .or(if chosen_harness == crate::usage::canonical_provider(&harness_id) {
+                orig_model
+            } else {
+                None
+            });
+        let resume_prompt = match note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(n) => format!("Resuming after provider pause ({n}). Continue task: {orig_task}"),
+            None => format!("Resuming after provider quota pause. Continue task: {orig_task}"),
+        };
+        let _guard = ctx.rt.enter();
+        self.start_for_bot(
+            resume_prompt,
+            chosen_harness,
+            chosen_model,
+            Some(id.to_string()),
+            Vec::new(),
+            ctx.project,
+            ctx.live,
+            ctx.records,
+            chain_depth.saturating_add(1),
+            Some(bot_id),
+        )
+        .is_ok()
+    }
+
+    /// Stop `id` and continue its chat with `prompt` as a chained turn (the old steer path,
+    /// kept as the fallback when a worker never calls a Taskmaster tool).
+    fn restart_with_prompt(self: &Arc<Self>, id: &str, prompt: String) -> bool {
         let session_meta = self.sessions.lock().unwrap().get(id).map(|s| {
             (
                 s.bot_id.clone(),
@@ -848,14 +1128,33 @@ impl ComputerTeamManager {
         let Some(ctx) = ctx else {
             return false;
         };
+        // Sessions store the adapter id (`antigravity`, `claude-code`, `grok-build`); the
+        // harness registry wants the provider id (`agy`, `claude`, `grok`).
+        let harness_key = crate::usage::canonical_provider(&harness_id);
+        if tm_harness::harness(&harness_key).is_err() {
+            crate::log::note(&format!("computer {id}: cannot redirect, unknown provider `{harness_id}`"));
+            self.steer_ctx.lock().unwrap().insert(id.to_string(), ctx);
+            return false;
+        }
         crate::desktop_overlay::set_state("running", "");
         crate::desktop_overlay::set_stream_text("");
         crate::desktop_overlay::set_next_act("Steering", &prompt);
         self.cancel_inner(id, false);
+        self.update_session(id, |s| {
+            s.final_reply = format!("Redirected: {prompt}");
+            if let Some(last) = s.job.milestones.last_mut()
+                && last.kind == "stopped"
+            {
+                last.text = "Redirected to a new turn".into();
+            }
+            for note in s.job.steers.iter_mut().filter(|n| n.state == "queued") {
+                note.state = "restarted".into();
+            }
+        });
         let _guard = ctx.rt.enter();
         match self.start_for_bot(
             prompt,
-            harness_id,
+            harness_key,
             model,
             Some(id.to_string()),
             Vec::new(),
@@ -885,11 +1184,95 @@ impl ComputerTeamManager {
                 true
             }
             Err(err) => {
-                crate::log::note(&format!("computer {id}: overlay steer failed: {err:#}"));
+                crate::log::note(&format!("computer {id}: steer redirect failed: {err:#}"));
                 crate::desktop_overlay::stop();
                 false
             }
         }
+    }
+
+    /// Record a checkpoint and push it to live viewers.
+    pub fn add_milestone(&self, session_id: &str, text: &str, kind: &str) {
+        let mut added = None;
+        self.update_session(session_id, |s| {
+            added = s.job.push_milestone(unix_now(), text, kind);
+        });
+        if let Some(m) = added {
+            crate::bot_cards::BotTasksStore::global().update_for_session(
+                session_id,
+                None,
+                Some(&format!("Latest checkpoint: {}", m.text)),
+                None,
+            );
+            let mut ev = ComputerStreamEvent::of(session_id, "milestone");
+            ev.summary = Some(m.text);
+            ev.seq = Some(m.seq);
+            ev.status = Some(m.kind);
+            self.emit_stream(ev);
+        }
+    }
+
+    /// Answer a mid-run question from live state. Never touches the worker: no abort, no
+    /// steer, no new turn. The question and answer are kept on the job as an aside.
+    pub fn ask_digest(&self, id: &str, question: &str) -> Option<crate::bot_jobs::Aside> {
+        let answer = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id)?;
+            let screen = crate::computer_use::last_capture().map(|(_, info)| info);
+            let view = job_view(s, unix_now(), screen.as_deref());
+            crate::bot_jobs::digest_answer(&view, &s.job)
+        };
+        Some(self.record_aside(id, question, answer, "digest"))
+    }
+
+    /// Like [`Self::ask_digest`], but a free-form question (not "progress?") gets a small,
+    /// tool-less model call over the same live facts. Falls back to the digest.
+    pub async fn ask(self: &Arc<Self>, id: &str, question: &str, allow_model: bool) -> Option<crate::bot_jobs::Aside> {
+        let (status, prompt, harness_id, model) = {
+            let sessions = self.sessions.lock().unwrap();
+            let s = sessions.get(id)?;
+            let screen = crate::computer_use::last_capture().map(|(_, info)| info);
+            let view = job_view(s, unix_now(), screen.as_deref());
+            let recent: Vec<String> = s.steps.iter().rev().take(10).rev().map(|st| st.summary.clone()).collect();
+            let prompt = crate::bot_jobs::ask_prompt(&s.task, question, &view, &s.job, &recent);
+            (s.status.clone(), prompt, s.harness.clone(), s.model.clone())
+        };
+        let live = status == "running" || status == "needs_human";
+        if !allow_model || !live || crate::bot_jobs::is_progress_question(question) {
+            return self.ask_digest(id, question);
+        }
+        let Ok(harness) = tm_harness::harness(&crate::usage::canonical_provider(&harness_id)) else {
+            return self.ask_digest(id, question);
+        };
+        let scratch = std::env::temp_dir().join(format!("tm-ask-{id}-{}", crate::secret::random_hex(3).unwrap_or_default()));
+        let _ = std::fs::create_dir_all(&scratch);
+        let call = crate::suggest::small_call(harness, model, &scratch, prompt, "bot-ask");
+        let reply = tokio::time::timeout(Duration::from_secs(ASK_MODEL_TIMEOUT_SECS), call).await;
+        let _ = std::fs::remove_dir_all(&scratch);
+        match reply {
+            Ok((Some(text), _)) if !text.trim().is_empty() => {
+                let clean: String = sanitize_final_reply(text.trim()).chars().take(800).collect();
+                Some(self.record_aside(id, question, clean, "model"))
+            }
+            _ => self.ask_digest(id, question),
+        }
+    }
+
+    fn record_aside(&self, id: &str, question: &str, answer: String, source: &str) -> crate::bot_jobs::Aside {
+        let aside = crate::bot_jobs::Aside {
+            ts: unix_now(),
+            question: question.trim().chars().take(500).collect(),
+            answer,
+            source: source.into(),
+        };
+        let stored = aside.clone();
+        self.update_session(id, |s| s.job.push_aside(stored));
+        let mut ev = ComputerStreamEvent::of(id, "aside");
+        ev.text = Some(aside.answer.clone());
+        ev.summary = Some(aside.question.clone());
+        self.emit_stream(ev);
+        self.persist_history();
+        aside
     }
 
     pub async fn wait_for_human(
@@ -922,6 +1305,7 @@ impl ComputerTeamManager {
                 a.activity.push(format!("Paused for human ({category}): {reason}"));
             }
         });
+        self.add_milestone(session_id, &format!("Waiting on you: {reason}"), "blocked");
         if let Some(ho) = emitted_handoff {
             let mut ev = ComputerStreamEvent::of(session_id, "handoff");
             ev.status = Some("needs_human".into());
@@ -942,6 +1326,25 @@ impl ComputerTeamManager {
                 }
             }
         }
+    }
+
+    fn emit_card(&self, session_id: &str, card: crate::bot_cards::Card) {
+        let mut ev = ComputerStreamEvent::of(session_id, "card");
+        ev.card = Some(card);
+        self.emit_stream(ev);
+    }
+
+    fn emit_page(&self, session_id: &str, page: crate::bot_cards::BotPage) {
+        let mut ev = ComputerStreamEvent::of(session_id, "page");
+        ev.page = Some(page);
+        self.emit_stream(ev);
+    }
+
+    fn emit_noted(&self, session_id: &str, memory_id: &str, content: &str) {
+        let mut ev = ComputerStreamEvent::of(session_id, "noted");
+        ev.text = Some(format!("Noted: {content}"));
+        ev.noted = Some(json!({ "memory_id": memory_id, "content": content }));
+        self.emit_stream(ev);
     }
 
     fn update_session(&self, id: &str, f: impl FnOnce(&mut ComputerSession)) {
@@ -1022,6 +1425,7 @@ impl ComputerTeamManager {
     }
 
     fn record_step(&self, session_id: &str, agent: &str, tool: &str, summary: String, ok: bool) {
+        let summary_for_milestone = summary.clone();
         let mut recorded_seq = 0usize;
         self.update_session(session_id, |s| {
             let seq = s.steps.len() + 1;
@@ -1045,6 +1449,9 @@ impl ComputerTeamManager {
         ev.seq = Some(recorded_seq);
         ev.ok = Some(ok);
         self.emit_stream(ev);
+        if let Some(text) = crate::bot_jobs::milestone_for_step(normalize_tool_name(tool), &summary_for_milestone) {
+            self.add_milestone(session_id, &text, "progress");
+        }
         self.persist_history();
     }
 
@@ -1246,6 +1653,12 @@ impl ComputerTeamManager {
         bot_id: Option<String>,
     ) -> Result<ComputerSession> {
         let bot = crate::bots::BotStore::global().resolve_or_default(bot_id.as_deref());
+        // If this bot was still in conversational onboarding, a real task ends onboarding at once.
+        if matches!(bot.onboarding.state.as_str(), "pending" | "active")
+            && crate::bots::extract_direct_assignment(&task).is_some()
+        {
+            let _ = crate::bots::BotStore::global().update_onboarding(&bot.id, "done", bot.onboarding.step, None);
+        }
         // One bot, one chat. Callers that omit a parent continue this bot's latest turn
         // instead of opening another conversation beside it.
         let parent_session_id = parent_session_id.or_else(|| self.latest_session_id_for_bot(&bot.id));
@@ -1255,7 +1668,20 @@ impl ComputerTeamManager {
             .iter()
             .filter_map(|aid| crate::doc_tools::get_artifact(aid))
             .collect();
+        let needs_job = crate::bot_cards::triage_needs_background_job(&task, !attachments.is_empty());
+        let ack_line = needs_job.then(|| crate::bot_cards::instant_acknowledgement_line(&bot.name, &task));
         let id = format!("comp-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0000".into()));
+        let task_id = if needs_job {
+            let created = crate::bot_cards::BotTasksStore::global().create_for_session(
+                &bot.id,
+                &id,
+                ack_line.as_deref().unwrap_or(&task),
+                &format!("Queued task: {}", task.chars().take(240).collect::<String>()),
+            );
+            Some(created.id)
+        } else {
+            None
+        };
         let now = unix_now();
         let session = ComputerSession {
             id: id.clone(),
@@ -1297,6 +1723,10 @@ impl ComputerTeamManager {
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             cost_usd: None,
+            ack_line,
+            is_inline: !needs_job,
+            task_id,
+            job: Default::default(),
         };
         crate::log::note(&format!(
             "computer {id}: start harness={} model={} parent={}",
@@ -1354,7 +1784,11 @@ impl ComputerTeamManager {
             }
             mgr.persist_history();
             mgr.handles.lock().unwrap().remove(&run_id);
-            mgr.steer_ctx.lock().unwrap().remove(&run_id);
+            if let Some(ctx) = mgr.steer_ctx.lock().unwrap().remove(&run_id)
+                && mgr.sessions.lock().unwrap().get(&run_id).is_some_and(|s| s.status == "paused")
+            {
+                mgr.paused_ctx.lock().unwrap().insert(run_id.clone(), ctx);
+            }
             if !is_virtual && !mgr.has_active_host_session() {
                 crate::desktop_overlay::stop();
             }
@@ -1661,7 +2095,11 @@ impl ComputerTeamManager {
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
         }
-        mcp.extend(Arc::new(crate::code::Extensions(extensions)));
+        mcp.extend(Arc::new(SteerAware {
+            inner: Arc::new(crate::code::Extensions(extensions)),
+            manager: Arc::clone(self),
+            session_id: session_id.to_string(),
+        }));
 
         let served = mcp.clone();
         let server_task = tokio::spawn(async move {
@@ -1811,11 +2249,14 @@ impl ComputerTeamManager {
             bot.name
         );
         let docs_tool_doc = if bot.has_capability("docs") {
-            "             - **Document & Presentation Studio (`doc_*` / `computer_pdf`):**\n\
+            "             - **Document & Presentation Studio (`doc_*` / `computer_pdf` / `page_publish`):**\n\
+               • `page_publish(title, markdown, summary, citations?)`: Publish a private multi-section report, comparison, or structured table (>15 lines or any table) as a local Page and reply in chat with a <=3-line summary + Page link.\n\
                • `doc_build_script(format='pptx'|'docx', filename, title, script, doc_id?)`: Custom Python generator (`python-pptx`, `python-docx`, `matplotlib`, `PIL`, `numpy`, `lxml`, `openpyxl`, `pypdf`, `tm_theme`) writing to `os.environ['OUTPUT_PATH']` with ONE unified theme across EVERY slide + inline preview.\n\
                • `doc_create_pptx` / `doc_create_docx` / `doc_create_xlsx` / `doc_inspect` / `doc_edit_pptx` / `doc_edit_docx` / `computer_pdf`: declarative decks/docs/sheets, template inspection & editing, PDF extraction/split/merge.\n"
         } else {
-            ""
+            "             - **Reports & Offerings (`page_publish` / `routine_offer`):**\n\
+               • `page_publish(title, markdown, summary, citations?)`: Publish any long deliverable (>15 lines or table) as a private Page instead of pasting into chat.\n\
+               • `routine_offer(name, schedule, what_it_does, prompt, kind?, sources?)`: Propose a recurring routine or watch for user approval.\n"
         };
         let use_terminal_tool = tm_harness::mcp_tool_name(harness.id(), "taskmaster", "use_terminal");
         let terminal_tool_doc = if terminal_enabled {
@@ -1909,6 +2350,10 @@ impl ComputerTeamManager {
              5. ACT AUTONOMOUSLY — YES/NO ONLY FOR REAL GATES: Pick smart defaults without asking trivial questions. Use crisp 1-sentence `['Yes', 'No']` confirmations only for genuine decisions or irreversible external actions."
                 .to_string()
         };
+        let job_rules = "\n\nBACKGROUND JOB RULES:\n- CHECKPOINTS: After each meaningful step call `report_milestone` with 2-6 words ('Logged in', 'Form filled', 'Found 4 PDFs'). Not for every click. The user reads these while you work.\n\
+             - HAND OFF, DON'T GUESS: At a sign-in page, an account chooser with more than one account, 2FA, a CAPTCHA or a payment step, call `request_human_intervention` once with category 'login' (or 'captcha'/'payment') and one clear ask, then wait. Never look through browser profile folders or cookies to work out which account to use.\n\
+             - STEERS: A tool result may end with `USER STEER`. Follow it from your next step without restarting the task.";
+        let calibration_block = crate::bot_cards::CALIBRATION_PROMPT_BLOCK;
         let brief = format!(
             "{bot_header}\
              Available tools:\n\
@@ -1916,7 +2361,7 @@ impl ComputerTeamManager {
              Cross-harness & response rules:\n\
              1. HARNESS & MCP DISCOVERY: Depending on your harness, Taskmaster MCP tools may appear directly ({named_tools}) OR with a server prefix (`taskmaster__*` on Grok, `mcp__taskmaster__*` on Claude, `mcp_taskmaster_*` on Antigravity, `taskmaster_*` on Opencode). If your harness hides MCP tools behind `search_tool` / deferred discovery, run `search_tool` once for `taskmaster` and pass parameters directly in `tool_input`. Do not search again for a tool name that search did not return.\n\
              2. CLEAN REASONING TRAILS & ZERO TOOL LEAKS: Leave brief, plain-English hints in your reasoning about what you are checking or searching (e.g. 'Checking public web results for Campus Fund founders…', '2 profiles were not indexed — checking LinkedIn…'). NEVER expose internal tool names (`computer_act`, `search_web`, `browser_dom`, `doc_create_pptx`, `handoff_to_bot`, `read_file`) or raw coordinates in your reply. Output ONLY a crisp, helpful final answer to the user.\n\
-             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{history_block}\n\n\
+             3. BE TRUTHFUL: Only report outputs, files, and results you actually observed.{computer_rules}{docx_pptx_rule}{sched_rule}{approval_policy_rule}{calibration_block}{job_rules}{history_block}\n\n\
              User request:\n{task}"
         );
 
@@ -1939,6 +2384,8 @@ impl ComputerTeamManager {
                 ]
             })
             .collect();
+        let gate_bot_id = bot.id.clone();
+        let custom_server_names: Vec<String> = user_mcp_servers.iter().map(|s| s.name.clone()).collect();
         let run_once = |chosen_model: Option<String>| {
             let brief_c = brief.clone();
             let scratch_c = scratch.clone();
@@ -1954,6 +2401,8 @@ impl ComputerTeamManager {
             let host_overlay_ctx = allow_host_overlay.then(|| (Arc::clone(self), session_id.to_string()));
             let user_mcp_c = user_mcp_servers.clone();
             let custom_prefixes_c = custom_mcp_prefixes.clone();
+            let custom_names_c = custom_server_names.clone();
+            let gate_bot_c = gate_bot_id.clone();
             async move {
                 let mut worker_task = WorkerTask {
                     brief: brief_c,
@@ -2000,7 +2449,14 @@ impl ComputerTeamManager {
                 if has_code_cap {
                     wgate = wgate.with_readable(&project_c);
                 }
-                let gate: Arc<dyn PermissionGate> = Arc::new(wgate);
+                let gate: Arc<dyn PermissionGate> = Arc::new(
+                    AskingGate::new(
+                        Arc::new(wgate),
+                        Arc::clone(&mgr_stream),
+                        sid_stream.clone(),
+                    )
+                    .with_custom_mcp(gate_bot_c, custom_names_c),
+                );
                 let (tx, rx) = mpsc::channel::<HarnessEvent>(128);
                 let collector = spawn_agent_event_collector(
                     Arc::clone(&mgr_stream),
@@ -2019,36 +2475,77 @@ impl ComputerTeamManager {
             }
         };
 
-        let (mut run_res, mut reply_text, mut denied_tools) = run_once(model.clone()).await;
+        let quota_cfg = crate::settings::Settings::load(&project).map(|s| s.quota).unwrap_or_default();
+        let mut quota_attempt = 0u32;
+        let (run_res, reply_text, denied_tools) = loop {
+            let (mut attempt_res, mut attempt_reply, mut attempt_denied) = run_once(model.clone()).await;
 
-        // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
-        // transparently retry once with the provider's default model instead of crashing.
-        if let Err(ref err) = run_res
-            && model.is_some()
-            && is_unknown_model_error(err)
-        {
-            let stale = model.as_deref().unwrap_or("");
-            crate::log::note(&format!(
-                "computer {session_id}: stale model `{stale}` rejected by `{}` — auto-retrying with provider default",
-                harness.id()
-            ));
-            self.push_activity(
-                session_id,
-                "main",
-                format!("Model `{stale}` is no longer available — retrying with {} default model…", harness.id()),
-            );
-            self.update_session(session_id, |s| {
-                s.model = None;
-                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                    main.model = None;
+            // Pillar 5: If a stale/removed model ID fails immediately (e.g. `Unknown model ID`),
+            // transparently retry once with the provider's default model instead of crashing.
+            if let Err(ref err) = attempt_res
+                && model.is_some()
+                && is_unknown_model_error(err)
+            {
+                let stale = model.as_deref().unwrap_or("");
+                crate::log::note(&format!(
+                    "computer {session_id}: stale model `{stale}` rejected by `{}` — auto-retrying with provider default",
+                    harness.id()
+                ));
+                self.push_activity(
+                    session_id,
+                    "main",
+                    format!("Model `{stale}` is no longer available — retrying with {} default model…", harness.id()),
+                );
+                self.update_session(session_id, |s| {
+                    s.model = None;
+                    if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                        main.model = None;
+                    }
+                });
+                forget_saved_model(harness.id(), stale);
+                let retry = run_once(None).await;
+                attempt_res = retry.0;
+                attempt_reply = retry.1;
+                attempt_denied = retry.2;
+            }
+
+            let transient_limit = match &attempt_res {
+                Ok(_) => reply::limit_of(&attempt_reply),
+                Err(err) => reply::limit_from_error(err),
+            };
+            if let Some(limit) = transient_limit {
+                let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
+                if let reply::LimitDisposition::Retryable {
+                    after_secs,
+                    retry_at_unix,
+                    retry_at_label,
+                    ..
+                } = limit.disposition(quota_attempt, quota_cfg.max_wait_secs)
+                    && quota_cfg.auto_retry
+                    && quota_attempt < quota_cfg.max_retries
+                    && after_secs <= 30
+                {
+                    quota_attempt += 1;
+                    let typed = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
+                    self.update_session(session_id, |s| {
+                        s.status = "paused".into();
+                        s.error = None;
+                        s.limit = Some(typed);
+                    });
+                    self.add_milestone(session_id, &format!("Paused: provider quota, retrying at {retry_at_label}"), "blocked");
+                    let mut ev = ComputerStreamEvent::of(session_id, "status");
+                    ev.status = Some("paused".into());
+                    self.emit_stream(ev);
+                    tokio::time::sleep(Duration::from_secs(after_secs)).await;
+                    self.update_session(session_id, |s| {
+                        s.status = "running".into();
+                    });
+                    self.add_milestone(session_id, "Retrying after provider quota pause", "progress");
+                    continue;
                 }
-            });
-            forget_saved_model(harness.id(), stale);
-            let retry = run_once(None).await;
-            run_res = retry.0;
-            reply_text = retry.1;
-            denied_tools = retry.2;
-        }
+            }
+            break (attempt_res, attempt_reply, attempt_denied);
+        };
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&scratch);
@@ -2096,24 +2593,45 @@ impl ComputerTeamManager {
                     }
                 });
                 if let Some(limit) = reply::limit_of(&reply_text) {
-                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
+                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
+                    let disp = limit.disposition(quota_attempt, quota_cfg.max_wait_secs);
                     let sentence = reported.sentence();
-                    let typed_limit = ComputerLimit::from_reported(&reported);
                     crate::log::note(&format!(
-                        "computer {session_id}: limit ({}) — {sentence} | raw={}",
-                        typed_limit.kind,
+                        "computer {session_id}: limit ({:?}) — {sentence} | raw={}",
+                        limit.kind,
                         reported.raw.chars().take(240).collect::<String>()
                     ));
-                    self.update_session(session_id, |s| {
-                        s.status = "failed".into();
-                        s.error = Some(sentence.clone());
-                        s.limit = Some(typed_limit);
-                        s.final_reply = reply_text.trim().to_string();
-                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                            main.status = "failed".into();
-                            main.report = sentence;
+                    match disp {
+                        reply::LimitDisposition::Retryable { retry_at_unix, retry_at_label, .. } => {
+                            let mut typed_limit = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
+                            if typed_limit.reset.is_none() {
+                                typed_limit.reset = Some(retry_at_label.clone());
+                            }
+                            self.update_session(session_id, |s| {
+                                s.status = "paused".into();
+                                s.error = None;
+                                s.limit = Some(typed_limit);
+                                s.final_reply = reply_text.trim().to_string();
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "paused".into();
+                                    main.report = format!("Paused: provider quota, retrying at {retry_at_label}");
+                                }
+                            });
                         }
-                    });
+                        reply::LimitDisposition::FatalAuth { .. } => {
+                            let typed_limit = ComputerLimit::from_reported_with_retry(&reported, None, "fatal_auth");
+                            self.update_session(session_id, |s| {
+                                s.status = "failed".into();
+                                s.error = Some(sentence.clone());
+                                s.limit = Some(typed_limit);
+                                s.final_reply = reply_text.trim().to_string();
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "failed".into();
+                                    main.report = sentence;
+                                }
+                            });
+                        }
+                    }
                 } else if summary.ok && !reply_text.trim().is_empty() {
                     let trimmed = reply_text.trim().to_string();
                     self.update_session(session_id, |s| {
@@ -2176,32 +2694,124 @@ impl ComputerTeamManager {
             }
             Err(err) => {
                 let raw_err = format!("{err:#}");
-                let (err_msg, typed_limit) = if let Some(limit) = reply::limit_from_error(&err) {
-                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit);
-                    (reported.sentence(), Some(ComputerLimit::from_reported(&reported)))
-                } else {
-                    (raw_err.clone(), None)
-                };
-                crate::log::note(&format!(
-                    "computer {session_id}: error — {err_msg} | detail={}",
-                    raw_err.chars().take(320).collect::<String>()
-                ));
-                self.update_session(session_id, |s| {
-                    s.status = "failed".into();
-                    s.error = Some(err_msg.clone());
-                    s.limit = typed_limit;
-                    if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
-                        main.status = "failed".into();
-                        main.report = err_msg;
+                if let Some(limit) = reply::limit_from_error(&err) {
+                    let reported = reply::ReportedLimit::new(harness.id(), "Main Agent", limit.clone());
+                    let sentence = reported.sentence();
+                    crate::log::note(&format!(
+                        "computer {session_id}: error limit — {sentence} | detail={}",
+                        raw_err.chars().take(320).collect::<String>()
+                    ));
+                    match limit.disposition(quota_attempt, quota_cfg.max_wait_secs) {
+                        reply::LimitDisposition::Retryable { retry_at_unix, retry_at_label, .. } => {
+                            let mut typed_limit = ComputerLimit::from_reported_with_retry(&reported, Some(retry_at_unix), "retryable");
+                            if typed_limit.reset.is_none() {
+                                typed_limit.reset = Some(retry_at_label.clone());
+                            }
+                            self.update_session(session_id, |s| {
+                                s.status = "paused".into();
+                                s.error = None;
+                                s.limit = Some(typed_limit);
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "paused".into();
+                                    main.report = format!("Paused: provider quota, retrying at {retry_at_label}");
+                                }
+                            });
+                        }
+                        reply::LimitDisposition::FatalAuth { .. } => {
+                            let typed_limit = ComputerLimit::from_reported_with_retry(&reported, None, "fatal_auth");
+                            self.update_session(session_id, |s| {
+                                s.status = "failed".into();
+                                s.error = Some(sentence.clone());
+                                s.limit = Some(typed_limit);
+                                if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                                    main.status = "failed".into();
+                                    main.report = sentence;
+                                }
+                            });
+                        }
                     }
-                });
+                } else {
+                    crate::log::note(&format!(
+                        "computer {session_id}: error — {raw_err} | detail={}",
+                        raw_err.chars().take(320).collect::<String>()
+                    ));
+                    self.update_session(session_id, |s| {
+                        s.status = "failed".into();
+                        s.error = Some(raw_err.clone());
+                        s.limit = None;
+                        if let Some(main) = s.agents.iter_mut().find(|a| a.id == "main") {
+                            main.status = "failed".into();
+                            main.report = raw_err;
+                        }
+                    });
+                }
             }
         }
         if let Some((ptask, pver, psteps)) = learned {
             crate::computer_logs::learn_playbook_from_session(&ptask, pver, &psteps);
         }
-        // Broadcast final completion status & clear stream_text cursor cleanly.
+        if let Some((status, err, reset)) = self.sessions.lock().unwrap().get(session_id).map(|s| {
+            (s.status.clone(), s.error.clone(), s.limit.as_ref().and_then(|l| l.reset.clone()))
+        }) {
+            match status.as_str() {
+                "done" => self.add_milestone(session_id, "Finished", "done"),
+                "paused" => {
+                    let msg = match reset.filter(|r| !r.trim().is_empty()) {
+                        Some(r) => format!("Paused: provider quota, retrying at {r}"),
+                        None => "Paused: provider quota".into(),
+                    };
+                    self.add_milestone(session_id, &msg, "blocked");
+                }
+                "failed" => {
+                    let short: String = err.unwrap_or_else(|| "Failed".into()).chars().take(80).collect();
+                    self.add_milestone(session_id, &format!("Failed: {short}"), "failed");
+                }
+                _ => {}
+            }
+        }
+        self.steer_inbox.lock().unwrap().remove(session_id);
+        // Broadcast final completion status, update tracked BotTask, and push notification for background jobs.
         if let Some(snap) = self.get(session_id) {
+            let task_st = match snap.status.as_str() {
+                "done" => "done",
+                "paused" | "needs_human" => "waiting",
+                "cancelled" => "stopped",
+                _ => "failed",
+            };
+            let resume_note = if snap.final_reply.trim().is_empty() {
+                snap.error.clone().unwrap_or_default()
+            } else {
+                crate::bot_cards::clamp_summary(&snap.final_reply)
+            };
+            let result_ref = snap
+                .artifacts
+                .iter()
+                .find(|a| a.kind == "page")
+                .map(|a| a.id.clone());
+            crate::bot_cards::BotTasksStore::global().update_for_session(
+                session_id,
+                Some(task_st),
+                Some(&resume_note),
+                result_ref.as_deref(),
+            );
+            if !snap.is_inline && matches!(snap.status.as_str(), "done" | "failed") {
+                let title = if snap.status == "done" {
+                    format!("{} finished", snap.bot_name)
+                } else {
+                    format!("{} stopped", snap.bot_name)
+                };
+                let body: String = if resume_note.is_empty() {
+                    snap.task.chars().take(160).collect()
+                } else {
+                    resume_note.chars().take(200).collect()
+                };
+                crate::notify::push_inbox(
+                    if snap.status == "done" { "bot_done" } else { "bot_failed" },
+                    &title,
+                    &body,
+                    Some(&format!("/?bot={}", snap.bot_id)),
+                );
+            }
             let mut ev = ComputerStreamEvent::of(session_id, "done");
             ev.status = Some(snap.status.clone());
             ev.text = Some(snap.final_reply.clone());
@@ -2467,6 +3077,222 @@ impl TeamTools {
     }
 }
 
+fn report_milestone_tool() -> Value {
+    json!({
+        "name": "report_milestone",
+        "description": "Record a short progress checkpoint the user sees on the job card and in progress answers (2-6 words, e.g. 'Logged in', 'Form filled', 'Found 4 PDFs', 'Blocked on 2FA'). Call it after each meaningful step, not for every click. Returns instantly.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["text"],
+            "properties": {
+                "text": { "type": "string", "description": "The checkpoint, 2-6 words" }
+            }
+        }
+    })
+}
+
+/// Wraps a session's tool extensions so a queued steer rides along with the next tool
+/// result: the worker reads it mid-run, without a restart.
+struct SteerAware {
+    inner: Arc<dyn Extension>,
+    manager: Arc<ComputerTeamManager>,
+    session_id: String,
+}
+
+#[async_trait::async_trait]
+impl Extension for SteerAware {
+    fn tools(&self, grant: &Grant) -> Vec<Value> {
+        self.inner.tools(grant)
+    }
+
+    async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
+        let mut out = self.inner.call(grant, name, args).await?;
+        if grant.page == "main" {
+            let stripped = tm_dictionary::strip_dict_prefix(name);
+            if stripped.ends_with("user_memory_save")
+                && let Some(text) = out.get("content").and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                && parsed["ok"].as_bool() == Some(true)
+                && let Some(mem_content) = parsed["memory"]["content"].as_str()
+            {
+                let mem_id = parsed["memory"]["id"].as_str().unwrap_or("");
+                self.manager.emit_noted(&self.session_id, mem_id, mem_content);
+            }
+            let steers = self.manager.take_steers(&self.session_id);
+            crate::bot_jobs::inject_steers(&mut out, &steers);
+        }
+        Some(out)
+    }
+}
+
+/// A gate that asks the user once instead of silently refusing a read, fetch or MCP call the
+/// sandbox doesn't cover. Antigravity ends its turn on the first refusal, so a quiet deny
+/// killed whole runs (`call_mcp_tool`, `read_file`, `web_fetch`). Edits and shell commands
+/// stay refused. One answer covers that tool for the rest of the session.
+struct AskingGate {
+    inner: Arc<dyn PermissionGate>,
+    manager: Arc<ComputerTeamManager>,
+    session_id: String,
+    bot_id: String,
+    custom_servers: Vec<String>,
+    decided: Mutex<HashMap<String, bool>>,
+}
+
+impl AskingGate {
+    fn new(inner: Arc<dyn PermissionGate>, manager: Arc<ComputerTeamManager>, session_id: String) -> Self {
+        Self {
+            inner,
+            manager,
+            session_id,
+            bot_id: crate::bots::DEFAULT_BOT_ID.into(),
+            custom_servers: Vec::new(),
+            decided: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn with_custom_mcp(mut self, bot_id: String, custom_servers: Vec<String>) -> Self {
+        self.bot_id = bot_id;
+        self.custom_servers = custom_servers;
+        self
+    }
+
+    fn match_custom_mcp_tool(&self, raw_tool: &str) -> Option<(String, String)> {
+        let stripped = tm_dictionary::strip_dict_prefix(raw_tool);
+        for srv in &self.custom_servers {
+            for prefix in [
+                format!("mcp__{srv}__"),
+                format!("mcp_{srv}_"),
+                format!("{srv}__"),
+                format!("{srv}_"),
+            ] {
+                if let Some(tool_name) = stripped.strip_prefix(&prefix)
+                    && !tool_name.is_empty()
+                {
+                    return Some((srv.clone(), tool_name.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    fn askable(request: &tm_harness::PermissionRequest) -> bool {
+        use tm_harness::ToolKind;
+        matches!(request.kind, ToolKind::Read | ToolKind::Fetch | ToolKind::Other | ToolKind::Dictionary)
+    }
+}
+
+#[async_trait::async_trait]
+impl PermissionGate for AskingGate {
+    fn decide(&self, request: &tm_harness::PermissionRequest) -> tm_harness::Decision {
+        self.inner.decide(request)
+    }
+
+    async fn decide_async(&self, request: &tm_harness::PermissionRequest) -> tm_harness::Decision {
+        use tm_harness::Decision;
+        if let Some((srv, tool_name)) = self.match_custom_mcp_tool(&request.tool) {
+            let preset_cls = crate::mcp_registry::preset_tool_classification(&srv, &tool_name);
+            let cls = crate::bot_cards::ToolClassStore::global().resolve(
+                &srv,
+                &tool_name,
+                preset_cls,
+                None,
+            );
+            if crate::bot_cards::should_gate_as_draft(&cls) {
+                let unwrapped = request
+                    .command
+                    .as_deref()
+                    .and_then(|c| {
+                        let t = c.trim();
+                        if t.starts_with('{') {
+                            serde_json::from_str::<Value>(t).ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        json!({
+                            "command": request.command,
+                            "url": request.url,
+                            "paths": request.paths,
+                        })
+                    });
+                let preview = crate::bot_cards::preview_text_for_tool_call(&tool_name, &unwrapped);
+                let multi_or_money = crate::bot_cards::looks_like_multi_recipient_or_money(&tool_name, &unwrapped);
+                let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                    id: String::new(),
+                    bot_id: self.bot_id.clone(),
+                    session_id: Some(self.session_id.clone()),
+                    kind: "draft".into(),
+                    created_at: unix_now(),
+                    status: "open".into(),
+                    prompt: preview.clone(),
+                    options: vec!["Send".into(), "Edit".into(), "Discard".into()],
+                    multi: false,
+                    allow_custom: true,
+                    allow_skip: true,
+                    payload: json!({
+                        "server": srv,
+                        "tool": tool_name,
+                        "arguments": unwrapped,
+                        "preview": preview,
+                        "multi_recipient_or_money": multi_or_money,
+                        "tool_class": cls.class,
+                    }),
+                    answer: None,
+                    answered_by: None,
+                    answered_at: None,
+                    audit_log: Vec::new(),
+                });
+                self.manager.emit_card(&self.session_id, card.clone());
+                crate::notify::push_inbox(
+                    "draft_ready",
+                    &format!("Draft ready via {srv}"),
+                    &card.prompt,
+                    Some(&format!("/?bot={}", self.bot_id)),
+                );
+                return Decision::Deny;
+            }
+        }
+        let first = self.inner.decide_async(request).await;
+        if first == Decision::Allow || !Self::askable(request) {
+            return first;
+        }
+        let key = normalize_tool_name(&request.tool).to_string();
+        if let Some(&allowed) = self.decided.lock().unwrap().get(&key) {
+            return if allowed { Decision::Allow } else { Decision::Deny };
+        }
+        let target = request
+            .url
+            .clone()
+            .or_else(|| request.paths.first().map(|p| p.display().to_string()))
+            .map(|t| format!(" on `{t}`"))
+            .unwrap_or_default();
+        let decision = self
+            .manager
+            .wait_for_human(
+                &self.session_id,
+                "main",
+                HumanHandoffPrompt {
+                    agent_name: "Main Agent".into(),
+                    category: "confirmation".into(),
+                    reason: format!("Allow `{key}`{target}?"),
+                    instructions: format!(
+                        "The bot wants to use `{key}`{target}, which this sandbox doesn't allow by default. Allow lets it use `{key}` for the rest of this job."
+                    ),
+                    options: vec!["Allow".into(), "Deny".into()],
+                },
+            )
+            .await;
+        let note = decision.note.unwrap_or_default().trim().to_ascii_lowercase();
+        let allowed = decision.resume && !(note.starts_with("deny") || note == "no" || note.starts_with("stop"));
+        self.decided.lock().unwrap().insert(key, allowed);
+        if allowed { Decision::Allow } else { Decision::Deny }
+    }
+}
+
 fn request_human_intervention_tool() -> Value {
     json!({
         "name": "request_human_intervention",
@@ -2494,11 +3320,54 @@ fn request_human_intervention_tool() -> Value {
 #[async_trait::async_trait]
 impl Extension for TeamTools {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
-        let mut out = vec![request_human_intervention_tool()];
+        let mut out = vec![request_human_intervention_tool(), report_milestone_tool()];
         if grant.page != "main" {
             return out;
         }
         out.extend([
+            json!({
+                "name": "page_publish",
+                "description": "Publish a structured research report, list, or comparison table (>15 lines or table) as a private local Page instead of pasting long markdown into chat.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["title", "markdown", "summary"],
+                    "properties": {
+                        "title": { "type": "string", "description": "Short Page title" },
+                        "markdown": { "type": "string", "description": "Full markdown body with headings and tables" },
+                        "summary": { "type": "string", "description": "2-3 short lines to leave in chat alongside the Page link" },
+                        "citations": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional list of source URLs or document references"
+                        }
+                    }
+                }
+            }),
+            json!({
+                "name": "routine_offer",
+                "description": "Propose a recurring routine or news/topic watch with an Offer card in chat. Creates nothing until the user taps Set up or says yes.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["name", "schedule", "what_it_does", "prompt"],
+                    "properties": {
+                        "name": { "type": "string", "description": "Short routine or watch title" },
+                        "schedule": { "type": "string", "description": "Cron preset/expression (e.g. '*/30 * * * *', 'morning', 'weekdays')" },
+                        "what_it_does": { "type": "string", "description": "1-sentence user-facing description of the routine" },
+                        "prompt": { "type": "string", "description": "Instructions run on schedule if approved" },
+                        "kind": { "type": "string", "enum": ["cron", "feed"], "description": "Use 'feed' for URL/RSS watches with seen-store & digest thresholds" },
+                        "sources": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Feed/RSS URLs when kind='feed'"
+                        },
+                        "digest_times": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional HH:MM digest delivery times, e.g. ['09:00']"
+                        }
+                    }
+                }
+            }),
             json!({
                 "name": "render_ui_preview",
                 "description": "Render an interactive HTML/SVG/chart preview live in the user's Muse Canvas drawer (great for interactive charts, diagrams, dashboards, or live UI prototypes).",
@@ -2618,6 +3487,14 @@ impl Extension for TeamTools {
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
         let stripped = tm_dictionary::strip_dict_prefix(name);
+        if stripped == "report_milestone" {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if text.is_empty() {
+                return Some(mcp_err("`text` is required, e.g. 'Logged in' or 'Found 4 PDFs'"));
+            }
+            self.manager.add_milestone(&self.session_id, text, "progress");
+            return Some(mcp_ok(r#"{"recorded":true}"#));
+        }
         if stripped == "request_human_intervention" {
             let category = args.get("category").and_then(Value::as_str).unwrap_or("clarification").trim().to_string();
             let reason = args.get("reason").and_then(Value::as_str).unwrap_or("Computer needs your input").trim().to_string();
@@ -2681,6 +3558,135 @@ impl Extension for TeamTools {
             return None;
         }
         match stripped {
+            "page_publish" => {
+                let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`title` is required"));
+                };
+                let Some(markdown) = args.get("markdown").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`markdown` is required"));
+                };
+                let summary = args
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Full report saved as a Page.");
+                let citations: Vec<String> = args
+                    .get("citations")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let page = crate::bot_cards::BotPagesStore::global().publish(
+                    self.current_bot_id.clone(),
+                    Some(self.session_id.clone()),
+                    title.to_string(),
+                    markdown.to_string(),
+                    summary.to_string(),
+                    citations,
+                );
+                let art = DocArtifact {
+                    id: page.id.clone(),
+                    filename: format!("{}.md", page.id),
+                    kind: "page".into(),
+                    title: page.title.clone(),
+                    path: String::new(),
+                    desktop_path: None,
+                    size_bytes: page.markdown.len() as u64,
+                    page_count: 1,
+                    source: "generated".into(),
+                    created_at: page.created_at,
+                    preview_urls: Vec::new(),
+                    download_url: String::new(),
+                };
+                self.manager.attach_artifact(&self.session_id, art);
+                self.manager.emit_page(&self.session_id, page.clone());
+                let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                    id: String::new(),
+                    bot_id: self.current_bot_id.clone(),
+                    session_id: Some(self.session_id.clone()),
+                    kind: "result".into(),
+                    created_at: page.created_at,
+                    status: "answered".into(),
+                    prompt: page.title.clone(),
+                    options: vec!["Open".into()],
+                    multi: false,
+                    allow_custom: false,
+                    allow_skip: false,
+                    payload: json!({
+                        "page_id": page.id,
+                        "title": page.title,
+                        "summary": page.summary,
+                    }),
+                    answer: None,
+                    answered_by: None,
+                    answered_at: None,
+                    audit_log: Vec::new(),
+                });
+                self.manager.emit_card(&self.session_id, card);
+                Some(mcp_ok(
+                    &json!({
+                        "published": true,
+                        "page_id": page.id,
+                        "title": page.title,
+                        "summary": page.summary,
+                    })
+                    .to_string(),
+                ))
+            }
+            "routine_offer" => {
+                let Some(name) = args.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Some(mcp_err("`name` is required"));
+                };
+                let schedule = args.get("schedule").and_then(Value::as_str).unwrap_or("*/30 * * * *").trim();
+                let what = args.get("what_it_does").and_then(Value::as_str).unwrap_or(name).trim();
+                let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or(what).trim();
+                let kind = args.get("kind").and_then(Value::as_str).unwrap_or("cron").trim();
+                let sources: Vec<String> = args
+                    .get("sources")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let digest_times: Vec<String> = args
+                    .get("digest_times")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                    id: String::new(),
+                    bot_id: self.current_bot_id.clone(),
+                    session_id: Some(self.session_id.clone()),
+                    kind: "offer".into(),
+                    created_at: unix_now(),
+                    status: "open".into(),
+                    prompt: format!("{name}: {what}"),
+                    options: vec!["Set it up".into(), "Not now".into()],
+                    multi: false,
+                    allow_custom: false,
+                    allow_skip: true,
+                    payload: json!({
+                        "name": name,
+                        "schedule": schedule,
+                        "what_it_does": what,
+                        "prompt": prompt,
+                        "kind": kind,
+                        "sources": sources,
+                        "digest_times": digest_times,
+                    }),
+                    answer: None,
+                    answered_by: None,
+                    answered_at: None,
+                    audit_log: Vec::new(),
+                });
+                self.manager.emit_card(&self.session_id, card.clone());
+                Some(mcp_ok(
+                    &json!({
+                        "offered": true,
+                        "card_id": card.id,
+                        "instruction": "Offer card displayed to the user. Nothing is scheduled until the user taps Set it up or confirms."
+                    })
+                    .to_string(),
+                ))
+            }
             "render_ui_preview" => {
                 let Some(html) = args.get("html").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
                     return Some(mcp_err("`html` is required"));
@@ -2845,9 +3851,41 @@ impl Extension for TeamTools {
                     picked.prompt_persona_block(),
                     self.current_bot_id
                 );
+                let peer_name = picked.name.clone();
                 let res = self
                     .run_one_specialist(picked.name, picked.tagline, persona_task, h_opt, m_opt)
                     .await;
+                let from_name = crate::bots::BotStore::global()
+                    .get(&self.current_bot_id)
+                    .map(|b| b.name)
+                    .unwrap_or_else(|| self.current_bot_id.clone());
+                let report_str = res["report"].as_str().unwrap_or("").to_string();
+                let summary_line = format!("{from_name} asked {peer_name}: {}", task_brief.chars().take(80).collect::<String>());
+                let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                    id: String::new(),
+                    bot_id: self.current_bot_id.clone(),
+                    session_id: Some(self.session_id.clone()),
+                    kind: "team".into(),
+                    created_at: unix_now(),
+                    status: "answered".into(),
+                    prompt: summary_line.clone(),
+                    options: Vec::new(),
+                    multi: false,
+                    allow_custom: false,
+                    allow_skip: false,
+                    payload: json!({
+                        "summary": summary_line,
+                        "messages": [
+                            { "from": from_name, "to": peer_name, "at": unix_now(), "text": task_brief },
+                            { "from": peer_name, "to": from_name, "at": unix_now(), "text": report_str },
+                        ],
+                    }),
+                    answer: None,
+                    answered_by: None,
+                    answered_at: None,
+                    audit_log: Vec::new(),
+                });
+                self.manager.emit_card(&self.session_id, card);
                 Some(mcp_ok(&json!({ "handoff_report": res }).to_string()))
             }
             "compare_models" if self.allow_team => {
@@ -4415,6 +5453,10 @@ impl ComputerTeamManager {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 cost_usd: None,
+                ack_line: None,
+                is_inline: false,
+                task_id: None,
+                job: Default::default(),
             },
         );
     }
@@ -4962,6 +6004,10 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 cost_usd: None,
+                ack_line: None,
+                is_inline: false,
+                task_id: None,
+                job: Default::default(),
             };
             sessions.insert("s1".into(), make("s1", "bot-alpha", "Draft email", "Email ready"));
             sessions.insert("s2".into(), make("s2", "bot-beta", "Join call", "Joined call"));
@@ -5013,6 +6059,10 @@ mod tests {
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
                 cost_usd: None,
+                ack_line: None,
+                is_inline: false,
+                task_id: None,
+                job: Default::default(),
             };
             sessions.insert("old".into(), make("old", "taskmaster-pa"));
             sessions.insert("writer".into(), make("writer", "writer"));
@@ -5068,5 +6118,204 @@ mod tests {
 
         let empty = build_peer_bots_prompt_block("taskmaster-pa", &[pa]);
         assert!(empty.is_empty());
+    }
+
+    fn running_job(mgr: &Arc<ComputerTeamManager>, id: &str) -> tokio::task::JoinHandle<()> {
+        mgr.insert_test_running_session(id);
+        mgr.order.lock().unwrap().insert(0, id.to_string());
+        // Stand-in for the worker: a task that only ends if someone aborts it.
+        let worker = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(3600)).await });
+        mgr.handles.lock().unwrap().insert(id.to_string(), worker.abort_handle());
+        worker
+    }
+
+    #[tokio::test]
+    async fn asking_progress_mid_run_answers_from_milestones_without_interrupting_the_worker() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-ask");
+        mgr.record_step("s-ask", "Main Agent", "taskmaster__computer_act", "open_url \"https://classroom.google.com\" [+screen]".into(), true);
+        mgr.record_step("s-ask", "Main Agent", "taskmaster__computer_act", "click (300, 500) [+screen]".into(), true);
+        mgr.add_milestone("s-ask", "Found the IPR Unit PPTs section", "progress");
+        let mut rx = mgr.subscribe_stream();
+
+        let aside = mgr.ask("s-ask", "progress?", true).await.expect("known session");
+        assert_eq!(aside.source, "digest", "progress questions never need a model call");
+        assert!(aside.answer.starts_with("Still working"), "{}", aside.answer);
+        assert!(aside.answer.contains("Latest checkpoint: Found the IPR Unit PPTs section."), "{}", aside.answer);
+        assert!(aside.answer.contains("Opened classroom.google.com"), "{}", aside.answer);
+        assert!(aside.answer.contains("clicking on the page"), "{}", aside.answer);
+
+        // A free-form question with the model disabled still answers from live state.
+        let other = mgr.ask("s-ask", "which account did you pick?", false).await.unwrap();
+        assert_eq!(other.source, "digest");
+
+        // The worker is untouched: still running, same handle, no new turn, nothing steered.
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished(), "asking must not abort the worker");
+        assert!(mgr.handles.lock().unwrap().contains_key("s-ask"));
+        let snap = mgr.get("s-ask").unwrap();
+        assert_eq!(snap.status, "running");
+        assert_eq!(snap.steps.len(), 2, "asking adds no worker steps");
+        assert_eq!(mgr.order.lock().unwrap().len(), 1, "asking never starts another turn");
+        assert!(mgr.steer_inbox.lock().unwrap().is_empty(), "asking never steers");
+        assert_eq!(snap.job.asides.len(), 2);
+        assert_eq!(snap.job.asides[0].question, "progress?");
+        assert!(snap.job.status_line.starts_with("Working for"), "{}", snap.job.status_line);
+        let (_, ev) = rx.try_recv().unwrap();
+        assert_eq!(ev.kind, "aside");
+
+        assert!(mgr.ask("missing", "progress?", true).await.is_none());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn steering_queues_for_the_next_tool_result_instead_of_restarting() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-steer");
+        assert_eq!(mgr.steer("s-steer", "  ".into()), SteerOutcome::Rejected);
+        assert_eq!(mgr.steer("s-steer", "use the second Google account".into()), SteerOutcome::Queued);
+        let snap = mgr.get("s-steer").unwrap();
+        assert_eq!(snap.status, "running", "steering keeps the run");
+        assert_eq!(snap.job.queued_steers().len(), 1);
+        assert_eq!(snap.job.latest_milestone().unwrap().kind, "steer");
+        assert!(!worker.is_finished());
+
+        // The steer rides along with the worker's next Taskmaster tool call.
+        struct Echo;
+        #[async_trait::async_trait]
+        impl Extension for Echo {
+            fn tools(&self, _: &Grant) -> Vec<Value> {
+                vec![json!({ "name": "computer_act" })]
+            }
+            async fn call(&self, _: &Grant, _: &str, _: &Value) -> Option<Value> {
+                Some(mcp_ok("clicked"))
+            }
+        }
+        let wrapped = SteerAware { inner: Arc::new(Echo), manager: Arc::clone(&mgr), session_id: "s-steer".into() };
+        let grant = Grant { run: "s-steer".into(), page: "main".into(), unit: String::new() };
+        let out = wrapped.call(&grant, "computer_act", &json!({})).await.unwrap();
+        let text = out.to_string();
+        assert!(text.contains("USER STEER") && text.contains("use the second Google account"), "{text}");
+        let again = wrapped.call(&grant, "computer_act", &json!({})).await.unwrap();
+        assert!(!again.to_string().contains("USER STEER"), "a steer is delivered once");
+        let snap = mgr.get("s-steer").unwrap();
+        assert_eq!(snap.job.steers[0].state, "delivered");
+        assert!(mgr.handles.lock().unwrap().contains_key("s-steer"));
+
+        assert_eq!(mgr.steer("missing", "x".into()), SteerOutcome::Rejected);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_never_forwards_text_into_a_secret_handoff() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let worker = running_job(&mgr, "s-secret");
+        mgr.update_session("s-secret", |s| {
+            s.status = "needs_human".into();
+            s.handoff = Some(HumanHandoff {
+                id: "ho-1".into(),
+                agent_name: "Keychain Vault".into(),
+                category: "secret".into(),
+                reason: "API_KEY".into(),
+                instructions: String::new(),
+                options: Vec::new(),
+            });
+        });
+        assert_eq!(mgr.steer("s-secret", "hunter2".into()), SteerOutcome::Rejected);
+        assert!(mgr.get("s-secret").unwrap().job.steers.is_empty());
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn steps_become_milestones_and_stop_leaves_one_final_message() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let _worker = running_job(&mgr, "s-ms");
+        let mut rx = mgr.subscribe_stream();
+        mgr.record_step("s-ms", "Main Agent", "mcp_taskmaster_computer_act", "open_url \"https://mail.google.com\" [+screen]".into(), true);
+        mgr.record_step("s-ms", "Main Agent", "mcp_taskmaster_computer_act", "click (1, 2)".into(), true);
+        mgr.record_step("s-ms", "Main Agent", "mcp_taskmaster_computer_act", "type \"private words\" +Enter".into(), true);
+        let snap = mgr.get("s-ms").unwrap();
+        let texts: Vec<&str> = snap.job.milestones.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["Opened mail.google.com"], "clicks and typing are not milestones");
+        let kinds: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok()).map(|(_, e)| e.kind).collect();
+        assert!(kinds.contains(&"milestone".to_string()), "{kinds:?}");
+
+        assert!(mgr.cancel("s-ms"));
+        let done = mgr.get("s-ms").unwrap();
+        assert_eq!(done.status, "cancelled");
+        assert_eq!(done.final_reply, "Stopped. Got as far as: Opened mail.google.com.");
+        assert_eq!(done.job.latest_milestone().unwrap().kind, "stopped");
+        assert_eq!(done.job.status_line, "Stopped");
+        let listed = mgr.list();
+        assert_eq!(listed[0].latest_milestone.as_deref(), Some("Stopped"));
+    }
+
+    #[tokio::test]
+    async fn asking_gate_only_asks_for_reads_and_fetches_and_remembers_the_answer() {
+        use tm_harness::{Decision, PermissionRequest, ToolKind};
+        struct DenyAll;
+        #[async_trait::async_trait]
+        impl PermissionGate for DenyAll {
+            fn decide(&self, _: &PermissionRequest) -> Decision {
+                Decision::Deny
+            }
+        }
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let gate = AskingGate::new(Arc::new(DenyAll), Arc::clone(&mgr), "s-gate".into());
+        let req = |tool: &str, kind| PermissionRequest { tool: tool.into(), kind, paths: Vec::new(), command: None, url: None };
+        assert_eq!(gate.decide_async(&req("bash", ToolKind::Execute)).await, Decision::Deny, "shell is never offered");
+        assert_eq!(gate.decide_async(&req("edit_file", ToolKind::Edit)).await, Decision::Deny, "edits are never offered");
+        gate.decided.lock().unwrap().insert("call_mcp_tool".into(), true);
+        assert_eq!(gate.decide_async(&req("call_mcp_tool", ToolKind::Other)).await, Decision::Allow);
+        gate.decided.lock().unwrap().insert("web_fetch".into(), false);
+        assert_eq!(gate.decide_async(&req("web_fetch", ToolKind::Fetch)).await, Decision::Deny);
+        assert!(mgr.get("s-gate").is_none(), "remembered answers never open a handoff");
+    }
+
+    #[test]
+    fn paused_quota_session_renders_paused_status_line_instead_of_failed() {
+        let s = ComputerSession {
+            id: "s-quota".into(),
+            bot_id: "taskmaster-pa".into(),
+            bot_name: "Taskmaster".into(),
+            bot_avatar: "/icon.png".into(),
+            task: "Check email".into(),
+            harness: "codex".into(),
+            model: None,
+            status: "paused".into(),
+            created_at: 1000,
+            parent_session_id: None,
+            agents: Vec::new(),
+            steps: Vec::new(),
+            handoff: None,
+            latest_screen: None,
+            final_reply: String::new(),
+            error: None,
+            limit: Some(ComputerLimit {
+                kind: "rate_limit".into(),
+                provider: "codex".into(),
+                sentence: "Codex is rate limited (Main Agent).".into(),
+                reset: Some("in 2m".into()),
+                retry_at_unix: Some(1120),
+                disposition: Some("retryable".into()),
+            }),
+            verification: None,
+            attachments: Vec::new(),
+            artifacts: Vec::new(),
+            ui_previews: Vec::new(),
+            stream_text: String::new(),
+            stream_thought: String::new(),
+            chain_depth: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+            ack_line: None,
+            is_inline: false,
+            task_id: None,
+            job: crate::bot_jobs::JobState::default(),
+        };
+        assert_eq!(compute_status_line(&s), "Paused: provider quota, retrying at in 2m");
     }
 }

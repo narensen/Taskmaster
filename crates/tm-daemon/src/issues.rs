@@ -762,6 +762,21 @@ pub struct PrGuideRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkedRun {
+    pub run_id: String,
+    #[serde(default = "default_relation")]
+    pub relation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+fn default_relation() -> String {
+    "relates_to".into()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunLinks {
@@ -771,6 +786,8 @@ pub struct RunLinks {
     pub pull_requests: Vec<LinkedPullRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_guides: Vec<PrGuideRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<LinkedRun>,
 }
 
 fn links_path(project: &Path, run: &str) -> PathBuf {
@@ -791,6 +808,25 @@ pub fn save_links(project: &Path, run: &str, links: &RunLinks) -> anyhow::Result
     }
     fs::write(&path, serde_json::to_vec_pretty(links)?)?;
     Ok(())
+}
+
+pub fn link_run_to_run(project: &Path, run: &str, linked: LinkedRun) -> anyhow::Result<RunLinks> {
+    let mut links = load_links(project, run);
+    links.runs.retain(|r| r.run_id != linked.run_id);
+    links.runs.push(linked);
+    save_links(project, run, &links)?;
+    Ok(links)
+}
+
+pub fn unlink_run_from_run(project: &Path, run: &str, target_run: &str) -> anyhow::Result<(bool, RunLinks)> {
+    let mut links = load_links(project, run);
+    let before = links.runs.len();
+    links.runs.retain(|r| r.run_id != target_run);
+    let removed = links.runs.len() != before;
+    if removed {
+        save_links(project, run, &links)?;
+    }
+    Ok((removed, links))
 }
 
 pub fn link_issue_to_run(project: &Path, run: &str, issue: LinkedIssue) -> anyhow::Result<RunLinks> {

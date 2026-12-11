@@ -396,31 +396,363 @@ const SOURCE_EXTS: [&str; 20] = [
     ".scss", ".html", ".json", ".toml", ".yaml", ".yml", ".md", ".sql", ".sh", ".vue",
 ];
 
+const SUBSYSTEM_MULTI_CUES: &[&str] = &[
+    "backend and frontend",
+    "frontend and backend",
+    "api and ui",
+    "client and server",
+    "full stack",
+    "fullstack",
+    "multi-page",
+    "multi page",
+    "plan this small product",
+    "build page ",
+    "across all",
+    "every page",
+    "multiple ",
+];
+
+const EXTRA_SOURCE_EXTS: &[&str] = &[".svelte", ".mts", ".cts", ".mdx"];
+
+/// Extract unique normalized source or config file paths named in `prompt`.
+pub fn extract_file_targets(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in prompt.split_whitespace() {
+        let token = raw
+            .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']' | '<' | '>'));
+        if token.is_empty() || token.starts_with('-') || token.contains("://") {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let matched_ext = SOURCE_EXTS
+            .iter()
+            .chain(EXTRA_SOURCE_EXTS.iter())
+            .copied()
+            .find(|ext| lower.len() > ext.len() && lower.ends_with(ext));
+        let Some(ext) = matched_ext else {
+            continue;
+        };
+        let stem = &lower[..lower.len() - ext.len()];
+        if !stem.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        let clean = token.trim_start_matches("./").replace('\\', "/");
+        if !clean.is_empty() && !out.iter().any(|have| have == &clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn target_area(path: &str) -> String {
+    let norm = path.trim_start_matches("./");
+    let Some((first, rest)) = norm.split_once('/') else {
+        return "local".into();
+    };
+    if matches!(first, "src" | "tests" | "test") {
+        return "local".into();
+    }
+    if matches!(first, "crates" | "packages" | "apps" | "services")
+        && let Some((second, _)) = rest.split_once('/')
+    {
+        return format!("{first}/{second}");
+    }
+    first.to_string()
+}
+
+/// Inspect file scope mentioned in `prompt`: `(file_count, distinct_area_count)` when any concrete
+/// source/config paths are named. Companion `src/` + `tests/` or same-crate paths count as 1 area.
+pub fn prompt_target_scope(prompt: &str) -> Option<(usize, usize)> {
+    let files = extract_file_targets(prompt);
+    if files.is_empty() {
+        return None;
+    }
+    let areas: std::collections::BTreeSet<String> = files.iter().map(|f| target_area(f)).collect();
+    Some((files.len(), areas.len()))
+}
+
+/// True when `prompt` already identifies a focused set of 1-3 files within one subsystem/area
+/// without heavy architectural cues (allowing fast path or skipping expensive brownfield scout).
+pub fn has_known_file_targets(prompt: &str) -> bool {
+    let lower = prompt.trim().to_lowercase();
+    if HEAVY_HINTS.iter().any(|h| lower.contains(h)) {
+        return false;
+    }
+    let core = strip_parentheticals(&lower);
+    if SUBSYSTEM_MULTI_CUES.iter().any(|h| core.contains(h)) {
+        return false;
+    }
+    prompt_target_scope(prompt).is_some_and(|(files, areas)| (1..=3).contains(&files) && areas <= 1)
+}
+
 /// True when `prompt` mentions a concrete source or config file path (e.g. `src/app.rs`).
 fn names_a_file(prompt: &str) -> bool {
-    prompt.split_whitespace().any(|raw| {
-        let token = raw.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | '.' | ';' | ':' | '(' | ')' | '[' | ']'));
-        let lower = token.to_ascii_lowercase();
-        SOURCE_EXTS.iter().any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
-    })
+    !extract_file_targets(prompt).is_empty()
+}
+
+/// Outcome of deterministic fast-path classification before optional lightweight model check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastPathDecision {
+    SingleUnit,
+    MultiUnit,
+    Ambiguous,
+}
+
+const GREENFIELD_HEAVY_HINTS: &[&str] = &[
+    "rewrite",
+    "from scratch",
+    "entire app",
+    "multi-phase",
+    "architecture",
+    "migrate",
+    "full platform",
+    "redesign",
+    "across all",
+    "every page",
+    "multiple ",
+];
+
+const GREENFIELD_SINGLE_CUES: &[&str] = &[
+    "single file",
+    "single-file",
+    "one file",
+    "static ",
+    "landing page",
+    "script",
+    "cli",
+    "utility",
+    "converter",
+    "calculator",
+    "counter",
+    "timer",
+    "stopwatch",
+    "clock",
+    "todo",
+    "markdown preview",
+    "snippet",
+    "helper",
+    "widget",
+    "tiny ",
+    "simple ",
+    "standalone",
+    "plain html",
+    "vanilla js",
+];
+
+const MULTI_UNIT_HINTS: &[&str] = &[
+    "pages",
+    "screens",
+    "views",
+    "routes",
+    "tabs",
+    "sections",
+    "modules",
+    "endpoints",
+    "services",
+    "microservices",
+    "backends",
+    "frontends",
+    "backend and frontend",
+    "frontend and backend",
+    "api and ui",
+    "client and server",
+    "full stack",
+    "fullstack",
+    "multi-page",
+    "multi page",
+    "plan this small product",
+    "build page ",
+];
+
+fn strip_parentheticals(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn has_multi_unit_cues(lower_core: &str) -> bool {
+    if MULTI_UNIT_HINTS.iter().any(|h| lower_core.contains(h)) {
+        return true;
+    }
+    if lower_core.matches(',').count() >= 2 {
+        return true;
+    }
+    if lower_core.contains(',') && lower_core.contains(" and ") {
+        return true;
+    }
+    if let Some((_, after_with)) = lower_core.split_once(" with ")
+        && (after_with.contains(',') || after_with.contains(" and "))
+        && !after_with.contains("unit test")
+        && !after_with.contains("tests")
+    {
+        return true;
+    }
+    false
 }
 
 /// True when the prompt is a scoped bug fix / small edit in an existing repository that can
 /// bypass heavy Master Planning altogether (Direct / Lite Fast-Path: 0 planner tokens ->
 /// 1 Code-Mode worker -> deterministic free checks -> done).
+///
+/// Scoped by target files/subsystem rather than raw prompt length or newlines: multi-line specs
+/// touching 1-3 files in a single area qualify, while multi-subsystem rewrites stay on the planner.
 pub fn is_lite_edit(prompt: &str, existing_files: usize) -> bool {
     if existing_files == 0 {
         return false;
     }
-    let text = prompt.trim().to_lowercase();
-    let len = text.chars().count();
-    if len == 0 || len > 280 {
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 4000 {
         return false;
     }
-    if HEAVY_HINTS.iter().any(|h| text.contains(h)) {
+    let text = trimmed.to_lowercase();
+    let core = strip_parentheticals(&text);
+    if HEAVY_HINTS.iter().any(|h| core.contains(h)) {
         return false;
     }
-    LITE_EDIT_CUES.iter().any(|cue| text.contains(cue)) || names_a_file(prompt)
+    if SUBSYSTEM_MULTI_CUES.iter().any(|h| core.contains(h)) {
+        return false;
+    }
+    if let Some((files, areas)) = prompt_target_scope(trimmed) {
+        return files <= 3 && areas <= 1;
+    }
+    if len > 600 || has_multi_unit_cues(&core) {
+        return false;
+    }
+    LITE_EDIT_CUES.iter().any(|cue| text.contains(cue))
+}
+
+/// True when the task can safely skip Master Planning on EITHER brownfield small edits OR
+/// greenfield small single-unit tasks (single file/page/script/utility without multi-subsystem scope).
+pub fn is_fast_single_unit(prompt: &str, existing_files: usize) -> bool {
+    if existing_files > 0 {
+        return is_lite_edit(prompt, existing_files);
+    }
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if len == 0 || len > 220 || trimmed.contains('\n') {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let core_lower = strip_parentheticals(&lower);
+    if GREENFIELD_HEAVY_HINTS.iter().any(|h| core_lower.contains(h)) {
+        return false;
+    }
+    if has_multi_unit_cues(&core_lower) {
+        return false;
+    }
+    GREENFIELD_SINGLE_CUES.iter().any(|cue| lower.contains(cue)) || names_a_file(trimmed)
+}
+
+/// Three-way fast-path triage: definitely single-unit, definitely multi-unit, or ambiguous
+/// (eligible for optional lightweight single-turn classification with fallback to full planner).
+/// Brownfield decisions use file/area scope rather than rejecting longer or multi-line prompts.
+pub fn classify_fast_path_heuristic(prompt: &str, existing_files: usize) -> FastPathDecision {
+    if is_fast_single_unit(prompt, existing_files) {
+        return FastPathDecision::SingleUnit;
+    }
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if existing_files == 0 && (len == 0 || len > 240 || trimmed.contains('\n')) {
+        return FastPathDecision::MultiUnit;
+    }
+    if len == 0 || len > 4000 {
+        return FastPathDecision::MultiUnit;
+    }
+    let lower = trimmed.to_lowercase();
+    let core_lower = strip_parentheticals(&lower);
+    let heavy = if existing_files > 0 {
+        HEAVY_HINTS.iter().any(|h| core_lower.contains(h))
+    } else {
+        GREENFIELD_HEAVY_HINTS.iter().any(|h| core_lower.contains(h))
+    };
+    if heavy {
+        return FastPathDecision::MultiUnit;
+    }
+    if SUBSYSTEM_MULTI_CUES.iter().any(|h| core_lower.contains(h)) {
+        return FastPathDecision::MultiUnit;
+    }
+    if existing_files > 0
+        && let Some((files, areas)) = prompt_target_scope(trimmed)
+    {
+        return if files > 3 || areas > 1 {
+            FastPathDecision::MultiUnit
+        } else {
+            FastPathDecision::SingleUnit
+        };
+    }
+    if has_multi_unit_cues(&core_lower) {
+        return FastPathDecision::MultiUnit;
+    }
+    if existing_files > 0 {
+        if is_quick_edit(prompt, existing_files) {
+            FastPathDecision::Ambiguous
+        } else {
+            FastPathDecision::MultiUnit
+        }
+    } else if core_lower.contains("small library package")
+        || trimmed.split_whitespace().count() < 3
+        || !trimmed.chars().any(|c| c.is_ascii_lowercase())
+    {
+        FastPathDecision::MultiUnit
+    } else {
+        FastPathDecision::Ambiguous
+    }
+}
+
+/// Parse lightweight classifier output `{"decision":"single_unit"|"multi_unit","confidence":0.85}`.
+/// Requires `decision == "single_unit"` and `confidence >= 0.75`; anything else returns `false`.
+pub fn parse_fast_path_classifier_reply(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    let json_slice = if let Some(start) = trimmed.find('{')
+        && let Some(end) = trimmed.rfind('}')
+        && end > start
+    {
+        &trimmed[start..=end]
+    } else {
+        return None;
+    };
+    let val: serde_json::Value = serde_json::from_str(json_slice).ok()?;
+    let decision = val.get("decision")?.as_str()?.trim();
+    let confidence = val.get("confidence").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+    match decision {
+        "single_unit" => Some(confidence >= 0.75),
+        "multi_unit" => Some(false),
+        _ => None,
+    }
+}
+
+/// Optional lightweight, short-timeout classifier for `Ambiguous` prompts. Falls back cleanly
+/// to the full planner (`None` / `Some(false)`) on timeout, parse error, or low confidence.
+pub async fn classify_fast_path_with_model(
+    harness: std::sync::Arc<dyn tm_harness::Harness>,
+    model: Option<String>,
+    scratch: &std::path::Path,
+    prompt: &str,
+    existing_files: usize,
+) -> (Option<bool>, Option<tm_core::LedgerEntry>) {
+    let classifier_prompt = format!(
+        "Classify whether this coding request is cleanly buildable by ONE worker in ONE cohesive unit, \
+         or requires multi-unit planning/contracts.\n\
+         Existing repo files: {existing_files}\n\
+         Request: {}\n\n\
+         Reply ONLY with one JSON object: {{\"decision\":\"single_unit\"|\"multi_unit\",\"confidence\":0.0..1.0}}",
+        prompt.trim()
+    );
+    let fut = crate::suggest::small_call(harness, model, scratch, classifier_prompt, "fast-path-classifier");
+    match tokio::time::timeout(std::time::Duration::from_secs(12), fut).await {
+        Ok((Some(reply), entry)) => (parse_fast_path_classifier_reply(&reply), entry),
+        Ok((None, entry)) => (None, entry),
+        Err(_) => (None, None),
+    }
 }
 
 /// Synthesize a minimal, valid 1-unit plan deterministically in Rust (0 planning tokens)
@@ -440,7 +772,8 @@ pub fn lite_edit_plan(prompt: &str) -> tm_core::Plan {
             cites: Vec::new(),
             brief: format!(
                 "{trimmed}\n\nKeep the change tightly scoped to the files needed for this edit. \
-                 Run the relevant project checks and tests before finishing."
+                 Run the relevant project checks and tests before finishing. \
+                 If you discover this task actually spans multiple distinct subsystems needing parallel decomposition, call `escalate_to_planner` with your findings and stop."
             ),
             context: "Direct fast-path edit in an existing repository: use `run_code` (`readMany`/`symbols`/`grep`) \
                       to inspect only the target files, apply minimal edits (`edit`/`patch`/`applyPatch`), \
@@ -457,18 +790,80 @@ pub fn lite_edit_plan(prompt: &str) -> tm_core::Plan {
     }
 }
 
+/// Deterministic 1-unit fast-path plan for either brownfield scoped edits or greenfield small single-unit tasks.
+pub fn fast_single_unit_plan(prompt: &str, existing_files: usize) -> tm_core::Plan {
+    if existing_files > 0 {
+        return lite_edit_plan(prompt);
+    }
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_lowercase();
+    let is_ui = ["html", "css", "web", "page", "ui", "site", "react", "vue", "svelte", "landing", "browser", "todo", "calculator", "counter", "clock", "timer", "stopwatch", "widget", "preview"]
+        .iter()
+        .any(|k| lower.contains(k))
+        && !lower.contains("cli script")
+        && !lower.contains("command line")
+        && !lower.contains("python script");
+    let kind = if is_ui {
+        tm_core::ProjectKind::Web
+    } else if lower.contains("library") || lower.contains("crate") || lower.contains("package") {
+        tm_core::ProjectKind::Library
+    } else {
+        tm_core::ProjectKind::Cli
+    };
+    let unit_id = if is_ui { "app" } else { "unit" };
+    let route = if is_ui { "/".into() } else { String::new() };
+    let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+    let headline: String = first_line.chars().take(120).collect();
+    tm_core::Plan {
+        kind,
+        summary: format!("Direct single-unit build: {headline}"),
+        contracts: Vec::new(),
+        pages: vec![tm_core::PagePlan {
+            id: unit_id.into(),
+            route,
+            owned_glob: "**".into(),
+            cites: Vec::new(),
+            brief: format!(
+                "{trimmed}\n\nBuild this cleanly as a self-contained single unit with tests/verification. \
+                 If you discover multiple distinct subsystems needing parallel decomposition, call `escalate_to_planner` with your partial-work findings and stop."
+            ),
+            context: "Direct fast-path greenfield unit (master planning skipped): implement directly with `run_code`, \
+                      include focused tests/checks (`test()`, `check()`, or `browser(\"audit\")` for web UI), \
+                      and call `escalate_to_planner` if scope expands beyond one cohesive unit."
+                .into(),
+            done: "The requested artifact is implemented, tested, and passes checks cleanly.".into(),
+            ..Default::default()
+        }],
+        estimate: tm_core::Estimate::default(),
+        design: if is_ui {
+            "Clean, minimal, accessible UI with crisp spacing, keyboard support, and readable contrast.".into()
+        } else {
+            String::new()
+        },
+        phases: Vec::new(),
+        research: Vec::new(),
+    }
+}
+
 /// True when the prompt is a short, scoped edit in an existing repository that can use the
 /// fast planning pass with the precomputed repo map (0 exploration tool calls).
 pub fn is_quick_edit(prompt: &str, existing_files: usize) -> bool {
     if existing_files == 0 {
         return false;
     }
-    let text = prompt.trim().to_lowercase();
-    let len = text.chars().count();
-    if len == 0 || len > 320 {
+    let trimmed = prompt.trim();
+    let len = trimmed.chars().count();
+    if len == 0 {
         return false;
     }
-    !HEAVY_HINTS[..8].iter().any(|h| text.contains(h))
+    let text = trimmed.to_lowercase();
+    if HEAVY_HINTS[..8].iter().any(|h| text.contains(h)) {
+        return false;
+    }
+    if let Some((files, areas)) = prompt_target_scope(trimmed) {
+        return files <= 3 && areas <= 1 && len <= 4000;
+    }
+    len <= 600
 }
 
 /// Fast single-shot planning brief for scoped edits in an existing repo, powered by the
@@ -601,5 +996,66 @@ mod tests {
         assert!(r8.contains("at most 4 cohesive units"));
         assert!(!units_rule(4).contains("Only omit `parts` when a unit is truly one tightly coupled file"));
         assert!(!small_brief("tiny todo", &[], "", 4, None).contains("Parallel parts finish sooner"));
+    }
+
+    #[test]
+    fn fast_single_unit_handles_greenfield_small_tasks_and_keeps_multi_unit_on_planner() {
+        assert!(is_fast_single_unit("Build a tiny static todo web page (plain HTML, CSS and vanilla JS, no build step).", 0));
+        assert!(is_fast_single_unit("Write a Python CLI script that converts CSV files to JSON", 0));
+        assert!(is_fast_single_unit("Create a simple counter widget in index.html", 0));
+
+        // Multi-page and fixture prompts must NOT skip planner.
+        assert!(!is_fast_single_unit("Plan this small product quickly. A bookshop with home, books, and cart.", 0));
+        assert!(!is_fast_single_unit("Build an e-commerce store with product catalog, checkout flow, and admin dashboard", 0));
+        assert!(!is_fast_single_unit("Build page a with a greeting.", 0));
+
+        let ui_plan = fast_single_unit_plan("Create a simple counter widget in HTML", 0);
+        assert_eq!(ui_plan.kind, tm_core::ProjectKind::Web);
+        assert_eq!(ui_plan.pages[0].route, "/");
+        assert!(tm_core::check_plan(&ui_plan, &[], &std::collections::BTreeMap::new()).is_ok());
+
+        let cli_plan = fast_single_unit_plan("Write a Python script to parse CSV", 0);
+        assert_eq!(cli_plan.kind, tm_core::ProjectKind::Cli);
+        assert!(cli_plan.pages[0].route.is_empty());
+        assert!(tm_core::check_plan(&cli_plan, &[], &std::collections::BTreeMap::new()).is_ok());
+
+        assert_eq!(classify_fast_path_heuristic("Build an app", 0), FastPathDecision::Ambiguous);
+        assert_eq!(parse_fast_path_classifier_reply(r#"{"decision":"single_unit","confidence":0.9}"#), Some(true));
+        assert_eq!(parse_fast_path_classifier_reply(r#"{"decision":"single_unit","confidence":0.4}"#), Some(false));
+        assert_eq!(parse_fast_path_classifier_reply(r#"{"decision":"multi_unit","confidence":0.95}"#), Some(false));
+    }
+
+    #[test]
+    fn fast_path_triage_uses_scope_not_length_or_newlines() {
+        let long_scoped = format!(
+            "Update mobile/src/session.js and mobile/tests/session.test.mjs to persist resume tokens cleanly.\n\
+             Requirements:\n\
+             1. Keep offline storage atomic, handle corrupt JSON gracefully, and emit clean errors.\n\
+             2. Verify reconnect edge cases, retries, and backward compatibility.\n\
+             Details: {}",
+            "ensure existing session handoff invariants remain intact; ".repeat(15)
+        );
+        assert!(long_scoped.len() > 800);
+        assert!(long_scoped.contains('\n'));
+        assert_eq!(
+            classify_fast_path_heuristic(&long_scoped, 40),
+            FastPathDecision::SingleUnit,
+            "long multi-line prompt targeting 2 files in 1 area must still hit fast path"
+        );
+        assert!(has_known_file_targets(&long_scoped));
+
+        let multi_area = "Coordinate updates across web/src/App.tsx, mobile/src/session.js, and crates/tm-daemon/src/api.rs with shared auth contracts.";
+        assert_eq!(
+            classify_fast_path_heuristic(multi_area, 40),
+            FastPathDecision::MultiUnit,
+            "cross-subsystem prompt touching 3 areas must go to the planner"
+        );
+        assert!(!has_known_file_targets(multi_area));
+
+        let many_files = "Update crates/tm-daemon/src/a.rs crates/tm-daemon/src/b.rs crates/tm-daemon/src/c.rs crates/tm-daemon/src/d.rs.";
+        assert_eq!(classify_fast_path_heuristic(many_files, 40), FastPathDecision::MultiUnit);
+
+        let parenthetical_heavy = "Fix copy in web/src/App.tsx (no need for a full rewrite or architecture migration).";
+        assert_eq!(classify_fast_path_heuristic(parenthetical_heavy, 40), FastPathDecision::SingleUnit);
     }
 }

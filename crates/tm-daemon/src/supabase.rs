@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use axum::extract::{Path as UrlPath, Query, State};
@@ -30,9 +30,12 @@ use crate::secrets::{OsKeychain, SecretVault, redact_text, register_secret};
 use crate::settings::home_dir;
 use crate::time::{rfc3339_after, rfc3339_now};
 
-/// SQL migration embedded in the daemon so `/api/connect/supabase/migration` always serves it.
-pub const MIGRATION_SQL: &str =
-    include_str!("../../../supabase/migrations/001_taskmaster_phone_bridge.sql");
+/// SQL migrations embedded in the daemon so `/api/connect/supabase/migration` always serves them.
+pub const MIGRATION_SQL: &str = concat!(
+    include_str!("../../../supabase/migrations/001_taskmaster_phone_bridge.sql"),
+    "\n",
+    include_str!("../../../supabase/migrations/002_bot_messages_and_voice.sql"),
+);
 
 /// Private Storage bucket for Computer screenshots and run previews.
 pub const SCREENS_BUCKET: &str = "taskmaster-screens";
@@ -40,8 +43,9 @@ pub const SCREENS_BUCKET: &str = "taskmaster-screens";
 const VAULT_SERVICE: &str = "taskmaster-supabase";
 const VAULT_ACCOUNT: &str = "secret_key";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
-const ACTIVE_POLL_SECS: u64 = 2;
-const IDLE_POLL_SECS: u64 = 8;
+const ACTIVE_POLL_SECS: u64 = 1;
+const IDLE_POLL_SECS: u64 = 6;
+const SCHEMA_PROBE_TTL: Duration = Duration::from_secs(60);
 
 const REQUIRED_TABLES: &[&str] = &[
     "tm_machines",
@@ -179,6 +183,7 @@ struct SnapshotPayload {
     memory_rows: Vec<Value>,
     memory_ids: Vec<String>,
     cloud_state_rows: Vec<Value>,
+    bot_message_rows: Vec<Value>,
     screen_upload: Option<(String, String, Vec<u8>)>,
     has_active_work: bool,
 }
@@ -203,6 +208,8 @@ pub struct SupabaseBridge {
     in_memory_secret: Mutex<Option<String>>,
     runtime: Mutex<ProbeState>,
     last_screen_hash: Mutex<Option<String>>,
+    cached_client: Mutex<Option<(String, String, SupabaseClient)>>,
+    schema_verified_at: Mutex<Option<(Instant, bool)>>,
     sync_lock: AsyncMutex<()>,
     wake: Notify,
 }
@@ -311,6 +318,8 @@ impl SupabaseBridge {
             in_memory_secret: Mutex::new(None),
             runtime: Mutex::new(ProbeState::default()),
             last_screen_hash: Mutex::new(None),
+            cached_client: Mutex::new(None),
+            schema_verified_at: Mutex::new(None),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         };
@@ -332,9 +341,24 @@ impl SupabaseBridge {
             in_memory_secret: Mutex::new(None),
             runtime: Mutex::new(ProbeState::default()),
             last_screen_hash: Mutex::new(None),
+            cached_client: Mutex::new(None),
+            schema_verified_at: Mutex::new(None),
             sync_lock: AsyncMutex::new(()),
             wake: Notify::new(),
         }
+    }
+
+    fn client_for(&self, url: &str, secret: &str) -> SupabaseClient {
+        let mut slot = self.cached_client.lock().unwrap();
+        if let Some((ref u, ref s, ref c)) = *slot
+            && u == url
+            && s == secret
+        {
+            return c.clone();
+        }
+        let client = SupabaseClient::new(url.to_string(), secret.to_string(), HTTP_TIMEOUT);
+        *slot = Some((url.to_string(), secret.to_string(), client.clone()));
+        client
     }
 
     /// True when the daemon is allowed to touch ~/.taskmaster/supabase.json and sync.
@@ -502,6 +526,8 @@ impl SupabaseBridge {
         }
         self.save_config(&cfg)?;
 
+        *self.schema_verified_at.lock().unwrap() = None;
+        *self.cached_client.lock().unwrap() = None;
         if cfg.enabled && !cfg.url.is_empty() && self.load_secret().is_some() {
             let _ = self.sync_once(app).await;
             self.wake.notify_one();
@@ -526,6 +552,8 @@ impl SupabaseBridge {
             rt.online = false;
             rt.last_error = None;
         }
+        *self.schema_verified_at.lock().unwrap() = None;
+        *self.cached_client.lock().unwrap() = None;
         Ok(self.status())
     }
 
@@ -593,22 +621,37 @@ impl SupabaseBridge {
             return false;
         }
 
-        let client = SupabaseClient::new(cfg.url.clone(), secret, HTTP_TIMEOUT);
+        let client = self.client_for(&cfg.url, &secret);
 
-        // 1. Probe schema & ensure private Storage bucket exists
-        let probe_client = client.clone();
-        let probe_res = tokio::task::spawn_blocking(move || probe_client.probe_and_prepare())
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
-
-        let (schema_ready, missing_tables, bucket_ready) = match probe_res {
-            Ok(res) => res,
-            Err(err) => {
-                let msg = redact_text(&format!("{err:#}"));
-                let mut rt = self.runtime.lock().unwrap();
-                rt.online = false;
-                rt.last_error = Some(msg);
-                return false;
+        // 1. Reuse recent schema verification so active command polls do not pay probe RTTs every cycle.
+        let cached_bucket = {
+            let slot = self.schema_verified_at.lock().unwrap();
+            match *slot {
+                Some((at, bucket)) if at.elapsed() < SCHEMA_PROBE_TTL => Some(bucket),
+                _ => None,
+            }
+        };
+        let (schema_ready, missing_tables, bucket_ready) = if let Some(bucket) = cached_bucket {
+            (true, Vec::new(), bucket)
+        } else {
+            let probe_client = client.clone();
+            let probe_res = tokio::task::spawn_blocking(move || probe_client.probe_and_prepare())
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")));
+            match probe_res {
+                Ok((ready, missing, bucket)) => {
+                    if ready {
+                        *self.schema_verified_at.lock().unwrap() = Some((Instant::now(), bucket));
+                    }
+                    (ready, missing, bucket)
+                }
+                Err(err) => {
+                    let msg = redact_text(&format!("{err:#}"));
+                    let mut rt = self.runtime.lock().unwrap();
+                    rt.online = false;
+                    rt.last_error = Some(msg);
+                    return false;
+                }
             }
         };
 
@@ -622,7 +665,7 @@ impl SupabaseBridge {
             return false;
         }
 
-        // 2. Pull pending phone commands, execute locally, and report outcomes
+        // 2. Pull pending phone commands immediately and execute locally.
         let cmd_client = client.clone();
         let mid = cfg.machine_id.clone();
         let commands = tokio::task::spawn_blocking(move || cmd_client.fetch_pending_commands(&mid))
@@ -647,7 +690,7 @@ impl SupabaseBridge {
             let finish_client = client.clone();
             let cid = cmd.id;
             let _ = tokio::task::spawn_blocking(move || match outcome {
-                Ok(val) => finish_client.finish_command(&cid, true, Some(val), None),
+                Ok(val) => finish_client.finish_command(&cid, true, Some(redact_json_value(val)), None),
                 Err(err) => finish_client.finish_command(&cid, false, None, Some(redact_text(&err))),
             })
             .await;
@@ -697,6 +740,7 @@ impl SupabaseBridge {
                 rt.last_error = None;
             }
             Err(err) => {
+                *self.schema_verified_at.lock().unwrap() = None;
                 rt.online = false;
                 rt.last_error = Some(redact_text(&format!("{err:#}")));
             }
@@ -1123,6 +1167,13 @@ impl SupabaseClient {
         if !snap.cloud_state_rows.is_empty() {
             self.upsert_rows("tm_cloud_state", "machine_id,namespace", &snap.cloud_state_rows)?;
         }
+        if !snap.bot_message_rows.is_empty() {
+            let _ = self.upsert_rows(
+                "tm_bot_messages",
+                "machine_id,message_key",
+                &snap.bot_message_rows,
+            );
+        }
         Ok(())
     }
 
@@ -1249,13 +1300,13 @@ async fn collect_snapshot(
 
     for sum in summaries.iter().take(10) {
         if let Some(full) = app.computer_team.get(&sum.id) {
-            if matches!(full.status.as_str(), "running" | "waiting_human") {
+            if matches!(full.status.as_str(), "running" | "needs_human" | "waiting_human") {
                 comp_working = true;
                 if active_session_id.is_none() {
                     active_session_id = Some(full.id.clone());
                 }
             }
-            if full.status == "waiting_human"
+            if matches!(full.status.as_str(), "needs_human" | "waiting_human")
                 && let Some(ref handoff) = full.handoff
             {
                 let iid = format!("handoff:{}", full.id);
@@ -1500,7 +1551,23 @@ async fn collect_snapshot(
         json!({
             "machine_id": cfg.machine_id,
             "namespace": "bots",
-            "state_json": { "bots": bots_data },
+            "state_json": {
+                "bots": bots_data,
+                "cards": redact_json_value(json!(crate::bot_cards::BotCardsStore::global().list_recent(80))),
+                "pages": redact_json_value(json!(crate::bot_cards::BotPagesStore::global().list_recent(40))),
+                "tasks": redact_json_value(json!(crate::bot_cards::BotTasksStore::global().list_recent(40))),
+                "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).into_iter().take(40).collect::<Vec<_>>(),
+                "connectors": crate::mcp_user::list(&project_path)
+                    .iter()
+                    .map(|s| json!({
+                        "name": s.name,
+                        "transport": s.transport,
+                        "enabled": s.enabled,
+                        "oauth_connected": s.oauth_connected,
+                        "health": crate::mcp_user::connector_health_label(s, false),
+                    }))
+                    .collect::<Vec<_>>(),
+            },
             "updated_at": now_ts,
         }),
     ];
@@ -1523,6 +1590,13 @@ async fn collect_snapshot(
         },
     });
 
+    let full_sessions: Vec<crate::computer_team::ComputerSession> = summaries
+        .iter()
+        .take(10)
+        .filter_map(|s| app.computer_team.get(&s.id))
+        .collect();
+    let bot_message_rows = collect_bot_message_rows(&cfg.machine_id, &full_sessions);
+
     SnapshotPayload {
         machine_row,
         run_rows,
@@ -1532,9 +1606,120 @@ async fn collect_snapshot(
         memory_rows,
         memory_ids,
         cloud_state_rows,
+        bot_message_rows,
         screen_upload,
         has_active_work: any_run_active || comp_working,
     }
+}
+
+fn redact_json_value(val: Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(redact_text(&s)),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn collect_bot_message_rows(
+    machine_id: &str,
+    sessions: &[crate::computer_team::ComputerSession],
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for s in sessions {
+        let bot_id = if s.bot_id.trim().is_empty() {
+            crate::bots::DEFAULT_BOT_ID
+        } else {
+            s.bot_id.as_str()
+        };
+        if !s.task.trim().is_empty() {
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:task", s.id),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "user",
+                "text": redact_text(&s.task),
+                "card_json": Value::Null,
+                "via": "typed",
+            }));
+        }
+        for (idx, m) in s.job.milestones.iter().enumerate() {
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:ms:{}:{}", s.id, m.seq, idx),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "milestone",
+                "text": redact_text(&m.text),
+                "card_json": json!({ "seq": m.seq, "ts": m.ts, "kind": m.kind }),
+                "via": "typed",
+            }));
+        }
+        for (idx, a) in s.job.asides.iter().enumerate() {
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:aside_q:{}:{}", s.id, a.ts, idx),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "user",
+                "text": redact_text(&a.question),
+                "card_json": Value::Null,
+                "via": "typed",
+            }));
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:aside_a:{}:{}", s.id, a.ts, idx),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "aside",
+                "text": redact_text(&a.answer),
+                "card_json": json!({ "ts": a.ts, "source": a.source }),
+                "via": "typed",
+            }));
+        }
+        for (idx, st) in s.job.steers.iter().enumerate() {
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:steer:{}:{}", s.id, st.ts, idx),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "steer",
+                "text": redact_text(&st.text),
+                "card_json": json!({ "ts": st.ts, "state": st.state }),
+                "via": "typed",
+            }));
+        }
+        if let Some(ref ho) = s.handoff {
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:handoff:{}", s.id, ho.id),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "handoff",
+                "text": redact_text(&ho.reason),
+                "card_json": redact_json_value(json!(ho)),
+                "via": "typed",
+            }));
+        }
+        if !s.final_reply.trim().is_empty() {
+            rows.push(json!({
+                "machine_id": machine_id,
+                "message_key": format!("{}:reply", s.id),
+                "bot_id": bot_id,
+                "session_id": s.id,
+                "role": "assistant",
+                "text": redact_text(&s.final_reply),
+                "card_json": Value::Null,
+                "via": "typed",
+            }));
+        }
+    }
+    rows
 }
 
 async fn execute_command(app: &Arc<App>, kind: &str, payload: &Value) -> Result<Value, String> {
@@ -1594,7 +1779,7 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .filter(|s| !s.is_empty())
                 .ok_or("run_id is required")?
                 .to_string();
-            body_of(crate::api::resume_run(State(app.clone()), UrlPath(id)).await).await
+            body_of(crate::api::resume_run(State(app.clone()), UrlPath(id), None).await).await
         }
         "run.cancel" => {
             let id = payload["run_id"]
@@ -1713,6 +1898,71 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 .to_string();
             body_of(crate::api::ops::cancel_computer_session(State(app.clone()), UrlPath(id)).await)
                 .await
+        }
+        "computer.ask" => {
+            let id = payload["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("session_id is required")?
+                .to_string();
+            let question = payload["question"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("question is required")?
+                .to_string();
+            let allow_model = payload.get("allow_model").and_then(Value::as_bool).unwrap_or(true);
+            let body: crate::api::ops::AskComputerSessionBody =
+                serde_json::from_value(json!({ "question": question, "allow_model": allow_model }))
+                    .map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::ask_computer_session(State(app.clone()), UrlPath(id), Json(body)).await)
+                .await
+        }
+        "computer.steer" => {
+            let id = payload["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("session_id is required")?
+                .to_string();
+            let text = payload["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("text is required")?
+                .to_string();
+            let body: crate::api::ops::SteerComputerSessionBody =
+                serde_json::from_value(json!({ "text": text })).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::steer_computer_session(State(app.clone()), UrlPath(id), Json(body)).await)
+                .await
+        }
+        "bot.converse" => {
+            let body: crate::api::ops::ConverseBotBody =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::create_bot_converse(State(app.clone()), Json(body)).await).await
+        }
+        "card.answer" => {
+            let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
+            let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();
+            let body: crate::bot_cards::CardAnswerRequest =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::answer_bot_card(State(app.clone()), UrlPath((bot_id, card_id)), Json(body)).await).await
+        }
+        "card.send" => {
+            let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
+            let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();
+            let body: crate::bot_cards::DraftSendRequest =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            body_of(crate::api::ops::send_bot_draft_card(State(app.clone()), UrlPath((bot_id, card_id)), Json(body)).await).await
+        }
+        "watch.pause" => {
+            let rid = payload["routine_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("routine_id is required")?.to_string();
+            let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+            let updated = crate::scheduler::toggle_routine(&rid, enabled)
+                .map_err(|e| format!("{e:#}"))?
+                .ok_or_else(|| format!("routine `{rid}` not found"))?;
+            Ok(json!({ "ok": true, "routine": updated }))
         }
         "computer.screen" => {
             let body: crate::api::ops::ScreenPreviewBody =
@@ -1968,7 +2218,53 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
         "voice.transcribe" => {
             let body: crate::api::ops::VoiceTranscribeBody = serde_json::from_value(payload.clone())
                 .map_err(|e| format!("invalid voice.transcribe payload: {e}"))?;
-            body_of(crate::api::ops::computer_voice_transcribe(Json(body)).await).await
+            body_of(crate::api::ops::computer_voice_transcribe(State(app.clone()), Json(body)).await).await
+        }
+        "voice.speak" => {
+            let text = payload["text"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("text is required")?
+                .chars()
+                .take(2000)
+                .collect::<String>();
+            let voice = payload.get("voice").and_then(Value::as_str).map(str::to_string);
+            let bot_voice = payload
+                .get("bot_id")
+                .and_then(Value::as_str)
+                .and_then(|id| crate::bots::BotStore::global().get(id))
+                .map(|b| b.voice)
+                .filter(|v| !v.trim().is_empty());
+            let resolved_voice = voice.or(bot_voice);
+            let allow_cloud = payload
+                .get("cloud_fallback")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| crate::computer_team::load_computer_settings().voice_cloud_fallback);
+            tokio::task::spawn_blocking(move || -> Result<Value, String> {
+                let wav = std::env::temp_dir().join(format!(
+                    "tm-voice-relay-{}.wav",
+                    random_hex(4).unwrap_or_else(|_| "tts".into())
+                ));
+                let meta = crate::meet::synthesize_speech_wav_with_meta(
+                    &text,
+                    resolved_voice.as_deref(),
+                    &wav,
+                    allow_cloud,
+                )
+                .map_err(|e| format!("{e:#}"))?;
+                let bytes = std::fs::read(&wav).map_err(|e| format!("{e:#}"))?;
+                let _ = std::fs::remove_file(&wav);
+                Ok(json!({
+                    "ok": true,
+                    "wav_base64": BASE64_STD.encode(bytes),
+                    "engine": meta.engine,
+                    "cloud_fallback": meta.cloud_fallback,
+                    "synth_ms": meta.synth_ms,
+                }))
+            })
+            .await
+            .map_err(|e| format!("{e}"))?
         }
         "acp.agents" => body_of(crate::api::ops::list_acp_agents().await).await,
         "native.providers" => {
@@ -2082,8 +2378,83 @@ mod tests {
                 "migration SQL missing {table}"
             );
         }
+        assert!(MIGRATION_SQL.contains("tm_bot_messages"));
         assert!(MIGRATION_SQL.contains("enable row level security"));
         assert!(MIGRATION_SQL.contains("claim_phone_pairing"));
         assert!(MIGRATION_SQL.contains(SCREENS_BUCKET));
+    }
+
+    #[test]
+    fn collect_bot_message_rows_emits_deterministic_text_rows() {
+        let sess = crate::computer_team::ComputerSession {
+            id: "cs-voice-1".into(),
+            bot_id: "taskmaster-pa".into(),
+            bot_name: "Taskmaster".into(),
+            bot_avatar: "/icon.png".into(),
+            task: "check the news".into(),
+            harness: "claude".into(),
+            model: None,
+            status: "done".into(),
+            created_at: 100,
+            parent_session_id: None,
+            agents: Vec::new(),
+            steps: Vec::new(),
+            handoff: None,
+            latest_screen: None,
+            final_reply: "Here is your digest.".into(),
+            error: None,
+            limit: None,
+            verification: None,
+            attachments: Vec::new(),
+            artifacts: Vec::new(),
+            ui_previews: Vec::new(),
+            stream_text: String::new(),
+            stream_thought: String::new(),
+            chain_depth: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: None,
+            ack_line: None,
+            is_inline: false,
+            task_id: None,
+            job: crate::bot_jobs::JobState {
+                milestones: vec![crate::bot_jobs::Milestone {
+                    seq: 1,
+                    ts: 101,
+                    text: "Fetched headlines".into(),
+                    kind: "progress".into(),
+                }],
+                asides: vec![crate::bot_jobs::Aside {
+                    ts: 102,
+                    question: "how's it going".into(),
+                    answer: "Still working (2s).".into(),
+                    source: "digest".into(),
+                }],
+                steers: vec![crate::bot_jobs::SteerNote {
+                    ts: 103,
+                    text: "skip crypto".into(),
+                    state: "delivered".into(),
+                }],
+                status_line: "Done in 4s".into(),
+            },
+        };
+        let rows = collect_bot_message_rows("mach-1", &[sess]);
+        let keys: Vec<_> = rows
+            .iter()
+            .filter_map(|r| r["message_key"].as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "cs-voice-1:task",
+                "cs-voice-1:ms:1:0",
+                "cs-voice-1:aside_q:102:0",
+                "cs-voice-1:aside_a:102:0",
+                "cs-voice-1:steer:103:0",
+                "cs-voice-1:reply",
+            ]
+        );
     }
 }

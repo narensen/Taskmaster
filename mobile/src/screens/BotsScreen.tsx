@@ -1,0 +1,686 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import * as Haptics from "expo-haptics";
+import type { ThemePalette } from "../theme";
+import type {
+  BotCard,
+  BotMessageRow,
+  BotPage,
+  BotSummary,
+  BotTask,
+  ComputerSessionSummary,
+} from "../types";
+import type { TaskmasterClient } from "../transport/client";
+import { BotCardMobile } from "../components/BotCardMobile";
+import { PageReaderScreen } from "./PageReaderScreen";
+import {
+  type ActiveVoiceRecording,
+  buildRepoSymbolIndex,
+  startPushToTalk,
+} from "../voice/steering";
+import { classifySpokenTurn, formatVoiceStateLine } from "../voice/voiceRouting";
+import {
+  probeMobileSpeechCapabilities,
+  speakOnMobile,
+  stopMobileSpeech,
+} from "../voice/localSpeech";
+
+interface BotsScreenProps {
+  theme: ThemePalette;
+  client: TaskmasterClient;
+  repoFiles: string[];
+}
+
+export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
+  const [bots, setBots] = useState<BotSummary[]>([{ id: "taskmaster-pa", name: "Taskmaster" }]);
+  const [activeBotId, setActiveBotId] = useState<string>("taskmaster-pa");
+  const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
+  const [messages, setMessages] = useState<BotMessageRow[]>([]);
+  const [draft, setDraft] = useState("");
+  const [refreshing, setRefreshing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState(true);
+  const [voicePhase, setVoicePhase] = useState<"idle" | "listening" | "processing" | "speaking">(
+    "idle"
+  );
+  const [cloudFallback, setCloudFallback] = useState(false);
+  const [steerInput, setSteerInput] = useState("");
+  const [steeringOpen, setSteeringOpen] = useState(false);
+  const [cards, setCards] = useState<BotCard[]>([]);
+  const [pages, setPages] = useState<BotPage[]>([]);
+  const [tasks, setTasks] = useState<BotTask[]>([]);
+  const [openPage, setOpenPage] = useState<BotPage | null>(null);
+  const [newBotOpen, setNewBotOpen] = useState(false);
+  const [newBotPrompt, setNewBotPrompt] = useState("");
+  const [cardBusy, setCardBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const activeRec = useRef<ActiveVoiceRecording | null>(null);
+  const pendingCancelRef = useRef(false);
+  const spokenEventsRef = useRef<Set<string>>(new Set());
+  const lastSeqRef = useRef(0);
+  const lastReadbackAtRef = useRef<number | null>(null);
+  const lastDraftEditedRef = useRef(false);
+
+  const symbolIndex = useMemo(() => buildRepoSymbolIndex(repoFiles), [repoFiles]);
+
+  const activeBot = useMemo(
+    () => bots.find((b) => b.id === activeBotId) ?? bots[0] ?? { id: "taskmaster-pa", name: "Taskmaster" },
+    [bots, activeBotId]
+  );
+
+  const botSessions = useMemo(
+    () => sessions.filter((s) => (s.bot_id || "taskmaster-pa") === activeBot.id),
+    [sessions, activeBot.id]
+  );
+
+  const activeSession = useMemo(
+    () =>
+      botSessions.find((s) => s.status === "running" || s.status === "needs_human") ??
+      botSessions[0] ??
+      null,
+    [botSessions]
+  );
+
+  const speakLine = useCallback(
+    async (text: string) => {
+      const clean = text.trim();
+      if (!clean) return;
+      setVoicePhase("speaking");
+      try {
+        const res = await speakOnMobile(client, clean, {
+          voice: activeBot.voice,
+          botId: activeBot.id,
+        });
+        if (res.cloudFallback) setCloudFallback(true);
+      } catch {
+        // Fallback speech optional if offline without local TTS
+      } finally {
+        setVoicePhase("idle");
+      }
+    },
+    [client, activeBot.voice, activeBot.id]
+  );
+
+  const loadData = useCallback(async () => {
+    try {
+      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows] = await Promise.all([
+        client.listBots(),
+        client.listComputerSessions(),
+        client.listBotMessages(activeBot.id, 0),
+        probeMobileSpeechCapabilities(),
+        client.listBotCards(activeBot.id).catch(() => []),
+        client.listBotPages(activeBot.id).catch(() => []),
+        client.listBotTasks(activeBot.id).catch(() => []),
+      ]);
+      if (botsList.length > 0) setBots(botsList);
+      setSessions(sessList);
+      setMessages(msgRows);
+      setCards(
+        cardRows.filter(
+          (c) => c.status === "open" || c.kind === "result" || c.kind === "team",
+        ),
+      );
+      setPages(pageRows);
+      setTasks(taskRows);
+      if (msgRows.length > 0) {
+        lastSeqRef.current = Math.max(...msgRows.map((m) => m.seq || 0));
+      }
+      setCloudFallback(caps.cloudFallback);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [client, activeBot.id]);
+
+  useEffect(() => {
+    setOpenPage(null);
+    setError(null);
+    setSteeringOpen(false);
+    setSteerInput("");
+    pendingCancelRef.current = false;
+    lastReadbackAtRef.current = null;
+    lastDraftEditedRef.current = false;
+    void loadData();
+    const timer = setInterval(() => void loadData(), 6000);
+    const sub = client.subscribeBotMessages(activeBot.id, {
+      onMessage: (row) => {
+        setMessages((prev) =>
+          prev.some((m) => m.message_key === row.message_key) ? prev : [...prev, row]
+        );
+      },
+      onComputerState: (nextSessions) => setSessions(nextSessions),
+    });
+    return () => {
+      clearInterval(timer);
+      sub.close();
+    };
+  }, [client, activeBot.id, loadData]);
+
+  // Speak blocked / handoff / done / failed events once per event when autoSpeak is on.
+  useEffect(() => {
+    if (!autoSpeak || !activeSession) return;
+    const key = `${activeSession.id}:${activeSession.status}:${activeSession.handoff?.id ?? ""}`;
+    if (spokenEventsRef.current.has(key)) return;
+    if (activeSession.status === "needs_human") {
+      spokenEventsRef.current.add(key);
+      const msg =
+        activeSession.handoff?.category === "secret"
+          ? "I've put it on your screen."
+          : `Waiting on you: ${activeSession.handoff?.reason || "needs your input"}`;
+      void speakLine(msg);
+    } else if (activeSession.status === "done" && activeSession.final_reply?.trim()) {
+      spokenEventsRef.current.add(key);
+      void speakLine(activeSession.final_reply);
+    } else if (activeSession.status === "failed") {
+      spokenEventsRef.current.add(key);
+      void speakLine(
+        activeSession.error ? `Job failed: ${activeSession.error}` : "The job failed."
+      );
+    }
+  }, [autoSpeak, activeSession, speakLine]);
+
+  async function dispatchText(rawText: string, fromVoice: boolean) {
+    const clean = rawText.trim();
+    if (!clean || submitting) return;
+    setError(null);
+
+    const openDraft = cards.find((c) => c.kind === "draft" && c.status === "open") ?? null;
+    const route = classifySpokenTurn({
+      text: clean,
+      is_speaking: voicePhase === "speaking",
+      job_status: activeSession?.status ?? "",
+      secret_handoff:
+        activeSession?.status === "needs_human" && activeSession?.handoff?.category === "secret",
+      pending_cancel_confirm: pendingCancelRef.current,
+      has_open_draft: Boolean(openDraft),
+      multi_recipient_or_money: Boolean(openDraft?.payload?.multi_recipient_or_money),
+      draft_changed_since_readback: lastDraftEditedRef.current,
+      ms_since_readback:
+        lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
+      via_push_to_talk: fromVoice,
+    });
+    pendingCancelRef.current = route.action === "confirm_cancel";
+
+    if (route.action === "barge_in_only") {
+      await stopMobileSpeech();
+      setVoicePhase("idle");
+      return;
+    }
+    if (route.action === "send_draft_now" && openDraft) {
+      setSubmitting(true);
+      try {
+        await client.sendBotDraftCard(activeBot.id, openDraft.id, {
+          via: "voice",
+          transcript: clean,
+          via_push_to_talk: fromVoice,
+          ms_since_readback:
+            lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : undefined,
+          draft_changed_since_readback: lastDraftEditedRef.current,
+        });
+        await loadData();
+        if (fromVoice || autoSpeak) await speakLine(route.spoken_prompt || "Sent.");
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+    if (route.action === "draft_action" && openDraft) {
+      const low = clean.toLowerCase();
+      if (low.includes("read")) {
+        const preview = String(openDraft.payload?.preview ?? openDraft.prompt);
+        lastReadbackAtRef.current = Date.now();
+        lastDraftEditedRef.current = false;
+        await speakLine(preview);
+      } else if (low.includes("discard")) {
+        await client.answerBotCard(activeBot.id, openDraft.id, { action: "discard", via: "voice" });
+        await loadData();
+        await speakLine("Draft discarded.");
+      } else {
+        await client.answerBotCard(activeBot.id, openDraft.id, {
+          action: "edit",
+          text: route.payload,
+          via: "voice",
+        });
+        lastDraftEditedRef.current = true;
+        await loadData();
+        await speakLine("Updated the draft.");
+      }
+      return;
+    }
+    if (
+      route.action === "block_secret" ||
+      route.action === "tap_required_to_send" ||
+      route.action === "confirm_cancel"
+    ) {
+      if (route.spoken_prompt && (fromVoice || autoSpeak)) {
+        await speakLine(route.spoken_prompt);
+      }
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      if (route.action === "cancel_confirmed" && activeSession) {
+        await client.cancelComputerSession(activeSession.id);
+        await loadData();
+        if (fromVoice || autoSpeak) await speakLine(route.spoken_prompt || "Stopped.");
+        return;
+      }
+      if (route.action === "steer" && activeSession) {
+        await client.steerComputerSession(activeSession.id, route.payload);
+        await loadData();
+        if (fromVoice) await speakLine("Steer sent.");
+        return;
+      }
+      if (route.action === "ask" && activeSession) {
+        const res = await client.askComputerSession(activeSession.id, route.payload, true);
+        await loadData();
+        if (res.aside?.answer && (fromVoice || autoSpeak)) {
+          await speakLine(res.aside.answer);
+        }
+        return;
+      }
+      if (fromVoice && autoSpeak) {
+        void speakLine("On it.");
+      }
+      await client.startComputerSession({
+        task: route.payload || clean,
+        bot_id: activeBot.id,
+        parent_session_id: activeSession?.id,
+      });
+      setDraft("");
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleVoiceStart() {
+    setError(null);
+    if (voicePhase === "speaking") {
+      await stopMobileSpeech();
+    }
+    try {
+      activeRec.current = await startPushToTalk();
+      setVoicePhase("listening");
+      try {
+        await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      } catch {
+        // Optional
+      }
+    } catch (err) {
+      setVoicePhase("idle");
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleVoiceStop() {
+    const rec = activeRec.current;
+    activeRec.current = null;
+    if (!rec) {
+      setVoicePhase("idle");
+      return;
+    }
+    setVoicePhase("processing");
+    try {
+      const grounded = await rec.stopAndTranscribe(client, symbolIndex);
+      setVoicePhase("idle");
+      if (grounded.text) {
+        await dispatchText(grounded.text, true);
+      }
+    } catch (err) {
+      setVoicePhase("idle");
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  const voiceLine = formatVoiceStateLine(voicePhase, cloudFallback);
+  const liveJob =
+    activeSession &&
+    (activeSession.status === "running" ||
+      activeSession.status === "needs_human" ||
+      activeSession.status === "paused")
+      ? activeSession
+      : null;
+
+  return (
+    <View style={[styles.root, { backgroundColor: theme.bg }]}>
+      {openPage ? (
+        <PageReaderScreen page={openPage} theme={theme} onClose={() => setOpenPage(null)} />
+      ) : null}
+      {!openPage ? (
+        <>
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.botTabs}
+          >
+            {bots.map((b) => {
+              const active = b.id === activeBot.id;
+              return (
+                <Pressable
+                  key={b.id}
+                  onPress={() => setActiveBotId(b.id)}
+                  style={[
+                    styles.botTab,
+                    {
+                      borderColor: active ? theme.ink : theme.line,
+                      backgroundColor: active ? theme.surfaceElevated : theme.surface,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: active ? theme.ink : theme.muted, fontSize: 12, fontWeight: "600" }}>
+                    {b.name}
+                  </Text>
+                </Pressable>
+              );
+            })}
+            <Pressable
+              onPress={() => setNewBotOpen((v) => !v)}
+              style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
+            >
+              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>+ New</Text>
+            </Pressable>
+          </ScrollView>
+          {newBotOpen ? (
+            <View style={[styles.steerRow, { paddingHorizontal: 12, marginBottom: 6 }]}>
+              <TextInput
+                value={newBotPrompt}
+                onChangeText={setNewBotPrompt}
+                placeholder="What should this bot do?"
+                placeholderTextColor={theme.muted}
+                style={[styles.input, { color: theme.ink, borderColor: theme.line, flex: 1 }]}
+              />
+              <Pressable
+                onPress={async () => {
+                  const clean = newBotPrompt.trim();
+                  if (!clean) return;
+                  try {
+                    const res = await client.converseBot(clean);
+                    setNewBotPrompt("");
+                    setNewBotOpen(false);
+                    setActiveBotId(res.bot.id);
+                    await loadData();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                style={[styles.sendBtn, { backgroundColor: theme.accentBg }]}
+              >
+                <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "600" }}>
+                  Create
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+          {(pages.length > 0 || tasks.length > 0) ? (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.botTabs}
+            >
+              {pages.slice(0, 5).map((pg) => (
+                <Pressable
+                  key={pg.id}
+                  onPress={() => setOpenPage(pg)}
+                  style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
+                >
+                  <Text style={{ color: theme.ink, fontSize: 11 }}>{pg.title}</Text>
+                </Pressable>
+              ))}
+              {tasks.slice(0, 3).map((tk) => (
+                <View
+                  key={tk.id}
+                  style={[styles.botTab, { borderColor: theme.line, backgroundColor: theme.surface }]}
+                >
+                  <Text style={{ color: theme.muted, fontSize: 11 }}>
+                    {tk.title.slice(0, 24)} · {tk.status}
+                  </Text>
+                </View>
+              ))}
+            </ScrollView>
+          ) : null}
+
+      {liveJob ? (
+        <View style={[styles.jobCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+          <Text style={[styles.jobStatus, { color: theme.ink }]}>
+            {liveJob.status === "needs_human"
+              ? `Waiting on you: ${liveJob.handoff?.reason || "needs input"}`
+              : liveJob.job?.status_line || "Working"}
+          </Text>
+          {liveJob.job?.milestones?.length ? (
+            <Text style={[styles.jobMilestone, { color: theme.muted }]} numberOfLines={1}>
+              {liveJob.job.milestones[liveJob.job.milestones.length - 1]?.text}
+            </Text>
+          ) : null}
+          {voiceLine ? (
+            <Text style={[styles.voiceState, { color: theme.muted }]}>{voiceLine}</Text>
+          ) : null}
+          <View style={styles.jobActions}>
+            <Pressable
+              onPress={() => setSteeringOpen((v) => !v)}
+              style={[styles.ghostBtn, { borderColor: theme.line }]}
+            >
+              <Text style={{ color: theme.ink, fontSize: 12 }}>Steer</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void client.cancelComputerSession(liveJob.id).then(() => loadData())}
+              style={[styles.ghostBtn, { borderColor: theme.line }]}
+            >
+              <Text style={{ color: theme.ink, fontSize: 12 }}>Stop</Text>
+            </Pressable>
+          </View>
+          {steeringOpen ? (
+            <View style={styles.steerRow}>
+              <TextInput
+                value={steerInput}
+                onChangeText={setSteerInput}
+                placeholder="Steer next step..."
+                placeholderTextColor={theme.muted}
+                style={[styles.input, { color: theme.ink, borderColor: theme.line, flex: 1 }]}
+              />
+              <Pressable
+                onPress={async () => {
+                  const clean = steerInput.trim();
+                  if (!clean) return;
+                  setSteerInput("");
+                  setSteeringOpen(false);
+                  await client.steerComputerSession(liveJob.id, clean);
+                  await loadData();
+                }}
+                style={[styles.sendBtn, { backgroundColor: theme.accentBg }]}
+              >
+                <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "600" }}>Send</Text>
+              </Pressable>
+            </View>
+          ) : null}
+        </View>
+      ) : voiceLine ? (
+        <View style={styles.voiceOnlyWrap}>
+          <Text style={[styles.voiceState, { color: theme.muted }]}>{voiceLine}</Text>
+        </View>
+      ) : null}
+
+      {error ? <Text style={[styles.errorLine, { color: theme.statusFailed }]}>{error}</Text> : null}
+
+      {cards.length > 0 ? (
+        <View style={{ paddingHorizontal: 12, gap: 6, marginBottom: 6 }}>
+          {cards.map((card) => (
+            <BotCardMobile
+              key={card.id}
+              card={card}
+              theme={theme}
+              busy={cardBusy}
+              onAnswer={async (c, body) => {
+                setCardBusy(true);
+                try {
+                  await client.answerBotCard(activeBot.id, c.id, body);
+                  await loadData();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setCardBusy(false);
+                }
+              }}
+              onSendDraft={async (c) => {
+                setCardBusy(true);
+                try {
+                  await client.sendBotDraftCard(activeBot.id, c.id, { via: "tap" });
+                  await loadData();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setCardBusy(false);
+                }
+              }}
+              onOpenPage={(pageId) => {
+                const found = pages.find((p) => p.id === pageId);
+                if (found) {
+                  setOpenPage(found);
+                } else {
+                  void client.getBotPage(activeBot.id, pageId).then(setOpenPage, () => {});
+                }
+              }}
+            />
+          ))}
+        </View>
+      ) : null}
+
+      <FlatList
+        data={messages}
+        keyExtractor={(m) => m.message_key}
+        contentContainerStyle={styles.listContent}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={async () => {
+              setRefreshing(true);
+              await loadData();
+              setRefreshing(false);
+            }}
+            tintColor={theme.ink}
+          />
+        }
+        renderItem={({ item }) => {
+          const isUser = item.role === "user" || item.role === "steer";
+          return (
+            <View
+              style={[
+                styles.msgCard,
+                {
+                  backgroundColor: isUser ? theme.surfaceElevated : theme.surface,
+                  borderColor: theme.line,
+                },
+              ]}
+            >
+              <Text style={[styles.msgRole, { color: theme.muted }]}>{item.role}</Text>
+              <Text style={[styles.msgText, { color: theme.ink }]}>{item.text}</Text>
+            </View>
+          );
+        }}
+        ListEmptyComponent={
+          <Text style={[styles.empty, { color: theme.muted }]}>
+            Ask {activeBot.name} by typing or holding Hold to Talk.
+          </Text>
+        }
+      />
+
+      <View style={[styles.composer, { borderTopColor: theme.line, backgroundColor: theme.surface }]}>
+        <Pressable
+          onPressIn={() => void handleVoiceStart()}
+          onPressOut={() => void handleVoiceStop()}
+          style={[
+            styles.voiceBtn,
+            {
+              borderColor: theme.line,
+              backgroundColor: voicePhase === "listening" ? theme.accentBg : theme.surfaceElevated,
+            },
+          ]}
+        >
+          <Text
+            style={{
+              color: voicePhase === "listening" ? theme.accentInk : theme.ink,
+              fontSize: 12,
+              fontWeight: "600",
+            }}
+          >
+            {voicePhase === "listening"
+              ? "Release"
+              : voicePhase === "processing"
+                ? "..."
+                : voicePhase === "speaking"
+                  ? "Interrupt"
+                  : "Hold to Talk"}
+          </Text>
+        </Pressable>
+        <TextInput
+          value={draft}
+          onChangeText={setDraft}
+          placeholder={liveJob ? "Ask progress or /steer..." : `Message ${activeBot.name}...`}
+          placeholderTextColor={theme.muted}
+          style={[styles.input, { color: theme.ink, borderColor: theme.line, flex: 1 }]}
+          onSubmitEditing={() => void dispatchText(draft, false)}
+        />
+        <Pressable
+          onPress={() => setAutoSpeak((v) => !v)}
+          style={[styles.ghostBtn, { borderColor: theme.line }]}
+        >
+          <Text style={{ color: autoSpeak ? theme.ink : theme.muted, fontSize: 11 }}>
+            {autoSpeak ? "Voice On" : "Muted"}
+          </Text>
+        </Pressable>
+        <Pressable
+          disabled={submitting || !draft.trim()}
+          onPress={() => void dispatchText(draft, false)}
+          style={[styles.sendBtn, { backgroundColor: theme.accentBg }]}
+        >
+          {submitting ? (
+            <ActivityIndicator size="small" color={theme.accentInk} />
+          ) : (
+            <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>Send</Text>
+          )}
+        </Pressable>
+      </View>
+        </>
+      ) : null}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1 },
+  botTabs: { paddingHorizontal: 12, paddingVertical: 8, gap: 8, flexGrow: 0 },
+  botTab: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 6 },
+  jobCard: { marginHorizontal: 12, marginBottom: 8, padding: 10, borderWidth: 1, borderRadius: 8, gap: 4 },
+  jobStatus: { fontSize: 13, fontWeight: "600" },
+  jobMilestone: { fontSize: 12 },
+  voiceState: { fontSize: 11, fontFamily: "monospace" },
+  voiceOnlyWrap: { paddingHorizontal: 14, paddingBottom: 4 },
+  jobActions: { flexDirection: "row", gap: 8, marginTop: 4 },
+  steerRow: { flexDirection: "row", gap: 8, marginTop: 6, alignItems: "center" },
+  errorLine: { paddingHorizontal: 14, paddingBottom: 6, fontSize: 12 },
+  listContent: { padding: 12, gap: 8, flexGrow: 1 },
+  msgCard: { borderWidth: 1, borderRadius: 8, padding: 10, gap: 4 },
+  msgRole: { fontSize: 11, textTransform: "uppercase", fontFamily: "monospace" },
+  msgText: { fontSize: 14, lineHeight: 19 },
+  empty: { padding: 20, textAlign: "center", fontSize: 13 },
+  composer: { flexDirection: "row", borderTopWidth: 1, padding: 10, gap: 6, alignItems: "center" },
+  voiceBtn: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 8 },
+  ghostBtn: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 8 },
+  sendBtn: { borderRadius: 6, paddingHorizontal: 12, paddingVertical: 8 },
+  input: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, paddingVertical: 7, fontSize: 13 },
+});

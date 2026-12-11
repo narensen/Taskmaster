@@ -3,7 +3,7 @@
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, AlertTriangle, ArrowDown, ArrowUp, Bookmark, Check, CheckCircle2, Circle, Code2, Crosshair, FileCode2, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
+import { Activity, AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, CheckCircle2, ChevronDown, Circle, Code2, Crosshair, FileCode2, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
 import { takeAttachments } from "../App";
@@ -24,7 +24,7 @@ import { ApprovalDock } from "../run/ApprovalDock";
 import { DiffTab, type Scope } from "../run/Diff";
 import { Flow, FlowSkeleton, fileTarget } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
-import { LimitNotice } from "../run/LimitNotice";
+import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
 import { ElicitationPanel } from "../run/McpAppFrame";
 import { MissionLens } from "../run/MissionLens";
@@ -32,7 +32,7 @@ import { ReviewLens } from "../run/ReviewLens";
 import { RunMilestones } from "../run/RunMilestones";
 import { SwarmLens } from "../run/SwarmLens";
 import { TelemetryLens } from "../run/TelemetryLens";
-import { useRun, useSurfaces, useTurns } from "../run/model";
+import { isAgentUnit, isComputerOrBrowserTool, useRun, useSurfaces, useTurns } from "../run/model";
 import { PastTurn } from "../run/Turns";
 import { SwitchProviders } from "../run/SwitchProviders";
 import { ModePicker, useRunMode, type PickMode } from "../components/ModePicker";
@@ -42,7 +42,6 @@ import { BrowserTab, TerminalTab } from "../run/Tabs";
 import { useToolApprovals } from "../run/ToolApprovals";
 import { WebSources } from "../run/WebSources";
 import { RunComputerPanel } from "../run/RunComputerPanel";
-import { isComputerOrBrowserTool } from "../run/model";
 import { morphName } from "./Gallery";
 
 type Lens = "mission" | "stream" | "swarm" | "review" | "telemetry";
@@ -259,12 +258,15 @@ function EndLine({
   const [showAllFiles, setShowAllFiles] = useState(false);
   const ok = detail.phase === "done";
   const passed = detail.pages.filter((p) => p.state === "passed").length;
+  const soloAgentRun = detail.pages.length === 1 && isAgentUnit(detail.pages[0]!.id);
   const word = detail.cancelled
     ? "Cancelled"
     : ok
-      ? detail.merged && detail.merge_commit
-        ? `Merged into ${detail.base || "the project"}`
-        : "Done"
+      ? soloAgentRun
+        ? "Completed"
+        : detail.merged && detail.merge_commit
+          ? `Merged into ${detail.base || "the project"}`
+          : "Done"
       : "Failed";
   const report = detail.report;
   const takeaway = report?.takeaway?.trim() || detail.plan?.summary?.trim() || "";
@@ -276,6 +278,10 @@ function EndLine({
   const handlePendingAction = (action?: string | null) => {
     if (action === "review") {
       onDiff();
+    } else if (action === "preview") {
+      onPreview();
+    } else if (action === "ship") {
+      window.dispatchEvent(new Event("taskmaster-open-server"));
     } else if (action === "swarm") {
       onLens("swarm");
     } else if (action === "stream" || action === "interaction") {
@@ -285,13 +291,19 @@ function EndLine({
     }
   };
 
+  const verifiedCount = checks.filter((c) => c.status === "passed").length;
+  const skippedCount = checks.filter((c) => c.status === "skipped").length;
+  const failedCount = checks.filter((c) => c.status === "failed").length;
+
   return (
     <section className="flow-end" data-testid="done-summary" aria-label="Run result">
       <header className="flow-role">
         <h2>{word}</h2>
-        <span className="flow-state">
-          {passed} of {detail.pages.length} page{detail.pages.length === 1 ? "" : "s"} passed
-        </span>
+        {!soloAgentRun && detail.pages.length > 0 && (
+          <span className="flow-state">
+            {passed} of {detail.pages.length} page{detail.pages.length === 1 ? "" : "s"} passed
+          </span>
+        )}
         {diffStats && diffStats.total.files > 0 && (
           <span className="flow-diff-badge mono">
             {diffStats.total.files} file{diffStats.total.files === 1 ? "" : "s"} · +{diffStats.total.added} -{diffStats.total.removed}
@@ -311,6 +323,7 @@ function EndLine({
 
       {takeaway && (
         <div className="flow-summary-body" data-testid="done-takeaway">
+          <div className="flow-tldr-label mono">TL;DR</div>
           <Rich text={takeaway} />
         </div>
       )}
@@ -331,7 +344,15 @@ function EndLine({
       )}
 
       {checks.length > 0 && (
-        <div className="flow-checks-row" data-testid="done-checks" aria-label="Verification checks">
+        <div className="flow-checks-block">
+          {(verifiedCount > 0 || failedCount > 0) && (
+            <div className="flow-checks-meta muted small mono" data-testid="done-checks-meta">
+              Proof: {verifiedCount} verified
+              {skippedCount > 0 ? ` · ${skippedCount} skipped` : ""}
+              {failedCount > 0 ? ` · ${failedCount} failed` : ""}
+            </div>
+          )}
+          <div className="flow-checks-row" data-testid="done-checks" aria-label="Verification checks">
           {checks.map((chk) => {
             const st = chk.status;
             return (
@@ -357,6 +378,7 @@ function EndLine({
               </span>
             );
           })}
+          </div>
         </div>
       )}
 
@@ -377,11 +399,15 @@ function EndLine({
                   <button type="button" className="ghost small" onClick={() => handlePendingAction(item.action)}>
                     {item.action === "review"
                       ? "Review"
-                      : item.action === "swarm"
-                        ? "Swarm"
-                        : item.action === "followup"
-                          ? "Run"
-                          : "Open"}
+                      : item.action === "preview"
+                        ? "Preview"
+                        : item.action === "ship"
+                          ? "Ship"
+                          : item.action === "swarm"
+                            ? "Swarm"
+                            : item.action === "followup"
+                              ? "Run"
+                              : "Open"}
                   </button>
                 )}
               </li>
@@ -439,6 +465,7 @@ export function RunView({ id }: { id: string }) {
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
   const [focus, setFocus] = useState<string | null>(null);
   const [blown, setBlown] = useState<Set<string>>(() => new Set());
+  const autoExpandedSoloRef = useRef<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
   const [cite, setCite] = useState<{ x: number; y: number; text: string; to: string } | null>(null);
   const [citeNote, setCiteNote] = useState("");
@@ -543,6 +570,18 @@ export function RunView({ id }: { id: string }) {
   const current = turns[turns.length - 1]!;
   const turnLedger = useMemo(() => (current.at ? ledgerEntries.filter((e) => e.at >= current.at!) : ledgerEntries), [ledgerEntries, current.at]);
   const list = useSurfaces(detail, shown, turnLedger, data.entriesVersion, current.start);
+  useEffect(() => {
+    const activeTurnWorkers = list.filter((s) => s.calls.length > 0 && s.role === "worker");
+    const hasMaster = list.some((s) => s.id === "master" && s.calls.length > 0);
+    if (!hasMaster && activeTurnWorkers.length === 1 && isAgentUnit(activeTurnWorkers[0]!.page)) {
+      const soloId = activeTurnWorkers[0]!.id;
+      const key = `${id}:${current.n}:${soloId}`;
+      if (!autoExpandedSoloRef.current.has(key)) {
+        autoExpandedSoloRef.current.add(key);
+        setBlown((cur) => (cur.has(soloId) ? cur : new Set(cur).add(soloId)));
+      }
+    }
+  }, [id, current.n, list]);
   const [runMode, setRunMode] = useRunMode();
   // Review is picked for the next send only; it is not remembered like the other modes.
   const [reviewPicked, setReviewPicked] = useState(false);
@@ -602,6 +641,11 @@ export function RunView({ id }: { id: string }) {
   const pages = detail?.plan?.pages.map((p) => p.id) ?? detail?.pages.map((p) => p.id) ?? [];
   const phase = detail?.phase;
   const pageStatesKey = detail?.pages.map((p) => `${p.id}:${p.state}:${p.repairs}`).join(",") ?? "";
+
+  useEffect(() => {
+    autoExpandedSoloRef.current.clear();
+    setBlown(new Set());
+  }, [id]);
 
   useEffect(() => {
     rememberRun(id);
@@ -1093,6 +1137,8 @@ export function RunView({ id }: { id: string }) {
               .join("; ");
             const lines = [
               `[Design capture] selector: \`${c.selector}\` (${c.path})`,
+              c.note ? `instruction: ${c.note}` : null,
+              c.region ? `region: x=${c.region.x}, y=${c.region.y}, ${c.region.width}x${c.region.height}` : null,
               c.source_file ? `source: ${c.source_file}` : null,
               stylePairs ? `styles: ${stylePairs}` : null,
               c.outer_html ? `html: ${c.outer_html.slice(0, 400)}` : null,
@@ -1586,7 +1632,9 @@ export function RunView({ id }: { id: string }) {
             <WebSources runId={id} entries={entries} research={detail.plan?.research} />
             <ElicitationPanel elicitations={elicitations} onResolved={loadElicitations} />
 
-            {detail.limit && detail.error && phase !== "done" && phase !== "failed" ? (
+            {detail.budget_guard?.active ? (
+              <BudgetGuardNotice id={id} guard={detail.budget_guard} onDone={() => { void data.reload(); data.refollow(); }} />
+            ) : detail.limit && detail.error && phase !== "done" && phase !== "failed" ? (
               <LimitNotice id={id} limit={detail.limit} message={detail.error} onDone={() => { void data.reload(); data.refollow(); }} />
             ) : (
               detail.error && phase !== "done" && phase !== "failed" && (
@@ -1723,7 +1771,7 @@ export function RunView({ id }: { id: string }) {
         />
       )}
 
-      {lens === "stream" && detail.active && !pinned && (
+      {lens === "stream" && !pinned && (
         <button
           type="button"
           className="jump-live"
@@ -1734,8 +1782,8 @@ export function RunView({ id }: { id: string }) {
             if (el) el.scrollTop = el.scrollHeight;
           }}
         >
-          <ArrowDown size={13} aria-hidden />
-          Live
+          <ChevronDown size={13} aria-hidden />
+          Scroll to end
         </button>
       )}
       <div className="composer-bar">

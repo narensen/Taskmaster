@@ -553,6 +553,9 @@ fn bearer_for_server(server: &UserMcpServer, vault: &dyn SecretVault) -> Option<
         }
     }
     for key in &server.secret_env_keys {
+        if key.starts_with("HEADER_") {
+            continue;
+        }
         let lower = key.to_ascii_lowercase();
         if (lower.contains("token") || lower.contains("auth") || lower.contains("key"))
             && let Ok(Some(val)) = vault.get("taskmaster-mcp", &format!("{}:{key}", server.name))
@@ -694,8 +697,7 @@ pub fn proxy_jsonrpc_raw(
         http_sessions().lock().unwrap().get(&session_key).cloned()
     };
 
-    let send_once = |session_hdr: Option<&str>| -> anyhow::Result<(u16, Option<String>, Value)> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+    let build_authed_post = |agent: &ureq::Agent, session_hdr: Option<&str>| -> anyhow::Result<ureq::Request> {
         let mut req = agent
             .post(&url)
             .set("Content-Type", "application/json")
@@ -704,17 +706,27 @@ pub fn proxy_jsonrpc_raw(
         if let Some(sid) = session_hdr {
             req = req.set("Mcp-Session-Id", sid);
         }
+        let mut has_auth_hdr = false;
         for (k, raw_v) in &server.headers {
-            let v = expand_env_refs(raw_v)
+            if k.eq_ignore_ascii_case("authorization") {
+                has_auth_hdr = true;
+            }
+            let v = crate::mcp_user::expand_server_refs(&server.name, vault, raw_v)
                 .map_err(|var| anyhow::anyhow!("MCP header `{k}` references unset env `{var}`"))?;
             if looks_secret_header(k) {
                 crate::secrets::register_secret(&v);
             }
             req = req.set(k, &v);
         }
-        if let Some(tok) = bearer_for_server(server, vault) {
+        if !has_auth_hdr && let Some(tok) = bearer_for_server(server, vault) {
             req = req.set("Authorization", &format!("Bearer {tok}"));
         }
+        Ok(req)
+    };
+
+    let send_once = |session_hdr: Option<&str>| -> anyhow::Result<(u16, Option<String>, Value)> {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
+        let req = build_authed_post(&agent, session_hdr)?;
         let resp = match req.send_json(body.clone()) {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
@@ -760,11 +772,8 @@ pub fn proxy_jsonrpc_raw(
             }
         });
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
-        if let Ok(init_resp) = agent
-            .post(&url)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json, text/event-stream")
-            .send_json(init_body)
+        if let Ok(init_req) = build_authed_post(&agent, None)
+            && let Ok(init_resp) = init_req.send_json(init_body)
             && let Some(sid) = init_resp.header("Mcp-Session-Id").or_else(|| init_resp.header("mcp-session-id"))
         {
             http_sessions().lock().unwrap().insert(session_key.clone(), sid.to_string());
@@ -782,8 +791,7 @@ pub fn proxy_jsonrpc_raw(
 }
 
 fn looks_secret_header(k: &str) -> bool {
-    let lower = k.to_ascii_lowercase();
-    lower.contains("auth") || lower.contains("token") || lower.contains("key") || lower.contains("secret")
+    crate::mcp_user::looks_secret_header_name(k)
 }
 
 // --- Pooled Stdio MCP Client Bridge ---
@@ -1505,5 +1513,41 @@ mod tests {
         assert!(answered.resolved);
         assert_eq!(answered.content.unwrap()["team"], "ENG");
         assert!(list_elicitations(Some("r-elicit")).is_empty());
+    }
+
+    #[test]
+    fn bearer_for_server_skips_vaulted_header_keys() {
+        let dir = std::env::temp_dir().join(format!("tm-mcp-bearer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vault = crate::secrets::OsKeychain::new(dir.join("vault.json"));
+        vault.set("taskmaster-mcp", "srv:HEADER_X_API_KEY", "sk_hdr").unwrap();
+
+        let mut srv = UserMcpServer {
+            name: "srv".into(),
+            transport: "http".into(),
+            command: String::new(),
+            url: Some("https://mcp.example.invalid".into()),
+            headers: BTreeMap::from([("X-API-Key".into(), "${HEADER_X_API_KEY}".into())]),
+            oauth: None,
+            oauth_connected: false,
+            args: vec![],
+            env: BTreeMap::new(),
+            secret_env_keys: vec!["HEADER_X_API_KEY".into()],
+            roles: vec!["worker".into()],
+            enabled: true,
+            require_approval: true,
+            lazy: false,
+            pooled: false,
+            pinned_schema_hash: None,
+            description: None,
+        };
+        assert_eq!(bearer_for_server(&srv, &vault), None);
+
+        vault.set("taskmaster-mcp", "srv:MCP_API_TOKEN", "tok_123").unwrap();
+        srv.secret_env_keys.push("MCP_API_TOKEN".into());
+        assert_eq!(bearer_for_server(&srv, &vault).as_deref(), Some("tok_123"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

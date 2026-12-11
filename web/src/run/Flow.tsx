@@ -5,18 +5,18 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Brain,
   ChevronRight,
   Circle,
   CircleAlert,
   CircleCheck,
   CircleDot,
   CircleX,
-  FileCode2,
   FileText,
   GitFork,
   Globe,
-  Layers,
-  Pencil,
+  Hammer,
+  ListChecks,
   RotateCcw,
   Search,
   Square,
@@ -47,8 +47,35 @@ function verbOf(name: string): { label: string; kind: "read" | "edit" | "run" | 
 
 function Glyph({ kind }: { kind: "read" | "edit" | "run" | "search" | "look" }) {
   const Icon =
-    kind === "edit" ? Pencil : kind === "run" ? SquareTerminal : kind === "search" ? Search : kind === "look" ? Globe : FileText;
+    kind === "edit" ? Hammer : kind === "run" ? SquareTerminal : kind === "search" ? Search : kind === "look" ? Globe : FileText;
   return <Icon size={13} strokeWidth={1.75} aria-hidden />;
+}
+
+/** Strip internal planner protocol tags (<tm_plan>, <plan>) and raw JSON plan payloads from stream prose. */
+export function sanitizeStreamProse(raw: string): string {
+  if (!raw) return "";
+  let clean = raw
+    .replace(/<tm_plan\b[^>]*>[\s\S]*?(?:<\/tm_plan>|$)/gi, "")
+    .replace(/<plan\b[^>]*>[\s\S]*?(?:<\/plan>|$)/gi, "")
+    .replace(/```json\s*\{[\s\S]*?"(?:contracts|pages|units)"[\s\S]*?```/gi, "");
+
+  // Drop bare top-level JSON plan objects/arrays that leaked outside <tm_plan> tags.
+  const trimmed = clean.trim();
+  if (
+    (trimmed.startsWith("{") && (trimmed.includes("\"owned_glob\"") || trimmed.includes("\"contracts\"") || trimmed.includes("\"pages\""))) ||
+    (trimmed.startsWith("[") && trimmed.includes("\"failure\""))
+  ) {
+    const firstBrace = clean.indexOf(trimmed.startsWith("{") ? "{" : "[");
+    clean = clean.slice(0, firstBrace);
+  }
+  return clean.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function formatShortClock(iso: string | null): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
 /** The first line of a thought, short enough to stand in for the block once it is done. */
@@ -443,9 +470,10 @@ const ThoughtNote = memo(function ThoughtNote({
   return (
     <div className={`agent-thought-row ${open ? "open" : ""} ${live ? "live" : ""}`}>
       <button type="button" className="agent-thought-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <ChevronRight size={12} className={`agent-chev ${open ? "open" : ""}`} aria-hidden />
+        <Brain size={13} strokeWidth={1.75} className="agent-thought-ico" aria-hidden />
         <span className="clip">{thinkTitle(text)}</span>
         {sizeHint && <span className="muted small mono">{sizeHint}</span>}
+        <ChevronRight size={12} className={`agent-chev agent-thought-chev ${open ? "open" : ""}`} aria-hidden />
       </button>
       {open && (
         <div className="agent-thought-body">
@@ -577,21 +605,15 @@ const OverallPlan = memo(function OverallPlan({
   }, [plan, detail.pages, surfaceById]);
 
   const [expandedWorker, setExpandedWorker] = useState<string | null>(null);
-  const parallelCap = detail.parallel ?? 0;
 
   return (
     <div className="plan-card" data-testid="locked-plan" data-agent-text="master">
       <div className="plan-card-head">
         <span className="plan-card-title">
-          <Layers size={13} strokeWidth={1.7} aria-hidden />
-          Overall plan
+          <ListChecks size={14} strokeWidth={1.75} aria-hidden />
+          Tasks {workers.filter((w) => w.state === "done").length}/{workers.length}
         </span>
         <span className="plan-card-meta">
-          {plan.kind && <span className="plan-pill mono">{plan.kind}</span>}
-          <span className="plan-pill">
-            {workers.length} worker{workers.length === 1 ? "" : "s"}
-            {parallelCap > 1 ? ` · up to ${Math.min(parallelCap, Math.max(workers.length, 1))} parallel` : ""}
-          </span>
           {plan.contracts.length > 0 && (
             <span className="plan-pill">
               {plan.contracts.length} contract{plan.contracts.length === 1 ? "" : "s"}
@@ -767,6 +789,169 @@ function ToolAsk({ approval, onAnswer }: { approval: ToolApproval; onAnswer: (id
 
 const VIRTUAL_STEPS_AFTER = 60;
 
+interface ActivityStepRow {
+  item: Item;
+  call: Call;
+  index: number;
+  key: string;
+}
+
+interface WorkBurst {
+  type: "burst";
+  key: string;
+  entries: ActivityStepRow[];
+  summary: string;
+  icon: "command" | "mixed";
+  hasActive: boolean;
+  hasComputerUse: boolean;
+}
+
+type TimelineBlock =
+  | { type: "thought"; row: ActivityStepRow; key: string }
+  | { type: "prose"; text: string; key: string }
+  | { type: "html"; row: ActivityStepRow; key: string }
+  | WorkBurst;
+
+function formatWorkSummary(commands: number, changedFiles: number, otherActions: number): string {
+  const parts: string[] = [];
+  if (commands > 0) parts.push(`ran ${commands} ${commands === 1 ? "command" : "commands"}`);
+  if (changedFiles > 0) parts.push(`changed ${changedFiles} ${changedFiles === 1 ? "file" : "files"}`);
+  if (otherActions > 0) {
+    if (commands === 0 && changedFiles === 0) {
+      parts.push(`performed ${otherActions} ${otherActions === 1 ? "action" : "actions"}`);
+    } else {
+      parts.push(`performed ${otherActions} other ${otherActions === 1 ? "action" : "actions"}`);
+    }
+  }
+  if (parts.length === 0) return "No actions recorded";
+  let sentence = "";
+  if (parts.length === 1) sentence = parts[0]!;
+  else if (parts.length === 2) sentence = `${parts[0]} and ${parts[1]}`;
+  else sentence = `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
+  return sentence.charAt(0).toUpperCase() + sentence.slice(1);
+}
+
+function finalizeBurst(entries: ActivityStepRow[], key: string): WorkBurst {
+  let commands = 0;
+  let editFallback = 0;
+  const editedTargets = new Set<string>();
+  let otherActions = 0;
+  let hasActive = false;
+  let hasComputerUse = false;
+
+  for (const row of entries) {
+    if (!row.call.end && row.index === row.call.items.length - 1) hasActive = true;
+    if (row.item.t !== "tool") {
+      otherActions++;
+      continue;
+    }
+    const name = row.item.name.toLowerCase();
+    const { kind } = verbOf(name);
+    if (name === "computer_use" || name.includes("computer_") || name.includes("browser_cdp")) {
+      hasComputerUse = true;
+    }
+    if (kind === "run") {
+      commands++;
+    } else if (kind === "edit") {
+      const target = row.item.target?.split(/\s+/)[0]?.trim();
+      if (target) editedTargets.add(target);
+      else editFallback++;
+    } else {
+      otherActions++;
+    }
+  }
+  const changedFiles = editedTargets.size + editFallback;
+  const icon: "command" | "mixed" = commands > 0 && changedFiles === 0 && otherActions === 0 ? "command" : "mixed";
+  return {
+    type: "burst",
+    key,
+    entries,
+    summary: formatWorkSummary(commands, changedFiles, otherActions),
+    icon,
+    hasActive,
+    hasComputerUse,
+  };
+}
+
+const WorkBurstRow = memo(function WorkBurstRow({
+  burst,
+  force,
+  renderRow,
+}: {
+  burst: WorkBurst;
+  force: boolean;
+  renderRow: (row: ActivityStepRow) => ReactNode;
+}) {
+  const [open, setOpen] = useState(() => force || burst.hasActive || burst.hasComputerUse);
+  useEffect(() => {
+    if (force || burst.hasComputerUse) setOpen(true);
+  }, [force, burst.hasComputerUse]);
+
+  const [showAll, setShowAll] = useState(false);
+  const stepsScrollRef = useRef<HTMLDivElement>(null);
+  const hidden = showAll ? 0 : Math.max(0, burst.entries.length - ROWS_SHOWN);
+  const visible = hidden ? burst.entries.slice(hidden) : burst.entries;
+  const virtualize = open && visible.length > VIRTUAL_STEPS_AFTER;
+  const stepVirtualizer = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => stepsScrollRef.current,
+    estimateSize: () => 34,
+    overscan: 12,
+    enabled: virtualize,
+  });
+
+  const Icon = burst.icon === "command" ? ChevronRight : Hammer;
+
+  return (
+    <div className={`work-group ${open ? "open" : ""}`} data-testid="work-group">
+      <button
+        type="button"
+        className="work-group-head"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {burst.icon === "command" ? (
+          <SquareTerminal size={13} strokeWidth={1.75} className="work-group-ico" aria-hidden />
+        ) : (
+          <Icon size={13} strokeWidth={1.75} className="work-group-ico" aria-hidden />
+        )}
+        <span className="work-group-summary">{burst.summary}</span>
+        <ChevronRight size={12} className={`agent-chev work-group-chev ${open ? "open" : ""}`} aria-hidden />
+      </button>
+      {open && (
+        <div className="work-group-body">
+          {hidden > 0 && (
+            <button type="button" className="link small flow-earlier" onClick={() => setShowAll(true)}>
+              Show {hidden} earlier step{hidden === 1 ? "" : "s"}
+            </button>
+          )}
+          {virtualize ? (
+            <div className="agent-steps-vscroll" ref={stepsScrollRef}>
+              <div style={{ height: stepVirtualizer.getTotalSize(), position: "relative" }}>
+                {stepVirtualizer.getVirtualItems().map((v) => {
+                  const row = visible[v.index]!;
+                  return (
+                    <div
+                      key={row.key}
+                      data-index={v.index}
+                      ref={stepVirtualizer.measureElement}
+                      style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${v.start}px)` }}
+                    >
+                      {renderRow(row)}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            visible.map((row) => renderRow(row))
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
 /** Lazy expanded activity inspector: only computed & mounted when the user clicks the headline. */
 const AgentActivity = memo(function AgentActivity({
   runId,
@@ -777,43 +962,87 @@ const AgentActivity = memo(function AgentActivity({
   surface: Surface;
   force: boolean;
 }) {
-  const [showAll, setShowAll] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
-  const stepsScrollRef = useRef<HTMLDivElement>(null);
-  const { editedFiles, readFiles, commands } = surface.summary;
+  const { editedFiles, readFiles } = surface.summary;
 
-  const { activity, rawOutputs } = useMemo(() => {
-    const rows: { item: Item; call: Call; index: number; key: string }[] = [];
+  const { timeline, rawOutputs } = useMemo(() => {
+    const blocks: TimelineBlock[] = [];
     const texts: { text: string; key: string }[] = [];
+    let pendingBurst: ActivityStepRow[] = [];
+    let pendingText = "";
+    let pendingTextKey = "";
+
+    const flushBurst = () => {
+      if (pendingBurst.length > 0) {
+        blocks.push(finalizeBurst(pendingBurst, `b:${pendingBurst[0]!.key}`));
+        pendingBurst = [];
+      }
+    };
+    const flushText = () => {
+      const cleaned = sanitizeStreamProse(pendingText);
+      if (cleaned) {
+        blocks.push({ type: "prose", text: cleaned, key: `p:${pendingTextKey}` });
+      }
+      pendingText = "";
+      pendingTextKey = "";
+    };
+
     surface.calls.forEach((call, ci) => {
       call.items.forEach((item, index) => {
+        const key = `${ci}:${index}`;
         if (item.t === "text") {
-          if (item.text.trim()) texts.push({ text: item.text.trim(), key: `${ci}:${index}` });
+          if (item.text.trim()) texts.push({ text: item.text.trim(), key });
+          flushBurst();
+          if (!pendingTextKey) pendingTextKey = key;
+          pendingText += item.text;
+        } else if (item.t === "thought") {
+          flushText();
+          flushBurst();
+          blocks.push({ type: "thought", row: { item, call, index, key }, key: `t:${key}` });
+        } else if (item.t === "html") {
+          flushText();
+          flushBurst();
+          blocks.push({ type: "html", row: { item, call, index, key }, key: `h:${key}` });
         } else {
-          rows.push({ item, call, index, key: `${ci}:${index}` });
+          flushText();
+          pendingBurst.push({ item, call, index, key });
         }
       });
       if (call.end?.error) {
-        rows.push({ item: { t: "life", text: call.end.error, at: call.end.at }, call, index: -1, key: `${ci}:err` });
+        flushText();
+        pendingBurst.push({
+          item: { t: "life", text: call.end.error, at: call.end.at },
+          call,
+          index: -1,
+          key: `${ci}:err`,
+        });
       }
     });
-    return { activity: rows, rawOutputs: texts };
+    flushText();
+    flushBurst();
+    return { timeline: blocks, rawOutputs: texts };
   }, [surface.calls]);
 
-  const hidden = showAll ? 0 : Math.max(0, activity.length - ROWS_SHOWN);
-  const visible = hidden ? activity.slice(hidden) : activity;
-  const virtualize = visible.length > VIRTUAL_STEPS_AFTER;
-  const stepVirtualizer = useVirtualizer({
-    count: visible.length,
-    getScrollElement: () => stepsScrollRef.current,
-    estimateSize: () => 34,
-    overscan: 12,
-    enabled: virtualize,
-  });
-  const hasFiles = editedFiles.length > 0 || readFiles.length > 0;
+  const allFiles = useMemo(() => {
+    const out: { path: string; edited: boolean }[] = [];
+    const seen = new Set<string>();
+    for (const f of editedFiles) {
+      if (!seen.has(f)) {
+        seen.add(f);
+        out.push({ path: f, edited: true });
+      }
+    }
+    for (const f of readFiles) {
+      if (!seen.has(f)) {
+        seen.add(f);
+        out.push({ path: f, edited: false });
+      }
+    }
+    return out;
+  }, [editedFiles, readFiles]);
   const hasUsage = surface.usage || surface.tokens > 0 || surface.cost > 0;
 
-  const renderRow = (row: { item: Item; call: Call; index: number; key: string }) =>
+  const renderRow = (row: ActivityStepRow) =>
     row.item.t === "thought" ? (
       <ThoughtNote
         key={row.key}
@@ -843,119 +1072,79 @@ const AgentActivity = memo(function AgentActivity({
 
   return (
     <div className="agent-activity" data-testid="agent-activity">
-      {hasUsage && (
-        <div className="agent-usage-bar mono" data-testid="agent-usage">
-          <span>{tokens(surface.split.output)} out</span>
-          <span aria-hidden>·</span>
-          <span>{tokens(surface.split.input)} in</span>
-          {surface.split.cache_read > 0 && (
-            <>
-              <span aria-hidden>·</span>
-              <span>{tokens(surface.split.cache_read)} cached</span>
-            </>
-          )}
-          {surface.split.cache_write > 0 && (
-            <>
-              <span aria-hidden>·</span>
-              <span>{tokens(surface.split.cache_write)} cache write</span>
-            </>
-          )}
-          {surface.cost > 0 && (
-            <>
-              <span aria-hidden>·</span>
-              <span className="agent-usage-cost">{usd(surface.cost)}</span>
-            </>
-          )}
-          {surface.calls_billed > 0 && (
-            <>
-              <span aria-hidden>·</span>
-              <span>
-                {surface.calls_billed} call{surface.calls_billed === 1 ? "" : "s"}
-              </span>
-            </>
-          )}
-        </div>
-      )}
-      {hasFiles && (
-        <div className="agent-files" data-testid="agent-files">
-          {editedFiles.length > 0 && (
-            <div className="agent-file-group">
-              <span className="agent-section-label">
-                <Pencil size={11} aria-hidden /> Edited ({editedFiles.length})
-              </span>
-              <div className="agent-file-chips">
-                {editedFiles.map((f) => (
-                  <span key={f} className="agent-file-chip edited">
-                    <KnownPath path={f} />
-                  </span>
-                ))}
+      {timeline.length > 0 ? (
+        <div className="agent-timeline">
+          {timeline.map((block) =>
+            block.type === "thought" ? (
+              renderRow(block.row)
+            ) : block.type === "html" ? (
+              renderRow(block.row)
+            ) : block.type === "burst" ? (
+              <WorkBurstRow
+                key={block.key}
+                burst={block}
+                force={force}
+                renderRow={renderRow}
+              />
+            ) : (
+              <div key={block.key} className="stream-prose" data-agent-text={surface.id}>
+                <Rich text={block.text} />
               </div>
-            </div>
-          )}
-          {readFiles.length > 0 && (
-            <div className="agent-file-group">
-              <span className="agent-section-label">
-                <FileCode2 size={11} aria-hidden /> Accessed ({readFiles.length})
-              </span>
-              <div className="agent-file-chips">
-                {readFiles.map((f) => (
-                  <span key={f} className="agent-file-chip">
-                    <KnownPath path={f} />
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {commands.length > 0 && (
-        <div className="agent-commands">
-          <span className="agent-section-label">
-            <SquareTerminal size={11} aria-hidden /> Commands ({commands.length})
-          </span>
-          <div className="agent-cmd-list">
-            {commands.slice(-8).map((cmd, i) => (
-              <code key={`${i}:${cmd}`} className="agent-cmd-chip">
-                $ {cmd}
-              </code>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {activity.length > 0 ? (
-        <div className="agent-steps">
-          <span className="agent-section-label">Activity ({activity.length})</span>
-          {hidden > 0 && (
-            <button type="button" className="link small flow-earlier" onClick={() => setShowAll(true)}>
-              Show {hidden} earlier step{hidden === 1 ? "" : "s"}
-            </button>
-          )}
-          {virtualize ? (
-            <div className="agent-steps-vscroll" ref={stepsScrollRef}>
-              <div style={{ height: stepVirtualizer.getTotalSize(), position: "relative" }}>
-                {stepVirtualizer.getVirtualItems().map((v) => {
-                  const row = visible[v.index]!;
-                  return (
-                    <div
-                      key={row.key}
-                      data-index={v.index}
-                      ref={stepVirtualizer.measureElement}
-                      style={{ position: "absolute", top: 0, left: 0, width: "100%", transform: `translateY(${v.start}px)` }}
-                    >
-                      {renderRow(row)}
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            visible.map(renderRow)
+            ),
           )}
         </div>
       ) : (
-        <p className="flow-life">No tool steps recorded yet.</p>
+        <p className="flow-life">No steps recorded yet.</p>
+      )}
+
+      {(allFiles.length > 0 || hasUsage) && (
+        <div className="agent-foot-meta">
+          {allFiles.length > 0 && (
+            <div className="agent-files compact" data-testid="agent-files">
+              <span className="agent-foot-label">Files</span>
+              <div className="agent-file-chips">
+                {allFiles.map((f) => (
+                  <span key={f.path} className={`agent-file-chip ${f.edited ? "edited" : ""}`}>
+                    <KnownPath path={f.path} />
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {hasUsage && (
+            <div className="agent-usage-bar mono" data-testid="agent-usage">
+              <span>{tokens(surface.split.output)} out</span>
+              <span aria-hidden>·</span>
+              <span>{tokens(surface.split.input)} in</span>
+              {surface.split.cache_read > 0 && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>{tokens(surface.split.cache_read)} cached</span>
+                </>
+              )}
+              {surface.split.cache_write > 0 && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>{tokens(surface.split.cache_write)} cache write</span>
+                </>
+              )}
+              {surface.cost > 0 && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span className="agent-usage-cost">{usd(surface.cost)}</span>
+                </>
+              )}
+              {surface.calls_billed > 0 && (
+                <>
+                  <span aria-hidden>·</span>
+                  <span>
+                    {surface.calls_billed} call{surface.calls_billed === 1 ? "" : "s"}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {rawOutputs.length > 0 && (
@@ -1019,28 +1208,23 @@ const AgentBlock = memo(function AgentBlock({
   );
   const written = planning ? (draft?.workers.length || planSoFar(running)) : 0;
 
-  const { headline, thoughtGlimpse, editedFiles, readFiles, toolCount, error, latestStart, latestEnd } = surface.summary;
-  const totalFiles = editedFiles.length + readFiles.length;
-  const previewFiles = editedFiles.length ? editedFiles : readFiles;
+  const { headline, thoughtGlimpse, error, latestStart, latestEnd } = surface.summary;
   const duration = !running ? formatDuration(latestStart, latestEnd) : null;
-  const label = master ? "Master" : surface.title.replace(/^Worker · /, "");
+  const endClock = !running ? formatShortClock(latestEnd ?? latestStart) : null;
+  const soloTurn = !master && !subagent && isAgentUnit(surface.page);
+  const label = master ? "Master" : soloTurn && duration ? `Worked for ${duration}` : surface.title.replace(/^Worker · /, "");
 
   const displayHeadline =
     planning && written > 0
       ? `Drafting plan · ${written} worker unit${written === 1 ? "" : "s"} defined`
       : headline;
 
-  const counts: string[] = [];
-  if (totalFiles > 0) counts.push(`${totalFiles} file${totalFiles === 1 ? "" : "s"}`);
-  if (toolCount > 0) counts.push(`${toolCount} step${toolCount === 1 ? "" : "s"}`);
-  if (duration) counts.push(duration);
-
   const hasDiff = !!diffStat && (diffStat.added > 0 || diffStat.removed > 0 || diffStat.files > 0);
   const canRestart = !master && !!surface.page && !!onRestartWorker && (state === "working" || state === "failed");
 
   return (
     <section
-      className={`agent-card ${master ? "is-master" : subagent ? "is-subagent" : "is-worker"} ${expanded ? "is-open" : ""} ${focused ? "focused" : ""}`}
+      className={`agent-card ${master ? "is-master" : subagent ? "is-subagent" : soloTurn ? "is-solo-turn" : "is-worker"} ${expanded ? "is-open" : ""} ${focused ? "focused" : ""}`}
       id={`agent-${idPrefix}${surface.id}`}
       data-agent={idPrefix ? undefined : surface.id}
       data-role={subagent ? "subagent" : surface.role}
@@ -1055,17 +1239,21 @@ const AgentBlock = memo(function AgentBlock({
           aria-expanded={expanded}
           onClick={() => onToggle(surface.id)}
         >
-          <StatusGlyph state={state} />
+          {!soloTurn && <StatusGlyph state={state} />}
           <span className="agent-name">{label}</span>
           {subagent && surface.subagentKind && <span className="agent-subagent-pill mono">{surface.subagentKind}</span>}
           {subagent && surface.isolation === "worktree" && <span className="agent-subagent-pill mono">worktree</span>}
-          <span className="agent-headline-text clip" title={displayHeadline}>
-            {displayHeadline}
-          </span>
+          {!soloTurn && (
+            <span className="agent-headline-text clip" title={displayHeadline}>
+              {displayHeadline}
+            </span>
+          )}
           <span className="agent-meta">
-            {counts.length > 0 && <span className="agent-stat mono">{counts.join(" · ")}</span>}
             {running && <Since at={running.at} />}
-            <span className="agent-by clip">{byline(surface, detail)}</span>
+            {!soloTurn && <span className="agent-by clip">{byline(surface, detail)}</span>}
+            {!running && (endClock || duration) && (
+              <span className="agent-clock mono">{soloTurn ? endClock ?? duration : duration}</span>
+            )}
             <ChevronRight size={14} className={`agent-chev ${expanded ? "open" : ""}`} aria-hidden />
           </span>
         </button>
@@ -1096,24 +1284,16 @@ const AgentBlock = memo(function AgentBlock({
       </div>
 
       {thoughtGlimpse && !expanded && (
-        <div className={`agent-glimpse ${running ? "live" : ""}`} data-testid="agent-glimpse">
-          <span className="agent-glimpse-text">{thoughtGlimpse}</span>
-        </div>
-      )}
-
-      {!expanded && previewFiles.length > 0 && (
-        <div className="agent-file-strip" aria-label="Accessed files">
-          {previewFiles.slice(0, 4).map((f) => (
-            <span key={f} className={`agent-file-chip ${editedFiles.includes(f) ? "edited" : ""}`}>
-              <KnownPath path={f} />
-            </span>
-          ))}
-          {totalFiles > 4 && (
-            <button type="button" className="agent-file-more" onClick={() => onToggle(surface.id)}>
-              +{totalFiles - 4} more
-            </button>
-          )}
-        </div>
+        <button
+          type="button"
+          className={`agent-glimpse ${running ? "live" : ""}`}
+          data-testid="agent-glimpse"
+          onClick={() => onToggle(surface.id)}
+        >
+          <Brain size={13} strokeWidth={1.75} className="agent-thought-ico" aria-hidden />
+          <span className="agent-glimpse-text clip">{thoughtGlimpse}</span>
+          <ChevronRight size={12} className="agent-chev" aria-hidden />
+        </button>
       )}
 
       {error && !expanded && (

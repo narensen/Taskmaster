@@ -322,6 +322,34 @@ impl BotColors {
     }
 }
 
+fn default_onboarding_state() -> String {
+    "done".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotOnboarding {
+    /// `"pending" | "active" | "done" | "skipped"`
+    #[serde(default = "default_onboarding_state")]
+    pub state: String,
+    #[serde(default)]
+    pub step: u32,
+    #[serde(default)]
+    pub answers: Vec<String>,
+    #[serde(default)]
+    pub asked_at: u64,
+}
+
+impl Default for BotOnboarding {
+    fn default() -> Self {
+        Self {
+            state: "done".into(),
+            step: 0,
+            answers: Vec::new(),
+            asked_at: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Bot {
     pub id: String,
@@ -362,6 +390,8 @@ pub struct Bot {
     pub voice: String,
     #[serde(default)]
     pub auto_speak: bool,
+    #[serde(default)]
+    pub onboarding: BotOnboarding,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -411,6 +441,7 @@ pub struct BotUpsert {
     pub custom_mcps: Option<Vec<String>>,
     pub voice: Option<String>,
     pub auto_speak: Option<bool>,
+    pub onboarding: Option<BotOnboarding>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -547,6 +578,7 @@ pub fn builtin_bots() -> Vec<Bot> {
             custom_mcps: vec!["*".into()],
             voice: "alloy".into(),
             auto_speak: false,
+            onboarding: BotOnboarding::default(),
             created_at: ts.clone(),
             updated_at: ts,
         },
@@ -778,6 +810,12 @@ impl BotStore {
             if let Some(auto_speak) = patch.auto_speak {
                 b.auto_speak = auto_speak;
             }
+            if let Some(ref onb) = patch.onboarding {
+                b.onboarding = onb.clone();
+            }
+            if b.id == DEFAULT_BOT_ID {
+                b.pinned = true;
+            }
             b.updated_at = now;
             b.clone()
         } else {
@@ -878,7 +916,7 @@ impl BotStore {
                     .custom_mcps
                     .as_deref()
                     .map(|s| clean_tag_list(s, 24))
-                    .unwrap_or_else(|| vec!["*".into()]),
+                    .unwrap_or_default(),
                 voice: patch
                     .voice
                     .as_deref()
@@ -888,6 +926,7 @@ impl BotStore {
                     .take(48)
                     .collect(),
                 auto_speak: patch.auto_speak.unwrap_or(false),
+                onboarding: patch.onboarding.unwrap_or_default(),
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -943,11 +982,106 @@ impl BotStore {
             .iter_mut()
             .find(|x| x.id == id.trim())
             .with_context(|| format!("unknown bot `{id}`"))?;
-        b.pinned = pinned.unwrap_or(!b.pinned);
+        if b.id == DEFAULT_BOT_ID {
+            b.pinned = true;
+        } else {
+            b.pinned = pinned.unwrap_or(!b.pinned);
+        }
         b.updated_at = rfc3339_now();
         let out = b.clone();
         self.persist_locked(&guard);
         Ok(out)
+    }
+
+    pub fn update_onboarding(&self, id: &str, state: &str, step: u32, answer: Option<&str>) -> Option<Bot> {
+        let mut guard = self.bots.lock().unwrap();
+        let b = guard.iter_mut().find(|x| x.id == id)?;
+        b.onboarding.state = state.to_string();
+        b.onboarding.step = step;
+        if let Some(a) = answer.map(str::trim).filter(|s| !s.is_empty()) {
+            b.onboarding.answers.push(a.chars().take(240).collect());
+        }
+        if state == "active" && b.onboarding.asked_at == 0 {
+            b.onboarding.asked_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+        }
+        let out = b.clone();
+        self.persist_locked(&guard);
+        Some(out)
+    }
+
+    /// Create a bot conversationally (`"make me a bot that handles my X account"`).
+    /// Returns `(bot, assignment_to_start_immediately)`.
+    pub fn create_from_conversation(&self, prompt: &str) -> anyhow::Result<(Bot, Option<String>)> {
+        let clean = prompt.trim();
+        let low = clean.to_ascii_lowercase();
+        let is_x = low.contains("twitter") || low.contains(" x ") || low.ends_with(" x") || low.contains("x account");
+        let name = if is_x {
+            "Scout".to_string()
+        } else if low.contains("mail") || low.contains("gmail") || low.contains("inbox") {
+            "Courier".to_string()
+        } else if low.contains("news") || low.contains("watch") || low.contains("research") {
+            "Researcher".to_string()
+        } else {
+            clean
+                .split_whitespace()
+                .filter(|w| !matches!(w.to_ascii_lowercase().as_str(), "make" | "me" | "a" | "bot" | "that" | "to" | "for" | "my"))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .chars()
+                .take(28)
+                .collect::<String>()
+        };
+        let bot_name = if name.is_empty() { "Companion".into() } else { name };
+        let direct_task = extract_direct_assignment(clean);
+        let onboarding = if direct_task.is_some() {
+            BotOnboarding {
+                state: "skipped".into(),
+                step: 0,
+                answers: Vec::new(),
+                asked_at: 0,
+            }
+        } else {
+            BotOnboarding {
+                state: "pending".into(),
+                step: 0,
+                answers: Vec::new(),
+                asked_at: 0,
+            }
+        };
+        let starters = if is_x {
+            vec![
+                "Grow followers".into(),
+                "Research accounts".into(),
+                "Draft posts".into(),
+                "Something else".into(),
+            ]
+        } else {
+            vec![
+                "Research & monitor".into(),
+                "Draft replies".into(),
+                "Daily briefing".into(),
+                "Something else".into(),
+            ]
+        };
+        let bot = self.upsert(BotUpsert {
+            name: Some(bot_name.clone()),
+            tagline: Some(format!("Dedicated assistant · {}", clean.chars().take(60).collect::<String>())),
+            description: Some(clean.chars().take(500).collect()),
+            greeting: Some(format!("Hi, I'm {bot_name}. What should I help with first?")),
+            instructions: Some(format!(
+                "You are {bot_name}. Purpose requested by user: {clean}. Follow the user's preferences and ask concisely only when needed."
+            )),
+            starters: Some(starters),
+            custom_mcps: Some(Vec::new()),
+            onboarding: Some(onboarding),
+            ..Default::default()
+        })?;
+        Ok((bot, direct_task))
     }
 
     pub fn reset_builtin(&self, id: &str) -> anyhow::Result<Bot> {
@@ -977,6 +1111,24 @@ impl BotStore {
         guard.remove(idx);
         self.persist_locked(&guard);
         Ok(())
+    }
+}
+
+/// Detect when a conversational bot prompt already includes a concrete assignment
+/// (e.g. `"make me a bot to research 30 AI accounts to follow"`), skipping onboarding questions.
+pub fn extract_direct_assignment(prompt: &str) -> Option<String> {
+    let clean = prompt.trim();
+    let low = clean.to_ascii_lowercase();
+    let action_cues = [
+        "research ", "find ", "list ", "summarize ", "watch ", "monitor ", "draft ",
+        "check ", "search ", "track ", "build ", "audit ", "analyze ", "collect ",
+    ];
+    let has_number = clean.chars().any(|c| c.is_ascii_digit());
+    let has_action = action_cues.iter().any(|c| low.contains(c));
+    if has_action || (has_number && clean.split_whitespace().count() >= 6) {
+        Some(clean.to_string())
+    } else {
+        None
     }
 }
 

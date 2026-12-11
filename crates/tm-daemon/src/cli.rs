@@ -7,6 +7,8 @@
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
@@ -15,7 +17,7 @@ use tm_harness::{HARNESSES, ProviderReport, harness, provider_report, provider_r
 
 use crate::doctor::{CheckStatus, DoctorReport};
 use crate::hosts::LiveFetch;
-use crate::live::Live;
+use crate::live::{Live, tool_target};
 use crate::rsi::{RsiDraftRequest, RsiSubmitRequest, build_draft, submit_issue, validate_repo};
 use crate::secret::random_hex;
 use crate::settings::{
@@ -187,7 +189,7 @@ Usage:
                  [--worker-model <m>] [--mid-model <m>] [--master-model <m>]
                  [--reviewer-model <m>] [--verifier-model <m>]
                  [--run <id>] [--template <next|dir>] [--prices <file>]
-                 [--offline] [--no-runtime-checks] [--no-effort-routing]
+                 [--offline] [--no-runtime-checks] [--no-effort-routing] [--json]
   taskmaster ls [<project>] [--active] [--limit <n>] [--json]
   taskmaster status [<run-id>] [<project>] [--run <id>] [--active] [--limit <n>] [--json]
   taskmaster watch [<run-id>] [<project>] [--interval <ms>] [--no-agents]
@@ -276,6 +278,7 @@ pub struct RunArgs {
     pub no_runtime_checks: bool,
     pub no_effort_routing: bool,
     pub offline: bool,
+    pub json: bool,
     pub roles: Roles,
     pub models: Models,
 }
@@ -519,7 +522,7 @@ fn parse_setup(argv: &[String]) -> anyhow::Result<Command> {
 }
 
 fn parse_run(argv: &[String]) -> anyhow::Result<Command> {
-    let usage = "usage: taskmaster run [<prompt>] [--project <dir>] [--provider <h>] [--model <m>] [--mode auto|code|agent] [--yes] [--parallel <n>] [--timeout <secs>] [--run <id>]";
+    let usage = "usage: taskmaster run [<prompt>] [--project <dir>] [--provider <h>] [--model <m>] [--mode auto|code|agent] [--yes] [--parallel <n>] [--timeout <secs>] [--run <id>] [--json]";
     let mut args = RunArgs {
         project: PathBuf::from("."),
         prompt: None,
@@ -539,6 +542,7 @@ fn parse_run(argv: &[String]) -> anyhow::Result<Command> {
         no_runtime_checks: false,
         no_effort_routing: false,
         offline: false,
+        json: false,
         roles: Roles::default(),
         models: Models::default(),
     };
@@ -595,6 +599,7 @@ fn parse_run(argv: &[String]) -> anyhow::Result<Command> {
             "--no-runtime-checks" => args.no_runtime_checks = true,
             "--no-effort-routing" => args.no_effort_routing = true,
             "--offline" => args.offline = true,
+            "--json" => args.json = true,
             other if other.starts_with('-') => {
                 return Err(usage_err(format!("unknown option `{other}`\n{usage}")));
             }
@@ -1541,9 +1546,216 @@ fn build_run_config(
     config.offline = opts.offline || offline_env_enabled();
     config.brownfield_scout = settings.scout.enabled;
     config.brownfield_scout_min_files = settings.scout.min_files;
+    config.quota = settings.quota.clone();
     config.prices = load_price_table(settings, project, opts.prices_file)?;
     config.remote = settings.remote();
     Ok(config)
+}
+
+/// Snapshot of live progress printed by `taskmaster run` heartbeats.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunProgress {
+    pub elapsed_secs: u64,
+    pub unit: Option<String>,
+    pub tool_calls: u64,
+    pub last_tool: Option<String>,
+    pub spent_usd: f64,
+    pub spent_tokens: u64,
+    pub estimate_usd: Option<f64>,
+    pub estimate_tokens: Option<u64>,
+}
+
+const RUN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(45);
+
+fn format_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m{:02}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+}
+
+/// Format a plain one-line heartbeat for `taskmaster run` (never uses terminal redraws, so
+/// piped/non-TTY logs stay clean).
+pub fn format_heartbeat_line(p: &RunProgress) -> String {
+    let who = p.unit.as_deref().unwrap_or("run");
+    let elapsed = format_elapsed(p.elapsed_secs);
+    let calls = if p.tool_calls == 1 {
+        "1 tool call".to_string()
+    } else {
+        format!("{} tool calls", p.tool_calls)
+    };
+    let last = p
+        .last_tool
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" | last: {s}"))
+        .unwrap_or_default();
+    let spend = match (p.estimate_usd, p.estimate_tokens) {
+        (Some(est), _) if est > 0.0 => format!("${:.2} / est ${:.2}", p.spent_usd, est),
+        (_, Some(est_tok)) if est_tok > 0 => {
+            format!("{} / est {} tokens", p.spent_tokens, est_tok)
+        }
+        _ if p.spent_usd > 0.0 => format!("${:.2} ({} tokens)", p.spent_usd, p.spent_tokens),
+        _ => format!("{} tokens", p.spent_tokens),
+    };
+    format!("taskmaster: [{who}] {elapsed} elapsed | {calls}{last} | spend {spend}")
+}
+
+/// Format a heartbeat snapshot as a JSON object for `taskmaster run --json`.
+pub fn format_heartbeat_json(run_id: &str, p: &RunProgress) -> Value {
+    json!({
+        "kind": "heartbeat",
+        "run_id": run_id,
+        "elapsed_secs": p.elapsed_secs,
+        "unit": p.unit,
+        "tool_calls": p.tool_calls,
+        "last_tool": p.last_tool,
+        "spent_usd": p.spent_usd,
+        "spent_tokens": p.spent_tokens,
+        "estimate_usd": p.estimate_usd,
+        "estimate_tokens": p.estimate_tokens,
+    })
+}
+
+fn clip_label(s: &str, max_chars: usize) -> String {
+    let clean: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in clean.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Inspect the run's live transcript, ledger, and plan to summarize active progress.
+pub fn collect_run_progress(records: &Records, live: &Live, run_id: &str, started: Instant) -> RunProgress {
+    let (_, entries) = live.read(run_id, 0);
+    let mut open_calls: Vec<(String, u64, usize)> = Vec::new();
+    let mut tool_calls = 0u64;
+    let mut last_tool: Option<String> = None;
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let kind = entry["kind"].as_str().unwrap_or("");
+        let agent_id = entry["agent"]["id"].as_str().unwrap_or("");
+        let call_num = entry["agent"]["call"].as_u64().unwrap_or(0);
+        match kind {
+            "start" if !agent_id.is_empty() => {
+                open_calls.retain(|(id, c, _)| !(id == agent_id && *c == call_num));
+                open_calls.push((agent_id.to_string(), call_num, idx));
+            }
+            "end" if !agent_id.is_empty() => {
+                open_calls.retain(|(id, c, _)| !(id == agent_id && *c == call_num));
+            }
+            "tool_call" | "tool" => {
+                tool_calls = tool_calls.saturating_add(1);
+                let name = entry["name"]
+                    .as_str()
+                    .or_else(|| entry["data"]["name"].as_str())
+                    .unwrap_or("tool");
+                let target = entry["target"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| tool_target(&entry["input"]))
+                    .or_else(|| entry["data"]["target"].as_str().map(str::to_string));
+                let label = match target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    Some(t) => format!("{name} {}", clip_label(t, 48)),
+                    None => name.to_string(),
+                };
+                last_tool = Some(label);
+            }
+            _ => {}
+        }
+    }
+
+    let unit = open_calls
+        .iter()
+        .rev()
+        .find(|(id, _, _)| id.starts_with("page:") || id.starts_with("unit:"))
+        .or_else(|| open_calls.last())
+        .map(|(id, _, _)| {
+            id.strip_prefix("page:")
+                .or_else(|| id.strip_prefix("unit:"))
+                .unwrap_or(id)
+                .to_string()
+        });
+    if let Some((_, _, start_idx)) = open_calls.last() {
+        let active_calls = entries[*start_idx..]
+            .iter()
+            .filter(|e| matches!(e["kind"].as_str(), Some("tool_call" | "tool")))
+            .count() as u64;
+        if active_calls > 0 {
+            tool_calls = active_calls;
+        }
+    }
+
+    let ledger = records.ledger(run_id).unwrap_or_default();
+    let spent = totals(&ledger);
+    let estimate = records
+        .plan(run_id)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            records
+                .events(run_id)
+                .ok()
+                .and_then(|evs| Run::replay(4, evs).plan)
+        })
+        .map(|p| p.estimate);
+    RunProgress {
+        elapsed_secs: started.elapsed().as_secs(),
+        unit,
+        tool_calls,
+        last_tool,
+        spent_usd: spent.cost_usd,
+        spent_tokens: spent.tokens,
+        estimate_usd: estimate.as_ref().and_then(|e| e.priced.then_some(e.usd)),
+        estimate_tokens: estimate.map(|e| e.tokens),
+    }
+}
+
+async fn drive_with_heartbeat(
+    mut config: Config,
+    harnesses: Harnesses,
+    records: &Records,
+    live: &Arc<Live>,
+    json: bool,
+) -> anyhow::Result<Outcome> {
+    config.live = Some(live.clone());
+    config.quiet = json;
+    let run_id = config.run_id.clone();
+    let records = records.clone();
+    let live_bg = live.clone();
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let started = Instant::now();
+    let beat_handle = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RUN_HEARTBEAT_INTERVAL);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let progress = collect_run_progress(&records, &live_bg, &run_id, started);
+                    if progress.unit.is_some() || progress.tool_calls > 0 {
+                        if json {
+                            println!("{}", serde_json::to_string(&format_heartbeat_json(&run_id, &progress)).unwrap_or_default());
+                        } else {
+                            println!("{}", format_heartbeat_line(&progress));
+                        }
+                    }
+                }
+                _ = stop_rx.changed() => break,
+            }
+        }
+    });
+    let res = drive(config, harnesses).await;
+    let _ = stop_tx.send(true);
+    let _ = beat_handle.await;
+    res
 }
 
 async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
@@ -1609,6 +1821,8 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
         parallel: Some(args.parallel),
         timeout_secs: args.timeout,
         max_cost_usd: (settings.agents.budget_usd > 0.0).then_some(settings.agents.budget_usd),
+        estimate_budget_multiplier: Some(settings.agents.estimate_budget_multiplier),
+        continue_over_budget: false,
         template: args.template.clone(),
         mode: args.mode,
         permission_mode: None,
@@ -1637,6 +1851,8 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
     config.prompt = prompt;
     config.mode = args.mode;
     config.yes = args.yes;
+    config.max_cost_usd = request.max_cost_usd;
+    config.estimate_budget_multiplier = settings.agents.estimate_budget_multiplier;
     config.runtime_checks = !args.no_runtime_checks;
     config.dictionary = args.dictionary;
     if let Some(commons) = args.commons {
@@ -1645,19 +1861,30 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
     config.template = args.template;
     config.models = models;
 
-    println!("taskmaster: starting run `{run_id}` in {}", project.display());
+    let live = Arc::new(live_for(&settings, &project)?);
+    if !args.json {
+        println!("taskmaster: starting run `{run_id}` in {}", project.display());
+    }
     let harnesses = Harnesses::from_roles(&roles, &harness)?;
-    let mut outcome = match drive(config.clone(), harnesses.clone()).await {
-        Ok(o) => o,
-        Err(err) => return Err(err),
-    };
+    let mut outcome = drive_with_heartbeat(config.clone(), harnesses.clone(), &records, &live, args.json).await?;
 
     if let Outcome::NeedsApproval { summary } = &outcome {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string(&json!({
+                    "kind": "needs_approval",
+                    "run_id": run_id,
+                    "summary": summary,
+                }))?
+            );
+            return Ok(CliResult::RunOutcome { outcome, project, run_id });
+        }
         println!("\nPlan ready for `{run_id}`:\n{summary}\n");
         if interactive_tty() {
             if confirm_yes("Approve and build this plan? [Y/n]: ", true)? {
                 config.yes = true;
-                outcome = drive(config, harnesses).await?;
+                outcome = drive_with_heartbeat(config, harnesses, &records, &live, false).await?;
             } else {
                 println!(
                     "Kept plan waiting. Approve later with:\n  taskmaster approve {run_id}"
@@ -1668,6 +1895,19 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
                 "taskmaster: plan awaiting approval. Approve and build with:\n  taskmaster approve {run_id}"
             );
         }
+    }
+
+    if args.json {
+        let mut payload = summarize_run(&records, &run_id)?.unwrap_or_else(|| json!({ "id": run_id }));
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("kind".into(), json!("outcome"));
+            obj.insert("ok".into(), json!(matches!(outcome, Outcome::Finished { ok: true })));
+            obj.insert(
+                "attempts_dir".into(),
+                json!(crate::run_directory(&project, &run_id).join("attempts").display().to_string()),
+            );
+        }
+        println!("{}", serde_json::to_string(&payload)?);
     }
 
     Ok(CliResult::RunOutcome { outcome, project, run_id })
@@ -2062,6 +2302,7 @@ fn format_watch_event(ev: &Event) -> Option<String> {
         Event::FollowUp => Some("[turn]   follow-up".into()),
         Event::AgentTurn { plan } => Some(format!("[turn]   agent turn ({} unit(s))", plan.pages.len())),
         Event::Resumed => Some("[run]    resumed".into()),
+        Event::EscalateToPlanner => Some("[plan]   escalated to planner".into()),
         Event::Cancelled => Some("[run]    cancelled".into()),
     }
 }
@@ -2103,13 +2344,21 @@ async fn run_resume(args: ResumeArgs) -> anyhow::Result<CliResult> {
     let run_id = pick_run_id(&records, args.run_id.as_deref(), |_, phase| phase != RunPhase::Done)?;
 
     let saved_req = records.request(&run_id)?.unwrap_or_default();
+    let saved_state = records.run_state(&run_id).ok().flatten();
     let events = records.events(&run_id)?;
     let status = records.status(&run_id)?;
-    if events.is_empty() && status.is_none() && saved_req.prompt.is_none() && saved_req.plan.is_none() {
+    if events.is_empty() && status.is_none() && saved_state.is_none() && saved_req.prompt.is_none() && saved_req.plan.is_none() {
         bail!("there is no run `{run_id}` in {}", project.display());
     }
-    let was_cancelled = events.last() == Some(&Event::Cancelled)
-        || status.as_ref().and_then(|s| s["cancelled"].as_bool()).unwrap_or(false);
+    let was_paused_or_cancelled = events.last() == Some(&Event::Cancelled)
+        || status.as_ref().and_then(|s| s["cancelled"].as_bool()).unwrap_or(false)
+        || status
+            .as_ref()
+            .and_then(|s| s["state"].as_str())
+            .is_some_and(|st| matches!(st, "paused_quota" | "needs_auth" | "paused_budget"))
+        || saved_state
+            .as_ref()
+            .is_some_and(|st| matches!(st.status.as_str(), "paused_quota" | "needs_auth" | "paused_budget"));
 
     let (mut roles, mut models) = fill_roles_and_models(
         &Settings::saved_roles(&project),
@@ -2139,11 +2388,12 @@ async fn run_resume(args: ResumeArgs) -> anyhow::Result<CliResult> {
     config.mode = saved_req.mode;
     config.template = saved_req.template;
     config.yes = args.yes || !matches!(Run::replay(config.parallel, events).phase, RunPhase::AwaitingApproval | RunPhase::Planning);
-    config.resume_cancelled = was_cancelled;
+    config.resume_cancelled = was_paused_or_cancelled;
 
+    let live = Arc::new(live_for(&settings, &project)?);
     println!("taskmaster: resuming run `{run_id}`");
     let harnesses = Harnesses::from_roles(&roles, &harness)?;
-    let outcome = drive(config, harnesses).await?;
+    let outcome = drive_with_heartbeat(config, harnesses, &records, &live, false).await?;
     Ok(CliResult::RunOutcome { outcome, project, run_id })
 }
 
@@ -2199,9 +2449,10 @@ async fn run_approve(args: ApproveArgs) -> anyhow::Result<CliResult> {
     config.template = saved_req.template;
     config.yes = true;
 
+    let live = Arc::new(live_for(&settings, &project)?);
     println!("taskmaster: approved `{run_id}`, building now…");
     let harnesses = Harnesses::from_roles(&roles, &harness)?;
-    let outcome = drive(config, harnesses).await?;
+    let outcome = drive_with_heartbeat(config, harnesses, &records, &live, false).await?;
     Ok(CliResult::RunOutcome { outcome, project, run_id })
 }
 
@@ -2917,12 +3168,12 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
-        match try_parse(&args("run Build a landing page --provider codex --mode agent --yes")).unwrap().unwrap() {
+        match try_parse(&args("run Build a landing page --provider codex --mode agent --yes --json")).unwrap().unwrap() {
             Command::Run(r) => {
                 assert_eq!(r.prompt.as_deref(), Some("Build a landing page"));
                 assert_eq!(r.provider.as_deref(), Some("codex"));
                 assert_eq!(r.mode, RunMode::Agent);
-                assert!(r.yes);
+                assert!(r.yes && r.json);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -3197,5 +3448,84 @@ mod tests {
         assert_eq!(st["cancelled"], json!(true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeat_formatter_and_collector_include_elapsed_calls_last_tool_and_spend() {
+        let store = std::sync::Arc::new(crate::store::tests::Memory::default());
+        let records = Records::new(store.clone());
+        let live = Live::new(store);
+        let plan = tm_core::Plan {
+            estimate: tm_core::Estimate { tokens: 117_377, usd: 0.40, priced: true, ..Default::default() },
+            ..Default::default()
+        };
+        records.save_plan("run-hb", &plan).unwrap();
+        records
+            .charge(
+                "run-hb",
+                &tm_core::LedgerEntry {
+                    at: "2026-12-10T00:00:00Z".into(),
+                    role: tm_core::Role::Worker,
+                    page: Some("voice-route".into()),
+                    harness: "grok".into(),
+                    model: Some("grok-4.7-build-fast".into()),
+                    model_requested: None,
+                    model_used: None,
+                    input: 20_000,
+                    output: 4_000,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost_usd: Some(0.14),
+                    seconds: 12.0,
+                    ok: true,
+                    refused: Vec::new(),
+                    agent: Some("page:voice-route".into()),
+                    unit: None,
+                    priced_by: Some("provider".into()),
+                    brief_hash: None,
+                    difficulty: None,
+                    language: None,
+                    requests: Some(2),
+                    mcp_calls: Some(0),
+                    mcp_reply_bytes: Some(0),
+                },
+            )
+            .unwrap();
+        let agent = json!({ "id": "page:voice-route", "call": 1, "role": "worker", "page": "voice-route" });
+        live.push("run-hb", &agent, "start", json!({ "brief": "route voice" }));
+        live.push(
+            "run-hb",
+            &agent,
+            "tool_call",
+            json!({ "id": "t1", "name": "read_file", "target": "web/src/botJob.ts", "input": {} }),
+        );
+        live.push(
+            "run-hb",
+            &agent,
+            "tool_call",
+            json!({ "id": "t2", "name": "edit_file", "target": "web/src/AssistantWorkspace.tsx", "input": {} }),
+        );
+        live.flush("run-hb");
+
+        let mut progress = collect_run_progress(&records, &live, "run-hb", Instant::now());
+        progress.elapsed_secs = 95;
+        assert_eq!(progress.unit.as_deref(), Some("voice-route"));
+        assert_eq!(progress.tool_calls, 2);
+        assert_eq!(progress.last_tool.as_deref(), Some("edit_file web/src/AssistantWorkspace.tsx"));
+        assert!((progress.spent_usd - 0.14).abs() < 1e-6);
+        assert_eq!(progress.estimate_usd, Some(0.40));
+
+        let line = format_heartbeat_line(&progress);
+        assert!(line.contains("voice-route"), "{line}");
+        assert!(line.contains("1m35s"), "{line}");
+        assert!(line.contains("2 tool calls"), "{line}");
+        assert!(line.contains("edit_file web/src/AssistantWorkspace.tsx"), "{line}");
+        assert!(line.contains("$0.14 / est $0.40"), "{line}");
+
+        let as_json = format_heartbeat_json("run-hb", &progress);
+        assert_eq!(as_json["kind"], "heartbeat");
+        assert_eq!(as_json["elapsed_secs"], 95);
+        assert_eq!(as_json["tool_calls"], 2);
+        assert_eq!(as_json["unit"], "voice-route");
     }
 }

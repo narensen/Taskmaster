@@ -92,7 +92,7 @@ fn git_hotspots(project: &Path) -> Vec<ChurnFile> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let p = line.trim();
-        if p.is_empty() || p.starts_with(".taskmaster/") {
+        if p.is_empty() || p.starts_with(".taskmaster/") || p.starts_with(".flow/") {
             continue;
         }
         if project.join(p).is_file() {
@@ -121,6 +121,7 @@ fn skip_dir(name: &str) -> bool {
             | "venv"
             | "__pycache__"
             | ".taskmaster"
+            | ".flow"
             | ".turbo"
             | ".cache"
             | "coverage"
@@ -411,6 +412,8 @@ pub fn build_or_load(project: &Path, force_refresh: bool) -> Atlas {
         && let Ok(raw) = std::fs::read_to_string(&path)
         && let Ok(cached) = serde_json::from_str::<Atlas>(&raw)
         && cached.head == head
+        && !cached.modules.iter().any(|m| m.name == ".flow")
+        && !cached.hotspots.iter().any(|h| h.path.starts_with(".flow/"))
     {
         return cached;
     }
@@ -602,5 +605,25 @@ mod tests {
         assert!(clipped.len() <= 16, "clipped bytes {} exceeded 16", clipped.len());
         assert!(clipped.ends_with('\n'));
         assert_eq!(clip_lines("line1\nline2", 64), "line1\nline2\n");
+    }
+
+    #[test]
+    fn atlas_excludes_internal_flow_and_taskmaster_directories() {
+        let dir = std::env::temp_dir().join(format!("tm-atlas-skip-flow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".flow/files")).unwrap();
+        std::fs::create_dir_all(dir.join(".taskmaster")).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".flow/meta.json"), "{\"v\":1}").unwrap();
+        std::fs::write(dir.join(".flow/files/app.json"), "{}").unwrap();
+        std::fs::write(dir.join(".taskmaster/settings.json"), "{}").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "pub fn run() {}\n").unwrap();
+
+        let atlas = build(&dir);
+        assert_eq!(atlas.total_files, 1, "expected only src/main.rs, got {atlas:?}");
+        assert!(!atlas.modules.iter().any(|m| m.name == ".flow" || m.name == ".taskmaster"));
+        assert!(!atlas.languages.iter().any(|l| l.language == "JSON"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

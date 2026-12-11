@@ -759,7 +759,10 @@ impl Store {
         }
         let mut out = BTreeMap::new();
         for (repo, records) in by_repo {
-            let tree = self.tree(&repo)?;
+            let Ok(tree) = self.tree(&repo) else {
+                // Skip offline/unreachable upstream repos cleanly rather than failing the whole updates poll.
+                continue;
+            };
             for record in records {
                 let source = record.source.as_ref().expect("grouped by source");
                 let now = Self::folder_hash(&tree, &source.path);
@@ -1107,5 +1110,16 @@ pub mod tests {
     fn a_prompt_names_skills_by_chip_or_dollar() {
         assert_eq!(asked_for("Build it with skill `tidy-css` and $web-audit, then $web-audit."), vec!["tidy-css", "web-audit"]);
         assert!(asked_for("costs $5 and $../x").is_empty());
+    }
+
+    #[test]
+    fn updates_skips_unreachable_repos_without_failing() {
+        let (store, canned, dir) = store("updates-offline");
+        canned_repo(&canned, "v1", SKILL);
+        store.install("acme/kit", "tidy-css").unwrap();
+        let offline_store = Store::new(store.root().to_path_buf(), Arc::new(Canned::default()));
+        let found = offline_store.updates().expect("updates check must stay non-fatal offline");
+        assert!(found.is_empty());
+        std::fs::remove_dir_all(dir).ok();
     }
 }

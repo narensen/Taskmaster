@@ -1,16 +1,22 @@
 import { useEffect, useState } from "react";
-import { ShieldCheck } from "lucide-react";
-import { api, type ShareMeta } from "../api";
+import { MessageSquare, ShieldCheck } from "lucide-react";
+import { api, type ShareCommentView, type ShareMeta } from "../api";
 import { Problem, Spinner } from "../ui";
 
-/** Public read-only trajectory viewer (`/share/:id?sig=...`). Requires no daemon login. */
+/** Public trajectory viewer (`/share/:id?sig=...`). Requires no daemon login. */
 export function SharedRun({ id }: { id: string }) {
   const [meta, setMeta] = useState<ShareMeta | null>(null);
   const [bundle, setBundle] = useState<Record<string, unknown> | null>(null);
+  const [comments, setComments] = useState<ShareCommentView[]>([]);
+  const [author, setAuthor] = useState("");
+  const [text, setText] = useState("");
+  const [kind, setKind] = useState<"comment" | "prompt">("comment");
+  const [posting, setPosting] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
+  const sig = new URLSearchParams(window.location.search).get("sig") ?? "";
+
   useEffect(() => {
-    const sig = new URLSearchParams(window.location.search).get("sig") ?? "";
     if (!sig) {
       setError(new Error("Missing share signature (?sig=...)."));
       return;
@@ -22,6 +28,7 @@ export function SharedRun({ id }: { id: string }) {
         if (!alive) return;
         setMeta(res.meta);
         setBundle(res.bundle);
+        setComments(res.comments ?? []);
       })
       .catch((err) => {
         if (alive) setError(err);
@@ -29,7 +36,22 @@ export function SharedRun({ id }: { id: string }) {
     return () => {
       alive = false;
     };
-  }, [id]);
+  }, [id, sig]);
+
+  const submitComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!text.trim() || !sig) return;
+    setPosting(true);
+    try {
+      const res = await api.postShareComment(id, sig, { author: author.trim() || "Guest", kind, text: text.trim() });
+      setComments(res.comments);
+      setText("");
+    } catch (err) {
+      setError(err);
+    } finally {
+      setPosting(false);
+    }
+  };
 
   const run = (bundle?.run ?? null) as Record<string, unknown> | null;
   const econ = (bundle?.cache_economics ?? null) as Record<string, unknown> | null;
@@ -42,7 +64,9 @@ export function SharedRun({ id }: { id: string }) {
         <header className="shared-run-head">
           <div className="row gap">
             <ShieldCheck size={16} aria-hidden />
-            <span className="mono small muted">Taskmaster Shared Trajectory · Redacted Read-Only</span>
+            <span className="mono small muted">
+              Taskmaster Shared Trajectory · Redacted {meta?.interactive ? "Interactive" : "Read-Only"}
+            </span>
           </div>
           <h1>{meta?.title ?? `Shared Run ${id}`}</h1>
           {meta && (
@@ -84,6 +108,55 @@ export function SharedRun({ id }: { id: string }) {
                 </ul>
               </section>
             )}
+
+            <section className="shared-run-card stack" data-testid="shared-run-comments">
+              <div className="row gap">
+                <MessageSquare size={15} aria-hidden />
+                <h2 style={{ margin: 0 }}>Feedback &amp; Questions ({comments.length})</h2>
+              </div>
+              {comments.length > 0 ? (
+                <ul className="plain-list stack" style={{ gap: 6 }}>
+                  {comments.map((c) => (
+                    <li key={c.id} className="card small">
+                      <div className="row between muted">
+                        <strong>{c.author}</strong>
+                        <span className="mono">{c.kind === "prompt" ? "queued follow-up · " : ""}{c.created_at}</span>
+                      </div>
+                      <div style={{ marginTop: 4 }}>{c.text}</div>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="muted small">No feedback posted yet.</p>
+              )}
+              {meta?.interactive !== false && (
+                <form className="stack" style={{ gap: 8 }} onSubmit={(e) => void submitComment(e)}>
+                  <div className="row gap wrap">
+                    <input
+                      value={author}
+                      onChange={(e) => setAuthor(e.target.value)}
+                      placeholder="Your name (optional)"
+                      style={{ width: 180 }}
+                    />
+                    <select aria-label="Feedback kind" value={kind} onChange={(e) => setKind(e.target.value as "comment" | "prompt")}>
+                      <option value="comment">Comment only</option>
+                      <option value="prompt">Queue as run follow-up</option>
+                    </select>
+                  </div>
+                  <div className="row gap">
+                    <input
+                      value={text}
+                      onChange={(e) => setText(e.target.value)}
+                      placeholder="Leave review feedback or a follow-up instruction…"
+                      style={{ flex: 1 }}
+                    />
+                    <button type="submit" className="btn small" disabled={posting || !text.trim()}>
+                      {posting ? "Sending…" : "Send"}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </section>
           </div>
         )}
       </div>

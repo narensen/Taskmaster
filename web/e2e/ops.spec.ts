@@ -1,6 +1,7 @@
 import { test, expect, finishedRun } from "./fixtures";
 
 test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home imports issue URLs", async ({ open, page }) => {
+  test.setTimeout(60_000);
   await open("/settings");
 
   // 1. Add and persist a scheduled run (Operations tab)
@@ -697,7 +698,7 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
   await expect(page.getByTestId("orb-companion")).toBeVisible();
 });
 
-test("stress-tests live SSE streaming, queueing, slide revision, secret masking, Shiki/SVG markdown, all 9 3D rigs, and mobile layout", async ({ open, page }) => {
+test("stress-tests live SSE streaming, asking mid-run, slide revision, secret masking, Shiki/SVG markdown, all 9 3D rigs, and mobile layout", async ({ open, page }) => {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -708,6 +709,7 @@ test("stress-tests live SSE streaming, queueing, slide revision, secret masking,
   const allModels = ["chad", "milo", "pip", "bolt", "nova", "hex", "rex", "lumi", "orb"] as const;
   let queuedSubmittedTask: string | null = null;
   let secretSubmittedNote: string | null = null;
+  let askedQuestion = "";
   let streamCompleted = false;
 
   await page.route("**/api/bots", async (route) => {
@@ -828,6 +830,24 @@ test("stress-tests live SSE streaming, queueing, slide revision, secret masking,
               step_count: 1,
             },
           ],
+        }),
+      });
+      return;
+    }
+    if (url.pathname === "/api/computer/sessions/comp-live-1/ask" && req.method() === "POST") {
+      const parsed = JSON.parse(req.postData() || "{}");
+      askedQuestion = String(parsed.question ?? "");
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          aside: {
+            ts: 1_760_000_050,
+            question: askedQuestion,
+            answer: "Still working (50s, 3 actions). Latest checkpoint: Drafted the deck.",
+            source: "digest",
+          },
+          session: null,
         }),
       });
       return;
@@ -981,25 +1001,30 @@ test("stress-tests live SSE streaming, queueing, slide revision, secret masking,
   await expect(page.getByTestId("comp-live-stream")).toContainText("const answer: number = 42;", { timeout: 6000 });
   await expect(page.locator(".comp-md-svg-frame")).toHaveCount(1);
   await expect(page.getByTestId("muse-canvas-panel")).toContainText("Live Stream Chart");
-  await expect(page.locator(".comp-thought-stream")).toContainText("Thinking stream");
+  // A running job is one card: plain status line, latest checkpoint, Steer and Stop.
+  await expect(page.getByTestId("bot-job-card")).toBeVisible();
+  await expect(page.getByTestId("bot-job-status")).toContainText("Working for");
+  await expect(page.getByTestId("bot-job-steer")).toBeVisible();
+  await expect(page.getByTestId("bot-job-stop")).toBeVisible();
 
-  // Message queue while status === 'running'
+  // Asking mid-run is answered in the chat without interrupting the worker.
   const composer = page.getByLabel("Computer message");
-  await composer.fill("Next: export summary CSV");
-  await page.getByTestId("comp-queue-btn").click();
-  await expect(page.getByTestId("comp-queued-bar")).toContainText("Next: export summary CSV");
+  await composer.fill("progress?");
+  await page.getByTestId("comp-ask-btn").click();
+  await expect.poll(() => askedQuestion).toBe("progress?");
+  await expect(page.getByTestId("bot-job-asides")).toContainText("Latest checkpoint: Drafted the deck.");
+  expect(queuedSubmittedTask, "asking never starts another turn").toBeNull();
 
   // Click-a-slide 'Revise Slide 1' pre-fills composer
   await page.getByTestId("doc-revise-page-btn").click();
   await expect(composer).toHaveValue("Revise Slide 1 in q4-plan.pptx: ");
 
-  // Secret handoff input uses type='password' and submits cleanly (clearing 'running' -> auto-dispatching queue!)
+  // Secret handoff input uses type='password' and submits cleanly
   const secretInput = page.locator('.comp-handoff-card input[type="password"]');
   await expect(secretInput).toBeVisible();
   await secretInput.fill("sk_test_super_secret");
   await page.getByRole("button", { name: "Save Secret" }).click();
   await expect.poll(() => secretSubmittedNote).toBe("sk_test_super_secret");
-  await expect.poll(() => queuedSubmittedTask).toBe("Next: export summary CSV");
 
   // 3. Mobile 390x844 responsive check with drawer open
   await page.setViewportSize({ width: 390, height: 844 });

@@ -3,6 +3,7 @@ name = "tm-daemon"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
+default-run = "tm-daemon"
 repository = "https://github.com/narensen/Taskmaster"
 homepage = "https://github.com/narensen/Taskmaster"
 

@@ -1628,6 +1628,17 @@ fn tail(text: &str) -> String {
     format!("…\n{}", &text[start..])
 }
 
+fn last_failure_reason(stdout: &[u8], stderr: &[u8]) -> Option<String> {
+    for raw in [stderr, stdout] {
+        let text = String::from_utf8_lossy(raw);
+        if let Some(line) = text.lines().rev().map(str::trim).find(|l| !l.is_empty()) {
+            let capped: String = line.chars().take(200).collect();
+            return Some(capped);
+        }
+    }
+    None
+}
+
 /// Run the steps in order and stop at the first check that fails: tests after a failed build
 /// say nothing new. A failed setup step is kept and shown with the next failure.
 pub async fn run_steps(tree: &Path, steps: &[Step], timeout: Duration) -> (Vec<Timing>, Option<Failure>) {
@@ -1689,8 +1700,17 @@ pub async fn run_steps(tree: &Path, steps: &[Step], timeout: Duration) -> (Vec<T
             }
             Ok((_, a, b)) => {
                 let text = format!("{}\n{}", String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));
-                timings.push(Timing::new(&step.name, began.elapsed(), "failed"));
+                let reason = last_failure_reason(&a, &b);
+                let timing = match &reason {
+                    Some(why) => Timing::with_reason(&step.name, began.elapsed(), "failed", why.clone()),
+                    None => Timing::new(&step.name, began.elapsed(), "failed"),
+                };
+                timings.push(timing);
                 if step.setup {
+                    match &reason {
+                        Some(why) => eprintln!("taskmaster: `{}` failed: {why}", step.line()),
+                        None => eprintln!("taskmaster: `{}` failed", step.line()),
+                    }
                     setup_said.push_str(&format!("`{}` failed:\n{}\n", step.line(), tail(text.trim())));
                     continue;
                 }
@@ -3610,6 +3630,45 @@ if __name__ == '__main__':\n\
             let rust_lines: Vec<String> = rust_steps.iter().map(Step::line).collect();
             assert_eq!(rust_lines, vec!["cargo test --manifest-path backend/Cargo.toml --quiet"]);
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn failing_setup_step_captures_capped_stderr_reason_in_timing_and_report() {
+        let base = std::env::temp_dir().join(format!("tm-run-steps-setup-reason-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let long_err = "x".repeat(260);
+        let setup_cmd = format!("echo 'out line'; echo 'first err' >&2; echo '{long_err}' >&2; exit 2");
+        let setup_step = Step {
+            name: "setup".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), setup_cmd],
+            setup: true,
+            ..Default::default()
+        };
+        let test_step = Step::new("test", "sh", &["-c", "echo ok"]);
+        let (timings, failure) = run_steps(&base, &[setup_step, test_step], Duration::from_secs(5)).await;
+        assert!(failure.is_none(), "subsequent passing test step must still succeed");
+        assert_eq!(timings.len(), 2);
+        assert_eq!(timings[0].name, "setup");
+        assert_eq!(timings[0].status, "failed");
+        let reason = timings[0].reason.as_deref().expect("expected setup failure reason");
+        assert_eq!(reason.chars().count(), 200);
+        assert!(reason.chars().all(|c| c == 'x'));
+
+        let short_setup = Step {
+            name: "setup".into(),
+            program: "sh".into(),
+            args: vec!["-c".into(), "echo 'pip conflict on pkg-a' >&2; exit 1".into()],
+            setup: true,
+            ..Default::default()
+        };
+        let (short_timings, _) = run_steps(&base, &[short_setup, Step::new("test", "sh", &["-c", "true"])], Duration::from_secs(5)).await;
+        let summary = crate::checks::report(&short_timings);
+        assert!(summary.contains("failed (pip conflict on pkg-a)"), "unexpected report: {summary}");
 
         let _ = std::fs::remove_dir_all(&base);
     }

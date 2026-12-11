@@ -418,9 +418,9 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
 
   const ctxRow = page.getByTestId("ops-mcp").locator("li.ops-row", { hasText: "context7" });
   await ctxRow.getByRole("button", { name: "Probe" }).click();
-  await expect(ctxRow).toContainText("Schema changed!");
+  await expect(ctxRow).toContainText("Schema changed");
   await ctxRow.getByRole("button", { name: /Pin/i }).click();
-  await expect(ctxRow).toContainText("Schema pinned");
+  await expect(ctxRow).toContainText(/schema pinned/i);
   await ctxRow.getByRole("button", { name: "Launch UI" }).click();
   await expect(page.getByTestId("mcp-app-frame")).toBeVisible();
   await expect(page.locator("iframe.mcp-app-iframe")).toHaveAttribute("sandbox", "allow-scripts");

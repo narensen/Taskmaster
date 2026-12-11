@@ -7539,37 +7539,28 @@ impl Driver {
             ("PYTEST_ADDOPTS".into(), "-p no:cacheprovider".into()),
             ("PIP_DISABLE_PIP_VERSION_CHECK".into(), "1".into()),
         ];
-        // Mount the run's or `.flow/env.json`'s verified Python venv read-only into the worker's
-        // sandbox so workers can execute pytest directly without recreating a venv per unit.
-        // If no venv exists yet (or the recorded path is gone), workers fall back to $TASKMASTER_SCRATCH/venv.
-        let mut candidate_venvs: Vec<PathBuf> = Vec::new();
-        let mut push_venv = |p: PathBuf| {
-            let real = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-            if !candidate_venvs.contains(&p) {
-                candidate_venvs.push(p);
-            }
-            if !candidate_venvs.contains(&real) {
-                candidate_venvs.push(real);
-            }
-        };
+        // Mount verified canonical Python venvs read-only into the worker's sandbox so workers can
+        // execute pytest directly without recreating a venv per unit. Symlinked/untrusted venvs
+        // outside the project, run dir, or venv cache are rejected before mounting.
         let verify_venv = self.verify_venv();
-        if verify_venv.is_dir() && verify_venv.join(".taskmaster-deps").is_file() {
-            push_venv(verify_venv);
+        let loaded_venv = self.load_env_facts().and_then(|(facts, _)| facts.venv);
+        let cache_root = crate::runtime::default_venv_cache_root();
+        let (canonical_venvs, venv_warnings) = collect_shell_venvs(
+            &run,
+            &self.project,
+            &self.tree,
+            &verify_venv,
+            loaded_venv.as_deref(),
+            cache_root.as_deref(),
+        );
+        for warn in venv_warnings {
+            eprintln!("{warn}");
         }
-        let loaded_env = self.load_env_facts().map(|(facts, _)| facts);
-        if let Some(facts) = loaded_env
-            && let Some(raw_v) = facts.venv.as_deref().filter(|s| !s.is_empty())
-        {
-            let vp = resolve_env_path(raw_v, &self.project, &self.tree);
-            if vp.is_dir() {
-                push_venv(vp);
-            }
-        }
-        if let Some(first) = candidate_venvs.first() {
+        if let Some(first) = canonical_venvs.first() {
             env.push(("TASKMASTER_SHARED_VENV".into(), at(first)));
         }
         crate::runtime::prepend_pythonpath(&mut env, cwd);
-        readable.extend(candidate_venvs);
+        readable.extend(canonical_venvs);
         Some(ShellScope { writable: vec![scratch, cache], readable, env })
     }
 
@@ -12255,6 +12246,77 @@ fn resolve_env_path(raw: &str, project: &Path, tree: &Path) -> PathBuf {
     under_project
 }
 
+fn canonicalize_allow_root(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn validate_venv_candidate(
+    raw: &Path,
+    run_dir: &Path,
+    project: &Path,
+    tree: &Path,
+    cache_root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let real = std::fs::canonicalize(raw)
+        .map_err(|_| format!("taskmaster: ignoring venv {}: cannot resolve path", raw.display()))?;
+    if !real.is_dir() {
+        return Err(format!("taskmaster: ignoring venv {}: not a directory", raw.display()));
+    }
+    let has_cfg = real.join("pyvenv.cfg").is_file();
+    let has_python = real.join("bin/python").is_file() || real.join("Scripts/python.exe").is_file();
+    if !has_cfg || !has_python {
+        return Err(format!(
+            "taskmaster: ignoring venv {}: missing pyvenv.cfg or python binary",
+            raw.display()
+        ));
+    }
+    let mut allowed = vec![
+        canonicalize_allow_root(run_dir),
+        canonicalize_allow_root(project),
+        canonicalize_allow_root(tree),
+    ];
+    if let Some(root) = cache_root {
+        allowed.push(canonicalize_allow_root(root));
+    }
+    if !allowed.iter().any(|root| real.starts_with(root)) {
+        return Err(format!(
+            "taskmaster: ignoring venv {}: outside the project and the venv cache",
+            raw.display()
+        ));
+    }
+    Ok(real)
+}
+
+fn collect_shell_venvs(
+    run_dir: &Path,
+    project: &Path,
+    tree: &Path,
+    verify_venv: &Path,
+    loaded_env_venv: Option<&str>,
+    cache_root: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    let mut push_checked = |cand: PathBuf| match validate_venv_candidate(&cand, run_dir, project, tree, cache_root) {
+        Ok(real) => {
+            if !out.contains(&real) {
+                out.push(real);
+            }
+        }
+        Err(msg) => warnings.push(msg),
+    };
+    if verify_venv.is_dir() && verify_venv.join(".taskmaster-deps").is_file() {
+        push_checked(verify_venv.to_path_buf());
+    }
+    if let Some(raw_v) = loaded_env_venv.filter(|s| !s.is_empty()) {
+        let vp = resolve_env_path(raw_v, project, tree);
+        if vp.is_dir() {
+            push_checked(vp);
+        }
+    }
+    (out, warnings)
+}
+
 fn dict_prefixes() -> Vec<String> {
     tm_dictionary::DICT_TOOL_PREFIXES
         .into_iter()
@@ -12599,5 +12661,71 @@ mod engine_coherence_tests {
         let _ = std::fs::remove_dir_all(&primary);
         let _ = std::fs::remove_dir_all(&opened);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_shell_venvs_canonicalizes_symlink_and_rejects_untrusted_or_invalid_paths() {
+        #[cfg(not(unix))]
+        return;
+
+        let base = std::env::temp_dir().join(format!("tm-engine-shell-venv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("proj");
+        let tree = base.join("tree");
+        let run_dir = base.join("run");
+        let cache_root = base.join("cache/venvs");
+        let cached_venv = cache_root.join("py-abc123");
+        let outside_venv = base.join("outside-secret-venv");
+        let no_cfg_venv = project.join("not-a-venv");
+
+        for dir in [&project, &tree, &run_dir, &cached_venv.join("bin"), &outside_venv.join("bin"), &no_cfg_venv] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(cached_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(cached_venv.join("bin/python"), "#!/bin/sh\n").unwrap();
+        std::fs::write(cached_venv.join(".taskmaster-deps"), "abc123\n").unwrap();
+
+        std::fs::write(outside_venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        std::fs::write(outside_venv.join("bin/python"), "#!/bin/sh\n").unwrap();
+
+        // Linked verify_venv -> cached_venv returns canonical path and `.taskmaster-deps` marker in link works.
+        let verify_venv = run_dir.join("venv");
+        std::os::unix::fs::symlink(&cached_venv, &verify_venv).unwrap();
+        std::fs::write(verify_venv.join(".taskmaster-deps"), "abc123\n").unwrap();
+
+        let (venvs, warnings) = collect_shell_venvs(
+            &run_dir,
+            &project,
+            &tree,
+            &verify_venv,
+            None,
+            Some(&cache_root),
+        );
+        let expected_cached = std::fs::canonicalize(&cached_venv).unwrap();
+        assert_eq!(venvs, vec![expected_cached]);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+
+        // Hostile / invalid `.flow/env.json` venv paths (`/etc`, outside allow-list, or missing pyvenv.cfg) are dropped and logged.
+        let missing_venv = run_dir.join("no-verify-venv");
+        for bad in ["/etc", outside_venv.to_str().unwrap(), no_cfg_venv.to_str().unwrap()] {
+            if !Path::new(bad).is_dir() {
+                continue;
+            }
+            let (bad_venvs, bad_warnings) = collect_shell_venvs(
+                &run_dir,
+                &project,
+                &tree,
+                &missing_venv,
+                Some(bad),
+                Some(&cache_root),
+            );
+            assert!(bad_venvs.is_empty(), "bad venv {bad} must not mount: {bad_venvs:?}");
+            assert!(
+                bad_warnings.iter().any(|w| w.contains("taskmaster: ignoring venv")),
+                "expected rejection log for {bad}, got: {bad_warnings:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

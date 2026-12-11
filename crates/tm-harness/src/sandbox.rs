@@ -12,8 +12,13 @@
 //! nothing else. Toolchains installed under the home directory are mounted read-only so
 //! `poetry`, `uv`, `cargo` and the like still run.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+fn mount_target(dir: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(dir).ok().filter(|p| p.is_dir())
+}
 
 use anyhow::{Context, bail};
 
@@ -89,9 +94,12 @@ impl Sandbox {
                 let _ = std::fs::create_dir_all(dir);
                 push(&[&"--bind", dir, dir]);
             }
+            let mut seen_readable = BTreeSet::new();
             for dir in &shell.readable {
-                if dir.exists() {
-                    push(&[&"--ro-bind", dir, dir]);
+                if let Some(real) = mount_target(dir)
+                    && seen_readable.insert(real.clone())
+                {
+                    push(&[&"--ro-bind", &real, &real]);
                 }
             }
             for name in LEAKY_VARS {
@@ -139,9 +147,12 @@ impl Sandbox {
         for dir in TOOL_DIRS.iter().map(|d| self.home.join(d)).filter(|d| d.exists()) {
             push(&[&"--ro-bind", &dir, &dir]);
         }
+        let mut seen_readable = BTreeSet::new();
         for dir in readable {
-            if dir.exists() {
-                push(&[&"--ro-bind", dir, dir]);
+            if let Some(real) = mount_target(dir)
+                && seen_readable.insert(real.clone())
+            {
+                push(&[&"--ro-bind", &real, &real]);
             }
         }
         for name in LEAKY_VARS {
@@ -537,5 +548,141 @@ mod tests {
 
         let ro = sandbox.seatbelt_profile(work, true, None);
         assert!(!ro.contains("(allow file-write* (subpath \"/Users/dev/project/wt-1\"))"));
+    }
+
+    #[test]
+    fn symlink_in_readable_mounts_canonical_target_once_and_skips_dangling() {
+        let base = std::env::temp_dir().join(format!("tm-sandbox-symlink-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let real_dir = base.join("real-venv");
+        let link_dir = base.join("venv-link");
+        let dangling = base.join("dangling-link");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+            std::os::unix::fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &link_dir;
+            let _ = &dangling;
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        let canonical_real = std::fs::canonicalize(&real_dir).unwrap();
+        let real_s = canonical_real.display().to_string();
+        let link_s = link_dir.display().to_string();
+        let dangling_s = dangling.display().to_string();
+
+        let sandbox = Sandbox { home: "/home/u".into(), state_dirs: vec![] };
+        let scope = crate::ShellScope {
+            writable: vec![],
+            readable: vec![link_dir.clone(), real_dir.clone(), dangling.clone()],
+            env: vec![],
+        };
+
+        for args in [
+            sandbox.bwrap_args_with(Path::new("/bin/sh"), &[], &work, false, Some(&scope)),
+            sandbox.bwrap_ro_probe_args(Path::new("/bin/sh"), &[], &scope.readable, &[]),
+        ] {
+            let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let real_binds = args.windows(3).filter(|w| *w == ["--ro-bind", &real_s, &real_s]).count();
+            assert_eq!(real_binds, 1, "canonical venv target must be mounted exactly once: {args:?}");
+            assert!(!args.iter().any(|a| a == &link_s), "symlink path itself must not be passed to --ro-bind: {args:?}");
+            assert!(!args.iter().any(|a| a == &dangling_s), "dangling symlink must be skipped: {args:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_sandbox_can_execute_symlinked_shared_venv_outside_tmp_and_inside_hidden_home() {
+        if !bwrap_usable() {
+            eprintln!("bubblewrap is not usable here; skipping");
+            return;
+        }
+        let has_python3 = std::process::Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_python3 {
+            eprintln!("python3 not installed; skipping");
+            return;
+        }
+        #[cfg(not(unix))]
+        return;
+
+        // Place base under target/ (outside /tmp and outside $HOME) so --ro-bind / / exposes the symlink path itself.
+        let cwd = std::env::current_dir().unwrap();
+        let base = cwd.join(format!("target/tm-sandbox-venv-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let scratch = base.join("scratch");
+        let real_venv = base.join("cache/real-venv");
+        let link_venv = base.join("proj/.taskmaster/runs/r1/venv");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::create_dir_all(real_venv.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link_venv.parent().unwrap()).unwrap();
+
+        let mk = std::process::Command::new("python3")
+            .args(["-m", "venv", "--without-pip", "--system-site-packages", &real_venv.display().to_string()])
+            .status()
+            .unwrap();
+        assert!(mk.success(), "failed to create test venv");
+        std::os::unix::fs::symlink(&real_venv, &link_venv).unwrap();
+
+        let real_canonical = std::fs::canonicalize(&real_venv).unwrap();
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+
+        // Variant 1: project outside sandbox.home and /tmp, readable contains the symlink.
+        let fake_home = base.join("fake-home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let sandbox = Sandbox { home: fake_home, state_dirs: vec![] };
+        let scope = crate::ShellScope {
+            writable: vec![scratch.clone()],
+            readable: vec![link_venv.clone()],
+            env: vec![
+                ("TASKMASTER_SHARED_VENV".into(), real_canonical.display().to_string()),
+                ("TASKMASTER_SCRATCH".into(), scratch.display().to_string()),
+                ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+            ],
+        };
+        let check_script = format!(
+            "cat '{0}/pyvenv.cfg' >/dev/null && '{0}/bin/python' -c pass",
+            link_venv.display()
+        );
+        let args = sandbox.bwrap_args_with(&sh, &["-c".into(), check_script], &work, false, Some(&scope));
+        let out = std::process::Command::new("bwrap").args(&args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "symlinked venv must be readable & runnable in bwrap: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let tamper_script = format!("touch '{}/x' 2>/dev/null", real_canonical.display());
+        let tamper_args = sandbox.bwrap_args_with(&sh, &["-c".into(), tamper_script], &work, false, Some(&scope));
+        let tamper_status = std::process::Command::new("bwrap").args(&tamper_args).status().unwrap();
+        assert!(!tamper_status.success(), "canonical venv target must remain read-only");
+        assert!(!real_canonical.join("x").exists());
+
+        // Variant 2: home = tempdir containing the project (hidden-home case); TASKMASTER_SHARED_VENV points to canonical real path.
+        let hidden_sandbox = Sandbox { home: base.clone(), state_dirs: vec![] };
+        let hidden_script = r#"test -f "$TASKMASTER_SHARED_VENV/pyvenv.cfg" && "$TASKMASTER_SHARED_VENV/bin/python" -c pass"#.to_string();
+        let hidden_args = hidden_sandbox.bwrap_args_with(&sh, &["-c".into(), hidden_script], &work, false, Some(&scope));
+        let hidden_out = std::process::Command::new("bwrap").args(&hidden_args).output().unwrap();
+        assert!(
+            hidden_out.status.success(),
+            "TASKMASTER_SHARED_VENV canonical target must remain accessible under hidden HOME: stderr={}",
+            String::from_utf8_lossy(&hidden_out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

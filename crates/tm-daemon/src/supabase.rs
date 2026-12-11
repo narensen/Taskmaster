@@ -690,7 +690,7 @@ impl SupabaseBridge {
             let finish_client = client.clone();
             let cid = cmd.id;
             let _ = tokio::task::spawn_blocking(move || match outcome {
-                Ok(val) => finish_client.finish_command(&cid, true, Some(val), None),
+                Ok(val) => finish_client.finish_command(&cid, true, Some(redact_json_value(val)), None),
                 Err(err) => finish_client.finish_command(&cid, false, None, Some(redact_text(&err))),
             })
             .await;
@@ -1553,7 +1553,9 @@ async fn collect_snapshot(
             "namespace": "bots",
             "state_json": {
                 "bots": bots_data,
-                "cards": crate::bot_cards::BotCardsStore::global().list_recent(80),
+                "cards": redact_json_value(json!(crate::bot_cards::BotCardsStore::global().list_recent(80))),
+                "pages": redact_json_value(json!(crate::bot_cards::BotPagesStore::global().list_recent(40))),
+                "tasks": redact_json_value(json!(crate::bot_cards::BotTasksStore::global().list_recent(40))),
                 "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).into_iter().take(40).collect::<Vec<_>>(),
                 "connectors": crate::mcp_user::list(&project_path)
                     .iter()
@@ -1610,6 +1612,19 @@ async fn collect_snapshot(
     }
 }
 
+fn redact_json_value(val: Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(redact_text(&s)),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_json_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_json_value(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn collect_bot_message_rows(
     machine_id: &str,
     sessions: &[crate::computer_team::ComputerSession],
@@ -1628,7 +1643,7 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "user",
-                "text": s.task,
+                "text": redact_text(&s.task),
                 "card_json": Value::Null,
                 "via": "typed",
             }));
@@ -1640,7 +1655,7 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "milestone",
-                "text": m.text,
+                "text": redact_text(&m.text),
                 "card_json": json!({ "seq": m.seq, "ts": m.ts, "kind": m.kind }),
                 "via": "typed",
             }));
@@ -1652,7 +1667,7 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "user",
-                "text": a.question,
+                "text": redact_text(&a.question),
                 "card_json": Value::Null,
                 "via": "typed",
             }));
@@ -1662,7 +1677,7 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "aside",
-                "text": a.answer,
+                "text": redact_text(&a.answer),
                 "card_json": json!({ "ts": a.ts, "source": a.source }),
                 "via": "typed",
             }));
@@ -1674,7 +1689,7 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "steer",
-                "text": st.text,
+                "text": redact_text(&st.text),
                 "card_json": json!({ "ts": st.ts, "state": st.state }),
                 "via": "typed",
             }));
@@ -1686,8 +1701,8 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "handoff",
-                "text": ho.reason,
-                "card_json": json!(ho),
+                "text": redact_text(&ho.reason),
+                "card_json": redact_json_value(json!(ho)),
                 "via": "typed",
             }));
         }
@@ -1698,7 +1713,7 @@ fn collect_bot_message_rows(
                 "bot_id": bot_id,
                 "session_id": s.id,
                 "role": "assistant",
-                "text": s.final_reply,
+                "text": redact_text(&s.final_reply),
                 "card_json": Value::Null,
                 "via": "typed",
             }));
@@ -1944,8 +1959,10 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
         "watch.pause" => {
             let rid = payload["routine_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("routine_id is required")?.to_string();
             let enabled = payload.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-            let updated = crate::scheduler::toggle_routine(&rid, enabled).map_err(|e| format!("{e:#}"))?;
-            Ok(json!({ "ok": updated.is_some(), "routine": updated }))
+            let updated = crate::scheduler::toggle_routine(&rid, enabled)
+                .map_err(|e| format!("{e:#}"))?
+                .ok_or_else(|| format!("routine `{rid}` not found"))?;
+            Ok(json!({ "ok": true, "routine": updated }))
         }
         "computer.screen" => {
             let body: crate::api::ops::ScreenPreviewBody =

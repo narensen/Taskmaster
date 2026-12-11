@@ -38,8 +38,8 @@ pub fn preview_dimensions(sw: u32, sh: u32) -> (u32, u32) {
 /// `bytes` is in an unsupported container format.
 pub fn encode_preview_fallback(bytes: &[u8], since_hash: Option<&str>) -> Option<PreviewEncoded> {
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-        let (w, h) = jpeg_dimensions(bytes).unwrap_or((1280, 720));
-        if w <= PREVIEW_MAX_WIDTH {
+        let (w, h) = jpeg_dimensions(bytes)?;
+        if w > 0 && h > 0 && w <= PREVIEW_MAX_WIDTH {
             let hash = sha256_short(bytes);
             if since_hash.is_some_and(|s| s == hash) {
                 return Some(PreviewEncoded {
@@ -137,12 +137,10 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if seg_len < 2 || i + seg_len > bytes.len() {
             break;
         }
-        if matches!(marker, 0xC0..=0xC2) && seg_len >= 7 {
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && seg_len >= 7 {
             let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
             let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-            if w > 0 && h > 0 {
-                return Some((w, h));
-            }
+            return (w > 0 && h > 0).then_some((w, h));
         }
         i += seg_len;
     }
@@ -992,5 +990,17 @@ mod tests {
             child.stdin.take().unwrap().write_all(&jpg).unwrap();
             assert!(child.wait().unwrap().success(), "PIL failed to decode fallback JPEG");
         }
+    }
+
+    #[test]
+    fn fallback_rejects_zero_dimension_or_corrupt_jpeg() {
+        let zero_dim_jpeg = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11, 0x00, // SOF0 0x0
+            0xFF, 0xD9, // EOI
+        ];
+        assert!(jpeg_dimensions(&zero_dim_jpeg).is_none());
+        assert!(encode_preview_fallback(&zero_dim_jpeg, None).is_none());
+        assert!(encode_preview_fallback(&[0xFF, 0xD8, 0xFF, 0xD9], None).is_none());
     }
 }

@@ -882,7 +882,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/computer/macros/{name}/remove", post(ops::remove_computer_macro))
         .route("/api/computer/open-file", post(ops::open_computer_file))
         .route("/api/computer/voice/speak", post(ops::computer_voice_speak))
-        .route("/api/computer/voice/transcribe", post(ops::computer_voice_transcribe))
+        .route(
+            "/api/computer/voice/transcribe",
+            post(ops::computer_voice_transcribe).layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route("/api/issues/parse", post(ops::parse_issue))
         .route("/api/memories", get(ops::list_user_memories).post(ops::upsert_user_memory))
         .route("/api/memories/{id}/delete", post(ops::delete_user_memory))

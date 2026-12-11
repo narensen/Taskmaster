@@ -263,6 +263,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "sk-ant-",
     "sk-proj-",
     "sk-",
+    "sb_secret_",
     "xai-",
     "ghp_",
     "gho_",
@@ -290,7 +291,11 @@ fn has_builtin_secret_trigger(bytes: &[u8]) -> bool {
     while i + 3 <= len {
         match bytes[i] {
             b'B' | b'b' if i + 7 <= len && &bytes[i + 1..i + 7] == b"earer " => return true,
-            b's' if &bytes[i + 1..i + 3] == b"k-" => return true,
+            b's' if (i + 3 <= len && &bytes[i + 1..i + 3] == b"k-")
+                || (i + 10 <= len && &bytes[i + 1..i + 10] == b"b_secret_") =>
+            {
+                return true;
+            }
             b'x' if i + 4 <= len && &bytes[i + 1..i + 4] == b"ai-" => return true,
             b'g' if i + 4 <= len
                 && (matches!(&bytes[i + 1..i + 4], b"hp_" | b"ho_" | b"hu_" | b"hs_")

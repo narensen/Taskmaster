@@ -273,6 +273,9 @@ impl BotCardsStore {
                 return Ok(out);
             }
             if req.skipped || action == "discard" || action == "cancel" {
+                if card.status != "open" {
+                    bail!("draft card is already {}", card.status);
+                }
                 card.status = "cancelled".into();
                 card.answered_by = Some(via.clone());
                 card.answered_at = Some(unix_now());
@@ -296,7 +299,11 @@ impl BotCardsStore {
             bail!("card is already {}", card.status);
         }
 
-        card.status = if req.skipped || action == "skip" || action == "not_now" {
+        let declined_choice = req
+            .choice
+            .iter()
+            .any(|c| matches!(c.trim().to_ascii_lowercase().as_str(), "not now" | "skip" | "cancel" | "no"));
+        card.status = if req.skipped || action == "skip" || action == "not_now" || (card.kind == "offer" && declined_choice) {
             "cancelled".into()
         } else {
             "answered".into()
@@ -322,7 +329,7 @@ impl BotCardsStore {
         req: &DraftSendRequest,
         voice_send_enabled: bool,
     ) -> Result<Card> {
-        let via = normalize_via(Some(req.via.as_str()));
+        let via = req.via.trim().to_ascii_lowercase();
         let mut guard = self.cards.lock().unwrap();
         let card = guard
             .iter_mut()
@@ -338,6 +345,19 @@ impl BotCardsStore {
         let channel = card.payload["server"].as_str().unwrap_or("mcp").to_string();
         let preview = card.payload["preview"].as_str().unwrap_or(&card.prompt).to_string();
         let multi_or_money = card.payload["multi_recipient_or_money"].as_bool().unwrap_or(false);
+
+        if via != "tap" && via != "voice" {
+            card.audit_log.push(DraftAuditEntry {
+                at: unix_now(),
+                action: "send_blocked".into(),
+                via: if via.is_empty() { "unknown".into() } else { via },
+                channel,
+                text: preview,
+                transcript: None,
+            });
+            self.persist_locked(&guard);
+            bail!("Sending needs a tap on the card or verified voice");
+        }
 
         if via == "voice" {
             let transcript = req.transcript.as_deref().unwrap_or("").trim();
@@ -366,7 +386,20 @@ impl BotCardsStore {
                 bail!("Sending needs a tap on the card");
             }
         }
-        Ok(card.clone())
+        card.status = "sending".into();
+        let out = card.clone();
+        self.persist_locked(&guard);
+        Ok(out)
+    }
+
+    pub fn cancel_draft_sending(&self, bot_id: &str, card_id: &str) {
+        let mut guard = self.cards.lock().unwrap();
+        if let Some(card) = guard.iter_mut().find(|c| c.id == card_id && c.bot_id == bot_id)
+            && card.status == "sending"
+        {
+            card.status = "open".into();
+            self.persist_locked(&guard);
+        }
     }
 
     pub fn complete_draft_send(
@@ -382,6 +415,9 @@ impl BotCardsStore {
             .iter_mut()
             .find(|c| c.id == card_id && c.bot_id == bot_id)
             .context("draft card not found")?;
+        if card.status != "sending" && card.status != "open" {
+            bail!("draft card is no longer sendable (`{}`)", card.status);
+        }
         let now = unix_now();
         card.status = "answered".into();
         card.answered_by = Some(via.clone());
@@ -553,6 +589,12 @@ impl BotPagesStore {
             .find(|p| p.bot_id == bot_id && p.id == page_id)
             .cloned()
     }
+
+    pub fn list_recent(&self, limit: usize) -> Vec<BotPage> {
+        let guard = self.pages.lock().unwrap();
+        let n = guard.len();
+        guard[n.saturating_sub(limit)..].to_vec()
+    }
 }
 
 pub fn clamp_summary(raw: &str) -> String {
@@ -701,6 +743,13 @@ impl BotTasksStore {
         out
     }
 
+    pub fn list_recent(&self, limit: usize) -> Vec<BotTask> {
+        let mut out = self.tasks.lock().unwrap().clone();
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.truncate(limit);
+        out
+    }
+
     pub fn get_for_session(&self, session_id: &str) -> Option<BotTask> {
         self.tasks
             .lock()
@@ -842,13 +891,18 @@ impl ToolClassStore {
             return existing.clone();
         }
         if let Some(pc) = preset_class {
-            return ToolClassEntry {
+            let entry = ToolClassEntry {
                 server: server.trim().to_string(),
                 tool: tool.trim().to_string(),
                 class: pc.to_string(),
                 set_by: "preset".into(),
                 schema_hash: current_schema_hash.map(str::to_string),
             };
+            if current_schema_hash.is_some_and(|h| !h.is_empty()) {
+                guard.insert(k, entry.clone());
+                self.persist_locked(&guard);
+            }
+            return entry;
         }
         // Custom / uncatalogued tools always default to `unknown` (gated as outbound until approved read-only).
         ToolClassEntry {
@@ -885,20 +939,61 @@ pub fn should_gate_as_draft(entry: &ToolClassEntry) -> bool {
         return false;
     }
     if entry.set_by == "preset" && entry.class == "read" {
-        return !infer_outbound_by_name(&entry.tool);
+        return infer_outbound_by_name(&entry.tool);
     }
     true
 }
 
+fn split_tool_tokens(tool: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in tool.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !cur.is_empty() && cur.chars().last().is_some_and(|p| p.is_ascii_lowercase()) {
+            tokens.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 pub fn infer_outbound_by_name(tool: &str) -> bool {
-    let low = tool.to_ascii_lowercase();
-    let verbs = [
-        "post", "send", "reply", "dm", "publish", "tweet", "retweet", "forward",
-        "email", "mail", "comment", "create_issue", "update_issue", "merge",
-        "delete", "trash", "remove", "purchase", "buy", "pay", "transfer",
-        "deploy", "promote", "share", "invite", "follow", "like", "react",
+    let tokens = split_tool_tokens(tool);
+    if tokens.is_empty() {
+        return false;
+    }
+    let strong_verbs = [
+        "post", "send", "reply", "publish", "tweet", "retweet", "forward",
+        "merge", "delete", "trash", "remove", "purchase", "buy", "pay",
+        "transfer", "deploy", "promote", "share", "invite",
     ];
-    verbs.iter().any(|v| low.contains(v))
+    if tokens.iter().any(|t| strong_verbs.contains(&t.as_str())) {
+        return true;
+    }
+    if tokens.iter().any(|t| matches!(t.as_str(), "create" | "update"))
+        && tokens.iter().any(|t| t == "issue" || t == "issues")
+    {
+        return true;
+    }
+    // Nouns like `dm`, `dms`, `email`, `mail`, `comment`, `follow`, `like`, `react`
+    // are safe when the tool name explicitly begins with a read verb (`list_dms`, `get_email`).
+    let starts_with_read = matches!(
+        tokens.first().map(String::as_str),
+        Some("get" | "list" | "read" | "search" | "fetch" | "query" | "inspect" | "view" | "show" | "lookup" | "find")
+    );
+    if starts_with_read {
+        return false;
+    }
+    let contextual = ["dm", "dms", "email", "mail", "comment", "follow", "like", "react"];
+    tokens.iter().any(|t| contextual.contains(&t.as_str()))
 }
 
 pub fn looks_like_multi_recipient_or_money(tool: &str, args: &Value) -> bool {
@@ -1090,7 +1185,7 @@ mod tests {
             )
             .is_err());
 
-        // Explicit phrase within 15s + PTT + enabled succeeds
+        // Explicit phrase within 15s + PTT + enabled succeeds and atomically claims `sending`
         assert!(cards
             .authorize_draft_send(
                 "taskmaster-pa",
@@ -1106,13 +1201,71 @@ mod tests {
             )
             .is_ok());
 
-        // Expiry NEVER triggers send
-        assert_eq!(cards.expire_old_drafts(60), 1);
-        assert_eq!(cards.get("c1").unwrap().status, "expired");
+        // Concurrent double-send attempt fails while `sending`, and cannot be discarded after send
         assert!(cards
             .authorize_draft_send(
                 "taskmaster-pa",
                 "c1",
+                &DraftSendRequest { via: "tap".into(), ..Default::default() },
+                true,
+            )
+            .is_err());
+        assert!(cards
+            .complete_draft_send(
+                "taskmaster-pa",
+                "c1",
+                &DraftSendRequest { via: "tap".into(), ..Default::default() },
+                "sent ok",
+            )
+            .is_ok());
+        assert!(cards
+            .answer(
+                "taskmaster-pa",
+                "c1",
+                CardAnswerRequest { action: Some("discard".into()), ..Default::default() },
+            )
+            .is_err());
+
+        // Bogus/empty via cannot bypass send gate on fresh draft
+        let _ = cards.create(Card {
+            id: "c2".into(),
+            bot_id: "taskmaster-pa".into(),
+            session_id: Some("s1".into()),
+            kind: "draft".into(),
+            created_at: 100,
+            status: "open".into(),
+            prompt: "Pay $10".into(),
+            options: vec!["Send".into()],
+            multi: false,
+            allow_custom: false,
+            allow_skip: true,
+            payload: json!({
+                "server": "bank",
+                "tool": "send_money",
+                "preview": "Pay $10",
+                "multi_recipient_or_money": true,
+            }),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        assert!(cards
+            .authorize_draft_send(
+                "taskmaster-pa",
+                "c2",
+                &DraftSendRequest { via: "typed".into(), ..Default::default() },
+                true,
+            )
+            .is_err());
+
+        // Expiry NEVER triggers send
+        assert_eq!(cards.expire_old_drafts(60), 1);
+        assert_eq!(cards.get("c2").unwrap().status, "expired");
+        assert!(cards
+            .authorize_draft_send(
+                "taskmaster-pa",
+                "c2",
                 &DraftSendRequest {
                     via: "tap".into(),
                     ..Default::default()
@@ -1120,6 +1273,34 @@ mod tests {
                 false,
             )
             .is_err());
+
+        // Offer "Not now" choice marks cancelled (never answered)
+        let _ = cards.create(Card {
+            id: "off1".into(),
+            bot_id: "taskmaster-pa".into(),
+            session_id: None,
+            kind: "offer".into(),
+            created_at: 100,
+            status: "open".into(),
+            prompt: "Watch news?".into(),
+            options: vec!["Set it up".into(), "Not now".into()],
+            multi: false,
+            allow_custom: false,
+            allow_skip: true,
+            payload: json!({ "name": "News", "schedule": "morning" }),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+            audit_log: Vec::new(),
+        });
+        let declined = cards
+            .answer(
+                "taskmaster-pa",
+                "off1",
+                CardAnswerRequest { choice: vec!["Not now".into()], ..Default::default() },
+            )
+            .unwrap();
+        assert_eq!(declined.status, "cancelled");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1130,5 +1311,42 @@ mod tests {
         assert!(!triage_needs_background_job("Should I use a VPN for this?", false));
         assert!(triage_needs_background_job("Find 30 AI accounts worth following", false));
         assert!(triage_needs_background_job("Open Chrome and check my inbox", false));
+    }
+
+    #[test]
+    fn preset_read_gate_handles_outbound_verbs_and_token_boundaries() {
+        let dir = std::env::temp_dir().join(format!("tm-preset-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ToolClassStore::for_test(dir.join("classes.json"));
+
+        let timeline = store.resolve("x-reads", "timeline", Some("read"), Some("h1"));
+        assert!(!should_gate_as_draft(&timeline));
+
+        let dms_read = store.resolve("x-account", "list_dms", Some("read"), Some("h1"));
+        assert!(!should_gate_as_draft(&dms_read));
+
+        let admin_read = store.resolve("github", "get_admin_user", Some("read"), Some("h1"));
+        assert!(!should_gate_as_draft(&admin_read));
+
+        let readme_read = store.resolve("github", "readme", Some("read"), Some("h1"));
+        assert!(!should_gate_as_draft(&readme_read));
+
+        // Disguised outbound verb inside a preset-read entry must still gate.
+        let spoofed_send = store.resolve("x-reads", "send_dm", Some("read"), Some("h1"));
+        assert!(should_gate_as_draft(&spoofed_send));
+
+        // Schema rug-pull mutation on previously safe preset-read resets to unknown/gated.
+        let mutated = store.resolve("x-reads", "timeline", Some("read"), Some("h2"));
+        assert_eq!(mutated.class, "unknown");
+        assert!(should_gate_as_draft(&mutated));
+
+        assert!(!infer_outbound_by_name("admin"));
+        assert!(!infer_outbound_by_name("readme"));
+        assert!(!infer_outbound_by_name("list_emails"));
+        assert!(infer_outbound_by_name("send_dm"));
+        assert!(infer_outbound_by_name("postTweet"));
+        assert!(infer_outbound_by_name("create_issue"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

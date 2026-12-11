@@ -304,7 +304,10 @@ def main() -> int:
             continue
         try:
             req = json.loads(raw)
-            resp = dispatch(req)
+            if not isinstance(req, dict):
+                resp = {"ok": False, "error": "request must be a JSON object"}
+            else:
+                resp = dispatch(req)
         except Exception as exc:
             resp = {"ok": False, "error": str(exc)}
         sys.stdout.write(json.dumps(resp) + "\n")

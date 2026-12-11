@@ -2411,6 +2411,9 @@ pub(crate) async fn update_bot(
     UrlPath(id): UrlPath<String>,
     Json(mut body): Json<crate::bots::BotUpsert>,
 ) -> Reply {
+    if crate::bots::BotStore::global().get(&id).is_none() {
+        return Err(fail(StatusCode::NOT_FOUND, format!("bot `{id}` not found")));
+    }
     body.id = Some(id);
     let saved = crate::bots::BotStore::global()
         .upsert(body)
@@ -2627,11 +2630,26 @@ pub(crate) async fn answer_bot_card(
                 (!combined.is_empty()).then_some(combined.as_str()),
             );
         }
-    } else if answered.kind == "offer" && answered.status == "answered" {
+    } else if answered.kind == "offer"
+        && answered.status == "answered"
+        && !answered
+            .answer
+            .as_ref()
+            .and_then(|a| a["choice"].as_array())
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("not now"))))
+    {
         let p = &answered.payload;
         let kind = p["kind"].as_str().unwrap_or("cron").to_string();
         let name = p["name"].as_str().unwrap_or("Watch").to_string();
-        let schedule = p["schedule"].as_str().unwrap_or("*/30 * * * *").to_string();
+        let custom_schedule = answered
+            .answer
+            .as_ref()
+            .and_then(|a| a["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let schedule = custom_schedule
+            .unwrap_or_else(|| p["schedule"].as_str().unwrap_or("*/30 * * * *"))
+            .to_string();
         let prompt = p["prompt"].as_str().unwrap_or(&answered.prompt).to_string();
         let sources: Vec<crate::watch_engine::WatchSourceSpec> = p["sources"]
             .as_array()
@@ -2720,33 +2738,61 @@ pub(crate) async fn send_bot_draft_card(
     let settings = crate::computer_team::load_computer_settings();
     let card = crate::bot_cards::BotCardsStore::global()
         .authorize_draft_send(&bot_id, &card_id, &body, settings.voice_send_enabled)
-        .map_err(|err| fail(StatusCode::FORBIDDEN, format!("{err:#}")))?;
+        .map_err(|err| {
+            let msg = format!("{err:#}");
+            let code = if msg.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else if msg.contains("cannot be sent in status") || msg.contains("only `draft`") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            fail(code, msg)
+        })?;
 
-    let server_name = card.payload["server"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "draft card missing connector server"))?
-        .to_string();
-    let tool_name = card.payload["tool"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "draft card missing connector tool"))?
-        .to_string();
+    let server_name = match card.payload["server"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::BAD_REQUEST, "draft card missing connector server"));
+        }
+    };
+    let tool_name = match card.payload["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::BAD_REQUEST, "draft card missing connector tool"));
+        }
+    };
     let args = card.payload["arguments"].clone();
-    let srv = find_mcp_server(&app, &server_name)?;
+    let srv = match find_mcp_server(&app, &server_name) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(e);
+        }
+    };
     if !srv.enabled {
+        crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
         return Err(fail(StatusCode::BAD_REQUEST, format!("connector `{server_name}` is disabled")));
     }
 
-    let call_res = tokio::task::spawn_blocking(move || {
+    let call_res = match tokio::task::spawn_blocking(move || {
         let vault = crate::mesh::default_vault();
         crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args)
     })
     .await
-    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::BAD_GATEWAY, format!("{e:#}")));
+        }
+        Err(e) => {
+            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+        }
+    };
 
     let summary = call_res.to_string().chars().take(240).collect::<String>();
     let updated = crate::bot_cards::BotCardsStore::global()

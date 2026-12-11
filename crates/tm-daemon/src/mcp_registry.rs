@@ -495,7 +495,9 @@ pub fn preset_tool_classification(server: &str, tool: &str) -> Option<&'static s
     match srv.as_str() {
         "x-reads" => Some("read"),
         "x-account" => {
-            if matches!(t.as_str(), "timeline" | "mentions" | "list_dms" | "profile" | "search")
+            if crate::bot_cards::infer_outbound_by_name(&t) {
+                Some("outbound")
+            } else if matches!(t.as_str(), "timeline" | "mentions" | "list_dms" | "profile" | "search")
                 || t.starts_with("get_")
                 || t.starts_with("read_")
                 || t.starts_with("list_")
@@ -825,5 +827,15 @@ mod tests {
         assert_eq!(res.servers[1].transport, "stdio");
         assert_eq!(res.servers[1].command.as_deref(), Some("uvx"));
         assert_eq!(res.servers[1].env_keys, vec!["API_TOKEN"]);
+    }
+
+    #[test]
+    fn preset_tool_classification_respects_token_boundaries_for_admin_and_readme() {
+        assert_eq!(preset_tool_classification("github", "get_admin_user"), Some("read"));
+        assert_eq!(preset_tool_classification("github", "read_readme"), Some("read"));
+        assert_eq!(preset_tool_classification("gmail", "list_emails"), Some("read"));
+        assert_eq!(preset_tool_classification("gmail", "send_email"), Some("outbound"));
+        assert_eq!(preset_tool_classification("x-account", "list_dms"), Some("read"));
+        assert_eq!(preset_tool_classification("x-account", "send_dm"), Some("outbound"));
     }
 }

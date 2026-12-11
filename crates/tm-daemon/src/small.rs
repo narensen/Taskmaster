@@ -614,10 +614,10 @@ pub fn is_lite_edit(prompt: &str, existing_files: usize) -> bool {
         return false;
     }
     let text = trimmed.to_lowercase();
-    if HEAVY_HINTS.iter().any(|h| text.contains(h)) {
+    let core = strip_parentheticals(&text);
+    if HEAVY_HINTS.iter().any(|h| core.contains(h)) {
         return false;
     }
-    let core = strip_parentheticals(&text);
     if SUBSYSTEM_MULTI_CUES.iter().any(|h| core.contains(h)) {
         return false;
     }
@@ -642,10 +642,10 @@ pub fn is_fast_single_unit(prompt: &str, existing_files: usize) -> bool {
         return false;
     }
     let lower = trimmed.to_lowercase();
-    if GREENFIELD_HEAVY_HINTS.iter().any(|h| lower.contains(h)) {
+    let core_lower = strip_parentheticals(&lower);
+    if GREENFIELD_HEAVY_HINTS.iter().any(|h| core_lower.contains(h)) {
         return false;
     }
-    let core_lower = strip_parentheticals(&lower);
     if has_multi_unit_cues(&core_lower) {
         return false;
     }
@@ -668,15 +668,15 @@ pub fn classify_fast_path_heuristic(prompt: &str, existing_files: usize) -> Fast
         return FastPathDecision::MultiUnit;
     }
     let lower = trimmed.to_lowercase();
+    let core_lower = strip_parentheticals(&lower);
     let heavy = if existing_files > 0 {
-        HEAVY_HINTS.iter().any(|h| lower.contains(h))
+        HEAVY_HINTS.iter().any(|h| core_lower.contains(h))
     } else {
-        GREENFIELD_HEAVY_HINTS.iter().any(|h| lower.contains(h))
+        GREENFIELD_HEAVY_HINTS.iter().any(|h| core_lower.contains(h))
     };
     if heavy {
         return FastPathDecision::MultiUnit;
     }
-    let core_lower = strip_parentheticals(&lower);
     if SUBSYSTEM_MULTI_CUES.iter().any(|h| core_lower.contains(h)) {
         return FastPathDecision::MultiUnit;
     }
@@ -1054,5 +1054,8 @@ mod tests {
 
         let many_files = "Update crates/tm-daemon/src/a.rs crates/tm-daemon/src/b.rs crates/tm-daemon/src/c.rs crates/tm-daemon/src/d.rs.";
         assert_eq!(classify_fast_path_heuristic(many_files, 40), FastPathDecision::MultiUnit);
+
+        let parenthetical_heavy = "Fix copy in web/src/App.tsx (no need for a full rewrite or architecture migration).";
+        assert_eq!(classify_fast_path_heuristic(parenthetical_heavy, 40), FastPathDecision::SingleUnit);
     }
 }

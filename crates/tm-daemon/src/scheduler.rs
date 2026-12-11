@@ -1095,6 +1095,11 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
     if item.id.trim().is_empty() {
         item.id = format!("rt-{}", crate::secret::random_hex(4)?);
     }
+    if let Some(ref mut w) = item.watch
+        && w.routine_id != item.id
+    {
+        w.routine_id = item.id.clone();
+    }
     if let Some(existing) = list.iter_mut().find(|r| r.id == item.id) {
         if item.last_run_at.is_none() {
             item.last_run_at = existing.last_run_at.clone();
@@ -1333,16 +1338,17 @@ async fn execute_claimed_routine(
     records: Records,
     routine: ComputerRoutine,
 ) -> Result<Option<String>> {
-    execute_claimed_routine_with_payload(team, project, live, records, routine, None).await
+    execute_claimed_routine_with_options(team, project, live, records, routine, None, false).await
 }
 
-async fn execute_claimed_routine_with_payload(
+async fn execute_claimed_routine_with_options(
     team: Arc<ComputerTeamManager>,
     project: PathBuf,
     live: Arc<Live>,
     records: Records,
     routine: ComputerRoutine,
     webhook_payload: Option<String>,
+    manual_trigger: bool,
 ) -> Result<Option<String>> {
     match routine.mode.as_str() {
         "virtual" => {
@@ -1366,10 +1372,11 @@ async fn execute_claimed_routine_with_payload(
     if routine.kind == "feed"
         && let Some(mut watch) = routine.watch.clone()
     {
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        if watch.routine_id.trim().is_empty() {
+            watch.routine_id = routine.id.clone();
+        }
+        let now_clock = local_clock_now();
+        let now_unix = now_clock.unix_secs;
         let proj_c = project.clone();
         let started_at = now_unix;
         let rid_w = routine.id.clone();
@@ -1410,7 +1417,7 @@ async fn execute_claimed_routine_with_payload(
         if fetched.is_empty()
             && let Some(ref err) = first_err
         {
-            let mut next_watch = routine.watch.clone().unwrap();
+            let mut next_watch = watch;
             next_watch.backoff = crate::watch_engine::next_backoff_state(
                 &next_watch.backoff,
                 true,
@@ -1446,33 +1453,57 @@ async fn execute_claimed_routine_with_payload(
             return Ok(None);
         }
 
-        let (survivors, new_cnt, dropped) =
-            crate::watch_engine::WatchEngineStore::global().filter_new_items(&watch, &fetched, now_unix);
-        if let Some(mut next_watch) = routine.watch.clone() {
-            next_watch.backoff = crate::watch_engine::WatchBackoff::default();
-            update_routine_watch_state(&rid_w, next_watch);
+        let (scored_survivors, new_cnt, dropped) =
+            crate::watch_engine::WatchEngineStore::global().filter_and_score_new_items(&watch, &fetched, now_unix);
+        watch.backoff = crate::watch_engine::WatchBackoff::default();
+        update_routine_watch_state(&rid_w, watch.clone());
+
+        let digest_due = crate::watch_engine::is_digest_due(&watch.digest_times, now_clock.hour, now_clock.min);
+        let in_quiet = !manual_trigger
+            && crate::watch_engine::in_quiet_hours(watch.quiet_hours.as_deref(), now_clock.hour, now_clock.min);
+        let mut eval_spec = watch.clone();
+        if in_quiet {
+            // Suppress immediate alerts during quiet hours so qualifying items queue into pending_digest.
+            eval_spec.thresholds.alert = f64::INFINITY;
         }
-        if survivors.is_empty() {
-            let _ = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
-                &watch,
-                &bot_id_w,
-                "feed",
-                started_at,
-                used_sources,
-                calls,
-                fetched.len(),
-                new_cnt,
-                dropped,
-                &[],
-                Default::default(),
-                None,
-                None,
-            );
+        let _run = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
+            &eval_spec,
+            &bot_id_w,
+            "feed",
+            started_at,
+            used_sources,
+            calls,
+            fetched.len(),
+            new_cnt,
+            dropped,
+            &scored_survivors,
+            Default::default(),
+            None,
+            None,
+        );
+
+        let alert_items: Vec<&crate::watch_engine::NormalizedFeedItem> = scored_survivors
+            .iter()
+            .filter_map(|(item, score)| {
+                if manual_trigger || (!in_quiet && *score >= watch.thresholds.alert) {
+                    Some(item)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let digest_items = if !in_quiet && (digest_due || manual_trigger) {
+            crate::watch_engine::WatchEngineStore::global().take_pending_digest(&watch.routine_id)
+        } else {
+            Vec::new()
+        };
+
+        if alert_items.is_empty() && digest_items.is_empty() {
             record_routine_status(&rid_w, None, "silent");
             return Ok(None);
         }
 
-        let lines: Vec<String> = survivors
+        let mut lines: Vec<String> = alert_items
             .iter()
             .take(20)
             .enumerate()
@@ -1487,12 +1518,21 @@ async fn execute_claimed_routine_with_payload(
                 )
             })
             .collect();
+        for (idx, d) in digest_items.iter().take(20).enumerate() {
+            lines.push(format!(
+                "D{}. {} ({})",
+                idx + 1,
+                d.title.as_deref().unwrap_or("Digest item"),
+                d.url.as_deref().unwrap_or("")
+            ));
+        }
         feed_watch_prompt_extra = format!(
-            "\n- Watch pre-filter scanned {} items ({} new, {} dropped). Top {} survivors:\n{}\n- Relay ONLY high-signal items: create a Page via `page_publish` for multi-item digests or a Draft via outbound tools (NEVER auto-post).",
+            "\n- Watch pre-filter scanned {} items ({} new, {} dropped; {} alerts, {} digest). Top items:\n{}\n- Relay ONLY high-signal items: create a Page via `page_publish` for multi-item digests or a Draft via outbound tools (NEVER auto-post).",
             fetched.len(),
             new_cnt,
             dropped,
-            survivors.len(),
+            alert_items.len(),
+            digest_items.len(),
             lines.join("\n")
         );
     }
@@ -1712,13 +1752,14 @@ async fn trigger_routine_inner(
         write_json_atomic(&path, &list)?;
         cloned
     };
-    let sid = execute_claimed_routine_with_payload(
+    let sid = execute_claimed_routine_with_options(
         Arc::clone(team),
         project.to_path_buf(),
         Arc::clone(live),
         records.clone(),
         routine.clone(),
         webhook_payload,
+        by_id.is_some(),
     )
     .await?;
     let fresh = get_routine(&routine.id).unwrap_or(routine);
@@ -2576,6 +2617,36 @@ mod tests {
         assert_eq!(due[0].id, watch.id);
         // Second poll with unchanged mtime does not refire.
         assert!(claim_due_routines_at(&rpath, &now, &active, false).is_empty());
+
+        let feed = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Feed Watch".into(),
+                kind: "feed".into(),
+                schedule: "*/15 * * * *".into(),
+                prompt: "Check feed".into(),
+                watch: Some(crate::watch_engine::WatchSpec {
+                    routine_id: String::new(),
+                    sources: vec![],
+                    include: vec![],
+                    exclude: vec![],
+                    authors_allow: vec![],
+                    authors_block: vec![],
+                    max_age_hours: 24,
+                    caps: Default::default(),
+                    thresholds: Default::default(),
+                    digest_times: vec![],
+                    quiet_hours: None,
+                    output: "draft".into(),
+                    retention_days: 14,
+                    backoff: Default::default(),
+                }),
+                ..Default::default()
+            },
+            &now,
+        )
+        .unwrap();
+        assert_eq!(feed.watch.as_ref().unwrap().routine_id, feed.id);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

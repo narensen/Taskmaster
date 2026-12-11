@@ -14,6 +14,7 @@
 //!   5 consecutive failures with a single inbox notice, and runs one catch-up pass after downtime.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -377,6 +378,17 @@ impl WatchEngineStore {
         fetched: &[NormalizedFeedItem],
         now_unix: u64,
     ) -> (Vec<NormalizedFeedItem>, usize, usize) {
+        let (scored, new_count, dropped) = self.filter_and_score_new_items(spec, fetched, now_unix);
+        (scored.into_iter().map(|(it, _)| it).collect(), new_count, dropped)
+    }
+
+    /// Filter, cluster, rank, and return `(item, score)` pairs capped to `caps.model_items`.
+    pub fn filter_and_score_new_items(
+        &self,
+        spec: &WatchSpec,
+        fetched: &[NormalizedFeedItem],
+        now_unix: u64,
+    ) -> (Vec<(NormalizedFeedItem, f64)>, usize, usize) {
         let mut disk = self.load_disk(&spec.routine_id);
         let retention_secs = spec.retention_days.max(1) * 86_400;
         disk.seen
@@ -403,7 +415,7 @@ impl WatchEngineStore {
             }
             new_count += 1;
             let sk = item.story_key();
-            if seen_stories.contains(&sk) || !batch_stories.insert(sk) {
+            if seen_stories.contains(&sk) || batch_stories.contains(&sk) {
                 dropped += 1;
                 continue;
             }
@@ -430,6 +442,9 @@ impl WatchEngineStore {
                 continue;
             }
 
+            // Record story key only after passing all cheap filters so rejected duplicates never shadow later valid items.
+            batch_stories.insert(sk);
+
             let age_hours = if item.published_at > 0 {
                 (now_unix.saturating_sub(item.published_at) as f64) / 3600.0
             } else {
@@ -453,7 +468,7 @@ impl WatchEngineStore {
             scored.truncate(cap);
         }
         self.save_disk(&spec.routine_id, &disk);
-        let survivors = scored.into_iter().map(|(_, i)| i).collect();
+        let survivors = scored.into_iter().map(|(s, i)| (i, s)).collect();
         (survivors, new_count, dropped)
     }
 
@@ -589,13 +604,47 @@ impl WatchEngineStore {
     }
 }
 
+/// Parse `"HH:MM-HH:MM"` quiet hours (including midnight wrap such as `"22:00-07:00"`).
+pub fn in_quiet_hours(quiet_hours: Option<&str>, hour: u32, min: u32) -> bool {
+    let Some(raw) = quiet_hours.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some((start_s, end_s)) = raw.split_once('-') else {
+        return false;
+    };
+    let Some(start) = parse_hhmm(start_s) else { return false };
+    let Some(end) = parse_hhmm(end_s) else { return false };
+    let cur = hour * 60 + min;
+    if start <= end {
+        cur >= start && cur < end
+    } else {
+        cur >= start || cur < end
+    }
+}
+
+/// True when the current local `(hour, min)` matches a configured `"HH:MM"` digest slot.
+pub fn is_digest_due(digest_times: &[String], hour: u32, min: u32) -> bool {
+    let cur = hour * 60 + min;
+    digest_times
+        .iter()
+        .filter_map(|t| parse_hhmm(t))
+        .any(|slot| slot == cur)
+}
+
+fn parse_hhmm(raw: &str) -> Option<u32> {
+    let (h_s, m_s) = raw.trim().split_once(':')?;
+    let h: u32 = h_s.trim().parse().ok()?;
+    let m: u32 = m_s.trim().parse().ok()?;
+    if h < 24 && m < 60 { Some(h * 60 + m) } else { None }
+}
+
 /// Exponential backoff helper: 5m -> 10m -> 20m -> 40m -> capped at 4h. Auto-pauses at `failures >= 5`.
 pub fn next_backoff_state(prev: &WatchBackoff, failed: bool, reason: Option<&str>, now_unix: u64) -> WatchBackoff {
     if !failed {
         return WatchBackoff::default();
     }
     let failures = prev.failures.saturating_add(1);
-    let mins = 5u64.saturating_mul(1u64 << failures.saturating_sub(1).min(5)).min(240);
+    let mins = 5u64.saturating_mul(1u64 << failures.saturating_sub(1).min(6)).min(240);
     let paused_reason = if failures >= 5 {
         Some(reason.unwrap_or("Repeated source failures; review watch config").to_string())
     } else {
@@ -608,59 +657,205 @@ pub fn next_backoff_state(prev: &WatchBackoff, failed: bool, reason: Option<&str
     }
 }
 
-/// Poll an RSS/Atom or JSON feed URL respecting egress checks and HTTP `304 Not Modified`.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            let bench = oct[0] == 198 && (oct[1] & 0xfe) == 18;
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || cgnat
+                || bench
+                || oct[0] == 0)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            let ula = (seg0 & 0xfe00) == 0xfc00;
+            let link_local = (seg0 & 0xffc0) == 0xfe80;
+            !(v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || ula || link_local)
+        }
+    }
+}
+
+fn extract_url_host_port(url: &str) -> anyhow::Result<(String, u16)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| anyhow::anyhow!("invalid feed URL `{trimmed}`"))?;
+    let default_port = match scheme.to_ascii_lowercase().as_str() {
+        "http" => 80,
+        "https" => 443,
+        other => anyhow::bail!("disallowed feed URL scheme `{other}`"),
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        anyhow::bail!("feed URL missing host");
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some(end) = after_bracket.find(']') else {
+            anyhow::bail!("malformed IPv6 host in URL `{trimmed}`");
+        };
+        let host = &after_bracket[..end];
+        let tail = &after_bracket[end + 1..];
+        let port = if let Some(p_str) = tail.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| anyhow::anyhow!("invalid port in URL `{trimmed}`"))?
+        } else if tail.is_empty() {
+            default_port
+        } else {
+            anyhow::bail!("malformed authority in URL `{trimmed}`");
+        };
+        if host.is_empty() {
+            anyhow::bail!("feed URL missing IPv6 host");
+        }
+        return Ok((host.to_string(), port));
+    }
+    let (host, port) = if let Some((h, p_str)) = authority.rsplit_once(':') {
+        let port = p_str.parse::<u16>().map_err(|_| anyhow::anyhow!("invalid port in URL `{trimmed}`"))?;
+        (h, port)
+    } else {
+        (authority, default_port)
+    };
+    if host.is_empty() {
+        anyhow::bail!("feed URL missing host");
+    }
+    Ok((host.to_string(), port))
+}
+
+/// Validate a watch feed URL against egress rules and SSRF (loopback, private, link-local, metadata IPs).
+pub fn validate_feed_url(project: &Path, raw_url: &str) -> Result<(String, String)> {
+    let url = raw_url.trim().to_string();
+    let (host, port) = extract_url_host_port(&url)?;
+    crate::egress::check_host_allowed(project, &host).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let low = host.to_ascii_lowercase();
+    if low == "localhost"
+        || low.ends_with(".localhost")
+        || low.ends_with(".local")
+        || low.ends_with(".internal")
+        || low == "metadata.google.internal"
+    {
+        anyhow::bail!("feed URL host `{host}` blocked by SSRF policy");
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            anyhow::bail!("feed URL IP `{ip}` blocked by SSRF policy");
+        }
+        return Ok((url, host));
+    }
+    if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+        for sa in addrs {
+            if !is_public_ip(sa.ip()) {
+                anyhow::bail!("feed host `{host}` resolved to non-public IP `{}`", sa.ip());
+            }
+        }
+    }
+    Ok((url, host))
+}
+
+fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Some(loc.to_string());
+    }
+    let scheme_idx = base_url.find("://")?;
+    let after_scheme = &base_url[scheme_idx + 3..];
+    let path_idx = after_scheme.find('/');
+    let origin = match path_idx {
+        Some(p) => &base_url[..scheme_idx + 3 + p],
+        None => base_url,
+    };
+    if loc.starts_with("//") {
+        let scheme = &base_url[..scheme_idx];
+        return Some(format!("{scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Some(format!("{origin}{loc}"));
+    }
+    let dir_end = base_url.rfind('/').unwrap_or(origin.len());
+    Some(format!("{}/{loc}", &base_url[..dir_end]))
+}
+
+/// Poll an RSS/Atom or JSON feed URL respecting egress checks, SSRF protections, and HTTP `304 Not Modified`.
 pub fn poll_url_feed(
     project: &Path,
     src: &mut WatchSourceSpec,
 ) -> Result<(Vec<NormalizedFeedItem>, bool)> {
-    let url = src
+    let initial_url = src
         .url
         .as_deref()
         .map(str::trim)
         .filter(|u| !u.is_empty())
         .ok_or_else(|| anyhow::anyhow!("watch source missing `url`"))?
         .to_string();
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(&url)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
-    crate::egress::check_host_allowed(project, host).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (mut current_url, _) = validate_feed_url(project, &initial_url)?;
 
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout(Duration::from_secs(12)).build());
-    let mut req = agent.get(&url).set("user-agent", "taskmaster-watch/1.0");
-    if let Some(ref et) = src.etag {
-        req = req.set("if-none-match", et);
-    }
-    if let Some(ref lm) = src.last_modified {
-        req = req.set("if-modified-since", lm);
-    }
-    match req.call() {
-        Ok(resp) => {
-            if resp.status() == 304 {
-                return Ok((Vec::new(), true));
-            }
-            if let Some(et) = resp.header("etag") {
-                src.etag = Some(et.to_string());
-            }
-            if let Some(lm) = resp.header("last-modified") {
-                src.last_modified = Some(lm.to_string());
-            }
-            let body = resp.into_string().unwrap_or_default();
-            Ok((parse_feed_body(&url, &body), false))
+    let agent = AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(12))
+            .redirects(0)
+            .build()
+    });
+    for _hop in 0..=5 {
+        let mut req = agent.get(&current_url).set("user-agent", "taskmaster-watch/1.0");
+        if let Some(ref et) = src.etag {
+            req = req.set("if-none-match", et);
         }
-        Err(ureq::Error::Status(304, _)) => Ok((Vec::new(), true)),
-        Err(err) => Err(anyhow::anyhow!("feed fetch failed: {err}")),
+        if let Some(ref lm) = src.last_modified {
+            req = req.set("if-modified-since", lm);
+        }
+        match req.call() {
+            Ok(resp) => {
+                if matches!(resp.status(), 301 | 302 | 303 | 307 | 308)
+                    && let Some(loc) = resp.header("location")
+                    && let Some(next_url) = resolve_redirect_url(&current_url, loc)
+                {
+                    let (validated, _) = validate_feed_url(project, &next_url)?;
+                    current_url = validated;
+                    continue;
+                }
+                if resp.status() == 304 {
+                    return Ok((Vec::new(), true));
+                }
+                if let Some(et) = resp.header("etag") {
+                    src.etag = Some(et.to_string());
+                }
+                if let Some(lm) = resp.header("last-modified") {
+                    src.last_modified = Some(lm.to_string());
+                }
+                let body = resp.into_string().unwrap_or_default();
+                return Ok((parse_feed_body(&initial_url, &body), false));
+            }
+            Err(ureq::Error::Status(304, _)) => return Ok((Vec::new(), true)),
+            Err(ureq::Error::Status(code, resp))
+                if matches!(code, 301 | 302 | 303 | 307 | 308) =>
+            {
+                let Some(loc) = resp.header("location") else {
+                    anyhow::bail!("feed redirect {code} missing Location header");
+                };
+                let next_url = resolve_redirect_url(&current_url, loc)
+                    .ok_or_else(|| anyhow::anyhow!("invalid redirect location `{loc}`"))?;
+                let (validated, _) = validate_feed_url(project, &next_url)?;
+                current_url = validated;
+            }
+            Err(err) => return Err(anyhow::anyhow!("feed fetch failed: {err}")),
+        }
     }
+    anyhow::bail!("feed exceeded maximum redirect hops")
 }
 
 /// Parse lightweight RSS `<item>`, Atom `<entry>`, or JSON Feed `{ "items": [...] }`.
@@ -677,10 +872,31 @@ pub fn parse_feed_body(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> 
                 let text = it["content_text"]
                     .as_str()
                     .or_else(|| it["summary"].as_str())
+                    .or_else(|| it["content_html"].as_str())
                     .unwrap_or(&title)
                     .to_string();
                 let url = it["url"].as_str().unwrap_or_default().to_string();
-                let id = it["id"].as_str().unwrap_or(&url).to_string();
+                let id = it["id"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| it["id"].as_i64().map(|n| n.to_string()))
+                    .or_else(|| it["id"].as_u64().map(|n| n.to_string()))
+                    .unwrap_or_else(|| url.clone());
+                let author = it["author"]["name"]
+                    .as_str()
+                    .or_else(|| {
+                        it["authors"]
+                            .as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|a| a["name"].as_str())
+                    })
+                    .unwrap_or_default()
+                    .to_string();
+                let published_at = it["date_published"]
+                    .as_str()
+                    .or_else(|| it["date_modified"].as_str())
+                    .and_then(parse_feed_timestamp)
+                    .unwrap_or(0);
                 if title.is_empty() && text.is_empty() {
                     return None;
                 }
@@ -688,10 +904,10 @@ pub fn parse_feed_body(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> 
                     source: source_url.to_string(),
                     item_id: id,
                     url,
-                    author: it["author"]["name"].as_str().unwrap_or_default().to_string(),
+                    author,
                     title,
                     text,
-                    published_at: 0,
+                    published_at,
                     engagement: 0.0,
                     author_followers: 0.0,
                     source_weight: 1.0,
@@ -702,10 +918,10 @@ pub fn parse_feed_body(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> 
     }
 
     let mut items = Vec::new();
-    for tag in ["<item", "<entry"] {
-        let end_tag = if tag == "<item" { "</item>" } else { "</entry>" };
+    for tag_name in ["item", "entry"] {
+        let end_tag = if tag_name == "item" { "</item>" } else { "</entry>" };
         let mut cursor = body;
-        while let Some(start) = cursor.find(tag) {
+        while let Some(start) = find_xml_open_tag(cursor, tag_name) {
             let rest = &cursor[start..];
             let Some(end) = rest.find(end_tag) else { break };
             let block = &rest[..end + end_tag.len()];
@@ -721,8 +937,14 @@ pub fn parse_feed_body(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> 
                 .or_else(|| extract_xml_tag(block, "content"))
                 .unwrap_or_default();
             let author = extract_xml_tag(block, "author")
+                .and_then(|a| extract_xml_tag(&a, "name").or(Some(a)))
                 .or_else(|| extract_xml_tag(block, "name"))
                 .unwrap_or_default();
+            let published_at = extract_xml_tag(block, "pubDate")
+                .or_else(|| extract_xml_tag(block, "published"))
+                .or_else(|| extract_xml_tag(block, "updated"))
+                .and_then(|s| parse_feed_timestamp(&s))
+                .unwrap_or(0);
             if !title.is_empty() || !desc.is_empty() {
                 items.push(NormalizedFeedItem {
                     source: source_url.to_string(),
@@ -731,7 +953,7 @@ pub fn parse_feed_body(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> 
                     author,
                     title,
                     text: desc,
-                    published_at: 0,
+                    published_at,
                     engagement: 0.0,
                     author_followers: 0.0,
                     source_weight: 1.0,
@@ -747,33 +969,85 @@ pub fn parse_feed_body(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> 
     items
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+fn find_xml_open_tag(xml: &str, tag: &str) -> Option<usize> {
     let open = format!("<{tag}");
-    let start = xml.find(&open)?;
-    let after_open = &xml[start + open.len()..];
+    let mut offset = 0usize;
+    while let Some(pos) = xml[offset..].find(&open) {
+        let abs = offset + pos;
+        let next = xml.as_bytes().get(abs + open.len()).copied();
+        if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            return Some(abs);
+        }
+        offset = abs + open.len();
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn parse_feed_timestamp(raw: &str) -> Option<u64> {
+    // Support basic ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` / `+00:00`) without adding heavy deps.
+    let s = raw.trim();
+    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(10) == Some(&b'T') {
+        let y: i64 = s[0..4].parse().ok()?;
+        let mo: i64 = s[5..7].parse().ok()?;
+        let d: i64 = s[8..10].parse().ok()?;
+        let h: i64 = s[11..13].parse().ok()?;
+        let mi: i64 = s[14..16].parse().ok()?;
+        let se: i64 = s[17..19].parse().ok()?;
+        if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+            return None;
+        }
+        // Civil days from 1970-01-01 (Howard Hinnant algorithm).
+        let y_adj = y - i64::from(mo <= 2);
+        let era = y_adj.div_euclid(400);
+        let yoe = y_adj.rem_euclid(400);
+        let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let secs = days * 86_400 + h * 3600 + mi * 60 + se;
+        return u64::try_from(secs).ok();
+    }
+    None
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let start = find_xml_open_tag(xml, tag)?;
+    let after_open = &xml[start + 1 + tag.len()..];
     let gt = after_open.find('>')?;
     let body = &after_open[gt + 1..];
     let close = format!("</{tag}>");
     let end = body.find(&close)?;
     let raw = body[..end].trim();
-    let stripped = raw
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-        .unwrap_or(raw);
-    Some(stripped.trim().to_string())
+    if let Some(cdata) = raw.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+        return Some(cdata.trim().to_string());
+    }
+    Some(decode_xml_entities(raw).trim().to_string())
 }
 
 fn extract_xml_attr(xml: &str, tag: &str, attr: &str) -> Option<String> {
-    let open = format!("<{tag}");
-    let start = xml.find(&open)?;
+    let start = find_xml_open_tag(xml, tag)?;
     let slice = &xml[start..];
     let end = slice.find('>')?;
     let tag_slice = &slice[..end];
-    let needle = format!("{attr}=\"");
-    let a = tag_slice.find(&needle)? + needle.len();
-    let rest = &tag_slice[a..];
-    let q = rest.find('"')?;
-    Some(rest[..q].to_string())
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag_slice.find(&needle) {
+            let rest = &tag_slice[pos + needle.len()..];
+            if let Some(q) = rest.find(quote) {
+                return Some(decode_xml_entities(&rest[..q]));
+            }
+        }
+    }
+    None
 }
 
 /// Format plain-text summary line for watch run history (also read aloud by voice).
@@ -897,13 +1171,122 @@ mod tests {
         let (again, _, _) = store.filter_new_items(&spec, &survivors, now + 60);
         assert!(again.is_empty());
 
-        // Exponential backoff auto-pauses at 5 failures
+        // Exponential backoff reaches 240m cap and auto-pauses at 5 failures
         let mut bk = WatchBackoff::default();
         for _ in 0..5 {
             bk = next_backoff_state(&bk, true, Some("auth expired"), now);
         }
         assert_eq!(bk.failures, 5);
         assert!(bk.paused_reason.is_some());
+        let bk6 = next_backoff_state(&bk, true, Some("auth expired"), now);
+        let bk7 = next_backoff_state(&bk6, true, Some("auth expired"), now);
+        assert_eq!(bk6.next_retry_at, Some(now + 160 * 60));
+        assert_eq!(bk7.next_retry_at, Some(now + 240 * 60));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_order_allows_later_item_with_same_story_when_earlier_filtered_out() {
+        let dir = std::env::temp_dir().join(format!("tm-watch-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WatchEngineStore::for_test(dir.clone());
+        let spec = mk_spec("rt-order-1");
+        let now = 1_700_000_000u64;
+
+        let batch = vec![
+            NormalizedFeedItem {
+                source: "https://news.example/rss".into(),
+                item_id: "blocked-first".into(),
+                url: "https://news.example/1".into(),
+                author: "blocked-bot".into(),
+                title: "Major kernel release".into(),
+                text: "Major announcement".into(),
+                published_at: now - 30,
+                ..empty_item()
+            },
+            NormalizedFeedItem {
+                source: "https://news.example/rss".into(),
+                item_id: "allowed-second".into(),
+                url: "https://news.example/2".into(),
+                author: "trusted-dev".into(),
+                title: "Major kernel release".into(),
+                text: "Clean engineering notes".into(),
+                published_at: now - 20,
+                ..empty_item()
+            },
+        ];
+        let (survivors, _, _) = store.filter_new_items(&spec, &batch, now);
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].item_id, "allowed-second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn empty_item() -> NormalizedFeedItem {
+        NormalizedFeedItem {
+            source: String::new(),
+            item_id: String::new(),
+            url: String::new(),
+            author: String::new(),
+            title: String::new(),
+            text: String::new(),
+            published_at: 0,
+            engagement: 0.0,
+            author_followers: 0.0,
+            source_weight: 1.0,
+            media: vec![],
+        }
+    }
+
+    #[test]
+    fn ssrf_and_feed_parsers_handle_ipv6_numeric_ids_entities_and_quiet_hours() {
+        let dir = std::env::temp_dir().join(format!("tm-watch-ssrf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(validate_feed_url(&dir, "http://127.0.0.1/rss").is_err());
+        assert!(validate_feed_url(&dir, "http://[::1]:8080/feed").is_err());
+        assert!(validate_feed_url(&dir, "http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_feed_url(&dir, "http://localhost:3000/rss").is_err());
+
+        let json_feed = r#"{
+            "items": [{
+                "id": 4201,
+                "url": "https://blog.example/post",
+                "title": "JSON Feed 1.1",
+                "authors": [{ "name": "Ada" }],
+                "date_published": "2026-12-01T10:00:00Z"
+            }]
+        }"#;
+        let parsed_json = parse_feed_body("https://blog.example/feed.json", json_feed);
+        assert_eq!(parsed_json.len(), 1);
+        assert_eq!(parsed_json[0].item_id, "4201");
+        assert_eq!(parsed_json[0].author, "Ada");
+        assert!(parsed_json[0].published_at > 1_700_000_000);
+
+        let atom_feed = r#"<feed>
+            <entry>
+                <titlebar>ignore</titlebar>
+                <title>Rust &amp; Friends &lt;2026&gt;</title>
+                <linkback href="https://wrong.example"/>
+                <link href='https://blog.example/atom-1'/>
+                <id>atom-1</id>
+                <summary>Check &quot;this&quot; out&#39;s fine</summary>
+                <updated>2026-12-02T09:00:00Z</updated>
+            </entry>
+        </feed>"#;
+        let parsed_atom = parse_feed_body("https://blog.example/atom.xml", atom_feed);
+        assert_eq!(parsed_atom.len(), 1);
+        assert_eq!(parsed_atom[0].title, "Rust & Friends <2026>");
+        assert_eq!(parsed_atom[0].url, "https://blog.example/atom-1");
+        assert!(parsed_atom[0].text.contains("\"this\""));
+        assert!(parsed_atom[0].published_at > 1_700_000_000);
+
+        assert!(in_quiet_hours(Some("22:00-07:00"), 23, 30));
+        assert!(in_quiet_hours(Some("22:00-07:00"), 6, 59));
+        assert!(!in_quiet_hours(Some("22:00-07:00"), 9, 0));
+        assert!(is_digest_due(&["09:00".into(), "18:00".into()], 9, 0));
+        assert!(!is_digest_due(&["09:00".into()], 9, 5));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

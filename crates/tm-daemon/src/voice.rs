@@ -172,7 +172,8 @@ pub fn is_resident_running() -> bool {
 /// Send one synchronous JSON command to the dedicated STT or TTS Python speech worker (`stdin` -> `stdout`).
 /// Separating STT and TTS workers prevents TTS prefetch from blocking urgent STT barge-in turns.
 pub fn speech_worker_call(req: &Value) -> anyhow::Result<Value> {
-    let is_tts = matches!(req["cmd"].as_str(), Some("speak"));
+    let is_tts = matches!(req["cmd"].as_str(), Some("speak"))
+        || (matches!(req["cmd"].as_str(), Some("warmup")) && req["role"].as_str() == Some("tts"));
     let line_payload = serde_json::to_string(req)?;
     let mut guard = worker_slot(is_tts).lock().unwrap();
     for attempt in 0..2 {
@@ -182,8 +183,9 @@ pub fn speech_worker_call(req: &Value) -> anyhow::Result<Value> {
         let proc_ref = guard.as_mut().unwrap();
         if writeln!(proc_ref.stdin, "{line_payload}").is_ok() && proc_ref.stdin.flush().is_ok() {
             let mut reply_line = String::new();
-            if proc_ref.stdout.read_line(&mut reply_line).is_ok() && !reply_line.trim().is_empty() {
-                let parsed: Value = serde_json::from_str(reply_line.trim())?;
+            if proc_ref.stdout.read_line(&mut reply_line).is_ok() && !reply_line.trim().is_empty()
+                && let Ok(parsed) = serde_json::from_str::<Value>(reply_line.trim())
+            {
                 return Ok(parsed);
             }
         }
@@ -414,7 +416,10 @@ pub fn transcribe_local_with_opts(
         return None;
     }
 
-    let engine = cli_engine.or_else(find_engine)?;
+    let Some(engine) = cli_engine.or_else(find_engine) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    };
     let model_path = list_models(&models_dir()).into_iter().next();
     let self_models = matches!(engine.as_str(), "faster-whisper" | "whisper");
     if model_path.is_none() && !self_models {

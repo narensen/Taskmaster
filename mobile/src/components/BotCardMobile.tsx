@@ -118,7 +118,7 @@ export function BotCardMobile({
           />
         )}
         {multiOrMoney && isOpen ? (
-          <Text style={{ color: theme.statusFailed, fontSize: 11 }}>
+          <Text style={{ color: theme.ink, fontSize: 11 }}>
             Tap Send required (multiple recipients or payment).
           </Text>
         ) : null}

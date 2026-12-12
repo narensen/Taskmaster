@@ -79,7 +79,7 @@ export function FilesScreen({
           </View>
         ) : error ? (
           <View style={styles.center}>
-            <Text style={{ color: theme.statusFailed, fontSize: 13 }}>{error}</Text>
+            <Text style={{ color: theme.ink, fontSize: 13 }}>{error}</Text>
           </View>
         ) : (
           <ScrollView style={styles.codeScroll} contentContainerStyle={styles.codeInner}>

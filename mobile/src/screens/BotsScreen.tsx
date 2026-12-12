@@ -515,7 +515,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         </View>
       ) : null}
 
-      {error ? <Text style={[styles.errorLine, { color: theme.statusFailed }]}>{error}</Text> : null}
+      {error ? <Text style={[styles.errorLine, { color: theme.ink }]}>{error}</Text> : null}
 
       {cards.length > 0 ? (
         <View style={{ paddingHorizontal: 12, gap: 6, marginBottom: 6 }}>

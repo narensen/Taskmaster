@@ -30,7 +30,7 @@
       [
         "expo-notifications",
         {
-          "color": "#111114"
+          "color": "#111111"
         }
       ]
     ]

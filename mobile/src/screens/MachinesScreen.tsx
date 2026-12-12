@@ -91,9 +91,9 @@ export function MachinesScreen({
         const active = m.id === activeMachineId;
         const dotColor = m.online
           ? m.tier === "direct"
-            ? theme.statusDone
-            : theme.statusBlocked
-          : theme.statusFailed;
+            ? theme.ink
+            : theme.ink
+          : theme.ink;
         return (
           <Pressable
             key={m.id}
@@ -125,7 +125,7 @@ export function MachinesScreen({
               </Text>
               {machines.length > 1 ? (
                 <Pressable onPress={() => onRemoveMachine(m.id)}>
-                  <Text style={{ color: theme.statusFailed, fontSize: 12 }}>Remove</Text>
+                  <Text style={{ color: theme.ink, fontSize: 12 }}>Remove</Text>
                 </Pressable>
               ) : null}
             </View>
@@ -164,7 +164,7 @@ export function MachinesScreen({
                   </Text>
                 </View>
                 {p.active_runs && p.active_runs > 0 ? (
-                  <Text style={[styles.activeBadge, { color: theme.statusDone, borderColor: theme.statusDone }]}>
+                  <Text style={[styles.activeBadge, { color: theme.ink, borderColor: theme.ink }]}>
                     {p.active_runs} active
                   </Text>
                 ) : null}
@@ -190,7 +190,7 @@ export function MachinesScreen({
                   style={{
                     fontSize: 11,
                     fontWeight: "600",
-                    color: agent.installed ? theme.statusDone : theme.muted,
+                    color: agent.installed ? theme.ink : theme.muted,
                   }}
                 >
                   {agent.installed ? "Ready" : "Not installed"}
@@ -219,7 +219,7 @@ export function MachinesScreen({
                   style={{
                     fontSize: 11,
                     fontWeight: "600",
-                    color: p.local || p.has_key ? theme.statusDone : theme.muted,
+                    color: p.local || p.has_key ? theme.ink : theme.muted,
                   }}
                 >
                   {p.local ? "Local" : p.has_key ? "Key set" : "No key"}

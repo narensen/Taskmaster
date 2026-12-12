@@ -1,380 +1,183 @@
-import React, { useMemo, useRef, useState } from "react";
-import {
-  ActivityIndicator,
-  FlatList,
-  Pressable,
-  RefreshControl,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from "react-native";
-import * as Haptics from "expo-haptics";
+import React, { useState } from "react";
+import { FlatList, RefreshControl, StyleSheet, View } from "react-native";
+import { Action, Notice, Pressable, Text, TextInput, ui } from "../components/UI";
+import { VoiceButton } from "../components/VoiceButton";
+import { Approval } from "../components/Approval";
 import type { ThemePalette } from "../theme";
 import type { ApprovalItem, RunSummary } from "../types";
 import type { LidCloseFailover } from "../store/machines";
 import type { TaskmasterClient } from "../transport/client";
-import {
-  type ActiveVoiceRecording,
-  buildRepoSymbolIndex,
-  startPushToTalk,
-} from "../voice/steering";
+import { runStatus, type Decision } from "../runState";
+import { messageOf, type Resource } from "../useResource";
 
 interface RunsScreenProps {
   theme: ThemePalette;
   client: TaskmasterClient;
-  runs: RunSummary[];
-  approvals: ApprovalItem[];
+  screen: "Home" | "Runs" | "Inbox";
+  runs: Resource<RunSummary[]>;
+  approvals: Resource<ApprovalItem[]>;
+  decisions: Decision[];
   repoFiles: string[];
   failoverBanner: LidCloseFailover | null;
   onAcceptFailover: (targetMachineId: string) => void;
   onDismissFailover: () => void;
   onOpenRun: (runId: string) => void;
+  onNavigate: (screen: "Home" | "Runs" | "Inbox" | "Devices") => void;
   onRefresh: () => Promise<void>;
+  prompt: string;
+  setPrompt: React.Dispatch<React.SetStateAction<string>>;
 }
 
-function statusColor(run: RunSummary, theme: ThemePalette): string {
-  if (run.needs_you || run.state === "blocked") return theme.statusBlocked;
-  if (run.state === "done") return theme.statusDone;
-  if (run.state === "failed") return theme.statusFailed;
-  return theme.statusWorking;
-}
-
-export function RunsScreen({
-  theme,
-  client,
-  runs,
-  approvals,
-  repoFiles,
-  failoverBanner,
-  onAcceptFailover,
-  onDismissFailover,
-  onOpenRun,
-  onRefresh,
-}: RunsScreenProps) {
-  const [prompt, setPrompt] = useState("");
+function Composer({ theme, client, repoFiles, onOpenRun, onRefresh, prompt, setPrompt }: RunsScreenProps) {
   const [submitting, setSubmitting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [recording, setRecording] = useState(false);
-  const [voiceHint, setVoiceHint] = useState<string | null>(null);
+  const [voiceHint, setVoiceHint] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const activeRec = useRef<ActiveVoiceRecording | null>(null);
 
-  const symbolIndex = useMemo(() => buildRepoSymbolIndex(repoFiles), [repoFiles]);
-
-  async function handleStartRun() {
-    const clean = prompt.trim();
-    if (!clean || submitting) return;
+  async function start() {
+    if (!prompt.trim() || submitting) return;
     setSubmitting(true);
     setError(null);
     try {
-      const created = await client.createRun({ prompt: clean, mode: "auto" });
+      const created = await client.createRun({ prompt: prompt.trim(), mode: "auto" });
       setPrompt("");
-      setVoiceHint(null);
-      await onRefresh();
       onOpenRun(created.id);
+      void onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(messageOf(err));
     } finally {
       setSubmitting(false);
-    }
-  }
-
-  async function handleApproval(id: string, decision: "allow" | "deny") {
-    try {
-      await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    } catch {
-      // Haptics optional.
-    }
-    try {
-      await client.decideApproval(id, decision);
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleVoiceStart() {
-    setError(null);
-    try {
-      activeRec.current = await startPushToTalk();
-      setRecording(true);
-      try {
-        await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      } catch {
-        // Optional.
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleVoiceStop() {
-    const rec = activeRec.current;
-    activeRec.current = null;
-    setRecording(false);
-    if (!rec) return;
-    setSubmitting(true);
-    try {
-      const grounded = await rec.stopAndTranscribe(client, symbolIndex);
-      if (grounded.text) {
-        setPrompt((prev) => (prev ? `${prev}\n${grounded.text}` : grounded.text));
-      }
-      if (grounded.matchedPaths.length > 0) {
-        setVoiceHint(`Grounded: ${grounded.matchedPaths.join(", ")}`);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function triggerRefresh() {
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
     }
   }
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.bg }]}>
-      <FlatList
-        data={runs}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={triggerRefresh} tintColor={theme.ink} />
-        }
-        ListHeaderComponent={
-          <View style={styles.headerBlock}>
-            {failoverBanner ? (
-              <View
-                style={[
-                  styles.banner,
-                  { backgroundColor: theme.surface, borderColor: theme.statusBlocked },
-                ]}
-              >
-                <Text style={[styles.bannerTitle, { color: theme.ink }]}>
-                  {failoverBanner.message}
-                </Text>
-                <View style={styles.bannerActions}>
-                  <Pressable
-                    onPress={() => onAcceptFailover(failoverBanner.targetVm.id)}
-                    style={[styles.primaryChip, { backgroundColor: theme.accentBg }]}
-                  >
-                    <Text style={[styles.primaryChipText, { color: theme.accentInk }]}>
-                      Switch to {failoverBanner.targetVm.name}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={onDismissFailover}
-                    style={[styles.ghostChip, { borderColor: theme.line }]}
-                  >
-                    <Text style={{ color: theme.muted, fontSize: 12 }}>Dismiss</Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-
-            {approvals.map((apr) => (
-              <View
-                key={apr.id}
-                style={[
-                  styles.banner,
-                  { backgroundColor: theme.surface, borderColor: theme.statusBlocked },
-                ]}
-              >
-                <Text style={[styles.approvalMeta, { color: theme.statusBlocked }]}>
-                  APPROVAL NEEDED · {apr.run} · {apr.tool}
-                </Text>
-                <Text style={[styles.bannerTitle, { color: theme.ink }]} numberOfLines={3}>
-                  {apr.command || apr.paths?.join(", ") || apr.reason || "Confirm tool action"}
-                </Text>
-                <View style={styles.bannerActions}>
-                  <Pressable
-                    onPress={() => handleApproval(apr.id, "allow")}
-                    style={[styles.primaryChip, { backgroundColor: theme.accentBg }]}
-                  >
-                    <Text style={[styles.primaryChipText, { color: theme.accentInk }]}>
-                      Approve
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => handleApproval(apr.id, "deny")}
-                    style={[styles.ghostChip, { borderColor: theme.statusFailed }]}
-                  >
-                    <Text style={{ color: theme.statusFailed, fontSize: 12, fontWeight: "600" }}>
-                      Deny
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ))}
-
-            <View
-              style={[
-                styles.composer,
-                { backgroundColor: theme.surface, borderColor: theme.line },
-              ]}
-            >
-              <TextInput
-                value={prompt}
-                onChangeText={setPrompt}
-                placeholder="Ask Taskmaster to plan or build something..."
-                placeholderTextColor={theme.muted}
-                multiline
-                style={[styles.composerInput, { color: theme.ink }]}
-              />
-              {voiceHint ? (
-                <Text style={[styles.voiceHint, { color: theme.muted }]}>{voiceHint}</Text>
-              ) : null}
-              <View style={styles.composerRow}>
-                <Pressable
-                  onPressIn={handleVoiceStart}
-                  onPressOut={handleVoiceStop}
-                  style={[
-                    styles.voiceBtn,
-                    {
-                      borderColor: recording ? theme.statusFailed : theme.line,
-                      backgroundColor: recording ? theme.diffDelBg : theme.surfaceElevated,
-                    },
-                  ]}
-                >
-                  <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>
-                    {recording ? "Release to Transcribe" : "Hold to Speak"}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  disabled={submitting || !prompt.trim()}
-                  onPress={handleStartRun}
-                  style={[
-                    styles.sendBtn,
-                    {
-                      backgroundColor: theme.accentBg,
-                      opacity: submitting || !prompt.trim() ? 0.4 : 1,
-                    },
-                  ]}
-                >
-                  {submitting ? (
-                    <ActivityIndicator size="small" color={theme.accentInk} />
-                  ) : (
-                    <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>
-                      Start Run
-                    </Text>
-                  )}
-                </Pressable>
-              </View>
-            </View>
-
-            {error ? (
-              <Text style={{ color: theme.statusFailed, fontSize: 12 }}>{error}</Text>
-            ) : null}
-          </View>
-        }
-        renderItem={({ item }) => {
-          const color = statusColor(item, theme);
-          const pages = item.pages ?? [];
-          const passed = pages.filter((p) => p.state === "passed").length;
-          return (
-            <Pressable
-              onPress={() => onOpenRun(item.id)}
-              style={[
-                styles.runCard,
-                { backgroundColor: theme.surface, borderColor: item.needs_you ? theme.statusBlocked : theme.line },
-              ]}
-            >
-              <View style={styles.runTop}>
-                <View style={styles.runIdRow}>
-                  <View style={[styles.dot, { backgroundColor: color }]} />
-                  <Text style={[styles.runId, { color: theme.ink }]}>{item.id}</Text>
-                  {item.branch ? (
-                    <Text style={[styles.branchTag, { color: theme.muted }]} numberOfLines={1}>
-                      {item.branch}
-                    </Text>
-                  ) : null}
-                </View>
-                <Text style={[styles.runSpend, { color: theme.muted }]}>
-                  {typeof item.spent?.cost_usd === "number"
-                    ? `$${item.spent.cost_usd.toFixed(2)}`
-                    : ""}
-                </Text>
-              </View>
-              <Text style={[styles.runPrompt, { color: theme.ink }]} numberOfLines={2}>
-                {item.prompt_head || item.state_reason || item.phase}
-              </Text>
-              <View style={styles.runBottom}>
-                <Text style={[styles.runState, { color }]} numberOfLines={1}>
-                  {item.flags?.snoozed_until ? "Snoozed · " : ""}
-                  {item.state_reason || item.phase}
-                </Text>
-                <Pressable
-                  onPress={async () => {
-                    try {
-                      await client.snoozeRun(item.id, item.flags?.snoozed_until ? null : 1);
-                      await onRefresh();
-                    } catch {
-                      // Non-fatal in offline mode.
-                    }
-                  }}
-                >
-                  <Text style={[styles.runMeta, { color: theme.ink }]}>
-                    {item.flags?.snoozed_until ? "Wake" : "1h"}
-                  </Text>
-                </Pressable>
-                {pages.length > 0 ? (
-                  <Text style={[styles.runMeta, { color: theme.muted }]}>
-                    {passed}/{pages.length} pages
-                  </Text>
-                ) : null}
-              </View>
-            </Pressable>
-          );
-        }}
-        ListEmptyComponent={
-          <View style={[styles.emptyCard, { borderColor: theme.line, backgroundColor: theme.surface }]}>
-            <Text style={[styles.emptyTitle, { color: theme.ink }]}>No runs yet</Text>
-            <Text style={[styles.emptySub, { color: theme.muted }]}>
-              Type or hold the voice button above to start your first run in this project.
-            </Text>
-          </View>
-        }
-      />
+    <View style={styles.start}>
+      <Text accessibilityRole="header" style={[ui.heading, { color: theme.ink }]}>What should we build?</Text>
+      <View style={[styles.composer, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+        <TextInput accessibilityLabel="New run instructions" multiline editable={!submitting}
+          placeholder="Describe a change or ask a question" placeholderTextColor={theme.muted}
+          style={[styles.input, { color: theme.ink }]} value={prompt} onChangeText={setPrompt} />
+        {voiceHint ? <Text style={[ui.mono, { color: theme.muted }]}>{voiceHint}</Text> : null}
+        <View style={[ui.actions, { justifyContent: "space-between" }]}>
+          <VoiceButton theme={theme} client={client} files={repoFiles} disabled={submitting}
+            onError={setError} onTranscript={(text, paths) => {
+              setPrompt((prev) => prev ? `${prev}\n${text}` : text);
+              setVoiceHint(paths.join(", "));
+            }} />
+          <Action theme={theme} label={submitting ? "Starting…" : "Start run"} primary
+            onPress={start} disabled={submitting || !prompt.trim()} />
+        </View>
+      </View>
+      {error && <Notice theme={theme} title="Couldn’t start this request" detail={error} error />}
     </View>
   );
 }
 
+function RunRow({ run, props }: { run: RunSummary; props: RunsScreenProps }) {
+  const { theme, client, onOpenRun, onRefresh, screen } = props;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pages = run.pages ?? [];
+  const snoozed = Boolean(run.flags?.snoozed_until);
+  const spend = run.spent?.cost_usd;
+
+  async function snooze() {
+    setBusy(true);
+    setError(null);
+    try {
+      await client.snoozeRun(run.id, snoozed ? null : 1);
+      await onRefresh();
+    } catch (err) {
+      setError(messageOf(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <View style={[ui.section, { borderColor: theme.line }]}>
+      <Pressable onPress={() => onOpenRun(run.id)} style={{ gap: 6 }} accessibilityHint="Opens run details">
+        <Text style={[ui.title, { color: theme.ink }]}>{run.prompt_head || run.id}</Text>
+        <Text style={[ui.meta, { color: run.needs_you ? theme.ink : theme.muted }]}>
+          {snoozed ? "Snoozed · " : ""}{runStatus(run)}
+        </Text>
+        <Text style={[ui.mono, { color: theme.muted }]}>
+          {[run.id, run.branch, typeof spend === "number" ? `$${spend.toFixed(2)}` : null,
+            pages.length ? `${pages.filter((p) => p.state === "passed").length}/${pages.length} pages` : null]
+            .filter(Boolean).join(" · ")}
+        </Text>
+      </Pressable>
+      <View style={ui.actions}>
+        {screen === "Inbox"
+          ? <Action theme={theme} label="Review run" onPress={() => onOpenRun(run.id)} />
+          : <Action theme={theme} label={snoozed ? "Wake" : "Snooze 1 hour"} disabled={busy} onPress={snooze} />}
+      </View>
+      {error && <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text>}
+    </View>
+  );
+}
+
+export function RunsScreen(props: RunsScreenProps) {
+  const { theme, client, screen, decisions, runs, approvals, failoverBanner, onAcceptFailover,
+    onDismissFailover, onOpenRun, onNavigate, onRefresh } = props;
+  const [refreshing, setRefreshing] = useState(false);
+  const [result, setResult] = useState("");
+  const inbox = screen === "Inbox";
+  const home = screen === "Home";
+  const error = runs.error || (screen !== "Runs" && approvals.error);
+  const loading = runs.loading || (inbox && approvals.loading);
+
+  return (
+    <FlatList<Decision | RunSummary>
+      data={inbox ? decisions : home ? runs.data.slice(0, 5) : runs.data}
+      keyboardShouldPersistTaps="handled"
+      keyExtractor={(item) => "approval" in item ? `approval:${item.approval.id}` : "run" in item ? item.run.id : item.id}
+      contentContainerStyle={ui.list}
+      refreshControl={<RefreshControl refreshing={refreshing} tintColor={theme.ink} onRefresh={async () => {
+        setRefreshing(true);
+        try { await onRefresh(); } finally { setRefreshing(false); }
+      }} />}
+      ListHeaderComponent={
+        <View>
+          {failoverBanner && <View style={ui.notice}>
+            <Text style={[ui.body, { color: theme.ink }]}>{failoverBanner.message}</Text>
+            <View style={ui.actions}>
+              <Action theme={theme} label={`Switch to ${failoverBanner.targetVm.name}`}
+                onPress={() => onAcceptFailover(failoverBanner.targetVm.id)} />
+              <Action theme={theme} label="Dismiss" onPress={onDismissFailover} />
+            </View>
+          </View>}
+          {error && <Notice theme={theme} title="Couldn’t refresh this project" detail={error}
+            error action="Retry" onPress={onRefresh} />}
+          {home && <Composer {...props} />}
+          {!inbox && decisions.length > 0 && <Pressable style={[ui.row, { justifyContent: "space-between" }]}
+            onPress={() => onNavigate("Inbox")}>
+            <Text style={[ui.title, { color: theme.ink }]}>Inbox · {decisions.length} waiting</Text>
+            <Text style={{ color: theme.ink, fontSize: 22 }}>→</Text>
+          </Pressable>}
+          {result ? <Text accessibilityLiveRegion="polite" style={[ui.body, { color: theme.ink }]}>{result}</Text> : null}
+          <View style={[ui.row, { justifyContent: "space-between", minHeight: 56 }]}>
+            <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>
+              {home ? "Recent runs" : inbox ? "Run decisions" : "Project runs"}
+            </Text>
+            {home ? <Action theme={theme} label="All runs" onPress={() => onNavigate("Runs")} />
+              : <Action theme={theme} label="Start a run" onPress={() => onNavigate("Home")} />}
+          </View>
+        </View>
+      }
+      renderItem={({ item }) => "approval" in item
+        ? <Approval item={item.approval} theme={theme} client={client} onOpen={onOpenRun}
+            onRefresh={onRefresh} onResult={setResult} />
+        : <RunRow run={"run" in item ? item.run : item} props={props} />}
+      ListEmptyComponent={loading ? <Notice theme={theme} title={inbox ? "Checking for decisions…" : "Loading runs…"} loading />
+        : error ? null : <Notice theme={theme} title={inbox ? "No run decisions waiting" : "No runs yet"}
+          detail={inbox ? "Plan approvals, tool requests and paused runs appear here." : "Start a run from Home or choose another project."}
+          action={inbox ? "View runs" : "Choose project"} onPress={() => onNavigate(inbox ? "Runs" : "Devices")} />}
+    />
+  );
+}
+
 const styles = StyleSheet.create({
-  root: { flex: 1 },
-  listContent: { padding: 14, gap: 10, paddingBottom: 32 },
-  headerBlock: { gap: 10, marginBottom: 6 },
-  banner: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 8 },
-  approvalMeta: { fontSize: 10, fontWeight: "700", letterSpacing: 0.4 },
-  bannerTitle: { fontSize: 13, fontWeight: "600", lineHeight: 18 },
-  bannerActions: { flexDirection: "row", gap: 8 },
-  primaryChip: { borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7 },
-  primaryChipText: { fontSize: 12, fontWeight: "700" },
-  ghostChip: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 7 },
-  composer: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 8 },
-  composerInput: { minHeight: 54, fontSize: 14, textAlignVertical: "top" },
-  voiceHint: { fontSize: 11, fontFamily: "monospace" },
-  composerRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 },
-  voiceBtn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 },
-  sendBtn: { borderRadius: 8, paddingHorizontal: 16, paddingVertical: 8, minWidth: 90, alignItems: "center" },
-  runCard: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 6 },
-  runTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 },
-  runIdRow: { flexDirection: "row", alignItems: "center", gap: 6, flex: 1 },
-  dot: { width: 8, height: 8, borderRadius: 4 },
-  runId: { fontSize: 13, fontWeight: "700", fontFamily: "monospace" },
-  branchTag: { fontSize: 11, fontFamily: "monospace", flexShrink: 1 },
-  runSpend: { fontSize: 11, fontFamily: "monospace" },
-  runPrompt: { fontSize: 14, lineHeight: 19 },
-  runBottom: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 8 },
-  runState: { fontSize: 12, fontWeight: "600", flex: 1 },
-  runMeta: { fontSize: 11, fontFamily: "monospace" },
-  emptyCard: { borderWidth: 1, borderRadius: 12, padding: 20, gap: 6 },
-  emptyTitle: { fontSize: 15, fontWeight: "600" },
-  emptySub: { fontSize: 13, lineHeight: 18 },
+  start: { alignSelf: "center", width: "100%", maxWidth: 620, gap: 18, paddingVertical: 30 },
+  composer: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 10 },
+  input: { minHeight: 102, maxHeight: 180, paddingHorizontal: 2, fontSize: 18, textAlignVertical: "top" },
 });

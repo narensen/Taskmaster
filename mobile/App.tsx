@@ -1,29 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AppState,
-  Pressable,
-  SafeAreaView,
-  StyleSheet,
-  Text,
-  View,
-  useColorScheme,
+  Alert, AppState, KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, View, useColorScheme,
 } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import * as Linking from "expo-linking";
-import { themeForScheme } from "./src/theme";
-import type { ApprovalItem, MachineProfile, ProjectSummary, RunSummary } from "./src/types";
+import { themeForScheme, type ThemePalette } from "./src/theme";
+import { Action, Notice, Pressable, Text, Typography, ui, useBack } from "./src/components/UI";
+import type { MachineProfile } from "./src/types";
 import {
-  type LidCloseFailover,
-  detectLidCloseFailover,
-  loadMachines,
-  probeMachineTier,
-  saveMachines,
+  type LidCloseFailover, detectLidCloseFailover, loadMachines, probeMachineTier, saveMachines,
 } from "./src/store/machines";
 import { TaskmasterClient } from "./src/transport/client";
 import {
-  attachNotificationActionListener,
-  notifyApprovalNeeded,
-  registerActionableNotifications,
+  attachNotificationActionListener, notifyApprovalNeeded, registerActionableNotifications,
   syncRunProgressActivity,
 } from "./src/native/notifications";
 import { PairScreen } from "./src/screens/PairScreen";
@@ -33,399 +23,255 @@ import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
 import { IssuesScreen } from "./src/screens/IssuesScreen";
 import { BotsScreen } from "./src/screens/BotsScreen";
+import { inboxItems, runAction } from "./src/runState";
+import { messageOf, useResource } from "./src/useResource";
 
-type RootTab = "bots" | "runs" | "issues" | "files" | "machines";
+const destinations = ["Home", "Inbox", "Runs", "Bots", "Issues", "Files", "Devices"] as const;
+type Destination = typeof destinations[number];
+const connection = { direct: "Direct", realtime: "Realtime", relay: "Cloud queue", offline: "Offline" };
 
 export default function App() {
-  const scheme = useColorScheme();
-  const theme = useMemo(() => themeForScheme(scheme), [scheme]);
+  const theme = themeForScheme(useColorScheme());
+  return (
+    <SafeAreaProvider>
+      <Typography>
+        <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]}>
+          <StatusBar style={theme.mode === "dark" ? "light" : "dark"} />
+          <KeyboardAvoidingView style={ui.flex} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+            <Devices theme={theme} />
+          </KeyboardAvoidingView>
+        </SafeAreaView>
+      </Typography>
+    </SafeAreaProvider>
+  );
+}
 
+function Devices({ theme }: { theme: ThemePalette }) {
   const [machines, setMachines] = useState<MachineProfile[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [pairingOpen, setPairingOpen] = useState(false);
   const [incomingLink, setIncomingLink] = useState<string | null>(null);
+  const [failover, setFailover] = useState<LidCloseFailover | null>(null);
+  const probeId = useRef(0);
+  const active = machines.find((m) => m.id === activeId) ?? machines[0];
 
-  const [tab, setTab] = useState<RootTab>("runs");
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [approvals, setApprovals] = useState<ApprovalItem[]>([]);
-  const [repoFiles, setRepoFiles] = useState<string[]>([]);
-  const [failoverBanner, setFailoverBanner] = useState<LidCloseFailover | null>(null);
+  function closePairing() {
+    setPairingOpen(false);
+    setIncomingLink(null);
+  }
 
-  const seenApprovalIds = useRef<Set<string>>(new Set());
-  const prevOnlineById = useRef<Map<string, boolean>>(new Map());
-
-  const activeMachine = useMemo(
-    () => machines.find((m) => m.id === activeId) ?? machines[0] ?? null,
-    [machines, activeId]
-  );
-
-  const client = useMemo(
-    () => (activeMachine ? new TaskmasterClient(activeMachine) : null),
-    [activeMachine]
-  );
-
-  // Load persisted machines and handle `taskmaster://pair#...` deep links.
+  useBack(pairingOpen && !!active, closePairing);
   useEffect(() => {
-    void loadMachines().then(({ machines: saved, activeId: savedActive }) => {
-      setMachines(saved);
-      setActiveId(savedActive && saved.some((m) => m.id === savedActive) ? savedActive : saved[0]?.id ?? null);
+    void loadMachines().then((saved) => {
+      setMachines(saved.machines);
+      setActiveId(saved.activeId);
       setLoaded(true);
     });
-
-    void Linking.getInitialURL().then((url) => {
-      if (url && url.includes("pair")) {
-        setIncomingLink(url);
-        setPairingOpen(true);
-      }
-    });
-    const sub = Linking.addEventListener("url", ({ url }) => {
-      if (url && url.includes("pair")) {
-        setIncomingLink(url);
-        setPairingOpen(true);
-      }
-    });
+    function openLink(url: string | null) {
+      if (!url?.includes("pair")) return;
+      setIncomingLink(url);
+      setPairingOpen(true);
+    }
+    void Linking.getInitialURL().then(openLink);
+    const sub = Linking.addEventListener("url", ({ url }) => openLink(url));
+    void registerActionableNotifications().catch(() => false);
     return () => sub.remove();
   }, []);
 
-  // Register lock-screen actionable notifications (Approve/Deny, Retry/Stop).
-  useEffect(() => {
-    void registerActionableNotifications();
-  }, []);
-
-  useEffect(() => {
-    if (!client) return;
-    return attachNotificationActionListener({
-      onApprove: async (id) => {
-        await client.decideApproval(id, "allow");
-      },
-      onDeny: async (id) => {
-        await client.decideApproval(id, "deny");
-      },
-      onResumeRun: async (runId) => {
-        await client.resumeRun(runId);
-      },
-      onCancelRun: async (runId) => {
-        await client.cancelRun(runId, "graceful");
-      },
-      onOpenRun: (runId) => {
-        setSelectedRunId(runId);
-        setTab("runs");
-      },
-    });
-  }, [client]);
-
-  const probeAllMachines = useCallback(async () => {
-    if (machines.length === 0) return;
-    const probed = await Promise.all(
-      machines.map(async (m) => {
-        const res = await probeMachineTier(m);
-        return {
-          ...m,
-          tier: res.tier,
-          activeEndpoint: res.activeEndpoint,
-          latencyMs: res.latencyMs,
-          online: res.online,
-          lastSeenAt: res.online ? new Date().toISOString() : m.lastSeenAt,
-        };
-      })
-    );
-    const nextActive = probed.find((m) => m.id === activeId) ?? probed[0];
-    if (nextActive) {
-      const wasOnline = prevOnlineById.current.get(nextActive.id) ?? false;
-      const failover = detectLidCloseFailover(nextActive, wasOnline, probed);
-      if (failover) {
-        setFailoverBanner(failover);
-      }
-    }
-    for (const m of probed) {
-      prevOnlineById.current.set(m.id, m.online);
-    }
-    setMachines(probed);
-    void saveMachines(probed, activeId);
-  }, [machines, activeId]);
-
-  const refreshActiveData = useCallback(async () => {
-    if (!client) return;
-    try {
-      const [runsRes, approvalsRes, projectsRes, filesRes] = await Promise.allSettled([
-        client.listRuns(),
-        client.listApprovals(),
-        client.listProjects(),
-        client.listFiles(),
-      ]);
-
-      if (runsRes.status === "fulfilled") {
-        setRuns(runsRes.value);
-        for (const r of runsRes.value.slice(0, 3)) {
-          if (r.active || r.needs_you) {
-            void syncRunProgressActivity(r);
-          }
-        }
-      }
-      if (approvalsRes.status === "fulfilled") {
-        setApprovals(approvalsRes.value);
-        for (const apr of approvalsRes.value) {
-          if (!seenApprovalIds.current.has(apr.id)) {
-            seenApprovalIds.current.add(apr.id);
-            void notifyApprovalNeeded(apr);
-          }
-        }
-      }
-      if (projectsRes.status === "fulfilled") {
-        setProjects(projectsRes.value.projects);
-      }
-      if (filesRes.status === "fulfilled") {
-        setRepoFiles(filesRes.value);
-      }
-    } catch {
-      // Handled per-screen.
-    }
-  }, [client]);
-
-  useEffect(() => {
-    if (!client) return;
-    void refreshActiveData();
-    const poll = setInterval(() => {
-      void refreshActiveData();
-    }, 8000);
-    const appSub = AppState.addEventListener("change", (next) => {
-      if (next === "active") {
-        void probeAllMachines();
-        void refreshActiveData();
-      }
-    });
-    return () => {
-      clearInterval(poll);
-      appSub.remove();
-    };
-  }, [client, refreshActiveData, probeAllMachines]);
-
-  function handlePaired(machine: MachineProfile) {
-    const next = [...machines.filter((m) => m.id !== machine.id), machine];
+  function select(next: MachineProfile[], id: string | null) {
+    ++probeId.current;
     setMachines(next);
-    setActiveId(machine.id);
-    prevOnlineById.current.set(machine.id, machine.online);
-    void saveMachines(next, machine.id);
-    setPairingOpen(false);
-    setIncomingLink(null);
-    setSelectedRunId(null);
-    setTab("runs");
-  }
-
-  function handleSelectMachine(id: string) {
     setActiveId(id);
-    setSelectedRunId(null);
-    setFailoverBanner(null);
-    void saveMachines(machines, id);
+    setFailover(null);
+    void saveMachines(next, id);
   }
 
-  function handleRemoveMachine(id: string) {
-    const next = machines.filter((m) => m.id !== id);
-    const nextActive = activeId === id ? next[0]?.id ?? null : activeId;
+  const probe = useCallback(async () => {
+    if (!active) return;
+    const id = ++probeId.current;
+    const next = await Promise.all(machines.map(async (m) => {
+      const result = await probeMachineTier(m);
+      return { ...m, ...result, activeEndpoint: result.activeEndpoint, latencyMs: result.latencyMs,
+        lastSeenAt: result.online ? new Date().toISOString() : m.lastSeenAt };
+    }));
+    if (probeId.current !== id) return;
+    const updated = next.find((m) => m.id === active.id);
+    setFailover(detectLidCloseFailover(updated, active.online, next));
     setMachines(next);
-    setActiveId(nextActive);
-    void saveMachines(next, nextActive);
+    void saveMachines(next, active.id);
+  }, [active, machines]);
+
+  useEffect(() => {
+    if (!active) return;
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active") void probe();
+    });
+    return () => sub.remove();
+  }, [active, probe]);
+
+  if (!loaded) return <View style={ui.list}><Notice theme={theme} title="Opening Taskmaster…" loading /></View>;
+  if (!active || pairingOpen) {
+    return <PairScreen theme={theme} initialLink={incomingLink} onCancel={active ? closePairing : undefined}
+      onPaired={(machine) => {
+        select([...machines.filter((m) => m.id !== machine.id), machine], machine.id);
+        closePairing();
+      }} />;
   }
 
-  function handleSelectProject(projectPath: string) {
-    if (!activeMachine) return;
-    const next = machines.map((m) =>
-      m.id === activeMachine.id ? { ...m, activeProject: projectPath } : m
-    );
-    setMachines(next);
-    void saveMachines(next, activeMachine.id);
-    setSelectedRunId(null);
-    setTab("runs");
-  }
+  return <Workspace key={JSON.stringify([active.id, active.activeProject])}
+    theme={theme} machines={machines} active={active} probe={probe} failover={failover}
+    dismissFailover={() => setFailover(null)} add={() => setPairingOpen(true)}
+    switchMachine={(id) => select(machines, id)}
+    switchProject={(path) => select(machines.map((m) => m === active ? { ...m, activeProject: path } : m), active.id)}
+    remove={(id) => {
+      const next = machines.filter((m) => m.id !== id);
+      select(next, id === active.id ? next[0]?.id ?? null : active.id);
+    }} />;
+}
 
-  if (!loaded) {
-    return <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]} />;
-  }
+function Workspace({ theme, machines, active, probe, failover, dismissFailover, add, switchMachine, switchProject, remove }: {
+  theme: ThemePalette;
+  machines: MachineProfile[];
+  active: MachineProfile;
+  probe: () => Promise<void>;
+  failover: LidCloseFailover | null;
+  dismissFailover: () => void;
+  add: () => void;
+  switchMachine: (id: string) => void;
+  switchProject: (path: string) => void;
+  remove: (id: string) => void;
+}) {
+  const [screen, setScreen] = useState<Destination>("Home");
+  const [runId, setRunId] = useState<string | null>(null);
+  const [menu, setMenu] = useState(false);
+  const [prompt, setPrompt] = useState("");
+  const client = useMemo(() => new TaskmasterClient(active), [active]);
+  const runs = useResource(useCallback(() => client.listRuns(), [client]), []);
+  const approvals = useResource(useCallback(() => client.listApprovals(), [client]), []);
+  const projects = useResource(useCallback(async () => (await client.listProjects()).projects, [client]), []);
+  const files = useResource(useCallback(() => client.listFiles(), [client]), []);
+  const decisions = useMemo(() => inboxItems(runs.data, approvals.data), [runs.data, approvals.data]);
+  const seen = useRef(new Set<string>());
 
-  if (pairingOpen || !activeMachine || !client) {
-    return (
-      <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]}>
-        <StatusBar style={theme.mode === "dark" ? "light" : "dark"} />
-        <PairScreen
-          theme={theme}
-          initialLink={incomingLink}
-          onPaired={handlePaired}
-          onCancel={activeMachine ? () => setPairingOpen(false) : undefined}
-        />
-      </SafeAreaView>
-    );
-  }
+  const refresh = useCallback(async () => {
+    await Promise.all([runs.refresh(), approvals.refresh()]);
+  }, [runs.refresh, approvals.refresh]);
 
-  const activeProjectName =
-    projects.find((p) => p.path === activeMachine.activeProject)?.name ||
-    projects.find((p) => p.current)?.name ||
-    "Workspace";
+  // One visible workspace × two live lists every 8 s. File indexes and projects
+  // update on connection changes or explicit reloads, never on a stream push.
+  useEffect(() => {
+    let pending = false;
+    const poll = setInterval(async () => {
+      if (pending || AppState.currentState !== "active") return;
+      pending = true;
+      try { await refresh(); } finally { pending = false; }
+    }, 8000);
+    return () => clearInterval(poll);
+  }, [refresh]);
+
+  useEffect(() => {
+    for (const run of runs.data.slice(0, 3)) {
+      void syncRunProgressActivity(run).catch(() => {});
+    }
+  }, [runs.data]);
+
+  useEffect(() => {
+    for (const item of approvals.data) {
+      if (seen.current.has(item.id)) continue;
+      seen.current.add(item.id);
+      void notifyApprovalNeeded(item).catch(() => {});
+    }
+  }, [approvals.data]);
+
+  useEffect(() => {
+    async function act(send: () => Promise<void>) {
+      try {
+        await send();
+        await refresh();
+      } catch (err) {
+        Alert.alert("Couldn’t complete the action", messageOf(err));
+      }
+    }
+    return attachNotificationActionListener({
+      onApprove: (id) => act(() => client.decideApproval(id, "allow")),
+      onDeny: (id) => act(() => client.decideApproval(id, "deny")),
+      onResumeRun: (id) => act(async () => {
+        if (runAction(await client.getRun(id)) === "retry") await client.resumeRun(id);
+        else setRunId(id);
+      }),
+      onCancelRun: (id) => act(() => client.cancelRun(id, "graceful")),
+      onOpenRun: (id) => { setMenu(false); setRunId(id); },
+    });
+  }, [client, refresh]);
+
+  const navigate = (next: Destination) => {
+    setMenu(false);
+    setRunId(null);
+    setScreen(next);
+  };
+  useBack(!!runId || screen !== "Home", () => runId ? setRunId(null) : navigate("Home"));
+
+  const project = projects.data.find((p) => active.activeProject ? p.path === active.activeProject : p.current);
+  const context = [project?.name || active.activeProject, active.name, connection[client.transportMeta.tier]]
+    .filter(Boolean).join(" · ");
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: theme.bg }]}>
-      <StatusBar style={theme.mode === "dark" ? "light" : "dark"} />
-
-      {!selectedRunId ? (
-        <View style={[styles.header, { backgroundColor: theme.surface, borderBottomColor: theme.line }]}>
-          <View style={{ flex: 1 }}>
-            <Text style={[styles.brand, { color: theme.ink }]}>Taskmaster</Text>
-            <Text style={[styles.subline, { color: theme.muted }]} numberOfLines={1}>
-              {activeMachine.name} · {activeProjectName} ·{" "}
-              {activeMachine.tier === "direct"
-                ? `Direct ${activeMachine.latencyMs ?? "<25"}ms`
-                : activeMachine.tier === "realtime"
-                  ? "Realtime"
-                  : activeMachine.tier === "relay"
-                    ? "Cloud Queue"
-                    : "Offline"}
-            </Text>
-          </View>
-          <Pressable
-            onPress={() => setTab("machines")}
-            style={[styles.switchPill, { borderColor: theme.line, backgroundColor: theme.surfaceElevated }]}
-          >
-            <View
-              style={[
-                styles.dot,
-                {
-                  backgroundColor: activeMachine.online
-                    ? activeMachine.tier === "direct"
-                      ? theme.statusDone
-                      : theme.statusBlocked
-                    : theme.statusFailed,
-                },
-              ]}
-            />
-            <Text style={{ color: theme.ink, fontSize: 11, fontWeight: "600" }}>
-              {activeMachine.role === "oracle-vm" ? "VM" : "Host"}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      <View style={{ flex: 1 }}>
-        {selectedRunId ? (
-          <RunDetailScreen
-            theme={theme}
-            client={client}
-            runId={selectedRunId}
-            repoFiles={repoFiles}
-            approvals={approvals}
-            onBack={() => setSelectedRunId(null)}
-            onRefreshParent={refreshActiveData}
-          />
-        ) : tab === "bots" ? (
-          <BotsScreen theme={theme} client={client} repoFiles={repoFiles} />
-        ) : tab === "runs" ? (
-          <RunsScreen
-            theme={theme}
-            client={client}
-            runs={runs}
-            approvals={approvals}
-            repoFiles={repoFiles}
-            failoverBanner={failoverBanner}
-            onAcceptFailover={(vmId) => handleSelectMachine(vmId)}
-            onDismissFailover={() => setFailoverBanner(null)}
-            onOpenRun={(id) => setSelectedRunId(id)}
-            onRefresh={refreshActiveData}
-          />
-        ) : tab === "issues" ? (
-          <IssuesScreen
-            theme={theme}
-            client={client}
-            onStartFixRun={async (iss) => {
-              const created = await client.createRun({
-                prompt: `Fix issue ${iss.key}: ${iss.title}\n${iss.url}`,
-                mode: "auto",
-              });
-              await refreshActiveData();
-              setTab("runs");
-              setSelectedRunId(created.id);
-            }}
-          />
-        ) : tab === "files" ? (
-          <FilesScreen
-            theme={theme}
-            client={client}
-            files={repoFiles}
-            onRefreshFiles={refreshActiveData}
-          />
-        ) : (
-          <MachinesScreen
-            theme={theme}
-            machines={machines}
-            activeMachineId={activeMachine.id}
-            client={client}
-            projects={projects}
-            onSelectMachine={handleSelectMachine}
-            onSelectProject={handleSelectProject}
-            onRemoveMachine={handleRemoveMachine}
-            onAddMachine={() => setPairingOpen(true)}
-            onRefreshAll={async () => {
-              await probeAllMachines();
-              await refreshActiveData();
-            }}
-          />
-        )}
-      </View>
-
-      {!selectedRunId ? (
-        <View style={[styles.bottomNav, { backgroundColor: theme.surface, borderTopColor: theme.line }]}>
-          {(
-            [
-              { id: "bots", label: "Bots" },
-              { id: "runs", label: approvals.length > 0 ? `Runs (${approvals.length})` : "Runs" },
-              { id: "issues", label: "Issues" },
-              { id: "files", label: "Files" },
-              { id: "machines", label: "Machines" },
-            ] as Array<{ id: RootTab; label: string }>
-          ).map((item) => {
-            const active = tab === item.id;
-            return (
-              <Pressable key={item.id} onPress={() => setTab(item.id)} style={styles.navItem}>
-                <Text
-                  style={{
-                    color: active ? theme.ink : theme.muted,
-                    fontSize: 13,
-                    fontWeight: active ? "700" : "500",
-                  }}
-                >
-                  {item.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
-    </SafeAreaView>
+    <View style={styles.frame}>
+      {!runId && <View style={[styles.bar, { borderColor: theme.line }]}>
+        <Action theme={theme} label="Open navigation" glyph="☰" onPress={() => setMenu(true)} />
+        <Pressable style={ui.flex} accessibilityLabel={`${screen}. ${context}. Choose device or project`}
+          onPress={() => navigate("Devices")}>
+          <Text style={[ui.title, { color: theme.ink }]}>{screen}</Text>
+          <Text numberOfLines={1} style={[ui.meta, { color: theme.muted }]}>{context}</Text>
+        </Pressable>
+        {decisions.length > 0 && screen !== "Inbox" &&
+          <Action theme={theme} label={`Inbox ${decisions.length}`} onPress={() => navigate("Inbox")} />}
+      </View>}
+      {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
+        repoFiles={files.data} approvals={approvals.data} onBack={() => setRunId(null)} onRefreshParent={refresh} />
+      : screen === "Bots" ? <BotsScreen theme={theme} client={client} repoFiles={files.data} />
+      : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
+          const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });
+          setRunId(created.id);
+          void refresh();
+        }} />
+      : screen === "Files" ? <FilesScreen theme={theme} client={client} files={files.data} onRefreshFiles={files.refresh} />
+      : screen === "Devices" ? <MachinesScreen theme={theme} machines={machines} activeMachineId={active.id}
+          client={client} projects={projects.data} onSelectMachine={switchMachine}
+          onSelectProject={(path) => { switchProject(path); navigate("Home"); }}
+          onRemoveMachine={remove} onAddMachine={add} onRefreshAll={probe} />
+      : <RunsScreen key={screen} theme={theme} screen={screen} client={client} runs={runs}
+          approvals={approvals} decisions={decisions} repoFiles={files.data} failoverBanner={failover}
+          onAcceptFailover={switchMachine} onDismissFailover={dismissFailover} onOpenRun={setRunId}
+          onRefresh={refresh} onNavigate={navigate} prompt={prompt} setPrompt={setPrompt} />}
+      <Modal visible={menu} onRequestClose={() => setMenu(false)}>
+        <SafeAreaProvider>
+          <SafeAreaView style={[ui.flex, { backgroundColor: theme.bg }]} onAccessibilityEscape={() => setMenu(false)}>
+            <ScrollView contentContainerStyle={[styles.frame, ui.list, { flex: 0 }]}>
+              <View style={[ui.row, { justifyContent: "space-between" }]}>
+                <Text accessibilityRole="header" style={[ui.heading, { color: theme.ink }]}>Taskmaster</Text>
+                <Action theme={theme} label="Close navigation" glyph="×" onPress={() => setMenu(false)} />
+              </View>
+              <Text style={[ui.meta, { color: theme.muted, marginBottom: 18 }]}>{context}</Text>
+              {destinations.map((name) => (
+                <Pressable key={name} style={[styles.destination, { borderColor: theme.line }]}
+                  accessibilityState={{ selected: name === screen }} onPress={() => navigate(name)}>
+                  <Text style={[ui.title, { color: theme.ink }]}>{name}</Text>
+                  {name === "Inbox" && <Text style={[ui.meta, { color: theme.muted }]}>{decisions.length} waiting</Text>}
+                  {name === screen && <Text style={{ color: theme.ink }}>✓</Text>}
+                </Pressable>
+              ))}
+            </ScrollView>
+          </SafeAreaView>
+        </SafeAreaProvider>
+      </Modal>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  safe: { flex: 1 },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    gap: 10,
-  },
-  brand: { fontSize: 17, fontWeight: "700", letterSpacing: -0.2 },
-  subline: { fontSize: 11, fontFamily: "monospace", marginTop: 2 },
-  switchPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
-  dot: { width: 7, height: 7, borderRadius: 4 },
-  bottomNav: { flexDirection: "row", borderTopWidth: 1, paddingVertical: 10 },
-  navItem: { flex: 1, alignItems: "center", paddingVertical: 4 },
+  frame: { flex: 1, width: "100%", maxWidth: 820, alignSelf: "center" },
+  bar: { ...ui.row, paddingLeft: 4, paddingRight: 16, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth },
+  destination: { ...ui.row, minHeight: 58, justifyContent: "space-between", borderTopWidth: StyleSheet.hairlineWidth },
 });

@@ -55,7 +55,7 @@ export function IssuesScreen({ theme, client, onStartFixRun }: IssuesScreenProps
       refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void handleRefresh()} />}
       ListHeaderComponent={
         error ? (
-          <Text style={{ color: theme.statusFailed, fontSize: 12, marginBottom: 8 }}>{error}</Text>
+          <Text style={{ color: theme.ink, fontSize: 12, marginBottom: 8 }}>{error}</Text>
         ) : null
       }
       ListEmptyComponent={

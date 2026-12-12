@@ -1,3 +1,4 @@
+import { runAction, runStatus } from "../runState";
 import * as Notifications from "expo-notifications";
 import { Platform } from "react-native";
 import type { ApprovalItem, RunSummary } from "../types";
@@ -141,8 +142,8 @@ export async function syncRunProgressActivity(run: RunSummary): Promise<void> {
       title: run.needs_you
         ? `Action Needed · ${run.id}`
         : `Taskmaster · ${run.id} (${progressText}${spend})`,
-      body: run.state_reason || run.prompt_head || run.phase,
-      categoryIdentifier: run.limit ? CATEGORY_LIMIT : undefined,
+      body: runStatus(run),
+      categoryIdentifier: runAction(run) === "retry" ? CATEGORY_LIMIT : undefined,
       data: { runId: run.id, platform: Platform.OS },
       sticky: Platform.OS === "android" && run.active,
       autoDismiss: !run.active,

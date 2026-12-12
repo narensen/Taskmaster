@@ -14,7 +14,7 @@ export const TOUCH_DESIGN_BRIDGE_JS = `
 
   var box = document.createElement('div');
   box.id = '__tm_design_box__';
-  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #F4F4F6;background:rgba(244,244,246,0.12);border-radius:4px;display:none;transition:all 80ms ease;';
+  box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #F4F4F4;background:rgba(244,244,244,0.12);border-radius:4px;display:none;transition:all 80ms ease;';
   document.documentElement.appendChild(box);
 
   function selectorFor(el) {

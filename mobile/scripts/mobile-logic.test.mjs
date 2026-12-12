@@ -556,3 +556,24 @@ test("relay resumes the guarded run by ID and failed lists do not look empty", a
   await assert.rejects(client.listRuns(), /load runs/);
   await assert.rejects(client.listApprovals(), /load approvals/);
 });
+
+test("phone palettes stay neutral with high contrast body and secondary text", async () => {
+  const { themeForScheme } = await import("../src/theme.ts");
+  for (const scheme of ["dark", "light"]) {
+    const theme = themeForScheme(scheme);
+    assert.equal(theme.mode, scheme);
+    for (const [key, value] of Object.entries(theme)) {
+      if (key !== "mode") assert.match(value, /^#([\da-f]{2})\1\1$/i, key);
+    }
+    const luminance = (hex) => {
+      const n = parseInt(hex.slice(1, 3), 16) / 255;
+      return 0.05 + (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4);
+    };
+    for (const fore of [theme.ink, theme.muted]) {
+      for (const back of [theme.bg, theme.surface, theme.surfaceElevated]) {
+        const ratio = luminance(fore) / luminance(back);
+        assert.ok(Math.max(ratio, 1 / ratio) >= 4.5);
+      }
+    }
+  }
+});

@@ -196,9 +196,9 @@ export function RunDetailScreen({
           <Pressable
             disabled={busy}
             onPress={() => handleLifecycle("cancel")}
-            style={[styles.btn, { borderColor: theme.statusFailed }]}
+            style={[styles.btn, { borderColor: theme.ink }]}
           >
-            <Text style={{ color: theme.statusFailed, fontSize: 12, fontWeight: "600" }}>Stop</Text>
+            <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Stop</Text>
           </Pressable>
         ) : run?.limit ? (
           <Pressable
@@ -232,7 +232,7 @@ export function RunDetailScreen({
       </View>
 
       {error ? (
-        <Text style={{ color: theme.statusFailed, fontSize: 12, paddingHorizontal: 12, paddingTop: 8 }}>
+        <Text style={{ color: theme.ink, fontSize: 12, paddingHorizontal: 12, paddingTop: 8 }}>
           {error}
         </Text>
       ) : null}
@@ -243,9 +243,9 @@ export function RunDetailScreen({
             {runApprovals.map((apr) => (
               <View
                 key={apr.id}
-                style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.statusBlocked }]}
+                style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.ink }]}
               >
-                <Text style={{ color: theme.statusBlocked, fontSize: 11, fontWeight: "700" }}>
+                <Text style={{ color: theme.ink, fontSize: 11, fontWeight: "700" }}>
                   APPROVAL · {apr.tool}
                 </Text>
                 <Text style={{ color: theme.ink, fontSize: 13 }}>
@@ -266,9 +266,9 @@ export function RunDetailScreen({
                       await client.decideApproval(apr.id, "deny");
                       await onRefreshParent();
                     }}
-                    style={[styles.btn, { borderColor: theme.statusFailed }]}
+                    style={[styles.btn, { borderColor: theme.ink }]}
                   >
-                    <Text style={{ color: theme.statusFailed, fontSize: 12, fontWeight: "600" }}>Deny</Text>
+                    <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Deny</Text>
                   </Pressable>
                 </View>
               </View>
@@ -288,9 +288,9 @@ export function RunDetailScreen({
                         fontWeight: "600",
                         color:
                           p.state === "passed"
-                            ? theme.statusDone
+                            ? theme.ink
                             : p.state === "failed"
-                              ? theme.statusFailed
+                              ? theme.ink
                               : theme.muted,
                       }}
                     >
@@ -337,7 +337,7 @@ export function RunDetailScreen({
               style={[
                 styles.btn,
                 {
-                  borderColor: recording ? theme.statusFailed : theme.line,
+                  borderColor: recording ? theme.ink : theme.line,
                   backgroundColor: recording ? theme.diffDelBg : theme.surfaceElevated,
                 },
               ]}

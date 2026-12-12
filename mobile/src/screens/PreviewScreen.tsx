@@ -123,8 +123,8 @@ export function PreviewScreen({
               <Pressable onPress={() => webRef.current?.reload()} style={[styles.btn, { borderColor: theme.line }]}>
                 <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Reload</Text>
               </Pressable>
-              <Pressable onPress={handleStop} style={[styles.btn, { borderColor: theme.statusFailed }]}>
-                <Text style={{ color: theme.statusFailed, fontSize: 12, fontWeight: "600" }}>Stop</Text>
+              <Pressable onPress={handleStop} style={[styles.btn, { borderColor: theme.ink }]}>
+                <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Stop</Text>
               </Pressable>
             </>
           ) : (
@@ -141,15 +141,15 @@ export function PreviewScreen({
             <Switch
               value={designMode}
               onValueChange={setDesignMode}
-              trackColor={{ false: theme.line, true: theme.statusDone }}
+              trackColor={{ false: theme.line, true: theme.ink }}
             />
           </View>
         ) : null}
       </View>
 
       {error ? (
-        <View style={[styles.msgBox, { borderColor: theme.statusFailed }]}>
-          <Text style={{ color: theme.statusFailed, fontSize: 12 }}>{error}</Text>
+        <View style={[styles.msgBox, { borderColor: theme.ink }]}>
+          <Text style={{ color: theme.ink, fontSize: 12 }}>{error}</Text>
         </View>
       ) : null}
 

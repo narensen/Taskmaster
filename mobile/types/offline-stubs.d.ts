@@ -17,12 +17,20 @@ declare module "react-native" {
     nativeEvent: T;
   }
 
-  export interface ViewProps {
+  export interface AccessibilityProps {
+    accessibilityLabel?: string;
+    accessibilityHint?: string;
+    accessibilityRole?: string;
+    accessibilityState?: { selected?: boolean; expanded?: boolean; disabled?: boolean; checked?: boolean };
+    accessibilityLiveRegion?: "polite" | "assertive" | "none";
+    onAccessibilityEscape?: () => void;
+  }
+  export interface ViewProps extends AccessibilityProps {
     style?: StyleProp<ViewStyle>;
     children?: React.ReactNode;
     testID?: string;
   }
-  export interface TextProps {
+  export interface TextProps extends AccessibilityProps {
     style?: StyleProp<TextStyle>;
     children?: React.ReactNode;
     numberOfLines?: number;
@@ -36,6 +44,7 @@ declare module "react-native" {
     refreshControl?: React.ReactElement;
   }
   export interface FlatListProps<ItemT> extends ViewProps {
+    keyboardShouldPersistTaps?: "always" | "never" | "handled";
     data: ReadonlyArray<ItemT> | null | undefined;
     renderItem: (info: { item: ItemT; index: number }) => React.ReactElement | null;
     keyExtractor?: (item: ItemT, index: number) => string;
@@ -44,7 +53,8 @@ declare module "react-native" {
     contentContainerStyle?: StyleProp<ViewStyle>;
     refreshControl?: React.ReactElement;
   }
-  export interface PressableProps extends ViewProps {
+  export interface PressableProps extends Omit<ViewProps, "style"> {
+    style?: StyleProp<ViewStyle> | ((state: { pressed: boolean }) => StyleProp<ViewStyle>);
     onPress?: () => void;
     onPressIn?: () => void;
     onPressOut?: () => void;
@@ -53,7 +63,7 @@ declare module "react-native" {
     accessibilityLabel?: string;
     accessibilityRole?: string;
   }
-  export interface TextInputProps {
+  export interface TextInputProps extends AccessibilityProps {
     value?: string;
     onChangeText?: (text: string) => void;
     placeholder?: string;
@@ -68,7 +78,7 @@ declare module "react-native" {
     onSubmitEditing?: () => void;
     editable?: boolean;
   }
-  export interface SwitchProps {
+  export interface SwitchProps extends AccessibilityProps {
     value?: boolean;
     onValueChange?: (value: boolean) => void;
     trackColor?: { false?: ColorValue; true?: ColorValue };
@@ -101,6 +111,7 @@ declare module "react-native" {
 
   export const StyleSheet: {
     create<T extends Record<string, ViewStyle | TextStyle>>(styles: T): T;
+    flatten(style: StyleProp<TextStyle>): TextStyle;
     hairlineWidth: number;
   };
   export const Platform: {
@@ -108,6 +119,10 @@ declare module "react-native" {
     select<T>(specifics: Partial<Record<"ios" | "android" | "web" | "default", T>>): T | undefined;
   };
   export function useColorScheme(): "light" | "dark" | null | undefined;
+  export const Modal: React.ComponentType<ViewProps & { visible: boolean; onRequestClose: () => void }>;
+  export const BackHandler: {
+    addEventListener(type: "hardwareBackPress", listener: () => boolean): { remove(): void };
+  };
   export const AppState: {
     currentState: string;
     addEventListener(
@@ -259,4 +274,21 @@ declare module "react-native-webview" {
     ref?: React.Ref<{ injectJavaScript(script: string): void; reload(): void }>;
   }
   export const WebView: React.ComponentType<WebViewProps>;
+}
+
+declare module "expo-font" {
+  export function useFonts(fonts: Record<string, number>): [boolean, Error | null];
+}
+declare module "@expo-google-fonts/geist" {
+  export const Geist_400Regular: number;
+  export const Geist_600SemiBold: number;
+}
+declare module "@expo-google-fonts/ubuntu-mono" {
+  export const UbuntuMono_400Regular: number;
+}
+declare module "react-native-safe-area-context" {
+  import type * as React from "react";
+  import type { ViewProps } from "react-native";
+  export const SafeAreaProvider: React.ComponentType<ViewProps>;
+  export const SafeAreaView: React.ComponentType<ViewProps>;
 }

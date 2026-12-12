@@ -260,8 +260,8 @@ export function PairScreen({ theme, initialLink, onPaired, onCancel }: PairScree
       </View>
 
       {error ? (
-        <View style={[styles.errorBox, { borderColor: theme.statusFailed }]}>
-          <Text style={{ color: theme.statusFailed, fontSize: 13 }}>{error}</Text>
+        <View style={[styles.errorBox, { borderColor: theme.ink }]}>
+          <Text style={{ color: theme.ink, fontSize: 13 }}>{error}</Text>
         </View>
       ) : null}
 

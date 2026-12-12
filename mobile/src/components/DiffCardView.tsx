@@ -45,8 +45,8 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
           {cards.length} {cards.length === 1 ? "file" : "files"}
         </Text>
         <View style={styles.statGroup}>
-          <Text style={[styles.statAdd, { color: theme.statusDone }]}>+{totalAdd}</Text>
-          <Text style={[styles.statDel, { color: theme.statusFailed }]}>-{totalDel}</Text>
+          <Text style={[styles.statAdd, { color: theme.ink }]}>+{totalAdd}</Text>
+          <Text style={[styles.statDel, { color: theme.ink }]}>-{totalDel}</Text>
         </View>
       </View>
 
@@ -87,7 +87,7 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
                   {current.layer}
                 </Text>
                 {current.riskTag ? (
-                  <Text style={[styles.riskTag, { color: theme.statusBlocked, borderColor: theme.statusBlocked }]}>
+                  <Text style={[styles.riskTag, { color: theme.ink, borderColor: theme.ink }]}>
                     {current.riskTag}
                   </Text>
                 ) : null}
@@ -97,8 +97,8 @@ export function DiffCardView({ rawDiff, theme, onAskAboutFile }: DiffCardViewPro
               </Text>
             </View>
             <View style={styles.statGroup}>
-              <Text style={[styles.statAdd, { color: theme.statusDone }]}>+{current.additions}</Text>
-              <Text style={[styles.statDel, { color: theme.statusFailed }]}>-{current.deletions}</Text>
+              <Text style={[styles.statAdd, { color: theme.ink }]}>+{current.additions}</Text>
+              <Text style={[styles.statDel, { color: theme.ink }]}>-{current.deletions}</Text>
             </View>
           </View>
 

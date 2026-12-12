@@ -3,7 +3,7 @@
 //    with rich semantic visual coding, SVG bezier dependency edges, live diff stats, and status pulses.
 // 2. Node Focus Drawer with Targeted Soft-Steer (notes straight to `page:<id>`), Restart, Diff, and Stream jump.
 
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -126,6 +126,23 @@ export function MissionLens({
   const [testingRfc, setTestingRfc] = useState(false);
 
   const activePlan = plan;
+  const viewport = useRef<HTMLDivElement>(null);
+  const inspector = useRef<HTMLElement>(null);
+  const [width, setWidth] = useState(0);
+  const hasPlan = !!activePlan;
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    // One observer per visible plan. Resizing its panel costs one width read.
+    const read = () => setWidth(el.clientWidth);
+    read();
+    const observer = new ResizeObserver(read);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasPlan]);
+  useLayoutEffect(() => {
+    if (selectedId) inspector.current?.focus();
+  }, [selectedId]);
 
   // Build DAG geometry
   const graph = useMemo(() => {
@@ -242,6 +259,7 @@ export function MissionLens({
     };
   }, [activePlan, detail, surfaces]);
 
+  const stacked = graph.totalW > width;
   const selected = selectedId ? graph.nodeById.get(selectedId) ?? null : null;
 
   const sendSteer = async () => {
@@ -289,13 +307,13 @@ export function MissionLens({
       <div className="mission-empty" data-testid="mission-lens">
         <div className="mission-empty-card">
           <Sparkles size={22} className="mission-ico-accent" aria-hidden />
-          <h3>{detail.mode === "agent" ? "Direct Agent Thread" : "Waiting for execution plan"}</h3>
+          <h3>{detail.mode === "agent" ? "Direct agent" : "Project plan"}</h3>
           <p className="muted">
             {detail.mode === "agent"
-              ? "This run owns the workspace directly without a master planning step. Switch to Stream to follow live edits or Swarm to spawn parallel specialists."
+              ? "Follow edits in Activity or assign more work in Agents."
               : detail.phase === "planning"
-                ? "The Master is inspecting the repository and drafting parallel work units and shared contracts…"
-                : "This run has no structured DAG plan yet."}
+                ? "The project plan is being prepared…"
+                : "No plan was recorded for this run."}
           </p>
         </div>
       </div>
@@ -361,10 +379,9 @@ export function MissionLens({
         </div>
       </div>
 
-      {/* Visual Spatial DAG Canvas */}
-      <div className="dag-viewport" role="region" aria-label="Execution DAG">
-        <div className="dag-stage" style={{ width: graph.totalW, height: graph.totalH }}>
-          <svg className="dag-edges" width={graph.totalW} height={graph.totalH} aria-hidden>
+      <div ref={viewport} className="dag-viewport" role="region" aria-label="Plan dependencies">
+        <div className={stacked ? "plan-list" : "dag-stage"} style={stacked ? undefined : { width: graph.totalW, height: graph.totalH }}>
+          {!stacked && <svg className="dag-edges" width={graph.totalW} height={graph.totalH} aria-hidden>
             <defs>
               <marker id="dag-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="currentColor" />
@@ -378,7 +395,7 @@ export function MissionLens({
                 markerEnd="url(#dag-arrow)"
               />
             ))}
-          </svg>
+          </svg>}
 
           {/* Contracts Column */}
           {graph.hasContracts && (
@@ -416,6 +433,7 @@ export function MissionLens({
                 type="button"
                 className={`dag-node dag-unit-node ${statusClass(st)} ${isSel ? "selected" : ""}`}
                 style={{ left: node.x, top: node.y, width: NODE_W, height: NODE_H }}
+                aria-expanded={isSel}
                 onClick={() => setSelectedId(isSel ? null : p.id)}
                 data-testid={`dag-node-${p.id}`}
               >
@@ -435,6 +453,7 @@ export function MissionLens({
                     )}
                   </span>
                 </div>
+                {stacked && !!p.depends_on?.length && <span className="muted small">After {p.depends_on.join(", ")}</span>}
                 <GlobFiles glob={p.owned_glob} max={4} interactive={false} edited={node.surface?.summary.editedFiles} className="dag-node-files" />
                 <div className="dag-node-brief">
                   {/* Until its agent's transcript has loaded, a unit shows its brief, not "Queued". */}
@@ -481,9 +500,9 @@ export function MissionLens({
                   ? `Merged into ${detail.base || "branch"}`
                   : "Run completed"
                 : detail.phase === "verifying"
-                  ? "Running deterministic project checks…"
+                  ? "Running project checks…"
                   : detail.phase === "reviewing"
-                    ? "Cross-family adversarial review…"
+                    ? "Reviewing changes…"
                     : "Static checks, tests, and safe merge"}
             </div>
             <div className="dag-node-foot mono">
@@ -500,21 +519,21 @@ export function MissionLens({
 
       {/* Node Focus Drawer (Inspect + Targeted Soft-Steer) */}
       {selected && (
-        <section className="mission-drawer" aria-label={`Unit ${selected.page.id} details`}>
+        <section ref={inspector} tabIndex={-1} className="mission-drawer" aria-label={`Unit ${selected.page.id} details`}>
           <header className="mission-drawer-head">
             <div className="row gap">
               <StateGlyph state={shownPageState(selected.view?.state, detail)} />
               <h3>{selected.page.id}</h3>
-              {selected.page.difficulty && <span className="studio-pill tone-violet">{selected.page.difficulty}</span>}
-              {selected.view?.tier && <span className="studio-pill tone-muted">tier: {selected.view.tier}</span>}
+              {selected.page.difficulty && <span className="muted small">{selected.page.difficulty}</span>}
+              {selected.view?.tier && <span className="muted small">tier: {selected.view.tier}</span>}
             </div>
             <div className="row gap">
               <button
                 type="button"
                 className="ghost small"
-                onClick={() => onJumpToStream(`page:${selected.page.id}`)}
+                onClick={() => onJumpToStream(selected.surface?.id ?? `page:${selected.page.id}`)}
               >
-                <ArrowRight size={13} aria-hidden /> Stream
+                <ArrowRight size={13} aria-hidden /> Activity
               </button>
               <button type="button" className="ghost small" onClick={() => onOpenDiff(selected.page.id)}>
                 Diff
@@ -527,7 +546,10 @@ export function MissionLens({
               >
                 <RotateCw size={13} aria-hidden /> Restart unit
               </button>
-              <button type="button" className="icon" aria-label="Close inspector" onClick={() => setSelectedId(null)}>
+              <button type="button" className="icon" aria-label="Close inspector" onClick={() => {
+                setSelectedId(null);
+                viewport.current?.querySelector<HTMLButtonElement>("[aria-expanded=true]")?.focus();
+              }}>
                 <X size={15} />
               </button>
             </div>
@@ -549,7 +571,7 @@ export function MissionLens({
                 <div className="mission-deps-row">
                   <span className="mission-field-label">Depends on:</span>
                   {selected.page.depends_on!.map((d) => (
-                    <button key={d} type="button" className="studio-pill tone-indigo" onClick={() => setSelectedId(d)}>
+                    <button key={d} type="button" className="link small" onClick={() => setSelectedId(d)}>
                       {d}
                     </button>
                   ))}
@@ -602,7 +624,7 @@ export function MissionLens({
           <div className="row between gap wrap">
             <div className="row gap">
               <FileCode2 size={14} aria-hidden />
-              <strong>Shared Contracts ({activePlan.contracts.length})</strong>
+              <strong>Shared contracts ({activePlan.contracts.length})</strong>
             </div>
             <div className="row gap wrap">
               {activePlan.contracts.map((c) => (

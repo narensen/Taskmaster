@@ -108,3 +108,50 @@
 .run-checks li { display: flex; align-items: baseline; gap: 12px; font-size: 13px; padding-block: 6px; border-bottom: 1px solid var(--line); }
 .run-checks li span:first-child { flex: 1; overflow-wrap: anywhere; }
 .run-checks strong { font-weight: 500; }
+
+.run-main .mission-lens .dag-viewport { min-width: 0; max-width: 100%; }
+.mission-lens .dag-stage { margin-inline: auto; }
+.mission-lens .plan-list { display: grid; grid-template-columns: minmax(0, 1fr); }
+.shell .mission-lens .plan-list .dag-node {
+  position: static;
+  width: 100% !important;
+  height: auto !important;
+  min-height: 0;
+  white-space: normal;
+  gap: 8px;
+  background: var(--bg);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  overflow-wrap: anywhere;
+}
+.shell .plan-list .dag-node:is(.selected, :hover) { background: var(--bg-elev); }
+.shell .plan-list .dag-node:last-child { border: 0; }
+.shell .mission-lens .dag-mini-pill { color: var(--muted); padding: 0; border: 0; background: none; }
+.shell .mission-drawer :is(.row, .mission-steer-row) { min-width: 0; flex-wrap: wrap; }
+.shell .mission-drawer-grid { grid-template-columns: repeat(auto-fit,minmax(min(280px,100%),1fr)); }
+.shell .mission-drawer-col { min-width: 0; overflow-wrap: anywhere; }
+.shell .mission-drawer:focus-visible { outline: 2px solid var(--muted); }
+.shell.theme-dark .mission-lens :is(.dag-node-kind,.mission-stat,.dag-ico) { color: var(--ink-2); }
+.shell.theme-dark .mission-lens .dag-edge { stroke: var(--muted); }
+.shell.theme-dark .mission-lens .dag-node { border-color: var(--line-strong); }
+.shell .telemetry-top { container-type: inline-size; }
+.shell .telemetry-top .telemetry-kpi-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1px; background: var(--line); }
+.shell .telemetry-top .telemetry-kpi-grid .kpi-card {
+  min-width: 0;
+  padding: 14px;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+}
+.shell .telemetry-top .kpi-card :is(.kpi-label, .kpi-value, svg) { color: var(--ink); }
+.shell .telemetry-top .kpi-card :is(.kpi-label, .kpi-sub) { white-space: normal; }
+@container (min-width: 780px) {
+  .shell .telemetry-top .telemetry-kpi-grid { grid-template-columns: repeat(4,minmax(0,1fr)); }
+}
+.run-main :is(.mission-lens, .telemetry-lens, .review-studio) { width: 100%; min-width: 0; }
+.run-main .mission-lens .dag-viewport { flex-shrink: 0; }
+.run-main .plan-list .dag-node { align-items: stretch; text-align: left; }

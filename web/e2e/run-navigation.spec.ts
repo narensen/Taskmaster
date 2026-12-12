@@ -81,3 +81,22 @@ test("a merge and passed units never stand in for missing or timed-out checks", 
   await expect(page.getByTestId("done-checks-meta")).toHaveText("No check results recorded.");
   await expect(page.getByTestId("done-summary")).not.toContainText("all checks passed");
 });
+
+test("the plan adapts to the available pane and the unit inspector returns focus", async ({ daemon, openFixture, page }) => {
+  await finishedRun(daemon.fixture!, "plan-width", planForPage("listings"));
+  await openFixture("/runs/plan-width?lens=mission");
+  const plan = page.getByRole("region", { name: "Plan dependencies" });
+  await expect(plan.locator("svg.dag-edges")).toBeVisible();
+  await page.setViewportSize({ width: 320, height: 700 });
+  const unit = page.getByTestId("dag-node-listings");
+  await expect(unit).toBeVisible();
+  await expect.poll(() => plan.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  await unit.click();
+  await expect(page.getByRole("region", { name: "Unit listings details" })).toBeFocused();
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  await expect(unit).toBeFocused();
+  await page.getByTestId("lens-telemetry").click();
+  const usage = page.locator(".telemetry-kpi-grid");
+  await expect(usage).toBeVisible();
+  expect(await usage.evaluate((grid) => new Set([...grid.children].map((child) => child.getBoundingClientRect().top)).size)).toBe(2);
+});

@@ -2814,7 +2814,7 @@ async fn run_ledger(
 
 async fn run_changes(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     app.known(&id)?;
-    ok(json!({ "changes": app.records().changes(&id)? }))
+    ok(json!({ "changes": app.records().project_changes(&id)? }))
 }
 
 async fn run_attempts(State(app): State<Arc<App>>, UrlPath((id, page)): UrlPath<(String, String)>) -> Reply {

@@ -412,6 +412,28 @@ impl Records {
         self.lines(&format!("runs/{run}/changes.jsonl"))
     }
 
+    /// The user-facing change log. Keep fileless events such as waived checks,
+    /// but omit entries that only touched machine state. Replay keeps the originals.
+    pub fn project_changes(&self, run: &str) -> anyhow::Result<Vec<ChangeEntry>> {
+        let mut changes = self.changes(run)?;
+        changes.retain_mut(|change| {
+            let fileless = change.files.is_empty();
+            change.files.retain(|file| !tm_core::is_internal_path(file));
+            fileless || !change.files.is_empty()
+        });
+        Ok(changes)
+    }
+
+    pub fn page_files(&self, run: &str, page: &str) -> anyhow::Result<Vec<String>> {
+        let mut files: Vec<_> = self.project_changes(run)?.into_iter()
+            .filter(|change| change.page.as_deref() == Some(page))
+            .flat_map(|change| change.files)
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
     pub fn save_changes(&self, run: &str, changes: &[ChangeEntry]) -> anyhow::Result<()> {
         self.save_lines(&format!("runs/{run}/changes.jsonl"), changes)
     }

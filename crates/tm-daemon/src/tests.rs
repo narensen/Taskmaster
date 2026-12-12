@@ -3741,6 +3741,92 @@ mod http {
     }
 
     #[tokio::test]
+    async fn run_changes_exclude_internal_files_and_keep_page_scopes_literal() {
+        let tmp = seeded("run-changes");
+        let project = &tmp.0;
+        let base = crate::git::head(project).unwrap();
+        for (name, contents) in [
+            (".flow/files/README.md.json", "generated graph\n"),
+            (".taskmaster/CHANGES.md", "generated log\n"),
+            ("README.md", "mentions .flow/ in real text\n"),
+            ("src/[a].ts", "page a\n"),
+            ("src/a.ts", "page b\n"),
+            ("src/.flow/file", "nested\n"),
+            (".taskmaster.toml", "config\n"),
+        ] {
+            let path = project.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        git(project, &["add", "-A"]);
+        git(project, &["commit", "-qm", "build"]);
+        let records = Records::files(project);
+        records.save_request("visible", &Default::default()).unwrap();
+        records.save_meta("visible", &crate::store::Meta {
+            parallel: 1, branch: Some("main".into()), base: Some(base.clone()),
+            template: None, focused: false, computer_use: None,
+        }).unwrap();
+        records.save_events("visible", &[
+            Event::PlanReady(plan(&[("a", &[]), ("b", &[])])),
+            Event::PlanApproved,
+            Event::WorkerFinished { page: "a".into(), outcome: tm_core::WorkerOutcome::Passed },
+            Event::WorkerFinished { page: "b".into(), outcome: tm_core::WorkerOutcome::Passed },
+            Event::VerifyFinished { ok: true, failing: Default::default() },
+        ]).unwrap();
+        let change = |page: &str, files: &[&str]| tm_core::ChangeEntry {
+            at: crate::time::rfc3339_now(), kind: tm_core::ChangeKind::PageBuilt,
+            page: Some(page.into()), commit: None, model: None,
+            files: files.iter().map(|p| p.to_string()).collect(), keys: vec![], summary: page.into(),
+        };
+        let original = [
+            change("a", &[".flow/files/README.md.json", "src/[a].ts"]),
+            change("b", &["src/a.ts", ".taskmaster/CHANGES.md"]),
+            change("internal", &[".taskmaster/CHANGES.md"]),
+        ];
+        records.save_changes("visible", &original).unwrap();
+        let (_server, mut client, code) = server(&tmp, &World::new(Mode::Write)).await;
+        let (_, paired) = client.post("/api/pair", json!({ "code": code })).await;
+        client.token = Some(paired["token"].as_str().unwrap().to_string());
+
+        let (_, all) = client.get("/api/runs/visible/diff").await;
+        let diff = all["diff"].as_str().unwrap();
+        assert_eq!(diff.matches("diff --git ").count(), 5, "{diff}");
+        assert!(diff.contains("+mentions .flow/") && diff.contains("+nested") && diff.contains("+config"));
+        assert!(!diff.contains("generated"));
+        let (_, scoped) = client.get("/api/runs/visible/diff?scope=page&page=a").await;
+        let diff = scoped["diff"].as_str().unwrap();
+        assert!(diff.contains("+page a") && diff.matches("diff --git ").count() == 1, "{diff}");
+        for page in ["internal", "unknown"] {
+            let (_, empty) = client.get(&format!("/api/runs/visible/diff?scope=page&page={page}")).await;
+            assert_eq!(empty["diff"], "");
+        }
+        let (_, stats) = client.get("/api/runs/visible/diff-stats").await;
+        assert_eq!(stats["total"], json!({ "files": 5, "added": 5, "removed": 1 }));
+        assert_eq!(stats["pages"]["a"], json!({ "files": 1, "added": 1, "removed": 0 }));
+        assert_eq!(stats["pages"]["b"], stats["pages"]["a"]);
+        assert!(stats["pages"]["internal"].is_null());
+        let (_, tour) = client.get("/api/runs/visible/tour").await;
+        assert_eq!(tour["summary"]["total_files"], 5);
+        assert_eq!(tour["summary"]["total_added"], 5);
+        let (_, stack) = client.post("/api/runs/visible/pr/stack", json!({ "dry_run": true })).await;
+        let layers = stack["layers"].as_array().unwrap();
+        assert_eq!(layers.iter().map(|l| l["files"].as_array().unwrap().len()).sum::<usize>(), 5);
+        assert_eq!(crate::race::diff_size(project, Some(&base), Some("main")), Some((5, 5, 1)));
+        let handoff = crate::handoff::diff_stat(project, &Value::Null, Some(&base), Some("main"));
+        assert!(handoff.contains("README.md") && !handoff.contains("README.md.json") && !handoff.contains(".taskmaster/"));
+
+        let (_, changes) = client.get("/api/runs/visible/changes").await;
+        assert_eq!(changes["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(changes["changes"][0]["files"], json!(["src/[a].ts"]));
+        assert_eq!(changes["changes"][1]["files"], json!(["src/a.ts"]));
+        let (_, bundle) = client.get("/api/runs/visible/bundle").await;
+        assert_eq!(bundle["changes"], changes["changes"]);
+        let (_, run) = client.get("/api/runs/visible").await;
+        assert_eq!(run["report"]["files"], json!(["src/[a].ts", "src/a.ts"]));
+        assert_eq!(records.changes("visible").unwrap(), original);
+    }
+
+    #[tokio::test]
     async fn phase3_review_tour_inline_save_stacked_prs_and_git_workbench_roundtrip() {
         let tmp = repo("api-phase3-workbench");
         let world = World::new(Mode::Write);

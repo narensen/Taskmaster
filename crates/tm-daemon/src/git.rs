@@ -7,6 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use sha2::{Digest, Sha256};
+pub use tm_review::git::{project_args, project_diff};
+
+/// NUL termination keeps filenames literal for page ownership and review layers.
+pub fn project_numstat(repo: &Path, options: &[&str]) -> anyhow::Result<Vec<(String, usize, usize)>> {
+    let mut args = vec!["diff", "--numstat", "-z"];
+    args.extend(project_args(options));
+    Ok(crate::review_tour::parse_numstat(&git_readonly(repo, &args)?))
+}
 
 /// [`git`], with the output as bytes: a file's content, which need not be text.
 pub fn git_bytes(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
@@ -104,14 +112,9 @@ pub fn summarize_changes(worktree: &Path, changes: &[Change]) -> String {
         return "0 files changed".to_string();
     }
     let mut numstat: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
-    if let Ok(raw) = git_readonly(worktree, &["diff", "--no-renames", "--numstat", "-z", "HEAD"]) {
-        for rec in raw.split('\0').filter(|s| !s.is_empty()) {
-            let mut cols = rec.splitn(3, '\t');
-            if let (Some(a), Some(d), Some(path)) = (cols.next(), cols.next(), cols.next()) {
-                let ins = a.parse::<usize>().unwrap_or(0);
-                let del = d.parse::<usize>().unwrap_or(0);
-                numstat.insert(path.to_string(), (ins, del));
-            }
+    if let Ok(stats) = project_numstat(worktree, &["--no-renames", "HEAD"]) {
+        for (path, ins, del) in stats {
+            numstat.insert(path, (ins, del));
         }
     }
     let mut total_ins = 0usize;
@@ -653,7 +656,7 @@ pub fn is_artifact(path: &str) -> bool {
 /// changes, so call it only on a worktree that is about to be thrown away.
 pub fn worktree_diff(repo: &Path) -> anyhow::Result<String> {
     git(repo, &["add", "-A"])?;
-    git(repo, &["diff", "--cached", "--no-color", "--no-ext-diff", "HEAD"])
+    project_diff(repo, &["--cached", "--no-color", "--no-ext-diff", "HEAD"], &[])
 }
 
 fn parse_name_status(out: &str) -> Vec<Change> {
@@ -1607,18 +1610,18 @@ pub fn abort_merge_or_rebase(repo: &Path) -> anyhow::Result<String> {
 }
 
 pub fn working_diff(repo: &Path, staged: bool, path: Option<&str>) -> anyhow::Result<String> {
-    let mut args = vec!["diff", "--no-color"];
+    let mut args = vec!["--no-color"];
     if staged {
         args.push("--cached");
     }
+    let mut paths = Vec::new();
     if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
         if !safe_rel(p) {
             bail!("refusing unsafe path `{p}`");
         }
-        args.push("--");
-        args.push(p);
+        paths.push(p.to_string());
     }
-    git(repo, &args)
+    project_diff(repo, &args, &paths)
 }
 
 /// Apply or reverse a single-hunk unified patch against `repo` (index when `cached`, working tree otherwise).

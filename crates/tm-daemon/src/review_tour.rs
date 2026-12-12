@@ -286,20 +286,29 @@ fn static_security_badge(path: &str) -> Option<RiskBadge> {
     None
 }
 
-/// Parse `git diff --numstat` output into `(path, added, removed)` entries.
+/// Parse `git diff --numstat` output, including literal names from `-z`.
 pub fn parse_numstat(text: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split('\t');
+    let nul = text.contains('\0');
+    let mut rows = text.split_terminator(if nul { '\0' } else { '\n' });
+    while let Some(line) = rows.next() {
+        let mut parts = line.splitn(3, '\t');
         let (Some(a), Some(r), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
+        // A rename has an empty third field followed by two NUL-terminated paths.
+        let path = if nul && path.is_empty() {
+            let Some(destination) = rows.nth(1) else { break };
+            destination
+        } else {
+            path
+        };
+        if path.is_empty() || tm_core::is_internal_path(path) {
+            continue;
+        }
         let added = a.parse::<usize>().unwrap_or(0);
         let removed = r.parse::<usize>().unwrap_or(0);
-        let clean = path.trim();
-        if !clean.is_empty() {
-            out.push((clean.to_string(), added, removed));
-        }
+        out.push((path.to_string(), added, removed));
     }
     out
 }

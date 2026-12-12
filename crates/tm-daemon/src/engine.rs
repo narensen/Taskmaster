@@ -3911,7 +3911,7 @@ impl Driver {
             self.active_syncs.remove(&page);
             let mut diff_summary = Vec::new();
             for (_, product) in &products {
-                if let Ok(out) = git::git_readonly(&product.worktree, &["status", "--short"]) {
+                if let Ok(out) = git::git_readonly(&product.worktree, &git::project_args(&["status", "--short"])) {
                     let s = out.trim();
                     if !s.is_empty() {
                         diff_summary.push(s.to_string());
@@ -4131,6 +4131,7 @@ impl Driver {
                     git::worktree_changes(&p.worktree)
                         .unwrap_or_default()
                         .into_iter()
+                        .filter(|c| !tm_core::is_internal_path(&c.path))
                         .filter(|c| !self.is_synced_or_unchanged(&p.worktree, c))
                         .map(|c| c.path)
                 })
@@ -4274,7 +4275,7 @@ impl Driver {
             .unwrap_or_default()
             .into_iter()
             .filter(|c| !self.is_synced_or_unchanged(&product.worktree, c))
-            .filter(|c| !tm_verify::is_flow_path(&c.path))
+            .filter(|c| !tm_core::is_internal_path(&c.path))
             .map(|c| c.path)
             .collect();
         let partial_note = if changed_files.is_empty() {
@@ -4487,7 +4488,7 @@ impl Driver {
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|c| !self.is_synced_or_unchanged(&p.worktree, c))
-                    .filter(|c| !tm_verify::is_flow_path(&c.path))
+                    .filter(|c| !tm_core::is_internal_path(&c.path))
                     .collect();
                 let paths: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
                 let owned_ok = !paths.is_empty()
@@ -5262,7 +5263,7 @@ impl Driver {
                 list.into_iter()
                     .filter(|c| !self.is_synced_or_unchanged(&product.worktree, c))
                     .filter(|c| ignored.is_none_or(|map| !is_unchanged_setup_artifact(&product.worktree, c, map)))
-                    .filter(|c| !tm_verify::is_flow_path(&c.path))
+                    .filter(|c| !tm_core::is_internal_path(&c.path))
                     .collect()
             })
             .unwrap_or_default();
@@ -5852,33 +5853,19 @@ impl Driver {
         let mut out = self.shared_prefix().unwrap_or_default();
         let base = self.records.meta(&self.id).ok().flatten().and_then(|m| m.base);
         if let Some(base) = base {
-            if let Ok(output) = std::process::Command::new("git")
-                .arg("-C")
-                .arg(worktree)
-                .args(["diff", "--no-color", "--stat", &base, "--", ".", ":!.taskmaster", ":!.flow"])
-                .output()
-                && output.status.success()
+            if let Ok(stat) = git::project_diff(worktree, &["--no-color", "--stat", &base], &[])
+                && !stat.trim().is_empty()
             {
-                let stat = String::from_utf8_lossy(&output.stdout);
-                if !stat.trim().is_empty() {
-                    out.push_str("\nRun diff summary:\n");
-                    out.push_str(stat.trim_end());
-                    out.push('\n');
-                }
+                out.push_str("\nRun diff summary:\n");
+                out.push_str(stat.trim_end());
+                out.push('\n');
             }
-            if let Ok(output) = std::process::Command::new("git")
-                .arg("-C")
-                .arg(worktree)
-                .args(["diff", "--no-color", "-U2", &base, "--", ".", ":!.taskmaster", ":!.flow"])
-                .output()
-                && output.status.success()
+            if let Ok(diff) = git::project_diff(worktree, &["--no-color", "-U2", &base], &[])
+                && !diff.trim().is_empty()
             {
-                let diff = String::from_utf8_lossy(&output.stdout);
-                if !diff.trim().is_empty() {
-                    out.push_str("\nRun diff (truncated if large):\n```diff\n");
-                    out.push_str(&clip(diff.trim_end(), 12_000));
-                    out.push_str("\n```\n");
-                }
+                out.push_str("\nRun diff (truncated if large):\n```diff\n");
+                out.push_str(&clip(diff.trim_end(), 12_000));
+                out.push_str("\n```\n");
             }
         }
         out

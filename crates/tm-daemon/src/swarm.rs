@@ -416,7 +416,7 @@ impl SwarmTools {
                     .status();
             }
             if let Some(ref br) = created_branch
-                && let Ok(stat) = crate::git::git(&root, &["diff", "--shortstat", &format!("HEAD..{br}")])
+                && let Ok(stat) = crate::git::project_diff(&root, &["--shortstat", "HEAD", br], &[])
             {
                 let trimmed = stat.trim().to_string();
                 if !trimmed.is_empty() {
@@ -434,9 +434,7 @@ impl SwarmTools {
                         w.tokens = summary.usage.total();
                         w.cost_usd = summary.cost_usd;
                         w.summary = Some(summary_text.clone());
-                        if diff_stat.is_some() {
-                            w.diff_stat = diff_stat.clone();
-                        }
+                        w.diff_stat = diff_stat.clone();
                         w.updated_at = crate::time::rfc3339_now();
                     }
                 });

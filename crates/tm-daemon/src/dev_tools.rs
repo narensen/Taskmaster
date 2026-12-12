@@ -392,8 +392,7 @@ impl DevTools {
     fn handle_write_pr_guide(&self, grant: &Grant, args: &Value) -> Value {
         let root = self.active_root();
         let diff_text = crate::git::working_diff(&root, false, None).unwrap_or_default();
-        let numstat = crate::git::git_readonly(&root, &["diff", "--numstat"]).unwrap_or_default();
-        let stats = crate::review_tour::parse_numstat(&numstat);
+        let stats = crate::git::project_numstat(&root, &[]).unwrap_or_default();
         let tour = crate::review_tour::build_review_tour(&root, &diff_text, stats, None);
         let key = args
             .get("url")

@@ -545,7 +545,7 @@ pub(super) fn build_redacted_bundle(app: &App, id: &str) -> Result<Value, super:
     let view = app.view(id, &run)?;
     let events = records.events(id)?;
     let ledger = records.ledger(id)?;
-    let changes = records.changes(id)?;
+    let changes = records.project_changes(id)?;
     let transcript = records.transcript(id)?;
     let checkpoints = collect_checkpoints(app, id);
 

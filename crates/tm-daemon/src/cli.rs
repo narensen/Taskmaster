@@ -2629,23 +2629,16 @@ fn run_diff(args: DiffArgs) -> anyhow::Result<()> {
     let head = crate::api::desk::resolve_head(&project, &live, &run_id, &branch)
         .with_context(|| format!("branch `{branch}` is gone and its tip commit was not kept"))?;
 
-    let mut git_args: Vec<String> = vec!["diff".into()];
+    let mut options = vec!["--no-color"];
     if args.stat {
-        git_args.push("--stat".into());
+        options.push("--stat");
     }
-    git_args.extend(["--no-color".into(), base.clone(), head.clone()]);
-    if let Some(page) = &args.page {
+    options.extend([base.as_str(), head.as_str()]);
+    let files = if let Some(page) = &args.page {
         if !valid_key(page) {
             bail!("invalid unit id `{page}`");
         }
-        let mut files: Vec<String> = records
-            .changes(&run_id)?
-            .into_iter()
-            .filter(|c| c.page.as_deref() == Some(page.as_str()))
-            .flat_map(|c| c.files)
-            .collect();
-        files.sort();
-        files.dedup();
+        let files = records.page_files(&run_id, page)?;
         if files.is_empty() {
             if args.json {
                 println!(
@@ -2665,12 +2658,12 @@ fn run_diff(args: DiffArgs) -> anyhow::Result<()> {
             }
             return Ok(());
         }
-        git_args.push("--".into());
-        git_args.extend(files);
-    }
+        files
+    } else {
+        Vec::new()
+    };
 
-    let refs: Vec<&str> = git_args.iter().map(String::as_str).collect();
-    let raw = crate::git::git(&project, &refs)?;
+    let raw = crate::git::project_diff(&project, &options, &files)?;
     let text = crate::git::unroot_worktrees(&project, &raw);
     if args.json {
         println!(

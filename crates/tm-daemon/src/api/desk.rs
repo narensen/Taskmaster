@@ -1027,35 +1027,27 @@ fn diff_value(app: &Arc<App>, id: &str, query: &HashMap<String, String>) -> Resu
     let scope = query.get("scope").map(String::as_str).unwrap_or("run");
     // After a merge the branch is gone; its last commit was kept.
     let head = run_head(app, id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
-    let mut args: Vec<String> = vec!["diff".into(), "--no-color".into(), base.clone(), head];
-    match scope {
-        "run" => {}
+    let files = match scope {
+        "run" => Vec::new(),
         "page" => {
             let page = query.get("page").filter(|page| valid_key(page)).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "name a page"))?;
-            let mut files: Vec<String> = app.records().changes(id)?
-                .into_iter()
-                .filter(|change| change.page.as_deref() == Some(page.as_str()))
-                .flat_map(|change| change.files)
-                .collect();
-            files.sort();
-            files.dedup();
+            let files = app.records().page_files(id, page)?;
             if files.is_empty() {
                 return Ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": "" }));
             }
-            args.push("--".into());
-            args.extend(files);
+            files
         }
         _ => return Err(fail(StatusCode::BAD_REQUEST, "scope is run or page; an attempt's diff is in its attempts")),
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let text = git(&app.project(), &refs).map_err(|err| fail(StatusCode::CONFLICT, err))?;
+    };
+    let text = crate::git::project_diff(&app.project(), &["--no-color", &base, &head], &files)
+        .map_err(|err| fail(StatusCode::CONFLICT, redact(&err.to_string())))?;
     let text = crate::git::unroot_worktrees(&app.project(), &text);
     Ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": text }))
 }
 
 /// Fast per-page `+added / -removed` line counts for a run branch using `git diff --numstat`.
 pub async fn diff_stats(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
-    app.known(&id)?;
+    let run = app.known(&id)?;
     let Some(meta) = app.records().meta(&id)? else {
         return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
     };
@@ -1065,7 +1057,7 @@ pub async fn diff_stats(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String
     let Some(head) = run_head(&app, &id, &branch) else {
         return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
     };
-    let Ok(raw) = git(&app.project(), &["diff", "--numstat", &base, &head]) else {
+    let Ok(stats) = crate::git::project_numstat(&app.project(), &[&base, &head]) else {
         return ok(json!({ "pages": {}, "total": { "added": 0, "removed": 0, "files": 0 } }));
     };
     // Map each file path to the page that changed it (from change records, falling back to plan globs).
@@ -1079,30 +1071,18 @@ pub async fn diff_stats(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String
             }
         }
     }
-    let owners = app
-        .records()
-        .events(&id)
-        .ok()
-        .and_then(|evs| tm_core::Run::replay(1, evs).plan)
-        .and_then(|plan| tm_verify::ownership::Owners::from_plan(&plan).ok());
-    let mut pages: HashMap<String, (u64, u64, u64)> = HashMap::new();
-    let mut total_add = 0u64;
-    let mut total_del = 0u64;
-    let mut total_files = 0u64;
-    for line in raw.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let (Some(a), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let add = a.parse::<u64>().unwrap_or(0);
-        let del = d.parse::<u64>().unwrap_or(0);
+    let owners = run.plan.as_ref().and_then(|p| tm_verify::ownership::Owners::from_plan(p).ok());
+    let mut pages: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut total_add = 0;
+    let mut total_del = 0;
+    let total_files = stats.len();
+    for (path, add, del) in stats {
         total_add += add;
         total_del += del;
-        total_files += 1;
         let owner = file_owner
-            .get(path)
+            .get(&path)
             .cloned()
-            .or_else(|| owners.as_ref().and_then(|o| o.owner(path).cloned()));
+            .or_else(|| owners.as_ref().and_then(|o| o.owner(&path).cloned()));
         if let Some(page) = owner {
             let entry = pages.entry(page).or_default();
             entry.0 += add;
@@ -1286,10 +1266,10 @@ pub async fn review_tour(State(app): State<Arc<App>>, UrlPath(id): UrlPath<Strin
     let project = app.project();
     let plan = run.plan.clone();
     let tour = tokio::task::spawn_blocking(move || -> Result<crate::review_tour::ReviewTour, String> {
-        let diff_text = git(&project, &["diff", "--no-color", &base, &head])?;
+        let diff_text = crate::git::project_diff(&project, &["--no-color", &base, &head], &[])
+            .map_err(|err| redact(&err.to_string()))?;
         let diff_text = crate::git::unroot_worktrees(&project, &diff_text);
-        let numstat = git(&project, &["diff", "--numstat", &base, &head]).unwrap_or_default();
-        let stats = crate::review_tour::parse_numstat(&numstat);
+        let stats = crate::git::project_numstat(&project, &[&base, &head]).unwrap_or_default();
         Ok(crate::review_tour::build_review_tour(&project, &diff_text, stats, plan.as_ref()))
     })
     .await
@@ -1426,8 +1406,9 @@ pub async fn open_stacked_prs(
     let run_id = id.clone();
 
     let stacked = tokio::task::spawn_blocking(move || -> Result<Vec<StackLayerPlan>, String> {
-        let numstat = git(&project, &["diff", "--numstat", &base_sha, &head])?;
-        let stats = crate::review_tour::parse_numstat(&numstat);
+        // A stack must remove the old path as well as adding the destination of a rename.
+        let stats = crate::git::project_numstat(&project, &["--no-renames", &base_sha, &head])
+            .map_err(|err| redact(&err.to_string()))?;
         if stats.is_empty() {
             return Err("this run has no file changes to stack".into());
         }
@@ -1526,10 +1507,10 @@ pub async fn open_stacked_prs(
                     // Check if file exists in `head`; if deleted in `head`, remove it from stack layer.
                     let exists_in_head = crate::git::git(&tmp, &["cat-file", "-e", &format!("{head}:{file}")]).is_ok();
                     if exists_in_head {
-                        crate::git::git(&tmp, &["checkout", &head, "--", file])
+                        crate::git::git(&tmp, &["--literal-pathspecs", "checkout", &head, "--", file])
                             .map_err(|e| format!("{e:#}"))?;
                     } else {
-                        let _ = crate::git::git(&tmp, &["rm", "-f", "--quiet", "--", file]);
+                        let _ = crate::git::git(&tmp, &["--literal-pathspecs", "rm", "-f", "--quiet", "--", file]);
                     }
                 }
                 crate::git::git(&tmp, &["add", "-A"]).map_err(|e| format!("{e:#}"))?;

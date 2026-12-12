@@ -656,17 +656,16 @@ pub fn compile_run_summary(
         }
         if matches!(ch.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired | ChangeKind::SharedRepaired) {
             for f in &ch.files {
-                if !f.starts_with(".taskmaster") && f != "CHANGES.md" && f != "ARCHITECTURE.md" && file_seen.insert(f.clone()) {
+                if !tm_core::is_internal_path(f) && file_seen.insert(f.clone()) {
                     files.push(f.clone());
                 }
             }
         }
     }
-    files.truncate(30);
-
     let transcript = records.transcript(run_id).unwrap_or_default();
     let plan_summary = run.plan.as_ref().map(|p| p.summary.as_str()).unwrap_or("");
     let (takeaway, pending) = extract_agent_takeaway_and_notes(&transcript, plan_summary, &files);
+    files.truncate(30);
     let checks = checks_from_timings_and_transcript(tree, timings, &transcript, waived_count);
 
     RunSummaryReport {
@@ -689,6 +688,8 @@ pub fn enrich_live_pending(
     status: &Value,
     mut base: RunSummaryReport,
 ) -> RunSummaryReport {
+    // Older completed runs may have persisted a report before machine files were excluded.
+    base.files.retain(|file| !tm_core::is_internal_path(file));
     let mut live_pending = Vec::new();
 
     for (pid, pstate) in &run.pages {

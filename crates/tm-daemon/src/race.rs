@@ -45,12 +45,7 @@ pub fn run_id(race: &str, provider: &str) -> String {
 
 /// `git diff --shortstat` of what a held run built, as `(files, added, removed)`.
 pub fn diff_size(project: &Path, base: Option<&str>, branch: Option<&str>) -> Option<(u64, u64, u64)> {
-    let (base, branch) = (base?, branch?);
-    let out = std::process::Command::new("git").args(["diff", "--shortstat", &format!("{base}..{branch}")]).current_dir(project).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = crate::git::project_diff(project, &["--shortstat", base?, branch?], &[]).ok()?;
     let number_before = |word: &str| {
         text.split(',').find(|part| part.contains(word)).and_then(|part| part.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
     };

@@ -163,22 +163,18 @@ fn open_failures(events: &[Event], run: &Run) -> Vec<String> {
         .collect()
 }
 
-/// `git diff --stat` of what the run changed: its branch against where it started, or its
-/// merge commit once merged.
+/// Use the whole recorded merge range. The final commit alone can be a graph refresh.
 pub fn diff_stat(project: &Path, status: &Value, base: Option<&str>, branch: Option<&str>) -> String {
-    let range = match (status["merge_commit"].as_str(), base, branch) {
-        (Some(merge), _, _) => format!("{merge}^1..{merge}"),
-        (None, Some(base), Some(branch)) => format!("{base}..{branch}"),
-        _ => return String::new(),
+    let range = if let (Some(from), Some(head)) = (status["merged_from"].as_str(), status["merged_head"].as_str()) {
+        format!("{from}..{head}")
+    } else if let Some(merge) = status["merge_commit"].as_str() {
+        format!("{merge}^1..{merge}")
+    } else if let (Some(base), Some(branch)) = (base, branch) {
+        format!("{base}..{branch}")
+    } else {
+        return String::new();
     };
-    std::process::Command::new("git")
-        .args(["diff", "--stat", "--stat-width=100", &range])
-        .current_dir(project)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
+    crate::git::project_diff(project, &["--stat", "--stat-width=100", &range], &[]).unwrap_or_default()
 }
 
 /// The pending handoff's text (or latest compaction brief), marked used so the next agent gets it.

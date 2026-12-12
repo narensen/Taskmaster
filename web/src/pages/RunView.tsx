@@ -16,7 +16,7 @@ import { Composer, messageText, type ComposerHandle } from "../composer";
 import { phaseLabel, usd } from "../format";
 import { FilesPanel } from "../lazy";
 import { emit, Sheet, toast, undoable, useOn, type Chip } from "../overlay";
-import { ExternalLink, Rich, looksLikePath, openRunInEditor, resolvedPath } from "../paths";
+import { Rich, looksLikePath, openRunInEditor, resolvedPath } from "../paths";
 import { markRunSeen, prefs, rememberRun, setPrefs, usePrefs } from "../prefs";
 import { useSettings } from "../query";
 import { Link, navigate } from "../router";
@@ -461,22 +461,16 @@ export function RunView({ id }: { id: string }) {
     const timer = window.setInterval(loadElicitations, 3000);
     return () => window.clearInterval(timer);
   }, [loadElicitations, detail?.phase, detail?.active, elicitations.length]);
-  const [pr, setPr] = useState<string | null>(null);
   useEffect(() => {
     setDesignCaptures([]);
     setStagedFiles([]);
     setEditingNote(null);
-    setPr(null);
     try {
       setStashText(localStorage.getItem(`taskmaster.stash.${id}`));
     } catch {
       setStashText(null);
     }
   }, [id]);
-  useEffect(() => {
-    const known = detail?.pr_url ?? detail?.flags?.pr_url;
-    if (known) setPr(known);
-  }, [detail?.pr_url, detail?.flags?.pr_url]);
   const handleDesignCapture = useCallback((capture: PreviewCapture) => {
     setDesignCaptures((prev) => {
       const exists = prev.some((c) => c.selector === capture.selector && c.path === capture.path);
@@ -1261,21 +1255,6 @@ export function RunView({ id }: { id: string }) {
               onRestartWorker={(page) => void restartWorker(page)}
             />
           )}
-          {detail.phase === "done" && gh && detail.branch && (
-            <button
-              type="button"
-              className="small"
-              onClick={() =>
-                void api
-                  .draftPr(id)
-                  .then((r) => setPr(r.url))
-                  .catch((err) => toast("The pull request was not drafted", err.message))
-              }
-            >
-              Draft pull request
-            </button>
-          )}
-          {pr && <ExternalLink href={pr}>pull request</ExternalLink>}
           <button
             type="button"
             className="small"
@@ -1368,15 +1347,7 @@ export function RunView({ id }: { id: string }) {
           setPinned((prev) => (prev === nearBottom ? prev : nearBottom));
         }}
       >
-        {(lens === "stream" || lens === "mission") && (
-          <RunMilestones
-            id={id}
-            detail={detail}
-            onApprove={() => void approveNow()}
-            onOpenReview={() => setLens("review")}
-            onReload={() => void data.reload()}
-          />
-        )}
+        {lens === "stream" && <RunMilestones id={id} detail={detail} onReload={() => void data.reload()} />}
         {lens === "mission" && (
           <MissionLens
             id={id}

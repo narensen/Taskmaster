@@ -154,13 +154,16 @@ test("RunView wires interactive agent questions, Swarm lens, and checkpoint-back
   await expect.poll(() => swarmAdded).toMatchObject({ action: "add", name: "charts-helper" });
   await expect(page.getByTestId("swarm-worker-charts-helper")).toBeVisible();
 
-  // 3. Telemetry checkpoint click arms checkpoint_sha in forkRun payload.
+  // The Activity checkpoint form keeps the selected revision, budget and instructions.
   await page.getByTestId("lens-telemetry").click();
   await expect(page.getByTestId("telemetry-lens")).toBeVisible();
-  await page.locator(".checkpoint-node").first().click();
-  await expect(page.getByTestId("fork-selected-checkpoint")).toContainText("1234567");
+  await page.getByTestId("lens-stream").click();
+  await page.getByTestId("run-checkpoints-btn").click();
+  await page.getByLabel("Start from").selectOption({ index: 1 });
+  await page.getByLabel("Budget in USD (optional)").fill("2.50");
+  await page.getByLabel("Instructions (optional)").fill("Try another layout");
   await page.getByTestId("fork-run-btn").click();
-  await expect.poll(() => forkPayload).toMatchObject({ checkpoint_sha: "1234567890abcdef1234567890abcdef12345678" });
+  await expect.poll(() => forkPayload).toMatchObject({ note: "Try another layout", max_cost_usd: 2.5, checkpoint_sha: "1234567890abcdef1234567890abcdef12345678" });
 });
 
 test("Global Sudo/Secret popup captures password securely and finished RunView renders Summary, Checks, and Pending items", async ({ openFixture, page, daemon }) => {

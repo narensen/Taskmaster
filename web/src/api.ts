@@ -2218,7 +2218,7 @@ export const api = {
     call<{ ok: boolean; mode: "restarted" | "queued"; page: string }>("POST", `/api/runs/${enc(id)}/workers/${enc(page)}/restart`, {}),
   updatePlan: (id: string, plan: Plan) => call<RunDetail>("POST", `/api/runs/${enc(id)}/plan`, { plan }),
   checkpoints: (id: string) =>
-    call<{ checkpoints: Checkpoint[] }>("GET", `/api/runs/${enc(id)}/checkpoints`).then((r) => r.checkpoints),
+    call<{ checkpoints: Checkpoint[]; turn_checkpoints?: { turn: number; commit: string }[] }>("GET", `/api/runs/${enc(id)}/checkpoints`),
   forkRun: (id: string, body?: ForkRunBody) =>
     call<{ id: string; forked_from: string }>("POST", `/api/runs/${enc(id)}/fork`, body ?? {}),
   bundle: (id: string) => call<RunBundle>("GET", `/api/runs/${enc(id)}/bundle`),
@@ -2623,10 +2623,6 @@ export const api = {
     ),
   respondInteraction: (id: string, value: string) =>
     call<{ ok: boolean; id: string; kind: string; run?: string }>("POST", `/api/interactions/${enc(id)}`, { value }),
-  turnCheckpoints: (id: string) =>
-    call<{ turn_checkpoints: { turn: number; commit: string }[] }>("GET", `/api/runs/${enc(id)}/checkpoints`).then(
-      (r) => r.turn_checkpoints,
-    ),
   rewind: (id: string, turn: number, revertFiles: boolean) =>
     call<{ ok: boolean; turn: number; message: string; reverted_files: boolean; dropped_entries: number }>(
       "POST",

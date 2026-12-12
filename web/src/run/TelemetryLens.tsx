@@ -1,9 +1,4 @@
-// Lens 4 — Telemetry, Waterfall & Checkpoint Time-Travel:
-// 1. Prompt Cache & Cost Economics stacked bar (Cache Read, Cache Write, Fresh Input, Output)
-//    plus USD budget meter and per-role cost breakdown.
-// 2. Parallel Execution Gantt Waterfall computed from ledger timestamps and call durations.
-// 3. Checkpoint Time-Travel scrubber (`GET /api/runs/{id}/checkpoints`) with 1-click Fork Run.
-// 4. Secret-redacted `.tmrun.json` Flight Recorder Bundle download (`GET /api/runs/{id}/bundle`).
+// Run costs, activity timeline and exports.
 
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -12,8 +7,6 @@ import {
   Download,
   ExternalLink,
   GitBranch,
-  GitCommitHorizontal,
-  GitFork,
   Layers,
   Minimize2,
   Share2,
@@ -21,7 +14,7 @@ import {
   Timer,
   Zap,
 } from "lucide-react";
-import { api, type Checkpoint, type CompactionSnapshot, type LedgerEntry, type RunDetail, type SessionTreePayload, type Totals } from "../api";
+import { api, type CompactionSnapshot, type LedgerEntry, type RunDetail, type SessionTreePayload, type Totals } from "../api";
 import { usd } from "../format";
 import { toast } from "../overlay";
 import { navigate } from "../router";
@@ -64,11 +57,6 @@ export function TelemetryLens({
   detail: RunDetail;
   ledger: { totals: Totals; entries: LedgerEntry[] } | null;
 }) {
-  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
-  const [selectedCp, setSelectedCp] = useState<Checkpoint | null>(null);
-  const [forkNote, setForkNote] = useState("");
-  const [forkBudget, setForkBudget] = useState("");
-  const [forking, setForking] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportingOtel, setExportingOtel] = useState(false);
   const [treeData, setTreeData] = useState<SessionTreePayload | null>(null);
@@ -80,15 +68,6 @@ export function TelemetryLens({
 
   useEffect(() => {
     let alive = true;
-    api
-      .checkpoints(id)
-      .then((list) => {
-        if (!alive) return;
-        setCheckpoints(list);
-      })
-      .catch(() => {
-        if (alive) setCheckpoints([]);
-      });
     api
       .sessionTree(id)
       .then((t) => {
@@ -263,25 +242,6 @@ export function TelemetryLens({
     }
   };
 
-  const doFork = async () => {
-    setForking(true);
-    try {
-      const cap = forkBudget.trim() ? Number(forkBudget.trim()) : undefined;
-      const res = await api.forkRun(id, {
-        yes: detail.mode === "agent",
-        checkpoint_sha: selectedCp?.sha || undefined,
-        max_cost_usd: cap && Number.isFinite(cap) && cap > 0 ? cap : undefined,
-        note: forkNote.trim() || undefined,
-      });
-      toast("Forked run created", selectedCp ? `Branched ${res.id} from ${selectedCp.short_sha}` : `Switched to ${res.id}`, 2500);
-      navigate(`/runs/${encodeURIComponent(res.id)}`);
-    } catch (err) {
-      toast("Fork failed", err instanceof Error ? err.message : String(err));
-    } finally {
-      setForking(false);
-    }
-  };
-
   const budgetPct =
     detail.budget_usd && detail.budget_usd > 0 ? Math.min(100, (totals.cost_usd / detail.budget_usd) * 100) : null;
 
@@ -450,87 +410,6 @@ export function TelemetryLens({
             ))}
           </div>
         )}
-      </section>
-
-      {/* Checkpoint Time-Travel & Run Forking */}
-      <section className="studio-card">
-        <div className="row between">
-          <h3>
-            <GitCommitHorizontal size={14} aria-hidden /> Checkpoint Time-Travel & Forking
-          </h3>
-          <span className="muted small mono">{checkpoints.length} milestone{checkpoints.length === 1 ? "" : "s"}</span>
-        </div>
-
-        {checkpoints.length === 0 ? (
-          <p className="muted small">Committed unit milestones and git checkpoints will appear here as pages land.</p>
-        ) : (
-          <div className="checkpoint-strip">
-            {checkpoints.map((cp) => {
-              const active = selectedCp?.sha === cp.sha;
-              return (
-                <button
-                  key={cp.sha}
-                  type="button"
-                  className={`checkpoint-node ${active ? "selected" : ""}`}
-                  onClick={() => setSelectedCp(active ? null : cp)}
-                >
-                  <div className="row between gap">
-                    <code className="mono">{cp.short_sha}</code>
-                    <span className="studio-pill tone-cyan">{cp.page ?? cp.kind}</span>
-                  </div>
-                  <div className="checkpoint-label clip" title={cp.label}>
-                    {cp.label}
-                  </div>
-                  {cp.model && <div className="muted small mono clip">{cp.model}</div>}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="fork-panel">
-          {selectedCp && (
-            <div className="fork-selected-bar small" data-testid="fork-selected-checkpoint">
-              <span>
-                Branching from <code className="mono">{selectedCp.short_sha}</code> ({selectedCp.label})
-              </span>
-              <button type="button" className="link small" onClick={() => setSelectedCp(null)}>
-                Clear
-              </button>
-            </div>
-          )}
-          <div className="fork-panel-inputs">
-            <input
-              type="text"
-              value={forkNote}
-              onChange={(e) => setForkNote(e.target.value)}
-              placeholder={
-                selectedCp
-                  ? `Fork guidance from ${selectedCp.short_sha} (optional)…`
-                  : "Optional note or experiment direction for the forked run…"
-              }
-            />
-            <input
-              type="number"
-              min="0.1"
-              step="0.5"
-              className="fork-budget-input mono"
-              value={forkBudget}
-              onChange={(e) => setForkBudget(e.target.value)}
-              placeholder="USD cap"
-              title="Optional USD budget cap for the forked run"
-            />
-            <button
-              type="button"
-              className="primary small"
-              disabled={forking}
-              onClick={() => void doFork()}
-              data-testid="fork-run-btn"
-            >
-              <GitFork size={13} aria-hidden /> {forking ? "Forking…" : "Fork Run"}
-            </button>
-          </div>
-        </div>
       </section>
 
       {/* Phase 4: Branching Session Tree, Smart Compaction, Trajectory Shares & Preview Portals */}

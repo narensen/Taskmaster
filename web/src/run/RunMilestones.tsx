@@ -1,228 +1,125 @@
-import { useEffect, useState } from "react";
-import { Check, CircleDot, GitFork, History, Play, RotateCcw, X } from "lucide-react";
-import { api, type Checkpoint, type RunDetail } from "../api";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { GitFork, History, RotateCcw, X } from "lucide-react";
+import { api, type RunDetail } from "../api";
 import { usd } from "../format";
-import { toast } from "../overlay";
+import { confirmDialog, toast } from "../overlay";
 import { navigate } from "../router";
 
-interface StageDef {
-  id: string;
-  label: string;
-  done: boolean;
-  active: boolean;
-  failed: boolean;
-}
-
-function deriveStages(detail: RunDetail): StageDef[] {
-  const ph = detail.phase;
-  const planDone = Boolean(detail.plan) && ph !== "planning";
-  const building = ph === "building";
-  const buildDone = ["reviewing", "verifying", "done"].includes(ph) || (ph === "failed" && detail.pages.some((p) => p.state === "passed"));
-  const reviewing = ph === "reviewing";
-  const reviewDone = ph === "verifying" || ph === "done";
-  const verifying = ph === "verifying";
-  const verifyDone = ph === "done";
-
-  return [
-    {
-      id: "plan",
-      label: "1. Plan",
-      done: planDone,
-      active: ph === "planning" || ph === "awaiting_approval",
-      failed: ph === "failed" && !detail.plan,
-    },
-    {
-      id: "build",
-      label: "2. Build",
-      done: buildDone,
-      active: building,
-      failed: ph === "failed" && !buildDone && Boolean(detail.plan),
-    },
-    {
-      id: "review",
-      label: "3. Review",
-      done: reviewDone,
-      active: reviewing,
-      failed: false,
-    },
-    {
-      id: "verify",
-      label: "4. Verify",
-      done: verifyDone,
-      active: verifying,
-      failed: ph === "failed" && buildDone,
-    },
-  ];
-}
-
-export function RunMilestones({
-  id,
-  detail,
-  onApprove,
-  onOpenReview,
-  onReload,
-}: {
-  id: string;
-  detail: RunDetail;
-  onApprove: () => void;
-  onOpenReview: () => void;
-  onReload: () => void;
-}) {
-  const [cpOpen, setCpOpen] = useState(false);
-  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
-  const [turnCheckpoints, setTurnCheckpoints] = useState<{ turn: number; commit: string }[]>([]);
-  const [loadingCp, setLoadingCp] = useState(false);
-  const [busyCp, setBusyCp] = useState<string | null>(null);
-
-  const stages = deriveStages(detail);
+export function RunMilestones({ id, detail, onReload }: { id: string; detail: RunDetail; onReload: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [selection, setSelection] = useState("");
+  const [note, setNote] = useState("");
+  const [budget, setBudget] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  // One read for both kinds of checkpoint per open drawer or phase change.
+  const history = useQuery({
+    queryKey: ["run-checkpoints", id, detail.phase],
+    queryFn: () => api.checkpoints(id),
+    enabled: open, retry: false, staleTime: 0, gcTime: 0,
+  });
+  const checkpoints = history.data?.checkpoints ?? [];
+  const turns = history.data?.turn_checkpoints ?? [];
+  const selected = checkpoints.find((cp) => cp.sha === selection);
   const passed = detail.pages.filter((p) => p.state === "passed").length;
 
-  useEffect(() => {
-    if (!cpOpen) return;
-    let alive = true;
-    setLoadingCp(true);
-    Promise.all([
-      api.checkpoints(id).catch(() => []),
-      api.turnCheckpoints(id).catch(() => []),
-    ])
-      .then(([cps, turns]) => {
-        if (!alive) return;
-        setCheckpoints(cps);
-        setTurnCheckpoints(turns);
-      })
-      .finally(() => {
-        if (alive) setLoadingCp(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [cpOpen, id, detail.phase]);
-
-  const forkFrom = async (sha: string, label: string) => {
-    setBusyCp(`fork:${sha}`);
+  const fork = async () => {
+    if (busy || (selection && !selected)) return;
+    setBusy(true);
+    setError("");
     try {
-      const res = await api.forkRun(id, { checkpoint_sha: sha, yes: detail.mode === "agent" });
-      toast("Branched from checkpoint", `${label} -> ${res.id}`, 2400);
-      setCpOpen(false);
+      const res = await api.forkRun(id, {
+        yes: detail.mode === "agent",
+        checkpoint_sha: selected?.sha,
+        max_cost_usd: budget ? Number(budget) : undefined,
+        note: note.trim() || undefined,
+      });
       navigate(`/runs/${encodeURIComponent(res.id)}`);
-    } catch (err) {
-      toast("Could not fork checkpoint", err instanceof Error ? err.message : String(err));
+    } catch {
+      setError("Couldn’t create the new run. Your choices are still here. Try again.");
     } finally {
-      setBusyCp(null);
+      setBusy(false);
     }
   };
 
-  const rewindTo = async (turn: number) => {
-    setBusyCp(`rewind:${turn}`);
+  const restore = async (turn: number) => {
+    if (busy || detail.active || !await confirmDialog({
+      title: `Restore turn ${turn}?`,
+      body: "This replaces the working files and removes later activity from this run. Fork from a checkpoint to keep both versions.",
+      confirmLabel: "Restore turn", danger: true,
+    })) return;
+    setBusy(true);
+    setError("");
     try {
       await api.rewind(id, turn, true);
-      toast("Rewound workspace", `Restored files to turn ${turn}`, 2400);
-      setCpOpen(false);
+      setSelection("");
+      setOpen(false);
       onReload();
-    } catch (err) {
-      toast("Could not rewind turn", err instanceof Error ? err.message : String(err));
+      toast(`Restored turn ${turn}`);
+    } catch {
+      setError("Couldn’t restore this turn. Check that the run has stopped and try again.");
     } finally {
-      setBusyCp(null);
+      setBusy(false);
     }
   };
 
   return (
     <div className="run-milestones-wrap" data-testid="run-milestones">
       <div className="run-milestones">
-        <div className="run-stage-track" role="list" aria-label="Run stages">
-          {stages.map((st) => (
-            <span
-              key={st.id}
-              role="listitem"
-              className={`run-stage-pill ${st.done ? "is-done" : st.active ? "is-active" : st.failed ? "is-fail" : ""}`}
-            >
-              {st.done ? (
-                <Check size={11} strokeWidth={2.2} aria-hidden />
-              ) : st.active ? (
-                <CircleDot size={11} strokeWidth={2} aria-hidden />
-              ) : null}
-              <span>{st.label}</span>
-            </span>
-          ))}
-        </div>
-
-        <div className="run-milestone-meta">
-          {detail.pages.length > 0 && (
-            <span className="mono small muted">
-              {passed}/{detail.pages.length} passed
-            </span>
-          )}
-          {detail.spent.cost_usd > 0 && <span className="mono small muted">{usd(detail.spent.cost_usd)}</span>}
-          <button
-            type="button"
-            className={`ghost small ${cpOpen ? "on" : ""}`}
-            data-testid="run-checkpoints-btn"
-            aria-expanded={cpOpen}
-            onClick={() => setCpOpen((v) => !v)}
-            title="Inspect saved git checkpoints and time-travel"
-          >
-            <History size={12} aria-hidden /> Checkpoints
-          </button>
-          {detail.phase === "awaiting_approval" && (
-            <button type="button" className="primary small" onClick={onApprove} data-testid="milestone-approve-btn">
-              <Play size={11} aria-hidden /> Approve &amp; Build
-            </button>
-          )}
-          {detail.phase === "done" && (
-            <button type="button" className="ghost small" onClick={onOpenReview} data-testid="milestone-review-btn">
-              Review &amp; Ship
-            </button>
-          )}
-        </div>
+        <span className="muted small">
+          {detail.pages.length > 0 && `${passed} of ${detail.pages.length} units passed`}
+          {detail.spent.cost_usd > 0 && `${detail.pages.length ? " · " : ""}${usd(detail.spent.cost_usd)} spent`}
+        </span>
+        <button type="button" className="ghost small" data-testid="run-checkpoints-btn"
+          aria-expanded={open} onClick={() => setOpen(!open)}>
+          <History size={14} aria-hidden /> Checkpoints
+        </button>
       </div>
-
-      {cpOpen && (
-        <div className="run-cp-drawer" data-testid="run-checkpoints-drawer">
+      {open && (
+        <section className="run-cp-drawer" data-testid="run-checkpoints-drawer" aria-label="Checkpoints">
           <div className="run-cp-head">
-            <strong className="small">Time-travel checkpoints</strong>
-            <button type="button" className="icon" aria-label="Close checkpoints" onClick={() => setCpOpen(false)}>
-              <X size={13} />
-            </button>
+            <strong>Checkpoints</strong>
+            <button type="button" className="icon" aria-label="Close checkpoints" onClick={() => setOpen(false)}><X size={15} /></button>
           </div>
-          {loadingCp ? (
-            <div className="muted small">Loading checkpoints…</div>
-          ) : checkpoints.length === 0 && turnCheckpoints.length === 0 ? (
-            <div className="muted small">Checkpoints appear here once turns or phases lock files.</div>
-          ) : (
-            <div className="run-cp-list">
-              {turnCheckpoints.map((tc) => (
-                <div key={`t-${tc.turn}`} className="run-cp-row">
-                  <span className="mono small">Turn {tc.turn}</span>
-                  <span className="mono small muted">{tc.commit.slice(0, 7)}</span>
+          {history.isError ? (
+            <div role="alert">Couldn’t load checkpoints. <button type="button" onClick={() => void history.refetch()}>Retry</button></div>
+          ) : history.isPending ? <p role="status">Loading checkpoints…</p> : (
+            <>
+              {!checkpoints.length && !turns.length && <p className="muted small">No saved checkpoints. You can still fork the current run.</p>}
+              <form className="run-fork" onSubmit={(event) => { event.preventDefault(); void fork(); }}>
+                <label>Start from
+                  <select value={selection} onChange={(event) => setSelection(event.target.value)}>
+                    <option value="">Current run</option>
+                    {checkpoints.map((cp) => (
+                      <option key={cp.sha} value={cp.sha}>{cp.label} · {cp.short_sha}{cp.model && ` · ${cp.model}`}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>Instructions (optional)
+                  <input value={note} onChange={(event) => setNote(event.target.value)} />
+                </label>
+                <label>Budget in USD (optional)
+                  <input type="number" min="0.01" step="0.01" value={budget} onChange={(event) => setBudget(event.target.value)} />
+                </label>
+                <button type="submit" className="primary small" data-testid="fork-run-btn" disabled={busy || (!!selection && !selected)}>
+                  <GitFork size={13} aria-hidden /> Fork run
+                </button>
+              </form>
+              {turns.map(({ turn, commit }) => (
+                <div key={turn} className="run-cp-row">
+                  <span>Turn {turn}</span>
+                  <span className="mono muted">{commit.slice(0, 7)}</span>
                   <span className="grow" />
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={busyCp !== null || detail.active}
-                    onClick={() => void rewindTo(tc.turn)}
-                  >
-                    <RotateCcw size={11} aria-hidden /> Restore tree
+                  <button type="button" className="ghost small" disabled={busy || detail.active} onClick={() => void restore(turn)}>
+                    <RotateCcw size={12} aria-hidden /> Restore turn
                   </button>
                 </div>
               ))}
-              {checkpoints.map((cp) => (
-                <div key={cp.sha} className="run-cp-row">
-                  <span className="small strong">{cp.label}</span>
-                  <span className="mono small muted">{cp.short_sha}</span>
-                  <span className="grow" />
-                  <button
-                    type="button"
-                    className="ghost small"
-                    disabled={busyCp !== null}
-                    onClick={() => void forkFrom(cp.sha, cp.label)}
-                  >
-                    <GitFork size={11} aria-hidden /> Fork from here
-                  </button>
-                </div>
-              ))}
-            </div>
+            </>
           )}
-        </div>
+          {error && <p role="alert">{error}</p>}
+        </section>
       )}
     </div>
   );

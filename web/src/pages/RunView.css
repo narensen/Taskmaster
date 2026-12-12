@@ -155,3 +155,10 @@
 .run-main :is(.mission-lens, .telemetry-lens, .review-studio) { width: 100%; min-width: 0; }
 .run-main .mission-lens .dag-viewport { flex-shrink: 0; }
 .run-main .plan-list .dag-node { align-items: stretch; text-align: left; }
+
+.run-main .run-milestones { padding: 4px 0; }
+.run-main .run-cp-drawer { margin: 0 0 12px; }
+.run-fork { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
+.run-fork label { flex: 1 1 184px; display: grid; gap: 6px; min-width: 0; color: var(--muted); font-size: 13px; }
+.run-fork :is(input,select) { min-width: 0; width: 100%; color: var(--ink); }
+.run-main .run-fork :is(button,select,input) { min-height: 40px; }

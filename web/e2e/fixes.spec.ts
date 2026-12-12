@@ -324,7 +324,7 @@ test("Home has one recent runs list with review actions, appearance and run mile
   await expect(page.getByTestId("run-milestones")).toBeVisible();
   await page.getByTestId("run-checkpoints-btn").click();
   await expect(page.getByTestId("run-checkpoints-drawer")).toBeVisible();
-  await page.getByTestId("milestone-review-btn").click();
+  await page.getByTestId("lens-review").click();
   await expect(page.getByTestId("review-confidence-card")).toBeVisible();
   await page.getByTestId("review-deploy-btn").click();
   await expect(page.getByTestId("review-deploy-drawer")).toBeVisible();

@@ -100,3 +100,21 @@ test("the plan adapts to the available pane and the unit inspector returns focus
   await expect(usage).toBeVisible();
   expect(await usage.evaluate((grid) => new Set([...grid.children].map((child) => child.getBoundingClientRect().top)).size)).toBe(2);
 });
+
+test("checkpoint failures offer retry and restoring history requires confirmation", async ({ daemon, openFixture, page }) => {
+  await finishedRun(daemon.fixture!, "history-errors", "A shop");
+  let reads = 0;
+  await page.route("**/api/runs/history-errors/checkpoints", (route) => ++reads === 1
+    ? route.fulfill({ status: 503, json: { error: "raw daemon error" } })
+    : route.fulfill({ json: { checkpoints: [], turn_checkpoints: [{ turn: 1, commit: "1234567" }] } }));
+  await openFixture("/runs/history-errors");
+  await page.getByTestId("run-checkpoints-btn").click();
+  const drawer = page.getByTestId("run-checkpoints-drawer");
+  await expect(drawer.getByRole("alert")).toContainText("Couldn’t load checkpoints");
+  await drawer.getByRole("button", { name: "Retry" }).click();
+  await drawer.getByRole("button", { name: "Restore turn" }).click();
+  await expect(page.getByText("Restore turn 1?")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(drawer).toBeVisible();
+  expect(reads).toBe(2);
+});

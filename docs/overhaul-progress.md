@@ -41,12 +41,14 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Computer settings | [Desktop](ui-shots/05-settings/d-computer-settings.png) | [Phone](ui-shots/05-settings/m-computer-settings.png) |
 | Long conversations | [Desktop](ui-shots/03-runs/d-history.png) | [Phone](ui-shots/03-runs/m-history.png) |
 | History retry | [Desktop](ui-shots/03-runs/d-history-retry.png) | [Phone](ui-shots/03-runs/m-history-retry.png) |
+| Bot chat | [Desktop](ui-shots/04-bots/d-chat.png) | [Phone](ui-shots/04-bots/m-chat.png) |
+| Bot tools | [Desktop](ui-shots/04-bots/d-bot-tools.png) | [Phone](ui-shots/04-bots/m-bot-tools.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Local verification during milestone 03
+## Local verification through bot chat
 
-Workspace Clippy passed with warnings denied. All 1,020 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 137 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,020 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 139 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -708,4 +710,55 @@ docs/ui-shots/03-runs/d-history-retry.png | binary · 115,004 bytes
 docs/ui-shots/03-runs/d-history.png       | binary · 115,915 bytes
 docs/ui-shots/03-runs/m-history-retry.png | binary · 62,758 bytes
 docs/ui-shots/03-runs/m-history.png       | binary · 60,623 bytes
+```
+
+### `901e97e` Report conversation checks and paired history captures
+
+Recorded the history verification and paired screenshots.
+
+```text
+docs/overhaul-progress.md | +37 -2
+```
+
+### `6d8a53e` Resolve Computer shortcuts and older session links in one bot workspace
+
+Retired the standalone Computer page and opened older session links in the owning bot’s chat.
+
+```text
+web/e2e/bot-directory.spec.ts             | +19 -0
+web/e2e/bots-background.spec.ts           | +1 -1
+web/e2e/ops.spec.ts                       | +2 -2
+web/e2e/run-options.spec.ts               | +1 -1
+web/e2e/shell.spec.ts                     | +2 -1
+web/src/App.tsx                           | +4 -11
+web/src/components/AssistantWorkspace.tsx | +68 -72
+web/src/pages/Bots.tsx                    | +1 -1
+web/src/pages/Computer.tsx                | +0 -12
+web/src/pages/Connect.tsx                 | +2 -2
+web/src/router.tsx                        | +14 -3
+```
+
+### `467234a` Give bot chat one Tools panel and keep drafts intact on narrow screens
+
+Replaced duplicate chat controls with one panel, protected unsent messages and removed obsolete artwork and styles.
+
+```text
+web/e2e/bot-directory.spec.ts             | +26 -0
+web/e2e/ops.spec.ts                       | +16 -11
+web/e2e/run-options.spec.ts               | +2 -1
+web/src/components/AssistantWorkspace.tsx | +84 -276
+web/src/pages/Bots.css                    | +62 -0
+web/src/styles.css                        | +0 -159
+```
+
+### `0b3b652` Record bot routing and chat tools at desktop and phone widths
+
+Updated F14 and F15 with desktop and phone evidence for bot chat and tools.
+
+```text
+docs/ui-audit.md                      | +9 -6
+docs/ui-shots/04-bots/d-bot-tools.png | binary · 75,410 bytes
+docs/ui-shots/04-bots/d-chat.png      | binary · 70,073 bytes
+docs/ui-shots/04-bots/m-bot-tools.png | binary · 13,625 bytes
+docs/ui-shots/04-bots/m-chat.png      | binary · 45,301 bytes
 ```

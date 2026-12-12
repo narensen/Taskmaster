@@ -50,7 +50,10 @@ A check mark in the index closes that specific issue. The descriptions and refer
 ### 04 · Bots, in progress
 
 - F3 and F17 fixed in 399fc15, d8c3040 and c9e0fb0. An interrupted directory request offers Retry without triggering a global reconnect cycle. Failed edits keep unsaved changes. Duplicate names are rejected at the form and store. Older collisions receive distinct names and retain their IDs.
-- §1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. Chat artwork, Inbox and Computer navigation still need work.
+- §1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. The cross-bot Inbox is still open.
+- F14 fixed in 6d8a53e. Older Computer shortcuts replace their history entry with Bots. Session links resolve the owning bot, even if the requested turn predates the latest 20. The test opens the second of 25 requests and preserves a prefilled prompt.
+- F15 fixed in 467234a. One Tools button opens a selector with all eight destinations. Escape returns focus. At 320px the covered chat is inert and the panel fits. Choosing a suggested task preserves an existing draft. Removed chat artwork, the linked count and unused suggestion styles. The separate Routines and Computer settings editors still need consolidation.
+- [Chat](ui-shots/04-bots/d-chat.png) · [Phone chat](ui-shots/04-bots/m-chat.png) · [Tools](ui-shots/04-bots/d-bot-tools.png) · [Phone tools](ui-shots/04-bots/m-bot-tools.png)
 - [Directory](ui-shots/04-bots/d-bots.png) · [Phone directory](ui-shots/04-bots/m-bots.png) · [Failed request](ui-shots/04-bots/d-boterror.png) · [Phone retry](ui-shots/04-bots/m-boterror.png) · [Editor and light theme](ui-shots/04-bots/).
 
 ### 05 · Settings, in progress
@@ -181,11 +184,11 @@ Shots: `d-dark-bots`, `m-dark-bots`, `d-dark-bot-editor`.
 
 Shots: `d-dark-bot-chat`, `d-dark-bot-inspector-screen`, `-canvas`, `-memory`, `-routines`, `d-dark-computer`, `m-dark-bot-chat`, `m-dark-bot-chat-2`.
 
-- **F/C. Duplicate navigation (F15).** The chat header carries a back arrow, the name, "5 linked", a Computer On/Off switch, four text buttons (Screen, Canvas, Memory, Routines) and three glyphs. Clicking Screen opens a right inspector whose tab strip repeats the same names (Screen, Canvas, Pages, Tasks, Memory, Routines) (`d-dark-bot-inspector-screen`).
+- **Fixed · F15.** Original finding — The chat header carries a back arrow, the name, "5 linked", a Computer On/Off switch, four text buttons (Screen, Canvas, Memory, Routines) and three glyphs. Clicking Screen opens a right inspector whose tab strip repeats the same names (Screen, Canvas, Pages, Tasks, Memory, Routines) (`d-dark-bot-inspector-screen`).
 - **V/F. Raw missing-tool text.** With Computer off, the Screen inspector is mostly a dashed "Turn Computer On" box and a list of missing desktop tools (`xdotool` and others, "install: sudo apt install …") shown as raw text.
 - **C. Eight drawer tabs.** Screen, Canvas, Pages, Tasks, Memory, Routines, Settings, Logs (`AssistantWorkspace.tsx:2713-2790`); Settings and Routines duplicate other pages.
-- **C. Two modes in one component.** `bots` and `computer` modes in one 3,309-line file.
-- **F/C. Two entries to the same assistant (F14).** `/computer` and `/bots?bot=taskmaster-pa` render the same workspace with different thread lists (`Computer.tsx`, `Bots.tsx`).
+- **Fixed · Removed the second mode.** Original finding — `bots` and `computer` modes in one 3,309-line file.
+- **Fixed · F14.** Original finding — `/computer` and `/bots?bot=taskmaster-pa` render the same workspace with different thread lists (`Computer.tsx`, `Bots.tsx`).
 - **C. Harness and model side by side.** The composer shows "Claude Code" next to "Sonnet 5.5" without saying which is which (`d-dark-bot-inspector-screen`).
 - **F. Wake word wired in one component (F2).** Present in `AssistantWorkspace.tsx` (`wake_word`, lines 748-756), `ComputerSettingsPanel.tsx:415-420` and `voiceRouting.ts`; absent from `Orb.tsx`, the Home and run composers, and the mobile app.
 - **F. Bot cards only in one bot's chat (F12).** Cards and watch runs are rendered inside the bot chat and drawer (`AssistantWorkspace.tsx:432-446`, `2636`, `2903`); no cross-bot view. Mobile `BotsScreen` not verified.
@@ -276,8 +279,8 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F11 ✓ | Two placeholders contain a person's name | `d-dark-connect` |
 | F12 | Bot cards and watch results exist only inside one bot's chat and drawer | `AssistantWorkspace.tsx:432-446`, `2636`, `2903` |
 | F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
-| F14 | `/computer` and `/bots?bot=taskmaster-pa` are two entries to the same assistant | `pages/Computer.tsx`, `pages/Bots.tsx` |
-| F15 | Bot chat header and inspector repeat Screen, Canvas, Memory, Routines | `d-dark-bot-inspector-screen` |
+| F14 | Fixed · Computer shortcuts resolve to Bots | 6d8a53e |
+| F15 | Fixed · One Tools selector for all bot panels | 467234a |
 | F16 | Settings > Agents mixes updates, computer use and provider roles in one 3,097px page | `d-dark-settings` |
 | F17 ✓ | Bots can be created with a duplicate name; no uniqueness hint | seeding duplicates were accepted |
 | F18 ✓ | Race and Shared run pages could not be exercised; no screenshots, no fixture seeds | n/a |

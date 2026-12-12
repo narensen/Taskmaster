@@ -52,6 +52,11 @@ A check mark in the index closes that specific issue. The descriptions and refer
 - §1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. Chat artwork, Inbox and Computer navigation still need work.
 - [Directory](ui-shots/04-bots/d-bots.png) · [Phone directory](ui-shots/04-bots/m-bots.png) · [Failed request](ui-shots/04-bots/d-boterror.png) · [Phone retry](ui-shots/04-bots/m-boterror.png) · [Editor and light theme](ui-shots/04-bots/).
 
+### 05 · Settings, in progress
+
+- `1.17 and `1.19 in ad2d82b and 6f8a982. The settings form waits for saved data and offers retry. Speech engine status loads independently. Missing provider metadata no longer silently clears a saved model. The phone menu scrolls away from the form, selects use the available width and the Virtual Chrome action wraps. The regression checks the actual hit targets after scrolling at 320, 390 and 768px. [Computer settings](ui-shots/05-settings/d-computer-settings.png) · [Phone](ui-shots/05-settings/m-computer-settings.png)
+- F16 stays open. The Agents page still mixes updates, computer access and provider roles.
+
 ### 07 · Native, in progress
 
 - F19 remains open. The mobile app now has a single menu, Home, Inbox, a neutral palette, live activity, readable plans, budget recovery and provider switching. Logic tests, TypeScript checks and both Expo exports pass. Physical devices, relay scoping, full pairing and voice remain unverified. Tauri compiled locally with the debug sidecar. The phone screenshots in this record show the responsive web client.

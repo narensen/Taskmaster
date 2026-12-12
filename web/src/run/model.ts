@@ -8,7 +8,6 @@ import {
   type AgentEntry,
   type AgentTag,
   type LedgerEntry,
-  type OlderCallSummary,
   type PagePlan,
   type PageState,
   type Plan,
@@ -958,7 +957,7 @@ export interface Turn {
 }
 
 /** Split the transcript into turns at each `turn` entry, with each turn's plan from the log. */
-export function useTurns(entries: AgentEntry[], version: number, events: RunEvent[], detail: RunDetail | null): Turn[] {
+export function useTurns(entries: AgentEntry[], version: number, events: RunEvent[], detail: RunDetail | null, hasOlder: boolean): Turn[] {
   const scan = useRef<{ list: AgentEntry[] | null; seen: number; marks: number[] }>({ list: null, seen: 0, marks: [] });
   const marks = useMemo(() => {
     void version;
@@ -1003,13 +1002,20 @@ export function useTurns(entries: AgentEntry[], version: number, events: RunEven
     const total = Number.MAX_SAFE_INTEGER;
     const turns: Turn[] = [];
     const firstEnd = marks.length ? marks[0]! : total;
-    turns.push({ n: 1, start: 0, end: firstEnd, text: null, mode: null, at: null, notes: [], plan: plans.before[0] ?? (marks.length ? null : (detail?.plan ?? plans.last)) });
+    // A paged transcript may start directly on a follow-up. Its original request
+    // belongs to an earlier window, and plan indices still refer to the full log.
+    if (!hasOlder || firstEnd > 0) {
+      const n = hasOlder && marks.length ? Math.max(1, (entries[firstEnd]?.turn ?? 2) - 1) : 1;
+      turns.push({ n, start: 0, end: firstEnd, text: null, mode: null, at: null, notes: [],
+        plan: plans.before[n - 1] ?? (marks.length ? null : (detail?.plan ?? plans.last)) });
+    }
     marks.forEach((at, i) => {
       const e = entries[at]!;
       const end = i + 1 < marks.length ? marks[i + 1]! : total;
-      const next = plans.before[i + 1];
+      const n = e.turn ?? i + 2;
+      const next = plans.before[n - 1];
       turns.push({
-        n: e.turn ?? i + 2,
+        n,
         start: at,
         end,
         text: e.text ?? null,
@@ -1020,7 +1026,7 @@ export function useTurns(entries: AgentEntry[], version: number, events: RunEven
       });
     });
     return turns;
-  }, [entries, marks, plans, detail?.plan]);
+  }, [entries, marks, plans, detail?.plan, hasOlder]);
 }
 
 /** The surfaces of a finished turn, worked out once. A call it left open reads as stopped. */
@@ -1040,7 +1046,9 @@ export interface RunData {
   hasOlder: boolean;
   /** The transcript index of the first entry held (P5 loads the recent window first). */
   windowStart: number;
-  olderCalls: OlderCallSummary[];
+  retryHistory: () => void;
+  historyReady: boolean;
+  olderError: string | null;
   loadingOlder: boolean;
   loadOlder: () => Promise<void>;
   ledger: { totals: Totals; entries: LedgerEntry[] } | null;
@@ -1071,9 +1079,11 @@ export function useRun(id: string): RunData {
   // Zero-copy append buffer: streamed batches push in place and bump entriesVersion once per frame.
   const entriesRef = useRef<AgentEntry[]>([]);
   const [entriesVersion, setEntriesVersion] = useState(0);
-  const windowStartRef = useRef(0);
+  const windowStartRef = useRef<number | null>(null);
+  const olderRequest = useRef<symbol | null>(null);
+  const [olderError, setOlderError] = useState<string | null>(null);
   const [hasOlder, setHasOlder] = useState(false);
-  const [olderCalls, setOlderCalls] = useState<OlderCallSummary[]>([]);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [ledger, setLedger] = useState<RunData["ledger"]>(null);
   const [notes, setNotes] = useState<Note[]>([]);
@@ -1209,20 +1219,32 @@ export function useRun(id: string): RunData {
 
   const loadOlder = useCallback(async () => {
     const before = windowStartRef.current;
-    if (before <= 0) return;
+    if (!before || olderRequest.current) return;
+    // Manual paging and a deep link can reach the same cursor in one render.
+    const request = Symbol();
+    olderRequest.current = request;
     setLoadingOlder(true);
+    setOlderError(null);
     try {
       const ag = await api.agents(id, 0, { before });
-      const nextStart = ag.window_start ?? 0;
-      windowStartRef.current = nextStart;
-      setHasOlder(!!ag.has_older && nextStart > 0);
-      setOlderCalls(ag.older_calls ?? []);
-      if (ag.entries.length) {
-        entriesRef.current = [...ag.entries, ...entriesRef.current];
-        setEntriesVersion((v) => v + 1);
+      if (olderRequest.current !== request) return;
+      const start = ag.window_start ?? before - ag.entries.length;
+      if (!ag.entries.length || start < 0 || start + ag.entries.length !== before ||
+          (ag.window_end !== undefined && ag.window_end !== before)) {
+        setOlderError("History didn’t advance. Your current activity is still available.");
+        return;
       }
+      windowStartRef.current = start;
+      setHasOlder(start > 0);
+      entriesRef.current = ag.entries.concat(entriesRef.current);
+      setEntriesVersion(v => v + 1);
+    } catch {
+      if (olderRequest.current === request) setOlderError("Couldn’t load earlier activity.");
     } finally {
-      setLoadingOlder(false);
+      if (olderRequest.current === request) {
+        olderRequest.current = null;
+        setLoadingOlder(false);
+      }
     }
   }, [id]);
 
@@ -1265,9 +1287,11 @@ export function useRun(id: string): RunData {
   useEffect(() => {
     let stale = false;
     counts.current = { events: 0, entries: 0 };
-    windowStartRef.current = 0;
+    windowStartRef.current = null;
+    setError(null);
+    setOlderError(null);
+    setLoadingOlder(false);
     setHasOlder(false);
-    setOlderCalls([]);
     loaded.current = false;
     pending.current = [];
     if (frame.current) {
@@ -1285,11 +1309,11 @@ export function useRun(id: string): RunData {
         counts.current = { events: ev.next, entries: ag.next };
         windowStartRef.current = ag.window_start ?? 0;
         setHasOlder(!!ag.has_older && (ag.window_start ?? 0) > 0);
-        setOlderCalls(ag.older_calls ?? []);
         setEvents(ev.events);
         entriesRef.current = ag.entries;
         setEntriesVersion((v) => v + 1);
         await reload();
+        if (stale) return;
         loaded.current = true;
         refollow();
       } catch (err) {
@@ -1298,10 +1322,11 @@ export function useRun(id: string): RunData {
     })();
     return () => {
       stale = true;
+      olderRequest.current = null;
       stop.current?.();
       stop.current = null;
     };
-  }, [id, reload, refollow]);
+  }, [id, reload, refollow, historyAttempt]);
 
   // A run that was started again elsewhere (or by a button here) gets followed again.
   useEffect(() => {
@@ -1343,8 +1368,10 @@ export function useRun(id: string): RunData {
     entriesVersion,
     hasOlder,
     /** The transcript index of the first entry held (P5 loads the recent window first). */
-    windowStart: windowStartRef.current,
-    olderCalls,
+    historyReady: windowStartRef.current !== null,
+    olderError,
+    windowStart: windowStartRef.current ?? 0,
+    retryHistory: () => setHistoryAttempt(n => n + 1),
     loadingOlder,
     loadOlder,
     ledger,

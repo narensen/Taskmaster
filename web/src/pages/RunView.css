@@ -257,3 +257,27 @@
 @media (max-width: 700px) {
   .run .diff-tab .toolbar :is(button,input) { min-height: 40px; }
 }
+
+.run-thread .flow-earlier-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+.run-thread .flow-earlier-bar button { min-height: 44px; color: var(--ink); }
+.shell .run-thread .past-turn { padding: 0 2px !important; }
+.run-thread .past-turn + .past-turn { margin-top: 0; }
+.run-thread .past-turn-head { min-height: 46px; }
+.run-thread .past-turn-ask { font-size: 14px; }
+.past-turn-list { container-type: inline-size; }
+@container (max-width: 620px) {
+  .run-thread .past-turn-head { display: grid; grid-template-columns: 16px auto minmax(0, 1fr) 16px; gap: 4px 6px; }
+  .run-thread .past-turn-n { grid-area: 1 / 2; }
+  .run-thread .past-turn-ask { grid-area: 2 / 2 / auto / -1; }
+  .run-thread .past-turn-meta { grid-area: 1 / 3; justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .run-thread .past-turn-head .agent-ico { grid-area: 1 / 4; }
+}

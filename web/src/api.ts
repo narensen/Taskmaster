@@ -2528,7 +2528,7 @@ export const api = {
       window_end?: number;
       has_older?: boolean;
       older_calls?: OlderCallSummary[];
-    }>("GET", `/api/runs/${enc(id)}/agents?${params}`);
+    }>("GET", `/api/runs/${enc(id)}/agents?${params}`, undefined, 30_000);
   },
   /** A9: give seats of a run that is not working to another provider; the next agent gets a handoff. */
   switchRoles: (id: string, body: { roles?: Partial<Roles>; models?: Partial<Record<RoleName, string>> }) =>

@@ -54,6 +54,7 @@ const views = [
 type Lens = (typeof views)[number][0];
 type StreamFilter = "all" | "active" | "edits" | "issues";
 
+const HISTORY_BATCH = 20;
 const PANELS = ["files", "attempts", "preview", "computer", "terminal"] as const;
 const TAB_LABEL: Record<(typeof PANELS)[number], string> = {
   files: "Files",
@@ -515,7 +516,7 @@ export function RunView({ id }: { id: string }) {
   const shown = entries;
   const ledgerEntries = useMemo(() => ledger?.entries ?? [], [ledger]);
   // Each note on a finished run is a turn of its own; only the latest one is live.
-  const turns = useTurns(shown, data.entriesVersion, data.events, detail);
+  const turns = useTurns(shown, data.entriesVersion, data.events, detail, data.hasOlder);
   const current = turns[turns.length - 1]!;
   const turnLedger = useMemo(() => (current.at ? ledgerEntries.filter((e) => e.at >= current.at!) : ledgerEntries), [ledgerEntries, current.at]);
   const list = useSurfaces(detail, shown, turnLedger, data.entriesVersion, current.start);
@@ -705,10 +706,15 @@ export function RunView({ id }: { id: string }) {
     setLens("stream");
     window.history.replaceState(null, "", window.location.pathname);
   }, [id]);
-  const hitLoaded = !!hit && !!detail && (hit.entry >= data.windowStart || !data.hasOlder);
+  // Each mounted PastTurn reconstructs its agents. Limit that work to explicit batches,
+  // independent of transcript length and the number of streamed pushes per second.
+  const [historyLimit, setHistoryLimit] = useState(HISTORY_BATCH);
+  const hiddenTurns = Math.max(0, turns.length - 1 - historyLimit);
+  const searchIndex = useMemo(() => revealTurn ? turns.findIndex(t => t.n === revealTurn.n) : -1, [turns, revealTurn]);
+  const hitLoaded = !!hit && !!detail && data.historyReady && (hit.entry >= data.windowStart || !data.hasOlder);
   useEffect(() => {
-    if (hit && detail && !hitLoaded && !data.loadingOlder) void data.loadOlder();
-  }, [hit, detail, hitLoaded, data.loadingOlder, data.loadOlder]);
+    if (hit && detail && data.historyReady && !hitLoaded && !data.loadingOlder && !data.olderError) void data.loadOlder();
+  }, [hit, detail, data.historyReady, hitLoaded, data.loadingOlder, data.olderError, data.loadOlder, data.windowStart]);
   useEffect(() => {
     if (!hit || !hitLoaded) return;
     const past = hit.turn < current.n && turns.some((t) => t.n === hit.turn);
@@ -1081,17 +1087,27 @@ export function RunView({ id }: { id: string }) {
     }
   };
 
-  if (data.error && !detail) return <Problem error={data.error} onRetry={() => void data.reload()} />;
+  const opened = useMemo(() => new Set(turns.flatMap(t => t.notes)), [turns]);
+  if (data.error && (!detail || !data.historyReady)) {
+    return <div className="page"><Problem error="Couldn’t open the run activity." onRetry={data.retryHistory} /></div>;
+  }
   if (!detail) return <FlowSkeleton />;
 
   const pending = notes.filter((n) => !n.delivered && !removed.has(n.id));
   // A note that opened a turn is shown as that turn's message, not again down here.
-  const opened = new Set(turns.flatMap((t) => t.notes));
   const delivered = notes.filter((n) => n.delivered && !opened.has(n.id));
   const settled = !detail.active && (detail.phase === "done" || detail.phase === "failed");
   const sideVisible = narrow ? sheet : panelOpen;
   const totalDiff = diffStats?.total;
   const hasTotalDiff = !!totalDiff && (totalDiff.added > 0 || totalDiff.removed > 0 || totalDiff.files > 0);
+
+  const pastTurn = (index: number) => {
+    const turn = turns[index]!;
+    return <PastTurn key={turn.n} turn={turn} next={turns[index + 1]}
+      reveal={revealTurn?.n === turn.n ? revealTurn.agent : null}
+      entries={shown} detail={detail} ledger={ledgerEntries}
+      onEditFromHere={handleEditFromHere} onForkFromHere={handleForkFromHere} />;
+  };
 
   const panel = (
     <div className="panel" data-testid="right-panel">
@@ -1397,36 +1413,38 @@ export function RunView({ id }: { id: string }) {
 
         {lens === "stream" && (
           <div className="run-thread">
-            {data.hasOlder && (
+            {searchIndex >= 0 && searchIndex < hiddenTurns && (
+              <section aria-label="Search result">
+                <div className="flow-earlier-bar">
+                  Search result
+                  <button className="ghost small" onClick={() => setRevealTurn(null)}>Dismiss result</button>
+                </div>
+                {pastTurn(searchIndex)}
+              </section>
+            )}
+            {(hiddenTurns > 0 || data.hasOlder) && (
               <div className="flow-earlier-bar" data-testid="load-older-bar">
-                <button
-                  type="button"
-                  className="ghost small"
-                  data-testid="load-older"
-                  disabled={data.loadingOlder}
-                  onClick={() => void data.loadOlder()}
-                >
-                  {data.loadingOlder
-                    ? "Loading earlier history…"
-                    : `Load earlier history (${data.olderCalls.length} earlier call${data.olderCalls.length === 1 ? "" : "s"})`}
+                {data.olderError && <span role="alert">{data.olderError}</span>}
+                <button type="button" className="ghost small" data-testid="load-older" disabled={data.loadingOlder}
+                  onClick={() => {
+                    setPinned(false);
+                    if (hiddenTurns && !data.olderError) setHistoryLimit(n => n + HISTORY_BATCH);
+                    else {
+                      if (!hit) setHistoryLimit(n => n + HISTORY_BATCH);
+                      void data.loadOlder();
+                    }
+                  }}>
+                  {data.loadingOlder ? "Loading earlier activity…" : data.olderError ? "Try again" :
+                    hiddenTurns ? `Show ${Math.min(HISTORY_BATCH, hiddenTurns)} earlier turn${hiddenTurns === 1 ? "" : "s"}` :
+                    "Load earlier activity"}
                 </button>
               </div>
             )}
-            {turns.slice(0, -1).map((t, i) => (
-              <PastTurn
-                key={t.n}
-                turn={t}
-                reveal={revealTurn?.n === t.n ? revealTurn.agent : null}
-                next={turns[i + 1]}
-                entries={shown}
-                detail={detail}
-                ledger={ledgerEntries}
-                onEditFromHere={handleEditFromHere}
-                onForkFromHere={handleForkFromHere}
-              />
-            ))}
+            {turns.length > 1 && <div className="past-turn-list">
+              {turns.slice(hiddenTurns, -1).map((_, i) => pastTurn(hiddenTurns + i))}
+            </div>}
             <Flow
-              turn={turns.length > 1 ? { n: current.n, text: current.text, mode: current.mode, past: false } : undefined}
+              turn={current.n > 1 ? { n: current.n, text: current.text, mode: current.mode, past: false } : undefined}
               detail={detail}
               list={filteredList}
               focus={focus}

@@ -17,7 +17,7 @@ import {
 } from "../run/Flow";
 import { turnSurfaces, useRun, useSurfaces, useTurns, type Surface } from "../run/model";
 import { Rich } from "../paths";
-import { Loading, Problem, useAction } from "../ui";
+import { Loading, Problem } from "../ui";
 import "./SubagentView.css";
 import { usd } from "../format";
 
@@ -34,19 +34,10 @@ function SubagentHeaderIcon({ kind }: { kind?: string }) {
   return <Icon size={16} strokeWidth={1.8} className="subagent-page-ico" aria-hidden />;
 }
 
-type RunAgent = { runId: string; subId: string };
-
-export function RunSubagentView(props: RunAgent) {
-  const [attempt, retry] = useState(0);
-  // A failed transcript request needs the event and transcript windows again, as well as metadata.
-  return <RunActivity key={attempt} {...props} retry={() => retry(attempt + 1)} />;
-}
-
-function RunActivity({ runId, subId, retry }: RunAgent & { retry: () => void }) {
-  const { detail, entries, entriesVersion, events, ledger, error, hasOlder, loadOlder, loadingOlder } = useRun(runId);
-  const history = useAction();
+export function RunSubagentView({ runId, subId }: { runId: string; subId: string }) {
+  const { detail, entries, entriesVersion, events, ledger, error, hasOlder, loadOlder, loadingOlder, olderError, historyReady, retryHistory } = useRun(runId);
   const ledgerEntries = useMemo(() => ledger?.entries ?? [], [ledger]);
-  const turns = useTurns(entries, entriesVersion, events, detail);
+  const turns = useTurns(entries, entriesVersion, events, detail, hasOlder);
   const current = turns[turns.length - 1];
   const turnLedger = useMemo(
     () => (current?.at ? ledgerEntries.filter((e) => e.at >= current.at!) : ledgerEntries),
@@ -92,12 +83,12 @@ function RunActivity({ runId, subId, retry }: RunAgent & { retry: () => void }) 
           <ArrowLeft size={14} aria-hidden /> Back to run
         </Link>
         <h1>Subagent</h1>
-        {error ? <Problem error="Couldn’t load this subagent’s activity." onRetry={retry} />
-          : !detail ? <Loading rows={3} label="Loading subagent" />
+        {error ? <Problem error="Couldn’t load this subagent’s activity." onRetry={retryHistory} />
+          : !detail || !historyReady ? <Loading rows={3} label="Loading subagent" />
           : hasOlder ? <div className="stack">
             <p>This subagent may be in an earlier part of the run.</p>
-            {!!history.error && <Problem error="Couldn’t load earlier activity." />}
-            <button disabled={loadingOlder} onClick={() => void history.run("history", loadOlder)}>
+            {olderError && <Problem error={olderError} />}
+            <button disabled={loadingOlder} onClick={() => void loadOlder()}>
               {loadingOlder ? "Loading…" : "Load earlier activity"}
             </button>
           </div> : <p className="muted">This run has no recorded activity for that subagent.</p>}

@@ -1,10 +1,9 @@
 //! Persistent Bot Roster & Custom Personal Assistant definitions (`~/.taskmaster/bots.json`).
 //!
-//! Taskmaster (`taskmaster-pa`, the Chad laurel-bust hero) is everyone's single built-in
-//! Personal Assistant with full backend powers unlocked. Every other bot is user-created and custom,
-//! picking from any of the 8 interactive 3D models, fully customizable colors/finishes, model
-//! overrides, personas, and capability toggles.
+//! Taskmaster (`taskmaster-pa`) is the built-in assistant. Chats and routines refer
+//! to bots by stable ID. Display names can change independently of those links.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,6 +16,7 @@ use crate::time::rfc3339_now;
 
 pub const DEFAULT_BOT_ID: &str = "taskmaster-pa";
 pub const MAX_BOTS: usize = 200;
+const MAX_NAME_LEN: usize = 60;
 
 pub const ALL_CAPABILITIES: &[&str] = &[
     "computer",
@@ -548,6 +548,45 @@ fn slugify(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+fn name_key(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn checked_name(bots: &[Bot], name: &str, editing: Option<usize>) -> anyhow::Result<String> {
+    let name: String = name.trim().chars().take(MAX_NAME_LEN).collect();
+    let name = name.trim_end();
+    anyhow::ensure!(!name.is_empty(), "Enter a bot name.");
+    let key = name_key(name);
+    if bots.iter().enumerate().any(|(i, b)| Some(i) != editing && name_key(&b.name) == key) {
+        anyhow::bail!("A bot named “{name}” already exists. Choose a different name.");
+    }
+    Ok(name.to_string())
+}
+
+// Reserve existing names before assigning suffixes so a duplicate cannot take
+// another bot's explicit name. Each base remembers its next suffix during import.
+fn reserve_name(names: &mut HashMap<String, usize>, base: &str) -> String {
+    let key = name_key(base);
+    loop {
+        let n = names.entry(key.clone()).or_default();
+        *n += 1;
+        if *n == 1 {
+            return base.to_owned();
+        }
+        let suffix = format!(" ({n})");
+        let stem: String = base.chars().take(MAX_NAME_LEN - suffix.len()).collect();
+        let candidate = format!("{}{suffix}", stem.trim_end());
+        if let std::collections::hash_map::Entry::Vacant(slot) = names.entry(name_key(&candidate)) {
+            slot.insert(1);
+            return candidate;
+        }
+    }
+}
+
+fn taken_names(bots: &[Bot]) -> HashMap<String, usize> {
+    bots.iter().map(|b| (name_key(&b.name), 1)).collect()
+}
+
 pub fn builtin_bots() -> Vec<Bot> {
     let ts = "2026-12-01T00:00:00Z".to_string();
     vec![
@@ -649,6 +688,16 @@ impl BotStore {
                 changed = true;
             }
         }
+        // Older versions allowed duplicates. Keep the built-in's name, then the
+        // first spelling in file order. Never merge bots or regenerate their IDs.
+        let mut names = taken_names(&loaded);
+        let mut seen: HashSet<_> = loaded.iter().filter(|b| b.builtin).map(|b| name_key(&b.name)).collect();
+        for bot in loaded.iter_mut().filter(|b| !b.builtin) {
+            if !seen.insert(name_key(&bot.name)) {
+                bot.name = reserve_name(&mut names, bot.name.trim());
+                changed = true;
+            }
+        }
         let store = Self {
             path,
             bots: Mutex::new(loaded),
@@ -733,8 +782,11 @@ impl BotStore {
     }
 
     pub fn upsert(&self, patch: BotUpsert) -> anyhow::Result<Bot> {
+        self.upsert_locked(&mut self.bots.lock().unwrap(), patch)
+    }
+
+    fn upsert_locked(&self, guard: &mut Vec<Bot>, patch: BotUpsert) -> anyhow::Result<Bot> {
         let now = rfc3339_now();
-        let mut guard = self.bots.lock().unwrap();
         let existing_idx = patch
             .id
             .as_deref()
@@ -743,13 +795,9 @@ impl BotStore {
             .and_then(|eid| guard.iter().position(|b| b.id == eid));
 
         let saved = if let Some(idx) = existing_idx {
-            let b = &mut guard[idx];
+            let mut b = guard[idx].clone();
             if let Some(ref name) = patch.name {
-                let t = name.trim();
-                if t.is_empty() {
-                    anyhow::bail!("bot name cannot be empty");
-                }
-                b.name = t.chars().take(60).collect();
+                b.name = checked_name(guard, name, Some(idx))?;
             }
             if let Some(ref tagline) = patch.tagline {
                 b.tagline = tagline.trim().chars().take(120).collect();
@@ -817,18 +865,13 @@ impl BotStore {
                 b.pinned = true;
             }
             b.updated_at = now;
-            b.clone()
+            guard[idx] = b.clone();
+            b
         } else {
             if guard.len() >= MAX_BOTS {
                 anyhow::bail!("maximum number of bots ({MAX_BOTS}) reached");
             }
-            let raw_name = patch
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("bot name is required")?;
-            let clean_name: String = raw_name.chars().take(60).collect();
+            let clean_name = checked_name(guard, patch.name.as_deref().unwrap_or_default(), None)?;
             let base_slug = slugify(&clean_name);
             let new_id = loop {
                 let suf = random_hex(3).unwrap_or_else(|_| "1".into());
@@ -933,7 +976,7 @@ impl BotStore {
             guard.push(bot.clone());
             bot
         };
-        self.persist_locked(&guard);
+        self.persist_locked(guard);
         Ok(saved)
     }
 
@@ -941,12 +984,16 @@ impl BotStore {
         let src = self
             .get(source_id)
             .with_context(|| format!("unknown bot `{source_id}`"))?;
+        let mut guard = self.bots.lock().unwrap();
         let name = new_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("{} Copy", src.name));
-        self.upsert(BotUpsert {
+            .unwrap_or_else(|| {
+                let base: String = src.name.chars().take(MAX_NAME_LEN - " Copy".len()).collect();
+                reserve_name(&mut taken_names(&guard), &format!("{} Copy", base.trim_end()))
+            });
+        self.upsert_locked(&mut guard, BotUpsert {
             name: Some(name),
             tagline: Some(src.tagline),
             description: Some(src.description),
@@ -1036,7 +1083,6 @@ impl BotStore {
                 .take(28)
                 .collect::<String>()
         };
-        let bot_name = if name.is_empty() { "Companion".into() } else { name };
         let direct_task = extract_direct_assignment(clean);
         let onboarding = if direct_task.is_some() {
             BotOnboarding {
@@ -1068,7 +1114,10 @@ impl BotStore {
                 "Something else".into(),
             ]
         };
-        let bot = self.upsert(BotUpsert {
+        let mut guard = self.bots.lock().unwrap();
+        let base = if name.is_empty() { "Companion" } else { name.trim() };
+        let bot_name = reserve_name(&mut taken_names(&guard), base);
+        let bot = self.upsert_locked(&mut guard, BotUpsert {
             name: Some(bot_name.clone()),
             tagline: Some(format!("Dedicated assistant · {}", clean.chars().take(60).collect::<String>())),
             description: Some(clean.chars().take(500).collect()),
@@ -1090,8 +1139,12 @@ impl BotStore {
             .find(|b| b.id == id.trim())
             .with_context(|| format!("`{id}` is not a built-in bot"))?;
         let mut guard = self.bots.lock().unwrap();
-        if let Some(slot) = guard.iter_mut().find(|b| b.id == seed.id) {
-            *slot = seed.clone();
+        let existing = guard.iter().position(|b| b.id == seed.id);
+        if checked_name(&guard, &seed.name, existing).is_err() {
+            anyhow::bail!("Rename the other bot named “{}” before restoring defaults.", seed.name);
+        }
+        if let Some(idx) = existing {
+            guard[idx] = seed.clone();
         } else {
             guard.push(seed.clone());
         }
@@ -1136,6 +1189,80 @@ pub fn extract_direct_assignment(prompt: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn named(name: &str) -> BotUpsert {
+        BotUpsert { name: Some(name.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn checks_stored_names_on_create_rename_clone_and_reset() {
+        let store = BotStore::open(None);
+        let original = store.upsert(named("Café Brief")).unwrap();
+        let err = store.upsert(named("  CAFÉ   brief ")).unwrap_err();
+        assert!(err.to_string().contains("Choose a different name"));
+        assert!(store.clone_bot(&original.id, Some("TASKMASTER")).is_err());
+
+        let mut edit = named("taskmaster");
+        edit.id = Some(original.id.clone());
+        assert!(store.upsert(edit.clone()).is_err());
+        assert_eq!(store.get(&original.id).unwrap(), original);
+        edit.name = Some("CAFÉ BRIEF".into());
+        assert_eq!(store.upsert(edit).unwrap().id, original.id);
+
+        let long = "名".repeat(MAX_NAME_LEN);
+        store.upsert(named(&long)).unwrap();
+        assert!(store.upsert(named(&format!("{long}!"))).is_err());
+
+        store.upsert(BotUpsert { id: Some(DEFAULT_BOT_ID.into()), ..named("Atlas") }).unwrap();
+        let other = store.upsert(named("Taskmaster")).unwrap();
+        let error = store.reset_builtin(DEFAULT_BOT_ID).unwrap_err();
+        assert!(error.to_string().contains("Rename the other bot"));
+        assert_eq!(store.get(DEFAULT_BOT_ID).unwrap().name, "Atlas");
+        store.delete(&other.id).unwrap();
+        assert_eq!(store.reset_builtin(DEFAULT_BOT_ID).unwrap().name, "Taskmaster");
+    }
+
+    #[test]
+    fn generated_names_are_unique_and_match_the_conversation() {
+        let store = BotStore::open(None);
+        store.upsert(named("Scout")).unwrap();
+        let (bot, _) = store.create_from_conversation("Help with my Twitter feed").unwrap();
+        assert_eq!(bot.name, "Scout (2)");
+        assert!(bot.greeting.contains(&bot.name));
+        assert!(bot.instructions.contains(&bot.name));
+        assert!(bot.custom_mcps.is_empty());
+        let long = store.upsert(named(&"a".repeat(MAX_NAME_LEN))).unwrap();
+        let first = store.clone_bot(&long.id, None).unwrap();
+        let second = store.clone_bot(&long.id, None).unwrap();
+        assert!(first.name.ends_with(" Copy"));
+        assert!(second.name.ends_with(" (2)"));
+        assert!(second.name.chars().count() <= MAX_NAME_LEN);
+    }
+
+    #[test]
+    fn legacy_duplicates_keep_ids_and_settings_across_reopens() {
+        let path = std::env::temp_dir().join(format!("tm-bots-names-{}.json", std::process::id()));
+        let mut bots = Vec::new();
+        for (i, name) in ["Scout", "scout", "Scout (2)", "Taskmaster"].iter().enumerate() {
+            let mut bot = builtin_bots().remove(0);
+            bot.id = format!("custom-{i}");
+            bot.name = name.to_string();
+            bot.builtin = false;
+            bot.custom_mcps = vec!["calendar".into()];
+            bots.push(bot);
+        }
+        std::fs::write(&path, json!({ "bots": bots }).to_string()).unwrap();
+        let store = BotStore::for_test(path.clone());
+        assert_eq!(store.list().len(), 5);
+        assert_eq!(store.get(DEFAULT_BOT_ID).unwrap().name, "Taskmaster");
+        bots[1].name = "scout (3)".into();
+        bots[3].name = "Taskmaster (2)".into();
+        for bot in bots {
+            assert_eq!(store.get(&bot.id).unwrap(), bot);
+        }
+        assert_eq!(BotStore::for_test(path.clone()).list(), store.list());
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn seeds_only_chad_taskmaster_pa_and_prunes_legacy_specialists() {

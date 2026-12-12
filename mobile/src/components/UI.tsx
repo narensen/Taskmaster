@@ -38,7 +38,7 @@ export function Pressable({ style, disabled, ...props }: PressableProps) {
       accessibilityRole="button"
       disabled={disabled}
       {...props}
-      accessibilityState={{ ...props.accessibilityState, disabled }}
+      accessibilityState={{ ...props.accessibilityState, disabled: disabled ?? props.accessibilityState?.disabled }}
       style={(state) => [
         ui.touch, typeof style === "function" ? style(state) : style,
         (disabled || state.pressed) && { opacity: 0.5 },

@@ -39,7 +39,7 @@ export function PreviewScreen({
   const [noteInput, setNoteInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const webRef = useRef<{ injectJavaScript(script: string): void; reload(): void } | null>(null);
+  const webRef = useRef<WebView>(null);
 
   async function refreshStatus() {
     setError(null);

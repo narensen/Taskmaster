@@ -174,7 +174,8 @@ declare module "expo-notifications" {
   export const DEFAULT_ACTION_IDENTIFIER: string;
   export function setNotificationHandler(handler: {
     handleNotification: () => Promise<{
-      shouldShowAlert: boolean;
+      shouldShowBanner: boolean;
+      shouldShowList: boolean;
       shouldPlaySound: boolean;
       shouldSetBadge: boolean;
     }>;
@@ -271,9 +272,11 @@ declare module "react-native-webview" {
     allowsInlineMediaPlayback?: boolean;
     javaScriptEnabled?: boolean;
     domStorageEnabled?: boolean;
-    ref?: React.Ref<{ injectJavaScript(script: string): void; reload(): void }>;
   }
-  export const WebView: React.ComponentType<WebViewProps>;
+  export class WebView extends React.Component<WebViewProps> {
+    injectJavaScript(script: string): void;
+    reload(): void;
+  }
 }
 
 declare module "expo-font" {

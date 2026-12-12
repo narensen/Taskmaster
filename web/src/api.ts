@@ -1420,7 +1420,7 @@ export async function callAt<T>(base: string, bearer: string | null, path: strin
 }
 
 /**
- * Whether the daemon answered the last request. The connection banner listens for
+ * A failed endpoint alone does not imply an outage. The connection banner listens for
  * `taskmaster-connection` and probes `/api/health` until it answers again.
  */
 let reachable = true;
@@ -1431,6 +1431,21 @@ function setReachable(next: boolean) {
   if (next === reachable) return;
   reachable = next;
   window.dispatchEvent(new CustomEvent("taskmaster-connection", { detail: next }));
+}
+
+// Concurrent request failures share one health check. A broken endpoint must
+// never cause a reconnect, invalidate itself and start a new request loop.
+let checkingHost = false;
+async function checkReachability() {
+  if (!reachable || checkingHost) return;
+  checkingHost = true;
+  try {
+    await api.health();
+  } catch {
+    // The health request publishes the network error itself.
+  } finally {
+    checkingHost = false;
+  }
 }
 
 async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
@@ -1446,7 +1461,8 @@ async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: u
       ...(method !== "GET" && body !== undefined && { body: JSON.stringify(body) }),
     });
   } catch {
-    setReachable(false);
+    if (path === "/api/health") setReachable(false);
+    else void checkReachability();
     throw new ApiError(0, `cannot reach the daemon${server() ? ` at ${server()}` : ""}`);
   }
   setReachable(true);

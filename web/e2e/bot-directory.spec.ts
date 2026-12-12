@@ -200,3 +200,29 @@ test("old Computer links open the owning bot and keep an older linked request re
   await expect(page.locator(".comp-turn").first()).toBeInViewport();
   await expect(page.locator(".comp-turn").last()).toContainText("Look up edition 24.");
 });
+
+test("one tools panel fits a narrow phone and restores the chat draft and keyboard focus", async ({ page, open }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await open("/bots?bot=taskmaster-pa");
+  const chat = page.getByTestId("bots-chat-page");
+  const tools = chat.getByRole("button", { name: "Tools", exact: true });
+  const message = chat.getByLabel("Bot message");
+  await message.fill("Keep this draft");
+  await chat.getByRole("group", { name: "Suggested tasks" }).getByRole("button").first().click();
+  await expect(message).toHaveValue(/^Keep this draft\n.+/);
+  await expect(chat.locator(".bot-avatar, canvas, [style*='--bot-glow']")).toHaveCount(0);
+  await expect(chat.locator("header").getByText(/^(Memory|Canvas|Screen|Routines)$/)).toHaveCount(0);
+  await tools.click();
+  const picker = chat.getByRole("combobox", { name: "Bot tool" });
+  await expect(picker).toBeFocused();
+  await picker.selectOption("pages");
+  await expect(chat.getByTestId("bot-pages-list")).toBeVisible();
+  for (const selector of [".comp-chat-head", ".comp-drawer-head", ".comp-hero-wrap"]) {
+    expect(await chat.locator(selector).evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  }
+  await picker.press("Escape");
+  await expect(tools).toBeFocused();
+  await expect(message).toHaveValue(/^Keep this draft\n.+/);
+  await tools.click();
+  await expect(picker).toHaveValue("pages");
+});

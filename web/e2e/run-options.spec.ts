@@ -236,7 +236,8 @@ test("global popup notifies for Computer clarification questions and Computer pr
     }),
   );
   await page.goto(new URL("/computer", page.url()).href);
-  await page.getByTestId("computer-screen-btn").click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("screen");
   await page.getByTestId("computer-fullscreen-btn").click();
   const fsDialog = page.getByTestId("computer-fullscreen-dialog");
   await expect(fsDialog).toBeVisible();

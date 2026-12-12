@@ -50,7 +50,8 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
 
   // 6. Computer Routines drawer schedules and persists a future task
   await open("/computer");
-  await page.getByTestId("computer-routines-btn").click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("routines");
   const routines = page.getByTestId("computer-routines-panel");
   await expect(routines).toBeVisible();
   await routines.getByPlaceholder("Title (optional)").fill("Afternoon follow-up");
@@ -59,7 +60,8 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await expect(routines).toContainText("Afternoon follow-up");
 
   await page.reload();
-  await page.getByTestId("computer-routines-btn").click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("routines");
   await expect(page.getByTestId("computer-routines-panel")).toContainText("Afternoon follow-up");
 
   // 7. Dedicated /routines page edits routines & dedicated Computer Settings persist across /computer and /settings
@@ -68,7 +70,8 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await expect(page.getByTestId("computer-routines-panel")).toContainText("Afternoon follow-up");
 
   await open("/computer");
-  await page.getByTestId("computer-settings-btn").click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("settings");
   const compSettings = page.getByTestId("computer-settings-panel");
   await expect(compSettings).toBeVisible();
   await compSettings.getByLabel("Preferred desktop mode").selectOption("host");
@@ -187,7 +190,7 @@ test("a bot stays available in chat and the switcher until deleted", async ({ op
   await expect(page.getByTestId("bot-roster-rail")).toBeVisible();
   await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
   await expect(page.getByTestId("active-bot-name")).toContainText("E2E Ops Bot");
-  await expect(page.locator(".comp-hero-title")).toHaveText("E2E Ops Bot");
+  await expect(page.locator(".comp-hero-title")).toHaveText("Ask E2E Ops Bot");
 
   // Switch back to Chad Taskmaster PA via the Left Bot Roster rail
   await page.getByTestId("bot-roster-taskmaster-pa").click();
@@ -363,7 +366,7 @@ test("each bot keeps one isolated continuous chat and non-computer MCP bots neve
   await expect(page.locator(".comp-messages")).toContainText("Notes drafted via docs MCP.");
   await expect(page.locator(".comp-messages")).not.toContainText("All caught up.");
   await expect(page.getByTestId("computer-mcp-only-badge")).toHaveCount(0);
-  await expect(page.getByTestId("computer-screen-btn")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Tools", exact: true })).toBeVisible();
 
   // Sending a prompt to Writer Bot chains onto Writer Bot's own previous turn and NEVER auto-enables computer access
   await page.getByLabel("Bot message").fill("Add Q4 summary section");
@@ -610,15 +613,16 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
 
   // GFM table & Muse Canvas drawer
   await expect(page.locator(".comp-md-table")).toContainText("Latency");
-  await page.getByTestId("computer-canvas-btn").click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("canvas");
   await expect(page.getByTestId("muse-canvas-panel")).toBeVisible();
 
   // Memory drawer
-  await page.getByTestId("computer-memory-btn").click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("memory");
   await expect(page.getByTestId("user-memory-panel")).toContainText("Prefer dark mode screenshots");
 
   // Routines Webhook tab
-  await page.getByTestId("computer-routines-btn").click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("routines");
   await page.getByTestId("routine-tab-webhook").click();
   await page.locator(".comp-routine-prompt").fill("Process inbound alert");
   await Promise.all([
@@ -969,11 +973,12 @@ test("stress-tests live SSE streaming, asking mid-run, slide revision, secret ma
 
   // 3. Mobile 390x844 responsive check with drawer open
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.getByRole("tab", { name: "Memory" }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("memory");
   await expect(page.getByTestId("user-memory-panel")).toBeVisible();
   await page.getByRole("button", { name: "Close drawer" }).click();
-  await expect(page.getByTestId("computer-memory-btn")).toBeVisible();
-  await page.getByTestId("computer-memory-btn").click();
+  await expect(page.getByRole("button", { name: "Tools", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bot tool" }).selectOption("memory");
   await expect(page.getByTestId("user-memory-panel")).toBeVisible();
 
   expect(pageErrors, `Uncaught page errors: ${pageErrors.join("; ")}`).toEqual([]);

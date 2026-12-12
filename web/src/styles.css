@@ -18123,7 +18123,6 @@ html.theme-light {
 
 .shell .gallery-card:focus-visible,
 .shell .bot-card:focus-visible,
-.shell .comp-suggestion-card:focus-visible,
 .shell .ask-ideas .idea:focus-visible {
   outline: none !important;
   border-color: var(--line-strong) !important;
@@ -18727,54 +18726,6 @@ html.theme-light {
   box-shadow: var(--shadow-1);
 }
 
-.shell .comp-suggestions-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  width: min(580px, 100%);
-  margin-top: 10px;
-}
-
-@media (max-width: 600px) {
-  .shell .comp-suggestions-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.shell .comp-suggestion-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  text-align: left;
-  gap: 4px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--bg-elev);
-  color: var(--ink);
-  cursor: pointer;
-  transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 140ms var(--ease);
-}
-
-.shell .comp-suggestion-card:hover {
-  background: var(--bg-hover);
-  border-color: var(--line-strong);
-  transform: translateY(-1px);
-}
-
-.shell .comp-suggestion-card-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
-  line-height: 1.3;
-}
-
-.shell .comp-suggestion-card-desc {
-  font-size: 12px;
-  color: var(--muted);
-  line-height: 1.38;
-}
-
 /* 11. Settings & Providers Refinement */
 .shell .settings-bar-jumps {
   border-top: 1px solid var(--line);
@@ -18891,44 +18842,6 @@ html.theme-light {
   width: 100%;
   min-width: 0;
   max-width: 680px;
-}
-
-.shell .comp-suggestions-grid {
-  width: min(640px, 100%);
-  max-width: 100%;
-  min-width: 0;
-}
-
-.shell .comp-suggestion-card {
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  height: auto !important;
-  min-height: 0 !important;
-  white-space: normal !important;
-  overflow: hidden;
-  align-items: flex-start;
-  justify-content: flex-start;
-  box-shadow: none;
-}
-
-.shell .comp-suggestion-text,
-.shell .comp-suggestion-card-title,
-.shell .comp-suggestion-card-desc {
-  white-space: normal !important;
-  word-break: break-word;
-  overflow-wrap: anywhere;
-  max-width: 100%;
-  line-height: 1.4;
-}
-
-.shell .comp-suggestion-text {
-  font-size: 12.5px;
-  color: var(--ink-2);
-}
-
-.shell .comp-suggestion-card:hover .comp-suggestion-text {
-  color: var(--ink);
 }
 
 .shell .comp-display-status {
@@ -19326,14 +19239,12 @@ html.theme-dark {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
-.shell.theme-dark .comp-suggestion-card,
 .shell.theme-dark .bot-starter-chip {
   background: #1A1A1F;
   border-color: rgba(255, 255, 255, 0.065);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
 }
 
-.shell.theme-dark .comp-suggestion-card:hover,
 .shell.theme-dark .bot-starter-chip:hover {
   background: #222229;
   border-color: rgba(255, 255, 255, 0.13);
@@ -19874,19 +19785,6 @@ html.theme-dark {
   font-size: 11px;
   line-height: 1.2;
   color: var(--muted);
-}
-
-.shell .bot-conn-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--muted);
-  background: var(--faint);
-  white-space: nowrap;
 }
 
 /* Keep custom Bot Store card actions calm & balanced (flagship CTA owns pure contrast) */
@@ -21063,7 +20961,6 @@ html.theme-dark {
 
 .shell.theme-dark .bot-card,
 .shell.theme-dark .home-strip .gallery-card,
-.shell.theme-dark .comp-suggestion-card,
 .shell.theme-dark .ask-opts-panel,
 .shell.theme-dark .provider-card,
 .shell.theme-dark .settings-card,
@@ -21079,7 +20976,6 @@ html.theme-dark {
 
 .shell.theme-dark .bot-card:hover,
 .shell.theme-dark .home-strip .gallery-card:hover,
-.shell.theme-dark .comp-suggestion-card:hover,
 .shell.theme-dark .provider-card:hover {
   background-color: #131318 !important;
   border-color: rgba(255, 255, 255, 0.15) !important;
@@ -22759,28 +22655,6 @@ html.theme-dark {
   border-radius: 9px;
 }
 
-.comp-bot-page .comp-suggestion-card {
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--bg-elev);
-  padding: 11px 13px;
-  text-align: left;
-  transition:
-    border-color 140ms ease-out,
-    background-color 140ms ease-out,
-    transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-.comp-bot-page .comp-suggestion-card:hover {
-  border-color: var(--line-strong);
-  background: var(--bg-hover);
-  transform: translate3d(0, -1px, 0);
-}
-
-.comp-bot-page .comp-suggestion-card:active {
-  transform: scale(0.985);
-}
-
 .comp-info-btn.is-copied {
   color: var(--ink);
 }
@@ -22788,18 +22662,6 @@ html.theme-dark {
 .comp-reply-meta-foot {
   gap: 2px;
   margin-top: 2px;
-}
-
-.shell.no-motion .comp-bot-page .comp-suggestion-card:hover,
-.shell.no-motion .comp-bot-page .comp-suggestion-card:active {
-  transform: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .shell .comp-bot-page .comp-suggestion-card:hover,
-  .shell .comp-bot-page .comp-suggestion-card:active {
-    transform: none;
-  }
 }
 
 /* ============================================================================
@@ -23006,12 +22868,6 @@ html.theme-dark {
   border-radius: 10px;
 }
 
-.comp-bot-page .comp-suggestion-card {
-  padding: 13px 16px;
-  border-radius: 13px;
-  font-size: 14px;
-}
-
 .comp-info-btn {
   width: 28px;
   height: 28px;
@@ -23100,16 +22956,6 @@ html.theme-dark {
   border-color: rgba(255, 255, 255, 0.30);
 }
 
-.shell.theme-dark .comp-bot-page .comp-suggestion-card {
-  background: #131319;
-  border-color: rgba(255, 255, 255, 0.11);
-}
-
-.shell.theme-dark .comp-bot-page .comp-suggestion-card:hover {
-  background: #1B1B23;
-  border-color: rgba(255, 255, 255, 0.22);
-}
-
 /* Light mode: crisp monochrome tonal layering for Bot DMs AND Runs */
 .shell.theme-light .comp-chat-main {
   background: #FFFFFF;
@@ -23139,11 +22985,6 @@ html.theme-dark {
 .shell.theme-light .comp-bot-page .comp-composer-box:focus-within {
   background: #FFFFFF;
   border-color: #8D94A3;
-}
-
-.shell.theme-light .comp-bot-page .comp-suggestion-card {
-  background: #F6F7F9;
-  border-color: #DFE2E9;
 }
 
 /* 3. Matching contrast & bigger readable typography for Runs (RunView) */

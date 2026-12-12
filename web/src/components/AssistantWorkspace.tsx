@@ -13,12 +13,10 @@ import {
   ArrowLeft,
   ArrowUp,
   Bot as BotIcon,
-  Brain,
   Camera,
   Check,
   CheckCircle2,
   ChevronRight,
-  Clock,
   Copy,
   Edit3,
   ExternalLink,
@@ -27,7 +25,6 @@ import {
   Info,
   Keyboard,
   Laptop,
-  Layout,
   Maximize2,
   Mic,
   MicOff,
@@ -41,7 +38,6 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
-  Settings as SettingsIcon,
   ShieldAlert,
   Square,
   Trash2,
@@ -68,8 +64,8 @@ import {
   type WatchRun,
 } from "../api";
 import { SelectMenu } from "./SelectMenu";
-import { BotAvatar, DEFAULT_MODEL_COLORS } from "./BotAvatar";
-import type { BotModel3D, BotMood } from "./BotScene3D";
+
+
 import { BotEditorModal } from "./BotEditorModal";
 import { BotMarkdown } from "./BotMarkdown";
 import { BotJobCard } from "./BotJobCard";
@@ -91,6 +87,7 @@ import { toast } from "../overlay";
 import { refreshProvider, useProviders, useSettings } from "../query";
 import { offeredModel, startingChoice, suggestLineup } from "../rolechoice";
 import { Link, navigate } from "../router";
+import { useNarrow } from "../shell/useNarrow";
 import { botSubagentRoute } from "../run/Flow";
 import { Switch } from "../ui";
 
@@ -102,22 +99,9 @@ const QUICK_APPS = [
 ];
 
 const QUICK_TASKS = [
-  {
-    title: "Create a slide deck",
-    prompt: "Create a 6-slide presentation on how lo-fi beats help deep study with charts & tips",
-  },
-  {
-    title: "Draft an executive doc",
-    prompt: "Write an executive Word doc (.docx) summarizing our Q3 roadmap with a table",
-  },
-  {
-    title: "Automate browser search",
-    prompt: "Open Chrome and search YouTube for relaxing lo-fi beats",
-  },
-  {
-    title: "Inspect open windows",
-    prompt: "Take a screenshot and list what windows are visible on my desktop",
-  },
+  "Turn my notes into a checklist",
+  "Draft a project update for my team",
+  "Help me compare two approaches",
 ];
 
 const SLASH_COMMANDS = [
@@ -321,6 +305,21 @@ export function AssistantWorkspace({
   const [handoffNote, setHandoffNote] = useState("");
   const [resuming, setResuming] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const narrow = useNarrow();
+  const restoreToolsFocus = useRef(false);
+  const toolsButton = useRef<HTMLButtonElement>(null);
+  const toolPicker = useRef<HTMLSelectElement>(null);
+  const closeTools = () => {
+    restoreToolsFocus.current = true;
+    setDrawerOpen(false);
+  };
+  useEffect(() => {
+    if (drawerOpen) toolPicker.current?.focus();
+    else if (restoreToolsFocus.current) {
+      restoreToolsFocus.current = false;
+      toolsButton.current?.focus();
+    }
+  }, [drawerOpen]);
   const [drawerTab, setDrawerTab] = useState<
     "screen" | "canvas" | "pages" | "tasks" | "memory" | "routines" | "settings" | "logs"
   >("canvas");
@@ -349,7 +348,6 @@ export function AssistantWorkspace({
   const [voiceModeOn, setVoiceModeOn] = useState(false);
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
   const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
-  const [audioLevel, setAudioLevel] = useState(0);
   const [interimSpeech, setInterimSpeech] = useState("");
   const [acIdx, setAcIdx] = useState(0);
   const historyCursorRef = useRef<number | null>(null);
@@ -361,6 +359,7 @@ export function AssistantWorkspace({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const turnsCacheRef = useRef<Map<string, ComputerSession[]>>(new Map());
   const initialLoaded = useRef(false);
+  const openedLink = useRef(false);
   const linkedTurn = useRef<HTMLDivElement>(null);
   const [sessionId] = useState(() => new URLSearchParams(window.location.search).get("session"));
   const [missingSession, setMissingSession] = useState(false);
@@ -374,6 +373,7 @@ export function AssistantWorkspace({
       if (nextBot) {
         if (!nextBot.capabilities.includes("computer") && drawerOpen && drawerTab === "screen") {
           setDrawerOpen(false);
+          setDrawerTab("canvas");
         }
         if (nextBot.harness && installedProviders.some((p) => p.id === nextBot.harness)) {
           userPicked.current = true;
@@ -525,12 +525,6 @@ export function AssistantWorkspace({
     if (activeProvider.models.some((model) => model.id === selectedModel)) return;
     setSelectedModel(offeredModel(activeProvider, ""));
   }, [activeProvider, selectedModel]);
-
-  const botById = useMemo(() => {
-    const map = new Map<string, Bot>();
-    for (const b of bots) map.set(b.id, b);
-    return map;
-  }, [bots]);
 
   const activeBot = useMemo(
     () => bots.find((b) => b.id === selectedBotId) ?? bots.find((b) => b.id === "taskmaster-pa") ?? null,
@@ -696,16 +690,6 @@ export function AssistantWorkspace({
     return out;
   }, [visibleTurns]);
 
-  const botHeroMood: BotMood = useMemo(() => {
-    if (voicePhase === "speaking") return "speaking";
-    if (voicePhase === "listening") return "listening";
-    if (activeSession?.status === "needs_human") return "listening";
-    if (voicePhase === "processing" || inSandbox) return "thinking";
-    if (activeSession?.status === "failed") return "error";
-    if (activeSession?.status === "done") return "done";
-    return "idle";
-  }, [voicePhase, inSandbox, activeSession?.status]);
-
   const speakShort = (text: string) => {
     void voiceRef.current?.speak(text, {
       voice: activeBot?.voice,
@@ -849,7 +833,6 @@ export function AssistantWorkspace({
   useEffect(() => {
     const vc = new VoiceController({
       onPhase: setVoicePhase,
-      onLevel: setAudioLevel,
       onInterim: setInterimSpeech,
       onFallbackChange: setVoiceCloudFallback,
       onTranscript: (text, meta) => {
@@ -1059,7 +1042,8 @@ export function AssistantWorkspace({
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
   useEffect(() => {
     if (linkedTurn.current && sessionId !== activeSession?.id) {
-      linkedTurn.current.scrollIntoView({ block: "start" });
+      if (!openedLink.current) linkedTurn.current.scrollIntoView({ block: "start" });
+      openedLink.current = true;
       return;
     }
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -1105,7 +1089,7 @@ export function AssistantWorkspace({
       const updated = await api.setComputerMode(next);
       setCaps(updated);
       if (next === "virtual") {
-        toggleDrawer(true, "screen");
+        openTool("screen");
         toast(
           "Virtual Computer booted",
           `${updated.virtual_desktop.display ?? "Xvfb"} · separate from your laptop screen`,
@@ -1184,16 +1168,9 @@ export function AssistantWorkspace({
     }
   };
 
-  const toggleDrawer = (
-    force?: boolean,
-    tab?: "screen" | "canvas" | "memory" | "routines" | "settings" | "logs",
-  ) => {
-    if (tab && drawerOpen && drawerTab !== tab && force === undefined) {
-      setDrawerTab(tab);
-      return;
-    }
-    if (tab) setDrawerTab(tab);
-    setDrawerOpen((prev) => (force !== undefined ? force : !prev));
+  const openTool = (tab: typeof drawerTab) => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
   };
 
   const capture = async (openDrawer = true) => {
@@ -1203,7 +1180,7 @@ export function AssistantWorkspace({
       const shot = await api.computerScreen({ compact: true });
       if (shot.hash) lastMonitorHash.current = shot.hash;
       if (shot.data) setScreen({ mime: shot.mime, data: shot.data, info: shot.info });
-      if (openDrawer) toggleDrawer(true, "screen");
+      if (openDrawer) openTool("screen");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1398,17 +1375,17 @@ export function AssistantWorkspace({
     }
     if (cmd === "/canvas") {
       setDraft("");
-      toggleDrawer(true, "canvas");
+      openTool("canvas");
       return true;
     }
     if (cmd === "/memory") {
       setDraft("");
-      toggleDrawer(true, "memory");
+      openTool("memory");
       return true;
     }
     if (cmd === "/routines") {
       setDraft("");
-      toggleDrawer(true, "routines");
+      openTool("routines");
       return true;
     }
     if (cmd === "/clear") {
@@ -1775,7 +1752,7 @@ export function AssistantWorkspace({
             ? "Describe how to edit or reformat the attached file(s)…"
             : activeSession?.status === "running"
               ? "Ask how it's going. It keeps working. /steer to redirect"
-              : `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @bot, $skill)`
+              : "Write a message or type / for commands"
         }
         aria-label="Bot message"
         disabled={launching}
@@ -1917,17 +1894,12 @@ export function AssistantWorkspace({
     </form>
   );
 
-  const activeBotModel = (activeBot?.model_3d || "chad") as BotModel3D;
-  const activeBotColors = activeBot?.colors ?? DEFAULT_MODEL_COLORS[activeBotModel] ?? DEFAULT_MODEL_COLORS.chad;
-  const activeBotGlow = activeBotColors.primary || DEFAULT_MODEL_COLORS.chad.primary;
-
   return (
     <div
-      className={`comp-bot-page mode-bots ${inSandbox ? "comp-bot-live" : ""} mood-${botHeroMood}`}
+      className={`comp-bot-page mode-bots ${inSandbox ? "comp-bot-live" : ""}`}
       data-testid="bots-chat-page"
-      style={{ "--bot-glow": activeBotGlow } as React.CSSProperties}
     >
-      <div className="comp-chat-main">
+      <div className="comp-chat-main" inert={narrow && drawerOpen}>
         <header className="comp-chat-head mode-bots">
           <div className="comp-head-left row gap">
             {onBackToBots && (
@@ -1935,32 +1907,16 @@ export function AssistantWorkspace({
                 type="button"
                 className="comp-icon-btn"
                 title="All Bots"
-                aria-label="Back to Bot Store"
+                aria-label="Back to bots"
                 onClick={onBackToBots}
               >
                 <ArrowLeft size={15} />
               </button>
             )}
             <div className="bot-chat-identity">
-              <BotAvatar
-                avatar={activeBot?.avatar || "/icon.png"}
-                model3d={activeBot?.model_3d}
-                colors={{ ...activeBotColors, bg: "transparent" }}
-                name={activeBot?.name || "Taskmaster"}
-                size={26}
-                isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
-              />
               <span className="strong bot-chat-name clip" data-testid="active-bot-name">
                 {activeBot?.name || "Taskmaster"}
               </span>
-              {bots.length > 1 && (
-                <span
-                  className="bot-conn-chip"
-                  title="Connected bots — @mention any saved bot in chat to collaborate via handoff_to_bot"
-                >
-                  {bots.length} linked
-                </span>
-              )}
             </div>
             {inSandbox && activeSession && (
               <span className="comp-live-status small" role="status" aria-live="polite" data-testid="bot-live-status">
@@ -2048,47 +2004,15 @@ export function AssistantWorkspace({
 
             <button
               type="button"
-              className={`comp-head-pill ${drawerOpen && drawerTab === "screen" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "screen")}
-              title="Toggle Live Screen & Quick Controls"
-              data-testid="computer-screen-btn"
+              ref={toolsButton}
+              className="comp-head-pill"
+              aria-expanded={drawerOpen}
+              aria-controls={drawerOpen ? "bot-tools" : undefined}
+              onClick={() => setDrawerOpen(open => !open)}
             >
-              <PanelRight size={13} aria-hidden />
-              <span>Screen</span>
+              <PanelRight size={16} aria-hidden />
+              Tools
             </button>
-            <button
-              type="button"
-              className={`comp-head-pill ${drawerOpen && drawerTab === "canvas" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "canvas")}
-              title="Muse Live Interactive Canvas & Previews"
-              data-testid="computer-canvas-btn"
-            >
-              <Layout size={12} aria-hidden />
-              <span>
-                Canvas{sessionCanvasPreviews.length > 0 ? ` (${sessionCanvasPreviews.length})` : ""}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`comp-head-pill ${drawerOpen && drawerTab === "memory" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "memory")}
-              title="Personal Memory & Cross-Chat Context"
-              data-testid="computer-memory-btn"
-            >
-              <Brain size={12} aria-hidden />
-              <span>Memory</span>
-            </button>
-            <button
-              type="button"
-              className={`comp-head-pill ${drawerOpen && drawerTab === "routines" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "routines")}
-              title="Schedule future tasks & recurring routines"
-              data-testid="computer-routines-btn"
-            >
-              <Clock size={12} aria-hidden />
-              <span>Routines{activeRoutineCount > 0 ? ` (${activeRoutineCount})` : ""}</span>
-            </button>
-            <span className="comp-head-sep" aria-hidden />
             {activeBot && (
               <button
                 type="button"
@@ -2103,26 +2027,6 @@ export function AssistantWorkspace({
                 <Edit3 size={14} aria-hidden />
               </button>
             )}
-            <button
-              type="button"
-              className={`comp-icon-btn ${drawerOpen && drawerTab === "settings" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "settings")}
-              title="Settings"
-              aria-label="Computer settings"
-              data-testid="computer-settings-btn"
-            >
-              <SettingsIcon size={14} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className={`comp-icon-btn ${drawerOpen && drawerTab === "logs" ? "is-open" : ""}`}
-              onClick={() => toggleDrawer(undefined, "logs")}
-              title="Diagnostic Logs"
-              aria-label="Diagnostic logs"
-              data-testid="computer-logs-btn"
-            >
-              <FileText size={14} aria-hidden />
-            </button>
             {visibleTurns.length > 0 && (
               <button
                 type="button"
@@ -2171,54 +2075,24 @@ export function AssistantWorkspace({
           <div className="comp-hero-wrap">
             <div className="comp-hero">
               <div className="comp-hero-identity">
-                <div className="bot-stage-aura is-hero">
-                  <BotAvatar
-                    avatar={activeBot?.avatar || "/icon.png"}
-                    model3d={activeBot?.model_3d}
-                    colors={{ ...activeBotColors, bg: "transparent" }}
-                    name={activeBot?.name || "Taskmaster"}
-                    size={116}
-                    mood={botHeroMood}
-                    audioLevel={audioLevel}
-                    isMainPa={(activeBot?.id || "taskmaster-pa") === "taskmaster-pa"}
-                  />
-                </div>
-                <h1 className="comp-hero-title">
-                  {activeBot?.name || "Taskmaster"}
-                </h1>
+                <h1 className="comp-hero-title">Ask {activeBot?.name || "Taskmaster"}</h1>
               </div>
 
               <div className="comp-hero-composer">{composerElement}</div>
 
-              <div className="comp-suggestions-grid" aria-label="Suggested tasks">
-                {activeBot?.starters?.length
-                  ? activeBot.starters.map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        className="comp-suggestion-card"
-                        onClick={() => {
-                          setDraft(s);
-                          textareaRef.current?.focus();
-                        }}
-                      >
-                        <span className="comp-suggestion-text">{s}</span>
-                      </button>
-                    ))
-                  : QUICK_TASKS.map((t) => (
-                      <button
-                        key={t.title}
-                        type="button"
-                        className="comp-suggestion-card"
-                        onClick={() => {
-                          setDraft(t.prompt);
-                          textareaRef.current?.focus();
-                        }}
-                      >
-                        <span className="comp-suggestion-title">{t.title}</span>
-                        <span className="comp-suggestion-text">{t.prompt}</span>
-                      </button>
-                    ))}
+              <div className="bot-starters" role="group" aria-label="Suggested tasks">
+                {(activeBot?.starters?.length ? activeBot.starters : QUICK_TASKS).map((task, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => {
+                      setDraft(current => current ? current + "\n" + task : task);
+                      textareaRef.current?.focus();
+                    }}
+                  >
+                    {task}
+                  </button>
+                ))}
               </div>
             </div>
           </div>
@@ -2263,18 +2137,6 @@ export function AssistantWorkspace({
                       <div className="comp-msg-bot-row">
                         <div className="comp-msg-bot">
                           <div className="comp-bot-meta">
-                            <BotAvatar
-                              avatar={turn.bot_avatar || activeBot?.avatar || "/icon.png"}
-                              model3d={botById.get(turn.bot_id || "taskmaster-pa")?.model_3d}
-                              colors={{
-                                ...(botById.get(turn.bot_id || "taskmaster-pa")?.colors ?? activeBotColors),
-                                bg: "transparent",
-                              }}
-                              name={turn.bot_name || "Taskmaster"}
-                              size={22}
-                              isMainPa={(turn.bot_id || "taskmaster-pa") === "taskmaster-pa"}
-                              flat
-                            />
                             <span className="comp-bot-author">{turn.bot_name || "Taskmaster"}</span>
                             {isFailed && (
                               <span className={`comp-status-tag comp-status-${turn.status}`}>failed</span>
@@ -2381,7 +2243,7 @@ export function AssistantWorkspace({
                               className="comp-inline-shot"
                               onClick={() => {
                                 if (turn.latest_screen) setScreen(turn.latest_screen);
-                                toggleDrawer(true, "screen");
+                                openTool("screen");
                               }}
                               title="Open in Live Screen drawer"
                             >
@@ -2629,7 +2491,7 @@ export function AssistantWorkspace({
                         <button
                           type="button"
                           className="ghost small"
-                          onClick={() => toggleDrawer(true, "memory")}
+                          onClick={() => openTool("memory")}
                         >
                           Edit
                         </button>
@@ -2711,86 +2573,32 @@ export function AssistantWorkspace({
       {drawerOpen && (
         <aside
           className={`comp-drawer ${isVirtual && drawerTab === "screen" ? "is-virtual" : ""}`}
-          aria-label="Live screen, desktop controls, and diagnostic logs"
+          aria-label="Bot tools"
+          id="bot-tools"
+          onKeyDown={event => {
+            if (event.key === "Escape" && !event.defaultPrevented && !fullscreen) {
+              event.stopPropagation();
+              closeTools();
+            }
+          }}
         >
           <div className="comp-drawer-head">
             <div className="row gap small">
-              <div className="comp-drawer-tabs" role="tablist" aria-label="Drawer view">
-                {activeBotHasComputer && (
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={drawerTab === "screen"}
-                    className={`comp-drawer-tab ${drawerTab === "screen" ? "is-on" : ""}`}
-                    onClick={() => setDrawerTab("screen")}
-                  >
-                    {isVirtual ? `Virtual (${caps?.virtual_desktop?.display ?? "Xvfb"})` : "Screen"}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "canvas"}
-                  className={`comp-drawer-tab ${drawerTab === "canvas" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("canvas")}
-                >
-                  Canvas{sessionCanvasPreviews.length > 0 ? ` (${sessionCanvasPreviews.length})` : ""}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "pages"}
-                  className={`comp-drawer-tab ${drawerTab === "pages" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("pages")}
-                >
-                  Pages{botPages.length > 0 ? ` (${botPages.length})` : ""}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "tasks"}
-                  className={`comp-drawer-tab ${drawerTab === "tasks" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("tasks")}
-                >
-                  Tasks{botTasks.length > 0 ? ` (${botTasks.length})` : ""}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "memory"}
-                  className={`comp-drawer-tab ${drawerTab === "memory" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("memory")}
-                >
-                  Memory
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "routines"}
-                  className={`comp-drawer-tab ${drawerTab === "routines" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("routines")}
-                >
-                  Routines
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "settings"}
-                  className={`comp-drawer-tab ${drawerTab === "settings" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("settings")}
-                >
-                  Settings
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={drawerTab === "logs"}
-                  className={`comp-drawer-tab ${drawerTab === "logs" ? "is-on" : ""}`}
-                  onClick={() => setDrawerTab("logs")}
-                >
-                  Logs
-                </button>
-              </div>
+              <select
+                ref={toolPicker}
+                aria-label="Bot tool"
+                value={drawerTab}
+                onChange={event => setDrawerTab(event.target.value as typeof drawerTab)}
+              >
+                {activeBotHasComputer && <option value="screen">Screen</option>}
+                <option value="canvas">Canvas{sessionCanvasPreviews.length ? ` (${sessionCanvasPreviews.length})` : ""}</option>
+                <option value="pages">Pages{botPages.length ? ` (${botPages.length})` : ""}</option>
+                <option value="tasks">Tasks{botTasks.length ? ` (${botTasks.length})` : ""}</option>
+                <option value="memory">Memory</option>
+                <option value="routines">Routines{activeRoutineCount ? ` (${activeRoutineCount})` : ""}</option>
+                <option value="settings">Computer settings</option>
+                <option value="logs">Diagnostic logs</option>
+              </select>
               {drawerTab === "screen" && isVirtual && (
                 <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
                   <input
@@ -2842,7 +2650,7 @@ export function AssistantWorkspace({
               <button
                 type="button"
                 className="comp-icon-btn"
-                onClick={() => setDrawerOpen(false)}
+                onClick={closeTools}
                 aria-label="Close drawer"
               >
                 <X size={14} />

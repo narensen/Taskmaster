@@ -71,14 +71,14 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await page.getByTestId("computer-settings-btn").click();
   const compSettings = page.getByTestId("computer-settings-panel");
   await expect(compSettings).toBeVisible();
-  await compSettings.locator("select").nth(4).selectOption("host");
+  await compSettings.getByLabel("Preferred desktop mode").selectOption("host");
   await Promise.all([
     page.waitForResponse((r) => r.url().includes("/api/computer/settings") && r.request().method() === "POST"),
     compSettings.getByTestId("computer-settings-save").click(),
   ]);
 
   await open("/settings?tab=computer");
-  await expect(page.getByTestId("computer-settings-panel").locator("select").nth(4)).toHaveValue("host");
+  await expect(page.getByTestId("computer-settings-panel").getByLabel("Preferred desktop mode")).toHaveValue("host");
 
   // 8. Top bar Usage and Notifications popovers open cleanly
   await page.getByRole("banner").getByRole("button", { name: "Provider usage" }).click();

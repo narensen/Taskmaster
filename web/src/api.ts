@@ -3023,9 +3023,9 @@ export const api = {
   clearCompletedRoutines: () =>
     call<{ removed: number }>("POST", "/api/computer/routines/clear-completed", {}),
   computerSettings: () =>
-    call<{ settings: ComputerSettings }>("GET", "/api/computer/settings").then((r) => r.settings),
+    call<{ settings: ComputerSettings }>("GET", "/api/computer/settings", undefined, 15_000).then((r) => r.settings),
   updateComputerSettings: (body: ComputerSettings) =>
-    call<{ settings: ComputerSettings }>("POST", "/api/computer/settings", body).then((r) => r.settings),
+    call<{ settings: ComputerSettings }>("POST", "/api/computer/settings", body, 20_000).then((r) => r.settings),
   computerMacros: () =>
     call<{ macros: SavedMacro[] }>("GET", "/api/computer/macros").then((r) => r.macros),
   runComputerMacro: (name: string, vars?: Record<string, string>) =>
@@ -3216,7 +3216,7 @@ export const api = {
     ).then((r) => r.cleanup),
 
   discoverHosts: () => call<{ hosts: DiscoveredHost[] }>("GET", "/api/hosts/discover").then((r) => r.hosts),
-  voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status").then((r) => r.voice),
+  voiceStatus: () => call<{ voice: VoiceStatusView }>("GET", "/api/voice/status", undefined, 15_000).then((r) => r.voice),
   routeVoiceTurn: (body: Record<string, unknown>) =>
     call<{ action: string; payload: string; spoken_prompt?: string | null; progress_only: boolean }>(
       "POST",

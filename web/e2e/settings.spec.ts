@@ -110,3 +110,31 @@ test("the master answering low-risk questions and the Labs suggestion are off by
   await expect.poll(async () => (await read()).approvals.master_answers).toBe(false);
   await expect.poll(async () => (await read()).labs.suggest_next).toBe(false);
 });
+
+test("Computer waits for saved settings and a late voice response cannot overwrite edits", async ({ open, page }) => {
+  let releaseVoice!: () => void;
+  const voice = new Promise<void>(resolve => { releaseVoice = resolve; });
+  await page.route("**/api/voice/status", async route => {
+    await voice;
+    await route.fulfill({ status: 503, json: { error: "internal detail" } });
+  });
+  let failed = true;
+  await page.route("**/api/computer/settings", async route => {
+    if (failed) return route.fulfill({ status: 503, json: { error: "internal detail" } });
+    const response = await route.fetch();
+    const body = await response.json();
+    await route.fulfill({ response, json: { settings: { ...body.settings, default_mode: "virtual" } } });
+  });
+  await open("/settings?tab=computer");
+  const warning = page.getByRole("alert").filter({ hasText: "Couldn’t load Computer settings" });
+  await expect(warning).toBeVisible();
+  await expect(page.getByTestId("computer-settings-save")).toHaveCount(0);
+  failed = false;
+  await warning.getByRole("button", { name: "Try again" }).click();
+  const mode = page.getByTestId("computer-settings-panel").getByLabel("Preferred desktop mode");
+  await expect(mode).toHaveValue("virtual");
+  await mode.selectOption("host");
+  releaseVoice();
+  await expect(page.getByTestId("voice-engine-summary")).toContainText("Speech engine status unavailable");
+  await expect(mode).toHaveValue("host");
+});

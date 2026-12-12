@@ -1,34 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, RefreshCw, Save } from "lucide-react";
-import { api, type ComputerSettings, type Provider, type VoiceStatusView } from "../api";
+import { api, type ComputerSettings } from "../api";
 import { toast } from "../overlay";
 import { refreshProvider, useProviders } from "../query";
-import { Switch } from "../ui";
-
-const DEFAULT_COMPUTER_SETTINGS: ComputerSettings = {
-  default_harness: "",
-  default_model: "",
-  specialist_harness: "",
-  specialist_model: "",
-  default_mode: "virtual",
-  approval_mode: "confirm_sensitive",
-  default_pptx_theme: "",
-  allow_self_scheduling: true,
-  max_chain_depth: 4,
-  default_routine_mode: "virtual",
-  routine_notifications: true,
-  max_specialists: 4,
-  timeout_secs: 600,
-  stall_secs: 75,
-  capture_settle_ms: 120,
-  strict_verification: true,
-  allow_terminal: true,
-  voice_send_enabled: false,
-  voice_milestone_narration: false,
-  voice_cloud_fallback: true,
-  voice_endpoint_ms: 320,
-  voice_wake_word: "",
-};
+import { Loading, Problem, Switch } from "../ui";
 
 const PPTX_THEME_OPTIONS = [
   { value: "", label: "Ask every deck (unless I specify)" },
@@ -40,43 +16,35 @@ const PPTX_THEME_OPTIONS = [
   { value: "corporate", label: "Corporate (Navy & Sky)" },
 ];
 
-export function ComputerSettingsPanel({
-  compact = false,
-  onSaved,
-}: {
+interface SettingsProps {
   compact?: boolean;
   onSaved?: (settings: ComputerSettings) => void;
-}) {
+}
+
+export function ComputerSettingsPanel(props: SettingsProps) {
+  const [revision, setRevision] = useState(0);
+  const settings = useQuery({
+    queryKey: ["computer-settings", revision], queryFn: api.computerSettings, retry: false,
+    gcTime: 0, networkMode: "always", refetchOnWindowFocus: false,
+  });
+  if (settings.error) return <Problem error="Couldn’t load Computer settings." onRetry={() => void settings.refetch()} />;
+  if (!settings.data) return <Loading label="Loading Computer settings" />;
+  return <SettingsForm key={revision} {...props} initial={settings.data} reload={() => setRevision(n => n + 1)} />;
+}
+
+function SettingsForm({ compact, onSaved, initial, reload }: SettingsProps & { initial: ComputerSettings; reload: () => void }) {
   const providers = useProviders();
   const installed = useMemo(
     () => (providers.data ?? []).filter((p) => p.installed),
     [providers.data],
   );
-  const [form, setForm] = useState<ComputerSettings>(DEFAULT_COMPUTER_SETTINGS);
-  const [loading, setLoading] = useState(false);
+  const [form, setForm] = useState(initial);
   const [saving, setSaving] = useState(false);
   const [openingLogin, setOpeningLogin] = useState(false);
-  const [voiceInfo, setVoiceInfo] = useState<VoiceStatusView | null>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [s, v] = await Promise.all([
-        api.computerSettings(),
-        api.voiceStatus().catch(() => null),
-      ]);
-      setForm(s);
-      if (v) setVoiceInfo(v);
-    } catch (err) {
-      toast("Could not load Computer settings", err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const voice = useQuery({
+    queryKey: ["computer-voice-status"], queryFn: api.voiceStatus, retry: false, networkMode: "always",
+  });
+  const voiceInfo = voice.data;
 
   const mainProvider = installed.find((p) => p.id === form.default_harness) ?? null;
   const specProvider = installed.find((p) => p.id === form.specialist_harness) ?? null;
@@ -94,26 +62,15 @@ export function ComputerSettingsPanel({
     }
   }, [form.default_harness, form.default_model, form.specialist_harness, form.specialist_model]);
 
-  useEffect(() => {
-    const drop = (provider: Provider | null, id: string) =>
-      Boolean(id && provider && provider.models.length > 0 && !provider.models.some((model) => model.id === id));
-    if (!drop(mainProvider, form.default_model) && !drop(specProvider, form.specialist_model)) return;
-    setForm((current) => ({
-      ...current,
-      default_model: drop(mainProvider, current.default_model) ? "" : current.default_model,
-      specialist_model: drop(specProvider, current.specialist_model) ? "" : current.specialist_model,
-    }));
-  }, [mainProvider, specProvider, form.default_model, form.specialist_model]);
-
   const save = async () => {
     setSaving(true);
     try {
       const saved = await api.updateComputerSettings(form);
-      setForm(saved);
+      setForm(current => current === form ? saved : current);
       toast("Computer settings saved");
       onSaved?.(saved);
-    } catch (err) {
-      toast("Could not save settings", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t save Computer settings", "Your changes are still here. Try again.");
     } finally {
       setSaving(false);
     }
@@ -137,9 +94,9 @@ export function ComputerSettingsPanel({
       data-testid="computer-settings-panel"
     >
       <div className="comp-logs-bar">
-        <span className="small muted">Dedicated Computer &amp; Routine settings (separate from coding roles).</span>
+        <span className="small muted">Defaults for Computer and routines.</span>
         <div className="row gap small">
-          <button type="button" className="ghost small" disabled={loading} onClick={() => void load()}>
+          <button type="button" className="ghost small" disabled={saving} onClick={reload}>
             <RefreshCw size={12} /> Reload
           </button>
           <button
@@ -164,6 +121,7 @@ export function ComputerSettingsPanel({
               onChange={(e) => setForm((f) => ({ ...f, default_harness: e.target.value, default_model: "" }))}
             >
               <option value="">Auto (fallback to coding worker)</option>
+              {form.default_harness && !mainProvider && <option value={form.default_harness}>{form.default_harness} (saved)</option>}
               {installed.map((p) => (
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
@@ -177,6 +135,8 @@ export function ComputerSettingsPanel({
               disabled={!mainProvider}
             >
               <option value="">Provider default</option>
+              {form.default_model && !mainProvider?.models.some(m => m.id === form.default_model) &&
+                <option value={form.default_model}>{form.default_model} (saved)</option>}
               {(mainProvider?.models ?? []).map((m) => (
                 <option key={m.id} value={m.id}>{m.name || m.id}</option>
               ))}
@@ -189,6 +149,7 @@ export function ComputerSettingsPanel({
               onChange={(e) => setForm((f) => ({ ...f, specialist_harness: e.target.value, specialist_model: "" }))}
             >
               <option value="">Same as Main Agent</option>
+              {form.specialist_harness && !specProvider && <option value={form.specialist_harness}>{form.specialist_harness} (saved)</option>}
               {installed.map((p) => (
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
@@ -202,6 +163,8 @@ export function ComputerSettingsPanel({
               disabled={!specProvider}
             >
               <option value="">Same / Provider default</option>
+              {form.specialist_model && !specProvider?.models.some(m => m.id === form.specialist_model) &&
+                <option value={form.specialist_model}>{form.specialist_model} (saved)</option>}
               {(specProvider?.models ?? []).map((m) => (
                 <option key={m.id} value={m.id}>{m.name || m.id}</option>
               ))}
@@ -427,6 +390,7 @@ export function ComputerSettingsPanel({
             <div className="small mono" data-testid="voice-engine-summary">
               {voiceInfo
                 ? `STT: ${voiceInfo.stt_engine ?? "none"}${voiceInfo.stt_model ? ` (${voiceInfo.stt_model})` : ""} · TTS: ${voiceInfo.tts_engine ?? "none"} · VAD: ${voiceInfo.vad_engine ?? "energy"}${voiceInfo.cuda ? " · CUDA" : ""}`
+                : voice.error ? <Problem error="Speech engine status unavailable." onRetry={() => void voice.refetch()} />
                 : "Checking local engines…"}
             </div>
           </div>

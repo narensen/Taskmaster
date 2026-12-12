@@ -258,6 +258,10 @@ declare module "@react-native-async-storage/async-storage" {
   export default AsyncStorage;
 }
 
+declare module "expo/fetch" {
+  export function fetch(url: string, init: { headers: Record<string, string>; signal: AbortSignal }): Promise<Response>;
+}
+
 declare module "react-native-webview" {
   import type * as React from "react";
   export interface WebViewMessageEvent {

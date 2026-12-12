@@ -4,6 +4,7 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
+import { fetch as streamFetch } from "expo/fetch";
 import * as Linking from "expo-linking";
 import { themeForScheme, type ThemePalette } from "./src/theme";
 import { Action, Notice, Pressable, Text, Typography, ui, useBack } from "./src/components/UI";
@@ -146,7 +147,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const [runId, setRunId] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const client = useMemo(() => new TaskmasterClient(active), [active]);
+  const client = useMemo(() => new TaskmasterClient(active, fetch, streamFetch), [active]);
   const runs = useResource(useCallback(() => client.listRuns(), [client]), []);
   const approvals = useResource(useCallback(() => client.listApprovals(), [client]), []);
   const projects = useResource(useCallback(async () => (await client.listProjects()).projects, [client]), []);
@@ -229,7 +230,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           <Action theme={theme} label={`Inbox ${decisions.length}`} onPress={() => navigate("Inbox")} />}
       </View>}
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
-        repoFiles={files.data} approvals={approvals.data} onBack={() => setRunId(null)} onRefreshParent={refresh} />
+        repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
       : screen === "Bots" ? <BotsScreen theme={theme} client={client} repoFiles={files.data} />
       : screen === "Issues" ? <IssuesScreen theme={theme} client={client} onStartFixRun={async (issue) => {
           const created = await client.createRun({ prompt: `Fix issue ${issue.key}: ${issue.title}\n${issue.url}`, mode: "auto" });

@@ -29,6 +29,9 @@ export interface StreamHandlers {
   onError?: (err: Error) => void;
 }
 
+type StreamFetch = (url: string, init: { headers: Record<string, string>; signal: AbortSignal }) =>
+  Promise<Pick<Response, "ok" | "status" | "body">>;
+
 export interface StreamSubscription {
   close: () => void;
 }
@@ -49,7 +52,10 @@ export class TaskmasterClient {
   private machine: MachineProfile;
   private fetchImpl: typeof fetch;
 
-  constructor(machine: MachineProfile, fetchImpl: typeof fetch = fetch) {
+  private fetchStream: StreamFetch;
+
+  constructor(machine: MachineProfile, fetchImpl: typeof fetch = fetch, fetchStream: StreamFetch = fetchImpl) {
+    this.fetchStream = fetchStream;
     this.machine = { ...machine };
     this.fetchImpl = async (url, init) => {
       // Streams and host probes already own their abort signals.
@@ -316,10 +322,23 @@ export class TaskmasterClient {
     return this.withAutoFallback(
       () => this.directJson<RunDetail>(`/api/runs/${encodeURIComponent(id)}`),
       async () => {
-        const runs = await this.listRuns();
-        const found = runs.find((r) => r.id === id);
-        if (!found) throw new Error(`Run ${id} not found`);
-        return found;
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const query = new URLSearchParams({
+          machine_id: `eq.${this.machine.supabaseMachineId}`, run_id: `eq.${id}`, select: "detail_json",
+        });
+        const project = this.machine.activeProject?.split(/[\/]/).filter(Boolean).pop();
+        if (project) query.set("project", `eq.${project}`);
+        const res = await this.fetchImpl(`${base}/rest/v1/tm_runs?${query}`, {
+          headers: {
+            apikey: this.machine.supabaseAnonKey!,
+            Authorization: `Bearer ${this.machine.supabasePhoneToken || this.machine.supabaseAnonKey!}`,
+          },
+        });
+        if (!res.ok) throw new Error("Couldn’t load run details. Try again.");
+        const rows = (await res.json()) as { detail_json?: RunDetail }[];
+        const detail = rows[0]?.detail_json;
+        if (!detail || detail.id !== id) throw new Error("Run details haven’t synced. Reconnect to the host.");
+        return detail;
       }
     );
   }
@@ -397,14 +416,24 @@ export class TaskmasterClient {
     );
   }
 
-  async getAgents(id: string, after = 0): Promise<{ next: number; entries: AgentEntry[] }> {
-    return this.withAutoFallback(
-      () =>
-        this.directJson<{ next: number; entries: AgentEntry[] }>(
-          `/api/runs/${encodeURIComponent(id)}/agents?after=${after}`
-        ),
-      async () => ({ next: after, entries: [] })
+  async getAgents(id: string, after?: number): Promise<{ next: number; entries: AgentEntry[] }> {
+    if (!this.canDirect()) throw new Error("Connect over LAN or Tailscale to read the transcript.");
+    const query = after === undefined ? "window=recent" : `after=${after}&stub=1`;
+    return this.directJson(`/api/runs/${encodeURIComponent(id)}/agents?${query}`);
+  }
+
+  async agentEntry(id: string, index: number): Promise<AgentEntry> {
+    const res = await this.directJson<{ entry: AgentEntry }>(
+      `/api/runs/${encodeURIComponent(id)}/agents/${index}`
     );
+    return res.entry;
+  }
+
+  async installedProviders() {
+    const res = await this.directJson<{ providers: { id: string; name: string; installed: boolean }[] }>(
+      "/api/providers"
+    );
+    return res.providers.filter((p) => p.installed);
   }
 
   // ---- Approvals ----
@@ -1115,22 +1144,17 @@ export class TaskmasterClient {
     const base = this.directBase();
     if (!base || !this.machine.token) return { close: () => undefined };
     const params = new URLSearchParams({
-      token: this.machine.token,
       after: String(cursors?.after ?? 0),
       agents_after: String(cursors?.agentsAfter ?? 0),
     });
-    if (this.machine.activeProject) {
-      params.set("project", this.machine.activeProject);
-    }
     const url = `${base}/api/runs/${encodeURIComponent(runId)}/stream?${params.toString()}`;
     const controller = new AbortController();
     let closed = false;
 
     void (async () => {
       try {
-        const res = await this.fetchImpl(url, {
-          method: "GET",
-          headers: { Accept: "text/event-stream" },
+        const res = await this.fetchStream(url, {
+          headers: this.directHeaders({ Accept: "text/event-stream" }),
           signal: controller.signal,
         });
         if (!res.ok || !res.body) {
@@ -1139,14 +1163,25 @@ export class TaskmasterClient {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
+        let idle = false;
+        const streamHandlers = {
+          ...handlers,
+          onIdle(phase: string) {
+            idle = true;
+            handlers.onIdle?.(phase);
+          },
+        };
         while (!closed) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            if (!closed && !idle) handlers.onError?.(new Error("Live updates stopped."));
+            break;
+          }
           buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split("\n\n");
+          const frames = buffer.split(/\r?\n\r?\n/);
           buffer = frames.pop() ?? "";
           for (const frame of frames) {
-            dispatchSseFrame(frame, handlers);
+            dispatchSseFrame(frame, streamHandlers);
           }
         }
       } catch (err) {

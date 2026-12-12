@@ -118,7 +118,7 @@ export interface IssueSummary {
 export interface RunDetail extends RunSummary {
   prompt?: string | null;
   plan?: {
-    pages?: Array<{ id: string; route: string; owned_glob: string }>;
+    pages?: Array<{ id: string; route: string; owned_glob: string; brief?: string; done?: string }>;
   } | null;
   roles?: Record<string, string>;
   models?: Record<string, string | null>;
@@ -126,6 +126,9 @@ export interface RunDetail extends RunSummary {
 
 export interface AgentEntry {
   index?: number;
+  body_index?: number;
+  body_omitted?: boolean;
+  diff?: string;
   at?: string;
   kind: string;
   agent?: {
@@ -161,6 +164,7 @@ export interface PreviewStatus {
   port?: number;
   url?: string;
   output?: string;
+  reason?: string | null;
 }
 
 export interface DiffLine {

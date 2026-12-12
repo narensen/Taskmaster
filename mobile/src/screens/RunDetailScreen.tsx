@@ -1,451 +1,299 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import {
-  ActivityIndicator,
-  KeyboardAvoidingView,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  View,
-} from "react-native";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { FlatList, ScrollView, StyleSheet, View } from "react-native";
+import { Action, Notice, Pressable, Text, TextInput, ui } from "../components/UI";
+import { VoiceButton } from "../components/VoiceButton";
+import { Approval } from "../components/Approval";
 import type { ThemePalette } from "../theme";
-import type { AgentEntry, ApprovalItem, RunDetail } from "../types";
-import type { TaskmasterClient } from "../transport/client";
+import type { AgentEntry, ApprovalItem } from "../types";
+import type { TaskmasterClient, StreamSubscription } from "../transport/client";
 import { DiffCardView } from "../components/DiffCardView";
 import { PreviewScreen } from "./PreviewScreen";
-import {
-  type ActiveVoiceRecording,
-  buildRepoSymbolIndex,
-  startPushToTalk,
-} from "../voice/steering";
+import { messageOf, useResource } from "../useResource";
+import { runAction, runStatus, switchRole } from "../runState";
 
-type DetailTab = "stream" | "diff" | "preview";
-
-interface RunDetailScreenProps {
+interface RunProps {
   theme: ThemePalette;
   client: TaskmasterClient;
   runId: string;
+}
+
+interface RunDetailScreenProps extends RunProps {
   repoFiles: string[];
   approvals: ApprovalItem[];
+  approvalError: string | null;
   onBack: () => void;
   onRefreshParent: () => Promise<void>;
 }
 
-export function RunDetailScreen({
-  theme,
-  client,
-  runId,
-  repoFiles,
-  approvals,
-  onBack,
-  onRefreshParent,
-}: RunDetailScreenProps) {
-  const [tab, setTab] = useState<DetailTab>("stream");
-  const [run, setRun] = useState<RunDetail | null>(null);
+function Changes({ theme, client, runId, onAsk }: RunProps & { onAsk: (path: string, header: string) => void }) {
+  const diff = useResource(useCallback(async () => (await client.getDiff(runId)).diff, [client, runId]), "");
+  return (
+    <View style={[ui.flex, { padding: 14 }]}>
+      {diff.loading ? <Notice theme={theme} loading title="Loading changes…" />
+        : diff.error ? <Notice theme={theme} title="Couldn’t load changes" detail={diff.error} error
+            action="Retry" onPress={diff.refresh} />
+        : !diff.data ? <Notice theme={theme} title="No changes yet" detail="Edits will appear here as work continues."
+            action="Refresh" onPress={diff.refresh} />
+        : <DiffCardView rawDiff={diff.data} theme={theme} onAskAboutFile={onAsk} />}
+    </View>
+  );
+}
+
+function Entry({ theme, client, runId, entry }: RunProps & { entry: AgentEntry }) {
+  const [full, setFull] = useState<AgentEntry | null>(null);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const e = full ?? entry;
+  const content = e.text || e.command || e.output || e.reason;
+  async function expand() {
+    if (entry.body_index == null) return;
+    setPending(true);
+    setError("");
+    try { setFull(await client.agentEntry(runId, entry.body_index)); }
+    catch (err) { setError(messageOf(err)); }
+    finally { setPending(false); }
+  }
+  return (
+    <View style={[ui.section, { borderColor: theme.line }]}>
+      <Text style={[ui.meta, { color: theme.muted }]}>
+        {[e.agent?.role || e.agent?.id, e.kind, e.tool].filter(Boolean).join(" · ")}
+      </Text>
+      {(e.kind === "html_render" || e.kind === "document" || e.tool === "render_ui_preview") &&
+        <Text style={[ui.title, { color: theme.ink }]}>Preview or document</Text>}
+      {content ? <Text selectable style={[ui.body, { color: theme.ink }]}>{content}</Text> : null}
+      {e.diff ? <Text selectable style={[ui.mono, { color: theme.ink }]}>{e.diff}</Text> : null}
+      {error ? <Text accessibilityRole="alert" style={{ color: theme.ink }}>{error}</Text> : null}
+      {e.body_omitted && e.body_index != null && <Action theme={theme} label={pending ? "Loading…" : "Read full entry"}
+        disabled={pending} onPress={expand} />}
+    </View>
+  );
+}
+
+function ProviderChoices({ theme, client, role, busy, onSelect }: {
+  theme: ThemePalette;
+  client: TaskmasterClient;
+  role: string;
+  busy: boolean;
+  onSelect: (provider: string) => void;
+}) {
+  const [provider, setProvider] = useState("");
+  const direct = client.transportMeta.tier === "direct";
+  const choices = useResource(useCallback(async () => direct ? client.installedProviders() : [], [client, direct]), []);
+  return (
+    <View>
+      <Text style={[ui.meta, { color: theme.muted }]}>Switch {role} to the provider’s default model for this run.</Text>
+      {!direct ? <>
+        <TextInput accessibilityLabel="Provider ID" placeholder="Provider ID on the host" placeholderTextColor={theme.muted}
+          style={[ui.field, { borderColor: theme.line, color: theme.ink }]} autoCapitalize="none" autoCorrect={false}
+          value={provider} onChangeText={setProvider} />
+        <Action theme={theme} label="Apply provider" disabled={busy || !provider.trim()} onPress={() => onSelect(provider.trim())} />
+      </> : choices.loading ? <Notice theme={theme} loading title="Checking providers…" />
+        : choices.error || !choices.data.length ? <Notice theme={theme} title="No available providers"
+            detail={choices.error || "Set up a provider on the host."} action="Retry" onPress={choices.refresh} />
+        : <View style={ui.actions}>{choices.data.map((p) => (
+            <Action key={p.id} theme={theme} label={p.name} disabled={busy} onPress={() => onSelect(p.id)} />
+          ))}</View>}
+    </View>
+  );
+}
+
+export function RunDetailScreen(props: RunDetailScreenProps) {
+  const { theme, client, runId, repoFiles, approvals, approvalError, onBack, onRefreshParent } = props;
+  const [tab, setTab] = useState<"Activity" | "Changes" | "Preview">("Activity");
+  const { data: run, error, refresh } = useResource(useCallback(() => client.getRun(runId), [client, runId]), null);
   const [entries, setEntries] = useState<AgentEntry[]>([]);
-  const [diffText, setDiffText] = useState<string>("");
+  const [streamError, setStreamError] = useState("");
+  const [generation, setGeneration] = useState(0);
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
-  const [recording, setRecording] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const activeRec = useRef<ActiveVoiceRecording | null>(null);
-
-  const symbolIndex = useMemo(() => buildRepoSymbolIndex(repoFiles), [repoFiles]);
-  const runApprovals = useMemo(
-    () => approvals.filter((a) => a.run === runId),
-    [approvals, runId]
-  );
-
-  async function loadSnapshot() {
-    try {
-      const [detail, agentSnap] = await Promise.all([
-        client.getRun(runId),
-        client.getAgents(runId, 0),
-      ]);
-      setRun(detail);
-      setEntries(agentSnap.entries);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function loadDiff() {
-    try {
-      const res = await client.getDiff(runId);
-      setDiffText(res.diff ?? "");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [result, setResult] = useState("");
+  const [switching, setSwitching] = useState(false);
+  const runApprovals = useMemo(() => approvals.filter((a) => a.run === runId), [approvals, runId]);
 
   useEffect(() => {
-    void loadSnapshot();
-    const sub = client.subscribeRunStream(runId, {
-      onAgent: (entry) => {
-        setEntries((prev) => [...prev.slice(-399), entry]);
-      },
-      onEvent: () => {
-        void client.getRun(runId).then(setRun).catch(() => undefined);
-      },
-      onIdle: () => {
-        void loadSnapshot();
-        void onRefreshParent();
-      },
-      onError: () => {
-        // Keep existing snapshot visible; user can pull or re-open.
-      },
-    });
-    return () => sub.close();
-  }, [runId, client]);
-
-  useEffect(() => {
-    if (tab === "diff") {
-      void loadDiff();
+    let closed = false;
+    let sub: StreamSubscription | undefined;
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    setStreamError("");
+    // One open feed × pushes/sec. Bound the window and coalesce event bursts
+    // (including the initial replay) into a single detail read per 400 ms.
+    function update() {
+      if (closed || pending) return;
+      pending = setTimeout(() => {
+        pending = undefined;
+        if (!closed) void refresh();
+      }, 400);
     }
-  }, [tab, runId]);
-
-  async function handleSendNote(explicit?: string) {
-    const text = (explicit ?? note).trim();
-    if (!text || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await client.sendNote(runId, text, "master");
-      if (!explicit) setNote("");
-      await loadSnapshot();
-      await onRefreshParent();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleLifecycle(action: "approve" | "resume" | "cancel") {
-    setBusy(true);
-    setError(null);
-    try {
-      if (action === "approve") await client.approveRun(runId);
-      else if (action === "resume") await client.resumeRun(runId);
-      else await client.cancelRun(runId, "graceful");
-      await loadSnapshot();
-      await onRefreshParent();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleVoiceStart() {
-    try {
-      activeRec.current = await startPushToTalk();
-      setRecording(true);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleVoiceStop() {
-    const rec = activeRec.current;
-    activeRec.current = null;
-    setRecording(false);
-    if (!rec) return;
-    setBusy(true);
-    try {
-      const grounded = await rec.stopAndTranscribe(client, symbolIndex);
-      if (grounded.text) {
-        setNote((prev) => (prev ? `${prev} ${grounded.text}` : grounded.text));
+    async function follow() {
+      let cursor = 0;
+      try {
+        const snap = await client.getAgents(runId);
+        if (closed) return;
+        cursor = snap.next;
+        setEntries(snap.entries.slice(-400).map((e, i, list) => ({ ...e, index: cursor - list.length + i })));
+      } catch (err) {
+        if (closed) return;
+        setStreamError(messageOf(err));
+        if (client.transportMeta.tier === "direct") return;
       }
+      sub = client.subscribeRunStream(runId, {
+        onAgent: (entry) => {
+          if (closed) return;
+          const next = { ...entry, index: cursor++ };
+          setEntries((prev) => [...prev.slice(-399), next]);
+        },
+        onEvent: update,
+        onIdle: () => {
+          if (closed) return;
+          update();
+          void onRefreshParent();
+        },
+        onError: () => {
+          if (!closed) setStreamError("Live updates stopped. Reconnect to see the latest activity.");
+        },
+      }, { agentsAfter: cursor });
+    }
+    void follow();
+    return () => {
+      closed = true;
+      if (pending) clearTimeout(pending);
+      sub?.close();
+    };
+  }, [client, runId, generation, refresh, onRefreshParent]);
+
+  function reconnect() {
+    setGeneration((n) => n + 1);
+    void refresh();
+  }
+
+  async function act(send: () => Promise<void>, success: string) {
+    if (busy) return;
+    setBusy(true);
+    setActionError(null);
+    setResult("");
+    try {
+      await send();
+      setResult(success);
+      setSwitching(false);
+      // The daemon closes the feed on idle, so a resumed turn needs a new subscription.
+      setGeneration((n) => n + 1);
+      await Promise.all([refresh(), onRefreshParent()]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setActionError(messageOf(err));
     } finally {
       setBusy(false);
     }
   }
+
+  const action = run && runAction(run);
+  const spend = run?.spent?.cost_usd;
+  const role = run ? switchRole(run) : "";
+  const canSwitch = action === "retry" || action === "budget";
 
   return (
-    <KeyboardAvoidingView
-      style={[styles.root, { backgroundColor: theme.bg }]}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-    >
-      <View style={[styles.topBar, { backgroundColor: theme.surface, borderBottomColor: theme.line }]}>
-        <Pressable onPress={onBack} style={[styles.btn, { borderColor: theme.line }]}>
-          <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>← Runs</Text>
-        </Pressable>
-        <View style={{ flex: 1 }}>
-          <Text style={[styles.runIdTitle, { color: theme.ink }]} numberOfLines={1}>
-            {runId}
-          </Text>
-          <Text style={[styles.runSub, { color: theme.muted }]} numberOfLines={1}>
-            {run?.state_reason || run?.phase || "Loading..."}
-            {typeof run?.spent?.cost_usd === "number" ? ` · $${run.spent.cost_usd.toFixed(2)}` : ""}
-          </Text>
-        </View>
-        {run?.phase === "awaiting_approval" && !run.active ? (
-          <Pressable
-            disabled={busy}
-            onPress={() => handleLifecycle("approve")}
-            style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}
-          >
-            <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>Approve</Text>
-          </Pressable>
-        ) : run?.active ? (
-          <Pressable
-            disabled={busy}
-            onPress={() => handleLifecycle("cancel")}
-            style={[styles.btn, { borderColor: theme.ink }]}
-          >
-            <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Stop</Text>
-          </Pressable>
-        ) : run?.limit ? (
-          <Pressable
-            disabled={busy}
-            onPress={() => handleLifecycle("resume")}
-            style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}
-          >
-            <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>Retry</Text>
-          </Pressable>
-        ) : null}
+    <View style={ui.flex} onAccessibilityEscape={onBack}>
+      <View style={[ui.row, styles.top]}>
+        <Action theme={theme} label="Back" glyph="←" onPress={onBack} />
+        <Text accessibilityRole="header" style={[ui.mono, ui.flex, { color: theme.ink }]} numberOfLines={1}>{runId}</Text>
+        <Action theme={theme} label="Refresh run" glyph="↻" onPress={reconnect} />
       </View>
-
-      <View style={[styles.tabBar, { backgroundColor: theme.surface, borderBottomColor: theme.line }]}>
-        {(["stream", "diff", "preview"] as DetailTab[]).map((t) => {
-          const active = tab === t;
-          return (
-            <Pressable
-              key={t}
-              onPress={() => setTab(t)}
-              style={[
-                styles.tabItem,
-                { borderBottomColor: active ? theme.ink : "transparent" },
-              ]}
-            >
-              <Text style={{ color: active ? theme.ink : theme.muted, fontSize: 13, fontWeight: "600" }}>
-                {t === "stream" ? "Transcript" : t === "diff" ? "Diff Cards" : "Live Preview"}
-              </Text>
-            </Pressable>
-          );
-        })}
+      <View style={[ui.row, { borderBottomWidth: StyleSheet.hairlineWidth, borderColor: theme.line }]}>
+        {(["Activity", "Changes", "Preview"] as const).map((label) => (
+          <Pressable key={label} accessibilityRole="tab" accessibilityState={{ selected: tab === label }}
+            style={[ui.flex, styles.tab, { borderColor: tab === label ? theme.ink : "transparent" }]}
+            onPress={() => setTab(label)}>
+            <Text style={[ui.meta, { color: tab === label ? theme.ink : theme.muted }]}>{label}</Text>
+          </Pressable>
+        ))}
       </View>
-
-      {error ? (
-        <Text style={{ color: theme.ink, fontSize: 12, paddingHorizontal: 12, paddingTop: 8 }}>
-          {error}
-        </Text>
-      ) : null}
-
-      {tab === "stream" ? (
-        <View style={{ flex: 1 }}>
-          <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.streamContent}>
-            {runApprovals.map((apr) => (
-              <View
-                key={apr.id}
-                style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.ink }]}
-              >
-                <Text style={{ color: theme.ink, fontSize: 11, fontWeight: "700" }}>
-                  APPROVAL · {apr.tool}
-                </Text>
-                <Text style={{ color: theme.ink, fontSize: 13 }}>
-                  {apr.command || apr.paths?.join(", ") || apr.reason || "Confirm action"}
-                </Text>
-                <View style={styles.rowGap}>
-                  <Pressable
-                    onPress={async () => {
-                      await client.decideApproval(apr.id, "allow");
-                      await onRefreshParent();
-                    }}
-                    style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}
-                  >
-                    <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>Allow</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={async () => {
-                      await client.decideApproval(apr.id, "deny");
-                      await onRefreshParent();
-                    }}
-                    style={[styles.btn, { borderColor: theme.ink }]}
-                  >
-                    <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>Deny</Text>
-                  </Pressable>
-                </View>
-              </View>
-            ))}
-
-            {run?.pages && run.pages.length > 0 ? (
-              <View style={styles.pageGrid}>
-                {run.pages.map((p) => (
-                  <View
-                    key={p.id}
-                    style={[styles.pagePill, { backgroundColor: theme.surface, borderColor: theme.line }]}
-                  >
-                    <Text style={[styles.mono, { color: theme.ink }]}>{p.id}</Text>
-                    <Text
-                      style={{
-                        fontSize: 11,
-                        fontWeight: "600",
-                        color:
-                          p.state === "passed"
-                            ? theme.ink
-                            : p.state === "failed"
-                              ? theme.ink
-                              : theme.muted,
-                      }}
-                    >
-                      {p.state}
+      {tab === "Activity" ? <>
+        <FlatList data={entries} keyExtractor={(e) => String(e.index)} contentContainerStyle={ui.list}
+          keyboardShouldPersistTaps="handled"
+          ListHeaderComponent={<View>
+            {error && <Notice theme={theme} title="Couldn’t refresh this run" detail={error} error action="Retry" onPress={reconnect} />}
+            {run ? <>
+              <View style={ui.notice}>
+                <Text style={[ui.title, { color: theme.ink }]}>{run.prompt || run.prompt_head || run.id}</Text>
+                <Text style={[ui.body, { color: theme.ink }]}>{runStatus(run)}</Text>
+                {typeof spend === "number" && <Text style={[ui.mono, { color: theme.muted }]}>Spent ${spend.toFixed(2)}</Text>}
+                {action === "budget" && <Text style={[ui.meta, { color: theme.muted }]}>
+                  Resuming allows this run to keep spending beyond the estimate.
+                </Text>}
+                {action === "approve" && run.plan?.pages?.map((page) => (
+                  <View key={page.id} style={{ gap: 4 }}>
+                    <Text style={[ui.title, { color: theme.ink }]}>{page.id}</Text>
+                    {page.brief ? <Text style={[ui.body, { color: theme.ink }]}>{page.brief}</Text> : null}
+                    {page.done ? <Text style={[ui.meta, { color: theme.muted }]}>{page.done}</Text> : null}
+                    <Text style={[ui.mono, { color: theme.muted }]}>
+                      {[page.route, page.owned_glob].filter(Boolean).join(" · ")}
                     </Text>
                   </View>
                 ))}
-              </View>
-            ) : null}
-
-            {entries.length === 0 ? (
-              <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-                <Text style={{ color: theme.muted, fontSize: 13 }}>
-                  {run?.active ? "Waiting for agent events..." : "No transcript entries recorded yet."}
-                </Text>
-              </View>
-            ) : (
-              entries.slice(-120).map((e, idx) => (
-                <View
-                  key={idx}
-                  style={[styles.entryCard, { backgroundColor: theme.surface, borderColor: theme.line }]}
-                >
-                  <Text style={[styles.entryMeta, { color: theme.muted }]}>
-                    {(e.agent?.role || e.agent?.id || "agent").toUpperCase()} · {e.kind}
-                    {e.tool ? ` · ${e.tool}` : ""}
-                  </Text>
-                  {(e.kind === "html_render" || e.kind === "document" || e.tool === "render_ui_preview") ? (
-                    <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600", marginTop: 2 }}>
-                      [Interactive Preview / Document Artifact]
-                    </Text>
-                  ) : null}
-                  <Text style={[styles.entryText, { color: theme.ink }]} numberOfLines={10}>
-                    {e.text || e.command || e.output || e.reason || ""}
-                  </Text>
+                {action === "approve" && !run.plan?.pages?.length && <Notice theme={theme}
+                  title="The plan isn’t available yet" detail="Refresh to review it before approving."
+                  action="Refresh" onPress={reconnect} />}
+                <View style={ui.actions}>
+                  {action === "approve" && !!run.plan?.pages?.length && <Action theme={theme} primary label="Approve plan" disabled={busy || !!error}
+                    onPress={() => act(() => client.approveRun(runId), "Plan approved.")} />}
+                  {action === "budget" && <Action theme={theme} primary label="Resume over budget" disabled={busy}
+                    onPress={() => act(() => client.resumeRun(runId, { override_budget: true }), "Resume requested.")} />}
+                  {(action === "resume" || action === "retry") && <Action theme={theme} primary
+                    label={action === "resume" ? "Resume" : "Retry"} disabled={busy}
+                    onPress={() => act(() => client.resumeRun(runId), "Resume requested.")} />}
+                  {canSwitch && <Action theme={theme} label={switching ? "Close provider list" : "Switch provider"}
+                    disabled={busy} onPress={() => setSwitching(!switching)} />}
+                  {(action === "stop" || canSwitch) && <Action theme={theme} label="Stop" disabled={busy}
+                    onPress={() => act(() => client.cancelRun(runId, "graceful"), "Stop requested.")} />}
                 </View>
-              ))
-            )}
-          </ScrollView>
-
-          <View style={[styles.steerBar, { backgroundColor: theme.surface, borderTopColor: theme.line }]}>
-            <Pressable
-              onPressIn={handleVoiceStart}
-              onPressOut={handleVoiceStop}
-              style={[
-                styles.btn,
-                {
-                  borderColor: recording ? theme.ink : theme.line,
-                  backgroundColor: recording ? theme.diffDelBg : theme.surfaceElevated,
-                },
-              ]}
-            >
-              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>
-                {recording ? "Rec..." : "Mic"}
-              </Text>
-            </Pressable>
-            <TextInput
-              value={note}
-              onChangeText={setNote}
-              placeholder="Steer run or send follow-up..."
-              placeholderTextColor={theme.muted}
-              style={[
-                styles.steerInput,
-                { color: theme.ink, borderColor: theme.line, backgroundColor: theme.surfaceElevated },
-              ]}
-              returnKeyType="send"
-              onSubmitEditing={() => handleSendNote()}
-            />
-            <Pressable
-              disabled={busy || !note.trim()}
-              onPress={() => handleSendNote()}
-              style={[
-                styles.primaryBtn,
-                { backgroundColor: theme.accentBg, opacity: busy || !note.trim() ? 0.45 : 1 },
-              ]}
-            >
-              {busy ? (
-                <ActivityIndicator size="small" color={theme.accentInk} />
-              ) : (
-                <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "700" }}>Send</Text>
-              )}
-            </Pressable>
+                {canSwitch && switching && <ProviderChoices theme={theme} client={client} role={role} busy={busy}
+                  onSelect={(provider) => act(() => client.switchProvider(runId, role, provider), `Switched ${role} to ${provider}.`)} />}
+                {result ? <Text accessibilityLiveRegion="polite" style={[ui.meta, { color: theme.ink }]}>{result}</Text> : null}
+              </View>
+              {approvalError && <Notice theme={theme} title="Couldn’t refresh approvals" detail={approvalError}
+                error action="Retry" onPress={onRefreshParent} />}
+              {runApprovals.map((item) => <Approval key={item.id} theme={theme} client={client} item={item}
+                onRefresh={onRefreshParent} onResult={setResult} />)}
+              {run.pages?.map((p) => <View key={p.id} style={[ui.row, { paddingVertical: 5 }]}>
+                <Text style={[ui.mono, ui.flex, { color: theme.ink }]}>{p.id}</Text>
+                <Text style={[ui.meta, { color: theme.muted }]}>{p.state}</Text>
+              </View>)}
+              {streamError ? <Notice theme={theme} title="Activity unavailable" detail={streamError}
+                action="Reconnect" onPress={reconnect} /> : null}
+            </> : !error && <Notice theme={theme} loading title="Loading run…" />}
+          </View>}
+          ListEmptyComponent={run && !streamError ? <Notice theme={theme}
+            title={run.active ? "Waiting for activity…" : "No activity recorded"} action="Refresh" onPress={reconnect} /> : null}
+          renderItem={({ item }) => <Entry theme={theme} client={client} runId={runId} entry={item} />} />
+        <View style={[styles.composer, { borderColor: theme.line }]}>
+          {actionError && <ScrollView style={{ maxHeight: 80 }}>
+            <Text accessibilityRole="alert" style={[ui.meta, { color: theme.ink }]}>{actionError}</Text>
+          </ScrollView>}
+          <TextInput accessibilityLabel="Run note" placeholder="Steer this run or send a follow-up"
+            placeholderTextColor={theme.muted} value={note} editable={!busy} onChangeText={setNote} multiline
+            style={{ color: theme.ink, maxHeight: 105 }} />
+          <View style={[ui.actions, { justifyContent: "space-between" }]}>
+            <VoiceButton theme={theme} client={client} files={repoFiles} disabled={busy} onError={setActionError}
+              onTranscript={(text) => setNote((prev) => prev ? `${prev} ${text}` : text)} />
+            <Action theme={theme} label={busy ? "Working…" : "Send"} primary disabled={busy || !note.trim()}
+              onPress={() => act(async () => { await client.sendNote(runId, note.trim(), "master"); setNote(""); }, "Note sent.")} />
           </View>
         </View>
-      ) : tab === "diff" ? (
-        <View style={{ flex: 1, padding: 12 }}>
-          <DiffCardView
-            rawDiff={diffText}
-            theme={theme}
-            onAskAboutFile={(path, header) => {
-              setNote(`Regarding \`${path}\` (${header}): `);
-              setTab("stream");
-            }}
-          />
-        </View>
-      ) : (
-        <PreviewScreen
-          theme={theme}
-          client={client}
-          runId={runId}
-          onSendDesignNote={async (text) => {
-            await handleSendNote(text);
-            setTab("stream");
-          }}
-        />
-      )}
-    </KeyboardAvoidingView>
+      </> : tab === "Changes" ? <Changes theme={theme} client={client} runId={runId} onAsk={(path, hunk) => {
+        setNote((prev) => [prev, `Regarding \`${path}\` (${hunk})`].filter(Boolean).join("\n") + " ");
+        setTab("Activity");
+      }} /> : <PreviewScreen theme={theme} client={client} runId={runId} onSendDesignNote={async (text) => {
+        await client.sendNote(runId, text, "master");
+        setTab("Activity");
+        reconnect();
+        void onRefreshParent();
+      }} />}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1 },
-  topBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    gap: 10,
-    borderBottomWidth: 1,
-  },
-  runIdTitle: { fontSize: 14, fontWeight: "700", fontFamily: "monospace" },
-  runSub: { fontSize: 11, marginTop: 2 },
-  tabBar: { flexDirection: "row", borderBottomWidth: 1 },
-  tabItem: { flex: 1, alignItems: "center", paddingVertical: 10, borderBottomWidth: 2 },
-  btn: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 10, paddingVertical: 7 },
-  primaryBtn: { borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 },
-  streamContent: { padding: 12, gap: 8, paddingBottom: 24 },
-  card: { borderWidth: 1, borderRadius: 12, padding: 12, gap: 8 },
-  rowGap: { flexDirection: "row", gap: 8 },
-  pageGrid: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  pagePill: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    flexDirection: "row",
-    gap: 8,
-    alignItems: "center",
-  },
-  mono: { fontSize: 12, fontFamily: "monospace", fontWeight: "600" },
-  entryCard: { borderWidth: 1, borderRadius: 10, padding: 10, gap: 4 },
-  entryMeta: { fontSize: 10, fontWeight: "700", fontFamily: "monospace" },
-  entryText: { fontSize: 13, lineHeight: 18 },
-  steerBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    padding: 10,
-    gap: 8,
-    borderTopWidth: 1,
-  },
-  steerInput: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
-    fontSize: 13,
-  },
+  top: { paddingHorizontal: 6, minHeight: 48 },
+  tab: { alignItems: "center", borderBottomWidth: 2, paddingVertical: 6 },
+  composer: { paddingHorizontal: 14, paddingVertical: 6, borderTopWidth: StyleSheet.hairlineWidth },
 });

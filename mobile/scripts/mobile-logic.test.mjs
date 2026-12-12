@@ -577,3 +577,42 @@ test("phone palettes stay neutral with high contrast body and secondary text", a
     }
   }
 });
+
+test("the relay loads the selected project's full plan before approval", async () => {
+  const detail = { id: "shop", plan: { pages: [{ id: "catalog", brief: "Browse books" }] } };
+  const client = new TaskmasterClient({ ...connection, tier: "relay" }, async (url) => {
+    const query = new URL(url).searchParams;
+    assert.equal(query.get("machine_id"), "eq.test");
+    assert.equal(query.get("project"), "eq.work");
+    assert.equal(query.get("select"), "detail_json");
+    return Response.json([{ detail_json: detail }]);
+  });
+  assert.deepEqual(await client.getRun("shop"), detail);
+  await assert.rejects(client.getRun("other"), /haven’t synced/);
+});
+
+test("native streaming keeps project and authorization in headers and joins split frames", async () => {
+  const chunks = ["event: agent\r\ndata: {\"kind\":\"note\"", "}\r\n\r", "\nevent: idle\ndata: {\"phase\":\"done\"}\n\n"];
+  const client = new TaskmasterClient(connection, assert.fail, async (url, init) => {
+    const params = new URL(url).searchParams;
+    assert.equal(params.has("token"), false);
+    assert.equal(params.has("project"), false);
+    assert.equal(params.get("agents_after"), "12");
+    assert.equal(init.headers["X-Taskmaster-Project"], "/work");
+    assert.equal(init.headers.Authorization, "Bearer " + connection.token);
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+        controller.close();
+      },
+    }));
+  });
+  const agents = [];
+  const phase = await new Promise((resolve, reject) => {
+    client.subscribeRunStream("story", {
+      onAgent: (entry) => agents.push(entry), onIdle: resolve, onError: reject,
+    }, { agentsAfter: 12 });
+  });
+  assert.equal(phase, "done");
+  assert.deepEqual(agents, [{ kind: "note" }]);
+});

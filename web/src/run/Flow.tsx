@@ -1299,8 +1299,8 @@ const AgentBlock = memo(function AgentBlock({
         >
           {!soloTurn && <StatusGlyph state={state} />}
           <span className="agent-name">{label}</span>
-          {subagent && surface.subagentKind && <span className="agent-subagent-pill mono">{surface.subagentKind}</span>}
-          {subagent && surface.isolation === "worktree" && <span className="agent-subagent-pill mono">worktree</span>}
+          {subagent && surface.subagentKind && <span className="muted small mono">{surface.subagentKind}</span>}
+          {subagent && surface.isolation === "worktree" && <span className="muted small mono">worktree</span>}
           {!soloTurn && (
             <span className="agent-headline-text clip" title={displayHeadline}>
               {displayHeadline}

@@ -2465,7 +2465,7 @@ export const api = {
     return `${base}${base.includes("?") ? "&" : "?"}token=${enc(t)}`;
   },
   getComputerSession: (id: string) =>
-    call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`),
+    call<ComputerSession>("GET", `/api/computer/sessions/${enc(id)}`, undefined, 15_000),
   resumeComputerSession: (id: string, note?: string, opts?: { harness?: string; model?: string }) =>
     call<ComputerSession>("POST", `/api/computer/sessions/${enc(id)}/resume`, {
       note,

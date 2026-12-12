@@ -338,12 +338,12 @@ function crumbsFor(path: string, project: string): Crumb[] {
       home,
       { label: "Runs", to: "/" },
       { label: subMatch.id!, to: `/runs/${encodeURIComponent(subMatch.id!)}` },
-      { label: subMatch.subId!.replace(/^delegate[:/]/, "") },
+      { label: "Subagent" },
     ];
   }
   if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
   if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: decodeURIComponent(path.slice("/reviews/".length)) }];
-  if (path.startsWith("/races/")) return [home, { label: "Runs", to: "/" }, { label: `Race ${decodeURIComponent(path.slice("/races/".length))}` }];
+  if (path.startsWith("/races/")) return [home, { label: "Runs", to: "/" }, { label: "Race" }];
   return [home, { label: "Not found" }];
 }
 
@@ -1466,7 +1466,7 @@ export function App() {
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
   const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer" && path !== "/bots";
-  const botSurface = path === "/computer" || path === "/bots";
+  const botSurface = path === "/computer" || path === "/bots" || path.startsWith("/bots/subagents/");
   const showBots = p.showBots !== false;
   const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];
   if (shareId) {

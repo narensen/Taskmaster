@@ -1,0 +1,35 @@
+.subagent-page { overflow-wrap: anywhere; }
+.subagent-page .subagent-nav-row { flex-wrap: wrap; }
+.subagent-page .subagent-switcher summary {
+  color: var(--muted);
+  cursor: pointer;
+  padding-block: 10px;
+}
+.subagent-page :is(.subagent-brief,.subagent-body) { font-size: 14px; }
+.subagent-page .subagent-page-title-row .muted { text-transform: capitalize; }
+.subagent-page .subagent-back-link { align-self: flex-start; min-height: 40px; }
+.subagent-page .subagent-page-meta { gap: 4px 14px; }
+.subagent-page .subagent-sibling-link {
+  min-height: 40px;
+  max-width: 100%;
+  border: 0;
+  padding: 6px 10px;
+  font-size: var(--fs-sm);
+}
+.subagent-page .subagent-sibling-link .clip { white-space: normal; }
+.subagent-page .subagent-page-title-row h1 { line-height: 1.25; }
+.subagent-page .subagent-brief { padding: 0; background: none; border: 0; }
+.subagent-page .subagent-section-label {
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+}
+.shell.theme-dark .subagent-page :is(.agent-ico,.agent-thought-ico) { color: var(--muted); }
+.subagent-page .subagent-body, .subagent-page .subagent-brief { min-width: 0; }
+@media (max-width: 600px) {
+  .subagent-page .subagent-siblings { display: grid; grid-template-columns: minmax(0,1fr); }
+  .subagent-page .subagent-page-title-row h1 { width: calc(100% - 28px); }
+  .subagent-page .subagent-sibling-link, .subagent-page .subagent-back-link { min-height: 44px; }
+}

@@ -1,3 +1,4 @@
+import { expectNeutral } from "./appearance";
 import { test, expect, CHOSEN, finishedRun } from "./fixtures";
 
 test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Local workspace picker", async ({ openFixture, page, daemon }) => {
@@ -408,7 +409,7 @@ test("RunView nests parallel child subagents under their parent with live bar an
   await expect(liveBar).toContainText("Frontend UX Researcher");
   await expect(liveBar).toContainText("Computer Operator");
 
-  // 2. Nested subagents group renders right inside Master's branch with all roles, pills, and state counts.
+  // 2. Nested subagents group renders right inside Master's branch with roles, isolation and state counts.
   const subGroup = page.getByTestId("subagents-group");
   await expect(subGroup).toBeVisible();
   await expect(subGroup).toContainText("Subagents (1/3 done · 2 active)");
@@ -434,6 +435,61 @@ test("RunView nests parallel child subagents under their parent with live bar an
   await expect(activity).toContainText("Mapping agent_tools and code mode pipelines");
   await expect(activity.getByTestId("agent-files")).toContainText("agent_tools.rs");
   await expect(activity.getByTestId("agent-usage")).toContainText("45 out");
+  await rustCard.getByTestId("subagent-inline-link").click();
+  const detail = page.getByTestId("subagent-page");
+  await expect(detail.getByRole("heading", { name: "Rust Architecture Researcher" })).toBeVisible();
+  await expect(detail).toContainText("Mapping agent_tools and code mode pipelines");
+  await page.setViewportSize({ width: 320, height: 680 });
+  expect(await detail.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expectNeutral(page, ".subagent-page *");
+  await detail.getByText("Other subagents (2)").click();
+  await detail.getByRole("link", { name: "Frontend UX Researcher" }).click();
+  await expect(detail.getByRole("heading", { name: "Frontend UX Researcher" })).toBeVisible();
+  await page.getByTestId("subagent-back").click();
+  await expect(liveBar).toBeVisible();
 });
 
 
+
+test("bot subagents retry failed loads and coalesce live activity without reloading per token", async ({ openFixture, page }) => {
+  await page.setViewportSize({ width: 320, height: 680 });
+  await page.addInitScript(() => {
+    const Source = window.EventSource;
+    window.EventSource = new Proxy(Source, {
+      construct(target, args) {
+        if (!String(args[0]).includes("/sessions/agent-demo/stream")) return Reflect.construct(target, args);
+        const stream = Object.assign(new EventTarget(), { close() {} });
+        queueMicrotask(() => {
+          for (let i = 0; i < 100; i++) {
+            stream.dispatchEvent(new MessageEvent("text_delta", { data: '{"text":"word"}' }));
+            stream.dispatchEvent(new MessageEvent("activity", { data: '{"kind":"activity"}' }));
+          }
+          stream.dispatchEvent(new MessageEvent("done", { data: '{}' }));
+        });
+        return stream;
+      },
+    });
+  });
+  let failed = true;
+  let reads = 0;
+  await page.route("**/api/computer/sessions/agent-demo", route => {
+    if (failed) return route.fulfill({ status: 503, json: { error: "unhandled" } });
+    const running = ++reads === 1;
+    const status = running ? "running" : "done";
+    return route.fulfill({ json: {
+      id: "agent-demo", bot_id: "bookshop", status,
+      agents: [{ id: "research", name: "Catalog research", role: "research", status,
+        task: "Check the saved titles against the catalog.", report: running ? "" : "Three titles matched." }],
+    } });
+  });
+  await openFixture("/bots/subagents/agent-demo/research");
+  await expect(page.getByRole("alert")).toContainText("Couldn’t load this bot conversation");
+  failed = false;
+  await page.getByRole("button", { name: "Try again" }).click();
+  const agent = page.getByTestId("bot-subagent-page");
+  await expect(agent).toContainText("Three titles matched.");
+  expect(reads).toBe(2);
+  expect(await agent.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expectNeutral(page, ".subagent-page *");
+  await expect(agent.getByRole("link", { name: "Back to bot chat" })).toHaveAttribute("href", "/bots?bot=bookshop&session=agent-demo");
+});

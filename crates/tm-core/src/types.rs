@@ -537,9 +537,17 @@ pub fn safe_rel(path: &str) -> bool {
 /// True when `path` refers to `.flow` itself or any file inside `.flow/` (Taskmaster's managed
 /// code knowledge graph).
 pub fn is_flow_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches("./").trim_end_matches('/');
-    trimmed == ".flow" || trimmed.starts_with(".flow/")
+    root_component(path) == Some(".flow")
+}
+
+/// Machine state is reserved only at the project root. Keep names like `.flowconfig`
+/// and nested directories in the user's change lists.
+pub fn is_internal_path(path: &str) -> bool {
+    matches!(root_component(path), Some(".flow" | ".taskmaster"))
+}
+
+fn root_component(path: &str) -> Option<&str> {
+    path.split(['/', '\\']).find(|part| *part != ".")
 }
 
 #[cfg(test)]
@@ -636,5 +644,11 @@ mod unit_tests {
         assert!(is_flow_path(".flow\\index.sqlite"));
         assert!(!is_flow_path(".flow2/meta.json"));
         assert!(!is_flow_path("src/.flow/meta.json"));
+        for path in [".flow", "./.flow/meta.json", ".taskmaster/", ".\\.taskmaster\\runs\\a"] {
+            assert!(is_internal_path(path), "{path}");
+        }
+        for path in [".flowconfig", ".taskmaster.toml", "src/.flow/a", "src/.taskmaster/a", "CHANGES.md"] {
+            assert!(!is_internal_path(path), "{path}");
+        }
     }
 }

@@ -18,6 +18,24 @@ pub fn git(repo: &Path, args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Restrict a read-only Git query to project files. Exclusions alone select the
+/// whole tree minus machine state. Never add "." here, as it would widen a page scope.
+pub fn project_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    args.extend(["--", ":(top,exclude,literal).flow", ":(top,exclude,literal).taskmaster"]);
+    args
+}
+
+/// A project diff, optionally limited to literal file names from a change record.
+/// Callers with an empty page must return early since an empty list means all files.
+pub fn project_diff(repo: &Path, options: &[&str], paths: &[String]) -> anyhow::Result<String> {
+    let paths: Vec<_> = paths.iter().map(|p| format!(":(literal){p}")).collect();
+    let mut args = vec!["diff"];
+    args.extend(project_args(options));
+    args.extend(paths.iter().map(String::as_str));
+    git(repo, &args)
+}
+
 /// Resolve a revision to a full commit hash. Refuses anything that could be read as an option.
 pub fn resolve(repo: &Path, rev: &str) -> anyhow::Result<String> {
     if rev.starts_with('-') {
@@ -38,14 +56,14 @@ pub struct Change {
 }
 
 pub fn changed_files(repo: &Path, base: &str, head: &str) -> anyhow::Result<Vec<Change>> {
-    let out = git(repo, &["diff", "--no-renames", "--name-status", "-z", base, head])?;
+    let out = project_diff(repo, &["--no-renames", "--name-status", "-z", base, head], &[])?;
     Ok(parse_name_status(&out))
 }
 
 /// Staged and unstaged edits, plus untracked files, against `HEAD`.
 pub fn working_tree_changes(repo: &Path) -> anyhow::Result<Vec<Change>> {
-    let mut changes = parse_name_status(&git(repo, &["diff", "--no-renames", "--name-status", "-z", "HEAD"])?);
-    let untracked = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut changes = parse_name_status(&project_diff(repo, &["--no-renames", "--name-status", "-z", "HEAD"], &[])?);
+    let untracked = git(repo, &project_args(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
     for path in untracked.split('\0').filter(|p| !p.is_empty()) {
         if !changes.iter().any(|c| c.path == path) {
             changes.push(Change { status: 'A', path: path.into() });
@@ -100,10 +118,8 @@ pub fn apply_working_tree(repo: &Path, worktree: &Path) -> anyhow::Result<()> {
 
 /// Diff of the working tree. Untracked files are appended as their contents.
 pub fn working_tree_diff(repo: &Path, paths: &[String]) -> anyhow::Result<String> {
-    let mut args = vec!["diff", "--no-renames", "HEAD", "--"];
-    args.extend(paths.iter().map(String::as_str));
-    let mut out = git(repo, &args)?;
-    let untracked = git(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut out = project_diff(repo, &["--no-renames", "HEAD"], paths)?;
+    let untracked = git(repo, &project_args(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
     for path in untracked.split('\0').filter(|p| !p.is_empty()) {
         if !paths.is_empty() && !paths.iter().any(|p| p == path) {
             continue;
@@ -153,7 +169,7 @@ pub struct Commit {
 pub fn log(repo: &Path, base: &str, head: &str) -> anyhow::Result<Vec<Commit>> {
     let range = format!("{base}..{head}");
     let format = "--format=%x1e%h%x1f%cI%x1f%an%x1f%s";
-    let out = git(repo, &["log", "--no-renames", "--name-only", format, &range])?;
+    let out = git(repo, &project_args(&["log", "--no-renames", "--name-only", format, &range]))?;
     Ok(parse_log(&out))
 }
 
@@ -175,9 +191,7 @@ fn parse_log(out: &str) -> Vec<Commit> {
 }
 
 pub fn diff(repo: &Path, base: &str, head: &str, paths: &[String]) -> anyhow::Result<String> {
-    let mut args = vec!["diff", "--no-renames", base, head, "--"];
-    args.extend(paths.iter().map(String::as_str));
-    git(repo, &args)
+    project_diff(repo, &["--no-renames", base, head], paths)
 }
 
 /// Every tracked file at `rev`.
@@ -246,6 +260,33 @@ pub(crate) mod testrepo {
 mod tests {
     use super::testrepo::TestRepo;
     use super::*;
+
+    #[test]
+    fn review_diffs_exclude_internal_files_without_broadening_a_scope() {
+        let repo = TestRepo::new("review-paths");
+        let base = repo.commit("first", &[("README.md", Some("before\n"))]);
+        let head = repo.commit("second", &[
+            (".flow/files/README.md.json", Some("graph\n")),
+            (".taskmaster/CHANGES.md", Some("log\n")),
+            ("src/[a].ts", Some("one\n")),
+            ("src/a.ts", Some("two\n")),
+        ]);
+        let changes = changed_files(&repo.0, &base, &head).unwrap();
+        assert_eq!(changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["src/[a].ts", "src/a.ts"]);
+        assert_eq!(log(&repo.0, &base, &head).unwrap()[0].files, ["src/[a].ts", "src/a.ts"]);
+        let patch = diff(&repo.0, &base, &head, &[]).unwrap();
+        assert!(patch.contains("+one") && patch.contains("+two") && !patch.contains("+graph") && !patch.contains("+log"));
+        let scoped = diff(&repo.0, &base, &head, &["src/[a].ts".into()]).unwrap();
+        assert!(scoped.contains("+one") && !scoped.contains("+two"));
+        assert!(diff(&repo.0, &base, &head, &[".taskmaster/CHANGES.md".into()]).unwrap().is_empty());
+
+        std::fs::write(repo.0.join(".flow/files/README.md.json"), "updated\n").unwrap();
+        std::fs::write(repo.0.join(".taskmaster/new"), "internal\n").unwrap();
+        std::fs::write(repo.0.join(".flowconfig"), "visible\n").unwrap();
+        assert_eq!(working_tree_changes(&repo.0).unwrap(), [Change { status: 'A', path: ".flowconfig".into() }]);
+        let patch = working_tree_diff(&repo.0, &[]).unwrap();
+        assert!(patch.contains("visible") && !patch.contains("updated") && !patch.contains("internal"));
+    }
 
     #[test]
     fn reads_changes_log_and_diff_between_two_commits() {

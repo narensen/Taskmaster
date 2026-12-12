@@ -1,0 +1,183 @@
+import { expect, test } from "./fixtures";
+
+const assistant = { id: "taskmaster-pa", name: "Taskmaster", builtin: true, capabilities: ["computer"] };
+const scout = { id: "scout", name: "Scout", builtin: false, capabilities: ["web"] };
+const roster = {
+  default_bot_id: assistant.id,
+  bots: [assistant, scout],
+  avatars: [],
+  capabilities: [{ id: "computer", label: "Computer control" }, { id: "web", label: "Web research" }],
+};
+
+test("bots recover from a blocked request and search the whole directory, including Taskmaster", async ({ open, page }) => {
+  let blocked = true;
+  let reconnects = 0;
+  await page.exposeFunction("countReconnect", () => reconnects++);
+  await page.addInitScript(() => window.addEventListener("taskmaster-reconnected", () => (window as any).countReconnect()));
+  await page.route("**/api/bots", (route) => blocked ? route.abort() : route.fulfill({ json: roster }));
+  const now = Math.floor(Date.now() / 1000);
+  const sessions = [
+    { id: "newest", bot_id: "scout", status: "done", created_at: now },
+    { id: "live", bot_id: "scout", status: "running", created_at: now - 20 },
+    { id: "waiting", bot_id: "scout", status: "needs_human", created_at: now - 30 },
+    { id: "old", status: "done", created_at: now - 600 },
+  ];
+  await page.route("**/api/computer/sessions", (route) => route.fulfill({ json: { sessions } }));
+  await open("/bots");
+  const directory = page.getByTestId("bots-page");
+  await expect(directory.getByRole("alert")).toContainText("Couldn’t load bots");
+  const prompt = directory.getByLabel("Describe a new bot");
+  await prompt.fill("Help me plan the week");
+  blocked = false;
+  await directory.getByRole("button", { name: "Retry", exact: true }).click();
+  await expect(prompt).toHaveValue("Help me plan the week");
+  const taskmaster = directory.getByRole("link", { name: "Chat with Taskmaster" });
+  const custom = directory.getByRole("link", { name: "Chat with Scout" });
+  await expect(taskmaster).toContainText("Last run");
+  await expect(custom).toContainText("Waiting for you");
+  await expect(custom).toHaveAttribute("href", "/bots?bot=scout&session=waiting");
+  await expect(custom.getByText("Waiting for you")).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(directory.locator("canvas, .bot-avatar, [style*='--bot-glow']")).toHaveCount(0);
+
+  const search = directory.getByRole("searchbox");
+  await search.fill("no such bot");
+  await expect(directory.getByText("No bots match your search.")).toBeVisible();
+  await search.fill("TASKMASTER");
+  await expect(taskmaster).toBeVisible();
+  await expect(custom).toHaveCount(0);
+  await search.fill("");
+  await expect(custom).toBeVisible();
+  expect(reconnects).toBe(0);
+});
+
+test("a session failure keeps bots openable and retry restores real activity", async ({ page, open }) => {
+  let offline = true;
+  await page.route("**/api/bots", (route) => route.fulfill({ json: roster }));
+  await page.route("**/api/computer/sessions", (route) => offline
+    ? route.fulfill({ status: 503, json: { error: "Offline" } })
+    : route.fulfill({ json: { sessions: [
+      { id: "running", bot_id: "scout", status: "running", created_at: 100, latest_milestone: "Read five pages" },
+      { id: "paused", bot_id: "taskmaster-pa", status: "paused", created_at: 200 },
+    ] } }));
+  await open("/bots");
+  const directory = page.getByTestId("bots-page");
+  const row = directory.getByTestId("chat-bot-scout");
+  await expect(row).toBeVisible();
+  await expect(directory.getByText("Bot activity is unavailable.")).toBeVisible();
+  await expect(directory.getByText("No runs yet")).toHaveCount(0);
+  offline = false;
+  await directory.getByRole("button", { name: "Retry activity" }).click();
+  await expect(row).toContainText("Working");
+  await expect(row).toContainText("Read five pages");
+  await expect(directory.getByTestId("chat-bot-taskmaster-pa")).toContainText("Paused");
+});
+
+test("New bot starts with a description, retains it on failure and opens the created bot", async ({ page, open }) => {
+  await page.route("**/api/bots/converse", (route) =>
+    route.fulfill({ status: 503, json: { error: "Try later." } }), { times: 1 });
+  await open("/bots?new=1");
+  const prompt = page.getByLabel("Describe a new bot");
+  await expect(prompt).toBeFocused();
+  await expect(page.getByTestId("bot-editor-modal")).toHaveCount(0);
+  await prompt.fill("Essay editor for my book");
+  await prompt.press("Enter");
+  await expect(page.getByTestId("bots-page").getByRole("alert")).toContainText("Couldn’t finish setup");
+  await expect(prompt).toHaveValue("Essay editor for my book");
+  await page.getByTestId("bot-converse-form").getByRole("button", { name: "Create bot" }).click();
+  await expect(page).toHaveURL(/\/bots\?bot=essay-editor-/);
+  await expect(page.getByTestId("active-bot-name")).toHaveText("Essay editor");
+  await open("/bots");
+  await expect(page.getByRole("link", { name: "Chat with Essay editor" })).toContainText("Waiting for you");
+  await page.getByRole("button", { name: "Edit Essay editor" }).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("button", { name: "Delete bot", exact: true }).click();
+  await expect(page.getByRole("link", { name: "Chat with Essay editor" })).toHaveCount(0);
+});
+
+test("manual setup requires a unique name and starts with no grants", async ({ open, page }) => {
+  await open("/bots");
+  const directory = page.getByTestId("bots-page");
+  await expect(directory.getByRole("link", { name: "Chat with Taskmaster" })).toBeVisible();
+  await directory.getByRole("button", { name: "Set up manually" }).click();
+  const dialog = page.getByTestId("bot-editor-modal");
+  const name = dialog.getByTestId("bot-name-input");
+  await name.fill("  TASKMASTER ");
+  await expect(dialog.getByRole("alert")).toContainText("Choose a different name");
+  await expect(dialog.getByTestId("bot-save-btn")).toBeDisabled();
+  await name.fill("Manual helper");
+  await dialog.getByTestId("bot-instructions-input").fill("Keep it short.");
+  const saved = page.waitForResponse((response) =>
+    response.url().endsWith("/api/bots") && response.request().method() === "POST");
+  await dialog.getByTestId("bot-save-btn").click();
+  const { bot } = await (await saved).json();
+  expect(bot.capabilities).toEqual([]);
+  expect(bot.custom_mcps).toEqual([]);
+  await expect(page.getByTestId(`bot-roster-${bot.id}`)).toContainText("Manual helper");
+  await directory.getByRole("button", { name: "Edit Manual helper" }).click();
+  await expect(dialog.getByTestId("bot-instructions-input")).toHaveValue("Keep it short.");
+  await dialog.getByRole("button", { name: "Delete" }).click();
+  await dialog.getByRole("button", { name: "Delete bot" }).click();
+  await expect(directory.getByRole("link", { name: "Chat with Manual helper" })).toHaveCount(0);
+});
+
+test("edits save only changed fields and recover from a concurrent name conflict", async ({ page, open }) => {
+  const bot = {
+    ...scout, description: "News reader", tagline: "Digest", greeting: "Hi", instructions: "Only cite sources.",
+    desktop_mode: "virtual", model: "saved-model", voice: "custom", auto_speak: true, pinned: false,
+    colors: { bg: "#333333" }, starters: ["Tell me more"], custom_mcps: ["calendar"], skills: ["notes"],
+  };
+  await page.route("**/api/bots", (route) => route.fulfill({ json: { ...roster, bots: [assistant, bot] } }));
+  await page.route("**/api/bots/scout", (route) => {
+    const patch = route.request().postDataJSON();
+    if (patch.name === "Taken") {
+      return route.fulfill({ status: 400, json: { error: "A bot named “Taken” already exists. Choose a different name." } });
+    }
+    Object.assign(bot, patch);
+    return route.fulfill({ json: { ok: true, bot } });
+  });
+  await open("/bots");
+  await page.getByRole("button", { name: "Edit Scout" }).click();
+  const dialog = page.getByTestId("bot-editor-modal");
+  const name = dialog.getByTestId("bot-name-input");
+  await name.fill("Taken");
+  await dialog.getByTestId("bot-instructions-input").fill("Cite every source.");
+  await dialog.getByTestId("bot-save-btn").click();
+  await expect(dialog.getByRole("alert")).toContainText("Choose a different name");
+  await expect(dialog.getByTestId("bot-instructions-input")).toHaveValue("Cite every source.");
+  await name.fill("News assistant");
+  const saved = page.waitForRequest("**/api/bots/scout");
+  await dialog.getByTestId("bot-save-btn").click();
+  expect((await saved).postDataJSON()).toEqual({ name: "News assistant", instructions: "Cite every source." });
+  await expect(page.getByRole("link", { name: "Chat with News assistant" })).toContainText("Digest");
+});
+
+test("narrow screens fit long names and support explicit grants, scrolling and Escape", async ({ open, page }) => {
+  await page.setViewportSize({ width: 320, height: 520 });
+  const name = "W".repeat(60);
+  await page.route("**/api/bots", (route) => route.fulfill({ json: { ...roster, bots: [assistant, { ...scout, name }] } }));
+  await page.route("**/api/mcp", (route) => route.fulfill({ json: { servers: [{ name: "calendar", enabled: true }] } }));
+  await page.route("**/api/bots/scout", (route) => route.fulfill({ json: { ok: true, bot: scout } }));
+  await open("/bots");
+  const directory = page.getByTestId("bots-page");
+  const edit = directory.getByRole("button", { name: `Edit ${name}` });
+  await expect(edit).toBeInViewport();
+  expect(await directory.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await edit.click();
+  const dialog = page.getByTestId("bot-editor-modal");
+  await expect(dialog.locator("canvas, input[type=color], [role=radiogroup]")).toHaveCount(0);
+  await expect(dialog.getByTestId("bot-name-input")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(edit).toBeFocused();
+  await edit.click();
+  await dialog.locator("summary").filter({ hasText: "Access" }).click();
+  await expect(dialog.getByLabel("Computer control")).not.toBeChecked();
+  await expect(dialog.getByLabel("Web research")).toBeChecked();
+  await dialog.getByLabel("calendar").check();
+  await dialog.getByLabel("Web research").uncheck();
+  await dialog.locator("summary").filter({ hasText: "Model and voice" }).click();
+  await expect(dialog.getByTestId("bot-save-btn")).toBeInViewport();
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight)).toBe(true);
+  const saved = page.waitForRequest("**/api/bots/scout");
+  await dialog.getByTestId("bot-save-btn").click();
+  expect((await saved).postDataJSON()).toEqual({ capabilities: [], custom_mcps: ["calendar"] });
+});

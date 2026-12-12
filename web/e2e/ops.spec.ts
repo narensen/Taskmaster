@@ -172,64 +172,21 @@ test("Composer slash commands, Swarm board API, and queued note promotion work e
   }
 });
 
-test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom bots switch & persist across /bots and /computer", async ({ open, page }) => {
+test("a bot stays available in chat and the switcher until deleted", async ({ open, page }) => {
   await open("/bots");
-  const botsPage = page.getByTestId("bots-page");
-  await expect(botsPage).toBeVisible();
-
-  // 1. Only Taskmaster is built-in (no pre-seeded specialist cards), and interactive 3D canvas renders real pixels
-  const hero = page.getByTestId("chad-pa-hero");
-  await expect(hero).toContainText("Taskmaster");
-  await expect(hero.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "chad");
-  await expect(page.locator(".bot-card")).toHaveCount(0);
-
-  await page.waitForTimeout(350);
-  const canvasStats = await page.evaluate(() => {
-    const canvases = [...document.querySelectorAll<HTMLCanvasElement>(".bot-avatar canvas")];
-    return canvases.map((c) => {
-      const ctx = c.getContext("2d");
-      const px = ctx?.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data;
-      return {
-        model: c.closest(".bot-avatar")?.getAttribute("data-model-3d"),
-        w: c.width,
-        hasPixels: Boolean(px && (px[0]! > 0 || px[1]! > 0 || px[2]! > 0 || px[3]! > 0)),
-      };
-    });
-  });
-  expect(canvasStats.length).toBeGreaterThanOrEqual(1);
-  for (const s of canvasStats) {
-    expect(s.w).toBeGreaterThan(0);
-    expect(s.hasPixels, `canvas for ${s.model} had no painted pixels`).toBeTruthy();
-  }
-
-  // Sweep pointer across Chad PA 3D canvas to verify cursor reactivity throws no errors
-  const heroBox = await hero.locator(".bot-avatar").boundingBox();
-  if (heroBox) {
-    await page.mouse.move(heroBox.x + heroBox.width * 0.2, heroBox.y + heroBox.height * 0.25);
-    await page.mouse.move(heroBox.x + heroBox.width * 0.85, heroBox.y + heroBox.height * 0.75);
-  }
-
-  // 2. Create a custom 3D bot with customized shape + color + finish, chat with it, switch back to Taskmaster, then clean up
-  await page.getByTestId("create-bot-btn").click();
-  await expect(page.getByTestId("bot-editor-modal")).toBeVisible();
-  await page.getByRole("radio", { name: /Hexagon/i }).click();
+  const directory = page.getByTestId("bots-page");
+  await expect(directory.getByRole("link", { name: "Chat with Taskmaster" })).toBeVisible();
+  await expect(directory.locator("canvas")).toHaveCount(0);
+  await directory.getByRole("button", { name: "Set up manually" }).click();
   await page.getByTestId("bot-name-input").fill("E2E Ops Bot");
-  await page.locator(".bot-creator-advanced > summary").click();
-  await page.getByTestId("bot-color-primary").fill("#ff3366");
-  await page.getByLabel("Material finish").selectOption("metallic");
   await page.getByTestId("bot-instructions-input").fill("Reply concisely.");
   await page.getByTestId("bot-save-btn").click();
 
-  const customCard = page.locator(".bot-card", { hasText: "E2E Ops Bot" });
-  await expect(customCard).toBeVisible();
-  await expect(customCard.locator(".bot-avatar")).toHaveAttribute("data-model-3d", "milo");
-  await customCard.getByRole("button", { name: "Chat" }).click();
-
+  await directory.getByRole("link", { name: "Chat with E2E Ops Bot" }).click();
   await expect(page).toHaveURL(/\/bots\?bot=/);
   await expect(page.getByTestId("bot-roster-rail")).toBeVisible();
   await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);
   await expect(page.getByTestId("active-bot-name")).toContainText("E2E Ops Bot");
-  await expect(page.locator(".comp-hero-identity .bot-avatar")).toHaveAttribute("data-model-3d", "milo");
   await expect(page.locator(".comp-hero-title")).toHaveText("E2E Ops Bot");
 
   // Switch back to Chad Taskmaster PA via the Left Bot Roster rail
@@ -239,10 +196,10 @@ test("Bot Store renders Chad Taskmaster PA, cute 3D bot logos load, and custom b
 
   // Delete the temporary custom bot so ~/.taskmaster/bots.json stays clean
   await open("/bots");
-  const cardAgain = page.locator(".bot-card", { hasText: "E2E Ops Bot" });
-  await expect(cardAgain).toBeVisible();
-  await cardAgain.getByRole("button", { name: "Delete E2E Ops Bot" }).click();
-  await expect(page.locator(".bot-card", { hasText: "E2E Ops Bot" })).toHaveCount(0);
+  await directory.getByRole("button", { name: "Edit E2E Ops Bot" }).click();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("button", { name: "Delete bot", exact: true }).click();
+  await expect(directory.getByRole("link", { name: "Chat with E2E Ops Bot" })).toHaveCount(0);
 });
 
 test("each bot keeps one isolated continuous chat and non-computer MCP bots never auto-enable computer access", async ({ open, page }) => {
@@ -679,18 +636,17 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
   await composer.fill("$dec");
   await expect(page.getByTestId("comp-ac-menu")).toContainText("$deck-designer");
 
-  // Dots Orb model + voice settings in /bots editor
+  // Voice choices belong to a bot and do not require avatar customization.
   await open("/bots");
-  await page.getByTestId("create-bot-btn").click();
-  await page.getByRole("radio", { name: /Dots/i }).click();
+  await page.getByRole("button", { name: "Set up manually" }).click();
   await page.getByTestId("bot-name-input").fill("Orb Assistant");
-  await page.locator(".bot-creator-advanced > summary").click();
+  await page.getByText("Model and voice", { exact: true }).click();
   await page.getByLabel("Voice preset").selectOption("nova");
   await Promise.all([
     page.waitForResponse((r) => r.url().endsWith("/api/bots") && r.request().method() === "POST"),
     page.getByTestId("bot-save-btn").click(),
   ]);
-  expect(createdBotPayload?.model_3d).toBe("orb");
+  expect(createdBotPayload?.colors).toBeUndefined();
   expect(createdBotPayload?.voice).toBe("nova");
 
   // Frameless /orb route renders companion stage
@@ -698,7 +654,7 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
   await expect(page.getByTestId("orb-companion")).toBeVisible();
 });
 
-test("stress-tests live SSE streaming, asking mid-run, slide revision, secret masking, Shiki/SVG markdown, all 9 3D rigs, and mobile layout", async ({ open, page }) => {
+test("stress-tests live SSE streaming, asking mid-run, slide revision, secret masking, Shiki/SVG markdown, legacy bot identities, and mobile layout", async ({ open, page }) => {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -975,26 +931,11 @@ test("stress-tests live SSE streaming, asking mid-run, slide revision, secret ma
     });
   });
 
-  // 1. All 9 3D bot models render real pixels on /bots without WebGL errors
+  // Legacy avatar metadata must not affect rendering or trigger a WebGL load.
   await open("/bots");
-  await page.waitForTimeout(450);
-  const renderedModels = await page.evaluate(() => {
-    const cards = [...document.querySelectorAll<HTMLElement>(".bot-avatar[data-model-3d]")];
-    return cards.map((el) => {
-      const c = el.querySelector("canvas");
-      const ctx = c?.getContext("2d");
-      const px = c && ctx ? ctx.getImageData(Math.floor(c.width / 2), Math.floor(c.height / 2), 1, 1).data : null;
-      return {
-        model: el.getAttribute("data-model-3d"),
-        hasPixels: Boolean(px && (px[0]! > 0 || px[1]! > 0 || px[2]! > 0 || px[3]! > 0)),
-      };
-    });
-  });
-  for (const m of allModels) {
-    const hit = renderedModels.find((r) => r.model === m);
-    expect(hit, `model ${m} missing from /bots`).toBeTruthy();
-    expect(hit?.hasPixels, `model ${m} canvas was empty`).toBeTruthy();
-  }
+  const bots = page.getByTestId("bots-page");
+  await expect(bots.getByRole("link", { name: /^Chat with/ })).toHaveCount(allModels.length);
+  await expect(bots.locator("canvas")).toHaveCount(0);
 
   // 2. Live SSE streaming + auto-Canvas + SVG/Shiki preview + Queue + Slide revision + Secret password input
   await open("/computer");

@@ -1,328 +1,276 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  Edit3,
-  MessageSquare,
-  Plus,
-  Search,
-  Trash2,
-} from "lucide-react";
-import {
-  api,
-  type AvatarPreset,
-  type Bot,
-  type ColorThemePreset,
-} from "../api";
-import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
-import type { BotModel3D } from "../components/BotScene3D";
+import { lazy, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Bot as BotIcon, Pencil, Search, Sparkle } from "lucide-react";
+import { api, type Bot, type ComputerSessionSummary } from "../api";
+import { isLiveJob } from "../botJob";
 import { BotEditorModal } from "../components/BotEditorModal";
-import { toast } from "../overlay";
-import { navigate, useSearch } from "../router";
-import { AssistantWorkspace } from "../components/AssistantWorkspace";
+import { ago } from "../format";
+import { fetchComputerSessions } from "../query";
+import { Link, navigate, useSearch } from "../router";
+import { Loading } from "../ui";
+import "./Bots.css";
+
+const AssistantWorkspace = lazy(() =>
+  import("../components/AssistantWorkspace").then((module) => ({ default: module.AssistantWorkspace })),
+);
 
 export function Bots() {
-  const search = useSearch();
-  const params = useMemo(() => new URLSearchParams(search), [search]);
-  const botParam = params.get("bot");
-  const pageParam = params.get("page");
-  const openNew = params.get("new") === "1";
-  if (botParam) {
+  const params = new URLSearchParams(useSearch());
+  const bot = params.get("bot");
+  if (bot) {
     return (
       <div className="bots-chat-shell" data-testid="bots-page">
         <AssistantWorkspace
           mode="bots"
-          initialBotId={botParam}
-          initialPageId={pageParam || undefined}
+          initialBotId={bot}
+          initialPageId={params.get("page") || undefined}
           onBackToBots={() => navigate("/bots")}
         />
       </div>
     );
   }
-  return <BotsDirectory openNewInitially={openNew} />;
+  return <BotsDirectory focusPrompt={params.get("new") === "1"} />;
 }
 
-function BotsDirectory({ openNewInitially = false }: { openNewInitially?: boolean }) {
-  const [bots, setBots] = useState<Bot[]>([]);
-  const [avatars, setAvatars] = useState<AvatarPreset[]>([]);
-  const [colorPresets, setColorPresets] = useState<ColorThemePreset[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [query, setQuery] = useState("");
-  const [editorOpen, setEditorOpen] = useState(openNewInitially);
-  const [editingBot, setEditingBot] = useState<Bot | null>(null);
-  const [conversePrompt, setConversePrompt] = useState("");
-  const [creatingFromPrompt, setCreatingFromPrompt] = useState(false);
+function priority(session: ComputerSessionSummary) {
+  switch (session.status) {
+    case "needs_human": return 3;
+    case "running": return 2;
+    case "paused": return 1;
+    default: return 0;
+  }
+}
 
-  useEffect(() => {
-    if (openNewInitially) {
-      setEditingBot(null);
-      setEditorOpen(true);
+// Six visible refreshes/minute × one shared session list. Index once per
+// changed response for constant-time lookups across up to 200 directory rows.
+function byBot(sessions: ComputerSessionSummary[]) {
+  const index = new Map<string, ComputerSessionSummary>();
+  for (const session of sessions) {
+    const id = session.bot_id || "taskmaster-pa";
+    const previous = index.get(id);
+    if (!previous || priority(session) > priority(previous) ||
+        (priority(session) === priority(previous) && session.created_at > previous.created_at)) {
+      index.set(id, session);
     }
-  }, [openNewInitially]);
+  }
+  return index;
+}
 
-  const load = useCallback(async () => {
-    try {
-      const res = await api.bots();
-      setBots(res.bots);
-      setAvatars(res.avatars);
-      setColorPresets(res.color_presets ?? []);
-    } catch (err) {
-      toast("Could not load bots", err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+function activityLabel(bot: Bot, session?: ComputerSessionSummary) {
+  if (!session) return bot.onboarding?.state === "active" ? "Waiting for you" : "No runs yet";
+  switch (session.status) {
+    case "needs_human": return "Waiting for you";
+    case "running": return "Working";
+    case "paused": return "Paused";
+    case "failed": return "Last run failed";
+    case "cancelled": return "Last run stopped";
+    default: return `Last run ${ago(new Date(session.created_at * 1000).toISOString())}`;
+  }
+}
 
-  useEffect(() => {
-    void load();
-    const onChanged = () => void load();
-    window.addEventListener("taskmaster-bots-changed", onChanged);
-    return () => window.removeEventListener("taskmaster-bots-changed", onChanged);
-  }, [load]);
-
-  const chadPa = useMemo(
-    () => bots.find((b) => b.id === "taskmaster-pa") ?? bots[0] ?? null,
-    [bots],
+function BotRow({ bot, session, status, onEdit }: {
+  bot: Bot;
+  session?: ComputerSessionSummary;
+  status: string;
+  onEdit: () => void;
+}) {
+  const Glyph = bot.builtin ? Sparkle : BotIcon;
+  const params = new URLSearchParams({ bot: bot.id });
+  const live = session && isLiveJob(session);
+  if (live) params.set("session", session.id);
+  const detail = (live && (session.latest_milestone || session.task)) ||
+    bot.tagline || bot.description || session?.task;
+  return (
+    <li className="bot-directory-row" data-bot-id={bot.id}>
+      <Link
+        className="bot-directory-chat"
+        to={`/bots?${params}`}
+        aria-label={`Chat with ${bot.name}`}
+        aria-describedby={`bot-activity-${bot.id}`}
+        data-testid={`chat-bot-${bot.id}`}
+      >
+        <Glyph size={19} strokeWidth={1.6} aria-hidden />
+        <span className="bot-directory-copy">
+          <strong>{bot.name}</strong>
+          {detail && <span className="clip">{detail}</span>}
+        </span>
+        <span className="bot-directory-activity" id={`bot-activity-${bot.id}`} data-live={!!live}>
+          {status}
+        </span>
+      </Link>
+      <button type="button" className="icon" aria-label={`Edit ${bot.name}`} title="Edit bot" onClick={onEdit}>
+        <Pencil size={15} aria-hidden />
+      </button>
+    </li>
   );
+}
 
-  const otherBots = useMemo(() => {
+function BotsDirectory({ focusPrompt }: { focusPrompt: boolean }) {
+  const [query, setQuery] = useState("");
+  const [editor, setEditor] = useState<Bot | null>();
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const [prompt, setPrompt] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [creationError, setCreationError] = useState("");
+  const { data, error, isPending, isFetching, refetch } = useQuery({
+    queryKey: ["bots", "directory"],
+    queryFn: api.bots,
+    retry: false,
+    gcTime: 0,
+  });
+  const activity = useQuery({
+    queryKey: ["bots", "activity"],
+    queryFn: () => fetchComputerSessions(),
+    refetchInterval: 10_000,
+    retry: false,
+    gcTime: 0,
+  });
+  const sessions = useMemo(() => byBot(activity.data?.sessions ?? []), [activity.data]);
+  const matches = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return bots.filter((b) => {
-      if (chadPa && b.id === chadPa.id) return false;
-      if (!needle) return true;
-      return b.name.toLowerCase().includes(needle);
-    });
-  }, [bots, chadPa?.id, query]);
+    return data?.bots.filter((bot) => bot.name.toLowerCase().includes(needle)) ?? [];
+  }, [data, query]);
 
-  const openChat = (bot: Bot, starterPrompt?: string) => {
-    const q = new URLSearchParams({ bot: bot.id });
-    if (starterPrompt) q.set("prompt", starterPrompt);
-    navigate(`/bots?${q.toString()}`);
-  };
-
-  const handleDelete = async (bot: Bot) => {
-    if (bot.builtin) return;
-    try {
-      await api.deleteBot(bot.id);
-      setBots((prev) => prev.filter((x) => x.id !== bot.id));
-      window.dispatchEvent(new Event("taskmaster-bots-changed"));
-      toast(`Deleted ${bot.name}`);
-    } catch (err) {
-      toast("Could not delete bot", err instanceof Error ? err.message : String(err));
+  useEffect(() => {
+    if (focusPrompt) {
+      promptRef.current?.focus();
+      navigate("/bots", true);
     }
-  };
+  }, [focusPrompt]);
 
-  const createFromConversation = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const clean = conversePrompt.trim();
-    if (!clean || creatingFromPrompt) return;
-    setCreatingFromPrompt(true);
+  useEffect(() => {
+    const reload = () => void refetch();
+    window.addEventListener("taskmaster-bots-changed", reload);
+    window.addEventListener("taskmaster-reconnected", reload);
+    return () => {
+      window.removeEventListener("taskmaster-bots-changed", reload);
+      window.removeEventListener("taskmaster-reconnected", reload);
+    };
+  }, [refetch]);
+
+  async function createFromConversation(event: FormEvent) {
+    event.preventDefault();
+    if (!prompt.trim() || creating) return;
+    setCreating(true);
+    setCreationError("");
     try {
-      const res = await api.converseBot({ prompt: clean });
-      setConversePrompt("");
+      const { bot } = await api.converseBot({ prompt: prompt.trim() });
       window.dispatchEvent(new Event("taskmaster-bots-changed"));
-      navigate(`/bots?bot=${encodeURIComponent(res.bot.id)}`);
+      navigate(`/bots?bot=${encodeURIComponent(bot.id)}`);
     } catch (err) {
-      toast("Could not create bot", err instanceof Error ? err.message : String(err));
+      setCreationError(err instanceof Error && /already exists/i.test(err.message)
+        ? "A bot already has this name. Try a different name in your description."
+        : "Couldn’t finish setup. Check the bot list before trying again.");
+      // A bot may have been saved even if its first assignment failed.
+      void refetch();
     } finally {
-      setCreatingFromPrompt(false);
+      setCreating(false);
     }
-  };
+  }
 
   return (
-    <div className="page bots-page" data-testid="bots-page">
-      <div className="bots-header">
-        <div>
-          <h1 className="bots-title">Bots</h1>
-        </div>
-        <div className="row gap">
-          {otherBots.length > 0 && (
-            <div className="bots-search">
-              <Search size={14} aria-hidden />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search bots…"
-                aria-label="Search bots"
-              />
-            </div>
-          )}
+    <div className="page bot-directory" data-testid="bots-page">
+      <header>
+        <h1>Bots</h1>
+        <label className="bot-directory-search">
+          <Search size={15} aria-hidden />
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search bots"
+            aria-label="Search bots"
+          />
+        </label>
+      </header>
+
+      <form className="bot-directory-create" onSubmit={createFromConversation} data-testid="bot-converse-form">
+        <textarea
+          rows={2}
+          ref={promptRef}
+          value={prompt}
+          onChange={(event) => { setPrompt(event.target.value); setCreationError(""); }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }
+          }}
+          aria-label="Describe a new bot"
+          placeholder="Describe a new bot and what it should do…"
+          disabled={creating}
+        />
+        <div className="bot-create-actions">
           <button
             type="button"
-            className="primary small"
-            onClick={() => {
-              setEditingBot(null);
-              setEditorOpen(true);
-            }}
+            className="ghost"
+            onClick={() => setEditor(null)}
+            disabled={creating}
             data-testid="create-bot-btn"
           >
-            <Plus size={14} /> Form setup
+            Set up manually
+          </button>
+          <button type="submit" className="primary" disabled={creating || !prompt.trim()}>
+            {creating ? "Creating…" : "Create bot"}
           </button>
         </div>
-      </div>
-
-      <form
-        className="bot-converse-bar row gap"
-        onSubmit={(e) => void createFromConversation(e)}
-        data-testid="bot-converse-form"
-      >
-        <input
-          className="grow"
-          value={conversePrompt}
-          onChange={(e) => setConversePrompt(e.target.value)}
-          placeholder="Describe a new bot (e.g. Watch Hacker News & Anthropic for AI coding updates)…"
-          disabled={creatingFromPrompt}
-        />
-        <button type="submit" className="primary small" disabled={creatingFromPrompt || !conversePrompt.trim()}>
-          {creatingFromPrompt ? "Setting up…" : "New bot"}
-        </button>
       </form>
+      {creationError && <p role="alert">{creationError}</p>}
 
-      {chadPa && !query.trim() && (
-        <section
-          className="bot-hero-card bot-hero-clean"
-          data-testid="chad-pa-hero"
-          style={{ "--bot-glow": chadPa.colors?.primary || DEFAULT_MODEL_COLORS.chad.primary } as React.CSSProperties}
-        >
-          <div className="bot-hero-main">
-            <div className="bot-stage-aura is-hero">
-              <BotAvatar
-                avatar={chadPa.avatar}
-                model3d={chadPa.model_3d}
-                colors={{ ...(chadPa.colors ?? DEFAULT_MODEL_COLORS.chad), bg: "transparent" }}
-                name={chadPa.name}
-                size={96}
-                isMainPa
-              />
-            </div>
-            <div className="bot-hero-copy">
-              <h2 className="bot-hero-name">{chadPa.name}</h2>
-              <p className="small muted bot-hero-desc">
-                Desktop, browser, meetings, files, routines, memory, and code — connected with every bot.
-              </p>
-            </div>
-            <div className="bot-hero-actions">
-              <button
-                type="button"
-                className="primary"
-                onClick={() => openChat(chadPa)}
-                data-testid="chat-chad-pa-btn"
-              >
-                <MessageSquare size={14} /> Chat
-              </button>
-              <button
-                type="button"
-                className="ghost small"
-                onClick={() => {
-                  setEditingBot(chadPa);
-                  setEditorOpen(true);
-                }}
-              >
-                <Edit3 size={12} /> Customize
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {loading ? (
-        <div className="small muted">Loading bots…</div>
-      ) : otherBots.length === 0 ? (
-        <div className="bots-empty">
-          <p className="small muted">
-            {query.trim()
-              ? "No bots match your search."
-              : "Create another bot — every bot has full computer, browser, memory, and tool access."}
-          </p>
-          <button
-            type="button"
-            className="primary small"
-            onClick={() => {
-              setEditingBot(null);
-              setEditorOpen(true);
-            }}
-          >
-            <Plus size={13} /> New bot
+      {isPending && <Loading label="Loading bots" />}
+      {error && (
+        <div role="alert" className="bot-directory-notice">
+          <span>Couldn’t load bots. Try again to refresh the list.</span>
+          <button type="button" className="ghost" disabled={isFetching} onClick={() => void refetch()}>
+            Retry
           </button>
         </div>
-      ) : (
-        <div className="bots-grid bots-grid-clean" data-testid="bots-grid">
-          {otherBots.map((bot) => {
-            const rigKey = (bot.model_3d || "milo") as BotModel3D;
-            const palette = bot.colors ?? DEFAULT_MODEL_COLORS[rigKey] ?? DEFAULT_MODEL_COLORS.milo;
+      )}
+      {data && activity.error && (
+        <div role="alert" className="bot-directory-notice">
+          <span>Bot activity is unavailable.</span>
+          <button type="button" className="ghost" onClick={() => void activity.refetch()}>Retry activity</button>
+        </div>
+      )}
+      {data && matches.length === 0 && (
+        <div className="bot-directory-notice" role="status">
+          {query.trim() ? (
+            <>
+              <span>No bots match your search.</span>
+              <button type="button" className="ghost" onClick={() => setQuery("")}>Clear search</button>
+            </>
+          ) : (
+            <>
+              <span>No bots yet.</span>
+              <button type="button" className="ghost" onClick={() => promptRef.current?.focus()}>Describe a bot</button>
+            </>
+          )}
+        </div>
+      )}
+      {matches.length > 0 && (
+        <ul className="bot-directory-list" aria-label="Bots">
+          {matches.map((bot) => {
+            const session = activity.error ? undefined : sessions.get(bot.id);
+            const status = activity.error ? "" : activity.isPending ? "Checking activity…" : activityLabel(bot, session);
             return (
-              <article
-                key={bot.id}
-                className="bot-card bot-card-clean"
-                data-bot-id={bot.id}
-                style={{ "--bot-glow": palette.primary } as React.CSSProperties}
-              >
-                <button
-                  type="button"
-                  className="bot-card-surface"
-                  onClick={() => openChat(bot)}
-                  data-testid={`chat-bot-${bot.id}`}
-                >
-                  <div className="bot-stage-aura">
-                    <BotAvatar
-                      avatar={bot.avatar}
-                      model3d={bot.model_3d}
-                      colors={{ ...palette, bg: "transparent" }}
-                      name={bot.name}
-                      size={74}
-                      isMainPa={bot.id === "taskmaster-pa"}
-                    />
-                  </div>
-                  <h3 className="bot-card-name clip">{bot.name}</h3>
-                </button>
-                <div className="bot-card-foot">
-                  <button
-                    type="button"
-                    className="primary small grow"
-                    onClick={() => openChat(bot)}
-                  >
-                    <MessageSquare size={12} /> Chat
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost small"
-                    onClick={() => {
-                      setEditingBot(bot);
-                      setEditorOpen(true);
-                    }}
-                    title="Customize bot"
-                    aria-label={`Edit ${bot.name}`}
-                  >
-                    <Edit3 size={12} />
-                  </button>
-                  {!bot.builtin && (
-                    <button
-                      type="button"
-                      className="ghost small"
-                      onClick={() => void handleDelete(bot)}
-                      title="Delete bot"
-                      aria-label={`Delete ${bot.name}`}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  )}
-                </div>
-              </article>
+              <BotRow key={bot.id} bot={bot} session={session} status={status} onEdit={() => setEditor(bot)} />
             );
           })}
-        </div>
+        </ul>
       )}
 
       <BotEditorModal
-        open={editorOpen}
-        bot={editingBot}
-        avatars={avatars}
-        colorPresets={colorPresets}
-        onClose={() => {
-          setEditorOpen(false);
-          if (openNewInitially) navigate("/bots", true);
+        open={editor !== undefined}
+        bot={editor ?? null}
+        bots={data?.bots}
+        capabilities={data?.capabilities}
+        initialInstructions={prompt}
+        onClose={() => setEditor(undefined)}
+        onSaved={() => {
+          if (editor === null) setPrompt("");
+          setQuery("");
+          setCreationError("");
         }}
-        onSaved={() => void load()}
-        onDeleted={(id) => setBots((prev) => prev.filter((x) => x.id !== id))}
       />
     </div>
   );

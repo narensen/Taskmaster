@@ -1,466 +1,325 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { RotateCcw, Save, Trash2, X } from "lucide-react";
+import { useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ChevronRight, X } from "lucide-react";
 import {
   api,
   type AvatarPreset,
   type Bot,
   type BotCapabilityMeta,
-  type BotColors,
+  type BotUpsertPayload,
   type ColorThemePreset,
 } from "../api";
 import { toast } from "../overlay";
-import { refreshProvider, useProviders } from "../query";
-import { BotAvatar } from "./BotAvatar";
-import type { BotModel3D } from "./BotScene3D";
+import { keys, refreshProvider, useProviders } from "../query";
+import "../pages/Bots.css";
 
-const ALL_CAPABILITY_IDS = [
-  "computer",
-  "browser",
-  "meet",
-  "docs",
-  "memory",
-  "routines",
-  "web",
-  "code",
-  "team",
-];
-
-const DEFAULT_COLORS: BotColors = {
-  primary: "#F4F4F6",
-  secondary: "#18181E",
-  accent: "#FFFFFF",
-  eyes: "#111116",
-  bg: "transparent",
-  finish: "glossy",
-};
-
-const DEFAULT_AVATARS: AvatarPreset[] = [
-  { id: "meet-bot", model_3d: "milo", label: "Hexagon", path: "/bots/meet-bot.png", style: "Rounded hexagon" },
-  { id: "spark-bot", model_3d: "lumi", label: "Pebble", path: "/bots/spark-bot.png", style: "Smooth sphere" },
-  { id: "studio-bot", model_3d: "pip", label: "Cushion", path: "/bots/studio-bot.png", style: "Tilted squircle" },
-  { id: "scout-bot", model_3d: "nova", label: "Star", path: "/bots/scout-bot.png", style: "4-point star" },
-  { id: "routine-bot", model_3d: "bolt", label: "Drop", path: "/bots/routine-bot.png", style: "Sculpted droplet" },
-  { id: "coder-bot", model_3d: "hex", label: "Clover", path: "/bots/coder-bot.png", style: "4-lobe clover" },
-  { id: "ops-bot", model_3d: "rex", label: "Delta", path: "/bots/ops-bot.png", style: "Rounded triangle" },
-  { id: "dots-orb", model_3d: "orb", label: "Cloud", path: "/bots/spark-bot.png", style: "Soft cloud" },
-];
-
-const FALLBACK_COLOR_PRESETS: ColorThemePreset[] = [
-  { id: "white", label: "Pure White", colors: { primary: "#F4F4F6", secondary: "#18181E", accent: "#FFFFFF", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "bronze", label: "Warm Bronze", colors: { primary: "#9A6338", secondary: "#2B1A0D", accent: "#C48A5A", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "crimson", label: "Crimson", colors: { primary: "#EF2E48", secondary: "#3B0E16", accent: "#FDA4AF", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "tangerine", label: "Tangerine", colors: { primary: "#F25C19", secondary: "#3B1808", accent: "#FB923C", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "amber", label: "Amber", colors: { primary: "#F59B0B", secondary: "#3A2404", accent: "#FCD34D", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "gold", label: "Sun Gold", colors: { primary: "#F7CE00", secondary: "#3D3204", accent: "#FEF08A", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "emerald", label: "Emerald", colors: { primary: "#1CC86E", secondary: "#0D3520", accent: "#6EE7B7", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "teal", label: "Lagoon Teal", colors: { primary: "#12B59A", secondary: "#0B332C", accent: "#5EEAD4", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "blue", label: "Electric Blue", colors: { primary: "#1A84FF", secondary: "#0F2744", accent: "#60A5FA", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "violet", label: "Vivid Violet", colors: { primary: "#9364FF", secondary: "#241744", accent: "#C4B5FD", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "pink", label: "Neon Pink", colors: { primary: "#FF2E88", secondary: "#3D0C24", accent: "#F9A8D4", eyes: "#111116", bg: "transparent", finish: "glossy" } },
-  { id: "slate", label: "Titanium", colors: { primary: "#7E808A", secondary: "#1E1E24", accent: "#CBD5E1", eyes: "#111116", bg: "transparent", finish: "metallic" } },
-];
-
-export function BotEditorModal({
-  open,
-  bot,
-  avatars,
-  colorPresets = [],
-  onClose,
-  onSaved,
-  onDeleted,
-}: {
+interface BotEditorProps {
   open: boolean;
   bot: Bot | null;
-  avatars: AvatarPreset[];
-  colorPresets?: ColorThemePreset[];
+  bots?: Bot[];
+  initialInstructions?: string;
   capabilities?: BotCapabilityMeta[];
+  // AssistantWorkspace still provides the legacy appearance presets.
+  avatars?: AvatarPreset[];
+  colorPresets?: ColorThemePreset[];
   onClose: () => void;
   onSaved: (bot: Bot) => void;
   onDeleted?: (id: string) => void;
-}) {
-  const providers = useProviders();
-  const installedProviders = useMemo(
-    () => (providers.data ?? []).filter((p) => p.installed),
-    [providers.data],
-  );
+}
 
-  const presetList = useMemo(() => {
-    const raw = avatars.length > 0 ? avatars : DEFAULT_AVATARS;
-    if (bot?.id === "taskmaster-pa") return raw;
-    return raw.filter((p) => p.model_3d !== "chad");
-  }, [avatars, bot?.id]);
+export function BotEditorModal(props: BotEditorProps) {
+  return props.open ? <BotEditor key={props.bot?.id} {...props} /> : null;
+}
 
-  const paletteList = colorPresets.length >= 12 ? colorPresets : FALLBACK_COLOR_PRESETS;
+function nameKey(name: string) {
+  return name.trim().replace(/\s+/g, " ").toLowerCase();
+}
 
-  const [name, setName] = useState("");
-  const [avatar, setAvatar] = useState("/bots/meet-bot.png");
-  const [model3d, setModel3d] = useState("milo");
-  const [colors, setColors] = useState<BotColors>(DEFAULT_COLORS);
-  const [instructions, setInstructions] = useState("");
-  const [harness, setHarness] = useState("");
-  const [model, setModel] = useState("");
-  const [voice, setVoice] = useState("");
-  const [autoSpeak, setAutoSpeak] = useState(false);
+function toggle(items: string[], id: string) {
+  return items.includes(id) ? items.filter((item) => item !== id) : [...items, id];
+}
+
+const voices = ["alloy", "nova", "echo", "onyx"];
+
+function BotEditor({
+  bot, bots, initialInstructions, capabilities = [], onClose, onSaved, onDeleted,
+}: BotEditorProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const nameField = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState("");
+  const [showAccess, setShowAccess] = useState(false);
+  // The daemon merges a partial update. Only send fields the person touched.
+  // Creation must opt out explicitly because omitted capabilities default to all.
+  const [patch, setPatch] = useState<BotUpsertPayload>(() => bot ? {} : {
+    capabilities: [],
+    custom_mcps: [],
+    instructions: initialInstructions ?? "",
+  });
+  const {
+    name = "", instructions = "", capabilities: enabled = [], custom_mcps: connectors = [],
+    harness = "", model = "", voice = "", auto_speak: autoSpeak = false,
+  } = { ...bot, ...patch };
+  const names = useMemo(() => new Set(
+    bots?.filter((item) => item.id !== bot?.id).map((item) => nameKey(item.name)),
+  ), [bots, bot?.id]);
+  const duplicate = names.has(nameKey(name));
+  const providers = useProviders();
+  const installed = providers.data?.filter((p) => p.installed) ?? [];
+  const provider = installed.find((p) => p.id === harness);
+  const servers = useQuery({
+    queryKey: keys.mcpServers,
+    queryFn: api.mcpServers,
+    enabled: showAccess,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const allConnectors = connectors.includes("*");
+  const connectorNames = useMemo(() => {
+    const options = new Map<string, string>();
+    for (const server of servers.data ?? []) {
+      if (server.enabled && server.name !== "*") options.set(server.name.toLowerCase(), server.name);
+    }
+    // Previously saved grants survive unavailable or renamed connections.
+    for (const id of connectors) {
+      if (id !== "*") options.set(id.toLowerCase(), id);
+    }
+    return [...options.values()];
+  }, [servers.data, connectors]);
 
-  useEffect(() => {
-    if (!open) return;
-    if (bot) {
-      setName(bot.name);
-      setAvatar(bot.avatar || "/bots/meet-bot.png");
-      setModel3d(bot.model_3d || (bot.id === "taskmaster-pa" ? "chad" : "milo"));
-      setColors(bot.colors ? { ...bot.colors, bg: "transparent" } : DEFAULT_COLORS);
-      setInstructions(bot.instructions || "");
-      setHarness(bot.harness || "");
-      setModel(bot.model || "");
-      setVoice(bot.voice || "");
-      setAutoSpeak(Boolean(bot.auto_speak));
+  useLayoutEffect(() => {
+    const modal = dialog.current!;
+    modal.showModal();
+    nameField.current?.focus();
+    return () => modal.close();
+  }, []);
+
+  function update(fields: BotUpsertPayload) {
+    setPatch((prev) => ({ ...prev, ...fields }));
+    setError("");
+    setConfirming(false);
+  }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (saving || (!confirming && (!name.trim() || duplicate))) return;
+    setSaving(true);
+    setError("");
+    try {
+      if (confirming && bot && !bot.builtin) {
+        await api.deleteBot(bot.id);
+        toast(`Deleted ${bot.name}`);
+        onDeleted?.(bot.id);
+      } else {
+        const result = confirming && bot
+          ? await api.resetBot(bot.id)
+          : bot ? await api.updateBot(bot.id, patch) : await api.saveBot(patch);
+        toast(`${confirming ? "Reset" : bot ? "Updated" : "Created"} ${result.bot.name}`);
+        onSaved(result.bot);
+      }
+      window.dispatchEvent(new Event("taskmaster-bots-changed"));
+      onClose();
+    } catch (err) {
+      if (err instanceof Error && /already exists/i.test(err.message)) {
+        setError("A bot already has this name. Choose a different name.");
+        nameField.current?.select();
+      } else {
+        const action = confirming ? bot?.builtin ? "reset" : "delete" : "save";
+        setError(`Couldn’t ${action} this bot. Check your connection and try again.`);
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function cancel() {
+    if (saving) return;
+    if (confirming) {
+      setConfirming(false);
+      setError("");
     } else {
-      setName("");
-      setAvatar("/bots/meet-bot.png");
-      setModel3d("milo");
-      setColors(DEFAULT_COLORS);
-      setInstructions("");
-      setHarness("");
-      setModel("");
-      setVoice("");
-      setAutoSpeak(false);
-    }
-  }, [open, bot]);
-
-  const activeProvider = useMemo(
-    () => installedProviders.find((p) => p.id === harness),
-    [installedProviders, harness],
-  );
-
-  useEffect(() => {
-    if (open && harness) {
-      void refreshProvider(harness).catch(() => undefined);
-    }
-  }, [open, harness]);
-
-  if (!open) return null;
-
-  const pickPreset = (preset: AvatarPreset) => {
-    setAvatar(preset.path);
-    setModel3d(preset.model_3d || "milo");
-  };
-
-  const applyColor = (preset: ColorThemePreset) => {
-    setColors({ ...preset.colors, bg: "transparent" });
-  };
-
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) {
-      toast("Bot name is required");
-      return;
-    }
-    setSaving(true);
-    try {
-      const payload = {
-        name: name.trim(),
-        tagline: "",
-        description: "",
-        avatar: avatar.trim(),
-        model_3d: model3d,
-        colors: { ...colors, bg: "transparent" },
-        greeting: "How can I help?",
-        instructions: instructions.trim(),
-        harness,
-        model: harness ? model : "",
-        desktop_mode: "",
-        pinned: true,
-        capabilities: ALL_CAPABILITY_IDS,
-        skills: [],
-        custom_mcps: ["*"],
-        voice,
-        auto_speak: autoSpeak,
-        starters: [],
-      };
-      const res = bot ? await api.updateBot(bot.id, payload) : await api.saveBot(payload);
-      toast(bot ? `Updated ${res.bot.name}` : `Created ${res.bot.name}`);
-      window.dispatchEvent(new Event("taskmaster-bots-changed"));
-      onSaved(res.bot);
       onClose();
-    } catch (err) {
-      toast("Could not save bot", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
     }
-  };
-
-  const handleReset = async () => {
-    if (!bot?.builtin) return;
-    setSaving(true);
-    try {
-      const res = await api.resetBot(bot.id);
-      toast(`Restored ${res.bot.name} defaults`);
-      window.dispatchEvent(new Event("taskmaster-bots-changed"));
-      onSaved(res.bot);
-      onClose();
-    } catch (err) {
-      toast("Could not reset bot", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!bot || bot.builtin) return;
-    setSaving(true);
-    try {
-      await api.deleteBot(bot.id);
-      toast(`Deleted ${bot.name}`);
-      window.dispatchEvent(new Event("taskmaster-bots-changed"));
-      onDeleted?.(bot.id);
-      onClose();
-    } catch (err) {
-      toast("Could not delete bot", err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
-  };
+  }
 
   return (
-    <div
-      className="bot-modal-backdrop"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <dialog
+      ref={dialog}
+      className="bot-editor"
+      aria-label={bot ? `Edit ${bot.name}` : "New bot"}
+      data-testid="bot-editor-modal"
+      onCancel={(event) => { event.preventDefault(); cancel(); }}
+      onClick={(event) => { if (event.target === event.currentTarget) cancel(); }}
     >
-      <div
-        className="bot-modal bot-modal-minimal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={bot ? `Customize ${bot.name}` : "Create Bot"}
-        data-testid="bot-editor-modal"
-      >
-        <div className="bot-modal-head">
-          <span className="small muted strong">{bot ? "Customize Bot" : "New Bot"}</span>
-          <button type="button" className="icon" onClick={onClose} aria-label="Close">
-            <X size={16} />
+      <form onSubmit={submit}>
+        <header>
+          <h2>{bot ? "Edit bot" : "New bot"}</h2>
+          <button type="button" className="icon" aria-label="Close" disabled={saving} onClick={onClose}>
+            <X size={18} aria-hidden />
           </button>
-        </div>
+        </header>
 
-        <form className="bot-modal-body bot-creator-flow" onSubmit={(e) => void handleSubmit(e)}>
-          {/* Hero Live Cursor-Reactive Preview */}
-          <div className="bot-creator-stage">
-            <BotAvatar
-              avatar={avatar}
-              model3d={model3d as BotModel3D}
-              colors={{ ...colors, bg: "transparent" }}
-              name={name || "Bot preview"}
-              size={116}
-              isMainPa={model3d === "chad"}
-            />
-          </div>
-
-          {/* Centered Name Input */}
-          <div className="bot-creator-name-wrap">
+        <div className="bot-editor-body" hidden={confirming}>
+          <label>
+            Name
             <input
-              type="text"
-              className="bot-creator-name-input"
+              ref={nameField}
               value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Name your Bot"
+              onChange={(event) => update({ name: event.target.value })}
+              placeholder="Name your bot"
               maxLength={60}
-              required
-              autoFocus
-              aria-label="Name your Bot"
+              required={!confirming}
+              aria-invalid={duplicate}
+              aria-describedby={duplicate ? "bot-name-error" : undefined}
               data-testid="bot-name-input"
             />
-          </div>
+          </label>
+          {duplicate && <p id="bot-name-error" role="alert">A bot already has this name. Choose a different name.</p>}
+          <label>
+            Instructions
+            <textarea
+              rows={4}
+              value={instructions}
+              onChange={(event) => update({ instructions: event.target.value })}
+              placeholder="What should this bot do? How should it respond?"
+              maxLength={4000}
+              data-testid="bot-instructions-input"
+            />
+          </label>
 
-          {/* Shape Picker Grid */}
-          <div className="bot-shape-grid" role="radiogroup" aria-label="Bot icon shape">
-            {presetList.map((preset) => {
-              const active = model3d === preset.model_3d;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  aria-label={preset.label}
-                  title={preset.label}
-                  className={`bot-shape-tile ${active ? "is-picked" : ""}`}
-                  onClick={() => pickPreset(preset)}
-                >
-                  <BotAvatar
-                    avatar={preset.path}
-                    model3d={preset.model_3d as BotModel3D}
-                    colors={{ ...colors, bg: "transparent" }}
-                    name={preset.label}
-                    size={48}
-                    interactive={false}
-                    isMainPa={preset.model_3d === "chad"}
-                  />
-                </button>
-              );
-            })}
-          </div>
-
-          {/* 12 Clean Color Iteration Dots */}
-          <div className="bot-color-dots" role="radiogroup" aria-label="Bot color">
-            {paletteList.map((preset) => {
-              const active = colors.primary.toLowerCase() === preset.colors.primary.toLowerCase();
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  aria-label={preset.label}
-                  title={preset.label}
-                  className={`bot-color-dot ${active ? "is-picked" : ""}`}
-                  onClick={() => applyColor(preset)}
-                >
-                  <span style={{ background: preset.colors.primary }} />
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Collapsible Optional Instructions, Finish & Model Override */}
-          <details className="bot-creator-advanced">
-            <summary className="small muted">Instructions, finish &amp; model (optional)</summary>
-            <div className="bot-creator-advanced-body">
-              <div className="bot-form-grid">
-                <label className="bot-field">
-                  <span className="small muted">Material finish</span>
-                  <select
-                    value={colors.finish || "glossy"}
-                    onChange={(e) => setColors((c) => ({ ...c, finish: e.target.value }))}
-                  >
-                    <option value="glossy">Glossy ceramic</option>
-                    <option value="metallic">Anodized metallic</option>
-                    <option value="marble">Matte stone</option>
-                    <option value="clay">Soft matte</option>
-                  </select>
-                </label>
-                <label className="bot-field">
-                  <span className="small muted">Custom primary color</span>
+          <details onToggle={(event) => setShowAccess(event.currentTarget.open)}>
+            <summary>
+              <ChevronRight size={15} aria-hidden /> Access
+              <span>
+                {enabled.length} {enabled.length === 1 ? "capability" : "capabilities"} · {allConnectors
+                  ? "All connectors" : `${connectors.length} ${connectors.length === 1 ? "connector" : "connectors"}`}
+              </span>
+            </summary>
+            <fieldset>
+              <legend>Capabilities</legend>
+              {capabilities.length === 0 && <p>Capability settings are unavailable. Existing access is unchanged.</p>}
+              {capabilities.map((cap) => (
+                <label className="bot-editor-check" key={cap.id} title={cap.desc}>
                   <input
-                    type="color"
-                    value={colors.primary}
-                    onChange={(e) => setColors((c) => ({ ...c, primary: e.target.value }))}
-                    data-testid="bot-color-primary"
+                    type="checkbox"
+                    checked={enabled.includes(cap.id)}
+                    onChange={() => update({ capabilities: toggle(enabled, cap.id) })}
                   />
+                  {cap.label}
                 </label>
-              </div>
-
-              <div className="bot-form-grid">
-                <label className="bot-field">
-                  <span className="small muted">Provider override</span>
-                  <select
-                    value={harness}
-                    onChange={(e) => {
-                      setHarness(e.target.value);
-                      setModel("");
-                    }}
-                  >
-                    <option value="">Use default</option>
-                    {installedProviders.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
+              ))}
+            </fieldset>
+            <fieldset>
+              <legend>Connectors</legend>
+              {bot?.custom_mcps?.includes("*") && (
+                <label className="bot-editor-check">
+                  <input
+                    type="checkbox"
+                    checked={allConnectors}
+                    onChange={() => update({ custom_mcps: allConnectors ? [] : bot.custom_mcps })}
+                  />
+                  All current and future connectors
                 </label>
-                <label className="bot-field">
-                  <span className="small muted">Model override</span>
-                  <select
-                    value={model}
-                    disabled={!harness}
-                    onChange={(e) => setModel(e.target.value)}
-                  >
-                    <option value="">Provider default</option>
-                    {(activeProvider?.models ?? []).map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name || m.id}
-                      </option>
-                    ))}
-                  </select>
+              )}
+              {servers.isLoading && <p role="status">Loading connectors…</p>}
+              {servers.error && (
+                <p role="alert">
+                  Couldn’t load connectors.{" "}
+                  <button className="ghost" type="button" onClick={() => void servers.refetch()}>Retry</button>
+                </p>
+              )}
+              {servers.data && !connectorNames.length && !allConnectors && <p>No connectors configured.</p>}
+              {connectorNames.map((id) => (
+                <label className="bot-editor-check" key={id}>
+                  <input
+                    type="checkbox"
+                    checked={allConnectors || connectors.includes(id)}
+                    disabled={allConnectors || (!connectors.includes(id) && connectors.length >= 24)}
+                    onChange={() => update({ custom_mcps: toggle(connectors, id) })}
+                  />
+                  {id}
                 </label>
-              </div>
-
-              <label className="bot-field">
-                <span className="small muted">Custom instructions</span>
-                <textarea
-                  rows={3}
-                  value={instructions}
-                  onChange={(e) => setInstructions(e.target.value)}
-                  placeholder="Optional tone, preferences, or standing instructions…"
-                  data-testid="bot-instructions-input"
-                />
-              </label>
-
-              <div className="bot-form-grid">
-                <label className="bot-field">
-                  <span className="small muted">Voice preset</span>
-                  <select value={voice} onChange={(e) => setVoice(e.target.value)}>
-                    <option value="">Default browser voice</option>
-                    <option value="alloy">Alloy</option>
-                    <option value="nova">Nova</option>
-                    <option value="echo">Echo</option>
-                    <option value="onyx">Onyx</option>
-                  </select>
-                </label>
-                <label className="bot-field" style={{ justifyContent: "flex-end" }}>
-                  <span className="row gap small" style={{ cursor: "pointer", paddingBottom: 6 }}>
-                    <input
-                      type="checkbox"
-                      checked={autoSpeak}
-                      onChange={(e) => setAutoSpeak(e.target.checked)}
-                    />
-                    <span>Auto-speak replies</span>
-                  </span>
-                </label>
-              </div>
-            </div>
+              ))}
+            </fieldset>
           </details>
 
-          <div className="bot-modal-foot">
-            <div className="row gap">
-              {bot?.builtin && (
-                <button
-                  type="button"
-                  className="ghost small"
-                  disabled={saving}
-                  onClick={() => void handleReset()}
+          <details>
+            <summary><ChevronRight size={15} aria-hidden /> Model and voice</summary>
+            <div className="bot-editor-options">
+              <label>
+                Provider
+                <select
+                  value={harness}
+                  onChange={(event) => {
+                    const id = event.target.value;
+                    update({ harness: id, model: "" });
+                    if (id) void refreshProvider(id).catch(() => undefined);
+                  }}
                 >
-                  <RotateCcw size={12} /> Reset
-                </button>
-              )}
-              {bot && !bot.builtin && (
-                <button
-                  type="button"
-                  className="ghost small danger"
-                  disabled={saving}
-                  onClick={() => void handleDelete()}
-                >
-                  <Trash2 size={12} /> Delete
-                </button>
-              )}
+                  <option value="">Use default</option>
+                  {harness && !provider && <option value={harness}>{harness}</option>}
+                  {installed.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label>
+                Model
+                <select value={model} disabled={!harness} onChange={(event) => update({ model: event.target.value })}>
+                  <option value="">Provider default</option>
+                  {model && !provider?.models.some((m) => m.id === model) && <option value={model}>{model}</option>}
+                  {provider?.models.map((m) => <option key={m.id} value={m.id}>{m.name || m.id}</option>)}
+                </select>
+              </label>
+              <label>
+                Voice preset
+                <select value={voice} onChange={(event) => update({ voice: event.target.value })}>
+                  <option value="">Browser default</option>
+                  {voice && !voices.includes(voice) && <option value={voice}>{voice}</option>}
+                  {voices.map((id) => <option key={id} value={id}>{id[0]!.toUpperCase() + id.slice(1)}</option>)}
+                </select>
+              </label>
+              <label className="bot-editor-check">
+                <input
+                  type="checkbox"
+                  checked={autoSpeak}
+                  onChange={(event) => update({ auto_speak: event.target.checked })}
+                />
+                Auto-speak replies
+              </label>
             </div>
-            <div className="row gap">
-              <button type="button" className="ghost small" onClick={onClose}>
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="primary small"
-                disabled={saving || !name.trim()}
-                data-testid="bot-save-btn"
-              >
-                <Save size={12} /> {saving ? "Saving…" : bot ? "Save" : "Create Bot"}
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+          </details>
+        </div>
+
+        {confirming && bot && (
+          <p className="bot-editor-confirm" role="alert">
+            {bot.builtin
+              ? "Reset to Taskmaster defaults? This replaces your changes and enables every capability and connector."
+              : `Delete ${bot.name}? This can’t be undone.`}
+          </p>
+        )}
+        {error && <p className="bot-editor-error" role="alert">{error}</p>}
+        <footer>
+          {bot && !confirming && (
+            <button
+              type="button"
+              className="ghost bot-editor-remove"
+              disabled={saving}
+              onClick={() => { setError(""); setConfirming(true); }}
+            >
+              {bot.builtin ? "Reset" : "Delete"}
+            </button>
+          )}
+          <button type="button" className="ghost" onClick={cancel} disabled={saving}>Cancel</button>
+          <button
+            type="submit"
+            className="primary"
+            disabled={saving || (!confirming && (!name.trim() || duplicate))}
+            data-testid="bot-save-btn"
+          >
+            {saving ? "Saving…" : confirming ? (bot?.builtin ? "Reset bot" : "Delete bot") : bot ? "Save" : "Create bot"}
+          </button>
+        </footer>
+      </form>
+    </dialog>
   );
 }

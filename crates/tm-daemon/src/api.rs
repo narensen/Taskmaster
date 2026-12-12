@@ -3412,61 +3412,68 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
         if !empty {
             return Err(fail(StatusCode::CONFLICT, format!("`{}` already exists", dest.display())));
         }
+    }
+    // Validate a first run before creating its directory or changing the open project.
+    let (prompt, goal) = prompt_and_goal(body.prompt.filter(|text| !text.trim().is_empty()), body.goal.as_deref(), body.goal_max_turns);
+    let switch = body.switch.unwrap_or(prompt.is_some() || body.plan.is_some());
+    let start = if switch && (prompt.is_some() || body.plan.is_some()) {
+        let saved = crate::settings::Settings::load(&dest).unwrap_or_default();
+        let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
+        let models: Models = if body.roles.is_empty() {
+            with_defaults(&saved.models, body.models).map_err(bad_request)?
+        } else {
+            with_defaults(&Models::default(), body.models).map_err(bad_request)?
+        };
+        let roles = Roles::resolve(&crate::settings::Settings::saved_roles(&dest), &body.roles).map_err(bad_request)?;
+        app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        if let Some(name) = &body.template {
+            crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+        }
+        let mode = mode_of(body.mode.as_deref())?;
+        let workspace = workspace_of(body.workspace.as_deref())?;
+        let has_custom_plan = body.plan.is_some();
+        let request = RunRequest {
+            prompt,
+            plan: body.plan,
+            roles,
+            models,
+            parallel: body.parallel,
+            timeout_secs: body.timeout_secs,
+            template: body.template,
+            max_cost_usd: body.max_cost_usd,
+            estimate_budget_multiplier: body.estimate_budget_multiplier,
+            continue_over_budget: false,
+            mode,
+            permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
+            goal: goal.clone(),
+            hold: body.hold,
+            race: None,
+            computer_use: body.computer_use,
+            workspace,
+            base_ref: None,
+        };
+        let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
+        let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
+        Some((request, decision))
     } else {
+        None
+    };
+    if !dest.exists() {
         std::fs::create_dir_all(&dest).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot create {}: {err}", dest.display())))?;
     }
     let from = app.project();
     crate::git::init_repo(&dest, Some(&from)).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     let path = dest.canonicalize().map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
-    let (prompt, goal) = prompt_and_goal(body.prompt.filter(|text| !text.trim().is_empty()), body.goal.as_deref(), body.goal_max_turns);
-    let switch = body.switch.unwrap_or(prompt.is_some() || body.plan.is_some());
-    if !switch {
+    let Some((request, decision)) = start else {
+        if switch {
+            app.use_project(path.clone())?;
+        }
         return ok(json!({ "project": path.display().to_string() }));
-    }
-    let new_ctx = app.use_project(path.clone())?;
-    if prompt.is_none() && body.plan.is_none() {
-        return ok(json!({ "project": path.display().to_string() }));
-    }
+    };
+    let new_ctx = app.get_or_open_ctx(path.clone())?;
     SCOPED_PROJECT
         .scope(new_ctx, async move {
             let id = format!("run-{}", random_hex(4)?);
-            let saved = crate::settings::Settings::load(&path).unwrap_or_default();
-            let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
-            let models: Models = if body.roles.is_empty() {
-                with_defaults(&saved.models, body.models).map_err(bad_request)?
-            } else {
-                with_defaults(&Models::default(), body.models).map_err(bad_request)?
-            };
-            let roles = Roles::resolve(&crate::settings::Settings::saved_roles(&path), &body.roles).map_err(bad_request)?;
-            app.check_models_cached(&roles, &models).await.map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-            if let Some(name) = &body.template {
-                crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-            }
-            let mode = mode_of(body.mode.as_deref())?;
-            let workspace = workspace_of(body.workspace.as_deref())?;
-            let has_custom_plan = body.plan.is_some();
-            let request = RunRequest {
-                prompt,
-                plan: body.plan,
-                roles,
-                models,
-                parallel: body.parallel,
-                timeout_secs: body.timeout_secs,
-                template: body.template,
-                max_cost_usd: body.max_cost_usd,
-            estimate_budget_multiplier: body.estimate_budget_multiplier,
-            continue_over_budget: false,
-                mode,
-                permission_mode: permission_mode_of(body.permission_mode.as_deref())?,
-                goal: goal.clone(),
-                hold: body.hold,
-                race: None,
-                computer_use: body.computer_use,
-                workspace,
-                base_ref: None,
-            };
-            let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
-            let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
             app.records().save_request(&id, &request)?;
             for att in &body.attachments {
                 if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
@@ -3478,6 +3485,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
                 app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
             }
             app.start(&id, request, decision)?;
+            app.use_project(path.clone())?;
             accepted(json!({ "id": id, "project": path.display().to_string() }))
         })
         .await

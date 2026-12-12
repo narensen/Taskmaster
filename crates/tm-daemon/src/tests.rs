@@ -3586,6 +3586,12 @@ mod http {
 
         let name = format!("tm-new-{}", std::process::id());
         let dest = workspace.join(&name);
+        let bad = json!({ "name": name, "prompt": "Build a store", "mode": "invalid" });
+        assert_eq!(client.post("/api/projects", bad).await.0, 400);
+        assert!(!dest.exists(), "rejected first runs leave the folder available for retry");
+        let (_, still) = client.get("/api/settings").await;
+        assert_eq!(still["project"], settings["project"]);
+
         let (status, body) = client.post("/api/projects", json!({ "name": name, "switch": false })).await;
         assert_eq!(status, 200, "{body}");
         let path = PathBuf::from(body["project"].as_str().unwrap());

@@ -58,7 +58,6 @@ impl Drop for Cleanup {
     fn drop(&mut self) {
         if let Some(tree) = &self.1 {
             let _ = git::remove_worktree(&self.0, tree);
-            let _ = std::fs::remove_dir_all(tree);
         }
     }
 }
@@ -269,8 +268,7 @@ impl Previews {
             Some(branch) => {
                 let tree = git::worktree_dir(&proj, run, "preview");
                 if tree.exists() {
-                    let _ = git::remove_worktree(&proj, &tree);
-                    let _ = std::fs::remove_dir_all(&tree);
+                    git::remove_worktree(&proj, &tree)?;
                 }
                 git::add_worktree(&proj, &tree, branch)?;
                 crate::project_config::apply_shared_and_copy(&proj, &tree, yaml_cfg);
@@ -459,7 +457,6 @@ impl Previews {
             }
             if let Some(tree) = tree {
                 let _ = git::remove_worktree(&project, &tree);
-                let _ = std::fs::remove_dir_all(&tree);
             }
         });
         let status = status.lock().unwrap().clone();

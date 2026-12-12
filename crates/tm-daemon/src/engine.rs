@@ -740,7 +740,6 @@ impl Drop for Driver {
                 continue;
             }
             let _ = git::remove_worktree(&self.project, &path);
-            let _ = fs::remove_dir_all(&path);
         }
     }
 }
@@ -4577,17 +4576,10 @@ impl Driver {
             let Some(cmd) = crate::gates::standalone_test_command(&change.path) else {
                 continue;
             };
-            let base_dir = std::env::temp_dir().join(format!(
-                "tm-rg-{}-{}-{idx}",
-                self.id,
-                std::process::id()
-            ));
-            let _ = git::remove_worktree(&self.tree, &base_dir);
-            let _ = fs::remove_dir_all(&base_dir);
-            if git::add_worktree(&self.tree, &base_dir, &head).is_err() {
-                let _ = fs::remove_dir_all(&base_dir);
+            let label = format!("red-green-{idx}");
+            let Ok(base_dir) = open_worktree_with_fallback(&self.tree, &self.id, &label, &head) else {
                 continue;
-            }
+            };
             let dest = base_dir.join(&change.path);
             if let Some(parent) = dest.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -4600,7 +4592,6 @@ impl Driver {
                 None
             };
             let _ = git::remove_worktree(&self.tree, &base_dir);
-            let _ = fs::remove_dir_all(&base_dir);
             if let Some(rg) = res
                 && !rg.ok
             {
@@ -9679,7 +9670,6 @@ impl Driver {
         self.relocated_git.remove(path);
         self.worktree_syncs.remove(path);
         let _ = git::remove_worktree(&self.project, path);
-        let _ = fs::remove_dir_all(path);
         self.trees.retain(|have| have != path);
     }
 
@@ -9975,8 +9965,7 @@ impl Driver {
         }
         let path = git::worktree_dir(&self.project, &self.id, "tree");
         if path.exists() {
-            let _ = git::remove_worktree(&self.project, &path);
-            let _ = fs::remove_dir_all(&path);
+            git::remove_worktree(&self.project, &path)?;
         }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -12135,12 +12124,8 @@ async fn ask_once(request: &AgentRequest) -> anyhow::Result<Answer> {
 fn open_worktree_with_fallback(project: &Path, run_id: &str, label: &str, head: &str) -> anyhow::Result<PathBuf> {
     let try_open = |lbl: &str| -> anyhow::Result<PathBuf> {
         let p = git::worktree_dir(project, run_id, lbl);
-        if p.exists() {
-            let _ = git::remove_worktree(project, &p);
-            if p.exists() {
-                fs::remove_dir_all(&p)?;
-            }
-        }
+        // An occupied label may belong to another worker or contain a draft.
+        // Let Git reject the collision so we try a fresh label without touching it.
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -12723,12 +12708,13 @@ mod engine_coherence_tests {
         let primary = git::worktree_dir(&proj, &run_id, label);
         let _ = std::fs::remove_dir_all(&primary);
         git::add_worktree(&proj, &primary, &sha).unwrap();
-        // Lock the primary worktree so `remove_worktree` refuses to remove it and `add_worktree`
-        // on the same label fails; fallback to a fresh label must still succeed.
+        // A fallback must leave the occupied checkout and its uncommitted work intact.
         git::git(&proj, &["worktree", "lock", primary.to_str().unwrap()]).unwrap();
+        std::fs::write(primary.join("draft.txt"), "unfinished work").unwrap();
         let opened = open_worktree_with_fallback(&proj, &run_id, label, &sha).unwrap();
         assert_ne!(opened, primary);
         assert!(opened.join("README.md").is_file());
+        let draft = std::fs::read_to_string(primary.join("draft.txt"));
 
         // Bad revision makes even fallback fail with typed WorktreeSetupError + next_step.
         let err = open_worktree_with_fallback(&proj, &run_id, "page-broken", "0000000000000000000000000000000000000000")
@@ -12737,12 +12723,18 @@ mod engine_coherence_tests {
         assert_eq!(typed.label, "page-broken");
         assert!(typed.next_step.contains("git worktree prune"));
 
-        let _ = git::git(&proj, &["worktree", "unlock", primary.to_str().unwrap()]);
+        git::git(&proj, &["worktree", "unlock", primary.to_str().unwrap()]).unwrap();
+        // An occupied but unlocked checkout can also belong to a live worker.
+        let retry = open_worktree_with_fallback(&proj, &run_id, label, &sha).unwrap();
+        let live_draft = std::fs::read_to_string(primary.join("draft.txt"));
+        let _ = git::remove_worktree(&proj, &retry);
         let _ = git::remove_worktree(&proj, &primary);
         let _ = git::remove_worktree(&proj, &opened);
         let _ = std::fs::remove_dir_all(&primary);
         let _ = std::fs::remove_dir_all(&opened);
         let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(draft.as_deref().ok(), Some("unfinished work"));
+        assert_eq!(live_draft.as_deref().ok(), Some("unfinished work"));
     }
 
     #[test]

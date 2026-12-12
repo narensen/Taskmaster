@@ -1327,7 +1327,6 @@ pub async fn apply_run_hunk(
             std::process::id(),
             crate::secret::random_hex(3).unwrap_or_else(|_| "wt".into())
         ));
-        let _ = std::fs::remove_dir_all(&tmp);
         let add_res = crate::git::add_worktree(&project, &tmp, &branch_name);
         if let Err(err) = add_res {
             return Err(format!("could not open worktree for `{branch_name}`: {err:#}"));
@@ -1343,7 +1342,6 @@ pub async fn apply_run_hunk(
             Ok(new_head)
         })();
         let _ = crate::git::remove_worktree(&project, &tmp);
-        let _ = std::fs::remove_dir_all(&tmp);
         let new_head = work?;
         Ok(json!({ "ok": true, "action": "revert", "target": "branch", "branch": branch_name, "commit": new_head, "path": label_path }))
     })
@@ -1495,7 +1493,6 @@ pub async fn open_stacked_prs(
             std::process::id(),
             crate::secret::random_hex(3).unwrap_or_else(|_| "st".into())
         ));
-        let _ = std::fs::remove_dir_all(&tmp);
         crate::git::add_worktree(&project, &tmp, &base_sha).map_err(|e| format!("{e:#}"))?;
 
         let build_result = (|| -> Result<(), String> {
@@ -1532,7 +1529,6 @@ pub async fn open_stacked_prs(
         })();
 
         let _ = crate::git::remove_worktree(&project, &tmp);
-        let _ = std::fs::remove_dir_all(&tmp);
         build_result?;
 
         let stack_table: String = layers

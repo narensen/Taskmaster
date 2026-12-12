@@ -898,6 +898,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/bots/{id}/pin", post(ops::pin_bot))
         .route("/api/bots/{id}/reset", post(ops::reset_bot))
         .route("/api/bots/{id}/delete", post(ops::delete_bot))
+        .route("/api/inbox/bots", get(ops::bot_inbox))
         .route("/api/bots/{id}/cards", get(ops::list_bot_cards))
         .route("/api/bots/{id}/cards/{card}/answer", post(ops::answer_bot_card))
         .route("/api/bots/{id}/cards/{card}/send", post(ops::send_bot_draft_card))

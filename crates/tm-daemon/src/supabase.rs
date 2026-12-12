@@ -1489,6 +1489,7 @@ async fn collect_snapshot(
             })
             .collect::<std::collections::BTreeMap<String, crate::swarm::SwarmBoard>>()
     );
+    let (bot_cards, open_count) = crate::bot_cards::BotCardsStore::global().relay_cards();
     let bots_data = serde_json::to_value(crate::bots::BotStore::global().list())
         .unwrap_or_else(|_| json!([]));
 
@@ -1553,7 +1554,8 @@ async fn collect_snapshot(
             "namespace": "bots",
             "state_json": {
                 "bots": bots_data,
-                "cards": redact_json_value(json!(crate::bot_cards::BotCardsStore::global().list_recent(80))),
+                "cards": redact_json_value(json!(bot_cards)),
+                "open_count": open_count,
                 "pages": redact_json_value(json!(crate::bot_cards::BotPagesStore::global().list_recent(40))),
                 "tasks": redact_json_value(json!(crate::bot_cards::BotTasksStore::global().list_recent(40))),
                 "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).into_iter().take(40).collect::<Vec<_>>(),

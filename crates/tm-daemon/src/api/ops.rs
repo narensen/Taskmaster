@@ -2555,6 +2555,24 @@ pub(crate) async fn create_bot_converse(
     ok(json!({ "ok": true, "bot": bot, "card": card, "session": session }))
 }
 
+pub(crate) async fn bot_inbox(Query(query): Query<HashMap<String, String>>) -> Reply {
+    let offset = query.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let feed = tokio::task::spawn_blocking(move || {
+        let (cards, open_count) = crate::bot_cards::BotCardsStore::global().inbox(offset);
+        let bots: Vec<_> = crate::bots::BotStore::global().list().into_iter()
+            .map(|bot| json!({ "id": bot.id, "name": bot.name })).collect();
+        // One disk scan per initial visit, independent of bot count.
+        let mut watch_runs = if offset == 0 {
+            crate::watch_engine::WatchEngineStore::global().list_runs(None, None)
+        } else {
+            Vec::new()
+        };
+        watch_runs.truncate(40);
+        json!({ "bots": bots, "cards": cards, "open_count": open_count, "watch_runs": watch_runs })
+    }).await.map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Could not load the inbox"))?;
+    ok(feed)
+}
+
 pub(crate) async fn list_bot_cards(
     UrlPath(id): UrlPath<String>,
     Query(query): Query<HashMap<String, String>>,

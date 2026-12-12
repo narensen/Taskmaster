@@ -172,9 +172,33 @@ impl BotCardsStore {
             .collect()
     }
 
-    pub fn list_recent(&self, limit: usize) -> Vec<Card> {
-        let guard = self.cards.lock().unwrap();
-        guard.iter().rev().take(limit).cloned().collect()
+    /// One snapshot per Inbox open. Count and page under the same lock so a
+    /// concurrent answer cannot change the total halfway through a read.
+    pub fn inbox(&self, offset: usize) -> (Vec<Card>, usize) {
+        Self::open_page(&self.cards.lock().unwrap(), offset)
+    }
+
+    fn open_page(cards: &[Card], offset: usize) -> (Vec<Card>, usize) {
+        let mut page = Vec::new();
+        let mut total = 0;
+        for card in cards.iter().rev().filter(|c| c.status == "open") {
+            if total >= offset && page.len() < 80 {
+                page.push(card.clone());
+            }
+            total += 1;
+        }
+        (page, total)
+    }
+
+    /// Keep pending decisions ahead of completed activity in the relay snapshot.
+    pub fn relay_cards(&self) -> (Vec<Card>, usize) {
+        let cards = self.cards.lock().unwrap();
+        let (mut page, total) = Self::open_page(&cards, 0);
+        let remaining = 80 - page.len();
+        if remaining > 0 {
+            page.extend(cards.iter().rev().filter(|c| c.status != "open").take(remaining).cloned());
+        }
+        (page, total)
     }
 
     pub fn get(&self, card_id: &str) -> Option<Card> {
@@ -1090,6 +1114,24 @@ pub fn instant_acknowledgement_line(bot_name: &str, task: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_keeps_older_decisions_across_bots_and_ignores_completed_activity() {
+        let store = BotCardsStore::open(None);
+        for i in 0..170 {
+            store.create(serde_json::from_value(json!({
+                "id": format!("c{i}"), "bot_id": format!("bot{}", i % 2),
+                "kind": "question", "prompt": "Continue?", "created_at": i + 1,
+                "status": if i < 81 { "open" } else { "answered" }
+            })).unwrap());
+        }
+        let (page, total) = store.inbox(0);
+        assert_eq!((page.len(), total), (80, 81));
+        assert_eq!(page[0].id, "c80");
+        assert_eq!(page[1].bot_id, "bot1");
+        assert_eq!(store.inbox(80).0[0].id, "c0");
+        assert_eq!(store.relay_cards(), (page, total));
+    }
 
     #[test]
     fn custom_tool_defaults_outbound_and_schema_change_resets() {

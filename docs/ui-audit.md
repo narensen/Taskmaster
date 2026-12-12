@@ -1,0 +1,497 @@
+# UI audit: flaws, inventory and coherence
+
+Status: audit only, Dec 12 2026. Based on `origin/main` at 163a1c1. This document describes what exists and what is wrong. It does not prescribe a design.
+
+Scope: the web app (`web/src`, also the Tauri desktop shell), the mobile app (`mobile/`), and the public site (`site/`).
+
+How this was made: source was read first, then the build was run. The app was served by a locally built daemon plus the scripted fixture daemon (`crates/tm-daemon/examples/ui_fixture.rs`, no model, no provider keys), with three seeded finished runs and a few seeded bots, under a throwaway home directory bound to localhost. Every route was captured with headless Chrome at 1440x900 and 390x844 in dark mode, some pages in light mode, plus open states, empty states on a fresh daemon, simulated API failures and sign-in. 116 screenshots are in `docs/ui-shots/`. Fonts, colors, widths and overflow come from computed styles in the running page. Source references are `file:line` on that commit.
+
+Not captured, or only read in source: Race (needs two installed providers), Shared run (needs a share link), real subagent pages (the fixture runs have none), the Tauri desktop window, the mobile (React Native) app itself, the public site, and anything needing real provider output (live running states, approvals, limits).
+
+Shot names: `d-` desktop 1440x900, `m-` mobile web 390x844, then `dark` or `light`, then the page. Example: `d-dark-home.png`. Duplicate bot names in the bot shots come from the seeding, not the app.
+
+---
+
+## 1. Flaws
+
+Evidence is a shot name, a source location, or both. The tag at the start of an item says whether it is visual (V), functional (F) or naming/coherence (C). F1 to F20 keep the numbering from the earlier plan.
+
+### 1.1 Global: stylesheets, tokens, fonts, components
+
+- **V. `styles.css` bloat.** One file, 27,342 lines, 450 comment blocks, appended in layers. `--bg` is redefined at lines 10, 16393, 19084, 20898 and 24474 (dark, light, slate surface and more). 681 `!important`. 4,558 `var(--` uses against 328 raw 6-digit hex values. `web/src/styles.css`.
+- **V. Inconsistent font declarations.** The first token block (`styles.css:1-113`) says "Ubuntu Mono is the only face" and makes `:root`, `.theme-light` and `.theme-dark` identical. `docs/DESIGN_SYSTEM.md` describes Inter and a 30px display size. The running app renders **Geist Variable, 13px body, 22px h1, 12.5px inputs**, with Ubuntu Mono only for code, paths and `.mono` (12px), set by a later layer (`styles.css:18013`). Computed style on `d-dark-home`. The doc and the first block are dead weight, and which rule wins on an element cannot be read off the source.
+- **V. Light theme layering.** The theme toggle (`shell/TitleBar.tsx:141`) switches `theme-light`. It works today as a proper inversion with gray card fills on a white canvas (`d-light-home`, `d-light-knowledge`, `d-light-palette`), but it is produced by later patch layers (`styles.css:8321, 16456, 17507`) overriding the first block.
+- **V. Hue leaks.** Computed-style audit of 7 pages:
+  - green `#34D399` on 44 elements of a finished run: done glyphs, `+280` counters, the "Verified & scoped" chip, Mission DAG edges (`d-dark-run-bookshop`, `d-dark-run-lens-mission`, `d-dark-run-lens-review`);
+  - amber `#FBBF24` text on every page but Home: the git "dirty" chip in the title bar (`* master · dirty`) and "Blast · 4 files";
+  - blue 3D bot avatars in the sidebar and Bots page (`d-dark-bots`);
+  - a 12-color picker including pink, red, orange, yellow in the bot editor (`d-dark-bot-editor`);
+  - orange-to-pink gradient bars under "Git churn hotspots" in Knowledge (`d-dark-knowledge`);
+  - `studio-pill tone-indigo/violet/cyan/emerald` from `--v-*` hue tokens (`styles.css:5351-5357`), `kpi-card.tone-*` colored top borders (`styles.css:6006-6009`), per-bot `--bot-glow` (`pages/Bots.tsx:131-200`);
+  - red-tinted error banners (red is only for errors);
+  - the mobile app uses its own green, amber and red on a different base (`#09090B` versus web `#000`; `mobile/src/theme.ts`).
+- **V. Boxed status (pills).** A rounded-rectangle test on bordered or filled text elements found 1 to 3 per page. Seen: run header "Done" and "+280" boxed; phase stepper "1. Plan, 2. Build, 3. Review, 4. Verify" as four pills; review lens green "Verified & scoped" and amber "Blast · 4 files"; Home mode strip (New project, Clone, New run in X) and Strip/Board capsule; sidebar Studio/Focused capsule; Settings left rail rounded selected state (`d-dark-run-bookshop`, `d-dark-home`, `d-dark-run-lens-review`, `d-dark-settings`). In code about 30 sites: `needs-pill` (`App.tsx:478`, `Gallery.tsx:994`), `studio-pill` (ReviewLens, MissionLens, TelemetryLens, SwarmLens, InteractionCard, McpAppFrame, OpsPanels), `review-risk-pill`, `plan-pill`, `plan-dep-pill`, `agent-subagent-pill`, `comp-handoff-pill`, `usage-card-pill`, `pill small` (`UserMemoryPanel.tsx:153`), `lens-badge`, mobile `switchPill` (`mobile/App.tsx` styles).
+- **V. Icon tiles.** The Orb shows its logo in a rounded tile (`d-dark-orb`).
+- **V/C. Several tab implementations.** At least six: `ui.tsx` Tabs, `.seg`, `.studio-tab` (Knowledge), `.comp-drawer-tab` (Routines, assistant drawer), `.settings-bar-tab` (Settings), `.lens-tab` (Run). `ui.tsx` itself is small (Badge, Dot, Spinner, Empty, Loading, Problem, Stat, Tabs, Field, Code, Switch) and pages build their own on top.
+- **V. Inconsistent page headers.** `page-head` with `page-lede` (Providers, Connect, Skills, Dictionary), `bots-header`, `knowledge-head`, `page-title row gap small` with a title icon (Routines), `home-above` (Home), none on Files and Run.
+- **F. Uneven empty, loading and error handling.** Present on most data pages through `Loading`, `Empty`, `Problem`, but Bots uses plain `small muted` text (`Bots.tsx`), Race uses a bare `<p>` (`Race.tsx:97`), the 404 is a bare heading (`App.tsx:344`), and mobile screens each do their own. Empty states for Reviews, Skills and Home are reasonable (`d-dark-reviews`, `d-dark-skills`, `d-dark-empty-home`).
+- **F. No automatic check for the taste rules (F20).** Pills, hue accents and colored bot art all shipped.
+- **F. Test coupling.** E2E specs (`web/e2e/*.spec.ts`) depend heavily on `data-testid` values and some class names.
+
+### 1.2 Shell: sidebar, title bar, workspace tabs, palette, split, popups
+
+- **V. Sidebar nav clips.** Four stacked zones (bots list, nav groups, Studio/Focused capsule, runs list) share 900px, so the nav region is only about 200px tall and scrolls inside itself. Expanding Knowledge or System clips rows ("Dictionary", "Providers" cut in half; `d-dark-knowledge`, `d-dark-providers-loaded`). (F10)
+- **V/C. Busy sidebar.** 4 collapsible groups and 12 destinations (Studio: Home, Bots, Routines; Work: Reviews, Files; Knowledge: Knowledge, Dictionary, Errorography, Skills; System: Providers, Connect, Settings), plus a Studio/Focused mode toggle, a bots list, a run list and footer buttons (`App.tsx:84-110`, `1625-1700`). Focused mode hides the Knowledge group only (`d-dark-home-focused`).
+- **V. Title bar crowded.** Right side holds a token counter (`35k`), an "Approvals off" dropdown, "Launch server", "Notifications", "Usage" and three bare glyphs (split, terminal, theme) (`d-dark-run-bookshop`).
+- **F/C. Usage twice.** "Usage" in the title bar and "Provider usage" in the sidebar footer use the same component (`UsageControl.tsx`) (probe of the running page).
+- **F/C. "Launch server" mixes three things.** Its popover mixes a dev web server launcher, a network reach selector (Local only, LAN, Tailscale) and a "Ship & release" block with "1 uncommitted" (`d-dark-titlebar-launch`). The label also sounds like the daemon.
+- **V. Title bar overflows on phones (F6).** Horizontal scroll on every page except sign-in; document width 396 to 619px on a 390px viewport. The title bar's right action group (`.tb-actions`) measures 559 to 619px; on Home the gallery strip cards reach 554px. The breadcrumb collapses to one letter ("S", "B") next to a git chip (`m-dark-bots`, `m-dark-settings`, `m-dark-home`). Measured in the running page.
+- **F. Workspace tab pileup (F5).** A tab is added for every page visited and never closes by itself: 9 tabs after a short tour, labels truncated (`d-dark-tab-pileup`). It looks like browser tabs but behaves like history. The tab bar also appears on phones (`m-dark-bots`, `m-dark-run-bookshop`).
+- **V/F. Palette lacks context.** It opens instantly. Three groups (Projects, Runs, Commands); every command row shows the word "Commands" as its hint; no preview, no recents, no scoping beyond the footer text (`d-dark-palette`, `d-dark-palette-commands`).
+- **F. Global popups cover content.** Computer handoffs and run interactions open as fixed bottom-right popups (`ComputerInterventionPopup`, `RunInteractionPopup`, `App.tsx:1843` onward); they are separate from the bot card stack.
+- **V. Mobile web bottom bar.** Items are Home, Runs (opens the drawer), Bots or Files, Palette (`App.tsx:1780-1840`). The drawer and bottom bar work, but the Runs item duplicates the drawer's runs list.
+
+### 1.3 Sign-in (`pages/SignIn.tsx`, 303 lines)
+
+- **V.** Centered card on a slightly lighter gray (`#131316`) than the app's black, two tabs (Pairing code, Create login); the source lists three `role="tab"` entries (`SignIn.tsx:121-145`), a daemon line "this server · v2.2.0 · change" (`d-dark-signin`, `m-dark-signin`).
+- **F.** Methods are shown with equal weight. The unreachable state is a red banner with the form still below it. The page does not say where the pairing code is printed (daemon log).
+
+### 1.4 Home (`pages/Gallery.tsx`, 1112 lines)
+
+Shots: `d-dark-home`, `d-dark-home-options`, `d-dark-home-model-picker`, `d-dark-home-board`, `d-dark-home-showall`, `d-dark-home-clone`, `d-dark-empty-home`, `d-light-home`, `m-dark-home`.
+
+- **V.** Heading is 22px and the composer is about 500px wide; the composer does not carry the page, and the bold big-heading composer of the taste rules is absent.
+- **V/F.** The composer footer is six pickers (Auto, Select model, Worktree, Computer, Permissions, Goal) that wrap to two rows, plus four icons (`Gallery.tsx:707-830`). The first screen asks for many choices.
+- **F. Options popover clipped (F7).** "Options" opens "Models & options", which is cut off at the bottom of the viewport and overlaps the recent cards (`d-dark-home-options`).
+- **V.** A mode strip (New project, Clone, "New run in X") sits above a heading that changes with the mode.
+- **V/C.** A muted path line (`/tmp/…/auto-named-from-prompt`), "Approvals off" text and a "Choose providers" link appear under the composer.
+- **V.** The five-card recipe grid ("Start from a recipe") pushes recent runs below the fold at 900px tall.
+- **C.** Three ways to view the same runs: strip, board, "Show all" popup (`RunKanbanBoard`, `ShowAll`).
+- **V.** "Needs you" rail uses `needs-pill` (`Gallery.tsx:994`).
+- **V. Mobile.** The pickers stack into five full-width rows and take over half the screen (`m-dark-home`).
+
+### 1.5 New run (`pages/NewRun.tsx`, 637 lines)
+
+- **C. Duplicate.** Visually the same composer as Home with a different heading (`d-dark-new-run`); "Models & options" repeated (`NewRun.tsx:588`).
+
+### 1.6 Run view (`pages/RunView.tsx` 2136 lines, `run/*` about 9,000 lines)
+
+Shots: `d-dark-run-bookshop`, `d-dark-run-lens-mission`, `-swarm`, `-review`, `-telemetry`, `d-dark-run-panel-diff`, `-preview`, `-terminal`, `d-dark-run-inspect`, `d-dark-split`, `m-dark-run-bookshop`, `m-dark-run-swarm`, `m-dark-run-review`.
+
+- **V. Four control rows above the content.** Header, lens bar, phase stepper, stream filters (`d-dark-run-bookshop`). The header carries many actions (`flow-top-actions`): VS Code, Preview, link, panel toggle, Undo.
+- **V/F. Empty panel open by default.** The right panel is open at 447px beside a 730px thread and shows "Pick a file from the tree" until the user acts. It halves the thread.
+- **V. Mission graph clipped by the panel** (`d-dark-run-lens-mission`).
+- **F/C. Review lens crowded.** Ten actions in two rows (Unified/Split, Blast, Split Preview, AI Review, Sync PR CI, Watch PR, Fork, Undo Merge, Stack PRs, Deploy) before any diff (`d-dark-run-lens-review`).
+- **F. Diff counts `.flow/` machine files (F8).** The panel's Diff lists files under `.flow/` as diff files (a README turned into a JSON node tree), and the Review lens counts them in "17 files, +280" when the real change is a handful of source files (`d-dark-run-panel-diff`, `d-dark-run-lens-review`).
+- **F. Swarm lens empty on a normal run (F9).** An empty "Spawn worker" form and a "Shared Message Board, 0 posts" (`d-dark-run-lens-swarm`).
+- **V. Telemetry KPI grid** leaves an orphan card on the second row (`d-dark-run-lens-telemetry`).
+- **C. Lenses overlap.** Five lenses (Mission, Stream, Swarm, Review, Telemetry) and five panel tabs (Files, Diff, Preview, Computer, Terminal); Mission and Swarm both show the agents, Review and the panel's Diff both show changes, Telemetry mixes cost and checkpoints. Number keys 1 to 5 switch lenses (`RunView.tsx:966-990`).
+- **V.** Metadata pills in Mission, Swarm and Telemetry (`studio-pill`, `dag-mini-pill`), `lens-badge` counts.
+- **V. Mobile.** The stream is readable and the composer docks, but the header's action rows and lens bar clip (`m-dark-run-review`).
+
+### 1.7 Subagent view (`pages/SubagentView.tsx`, 331 lines)
+
+- Not captured as a full page. The fixture's "Inspect" side drawer is the nearest observed analogue (`d-dark-run-inspect`).
+- **V.** `agent-subagent-pill` for kind and isolation (`run/Flow.tsx:1302-1303`).
+
+### 1.8 Race (`pages/Race.tsx`, 187 lines)
+
+- Not captured. **F.** Loading is a bare paragraph (`Race.tsx:97`). F18: the fixture has no seeded race.
+
+### 1.9 Reviews (`pages/Reviews.tsx`, 503 lines)
+
+- The list page has a clear header, a Reviews/Issues toggle, a "New review" button and a good empty state (`d-dark-reviews`).
+- **F.** In the simulated failure, the error banner says "cannot reach the daemon", which is generic (`d-dark-error-reviews`).
+- **V.** The review page uses `review-risk-pill` for risk.
+- **C.** Review content overlaps the run's Review lens (unit-grouped diff with a "Change-stack tour" rail: All layers, Contracts, Core, UI, Config).
+
+### 1.10 Shared run (`pages/SharedRun.tsx`, 165 lines)
+
+- Not captured. F18: no share link seeded in the fixture.
+
+### 1.11 Files (`pages/Files.tsx`, `files/*`)
+
+- **V/F.** The run's Files tab is a filter box, a tree and an empty "Pick a file" area that fills the panel's lower half (`d-dark-run-bookshop`). The same component drives the Files page (`d-dark-files-open`).
+
+### 1.12 Bots directory (`pages/Bots.tsx`, 329 lines)
+
+Shots: `d-dark-bots`, `m-dark-bots`, `d-dark-bot-editor`.
+
+- **V. Hue and glow.** Glossy blue 3D heads on each bot card, and a per-bot color glow (`--bot-glow`, `pages/Bots.tsx:131-200`). The bot editor has a 12-color swatch row including pink, red, orange, yellow, green, blue and purple (`d-dark-bot-editor`).
+- **V/C. Two visual treatments.** The default bot is a wide hero card (3D bust, one sentence, Chat and Customize) while other bots are a grid of cards with a Chat button and edit and delete glyphs.
+- **F. No state shown.** No working, waiting or last-run state appears on any bot.
+- **F. Permanent skeleton on error (F3).** Blocking `/api/bots` leaves the page on a skeleton with "Loading view…" and no error (`d-dark-error-bots`); `Bots.tsx` only toasts.
+- **F. Duplicate names accepted (F17).** No uniqueness check or hint.
+- **C. Two creation paths of equal weight.** A "Describe a new bot" prompt bar with a grey "New bot" button, and a white "Form setup" button in the header.
+- **V. Mobile.** The hero card alone fills most of the phone screen (`m-dark-bots`).
+
+### 1.13 Bot chat and Computer (`components/AssistantWorkspace.tsx`, 3309 lines)
+
+Shots: `d-dark-bot-chat`, `d-dark-bot-inspector-screen`, `-canvas`, `-memory`, `-routines`, `d-dark-computer`, `m-dark-bot-chat`, `m-dark-bot-chat-2`.
+
+- **F/C. Duplicate navigation (F15).** The chat header carries a back arrow, the name, "5 linked", a Computer On/Off switch, four text buttons (Screen, Canvas, Memory, Routines) and three glyphs. Clicking Screen opens a right inspector whose tab strip repeats the same names (Screen, Canvas, Pages, Tasks, Memory, Routines) (`d-dark-bot-inspector-screen`).
+- **V/F. Raw missing-tool text.** With Computer off, the Screen inspector is mostly a dashed "Turn Computer On" box and a list of missing desktop tools (`xdotool` and others, "install: sudo apt install …") shown as raw text.
+- **C. Eight drawer tabs.** Screen, Canvas, Pages, Tasks, Memory, Routines, Settings, Logs (`AssistantWorkspace.tsx:2713-2790`); Settings and Routines duplicate other pages.
+- **C. Two modes in one component.** `bots` and `computer` modes in one 3,309-line file.
+- **F/C. Two entries to the same assistant (F14).** `/computer` and `/bots?bot=taskmaster-pa` render the same workspace with different thread lists (`Computer.tsx`, `Bots.tsx`).
+- **C. Harness and model side by side.** The composer shows "Claude Code" next to "Sonnet 5.5" without saying which is which (`d-dark-bot-inspector-screen`).
+- **F. Wake word wired in one component (F2).** Present in `AssistantWorkspace.tsx` (`wake_word`, lines 748-756), `ComputerSettingsPanel.tsx:415-420` and `voiceRouting.ts`; absent from `Orb.tsx`, the Home and run composers, and the mobile app.
+- **F. Bot cards only in one bot's chat (F12).** Cards and watch runs are rendered inside the bot chat and drawer (`AssistantWorkspace.tsx:432-446`, `2636`, `2903`); no cross-bot view. Mobile `BotsScreen` not verified.
+- **F. Voice dropped mid-job.** `docs/voice-assistant-plan.md` records that `onTranscript` calls `sendPrompt`, which returns early while a job is running, so spoken turns are dropped mid-job; only the final reply is spoken. (Source-only, from the voice plan.)
+
+### 1.14 Routines (`pages/Routines.tsx`, 327 lines; `ComputerRoutinesPanel.tsx`, 700)
+
+Shots: `d-dark-routines`, `-project-schedules`, `-workflows-webhooks`, `-saved-macros`, `-computer-settings`, `m-dark-routines`.
+
+- **F. Form before list.** A creation form (Future task, Routine, Webhook, Watch; quick times In 1m, In 15m, In 1h, Tomorrow 9am; title, time, text area, macro name, notify checkbox, "Schedule task") comes first; the list below it is empty (All 0, Scheduled 0, History).
+- **C. Naming collision (F13).** "Watch" in the form is a file-path watcher (`watch_path`, `ComputerRoutinesPanel.tsx:71,126,161`), not the feed scanner in the bots plan (4.12).
+- **C. Five tabs for scheduled things.** Computer routines, Project schedules, Workflows & Webhooks, Saved macros, Computer settings.
+- **C.** "Computer settings" appears here and in Settings.
+- **V.** Title "Routines & Scheduling" with a clock glyph and a long lede; a "Back to Bots" button; a virtual-desktop selector "Virtual (:99)" sits at the right of the form.
+- **F.** No run history across kinds.
+
+### 1.15 Knowledge (`pages/Knowledge.tsx` 502, plus Dictionary, Errorography, Skills)
+
+Shots: `d-dark-knowledge`, `-policy-as-code`, `-rules-pack`, `-dictionary`, `-errorography`, `-skills`, `d-dark-skills`.
+
+- **V.** "Git churn hotspots" bars are an orange-to-pink gradient (`d-dark-knowledge`).
+- **C. Duplicated destinations.** Dictionary, Errorography and Skills are sidebar entries and also tabs inside the Knowledge hub (`Knowledge.tsx:454`).
+- **C. Naming.** Tab and sidebar say "Errorography"; the page title says "Mistakes" (`pages/Errorography.tsx:14`). Hub title is "Knowledge Hub".
+- **V.** The sidebar Knowledge group is clipped (`d-dark-knowledge`, left edge).
+- **V.** `studio-pill` token counts.
+
+### 1.16 Providers, Connect and MCP (today three places)
+
+Shots: `d-dark-connect`, `d-dark-connect-full`, `d-dark-providers-loaded`, `d-dark-settings-tools-full`, `m-dark-connect`.
+
+- **F. Raw provider errors and stuck checks (F4).** Provider cards stay on "Checking…" and show raw strings such as "codex catalog is not JSON" and "opencode timed out after 20s"; the Runtimes skeleton persists (`d-dark-providers-loaded`).
+- **V.** Providers is a card grid of six providers; "Multi-Instance & Local Provider Profiles" is a long monospaced block with 10+ rows.
+- **V.** Connect is a two-column card grid with uneven card heights; the page lede is a 28-word sentence.
+- **F. Personal-name placeholders (F11).** Two form placeholders contain a person's name (an owner username and a device name) (`d-dark-connect`).
+- **C. Four places for connections.** Models in Providers, devices and agents in Connect (7 cards), MCP servers inside Settings > Tools (`settings/OpsPanels.tsx:249-887`, about 640 lines), Supabase in Connect and in Settings.
+- **F. API/UI mismatch (F1).** `main` fails type-checking: the MCP upsert body type allows only stdio or http (`web/src/api.ts:2864`), while the UI already offers a legacy SSE transport (`OpsPanels.tsx:253,297,321`) and passes `transport` to `upsertMcp` (`OpsPanels.tsx:319`).
+- **C.** MCP is used in three directions under similar names: Connectors Taskmaster uses, "Outside agents (MCP)" where other tools drive Taskmaster, and integrations/bridges.
+
+### 1.17 Settings (`pages/Settings.tsx` 2015, `settings/OpsPanels.tsx`, `ComputerSettingsPanel.tsx`, `UserMemoryPanel.tsx`)
+
+Shots: `d-dark-settings`, `d-dark-settings-agents|computer|memory|connection|tools|operations|appearance|alerts|help`, `d-dark-settings-tools-full`, `d-dark-settings-agents-full`, `m-dark-settings`.
+
+- **V. Two stacked nav lists.** A left rail of nine categories (Agents, Computer, Memory, Connection, Tools, Operations, Appearance, Alerts, Keybindings; `Settings.tsx:59-165`) plus an "On this page" list under it, in a narrow column.
+- **F/C. Agents tab very long (F16).** 3,097px tall with 11 sections, starting with an unrelated "Updates" block and "Local computer use" (`d-dark-settings`).
+- **V.** Content cards have inconsistent widths (280 to 530px). Muted 12px hints are hard to read. The tool-detection list is dense two-column text (`d-dark-settings-tools-full`).
+- **C.** Preference and system administration are mixed; "Appearance" is sixth of nine.
+- **F. Mobile.** The categories take a full screen before any setting appears (`m-dark-settings`).
+- **C.** Some topics also live elsewhere: Computer & Routines, MCP, Supabase, Scheduled runs (Settings > Operations).
+
+### 1.18 Orb (`pages/Orb.tsx`, 359 lines)
+
+- **V.** Opened in a normal window: a logo in a rounded tile, a title "Taskmaster" with a dot, and a one-line "Ask anything…" bar; small controls at top right are nearly invisible (`d-dark-orb`).
+- **V.** Surface is `#0E0E10`, not the app black.
+- **F.** No visible mic or state text in this view. Wake word not wired (F2). `orb-mood-pill` in code.
+
+### 1.19 Phone pairing (`App.tsx:271`), 404, loaders, terminal
+
+- Phone pairing is a plain card (`d-dark-phone`, `m-dark-phone`); the mobile-width page overflows because of the title bar.
+- **V.** 404 is an unstyled heading and a link (`d-dark-notfound`, `App.tsx:344`).
+- Terminal drawer not captured.
+
+### 1.20 Mobile app (`mobile/`)
+
+Source-only; not run.
+
+- **V.** Five text-only bottom tabs (Bots, Runs with an approval count in the label, Issues, Files, Machines; `mobile/App.tsx:375-410`); header with brand, subline and a rounded "switch machine" pill; system fonts.
+- **V.** `#09090B` base with green, amber and red for status, diff colors in cards (`mobile/src/theme.ts`).
+- **F.** Per-screen loading and error handling written ad hoc (F19: different tokens, status colors and tab set from the web app).
+
+### 1.21 Public site (`site/build.mjs`, `site/src/site.css`)
+
+Source-only; not captured. Ubuntu Mono, black, same token names as the app. The install block is the last section.
+
+### 1.22 Functional and coherence defects index (F1 to F20)
+
+| # | Item | Evidence |
+|---|---|---|
+| F1 | `main` fails type-checking: MCP upsert body type allows only stdio or http, but the UI and daemon have a legacy SSE transport | `web/src/api.ts:2864`; `settings/OpsPanels.tsx:253,319` |
+| F2 | Wake word wired in `AssistantWorkspace` only | present in `AssistantWorkspace.tsx:748-756`, `ComputerSettingsPanel.tsx:415-420`, `voiceRouting.ts`; absent from `Orb.tsx`, Home and run composers, mobile |
+| F3 | Failed bots request leaves a permanent skeleton | `d-dark-error-bots`; `pages/Bots.tsx` only toasts |
+| F4 | Provider health shows raw errors and never settles | `d-dark-providers-loaded` |
+| F5 | Workspace tabs accumulate without limit and show on phones | `d-dark-tab-pileup`, `m-dark-bots` |
+| F6 | Title bar overflows 390px by 170 to 230px; breadcrumb collapses to one letter | measured; `m-dark-bots`, `m-dark-settings` |
+| F7 | "Models & options" popover clipped by the viewport and covers cards | `d-dark-home-options` |
+| F8 | Diff includes machine files under `.flow/` as if source | `d-dark-run-panel-diff`, `d-dark-run-lens-review` |
+| F9 | Swarm lens is an empty form on normal runs | `d-dark-run-lens-swarm` |
+| F10 | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
+| F11 | Two placeholders contain a person's name | `d-dark-connect` |
+| F12 | Bot cards and watch results exist only inside one bot's chat and drawer | `AssistantWorkspace.tsx:432-446`, `2636`, `2903` |
+| F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
+| F14 | `/computer` and `/bots?bot=taskmaster-pa` are two entries to the same assistant | `pages/Computer.tsx`, `pages/Bots.tsx` |
+| F15 | Bot chat header and inspector repeat Screen, Canvas, Memory, Routines | `d-dark-bot-inspector-screen` |
+| F16 | Settings > Agents mixes updates, computer use and provider roles in one 3,097px page | `d-dark-settings` |
+| F17 | Bots can be created with a duplicate name; no uniqueness hint | seeding duplicates were accepted |
+| F18 | Race and Shared run pages could not be exercised; no screenshots, no fixture seeds | n/a |
+| F19 | Mobile app has different tokens, status colors and tab set from the web app | `mobile/src/theme.ts`, `mobile/App.tsx` |
+| F20 | No guard that the taste rules hold | pills, hue and bot colors shipped |
+
+---
+
+## 2. Components and features inventory
+
+For each page or area: what exists, what it must support (data shown, actions, states the backend exposes), and what the bots, watches, connectors and voice plans require but is missing. This describes function only.
+
+### 2.1 Routes and shell
+
+| Route | Component | File | Lines |
+|---|---|---|---|
+| `/`, `/runs`, `/pair` | Gallery (Home) | `pages/Gallery.tsx` | 1112 |
+| `/runs/new` | NewRun | `pages/NewRun.tsx` | 637 |
+| `/runs/:id` | RunView | `pages/RunView.tsx` | 2136 |
+| `/runs/:id/subagents/:subId` | RunSubagentView | `pages/SubagentView.tsx` | 331 |
+| `/bots` | Bots directory; with `?bot=` an AssistantWorkspace chat | `pages/Bots.tsx` | 329 |
+| `/bots/subagents/:sessionId/:agentId` | BotSubagentView | `pages/SubagentView.tsx` | |
+| `/computer` | AssistantWorkspace in computer mode | `pages/Computer.tsx`, `components/AssistantWorkspace.tsx` | 3309 |
+| `/routines` | Routines | `pages/Routines.tsx` | 327 |
+| `/files` | Files | `pages/Files.tsx`, `files/FilesPanel.tsx` | |
+| `/reviews`, `/reviews/:id` | Reviews, ReviewView | `pages/Reviews.tsx` | 503 |
+| `/races/:id` | RacePage | `pages/Race.tsx` | 187 |
+| `/knowledge` | Knowledge hub | `pages/Knowledge.tsx` | 502 |
+| `/dictionary`, `/errorography`, `/skills` | Dictionary, Errorography ("Mistakes"), Skills | `pages/*.tsx` | 437 for Skills |
+| `/providers` | Providers | `pages/Providers.tsx` | 781 |
+| `/connect` | Connect | `pages/Connect.tsx` | 1281 |
+| `/settings` | Settings (9 categories) | `pages/Settings.tsx`, `settings/OpsPanels.tsx` | 2015 and 1275 |
+| `/phone` | PhonePairPage | `App.tsx:271` | |
+| `/orb` | OrbCompanion, a separate window with no shell | `pages/Orb.tsx` | 359 |
+| shared run link | SharedRun | `pages/SharedRun.tsx` | 165 |
+| signed out | SignIn | `pages/SignIn.tsx` | 303 |
+| anything else | inline "Nothing here" | `App.tsx:344` | |
+
+Routes are matched by hand in `Screen` (`App.tsx:322-352`) with the History API router (`router.tsx`). The daemon serves `index.html` for any non-file path. Card-to-run route changes use a view transition (`router.tsx`).
+
+Shell pieces and what they support:
+- **TitleBar** (`shell/TitleBar.tsx`): crumbs, project switch, token counter, Approvals off dropdown, Launch server, Notifications, Usage, split, terminal, theme, window controls.
+- **Sidebar** (inside `App.tsx`): SideBots, nav groups, Studio/Focused toggle, RunList (`shell/VirtualRunList.tsx`, virtualized after 60 rows), SideFooter (orb, settings, provider usage), "Show archived" checkbox.
+- **Workspace tab bar** (`App.tsx:1700`), shown with more than one tab; **SplitWorkspace** (`shell/SplitWorkspace.tsx`, resizable panes).
+- **QuickTerminal** (`terminal/QuickTerminal.tsx`, `Xterm.tsx`, `theme.ts`): bottom drawer, resizable, tabbed sessions.
+- **Palette** (`palette.tsx`, cmdk): projects, runs, in-run search hits, pages of the run, files, skills, commands; ">" and "/" for commands; a second page for switching a role's provider. Commands (`commands.ts`) are grouped Go, Run, Panel, Agent, Connect, Mode.
+- **Shortcuts** sheet (`shell/Shortcuts.tsx`) on `?`.
+- Overlays (`overlay.tsx`): toasts with undo, context menu, confirm dialog, sheet. Connection banner (`shell/Connection.tsx`). Global popups for handoffs and interactions. Notifications and usage controls (`NotificationsControl`, `UsageControl`, `UsagePopover`).
+- Mobile web: sidebar becomes a drawer under 900px, plus a 4-item bottom bar.
+
+### 2.2 Sign-in and pairing
+
+- Sign-in: pairing code form, login creation, daemon address with "change", unreachable error with retry.
+- Phone pairing page (`/phone`): deep link `taskmaster://pair`, copy pairing link, links to Connect.
+
+### 2.3 Home (`pages/Gallery.tsx`)
+
+Exists: mode strip (New project, Clone, "New run in X"); composer (`composer.tsx`) with attachments, skills and commands, dictate button, issue-link bar; pickers for mode (`ModePicker`), provider and workers (`ProviderPicker`), workspace, computer access, permission and goal (`RunOptions`); "Options"/"Models & options" section; "Choose providers" (`RoleDeck`, seat choice in `rolechoice.ts`); clone form; starter recipes (`StarterRecipes`); "Needs you" rail; recent runs strip or board (`RunKanbanBoard`); "Show all" popup; archive checkbox; provider setup (`ProviderSetup`) when nothing is installed.
+
+Data: `RunSummary` list with phase, cost, age, merged state; daemon cards for other daemons; project name.
+Actions: start a project or run, clone a repo, open a run, pin, archive, switch view, open all runs.
+States: loading skeleton, empty ("No runs in X yet", with "Start run in X" and "Import from Git"), error banners.
+Required: the home composer keeps a big heading and a large input with a model selector and send (a stated constraint of the owner); recent cards in dark mode stay small with no accent border or tint.
+
+### 2.4 New run (`pages/NewRun.tsx`)
+
+Composer scoped to the open project; same pickers and "Models & options".
+
+### 2.5 Run view (`pages/RunView.tsx`, `run/*`)
+
+Header: run title and status ("Merged into master", "Done", `+280`), Undo merge, branch and hash, permission mode, VS Code, Preview, copy link, side-panel toggle.
+Lenses: **Mission** (plan DAG of contracts and units, with state, diff stats, node focus drawer with steer, restart, diff), **Stream** (Flow: request, Master plan, per-agent rows with live headline, tasks list, Inspect), **Swarm** (spawn parallel worktree workers, roster with state, cost, diffs; shared message board), **Review** (unit-grouped diff, inline review comments routed to the owning worker, AI review, Draft PR, Sync PR CI, Watch PR, Fork, Undo Merge, Stack PRs, Deploy, change-stack tour), **Telemetry** (cache hit rate, total spend, agent time, total tokens, token cache economics bar, parallel waterfall, checkpoints with fork, flight-recorder bundle export).
+Side panel tabs: Files, Diff, Preview (browser, screenshots, desktop/mobile/before/visual diff), Computer, Terminal (`run/Tabs.tsx`).
+Other pieces: approval dock, tool approvals, limit notices, steer/queue composer (`RunView.tsx:1923`), milestones, tokens, web sources, MCP app frame, interaction cards.
+States: planning, working, waiting on you (approvals, interactions), done (merged or not), failed, cancelled, snoozed, archived; `needs_you`, `pending_approvals`, `pending_interactions`, `limit`, `budget_guard` in the run detail.
+Actions: pause, cancel, steer, queue, approve, deny, merge, undo merge, open PR, fork, share link, archive.
+
+### 2.6 Subagent view (`pages/SubagentView.tsx`)
+
+Dedicated page for a run subagent (`/runs/:id/subagents/:subId`) and a bot subagent (`/bots/subagents/:sessionId/:agentId`), reached from inline subagent links. Shows title, kind, isolation, the agent's thread; loading and error states.
+
+### 2.7 Race (`pages/Race.tsx`)
+
+Side-by-side comparison of providers that ran the same request on their own branches: checks, diff, cost, preview; merging one removes the others.
+
+### 2.8 Reviews and shared runs
+
+- Reviews (`pages/Reviews.tsx`): "Reviews & Issues" with a Reviews/Issues toggle, review list, issues list, "New review" form (reviewer at a repository, branch or pull request, dual-harness verification). Review page: risk summary, findings, report.
+- Shared run (`pages/SharedRun.tsx`): public read-only summary, changes, feedback and questions (comments).
+
+### 2.9 Files (`pages/Files.tsx`, `files/*`)
+
+Tree, filter, breadcrumbs, code view with highlight, rich file view, zip reader, line comments and suggestions, diff view. Same `FilesPanel` used as the run panel's Files tab.
+
+### 2.10 Bots directory (`pages/Bots.tsx`, `components/BotEditorModal.tsx`)
+
+Data: `Bot` (`api.ts:3655`): id, name, tagline, description, avatar, model_3d, colors, category, builtin, pinned, harness, model, desktop_mode, greeting, instructions, capabilities, skills, custom_mcps, voice, auto_speak, starters, onboarding, created_at, updated_at. Capabilities: computer, browser, meet, docs, memory, routines, web, code, team.
+Actions (API): list, create, update, clone, pin, reset, delete, converse (create from a description) (`api.ts:2374-2436`).
+Exists: search, "Form setup", conversational prompt bar, hero for the default bot, grid of cards, editor modal (name, avatar shape, color, instructions, finish, model).
+States: loading text, empty text with "New bot", error toast.
+Required by the bots plan (`docs/bots-end-goal-plan.md`): default bot "Taskmaster" always exists and cannot be deleted; other bots are created by conversation; the bot's capabilities determine computer access.
+
+### 2.11 Bot chat and Computer (`components/AssistantWorkspace.tsx`)
+
+Exists: thread of turns with reasoning boxes, trail lists, inline screenshots, subagent links; job cards with milestones (`BotJobCard.tsx`, `botJob.ts`); handoff handling; composer with attach, mic, speaker, screen glyphs, harness and model selectors; drawer tabs Screen, Canvas (`MuseCanvasPanel`), Pages, Tasks, Memory, Routines, Settings, Logs; card stack (`bot-card-stack`, `BotCardView`); watch runs list; page view; computer screen, capture, live feed, window list, OS shortcuts, quick browser.
+Data: `ComputerSession` turns, `ComputerSessionSummary` threads, `BotCard`, `BotPage`, `BotTask`, `WatchRun`, computer status and capabilities.
+Bot cards (already in the backend, `crates/tm-daemon/src/bot_cards.rs`): kinds `question`, `draft`, `offer`, `result`, `connect`, `team`; status `open`, `answered`, `expired`, `cancelled`; options, multi, allow_custom, allow_skip; answered_by tap, voice or typed (`api.ts:3698-3712`). Routes: list cards, answer, send a draft (`api.ts:2382-2411`).
+Required by the bots plan but not fully present in the UI:
+- Drafts: outbound message held for approval; Send, Edit, Discard; sending requires explicit approval of the exact text; drafts are generic over every MCP connector the bot has.
+- Offers: proposed routine or watch; Set up, Not now, Change schedule.
+- Questions: onboarding and clarifying questions with options, custom text, Skip.
+- Connect cards: offered when a first task needs a connector that is not connected.
+- Result cards pointing to a Page; team cards for bot-to-bot messages, collapsed by default.
+- Pages produced by bots: private, local only; not pasted into chat.
+- Phone and laptop exchange text through Supabase (`tm_bot_messages`), with local Wi-Fi as a fast path.
+- Voice: states idle, listening, processing, speaking; push-to-talk; voice send is a user setting (default tap-to-send; voice may create and edit drafts, not send them); optional local wake word.
+
+### 2.12 Routines (`pages/Routines.tsx`, `ComputerRoutinesPanel.tsx`)
+
+Exists: tabs Computer routines, Project schedules, Workflows & Webhooks, Saved macros, Computer settings. Kinds in the form: once (future task), cron (routine), webhook, watch (file path watcher). Quick times, title, run after/time, prompt, macro name, desktop notify checkbox, "Schedule task". List with All, Scheduled, History, refresh. Schedules also in Settings > Operations (`SchedulesSection`, `OpsPanels.tsx:123`).
+Watch engine exists in the daemon (`crates/tm-daemon/src/watch_engine.rs`) and watch runs can be listed per bot (`api.ts:2420-2423`, `/api/bots/{id}/watches/runs`).
+Required by the bots plan (4.12) and not present in the UI: per-watch sources (connector first, URL or RSS polling otherwise), include and exclude terms, age window, per-run budgets, quiet versus relayed runs, seen-store and dedup state, run history with "nothing new" runs, dry-run of the pre-filter, drafts as output.
+
+### 2.13 Needs-me items (no single surface today)
+
+Sources: run approvals (`ApprovalDock`, `ToolApprovals`, `/api/approvals`), run interactions and secret requests (`RunInteractionPopup`, `/api/interactions`), computer handoffs (`ComputerInterventionPopup`, `HumanHandoff`), bot cards (drafts, offers, questions, connect, team), sidebar "Needs you", Home "Needs you" rail. The bots plan describes these as items a human must decide.
+
+### 2.14 Knowledge (`pages/Knowledge.tsx`, Dictionary, Errorography, Skills)
+
+Hub tabs: Codebase Atlas (stat cards, language composition, module clusters, architectural import hubs, git churn hotspots, rebuild), Policy-as-Code (deny/protect globs, allowed and denied fetch hosts, cost caps, secret redaction literals, cross-family review toggle, rendered TOML preview, commit and save), Rules & Pack (context pack with token estimate and copy), Dictionary, Errorography, Skills. Dictionary: searchable term list. Mistakes: recorded mistakes. Skills: store with search, scope filters (All, Universal, Machine, Project), check for updates, plugins.
+
+### 2.15 Providers, Connect, MCP
+
+- Providers (`pages/Providers.tsx`): provider cards (Claude Code, Grok Build, Antigravity, Codex, OpenCode, OpenRouter) with sign-in, checks, model and command counts; runtimes (Node, Git and others); multi-instance and local provider profiles (Anthropic, OpenAI, Google Gemini, Ollama, LM Studio, vLLM, DeepSeek, Groq, xAI, Azure, AWS Bedrock and others) with probe.
+- Connect (`pages/Connect.tsx`): reach strip (this computer, LAN, Tailscale), direct remote login (username, password, optional public URL), pair a device (one-time link and QR), cloud relay (Supabase: project URL, publishable key, secret key, laptop name), devices (name, kind, scopes, rename, revoke), outside agents (MCP token and setup), other machines (add by pairing link), integrations (GitHub, chat and automation bridges).
+- MCP servers (`settings/OpsPanels.tsx:249-887`, Settings > Tools): user MCP servers, transports stdio, http, sse; curated presets (`api.mcpPresets`, `/api/mcp/presets`) with categories and secret env keys; per-tool read versus outbound toggle (unknown is drafted by default); MCP app view.
+- Required by the bots plan (4.13): built-in connector catalog (X, Gmail; Docs, Drive, Notion, GitHub; Supabase, Neon, Vercel, Render; finance; Calendar, Slack, Linear as proposals); custom MCP by Streamable HTTP or stdio with secrets in the vault; tools from unknown servers treated as outbound until marked read-only; per-bot connector lists (`custom_mcps`, `"*"` for all); health states connected, needs sign-in, unreachable; phone sees only status (name, account, state, which bots have it enabled), never secrets; connecting happens on the laptop.
+
+### 2.16 Settings (`pages/Settings.tsx`, `settings/*`)
+
+Categories and sections (`Settings.tsx:59-165`):
+- Agents: Providers for each role, Tool approvals, Agent time limit, Settling runs, Labs, Mid-tier checker, Code Mode, Worker sandbox, Web access, True RSI, Telemetry; plus an Updates block and "Local computer use" observed at the top.
+- Computer: Computer & Routines (`ComputerSettingsPanel`: dedicated models, desktop safety, presentations, routines, optional wake word).
+- Memory: Personal User Memory (`UserMemoryPanel`, categories, pinned).
+- Connection: Account, Daemon address, Project path, Commons.
+- Tools: Editor, Search endpoint, Source control, User MCP servers, Logs, Settings file.
+- Operations: Model scorecard, Scheduled runs, Remote mesh, Spend, GC & egress (`OpsPanels`).
+- Appearance: Chat, Motion, Density, Theme, Text size, Diff layout, Personal Assistant & Bots (`ThemeEditorPanel`).
+- Alerts: Notifications, Daemon webhooks, Sound.
+- Keybindings.
+Settings search ("Find a setting…"), `#section` anchors, `?tab=` selection.
+
+### 2.17 Orb (`pages/Orb.tsx`)
+
+Floating companion window: logo, title, "Ask anything…" input, mood states idle, listening, thinking, speaking, waiting on you (`BotMood`), voice phase.
+
+### 2.18 Mobile app (`mobile/`)
+
+Source-only. Tabs: Bots, Runs (approval count in the label), Issues, Files, Machines (`mobile/App.tsx:37`). Screens: Pair, Machines, Runs, RunDetail, Files, Issues, Bots, Preview, PageReader. Features: 3-tier connection (LAN/Tailscale, Supabase Realtime, durable command queue), laptop and Oracle VM switcher with lid-close failover, lock-screen notifications with Approve/Deny and Retry/Stop, push-to-talk voice steering grounded in repository symbols, layer-ordered diff cards (`DiffCardView`), live preview with touch design mode. Voice phases in `BotsScreen`: idle, listening, processing, speaking. Missing for the plans: bot cards, Inbox, wake word, shared tokens (F19).
+
+### 2.19 Public site (`site/build.mjs`, `site/src/site.css`)
+
+Generated landing page (hero, studio, computer, replay, providers, measured numbers, install) and releases page. Releases are read at build time. Benchmark numbers come only from measured results.
+
+### 2.20 Voice
+
+Web: `voice.ts`, `voiceRouting.ts`, `DictateButton`, `ReadAloudButton`, bot composer mic and speaker, Orb, optional wake word setting. Mobile: `mobile/src/voice/*` (localSpeech, steering, symbolGrounding, voiceRouting), local voice module for Android. Plan: `docs/voice-assistant-plan.md` (free local voice; text-only between phone and laptop).
+
+---
+
+## 3. Coherence issues
+
+### 3.1 Core objects and their relationships, as they exist
+
+```
+Project ── a folder or repository the daemon works in
+   ├── Run ───────── one piece of coding work: plan → plan units → agents → changes → merge
+   │     ├── Plan has units (called "pages" in the plan; "units" in the Mission view)
+   │     ├── Agents work on units (roles: Master, Worker, Reviewer, Verifier; also "Mid")
+   │     └── Changes are reviewed (Review) and shipped (merge, PR, deploy)
+   └── Knowledge ── Atlas, Rules, Dictionary, Mistakes, Skills
+
+Bot ───────── an assistant with instructions, memory and connectors; the default bot is "Taskmaster"
+   ├── Chat (turn chain of ComputerSession)      Computer access is a bot capability
+   ├── Pages   documents a bot produced
+   ├── Tasks   work items a bot is doing
+   └── Memory  one global store shared by all bots
+
+Routine ───── something that starts work on a schedule or trigger
+   kinds today: Future task (once), Routine (cron), Webhook, Watch (file path)
+
+Connector ─── access to an outside service (MCP servers; presets)
+Model ─────── an engine agents run on (called Provider and harness)
+Device ────── a phone or another machine paired to this daemon
+Needs-me item ─ approval, draft, offer, question, help request, secret request
+```
+
+Relationships observed: a Run belongs to a Project; a Bot owns chats, pages, tasks and has connectors (`custom_mcps`) and a harness and model; a Routine belongs to Computer, a project or a bot; a needs-me item points at the run or bot that raised it; connectors and models are shared across bots and runs.
+
+Conflicts:
+- Runs and bots are separate trees in the sidebar, with separate thread concepts (run thread versus bot chat) and different words for the same idea ("run", "job", "session", "turn", "thread").
+- Computer is both a page (`/computer`), a bot capability, a drawer tab, a permission and a setting.
+- Routines are split across the Routines page, Settings > Operations and Settings > Computer.
+- Knowledge has four sidebar entries and a hub that embeds three of them.
+
+### 3.2 Duplicated or overlapping features
+
+| Job | Where it exists today |
+|---|---|
+| Choose a model | Home "Select model" picker; Home "Models & options"; Run "Switch"; Settings "Providers for each role"; Providers page; palette "Switch a role's provider…" (6 places) |
+| See usage and limits | Title bar "Usage" and sidebar footer "Provider usage" (same component twice) |
+| Review a diff | Run > Review lens; run panel > Diff tab; Reviews page; Files page changes |
+| Schedules | Routines page (5 tabs); Settings > Operations "Scheduled runs"; Settings > Computer "Computer & Routines"; Routines > "Computer settings" tab; bot drawer "Routines" tab |
+| MCP / connectors | Settings > Tools "User MCP servers" (about 640 lines); Connect "Outside agents (MCP)"; Connect integrations card; bot editor `custom_mcps`; Supabase in Connect and in Settings |
+| Skills | Skills page; Knowledge > Skills tab; composer `$` picker; palette group |
+| Dictionary / Mistakes | Standalone pages and Knowledge tabs |
+| Start a run | Home composer; New run page; sidebar "+"; palette "New run"; Home "New run in X" link |
+| Open a bot | Sidebar bots list; Bots directory; palette; `/computer` |
+| Needs-me signals | Sidebar pill; Home rail; global popups; chat card stack |
+| Bot creation | Prompt bar; "Form setup" modal; Settings "Personal Assistant & Bots" |
+| Voice input | Home composer dictate; bot composer mic and speaker; Orb; mobile push-to-talk; wake word |
+| Navigation state | Workspace tab bar; sidebar run list; palette recents |
+| List of runs | Sidebar list; Home strip; Home board; "Show all" popup |
+
+### 3.3 Inconsistent names
+
+| Words in use | Where | Conflict |
+|---|---|---|
+| Gallery (breadcrumb), Home (nav), "Start a new project" (heading) | `App.tsx:380`, nav | Three names for one page |
+| Studio (sidebar group), Studio / Focused (mode), "Run Studio" (lens bar comment) | `App.tsx`, `RunView.tsx` | One word, three meanings |
+| Errorography (nav and tab) and "Mistakes" (page title) | `pages/Errorography.tsx:14` | Same page, two names |
+| Knowledge Hub / Knowledge / Atlas / Dictionary / Rules & Pack | `Knowledge.tsx` | Hub and sidebar label differ |
+| Pages (plan pages), Pages (bot documents), Pages (web pages) | `RunView`, `AssistantWorkspace`, recipes | "Page" has three meanings; the Mission view says "units" |
+| Worker (plan worker), Swarm worker, Agent, Subagent, Master, Mid | run pages, Settings | Several words for agents; Settings says "roles" |
+| Provider, harness, runtime, CLI, model, profile | Providers page, composer | The composer shows "Claude Code" next to "Sonnet 5.5" |
+| Computer (page, capability, drawer tab, permission, "Local computer use") | `/computer`, Settings > Computer | One word, many meanings |
+| Taskmaster (bot name), "Chad PA" (code and ids, 28 mentions) | `AssistantWorkspace`, ids | Internal name differs from the product name |
+| Watch (file path watcher) versus Watch (feed scanner in the bots plan) | `ComputerRoutinesPanel.tsx:71`; bots plan 4.12 | Same word, different behavior |
+| Routine, Schedule, Scheduled run, Workflow, Webhook, Macro, Future task | Routines tabs, Settings > Operations | Several words for scheduled things |
+| Connect, Connectors, MCP, Integrations, Outside agents, Bridges | `Connect.tsx`, `OpsPanels.tsx` | Three MCP directions under similar names |
+| Run, Job, Session, Turn, Thread | run pages, bot chat | `BotJobCard`, "Job failed" and "session" |
+| Needs you / Needs approval / Waiting / Handoff / Intervention / Draft ready | pills, popups | Several words for "waiting on a human" |
+| Launch server (title bar) | `TitleBar` | Sounds like the daemon |
+| Approvals off (title bar and Home) / Permissions / Tool approvals / permission mode | various | Several words for one setting |
+
+---
+
+## 4. Standing constraints
+
+- Dark mode is monochrome, with no hue accents (no pink, no yellow or ember).
+- Icons are bare glyphs with no tile backgrounds.
+- Status text such as Planning, Working and Waiting is plain text, never inside rounded pills.
+- Home composer is bold: a big heading and a large input with a model selector and send.
+- In dark mode, galleries and recent cards are smaller, with no accent border or tint.
+- Do not copy wording from other products' interfaces (for example T3 Code or the reference assistant).
+
+---
+
+## 5. Shot index
+
+All files are in `docs/ui-shots/`. Naming: `d-` desktop 1440x900, `m-` mobile web 390x844; `dark` or `light`; then the page or state. `contact-sheet.png` is a grid of twelve key dark desktop shots (home, new run, run, review lens, bots, bot chat, routines, knowledge, providers, settings, connect, palette).
+
+- **Desktop dark, every route** (`d-dark-<route>`): home, new-run, run-bookshop, bots, bot-chat, computer, routines, files, knowledge, dictionary, errorography, reviews, providers, skills, settings, connect, phone, orb, notfound.
+- **Mobile dark, every route** (`m-dark-<route>`): the same list, plus `m-dark-signin`, `m-dark-drawer`, `m-dark-palette`, `m-dark-run-swarm`, `m-dark-run-review`, `m-dark-bot-chat-2`.
+- **Light, desktop**: `d-light-home`, `d-light-run-bookshop`, `d-light-bots`, `d-light-settings`, `d-light-connect`, `d-light-routines`, `d-light-palette`, `d-light-knowledge`.
+- **Open states**: `d-dark-palette`, `-palette-query`, `-palette-commands`, `-shortcuts`, `-home-options`, `-home-model-picker`, `-home-board`, `-home-showall`, `-home-clone`, `-home-focused`, `-run-lens-mission`, `-run-lens-swarm`, `-run-lens-review`, `-run-lens-telemetry`, `-run-panel-diff`, `-run-panel-preview`, `-run-panel-terminal`, `-run-inspect`, `-split`, `-bot-inspector-screen`, `-bot-inspector-canvas`, `-bot-inspector-memory`, `-bot-inspector-routines`, `-bot-editor`, `-routines-project-schedules`, `-routines-workflows-webhooks`, `-routines-saved-macros`, `-routines-computer-settings`, `-knowledge-policy-as-code`, `-knowledge-rules-pack`, `-knowledge-dictionary`, `-knowledge-errorography`, `-knowledge-skills`, `-settings-agents`, `-settings-computer`, `-settings-memory`, `-settings-connection`, `-settings-tools`, `-settings-operations`, `-settings-appearance`, `-settings-alerts`, `-settings-help`, `-settings-tools-full`, `-settings-agents-full`, `-connect-full`, `-titlebar-launch`, `-titlebar-notifications`, `-tab-pileup`, `-providers-loaded`, `-files-open`, `-sidebar-click`.
+- **Empty states** (fresh daemon): `d-dark-empty-home`, `-empty-reviews`, `-empty-routines`, `-empty-files`, `-empty-skills`, `-empty-dictionary`, `-empty-errorography`.
+- **Error states** (API blocked): `d-dark-error-bots`, `-error-reviews`, `-error-providers`, `-error-skills`, `-error-dictionary`.
+- **Sign-in**: `d-dark-signin`, `m-dark-signin`.

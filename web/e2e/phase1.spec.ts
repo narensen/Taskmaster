@@ -1,6 +1,6 @@
 import { test, expect, finishedRun } from "./fixtures";
 
-test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale works, and Knowledge keeps URL", async ({ open, page }) => {
+test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale works, and Knowledge keeps URL", async ({ open, openFixture, page }) => {
   const loadedScripts: string[] = [];
   const onRes = (res: import("@playwright/test").Response) => {
     if (res.url().includes("/assets/")) loadedScripts.push(res.url());
@@ -62,7 +62,7 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   await expect(page.locator("aside.side nav a", { hasText: "Bots" })).toBeVisible();
 
   // Home composer parity: issue import bar, options drawer (budget cap, auto-approve, quick-start).
-  await open("/");
+  await openFixture("/");
   await page.getByTestId("gallery-issue-btn").click();
   await expect(page.getByTestId("gallery-issue-bar")).toBeVisible();
   await page.getByTestId("gallery-issue-btn").click();
@@ -82,7 +82,13 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
 test("Phase 1: RunView lens shortcuts 1..5 match visual order and ReviewLens toggles Unified/Split diff", async ({ openFixture, page, daemon }) => {
   test.setTimeout(60_000);
   const fixture = daemon.fixture!;
-  await finishedRun(fixture, "phase1-diff-run", "Plan this small product quickly. A tiny shop.");
+  // Other specs may already have merged the scripted shop. A distinct page
+  // ensures the diff contains real source even when all tests run together.
+  await finishedRun(fixture, "phase1-diff-run", {
+    contracts: [],
+    pages: [{ id: "catalog", route: "/catalog", owned_glob: "app/catalog/**", cites: [], brief: "Display a catalog." }],
+    estimate: { tokens: 0, usd: 0 },
+  });
 
   await openFixture("/runs/phase1-diff-run");
   await expect(page.getByTestId("lens-bar")).toBeVisible();
@@ -95,6 +101,9 @@ test("Phase 1: RunView lens shortcuts 1..5 match visual order and ReviewLens tog
   await page.keyboard.press("4");
   await expect(page.getByTestId("review-lens")).toBeVisible();
 
+  await expect(page.getByTestId("review-lens")).toContainText("page.tsx");
+  await expect(page.getByTestId("review-lens")).not.toContainText(".flow/");
+  await expect(page.getByTestId("review-lens")).not.toContainText(".taskmaster/");
   // Toggle Unified -> Split -> Unified in ReviewLens.
   const toggle = page.getByTestId("diff-style-toggle");
   await expect(toggle).toBeVisible();

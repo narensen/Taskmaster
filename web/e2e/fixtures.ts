@@ -1,5 +1,6 @@
 import { test as base, expect, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
+import type { Plan } from "../src/api";
 import { STATE } from "./setup";
 
 /** Nothing is chosen for a person, so a test chooses a provider for every role. */
@@ -14,9 +15,10 @@ export interface Daemon {
 }
 
 /** Start a run on the scripted daemon and wait until it has finished. */
-export async function finishedRun(fixture: { url: string; token: string }, id: string, prompt: string): Promise<void> {
+export async function finishedRun(fixture: { url: string; token: string }, id: string, input: string | Plan): Promise<void> {
   const headers = { "content-type": "application/json", authorization: `Bearer ${fixture.token}` };
-  const made = await fetch(`${fixture.url}/api/runs`, { method: "POST", headers, body: JSON.stringify({ id, prompt, yes: true, roles: CHOSEN }) });
+  const request = typeof input === "string" ? { prompt: input } : { plan: input };
+  const made = await fetch(`${fixture.url}/api/runs`, { method: "POST", headers, body: JSON.stringify({ id, ...request, yes: true, roles: CHOSEN }) });
   if (made.status !== 202 && made.status !== 409) throw new Error(`run not started: ${made.status} ${await made.text()}`);
   for (let i = 0; i < 600; i++) {
     const run = (await (await fetch(`${fixture.url}/api/runs/${id}`, { headers })).json()) as { phase: string; active: boolean };

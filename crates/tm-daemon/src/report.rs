@@ -396,6 +396,23 @@ pub struct RunSummaryReport {
     pub generated_at: String,
 }
 
+/// The planner can stream prose and an untagged plan in the same reply.
+/// Old saved snippets can end partway through the plan, before its closing brace.
+fn before_plan(text: &str) -> &str {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some(body) = line.trim_start().strip_prefix('{')
+            && let Some((key, value)) = body.split_once(':')
+            && matches!(key.trim(), "\"contracts\"" | "\"pages\"" | "\"units\"")
+            && value.trim_start().starts_with('[')
+        {
+            return text[..offset].trim_end().trim_end_matches("```json").trim_end_matches("```").trim_end();
+        }
+        offset += line.len();
+    }
+    text
+}
+
 fn clean_agent_closing_text(raw: &str) -> String {
     let mut kept = Vec::new();
     let mut in_plan = false;
@@ -419,7 +436,7 @@ fn clean_agent_closing_text(raw: &str) -> String {
         }
         kept.push(line);
     }
-    kept.join("\n").trim().to_string()
+    before_plan(kept.join("\n").trim()).to_string()
 }
 
 fn extract_agent_takeaway_and_notes(transcript: &[Value], plan_summary: &str, files: &[String]) -> (String, Vec<PendingItem>) {
@@ -682,6 +699,7 @@ pub fn enrich_live_pending(
 ) -> RunSummaryReport {
     // Older completed runs may have persisted a report before machine files were excluded.
     base.files.retain(|file| !tm_core::is_internal_path(file));
+    base.takeaway.truncate(before_plan(&base.takeaway).len());
     let mut live_pending = Vec::new();
 
     for (pid, pstate) in &run.pages {
@@ -871,6 +889,19 @@ mod summary_tests {
     use std::sync::Arc;
     use serde_json::json;
     use tm_core::ChangeEntry;
+
+    #[test]
+    fn summaries_leave_the_planner_payload_in_the_transcript() {
+        let entries = [
+            json!({"kind":"text", "agent":{"id":"master"}, "text":"Planned a shop.\n\n{\"contra"}),
+            json!({"kind":"text", "agent":{"id":"master"}, "text":"cts\":[],\"pages\":[]}"}),
+        ];
+        let (summary, _) = extract_agent_takeaway_and_notes(&entries, "", &[]);
+        assert_eq!(summary, "Planned a shop.");
+        assert_eq!(before_plan("First line.\n```json\n{ \"units\": [ …"), "First line.");
+        let example = "Output example\n{\"count\": 3}";
+        assert_eq!(before_plan(example), example);
+    }
 
     #[test]
     fn report_requires_a_runtime_verdict_and_preserves_timeouts() {

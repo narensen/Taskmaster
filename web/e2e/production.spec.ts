@@ -50,6 +50,7 @@ test("a full scripted run finishes", async ({ openFixture, page, daemon }) => {
   await openFixture("/runs/fullrun");
   const result = page.getByRole("region", { name: "Run result" });
   await expect(result).toContainText("3 of 3 units passed");
+  await expect(result).not.toContainText('"contracts":');
   await expect(result).toContainText(/Done|Merged into/);
 });
 

@@ -630,7 +630,7 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
   // Composer autocomplete popups (`/` slash & `$` skills) + Voice buttons present
   await expect(page.getByTestId("comp-voice-mic-btn")).toBeVisible();
   await expect(page.getByTestId("comp-voice-mode-btn")).toBeVisible();
-  const composer = page.getByLabel("Computer message");
+  const composer = page.getByLabel("Bot message");
   await composer.fill("/ca");
   await expect(page.getByTestId("comp-ac-menu")).toContainText("/canvas");
   await composer.fill("$dec");
@@ -949,7 +949,7 @@ test("stress-tests live SSE streaming, asking mid-run, slide revision, secret ma
   await expect(page.getByTestId("bot-job-stop")).toBeVisible();
 
   // Asking mid-run is answered in the chat without interrupting the worker.
-  const composer = page.getByLabel("Computer message");
+  const composer = page.getByLabel("Bot message");
   await composer.fill("progress?");
   await page.getByTestId("comp-ask-btn").click();
   await expect.poll(() => askedQuestion).toBe("progress?");

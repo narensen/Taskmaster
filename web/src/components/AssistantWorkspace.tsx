@@ -284,13 +284,11 @@ function buildReasoningHints(turn: ComputerSession): string[] {
 }
 
 export function AssistantWorkspace({
-  mode,
   initialBotId,
   initialPageId,
   onBackToBots,
 }: {
-  mode: "bots" | "computer";
-  initialBotId?: string;
+  initialBotId: string;
   initialPageId?: string;
   onBackToBots?: () => void;
 }) {
@@ -325,7 +323,7 @@ export function AssistantWorkspace({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<
     "screen" | "canvas" | "pages" | "tasks" | "memory" | "routines" | "settings" | "logs"
-  >(mode === "bots" ? "canvas" : "screen");
+  >("canvas");
   const [botCards, setBotCards] = useState<BotCard[]>([]);
   const [botPages, setBotPages] = useState<BotPage[]>([]);
   const [botTasks, setBotTasks] = useState<BotTask[]>([]);
@@ -345,12 +343,7 @@ export function AssistantWorkspace({
   const [botColorPresets, setBotColorPresets] = useState<ColorThemePreset[]>([]);
   const [botCaps, setBotCaps] = useState<BotCapabilityMeta[]>([]);
   const [skillsList, setSkillsList] = useState<Skill[]>([]);
-  const [selectedBotId, setSelectedBotId] = useState<string>(() => {
-    if (mode === "bots") {
-      return initialBotId || new URLSearchParams(window.location.search).get("bot")?.trim() || "taskmaster-pa";
-    }
-    return "taskmaster-pa";
-  });
+  const [selectedBotId, setSelectedBotId] = useState(initialBotId);
   const [botEditorOpen, setBotEditorOpen] = useState(false);
   const [editingBot, setEditingBot] = useState<Bot | null>(null);
   const [voiceModeOn, setVoiceModeOn] = useState(false);
@@ -368,21 +361,14 @@ export function AssistantWorkspace({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const turnsCacheRef = useRef<Map<string, ComputerSession[]>>(new Map());
   const initialLoaded = useRef(false);
+  const linkedTurn = useRef<HTMLDivElement>(null);
+  const [sessionId] = useState(() => new URLSearchParams(window.location.search).get("session"));
+  const [missingSession, setMissingSession] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // If someone visits /computer?bot=<custom-bot> from a legacy link, route cleanly to /bots?bot=...
   useEffect(() => {
-    if (mode !== "computer") return;
-    const sp = new URLSearchParams(window.location.search);
-    const botParam = sp.get("bot")?.trim();
-    if (botParam && botParam !== "taskmaster-pa" && !sp.get("session")) {
-      navigate(`/bots?${sp.toString()}`, true);
-    }
-  }, [mode]);
-
-  useEffect(() => {
-    if (mode === "bots" && initialBotId && initialBotId !== selectedBotId) {
+    if (initialBotId !== selectedBotId) {
       setSelectedBotId(initialBotId);
       const nextBot = bots.find((b) => b.id === initialBotId);
       if (nextBot) {
@@ -403,7 +389,7 @@ export function AssistantWorkspace({
       void openBotChat(initialBotId, sessions);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, initialBotId]);
+  }, [initialBotId]);
 
   useEffect(() => {
     const onChanged = () => loadBots();
@@ -577,13 +563,12 @@ export function AssistantWorkspace({
 
   // Respect each bot's actual capabilities; never force Computer Access on non-computer bots.
   const activeBotHasComputer =
-    mode === "computer" || !activeBot || activeBot.capabilities.includes("computer");
+    !activeBot || activeBot.capabilities.includes("computer");
   const activeBotHasBrowserOrMeet =
-    mode === "computer" ||
     !activeBot ||
     activeBot.capabilities.includes("browser") ||
     activeBot.capabilities.includes("meet");
-  const showDesktopChrome = mode === "computer" || (desktopOn && activeBotHasComputer);
+  const showDesktopChrome = (desktopOn && activeBotHasComputer);
 
   const loadBots = () => {
     void api.bots().then((res) => {
@@ -619,16 +604,19 @@ export function AssistantWorkspace({
     );
   };
 
-  const openThread = async (thread: ConversationThread) => {
+  const openThread = async (thread: ConversationThread, target?: string) => {
     if (thread.botId && thread.botId !== selectedBotId) {
       setSelectedBotId(thread.botId);
     }
     setError(null);
+    // One open × at most 20 detail reads, including a linked older turn.
     const ids = thread.turnIds.slice(-20);
+    if (target && !ids.includes(target)) ids[0] = target;
     const loaded = await Promise.all(
       ids.map((id) => api.getComputerSession(id).catch(() => null)),
     );
     const valid = loaded.filter((x): x is ComputerSession => x !== null);
+    if (target) setMissingSession(!valid.some(turn => turn.id === target));
     setTurns(valid);
     const lastScreen = [...valid].reverse().find((t) => t.latest_screen)?.latest_screen ?? null;
     setScreen(lastScreen);
@@ -654,23 +642,30 @@ export function AssistantWorkspace({
     const res = await api.computerSessions().catch(() => null);
     const list = res?.sessions ?? sessions;
     if (res) setSessions(list);
-    const grouped = groupThreads(list);
-    const found = grouped.find((t) => t.turnIds.includes(sessionId));
-    if (found) {
-      await openThread(found);
+    const found = groupThreads(list).find(t => t.turnIds.includes(sessionId));
+    const single = found ? null : await api.getComputerSession(sessionId).catch(() => null);
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("session") !== sessionId) return;
+    if (!found && !single) {
+      setMissingSession(true);
       return;
     }
-    const single = await api.getComputerSession(sessionId).catch(() => null);
-    if (single) {
-      const botId = single.bot_id || "taskmaster-pa";
+    const botId = found?.botId || single?.bot_id || "taskmaster-pa";
+    if (params.get("bot") !== botId) {
       setSelectedBotId(botId);
+      params.set("bot", botId);
+      navigate(`/bots?${params}${window.location.hash}`, true);
+    }
+    if (found) await openThread(found, sessionId);
+    if (single) {
+      setMissingSession(false);
       setTurns([single]);
     }
   };
 
   useEffect(() => {
     loadStatus();
-    loadSessions();
+    if (!sessionId) loadSessions();
     loadBots();
     void api.setup().then((res) => setProviderStatuses(res.providers), () => {});
     void api.computerSettings().then(setCompSettings, () => {});
@@ -1063,8 +1058,12 @@ export function AssistantWorkspace({
   const latestStepCount = activeSession?.steps?.length ?? 0;
   const latestActivityCount = activeSession?.agents?.[0]?.activity?.length ?? 0;
   useEffect(() => {
+    if (linkedTurn.current && sessionId !== activeSession?.id) {
+      linkedTurn.current.scrollIntoView({ block: "start" });
+      return;
+    }
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status]);
+  }, [visibleTurns.length, latestStepCount, latestActivityCount, activeSession?.status, activeSession?.id, sessionId]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -1079,7 +1078,7 @@ export function AssistantWorkspace({
     setScreen(null);
     setError(null);
     loadSessions();
-    toast(`Cleared ${mode === "computer" ? "Computer" : activeBot?.name || "bot"} chat`);
+    toast(`Cleared ${activeBot?.name || "bot"} chat`);
   };
 
   const toggle = async (next: boolean) => {
@@ -1635,7 +1634,7 @@ export function AssistantWorkspace({
       );
       setTurns((prev) => prev.map((t) => (t.id === next.id ? next : t)));
       if (replyOverride === undefined) setHandoffNote("");
-      toast(`Reply sent to ${mode === "bots" ? (activeBot?.name || "bot") : "Computer"}`);
+      toast(`Reply sent to ${activeBot?.name || "bot"}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1778,7 +1777,7 @@ export function AssistantWorkspace({
               ? "Ask how it's going. It keeps working. /steer to redirect"
               : `Message ${activeBot?.name || "Taskmaster"}… (/ commands, @bot, $skill)`
         }
-        aria-label={mode === "computer" ? "Computer message" : "Bot message"}
+        aria-label="Bot message"
         disabled={launching}
       />
       <div className="comp-composer-bar">
@@ -1924,8 +1923,8 @@ export function AssistantWorkspace({
 
   return (
     <div
-      className={`comp-bot-page mode-${mode} ${inSandbox ? "comp-bot-live" : ""} mood-${botHeroMood}`}
-      data-testid={mode === "bots" ? "bots-chat-page" : "computer-page"}
+      className={`comp-bot-page mode-bots ${inSandbox ? "comp-bot-live" : ""} mood-${botHeroMood}`}
+      data-testid="bots-chat-page"
       style={{ "--bot-glow": activeBotGlow } as React.CSSProperties}
     >
       <div className="comp-chat-main">
@@ -1979,7 +1978,7 @@ export function AssistantWorkspace({
                 onChange={(next) => void toggle(next)}
               />
               <span className="comp-enable-state small">
-                {mode === "bots" ? (desktopOn ? "Computer On" : "Computer Off") : (desktopOn ? "On" : "Off")}
+                {desktopOn ? "Computer On" : "Computer Off"}
               </span>
             </div>
 
@@ -2140,6 +2139,12 @@ export function AssistantWorkspace({
           </div>
         </header>
 
+        {missingSession && sessionId && (
+          <div role="alert" className="comp-inline-error small">
+            <span>Couldn’t open this conversation.</span>
+            <button type="button" onClick={() => void openSessionById(sessionId)}>Try again</button>
+          </div>
+        )}
         {error && (
           <div className="comp-inline-error small">
             <AlertCircle size={13} aria-hidden />
@@ -2238,7 +2243,7 @@ export function AssistantWorkspace({
                   const isLimit = Boolean(turn.limit);
 
                   return (
-                    <div key={turn.id} className="comp-turn">
+                    <div key={turn.id} ref={turn.id === sessionId ? linkedTurn : null} className="comp-turn">
                       <div className="comp-msg-user-row">
                         <div className="comp-msg-user">
                           {turn.attachments && turn.attachments.length > 0 && (
@@ -2767,28 +2772,24 @@ export function AssistantWorkspace({
                 >
                   Routines
                 </button>
-                {mode === "computer" && (
-                  <>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={drawerTab === "settings"}
-                      className={`comp-drawer-tab ${drawerTab === "settings" ? "is-on" : ""}`}
-                      onClick={() => setDrawerTab("settings")}
-                    >
-                      Settings
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={drawerTab === "logs"}
-                      className={`comp-drawer-tab ${drawerTab === "logs" ? "is-on" : ""}`}
-                      onClick={() => setDrawerTab("logs")}
-                    >
-                      Logs
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "settings"}
+                  className={`comp-drawer-tab ${drawerTab === "settings" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("settings")}
+                >
+                  Settings
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={drawerTab === "logs"}
+                  className={`comp-drawer-tab ${drawerTab === "logs" ? "is-on" : ""}`}
+                  onClick={() => setDrawerTab("logs")}
+                >
+                  Logs
+                </button>
               </div>
               {drawerTab === "screen" && isVirtual && (
                 <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
@@ -2929,7 +2930,7 @@ export function AssistantWorkspace({
                 harness={selectedProvider}
                 model={selectedModel}
                 activeSessionId={activeSession?.id ?? null}
-                onOpenSession={(sid) => void openSessionById(sid)}
+                onOpenSession={(sid) => navigate(`/bots?bot=${encodeURIComponent(currentBotId)}&session=${encodeURIComponent(sid)}`)}
                 onCountChange={setActiveRoutineCount}
               />
             ) : drawerTab === "settings" ? (
@@ -3292,16 +3293,11 @@ export function AssistantWorkspace({
         onClose={() => setBotEditorOpen(false)}
         onSaved={(saved) => {
           loadBots();
-          if (mode === "bots") {
-            setSelectedBotId(saved.id);
-            const q = new URLSearchParams(window.location.search);
-            q.set("bot", saved.id);
-            window.history.replaceState(null, "", `/bots?${q.toString()}`);
-          }
+          if (saved.id !== selectedBotId) navigate(`/bots?bot=${encodeURIComponent(saved.id)}`, true);
         }}
         onDeleted={(id) => {
           loadBots();
-          if (selectedBotId === id) setSelectedBotId("taskmaster-pa");
+          if (selectedBotId === id) navigate("/bots", true);
         }}
       />
     </div>

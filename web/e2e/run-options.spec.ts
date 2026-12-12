@@ -122,7 +122,7 @@ test("New Run and Gallery are centered, and Computer is one chat for the open bo
 
   // Computer has NO bot switcher in its header and no project gallery beside it.
   await page.goto(new URL("/computer", page.url()).href);
-  await expect(page.getByTestId("computer-page")).toBeVisible();
+  await expect(page.getByTestId("bots-chat-page")).toBeVisible();
   await expect(page.locator(".comp-rail")).toHaveCount(0);
   await expect(page.getByTestId("computer-chats-btn")).toHaveCount(0);
   await expect(page.getByTestId("computer-bot-switcher")).toHaveCount(0);

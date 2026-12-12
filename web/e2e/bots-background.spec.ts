@@ -130,7 +130,7 @@ test("a running bot job is one card: ask without interrupting, steer, stop", asy
   if (shotsDir) await page.screenshot({ path: join(shotsDir, "1-bot-chat-running-card.png") });
 
   // Ask mid-run: answered from milestones, no new turn, no steer, no stop.
-  const composer = page.getByLabel("Computer message");
+  const composer = page.getByLabel("Bot message");
   await composer.fill("progress?");
   await composer.press("Enter");
   await expect(page.getByTestId("bot-job-asides")).toContainText("Latest checkpoint: Downloading 5 PDFs.");

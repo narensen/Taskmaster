@@ -181,3 +181,22 @@ test("narrow screens fit long names and support explicit grants, scrolling and E
   await dialog.getByTestId("bot-save-btn").click();
   expect((await saved).postDataJSON()).toEqual({ capabilities: [], custom_mcps: ["calendar"] });
 });
+
+test("old Computer links open the owning bot and keep an older linked request reachable", async ({ page, open }) => {
+  await page.route("**/api/bots", route => route.fulfill({ json: roster }));
+  const sessions = Array.from({ length: 25 }, (_, index) => ({
+    id: `request-${index}`, bot_id: scout.id, task: `Look up edition ${index}.`,
+    status: "done", created_at: index, steps: [], agents: [], answer: "Finished.",
+  }));
+  await page.route("**/api/computer/sessions", route => route.fulfill({ json: { sessions } }));
+  await page.route("**/api/computer/sessions/*", route =>
+    route.fulfill({ json: sessions.find(s => route.request().url().endsWith("/" + s.id)) }));
+  await open("/computer?session=request-1&prompt=Compare+titles");
+  await expect(page).toHaveURL(/\/bots\?.*bot=scout/);
+  await expect(page.getByTestId("active-bot-name")).toHaveText("Scout");
+  await expect(page.getByLabel("Bot message")).toHaveValue("Compare titles");
+  await expect(page.locator(".comp-turn")).toHaveCount(20);
+  await expect(page.locator(".comp-turn").first()).toContainText("Look up edition 1.");
+  await expect(page.locator(".comp-turn").first()).toBeInViewport();
+  await expect(page.locator(".comp-turn").last()).toContainText("Look up edition 24.");
+});

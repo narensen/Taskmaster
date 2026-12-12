@@ -24,7 +24,8 @@ test("gallery and computer omit project crumbs and git chip, while new run keeps
   await expect(page.locator(".runlist")).toBeVisible();
 
   await open("/computer");
-  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Computer");
+  await expect(page).toHaveURL(/\/bots\?bot=taskmaster-pa$/);
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Bots");
   await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
   await expect(page.getByTestId("git-chip")).toHaveCount(0);
   await expect(page.locator(".runlist")).toBeHidden();

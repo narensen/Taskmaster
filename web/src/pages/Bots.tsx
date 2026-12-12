@@ -21,7 +21,7 @@ export function Bots() {
     return (
       <div className="bots-chat-shell" data-testid="bots-page">
         <AssistantWorkspace
-          mode="bots"
+          key={params.get("session")}
           initialBotId={bot}
           initialPageId={params.get("page") || undefined}
           onBackToBots={() => navigate("/bots")}

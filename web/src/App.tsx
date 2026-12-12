@@ -81,7 +81,7 @@ type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: strin
 
 const DESTINATIONS: NavItem[] = [
   { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" || p === "/runs/new" },
-  { to: "/bots", label: "Bots", icon: Bot, active: (p) => p === "/bots" || p.startsWith("/bots/") || p === "/computer" },
+  { to: "/bots", label: "Bots", icon: Bot, active: (p) => p === "/bots" || p.startsWith("/bots/") },
   { to: "/routines", label: "Routines", icon: Clock },
   { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/files", label: "Files", icon: FolderTree },
@@ -149,7 +149,6 @@ const loaders = {
   dictionary: () => import("./pages/Dictionary"),
   errorography: () => import("./pages/Errorography"),
   knowledge: () => import("./pages/Knowledge"),
-  computer: () => import("./pages/Computer"),
   bots: () => import("./pages/Bots"),
   routines: () => import("./pages/Routines"),
   reviews: () => import("./pages/Reviews"),
@@ -165,7 +164,6 @@ const loaders = {
 const Dictionary = lazy(() => loaders.dictionary().then((m) => ({ default: m.Dictionary })));
 const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m.Errorography })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
-const ComputerPage = lazy(() => loaders.computer().then((m) => ({ default: m.Computer })));
 const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
 const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Routines })));
 const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
@@ -274,7 +272,6 @@ function Screen({ path }: { path: string }) {
   if (path === "/phone") return <PhonePairPage />;
   if (path === "/runs/new") return <Gallery currentProject />;
   if (path === "/bots") return <BotsPage />;
-  if (path === "/computer") return <ComputerPage />;
   if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
   if (path === "/knowledge") return <Knowledge />;
@@ -308,7 +305,6 @@ function projectName(project: string | undefined): string {
 const PAGE_NAMES: Record<string, string> = {
   "/runs/new": "New run",
   "/bots": "Bots",
-  "/computer": "Computer",
   "/routines": "Routines",
   "/files": "Files",
   "/knowledge": "Knowledge",
@@ -326,7 +322,6 @@ const PAGE_NAMES: Record<string, string> = {
 function crumbsFor(path: string, project: string): Crumb[] {
   const home: Crumb = { label: project, to: "/" };
   if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Home" }];
-  if (path === "/computer") return [{ label: "Computer" }];
   if (path === "/bots") return [{ label: "Bots" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
   if (path.startsWith("/bots/subagents/")) {
@@ -849,7 +844,6 @@ function SideBots({
   const listRef = useRef<HTMLDivElement>(null);
   const seenIdsRef = useRef<Set<string>>(new Set(cachedSideBots.map((b) => b.id)));
   const activeBotId = useMemo(() => {
-    if (path === "/computer") return "taskmaster-pa";
     if (path !== "/bots") return null;
     return new URLSearchParams(search).get("bot")?.trim() || null;
   }, [path, search]);
@@ -1465,8 +1459,8 @@ export function App() {
 
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
-  const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer" && path !== "/bots";
-  const botSurface = path === "/computer" || path === "/bots" || path.startsWith("/bots/subagents/");
+  const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/bots";
+  const botSurface = path === "/bots" || path.startsWith("/bots/subagents/");
   const showBots = p.showBots !== false;
   const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];
   if (shareId) {
@@ -1570,7 +1564,7 @@ export function App() {
               {showBots ? (
                 <Link
                   to="/bots"
-                  className={`mbar-item ${path.startsWith("/bots") || path.startsWith("/computer") ? "on" : ""}`}
+                  className={`mbar-item ${path.startsWith("/bots") ? "on" : ""}`}
                   onClick={closeDrawer}
                 >
                   <Bot size={16} strokeWidth={1.7} />
@@ -1617,7 +1611,6 @@ export function App() {
             <ContextMenu />
             <ConfirmDialog />
             {waitingComputer?.handoff &&
-              path !== "/computer" &&
               !(path === "/bots" && new URLSearchParams(search).get("bot") === (waitingComputer.bot_id || "taskmaster-pa")) &&
               dismissedHandoffId !== waitingComputer.handoff.id && (
               <ComputerInterventionPopup

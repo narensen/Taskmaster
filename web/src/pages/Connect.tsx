@@ -1236,8 +1236,8 @@ function IntegrationsCard() {
             <strong>Chrome &amp; Computer Sessions</strong>
             <p className="muted small">Reuse authenticated browser profiles or enable isolated Virtual Desktop mode in Settings.</p>
           </div>
-          <a className="button small ghost" href="/computer">
-            Open Computer
+          <a className="button small ghost" href="/bots?bot=taskmaster-pa">
+            Open Taskmaster chat
           </a>
         </div>
       </div>

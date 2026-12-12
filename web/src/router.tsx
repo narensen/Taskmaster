@@ -53,14 +53,25 @@ export function navigate(to: string, replace = false, morph = false) {
   window.scrollTo(0, 0);
 }
 
+// Old desktop shortcuts and notifications can still point to /computer.
+// Replace that history entry so Back returns to the page before the shortcut.
+function readLocation() {
+  const url = new URL(window.location.href);
+  if (url.pathname === "/computer") {
+    url.pathname = "/bots";
+    url.searchParams.set("bot", url.searchParams.get("bot")?.trim() || "taskmaster-pa");
+    window.history.replaceState(window.history.state, "", url);
+  }
+  return { pathname: url.pathname, search: url.search };
+}
+
 export function Router({ children }: { children: ReactNode }) {
-  const [loc, setLoc] = useState(() => ({ pathname: window.location.pathname, search: window.location.search }));
+  const [loc, setLoc] = useState(readLocation);
   useEffect(() => {
     let ours = false;
     let shown = window.location.pathname;
     const update = () => {
-      const next = window.location.pathname;
-      const nextSearch = window.location.search;
+      const { pathname: next, search: nextSearch } = readLocation();
       // Back and forward come from the browser: between the gallery and a run they morph.
       const morph = (isHome(shown) && isRun(next)) || (isRun(shown) && isHome(next));
       shown = next;

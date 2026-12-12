@@ -85,9 +85,7 @@ pub struct ProjectIcon {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectExtras {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ProjectAction>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracked_folders: Vec<TrackedFolder>,
     #[serde(default)]
     pub branch_naming: BranchNamingConfig,
@@ -803,6 +801,14 @@ pub fn generate_from_project(project: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_project_extras_have_iterable_lists() {
+        let extras: ProjectExtras = serde_json::from_str("{}").unwrap();
+        let payload = serde_json::to_value(extras).unwrap();
+        assert_eq!(payload["actions"], serde_json::json!([]));
+        assert_eq!(payload["tracked_folders"], serde_json::json!([]));
+    }
 
     #[test]
     fn parses_flow_and_block_yaml_and_hashes_commands() {

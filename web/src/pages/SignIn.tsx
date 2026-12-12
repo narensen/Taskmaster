@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, deviceLabel, server, setServer, setToken, signInUrl, type Health, type OwnerAuthStatus } from "../api";
 import { Field, Problem, Spinner, useAction } from "../ui";
+import { Laptop } from "lucide-react";
 import { navigate } from "../router";
 
 /** The one-time code a pairing link carries after `#code=`, if this page was opened from one. */
@@ -26,14 +27,17 @@ export function SignIn() {
   const probe = async () => {
     setUnreachable(null);
     setHealth(null);
+    setAuthStatus(null);
+    action.clear();
     try {
       const [h, st] = await Promise.all([api.health(), api.authStatus().catch(() => null)]);
       setHealth(h);
       setAuthStatus(st);
       if (st?.username_hint) setUsername((prev) => prev || st.username_hint || "");
-      if (st?.password_login_enabled && !linkedCode()) {
-        setMode("password");
-      }
+      const canPair = h.auth.methods.includes("pairing");
+      const login = st?.password_login_enabled || h.auth.methods.includes("password");
+      setMode(login && !linkedCode() ? "password" : canPair ? "pair" : "setup");
+      setEditing(false);
     } catch (err) {
       setUnreachable(err);
       setEditing(true);
@@ -46,7 +50,9 @@ export function SignIn() {
     // of the address so it is not left in history or shared by accident.
     const linked = linkedCode();
     if (!linked) return;
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    const location = new URL(window.location.href);
+    location.searchParams.delete("code");
+    window.history.replaceState(null, "", location.pathname + location.search);
     setCode(linked);
     setMode("pair");
     void action.run("pair", async () => {
@@ -106,53 +112,12 @@ export function SignIn() {
   return (
     <main className="signin">
       <div className="signin-card">
-        <img className="mark" src="/icon.png" alt="" width={96} height={96} />
-        <h1>Taskmaster</h1>
-        <p className="muted">One prompt, a working prototype. Sign in directly or pair this device.</p>
+        <div className="signin-brand"><Laptop size={19} aria-hidden /> Taskmaster</div>
+        <h1>{unreachable ? "Can’t reach Taskmaster" : !health ? "Connecting…" :
+          mode === "password" ? "Sign in" : mode === "setup" ? "Create a login" : "Pair this device"}</h1>
 
-        {!health && !unreachable && <Spinner label="Finding the daemon" />}
-        <Problem error={unreachable} onRetry={probe} />
-
-        {health && (passwordEnabled || canSetup) && (
-          <div className="signin-mode-tabs" role="tablist" aria-label="Sign-in method">
-            {passwordEnabled && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "password"}
-                className={`ghost small ${mode === "password" ? "on" : ""}`}
-                data-testid="signin-tab-password"
-                onClick={() => setMode("password")}
-              >
-                Password login
-              </button>
-            )}
-            {methods.includes("pairing") && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "pair"}
-                className={`ghost small ${mode === "pair" ? "on" : ""}`}
-                data-testid="signin-tab-pair"
-                onClick={() => setMode("pair")}
-              >
-                Pairing code
-              </button>
-            )}
-            {canSetup && (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "setup"}
-                className={`ghost small ${mode === "setup" ? "on" : ""}`}
-                data-testid="signin-tab-setup"
-                onClick={() => setMode("setup")}
-              >
-                Create login
-              </button>
-            )}
-          </div>
-        )}
+        {!health && !unreachable && <Spinner label="Checking the connection" />}
+        <Problem error={unreachable ? "Check that Taskmaster is running and the address is correct." : null} onRetry={probe} />
 
         {health && mode === "password" && passwordEnabled && (
           <form onSubmit={loginPassword} className="stack" data-testid="password-login-form">
@@ -189,18 +154,18 @@ export function SignIn() {
 
         {health && mode === "setup" && canSetup && (
           <form onSubmit={setupOwner} className="stack" data-testid="owner-setup-form">
-            <Field label="Owner username" hint="Enables direct login from any remote browser or runner without Tailscale.">
+            <Field label="Owner username" hint="Use this login on other devices that can reach this computer.">
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 autoComplete="username"
                 spellCheck={false}
-                placeholder="naren"
+                placeholder="Choose a username"
                 data-testid="setup-username"
                 autoFocus
               />
             </Field>
-            <Field label="Password" hint="At least 8 characters. Stored hashed (PBKDF2-SHA256, mode 0600).">
+            <Field label="Password" hint="Use at least 8 characters.">
               <input
                 type="password"
                 value={password}
@@ -210,7 +175,7 @@ export function SignIn() {
                 data-testid="setup-password"
               />
             </Field>
-            <Field label="Public HTTPS URL (optional)" hint="Reverse proxy, VPS domain, or Cloudflare/ngrok tunnel URL.">
+            <Field label="Public HTTPS URL (optional)" hint="Leave blank for a local connection.">
               <input
                 value={publicUrl}
                 onChange={(e) => setPublicUrl(e.target.value)}
@@ -231,7 +196,7 @@ export function SignIn() {
 
         {health && mode === "pair" && methods.includes("pairing") && (
           <form onSubmit={pair} className="stack">
-            <Field label="Pairing code" hint="The daemon printed it, and a link, when it started. Or open a pairing link from Connect on a device that is already signed in.">
+            <Field label="Pairing code" hint="Find the code in the startup terminal or daemon log. If you’re signed in elsewhere, open Connect there to create a pairing link.">
               <input
                 className="code-input"
                 value={code}
@@ -240,7 +205,7 @@ export function SignIn() {
                 autoCapitalize="characters"
                 spellCheck={false}
                 maxLength={16}
-                placeholder="XXXXXXXX"
+                placeholder="Enter code"
                 autoFocus
               />
             </Field>
@@ -259,7 +224,7 @@ export function SignIn() {
             <details>
               <summary>I have a token</summary>
               <div className="stack">
-                <textarea rows={3} value={pasted} onChange={(e) => setPasted(e.target.value)} spellCheck={false} />
+                <textarea rows={3} aria-label="Account token" value={pasted} onChange={(e) => setPasted(e.target.value)} spellCheck={false} />
                 <button className="ghost" disabled={!pasted.trim()} onClick={() => setToken(pasted.trim())}>
                   Use this token
                 </button>
@@ -269,6 +234,22 @@ export function SignIn() {
         )}
 
         <Problem error={action.error} />
+        {health && (
+          <div className="signin-alternatives">
+            {(["password", "pair", "setup"] as const).map((method) => {
+              if (method === mode || !(method === "password" ? passwordEnabled : method === "pair" ? methods.includes("pairing") : canSetup)) return null;
+              return (
+                <button key={method} type="button" className="link" data-testid={`signin-tab-${method}`}
+                  onClick={() => { action.clear(); setMode(method); setPassword(""); }}>
+                  {method === "password" ? "Sign in with a password" : method === "pair" ? "Use a pairing code" : "Create a login"}
+                </button>
+              );
+            })}
+            {mode === "pair" && <details><summary>Where is the log?</summary>
+              <p>On Linux, open <code>~/.local/state/taskmaster/daemon.log</code> on the computer running Taskmaster. If you set XDG_STATE_HOME, look in its taskmaster folder.</p>
+            </details>}
+          </div>
+        )}
 
         <div className="server-line">
           {editing ? (
@@ -284,7 +265,8 @@ export function SignIn() {
               <input
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
-                placeholder="https://my-box.example.com (empty: this page's own server)"
+                aria-label="Taskmaster server address"
+                placeholder="Server address or blank for this server"
                 inputMode="url"
                 spellCheck={false}
               />
@@ -292,8 +274,8 @@ export function SignIn() {
             </form>
           ) : (
             <button className="link" onClick={() => setEditing(true)}>
-              {server() ? `Daemon: ${server()}` : "Daemon: this server"}
-              {health && ` · v${health.version}`} · change
+              {server() || "This server"}
+              {health && ` · v${health.version}`} · Change address
             </button>
           )}
         </div>

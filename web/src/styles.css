@@ -27340,3 +27340,40 @@ a,
 
 
 
+
+/* Device setup. Keep the server switch available when the host is offline. */
+.signin {
+  --bg: #080808;
+  --bg-elev: #111;
+  --line: #303030;
+  --ink: #fafafa;
+  --muted: #adadad;
+  --bad: var(--ink);
+  grid-template-columns: minmax(0, 1fr);
+  padding: 32px 24px;
+  overflow: auto;
+  height: 100dvh;
+  color: var(--ink);
+}
+.signin .signin-card {
+  width: min(100%, 380px);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  gap: 22px;
+  overflow-wrap: anywhere;
+}
+.signin-brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15px; }
+.signin .signin-card h1 { font-size: clamp(28px, 5vw, 36px); letter-spacing: -.04em; margin: 12px 0 0; }
+.signin-card .stack, .signin-alternatives { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.signin-card .field { gap: 9px; }
+.signin-card .field .hint, .signin-alternatives p { font: 400 14px/1.55 var(--sans); color: var(--muted); }
+.signin-card input, .signin-card button.primary { width: 100%; min-width: 0; min-height: 46px; font-size: 15px; border-radius: 10px; }
+.signin-card input { background: #121212; border: 1px solid #555; color: var(--ink); }
+.signin-card input.code-input { font-size: 18px; letter-spacing: .12em; }
+.signin-card .code-input::placeholder { letter-spacing: normal; text-transform: none; font: 400 15px var(--sans); }
+.signin-card .server-line { padding-top: 16px; }
+.signin-card .server-line button.link { color: var(--muted); max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.signin-alternatives { justify-items: start; gap: 12px; }
+.signin-alternatives summary { cursor: pointer; color: var(--muted); }
+.signin-alternatives p { margin-top: 8px; }

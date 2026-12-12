@@ -728,14 +728,18 @@ function ProjectYamlCard() {
   );
 }
 
+function projectExtras(value?: import("../api").ProjectExtras) {
+  return {
+    ...value,
+    actions: value?.actions ?? [],
+    tracked_folders: value?.tracked_folders ?? [],
+    branch_naming: value?.branch_naming ?? { mode: "repo_conventions" },
+  };
+}
+
 function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").ProjectConfigPayload; onReload: () => void }) {
-  const [extras, setExtras] = useState<import("../api").ProjectExtras>(() =>
-    payload.extras ?? {
-      actions: [],
-      tracked_folders: [],
-      branch_naming: { mode: "repo_conventions", prefix: "", instructions: "", start_from_origin: false },
-    },
-  );
+  // Older daemons omit empty collections, including after saving or importing.
+  const [extras, setExtras] = useState(() => projectExtras(payload.extras));
   const [newActionName, setNewActionName] = useState("");
   const [newActionCmd, setNewActionCmd] = useState("");
   const [newFolderPath, setNewFolderPath] = useState("");
@@ -745,7 +749,7 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
   const saveExtras = async (next: import("../api").ProjectExtras) => {
     try {
       const saved = await api.saveProjectExtras(next);
-      setExtras(saved.extras);
+      setExtras(projectExtras(saved.extras));
       onReload();
       toast("Saved project extras");
     } catch (err) {
@@ -766,7 +770,7 @@ function ProjectExtrasBlock({ payload, onReload }: { payload: import("../api").P
             className="small"
             onClick={() => {
               void api.importT3Actions().then((r) => {
-                setExtras(r.extras);
+                setExtras(projectExtras(r.extras));
                 toast("Imported actions from t3.json");
               }).catch((err) => toast("Import failed", String(err)));
             }}

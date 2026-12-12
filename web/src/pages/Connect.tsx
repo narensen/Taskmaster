@@ -228,7 +228,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
       <div className="connect-form">
         <label className="connect-field">
           <span>Name</span>
-          <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Naren's phone" maxLength={60} data-testid="pair-label" />
+          <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="My phone" maxLength={60} data-testid="pair-label" />
         </label>
         <div className="connect-field">
           <span>Kind</span>
@@ -884,7 +884,7 @@ function SupabaseCard() {
           <input
             value={machineName}
             onChange={(e) => setMachineName(e.target.value)}
-            placeholder="Naren's Laptop"
+            placeholder="Work laptop"
             maxLength={64}
           />
         </label>
@@ -1111,7 +1111,7 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
           <form className="ops-form-grid" onSubmit={(e) => void setup(e)} data-testid="connect-auth-setup">
             <input
               className="mono"
-              placeholder="Owner username (e.g. naren)"
+              placeholder="Owner username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               data-testid="connect-auth-username"

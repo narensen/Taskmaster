@@ -479,7 +479,7 @@ export function MissionLens({
               {detail.phase === "done"
                 ? detail.merged
                   ? `Merged into ${detail.base || "branch"}`
-                  : "All checks passed"
+                  : "Run completed"
                 : detail.phase === "verifying"
                   ? "Running deterministic project checks…"
                   : detail.phase === "reviewing"

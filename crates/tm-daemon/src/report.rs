@@ -361,7 +361,7 @@ mod tests {
     }
 }
 
-/// One verification check recorded during a run (`passed | failed | skipped | waived`).
+/// One verification check recorded during a run (`passed | failed | timeout | skipped | warning | waived`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecordedCheck {
     pub name: String,
@@ -535,21 +535,29 @@ fn extract_agent_takeaway_and_notes(transcript: &[Value], plan_summary: &str, fi
     (takeaway, pending_bullets)
 }
 
+fn recorded_status(status: &str) -> Option<&'static str> {
+    match status {
+        "ok" => Some("passed"),
+        "failed" => Some("failed"),
+        "timeout" => Some("timeout"),
+        "skipped" => Some("skipped"),
+        _ => None,
+    }
+}
+
+const LEGACY_AGENT_E2E: &str = "Playwright E2E run inside agent verification loop";
+
 fn checks_from_timings_and_transcript(
     tree: &Path,
     timings: &[Timing],
     transcript: &[Value],
-    waived_count: usize,
+    warning_count: usize,
 ) -> Vec<RecordedCheck> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
 
     for t in timings {
-        let status = match t.status {
-            "ok" => "passed",
-            "failed" | "timeout" => "failed",
-            _ => "skipped",
-        };
+        let status = recorded_status(t.status).unwrap_or("skipped");
         seen.insert(t.name.clone());
         out.push(RecordedCheck {
             name: t.name.clone(),
@@ -567,72 +575,56 @@ fn checks_from_timings_and_transcript(
             }
             let Some(text) = entry["text"].as_str() else { continue };
             let first = text.lines().next().unwrap_or("").trim();
-            if let Some(rest) = first.strip_prefix("verify:") {
-                for part in rest.split(',').map(str::trim).filter(|p| !p.is_empty()) {
-                    let tokens: Vec<&str> = part.split_whitespace().collect();
-                    let name = tokens.first().copied().unwrap_or("verify").to_string();
-                    let status = if part.contains("failed") || part.contains("timeout") {
-                        "failed"
-                    } else if part.contains("skipped") {
-                        "skipped"
-                    } else {
-                        "passed"
-                    };
-                    if seen.insert(name.clone()) {
-                        out.push(RecordedCheck {
-                            name,
-                            status: status.to_string(),
-                            duration_ms: None,
-                            detail: None,
-                        });
-                    }
+            let Some(rest) = first.strip_prefix("verify:") else { continue };
+            let rest = rest.trim();
+            let failed = rest == "failed" || rest.starts_with("failed — ");
+            let body = rest.strip_prefix("failed — ").unwrap_or(rest);
+            // Parse only the runtime's explicit result token. Reasons can contain
+            // words like "failed" even for checks skipped before they started.
+            for part in body.split(", ") {
+                let Some((label, raw)) = part.split(" (").next().and_then(|s| s.rsplit_once(' ')) else { continue };
+                let Some(status) = recorded_status(raw) else { continue };
+                let name = label.rsplit_once(' ').and_then(|(name, elapsed)| {
+                    elapsed.strip_suffix('s')?.parse::<f64>().ok().map(|_| name)
+                }).unwrap_or(label);
+                if !name.is_empty() && seen.insert(name.to_owned()) {
+                    out.push(RecordedCheck {
+                        name: name.to_owned(),
+                        status: status.to_owned(),
+                        duration_ms: None,
+                        detail: None,
+                    });
                 }
-                break;
             }
+            if failed && !out.iter().any(|c| matches!(c.status.as_str(), "failed" | "timeout")) {
+                out.push(RecordedCheck {
+                    name: "verification".into(),
+                    status: "failed".into(),
+                    duration_ms: None,
+                    detail: None,
+                });
+            }
+            break;
         }
     }
 
-    // Detect Playwright E2E execution by agents in `run_code` / `tool_result` outputs.
-    let mut e2e_ran: Option<bool> = None;
-    for entry in transcript {
-        let kind = entry["kind"].as_str().unwrap_or("");
-        if kind == "tool_call" {
-            let input = entry["input"].to_string();
-            if input.contains("e2e(") || input.contains("playwright test") {
-                e2e_ran.get_or_insert(true);
-            }
-        } else if kind == "tool_result" {
-            let out_str = entry["output"].to_string();
-            if out_str.contains("playwright test") || out_str.contains("\"e2e\"") {
-                let failed = out_str.contains("\"ok\":false") || out_str.contains("\"ok\": false");
-                e2e_ran = Some(!failed);
-            }
-        }
-    }
-    if let Some(passed) = e2e_ran {
-        if seen.insert("e2e".into()) {
-            out.push(RecordedCheck {
-                name: "e2e".into(),
-                status: if passed { "passed" } else { "failed" }.into(),
-                duration_ms: None,
-                detail: Some("Playwright E2E run inside agent verification loop".into()),
-            });
-        }
-    } else if crate::runtime::has_playwright(tree) && seen.insert("e2e".into()) {
+    // Runtime timings or a runtime verify line are evidence. A model can request
+    // a test, quote a command or print output without a check ever completing.
+    if !seen.contains("e2e") && crate::runtime::has_playwright(tree) {
         out.push(RecordedCheck {
             name: "e2e".into(),
             status: "skipped".into(),
             duration_ms: None,
-            detail: Some("Playwright config detected; E2E suite has not run yet".into()),
+            detail: Some("No Playwright result was recorded for this run.".into()),
         });
     }
 
-    if waived_count > 0 && seen.insert("gates".into()) {
+    if warning_count > 0 && seen.insert("gates".into()) {
         out.push(RecordedCheck {
             name: "gates".into(),
-            status: "waived".into(),
+            status: "warning".into(),
             duration_ms: None,
-            detail: Some(format!("{waived_count} repeated verification warning(s) waived")),
+            detail: Some(format!("{warning_count} verification warning(s) recorded")),
         });
     }
     out
@@ -649,10 +641,10 @@ pub fn compile_run_summary(
     let changes = records.changes(run_id).unwrap_or_default();
     let mut files = Vec::new();
     let mut file_seen = BTreeSet::new();
-    let mut waived_count = 0usize;
+    let mut warning_count = 0usize;
     for ch in &changes {
         if ch.kind == ChangeKind::GateWarning {
-            waived_count += 1;
+            warning_count += 1;
         }
         if matches!(ch.kind, ChangeKind::PageBuilt | ChangeKind::PageRepaired | ChangeKind::SharedRepaired) {
             for f in &ch.files {
@@ -666,7 +658,7 @@ pub fn compile_run_summary(
     let plan_summary = run.plan.as_ref().map(|p| p.summary.as_str()).unwrap_or("");
     let (takeaway, pending) = extract_agent_takeaway_and_notes(&transcript, plan_summary, &files);
     files.truncate(30);
-    let checks = checks_from_timings_and_transcript(tree, timings, &transcript, waived_count);
+    let checks = checks_from_timings_and_transcript(tree, timings, &transcript, warning_count);
 
     RunSummaryReport {
         takeaway,
@@ -703,11 +695,34 @@ pub fn enrich_live_pending(
         }
     }
 
-    for chk in &base.checks {
+    for chk in &mut base.checks {
+        // Older reports inferred results from arbitrary agent text and
+        // interpreted every gate warning as an explicit waiver.
+        if chk.name == "e2e" && chk.detail.as_deref() == Some(LEGACY_AGENT_E2E) {
+            chk.status = "skipped".into();
+            chk.detail = Some("This older report has no confirmed Playwright result.".into());
+        }
+        if chk.name == "gates" && chk.status == "waived"
+            && chk.detail.as_deref().is_some_and(|d| d.ends_with("repeated verification warning(s) waived"))
+        {
+            chk.status = "warning".into();
+            chk.detail = None;
+        }
         if chk.status == "failed" {
             live_pending.push(PendingItem {
                 kind: "check".into(),
                 title: format!("`{}` check failed", chk.name),
+                detail: chk.detail.clone(),
+                action: Some("review".into()),
+            });
+        } else if chk.status == "timeout" || chk.status == "warning" {
+            live_pending.push(PendingItem {
+                kind: "check".into(),
+                title: if chk.status == "timeout" {
+                    format!("{} timed out", chk.name)
+                } else {
+                    "Review verification warnings".into()
+                },
                 detail: chk.detail.clone(),
                 action: Some("review".into()),
             });
@@ -721,7 +736,7 @@ pub fn enrich_live_pending(
         } else if chk.name == "e2e" && chk.status == "skipped" {
             live_pending.push(PendingItem {
                 kind: "e2e".into(),
-                title: "Playwright E2E tests not yet run".into(),
+                title: "No confirmed Playwright result".into(),
                 detail: chk.detail.clone(),
                 action: Some("followup".into()),
             });
@@ -858,6 +873,30 @@ mod summary_tests {
     use tm_core::ChangeEntry;
 
     #[test]
+    fn report_requires_a_runtime_verdict_and_preserves_timeouts() {
+        let temp = std::env::temp_dir().join(format!("tm-checks-{}", std::process::id()));
+        let transcript = [
+            json!({"agent":{"id":"runtime"}, "kind":"output", "text":"verify: no checks apply"}),
+            json!({"kind":"tool_call", "input":"await e2e()"}),
+            json!({"kind":"tool_result", "output":"playwright test"}),
+        ];
+        assert!(checks_from_timings_and_transcript(&temp, &[], &transcript, 0).is_empty());
+        let timings = [Timing::new("type check", Duration::from_secs(90), "timeout")];
+        let checks = checks_from_timings_and_transcript(&temp, &timings, &transcript, 1);
+        assert_eq!(checks[0].status, "timeout");
+        assert_eq!(checks[1].status, "warning");
+
+        let old = [json!({"agent":{"id":"runtime"}, "kind":"output",
+            "text":"verify: failed — type check 1.0s ok, smoke 0.1s skipped (failed to start), e2e 90.0s timeout"})];
+        let checks = checks_from_timings_and_transcript(&temp, &[], &old, 0);
+        assert_eq!(checks[0].name, "type check");
+        assert_eq!(checks[0].status, "passed");
+        assert_eq!(checks[1].status, "skipped");
+        assert_eq!(checks[2].status, "timeout");
+        assert_eq!(checks.len(), 3);
+    }
+
+    #[test]
     fn compile_and_enrich_report_surfaces_takeaway_checks_and_live_pending() {
         let dir = std::env::temp_dir().join(format!("tm-report-summary-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -906,7 +945,12 @@ mod summary_tests {
 
         let _ = live.add_note(run_id, "master", "Check mobile viewport");
         let status = json!({ "branch": "tm/checkout", "merged": false });
-        let enriched = enrich_live_pending(&dir, &records, &live, run_id, &run, &status, base);
+        let mut old = base;
+        let check = old.checks.iter_mut().find(|c| c.name == "e2e").unwrap();
+        check.status = "passed".into();
+        check.detail = Some(LEGACY_AGENT_E2E.into());
+        let enriched = enrich_live_pending(&dir, &records, &live, run_id, &run, &status, old);
+        assert!(enriched.checks.iter().any(|c| c.name == "e2e" && c.status == "skipped"));
         assert!(enriched.pending.iter().any(|p| p.kind == "branch"));
         assert!(enriched.pending.iter().any(|p| p.kind == "e2e"));
         assert!(enriched.pending.iter().any(|p| p.kind == "note"));

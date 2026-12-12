@@ -5,7 +5,7 @@ import { useNarrow } from "../shell/useNarrow";
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, CheckCircle2, ChevronDown, Circle, Code2, Crosshair, FileCode2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, Crosshair, FileCode2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
 import { takeAttachments } from "../App";
@@ -288,8 +288,6 @@ function EndLine({
   };
 
   const verifiedCount = checks.filter((c) => c.status === "passed").length;
-  const skippedCount = checks.filter((c) => c.status === "skipped").length;
-  const failedCount = checks.filter((c) => c.status === "failed").length;
 
   return (
     <section className="flow-end" data-testid="done-summary" aria-label="Run result">
@@ -339,43 +337,21 @@ function EndLine({
         </div>
       )}
 
-      {checks.length > 0 && (
-        <div className="flow-checks-block">
-          {(verifiedCount > 0 || failedCount > 0) && (
-            <div className="flow-checks-meta muted small mono" data-testid="done-checks-meta">
-              Proof: {verifiedCount} verified
-              {skippedCount > 0 ? ` · ${skippedCount} skipped` : ""}
-              {failedCount > 0 ? ` · ${failedCount} failed` : ""}
-            </div>
-          )}
-          <div className="flow-checks-row" data-testid="done-checks" aria-label="Verification checks">
-          {checks.map((chk) => {
-            const st = chk.status;
-            return (
-              <span
-                key={chk.name}
-                className={`flow-check-pill st-${st}`}
-                title={chk.detail || `${chk.name}: ${st}`}
-              >
-                {st === "passed" ? (
-                  <CheckCircle2 size={12} aria-hidden />
-                ) : st === "failed" ? (
-                  <XCircle size={12} aria-hidden />
-                ) : st === "waived" ? (
-                  <AlertTriangle size={12} aria-hidden />
-                ) : (
-                  <Circle size={11} aria-hidden />
-                )}
-                <span className="mono">{chk.name}</span>
-                {typeof chk.duration_ms === "number" && chk.duration_ms > 0 && (
-                  <span className="flow-check-ms mono">{(chk.duration_ms / 1000).toFixed(1)}s</span>
-                )}
-                {st !== "passed" && <span className="flow-check-st">{st}</span>}
-              </span>
-            );
-          })}
-          </div>
-        </div>
+      {checks.length ? (
+        <section className="run-checks" aria-label="Verification checks">
+          <h3 data-testid="done-checks-meta">Checks · {verifiedCount} of {checks.length} passed</h3>
+          <ul data-testid="done-checks">
+            {checks.map((check, i) => (
+              <li key={`${check.name}-${i}`}>
+                <span>{check.name}</span>
+                {check.duration_ms != null && <span className="muted mono">{(check.duration_ms / 1000).toFixed(1)}s</span>}
+                <strong>{check.status === "timeout" ? "timed out" : check.status}</strong>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : (
+        <p className="flow-life" data-testid="done-checks-meta">No check results recorded.</p>
       )}
 
       {pending.length > 0 ? (
@@ -410,10 +386,6 @@ function EndLine({
             ))}
           </ul>
         </div>
-      ) : ok && detail.merged ? (
-        <p className="flow-life" data-testid="done-pending">
-          Nothing pending — all checks passed and changes merged cleanly.
-        </p>
       ) : null}
 
       {detail.phase === "failed" && !detail.cancelled && !detail.limit && (

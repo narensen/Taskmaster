@@ -772,19 +772,14 @@ export function ReviewLens({
             const totalPages = detail.pages.length;
             const taintCount = tour?.taint_findings.length ?? 0;
             const supplyBlocked = tour ? !tour.supply_chain.allowed : false;
-            const highRisk = taintCount > 0 || supplyBlocked || detail.phase === "failed";
-            const verdict = highRisk
-              ? "Attention recommended"
-              : detail.phase === "done" && (totalPages === 0 || passed === totalPages)
-                ? "Verified & scoped"
-                : "In review";
-            const tone = highRisk ? "ask" : detail.phase === "done" ? "good" : "neutral";
+            const checks = detail.report?.checks ?? [];
+            const verified = checks.filter((c) => c.status === "passed").length;
+            const needsReview = taintCount > 0 || supplyBlocked || detail.phase === "failed" ||
+              checks.some((c) => ["warning", "timeout", "failed", "waived"].includes(c.status));
+            const verdict = needsReview ? "Needs review" : detail.merged ? "Merged" : "Changes";
             return (
               <div className="review-confidence-row">
-                <span className={`review-verdict-pill tone-${tone}`}>
-                  {highRisk ? <AlertTriangle size={12} aria-hidden /> : <CheckCircle2 size={12} aria-hidden />}
-                  {verdict}
-                </span>
+                <strong>{verdict}</strong>
                 <span className="small">
                   <strong>{files.length}</strong> file{files.length === 1 ? "" : "s"} changed
                   {totalStat ? (
@@ -794,9 +789,11 @@ export function ReviewLens({
                       <span className="diff-del">-{totalStat.removed}</span>)
                     </>
                   ) : null}
-                  {totalPages > 0 ? ` · ${passed}/${totalPages} checks passed` : ""}
-                  {tour ? ` · ${tour.summary.total_impacted_files} impacted by .flow` : ""}
-                  {tour ? ` · ${taintCount === 0 && !supplyBlocked ? "security & supply-chain clean" : `${taintCount} taint / supply warning`}` : ""}
+                  {totalPages > 0 && ` · ${passed}/${totalPages} units passed`}
+                  {checks.length ? ` · ${verified}/${checks.length} checks passed` : " · No check results recorded"}
+                  {tour && ` · ${tour.summary.total_impacted_files} affected files`}
+                  {taintCount > 0 && ` · ${taintCount} data flow warnings`}
+                  {supplyBlocked && " · Dependency review required"}
                 </span>
               </div>
             );

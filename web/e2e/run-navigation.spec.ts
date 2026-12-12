@@ -59,3 +59,25 @@ test("Agents shows recorded work during a board outage and opens the matching ac
   await expect(page.locator('[data-agent="page:shipping"]')).toBeFocused();
   await expect(page.locator('[data-agent="page:shipping"] [data-testid=agent-headline]').first()).toHaveAttribute("aria-expanded", "true");
 });
+
+test("a merge and passed units never stand in for missing or timed-out checks", async ({ daemon, openFixture, page }) => {
+  await finishedRun(daemon.fixture!, "run-checks", planForPage("profile"));
+  const checks = [{ name: "Lint", status: "passed" }, { name: "Browser", status: "timeout" }];
+  const fixture = daemon.fixture!;
+  const response = await fetch(`${fixture.url}/api/runs/run-checks`, { headers: { authorization: `Bearer ${fixture.token}` } });
+  expect(response.ok).toBe(true);
+  const body = await response.json();
+  await page.route("**/api/runs/run-checks", (route) =>
+    route.fulfill({ json: { ...body, merged: true, report: { ...body.report, pending: [], checks } } }));
+  await openFixture("/runs/run-checks");
+  await expect(page.getByTestId("done-checks-meta")).toHaveText("Checks · 1 of 2 passed");
+  await expect(page.getByTestId("done-checks")).toContainText("timed out");
+  await expect(page.getByTestId("done-summary")).not.toContainText("all checks passed");
+  await page.getByTestId("lens-review").click();
+  await expect(page.getByTestId("review-confidence-card")).toContainText("1/2 checks passed");
+  await expect(page.getByTestId("review-confidence-card")).toContainText("Needs review");
+  checks.length = 0;
+  await openFixture("/runs/run-checks");
+  await expect(page.getByTestId("done-checks-meta")).toHaveText("No check results recorded.");
+  await expect(page.getByTestId("done-summary")).not.toContainText("all checks passed");
+});

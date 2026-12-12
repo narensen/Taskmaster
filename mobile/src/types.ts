@@ -116,6 +116,9 @@ export interface IssueSummary {
 }
 
 export interface RunDetail extends RunSummary {
+  report?: {
+    checks?: Array<{ name: string; status: string; duration_ms?: number | null }>;
+  } | null;
   prompt?: string | null;
   plan?: {
     pages?: Array<{ id: string; route: string; owned_glob: string; brief?: string; done?: string }>;

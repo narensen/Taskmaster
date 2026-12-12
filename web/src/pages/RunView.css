@@ -102,3 +102,9 @@
   .run-participant > span { justify-self: center; }
   .run-main .swarm-lens :is(button, input, select) { min-height: 40px; }
 }
+
+.run-checks h3 { font-size: 14px; font-weight: 550; margin: 0 0 8px; }
+.run-checks ul { list-style: none; margin: 0; padding: 0; }
+.run-checks li { display: flex; align-items: baseline; gap: 12px; font-size: 13px; padding-block: 6px; border-bottom: 1px solid var(--line); }
+.run-checks li span:first-child { flex: 1; overflow-wrap: anywhere; }
+.run-checks strong { font-weight: 500; }

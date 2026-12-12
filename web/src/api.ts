@@ -295,7 +295,7 @@ export type WorkspaceMode = "worktree" | "local";
 
 export interface RunCheckRecord {
   name: string;
-  status: "passed" | "failed" | "skipped" | "waived" | string;
+  status: "passed" | "failed" | "timeout" | "skipped" | "warning" | "waived" | string;
   duration_ms?: number | null;
   detail?: string | null;
 }

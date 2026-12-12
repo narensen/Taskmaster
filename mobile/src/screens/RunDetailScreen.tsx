@@ -258,6 +258,17 @@ export function RunDetailScreen(props: RunDetailScreenProps) {
                 <Text style={[ui.mono, ui.flex, { color: theme.ink }]}>{p.id}</Text>
                 <Text style={[ui.meta, { color: theme.muted }]}>{p.state}</Text>
               </View>)}
+              {!run.active && run.report && (
+                <View style={ui.notice}>
+                  <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>Checks</Text>
+                  {run.report.checks?.length ? run.report.checks.map((check, i) => (
+                    <View key={`${check.name}-${i}`} style={ui.row}>
+                      <Text style={[ui.body, ui.flex, { color: theme.ink }]}>{check.name}</Text>
+                      <Text style={[ui.meta, { color: theme.ink }]}>{check.status === "timeout" ? "timed out" : check.status}</Text>
+                    </View>
+                  )) : <Text style={[ui.meta, { color: theme.muted }]}>No check results recorded.</Text>}
+                </View>
+              )}
               {streamError ? <Notice theme={theme} title="Activity unavailable" detail={streamError}
                 action="Reconnect" onPress={reconnect} /> : null}
             </> : !error && <Notice theme={theme} loading title="Loading run…" />}

@@ -105,7 +105,8 @@ impl ProviderCache {
                 }
                 let mut map = self.inflight.lock().unwrap();
                 if let Some(existing) = map.get(id) {
-                    Err(existing.clone())
+                    // Register before dropping the lock. The leader may finish before the next poll.
+                    Err(existing.clone().notified_owned())
                 } else {
                     let notify = Arc::new(tokio::sync::Notify::new());
                     map.insert(id.to_string(), notify.clone());
@@ -118,8 +119,8 @@ impl ProviderCache {
             };
             match guard_or_waiter {
                 Ok(_guard) => return self.fetch(id).await,
-                Err(notify) => {
-                    notify.notified().await;
+                Err(waiter) => {
+                    waiter.await;
                     if let Some(slot) = self.slots.lock().unwrap().get(id)
                         && slot.at.elapsed() < KEEP
                     {
@@ -191,6 +192,26 @@ mod tests {
             models: vec![serde_json::from_value(serde_json::json!({ "id": model, "name": model })).unwrap()],
             error: None,
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_settle_when_the_leader_exits() {
+        let cache = ProviderCache::default();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let id = "test-provider";
+        cache.inflight.lock().unwrap().insert(id.into(), notify.clone());
+        let guard = InflightGuard { inflight: cache.inflight.clone(), id: id.into(), notify };
+        let waiting = cache.report(id);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("a second probe bypassed its leader"),
+            _ = std::future::ready(()) => {}
+        }
+        cache.put(fake(id, "ready"), Duration::ZERO);
+        drop(guard);
+        let report = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap();
+        assert_eq!(report.models[0].id, "ready");
     }
 
     #[tokio::test]

@@ -183,7 +183,13 @@ pub async fn provider_report(id: &str) -> ProviderReport {
             error: Some(format!("unknown harness `{id}`")),
         };
     };
-    if spec.id != "openrouter" && resolve_binary(spec.binary).is_err() {
+    let available = if spec.id == "openrouter" {
+        // The public catalog also answers before the user connects an endpoint.
+        crate::openrouter::has_api_key()
+    } else {
+        resolve_binary(spec.binary).is_ok()
+    };
+    if !available {
         return report(spec, false, Vec::new(), None);
     }
     match list_models(spec).await {
@@ -244,9 +250,7 @@ async fn list_models(spec: &Provider) -> anyhow::Result<(Vec<ModelChoice>, Optio
         "openrouter" => {
             let base = crate::openrouter::load_base_url();
             let models = crate::openrouter::fetch_models(&base).await?;
-            let note = (!crate::openrouter::has_api_key())
-                .then(|| "Set OPENROUTER_API_KEY or paste your API key in Providers to run OpenRouter models".to_string());
-            Ok((models, note))
+            Ok((models, None))
         }
         other => bail!("unknown harness `{other}`"),
     }

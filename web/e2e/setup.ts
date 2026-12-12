@@ -72,9 +72,12 @@ export default async function setup() {
     const codex = join(bins, "codex");
     writeFileSync(codex, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'codex-cli 0.0.0'; fi\nexit 0\n");
     chmodSync(codex, 0o755);
+    // Only the fixture providers are scripted. Inheriting a developer's PATH
+    // starts unrelated model discovery and can stall the entire provider list.
+    const fixturePath = [bins, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter);
     const f = spawn(fixtureBin, [fixtureProject, "0", dist], {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, FIXTURE_DELAY_MS: "5", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: `${bins}${delimiter}${process.env.PATH ?? ""}` },
+      env: { ...process.env, FIXTURE_DELAY_MS: "5", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: fixturePath },
     });
     const said = await new Promise<string>((ok, fail) => {
       let text = "";

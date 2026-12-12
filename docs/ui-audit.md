@@ -34,12 +34,18 @@ A check mark in the index closes that specific issue. The descriptions and refer
 ### 03 · Runs, in progress
 
 - F8 fixed in 22c6163 and 9dea595. Machine files no longer count as project changes in Git review, CLI totals, patches or reports. Review tests now build distinct source pages in the shared fixture repository. An empty source diff no longer passes for a useful review.
+- F9 fixed in f02d58b. Agents opens on the people and models recorded in the run. Selecting a participant jumps to their activity. Worker controls and errors stay separate, so a failed worker request cannot hide the run. Removed the duplicate footer action. [Agents](ui-shots/03-runs/d-run-Agents.png) · [Phone agents](ui-shots/03-runs/m-run-Agents.png)
+- §1.6 now has Plan, Activity, Agents, Review and Usage. Existing deep links and shortcuts 1–5 still work. File tools wait for a selection unless the user has chosen preview first. The phone sheet traps focus. Removed the redundant phase strip because a merge could make it claim verification had passed. A narrow Plan shows an ordered dependency list. Usage fits two or four columns. [Activity](ui-shots/03-runs/d-run.png) · [Phone plan](ui-shots/03-runs/m-run-Plan.png) · [Usage](ui-shots/03-runs/d-run-Usage.png)
+- Activity owns checkpoints, including retry, a note and budget for forks, and confirmation before restoring. Removed the duplicate list and request. Review opens on changed files and groups secondary actions in Review tools. The run header keeps the single confirmed Undo. Failed file loads offer retry and closing or switching a file with edits asks first. [Review](ui-shots/03-runs/d-run-Review.png) · [Phone tools](ui-shots/03-runs/m-review-tools.png) · [Phone checkpoints](ui-shots/03-runs/m-checkpoints.png)
+- The daemon, web and phone separate recorded check results from requests, timeouts, warnings and merges. Finished summaries omit the serialized plan while preserving the transcript. [Result](ui-shots/03-runs/d-summary.png) · [Phone result](ui-shots/03-runs/m-summary.png)
+- P3 recovery in 56b3b12. A temporary Git repository reproduced loss of a locked worktree’s draft. Retries now use another label and preserve both locked and unlocked occupied worker directories. Cleanup respects Git refusing removal.
+- Still open in §1.6–10 are the overlap between Review and the Diff panel, specialist detail, standalone reviews, long conversations and remaining visual states. The 320px checks cover navigation, overflow and neutral colors on the tested paths. F20 remains open elsewhere.
 - F18 fixed for fixture coverage. Created a two-provider race and an interactive share on the scripted daemon and opened each at both sizes. [Race](ui-shots/03-runs/d-race.png) · [Phone race](ui-shots/03-runs/m-race.png) · [Shared run](ui-shots/03-runs/d-shared.png) · [Phone share](ui-shots/03-runs/m-shared.png). These capture current behavior. Visual cleanup and loading states are outstanding.
 
 ### 04 · Bots, in progress
 
 - F3 and F17 fixed in 399fc15, d8c3040 and c9e0fb0. An interrupted directory request offers Retry without triggering a global reconnect cycle. Failed edits keep unsaved changes. Duplicate names are rejected at the form and store. Older collisions receive distinct names and retain their IDs.
-- `1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. Chat artwork, Inbox and Computer navigation still need work.
+- §1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. Chat artwork, Inbox and Computer navigation still need work.
 - [Directory](ui-shots/04-bots/d-bots.png) · [Phone directory](ui-shots/04-bots/m-bots.png) · [Failed request](ui-shots/04-bots/d-boterror.png) · [Phone retry](ui-shots/04-bots/m-boterror.png) · [Editor and light theme](ui-shots/04-bots/).
 
 ### 07 · Native, in progress
@@ -255,7 +261,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F6 ✓ | Title bar overflows 390px by 170 to 230px; breadcrumb collapses to one letter | measured; `m-dark-bots`, `m-dark-settings` |
 | F7 ✓ | "Models & options" popover clipped by the viewport and covers cards | `d-dark-home-options` |
 | F8 ✓ | Diff includes machine files under `.flow/` as if source | `d-dark-run-panel-diff`, `d-dark-run-lens-review` |
-| F9 | Swarm lens is an empty form on normal runs | `d-dark-run-lens-swarm` |
+| F9 ✓ | Swarm lens is an empty form on normal runs | `d-dark-run-lens-swarm` |
 | F10 ✓ | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
 | F11 ✓ | Two placeholders contain a person's name | `d-dark-connect` |
 | F12 | Bot cards and watch results exist only inside one bot's chat and drawer | `AssistantWorkspace.tsx:432-446`, `2636`, `2903` |

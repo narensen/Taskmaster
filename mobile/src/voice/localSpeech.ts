@@ -11,7 +11,7 @@ export interface MobileSpeechCapabilities {
   nativeLinked: boolean;
 }
 
-let activePlaybackSound: Audio.Sound | null = null;
+let activePlaybackSound: Awaited<ReturnType<typeof Audio.Sound.createAsync>>["sound"] | null = null;
 let activePlaybackResolve: (() => void) | null = null;
 let playbackGeneration = 0;
 

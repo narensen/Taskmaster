@@ -171,8 +171,8 @@ export async function probeMachineTier(
     const reachable = results
       .filter((r): r is { endpoint: string; latencyMs: number } => r !== null)
       .sort((a, b) => a.latencyMs - b.latencyMs);
-    if (reachable.length > 0) {
-      const fastest = reachable[0];
+    const fastest = reachable[0];
+    if (fastest) {
       return {
         tier: "direct",
         activeEndpoint: fastest.endpoint,

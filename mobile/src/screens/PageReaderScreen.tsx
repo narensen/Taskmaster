@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import * as Linking from "expo-linking";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { ThemePalette } from "../theme";
 import type { BotPage } from "../types";
 

@@ -58,6 +58,18 @@ export interface SpendTotals {
   cost_usd?: number;
 }
 
+export interface BudgetGuard {
+  active: boolean;
+  sentence: string;
+  kind?: string;
+  spent_usd?: number;
+  budget_usd?: number;
+  estimate_usd?: number;
+  spent_tokens?: number;
+  budget_tokens?: number;
+  estimate_tokens?: number;
+}
+
 export interface RunSummary {
   id: string;
   phase: string;
@@ -73,6 +85,9 @@ export interface RunSummary {
   started_at?: string | null;
   last_at?: string | null;
   active: boolean;
+  cancelled?: boolean;
+  cancelling?: boolean;
+  budget_guard?: BudgetGuard | null;
   pending_approvals: number;
   error?: string | null;
   limit?: {

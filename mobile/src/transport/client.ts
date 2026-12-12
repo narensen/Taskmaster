@@ -20,6 +20,8 @@ import type {
 } from "../types";
 import { normalizeBaseUrl, probeMachineTier } from "../store/machineLogic";
 
+class DaemonError extends Error {}
+
 export interface StreamHandlers {
   onEvent?: (event: unknown, id?: string) => void;
   onAgent?: (entry: AgentEntry) => void;
@@ -49,7 +51,20 @@ export class TaskmasterClient {
 
   constructor(machine: MachineProfile, fetchImpl: typeof fetch = fetch) {
     this.machine = { ...machine };
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = async (url, init) => {
+      // Streams and host probes already own their abort signals.
+      if (init?.signal) return fetchImpl(url, init);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), init?.method === "POST" ? 60000 : 15000);
+      try {
+        return await fetchImpl(url, { ...init, signal: controller.signal });
+      } catch (err) {
+        if (!controller.signal.aborted) throw err;
+        throw new DaemonError("The request timed out. Refresh to check the result.");
+      } finally {
+        clearTimeout(timer);
+      }
+    };
   }
 
   get profile(): MachineProfile {
@@ -156,10 +171,11 @@ export class TaskmasterClient {
     try {
       parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     } catch {
+      if (res.ok) throw new DaemonError("The host returned an unreadable response.");
       parsed = { error: text };
     }
     if (!res.ok) {
-      throw new Error(String(parsed.error || `Request failed (${res.status})`));
+      throw new DaemonError(String(parsed.error || `Request failed (${res.status})`));
     }
     return parsed as T;
   }
@@ -239,11 +255,14 @@ export class TaskmasterClient {
       try {
         return await directFn();
       } catch (err) {
-        if (!this.canSupabase()) throw err;
+        if (err instanceof DaemonError || !this.canSupabase()) throw err;
         // Demote to cloud relay seamlessly if direct link dropped (e.g., stepped off Wi-Fi).
         this.machine = { ...this.machine, tier: "relay" };
         return relayFn();
       }
+    }
+    if (!this.canSupabase()) {
+      throw new Error("No connection. Check the host in Devices or pair it again.");
     }
     return relayFn();
   }
@@ -286,7 +305,7 @@ export class TaskmasterClient {
             },
           }
         );
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`Could not load runs (${res.status}).`);
         const rows = (await res.json()) as Array<{ summary_json?: RunSummary }>;
         return rows.map((r) => r.summary_json).filter((r): r is RunSummary => Boolean(r));
       }
@@ -340,9 +359,18 @@ export class TaskmasterClient {
     );
   }
 
-  async resumeRun(id: string): Promise<void> {
+  async switchProvider(id: string, role: string, provider: string): Promise<void> {
+    const body = { roles: { [role]: provider }, models: { [role]: "" } };
     await this.withAutoFallback(
-      () => this.directJson(`/api/runs/${encodeURIComponent(id)}/resume`, { method: "POST", body: {} }),
+      () => this.directJson(`/api/runs/${encodeURIComponent(id)}/roles`, { method: "POST", body }),
+      () => this.sendRelayCommand("run.switch_roles", { run_id: id, ...body })
+    );
+  }
+
+  async resumeRun(id: string, options: { override_budget?: boolean } = {}): Promise<void> {
+    await this.withAutoFallback(
+      () => this.directJson(`/api/runs/${encodeURIComponent(id)}/resume`, { method: "POST", body: options }),
+      // Relay resumes the active guard on the host without a request body.
       () => this.sendRelayCommand("run.resume", { run_id: id })
     );
   }
@@ -400,7 +428,7 @@ export class TaskmasterClient {
             },
           }
         );
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`Could not load approvals (${res.status}).`);
         const rows = (await res.json()) as Array<{ payload_json?: ApprovalItem }>;
         return rows.map((r) => r.payload_json).filter((a): a is ApprovalItem => Boolean(a));
       }
@@ -519,7 +547,7 @@ export class TaskmasterClient {
           )}&namespace=eq.bots&select=state_json`,
           { headers: this.supabaseRestHeaders() }
         );
-        if (!res.ok) return [{ id: "taskmaster-pa", name: "Taskmaster" }];
+        if (!res.ok) throw new Error(`Could not load bots (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { bots?: BotSummary[] } }>;
         return rows[0]?.state_json?.bots ?? [{ id: "taskmaster-pa", name: "Taskmaster" }];
       }
@@ -554,7 +582,7 @@ export class TaskmasterClient {
           )}&namespace=eq.bots&select=state_json`,
           { headers: this.supabaseRestHeaders() }
         );
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`Could not load bot cards (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { cards?: BotCard[] } }>;
         const all = rows[0]?.state_json?.cards ?? [];
         return all.filter(
@@ -626,7 +654,7 @@ export class TaskmasterClient {
           )}&namespace=eq.bots&select=state_json`,
           { headers: this.supabaseRestHeaders() }
         );
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`Could not load pages (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { pages?: BotPage[] } }>;
         return (rows[0]?.state_json?.pages ?? []).filter((p) => p.bot_id === botId);
       }
@@ -666,7 +694,7 @@ export class TaskmasterClient {
           )}&namespace=eq.bots&select=state_json`,
           { headers: this.supabaseRestHeaders() }
         );
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`Could not load tasks (${res.status}).`);
         const rows = (await res.json()) as Array<{ state_json?: { tasks?: BotTask[] } }>;
         return (rows[0]?.state_json?.tasks ?? []).filter((t) => t.bot_id === botId);
       }
@@ -689,7 +717,7 @@ export class TaskmasterClient {
           )}&select=sessions_json`,
           { headers: this.supabaseRestHeaders() }
         );
-        if (!res.ok) return [];
+        if (!res.ok) throw new Error(`Could not load sessions (${res.status}).`);
         const rows = (await res.json()) as Array<{ sessions_json?: ComputerSessionSummary[] }>;
         return rows[0]?.sessions_json ?? [];
       }
@@ -765,7 +793,7 @@ export class TaskmasterClient {
         this.machine.supabaseMachineId!
       )}&bot_id=eq.${encodeURIComponent(botId)}&seq=gt.${afterSeq}&order=seq.asc&limit=200`;
     const res = await this.fetchImpl(q, { headers: this.supabaseRestHeaders() });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error(`Could not load messages (${res.status}).`);
     return ((await res.json()) as BotMessageRow[]) ?? [];
   }
 
@@ -871,10 +899,7 @@ export class TaskmasterClient {
         const bytes = new Uint8Array(buf);
         let binary = "";
         for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-        const wavBase64 =
-          typeof btoa === "function"
-            ? btoa(binary)
-            : Buffer.from(bytes).toString("base64");
+        const wavBase64 = btoa(binary);
         return { wavBase64, engine, cloudFallback };
       } catch (err) {
         if (!this.canSupabase()) throw err;

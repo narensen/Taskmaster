@@ -472,3 +472,87 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
   assert.equal(relayTasks.length, 1);
   assert.equal(relayTasks[0].body, "step 1");
 });
+
+const { runAction, runStatus, inboxItems, switchRole } = await import("../src/runState.ts");
+const paused = {
+  id: "plan-1", active: false, phase: "building", state: "blocked", needs_you: true,
+  budget_guard: { active: true, sentence: "Paused after spending $12.", spent_usd: 12, estimate_usd: 6 },
+};
+
+test("budget guard takes precedence over retry and only offers an override on a paused run", () => {
+  assert.equal(runAction({ ...paused, limit: { kind: "quota" } }), "budget");
+  assert.equal(runStatus(paused), "Paused after spending $12.");
+  assert.equal(switchRole(paused), "worker");
+  assert.equal(runAction({ ...paused, active: true }), "stop");
+  assert.equal(runAction({ ...paused, active: true, cancelling: true }), null);
+  assert.equal(runAction({ ...paused, phase: "awaiting_approval" }), "approve");
+  for (const phase of ["done", "failed"]) assert.equal(runAction({ ...paused, phase }), null);
+  assert.equal(runAction({ ...paused, budget_guard: { active: false } }), "resume");
+  assert.equal(runAction({ phase: "failed", cancelled: true, active: false }), "resume");
+  assert.equal(runAction({ phase: "building", pending_approvals: 1 }), null);
+});
+
+test("a provider pause keeps its reset, role and retry separate from a budget override", () => {
+  const run = { ...paused, budget_guard: null, state_reason: "Quota reached.", limit: { role: "Reviewer", reset: "17:00" } };
+  assert.equal(runAction(run), "retry");
+  assert.equal(switchRole(run), "reviewer");
+  assert.equal(runStatus(run), "Quota reached. Resets 17:00.");
+  assert.equal(runStatus({ ...run, error: "Try again at 17:00." }), "Try again at 17:00.");
+});
+
+test("Inbox includes every approval and links each other blocked run once", () => {
+  const approvals = [{ id: "a", run: "b" }, { id: "c", run: "b" }];
+  const runs = [paused, { id: "b", needs_you: true }, { id: "d", active: true }];
+  assert.deepEqual(inboxItems(runs, approvals), [
+    { approval: approvals[0] }, { approval: approvals[1] }, { run: paused },
+  ]);
+});
+
+const connection = {
+  directUrl: "http://host.test", tier: "direct", token: "fixture", activeProject: "/work",
+  supabaseUrl: "https://relay.test", supabaseMachineId: "test", supabaseAnonKey: "fixture",
+};
+
+test("resume and switch use the selected project, with an explicit override only for budget", async () => {
+  const requests = [];
+  const client = new TaskmasterClient(connection, async (url, init) => {
+    requests.push([url, init.method, init.headers["X-Taskmaster-Project"], JSON.parse(init.body)]);
+    return Response.json({ id: "a b" });
+  });
+  await client.switchProvider("a b", "worker", "codex");
+  await client.resumeRun("a b");
+  await client.resumeRun("a b", { override_budget: true });
+  assert.deepEqual(requests, [
+    ["http://host.test/api/runs/a%20b/roles", "POST", "/work", { roles: { worker: "codex" }, models: { worker: "" } }],
+    ["http://host.test/api/runs/a%20b/resume", "POST", "/work", {}],
+    ["http://host.test/api/runs/a%20b/resume", "POST", "/work", { override_budget: true }],
+  ]);
+});
+
+test("a daemon conflict never replays a resume through the relay", async () => {
+  let calls = 0;
+  const client = new TaskmasterClient(connection, async () => {
+    calls++;
+    return Response.json({ error: "this run is over" }, { status: 409 });
+  });
+  await assert.rejects(client.resumeRun("a"), /this run is over/);
+  assert.equal(calls, 1);
+  assert.equal(client.transportMeta.tier, "direct");
+});
+
+test("relay resumes the guarded run by ID and failed lists do not look empty", async () => {
+  let command;
+  const client = new TaskmasterClient({ ...connection, tier: "relay" }, async (url, init) => {
+    if (init.method === "POST") {
+      command = JSON.parse(init.body);
+      return Response.json([{ id: "command" }]);
+    }
+    if (url.includes("tm_commands?")) return Response.json([{ status: "done" }]);
+    return Response.json({}, { status: 503 });
+  });
+  await client.resumeRun("a", { override_budget: true });
+  assert.equal(command.kind, "run.resume");
+  assert.deepEqual(command.payload_json, { project: "/work", run_id: "a" });
+  await assert.rejects(client.listRuns(), /load runs/);
+  await assert.rejects(client.listApprovals(), /load approvals/);
+});

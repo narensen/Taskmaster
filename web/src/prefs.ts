@@ -64,8 +64,6 @@ export interface Prefs {
   openFiles: Record<string, { tabs: string[]; active: string | null }>;
   /** Whether the files panel shows a run's change to the file instead of the file. */
   fileDiff: boolean;
-  /** Whether a run's side panel is open. */
-  runPanel: boolean;
   /** The composer's mode last chosen: master and workers, one agent, or auto. */
   runMode: "auto" | "code" | "agent";
   /** Default action on Enter while a run works: Queue for next turn or Steer active run (A1). */
@@ -112,7 +110,6 @@ const DEFAULTS: Prefs = {
   lastProject: null,
   openFiles: {},
   fileDiff: false,
-  runPanel: true,
   runMode: "auto",
   chatSendMode: "queue",
   seenRuns: {},

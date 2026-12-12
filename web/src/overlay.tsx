@@ -3,6 +3,7 @@
 // bus that lets any part of a run hand a chip to the composer or a file to the preview.
 
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Toaster, toast as sonner } from "sonner";
 
@@ -219,28 +220,22 @@ export function useOn<T>(name: string, handler: Handler<T>) {
 }
 
 export function Sheet({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-  if (!open) return null;
+  const previous = useRef(document.activeElement);
   return (
-    <div className="sheet-back" onClick={onClose}>
-      <div
-        className="sheet"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Panel"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button type="button" className="sheet-grip" aria-label="Close panel" onClick={onClose} />
-        {children}
-      </div>
-    </div>
+    <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
+      <Dialog.Portal container={document.querySelector(".shell")}>
+        <Dialog.Overlay className="sheet-back">
+          <Dialog.Content className="sheet" aria-describedby={undefined} onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            if (previous.current instanceof HTMLElement) previous.current.focus();
+          }}>
+            <Dialog.Title className="sr-only">Run tools</Dialog.Title>
+            <Dialog.Close className="sheet-grip" aria-label="Close panel" />
+            {children}
+          </Dialog.Content>
+        </Dialog.Overlay>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 

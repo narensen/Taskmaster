@@ -1,10 +1,11 @@
+import "./RunView.css";
 import { useNarrow } from "../shell/useNarrow";
 // A run is a clean T3 Code-style activity thread: live headline on top, your prompt,
 // Master with its Overall Plan, and each parallel Worker with click-to-inspect activity
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, CheckCircle2, ChevronDown, Circle, Code2, Crosshair, FileCode2, FileDiff, FolderGit2, GitBranch, GitMerge, Link2, Loader2, MessageSquareText, Monitor, MonitorPlay, Network, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, CheckCircle2, ChevronDown, Circle, Code2, Crosshair, FileCode2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
 import { takeAttachments } from "../App";
@@ -45,7 +46,12 @@ import { WebSources } from "../run/WebSources";
 import { RunComputerPanel } from "../run/RunComputerPanel";
 import { morphName } from "./Gallery";
 
-type Lens = "mission" | "stream" | "swarm" | "review" | "telemetry";
+// Preserve existing links, including links in saved reports.
+const views = [
+  ["mission", "Plan"], ["stream", "Activity"], ["swarm", "Agents"],
+  ["review", "Review"], ["telemetry", "Usage"],
+] as const;
+type Lens = (typeof views)[number][0];
 type StreamFilter = "all" | "active" | "edits" | "issues";
 
 const PANELS = ["files", "diff", "preview", "computer", "terminal"] as const;
@@ -507,11 +513,7 @@ export function RunView({ id }: { id: string }) {
     });
     composer.current?.focus();
   }, []);
-  const [panelOpen, setPanelOpenState] = useState(() => prefs().runPanel);
-  const setPanelOpen = useCallback((open: boolean) => {
-    setPanelOpenState(open);
-    setPrefs({ runPanel: open });
-  }, []);
+  const [panelOpen, setPanelOpen] = useState(false);
   const [removed, setRemoved] = useState<Set<string>>(() => new Set());
   const [tab, setTabState] = useState<(typeof PANELS)[number]>(() => panelTab(prefs().panelTab[id]));
   const [fileOpen, setFileOpen] = useState<{ path: string; line?: number; n: number } | null>(null);
@@ -519,19 +521,13 @@ export function RunView({ id }: { id: string }) {
   const split = useDefaultLayout({ id: "taskmaster-run", storage: localStorage });
   const [diffRequest, setDiffRequest] = useState<{ scope: Scope; page?: string; attempt?: number; n: number } | null>(null);
   const [diffStats, setDiffStats] = useState<DiffStats | null>(null);
-  // Defer mounting the side panel body until the stream has painted (P6).
+  // Opening a file in one run should never steal space from the next one.
+  // Keep tabs mounted once used so hiding the panel preserves local edits.
   const [panelReady, setPanelReady] = useState(false);
   const autoOpenedBuilderPreview = useRef<string | null>(null);
   useEffect(() => {
-    setPanelReady(false);
-    const go = () => setPanelReady(true);
-    if ("requestIdleCallback" in window) {
-      const h = window.requestIdleCallback(go, { timeout: 120 });
-      return () => window.cancelIdleCallback(h);
-    }
-    const t = globalThis.setTimeout(go, 40);
-    return () => globalThis.clearTimeout(t);
-  }, [id]);
+    if (narrow ? sheet : panelOpen) setPanelReady(true);
+  }, [narrow, sheet, panelOpen]);
   useEffect(() => {
     if ((p.workspaceMode ?? "studio") !== "focused") return;
     if (autoOpenedBuilderPreview.current === id) return;
@@ -646,7 +642,7 @@ export function RunView({ id }: { id: string }) {
   const lastScrollHeightRef = useRef(0);
   const scrollRafRef = useRef(0);
   useEffect(() => {
-    if (!detail?.active || !pinned) return;
+    if (lens !== "stream" || !detail?.active || !pinned) return;
     if (scrollRafRef.current) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = 0;
@@ -658,14 +654,14 @@ export function RunView({ id }: { id: string }) {
         el.scrollTop = h;
       }
     });
-  }, [detail?.active, pinned, data.entriesVersion, list.length]);
+  }, [lens, detail?.active, pinned, data.entriesVersion, list.length]);
   useEffect(
     () => () => {
       if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = 0;
       lastScrollHeightRef.current = 0;
     },
-    [id],
+    [id, lens],
   );
 
   useEffect(() => {
@@ -825,8 +821,8 @@ export function RunView({ id }: { id: string }) {
   const openTab = useCallback(
     (t: string) => {
       setTab(t);
-      setPanelOpen(true);
       if (narrow) setSheet(true);
+      else setPanelOpen(true);
     },
     [narrow, setTab],
   );
@@ -873,9 +869,7 @@ export function RunView({ id }: { id: string }) {
 
   useOn<{ path: string; line?: number }>("preview", ({ path, line }) => {
     setFileOpen({ path, line, n: Date.now() });
-    setTab("files");
-    setPanelOpen(true);
-    if (narrow) setSheet(true);
+    openTab("files");
   });
   useOn("files-toggle", () => {
     if (tab === "files" && panelOpen && !narrow) setPanelOpen(false);
@@ -936,14 +930,10 @@ export function RunView({ id }: { id: string }) {
         else s.setPanelOpen(!s.panelOpen);
         return;
       }
-      if (typingTarget(e.target)) return;
+      if (e.defaultPrevented || (s.narrow && s.sheet) || typingTarget(e.target)) return;
       if (e.key === "Escape") {
         if (s.cite) {
           setCite(null);
-          return;
-        }
-        if (s.narrow && s.sheet) {
-          setSheet(false);
           return;
         }
         if (s.panelOpen) {
@@ -953,29 +943,10 @@ export function RunView({ id }: { id: string }) {
         return;
       }
       if (mod || e.altKey) return;
-      if (e.key === "1") {
+      const view = views[Number(e.key) - 1];
+      if (view) {
         e.preventDefault();
-        setLens("mission");
-        return;
-      }
-      if (e.key === "2") {
-        e.preventDefault();
-        setLens("stream");
-        return;
-      }
-      if (e.key === "3") {
-        e.preventDefault();
-        setLens("swarm");
-        return;
-      }
-      if (e.key === "4") {
-        e.preventDefault();
-        setLens("review");
-        return;
-      }
-      if (e.key === "5") {
-        e.preventDefault();
-        setLens("telemetry");
+        setLens(view[0]);
         return;
       }
       const nodes = [...(runRef.current?.querySelectorAll<HTMLElement>("[data-agent]") ?? [])];
@@ -1174,7 +1145,7 @@ export function RunView({ id }: { id: string }) {
 
   const panel = (
     <div className="panel" data-testid="right-panel">
-      <div className="panel-tabs" role="tablist">
+      <div className="panel-tabs" role="tablist" aria-label="Run tools">
         {visiblePanels.map((t) => (
           <div key={t} className={`panel-tab ${t === tab ? "on" : ""}`} role="tab" aria-selected={t === tab}>
             <button type="button" className="panel-tab-name" onClick={() => setTab(t)}>
@@ -1227,7 +1198,7 @@ export function RunView({ id }: { id: string }) {
           <span className="flow-top-headline clip" data-testid="run-headline" title={runHeadline}>
             {runHeadline}
           </span>
-          <span className="flow-top-phase">{phaseLabel(detail)}</span>
+          {!detail.merged && <span className="flow-top-phase">{phaseLabel(detail)}</span>}
           {hasTotalDiff && (
             <button
               type="button"
@@ -1388,80 +1359,22 @@ export function RunView({ id }: { id: string }) {
         </div>
       </header>
 
-      {/* 4-Lens Run Studio Switcher */}
-      <nav className="lens-bar" role="tablist" aria-label="Run studio lenses" data-testid="lens-bar">
-        <div className="lens-tabs">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={lens === "mission"}
-            className={`lens-tab ${lens === "mission" ? "on" : ""}`}
-            onClick={() => setLens("mission")}
-            title="Mission graph (1)"
-            data-testid="lens-mission"
-          >
-            <Network size={13} aria-hidden />
-            <span>Mission</span>
-            {detail.plan && <span className="lens-badge mono">{detail.plan.pages.length}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={lens === "stream"}
-            className={`lens-tab ${lens === "stream" ? "on" : ""}`}
-            onClick={() => setLens("stream")}
-            title="Live activity stream (2)"
-            data-testid="lens-stream"
-          >
-            <MessageSquareText size={13} aria-hidden />
-            <span>Stream</span>
-            {activeWorkers.length > 0 && <span className="lens-badge live mono">{activeWorkers.length}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={lens === "swarm"}
-            className={`lens-tab ${lens === "swarm" ? "on" : ""}`}
-            onClick={() => setLens("swarm")}
-            title="Swarm roster & message board (3)"
-            data-testid="lens-swarm"
-          >
-            <Network size={13} aria-hidden />
-            <span>Swarm</span>
-            {swarmWorkers.length > 0 && (
-              <span className={`lens-badge mono ${activeSwarmCount > 0 ? "live" : ""}`}>
-                {activeSwarmCount > 0 ? activeSwarmCount : swarmWorkers.length}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={lens === "review"}
-            className={`lens-tab ${lens === "review" ? "on" : ""}`}
-            onClick={() => setLens("review")}
-            title="Code diff & review (4)"
-            data-testid="lens-review"
-          >
-            <FileDiff size={13} aria-hidden />
-            <span>Review</span>
-            {hasTotalDiff && <span className="lens-badge diff mono">+{totalDiff.added}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={lens === "telemetry"}
-            className={`lens-tab ${lens === "telemetry" ? "on" : ""}`}
-            onClick={() => setLens("telemetry")}
-            title="Telemetry & checkpoints (5)"
-            data-testid="lens-telemetry"
-          >
-            <Activity size={13} aria-hidden />
-            <span>Telemetry</span>
-            {detail.spent.cost_usd > 0 && <span className="lens-badge mono">{usd(detail.spent.cost_usd)}</span>}
-          </button>
-        </div>
-
+      <div className="run-navigation">
+        <nav aria-label="Run views" data-testid="lens-bar">
+          {views.map(([key, label], index) => (
+            <button
+              key={key}
+              type="button"
+              aria-current={lens === key ? "page" : undefined}
+              aria-keyshortcuts={String(index + 1)}
+              title={`${label} (${index + 1})`}
+              onClick={() => setLens(key)}
+              data-testid={`lens-${key}`}
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
         {lens === "stream" && list.length > 1 && (
           <div className="stream-filters" role="group" aria-label="Filter stream">
             {(
@@ -1475,7 +1388,7 @@ export function RunView({ id }: { id: string }) {
               <button
                 key={key}
                 type="button"
-                className={`filter-chip ${streamFilter === key ? "on" : ""}`}
+                aria-pressed={streamFilter === key}
                 onClick={() => setStreamFilter(key)}
               >
                 {label}
@@ -1483,7 +1396,7 @@ export function RunView({ id }: { id: string }) {
             ))}
           </div>
         )}
-      </nav>
+      </div>
 
       <div
         ref={scrollRef}
@@ -1807,7 +1720,7 @@ export function RunView({ id }: { id: string }) {
                 title="Open Swarm roster"
               >
                 <span className="subagent-live-dot" aria-hidden />
-                <span className="mono">swarm: {activeSwarmCount} active</span>
+                <span className="mono">{activeSwarmCount} active</span>
               </button>
             )}
           </div>
@@ -1891,18 +1804,6 @@ export function RunView({ id }: { id: string }) {
                   side="top"
                 />
                 {!detail.active && <SwitchProviders id={id} detail={detail} onSwitched={() => void data.reload()} />}
-                {(runMode === "code" || swarmWorkers.length > 0) && (
-                  <button
-                    type="button"
-                    className="model-pill comp-ghost-btn"
-                    onClick={() => setLens("swarm")}
-                    title="Manage parallel swarm workers on this run"
-                    data-testid="composer-swarm-btn"
-                  >
-                    <Network size={12} aria-hidden />
-                    <span>Swarm{swarmWorkers.length > 0 ? ` (${swarmWorkers.length})` : ""}</span>
-                  </button>
-                )}
               </div>
               <div className="composer-group composer-end-actions">
                 <span className="muted small run-composer-hint">
@@ -1987,9 +1888,9 @@ export function RunView({ id }: { id: string }) {
             {main}
           </Panel>
           <Separator className={`split-handle ${panelOpen ? "" : "gone"}`} disabled={!panelOpen} />
-          <Panel id="run-panel" panelRef={splitPanel} defaultSize="38%" minSize="24%" maxSize="60%" collapsible collapsedSize={0} className="run-split-panel">
+          <Panel id="run-panel" panelRef={splitPanel} defaultSize={0} minSize="24%" maxSize="60%" collapsible collapsedSize={0} className="run-split-panel">
             <aside className="run-panel" hidden={!panelOpen}>
-              {panel}
+              {panelReady && panel}
             </aside>
           </Panel>
         </Group>

@@ -1,4 +1,4 @@
-import { test, expect, finishedRun } from "./fixtures";
+import { test, expect, finishedRun, planForPage } from "./fixtures";
 
 test("run tools stay closed until requested and phone navigation fits without scrolling", async ({ daemon, openFixture, page }) => {
   await finishedRun(daemon.fixture!, "run-tools", "A shop");
@@ -27,4 +27,35 @@ test("run tools stay closed until requested and phone navigation fits without sc
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(toggle).toBeFocused();
+});
+
+test("Agents shows recorded work during a board outage and opens the matching activity", async ({ daemon, openFixture, page }) => {
+  await finishedRun(daemon.fixture!, "run-agents", planForPage("shipping"));
+  let offline = true;
+  let reads = 0;
+  await page.route("**/api/runs/run-agents/swarm", (route) => {
+    reads++;
+    return offline ? route.fulfill({ status: 503, json: { error: "raw daemon detail" } }) : route.continue();
+  });
+  await page.setViewportSize({ width: 320, height: 680 });
+  await openFixture("/runs/run-agents");
+  await page.getByRole("button", { name: "Issues", exact: true }).click();
+  await page.getByTestId("lens-swarm").click();
+  const agents = page.getByRole("region", { name: "Run agents" });
+  await expect(agents).toContainText("Master");
+  const worker = agents.getByRole("button", { name: /Inspect Worker.*shipping/i });
+  await expect(worker).toBeVisible();
+  await expect(page.getByTestId("swarm-lens")).not.toContainText("raw daemon detail");
+  const retry = page.getByRole("alert").getByRole("button", { name: "Retry" });
+  await expect(retry).toBeVisible();
+  offline = false;
+  const before = reads;
+  await retry.click();
+  await expect(page.getByTestId("swarm-add-toggle")).toBeVisible();
+  await expect(page.getByTestId("swarm-post-input")).toBeHidden();
+  expect(reads).toBe(before + 1);
+  await worker.click();
+  await expect(page.getByTestId("lens-stream")).toHaveAttribute("aria-current", "page");
+  await expect(page.locator('[data-agent="page:shipping"]')).toBeFocused();
+  await expect(page.locator('[data-agent="page:shipping"] [data-testid=agent-headline]').first()).toHaveAttribute("aria-expanded", "true");
 });

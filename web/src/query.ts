@@ -100,8 +100,8 @@ export function useSettings() {
 }
 
 /** Asking every harness for its models is slow, so the answer is kept for a few minutes. */
-export function useProviders() {
-  return useQuery({ queryKey: keys.providers, queryFn: loadProviders, staleTime: 5 * 60_000 });
+export function useProviders(enabled = true) {
+  return useQuery({ enabled, queryKey: keys.providers, queryFn: loadProviders, staleTime: 5 * 60_000 });
 }
 
 export function useProjectFiles() {

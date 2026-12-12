@@ -7,7 +7,7 @@ import { useNarrow } from "../shell/useNarrow";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, CheckCircle2, ChevronDown, Circle, Code2, Crosshair, FileCode2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X, XCircle } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
-import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail, type SwarmBoard } from "../api";
+import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
 import { takeAttachments } from "../App";
 import { setRunContext } from "../commands";
 import { CancelControl, type ActiveWorkerItem } from "../components/CancelControl";
@@ -32,7 +32,7 @@ import { ElicitationPanel } from "../run/McpAppFrame";
 import { MissionLens } from "../run/MissionLens";
 import { ReviewLens } from "../run/ReviewLens";
 import { RunMilestones } from "../run/RunMilestones";
-import { SwarmLens } from "../run/SwarmLens";
+import { SwarmLens, useWorkerBoard } from "../run/SwarmLens";
 import { TelemetryLens } from "../run/TelemetryLens";
 import { isAgentUnit, isComputerOrBrowserTool, useRun, useSurfaces, useTurns } from "../run/model";
 import { PastTurn } from "../run/Turns";
@@ -476,7 +476,6 @@ export function RunView({ id }: { id: string }) {
       return null;
     }
   });
-  const [swarmBoard, setSwarmBoard] = useState<SwarmBoard | null>(null);
   const [elicitations, setElicitations] = useState<PendingElicitation[]>([]);
   const loadElicitations = useCallback(() => {
     api
@@ -599,31 +598,8 @@ export function RunView({ id }: { id: string }) {
         })),
     [list],
   );
-  const swarmSignal = useMemo(
-    () =>
-      entries.reduce(
-        (n, e) => n + (e.kind === "swarm_post" || e.kind === "swarm_worker_start" || e.kind === "swarm_worker_done" ? 1 : 0),
-        0,
-      ),
-    [entries],
-  );
-  useEffect(() => {
-    let alive = true;
-    api
-      .swarm(id)
-      .then((b) => {
-        if (alive) setSwarmBoard(b);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [id, swarmSignal, detail?.phase]);
-  const swarmWorkers = useMemo(() => Object.values(swarmBoard?.workers ?? {}), [swarmBoard]);
-  const activeSwarmCount = useMemo(
-    () => swarmWorkers.filter((w) => w.state === "working" || w.state === "waiting").length,
-    [swarmWorkers],
-  );
+  const workerBoard = useWorkerBoard(id, entries, data.entriesVersion, detail?.phase);
+  const activeSwarmCount = workerBoard.active;
   const pages = detail?.plan?.pages.map((p) => p.id) ?? detail?.pages.map((p) => p.id) ?? [];
   const phase = detail?.phase;
   const pageStatesKey = detail?.pages.map((p) => `${p.id}:${p.state}:${p.repairs}`).join(",") ?? "";
@@ -734,6 +710,19 @@ export function RunView({ id }: { id: string }) {
     },
     [focusAgent],
   );
+
+  const [jump, setJump] = useState<string | null>(null);
+  const showActivity = (agent: string) => {
+    setStreamFilter("all");
+    setPinned(false);
+    setLens("stream");
+    setJump(agent);
+  };
+  useEffect(() => {
+    if (lens !== "stream" || !jump) return;
+    inspectAgent(jump);
+    setJump(null);
+  }, [jump, lens, inspectAgent]);
 
   // A7: opened from a search hit (`?entry=…&agent=…&turn=…&q=…`). Load back to the entry,
   // open its turn and its agent, then mark the words and scroll to them.
@@ -1427,10 +1416,7 @@ export function RunView({ id }: { id: string }) {
             onOpenDiff={(page) => {
               openPageDiff(page);
             }}
-            onJumpToStream={(agentId) => {
-              setLens("stream");
-              window.setTimeout(() => inspectAgent(agentId), 30);
-            }}
+            onJumpToStream={showActivity}
             onApproved={() => {
               void data.reload();
               data.refollow();
@@ -1442,11 +1428,11 @@ export function RunView({ id }: { id: string }) {
           <SwarmLens
             id={id}
             detail={detail}
-            signal={swarmSignal}
-            onReload={() => {
-              void data.reload();
-              api.swarm(id).then(setSwarmBoard).catch(() => undefined);
-            }}
+            surfaces={list}
+            later={current.n > 1}
+            workersState={workerBoard}
+            onInspect={showActivity}
+            onReload={() => void data.reload()}
           />
         )}
 
@@ -1702,8 +1688,7 @@ export function RunView({ id }: { id: string }) {
                   if (w.id.startsWith("delegate/") || w.id.startsWith("delegate:")) {
                     navigate(subagentRoute(id, w.id));
                   } else {
-                    setLens("stream");
-                    inspectAgent(w.id);
+                    showActivity(w.id);
                   }
                 }}
               >
@@ -1717,7 +1702,7 @@ export function RunView({ id }: { id: string }) {
                 type="button"
                 className="subagent-live-chip"
                 onClick={() => setLens("swarm")}
-                title="Open Swarm roster"
+                title="Open Agents"
               >
                 <span className="subagent-live-dot" aria-hidden />
                 <span className="mono">{activeSwarmCount} active</span>

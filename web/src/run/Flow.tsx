@@ -1383,6 +1383,17 @@ export function FlowSkeleton() {
   );
 }
 
+/** Match the plan on the first turn, then show only agents that participated. */
+export function participants(list: Surface[], mode: RunDetail["mode"], phase: Phase, callsOnly: boolean) {
+  return list.filter((s) => {
+    if (s.calls.length) return true;
+    if (callsOnly || (s.id === "master" && mode === "agent")) return false;
+    return s.id === "master" || s.role === "worker"
+      || (s.id === "reviewer" && phase === "reviewing")
+      || (s.id === "verifier" && phase === "verifying");
+  });
+}
+
 export function Flow({
   detail,
   list,
@@ -1431,18 +1442,7 @@ export function Flow({
   const pending = approvals ?? [];
   const pendingInteractions = interactions ?? [];
   const shown = useMemo(
-    () =>
-      list.filter((s) => {
-        if (s.calls.length > 0) return true;
-        // Direct Agent threads skip master planning, so do not render an empty waiting Master card.
-        if (s.id === "master" && detail.mode === "agent") return false;
-        // A later turn shows only who took part in it; the first shows the whole plan.
-        if (later || turn?.past) return false;
-        if (s.id === "master" || s.role === "worker") return true;
-        if (s.id === "reviewer" && detail.phase === "reviewing") return true;
-        if (s.id === "verifier" && detail.phase === "verifying") return true;
-        return false;
-      }),
+    () => participants(list, detail.mode, detail.phase, later || !!turn?.past),
     [list, detail.mode, detail.phase, later, turn?.past],
   );
 

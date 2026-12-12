@@ -54,6 +54,8 @@ import {
 } from "../components/CodeDiff";
 
 export function ReviewLens({
+  scope,
+  setScope,
   id,
   detail,
   diffStats,
@@ -65,6 +67,8 @@ export function ReviewLens({
   onPreviewStatusChange,
 }: {
   id: string;
+  scope: string | null;
+  setScope: (unit: string | null) => void;
   detail: RunDetail;
   diffStats: DiffStats | null;
   ghReady: boolean;
@@ -76,7 +80,6 @@ export function ReviewLens({
 }) {
   const prefs = usePrefs();
   const pages = detail.plan?.pages ?? [];
-  const [scope, setScope] = useState<"run" | string>("run");
   const [rawDiff, setRawDiff] = useState<string>("");
   const narrow = useNarrow();
   const [loading, setLoading] = useState(true);
@@ -168,7 +171,7 @@ export function ReviewLens({
     let alive = true;
     setLoading(true);
     setError(null);
-    const req = scope === "run" ? api.diff(id, "run") : api.diff(id, "page", scope);
+    const req = scope === null ? api.diff(id, "run") : api.diff(id, "page", scope);
     req
       .then((res) => {
         if (!alive) return;
@@ -232,7 +235,7 @@ export function ReviewLens({
   }, [files, find, activeLayer, tourByPath, tourOrderByPath]);
 
   const ownerForFile = (filePath: string): string => {
-    if (scope !== "run") return `page:${scope}`;
+    if (scope !== null) return `page:${scope}`;
     for (const p of pages) {
       if (globMatch(p.owned_glob, filePath)) return `page:${p.id}`;
     }
@@ -847,7 +850,7 @@ export function ReviewLens({
       <div className={`review-body ${showPreview ? "with-preview" : ""}`}>
         {/* Left Layers, Unit & File Rail */}
         <details className="review-scopes" open={!narrow}>
-          <summary>Browse changes</summary>
+          <summary>{scope ? `Changes in ${scope}` : "Browse changes"}</summary>
           <aside className="review-rail" aria-label="Diff scopes">
           {tour && tour.layers.length > 0 && (
             <div className="review-tour-block" data-testid="review-tour-layers">
@@ -880,8 +883,8 @@ export function ReviewLens({
           <div className="review-rail-title">Units</div>
           <button
             type="button"
-            className={`review-scope-btn ${scope === "run" ? "on" : ""}`}
-            onClick={() => setScope("run")}
+            className={`review-scope-btn ${scope === null ? "on" : ""}`}
+            onClick={() => setScope(null)}
           >
             <span>All changes</span>
             {totalStat && <span className="mono small diff-add">+{totalStat.added}</span>}
@@ -892,6 +895,7 @@ export function ReviewLens({
               <button
                 key={p.id}
                 type="button"
+                aria-pressed={scope === p.id}
                 className={`review-scope-btn ${scope === p.id ? "on" : ""}`}
                 onClick={() => setScope(p.id)}
               >

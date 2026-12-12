@@ -70,7 +70,7 @@ export interface Prefs {
   chatSendMode: "queue" | "steer";
   /** Last seen terminal state fingerprint per run id, so runs finishing elsewhere stay bold until opened (H1). */
   seenRuns: Record<string, string>;
-  /** Unified vs Split side-by-side layout across FilesPanel, DiffTab, and ReviewLens. */
+  /** Unified vs Split side-by-side layout across FilesPanel, AttemptsTab, and ReviewLens. */
   diffStyle: DiffStylePref;
   /** Root UI font size in pixels (13–16, default 14). */
   fontScale: FontScalePref;

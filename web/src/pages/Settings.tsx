@@ -1169,7 +1169,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Diff layout" note="Applies across Files, Run Diff, and Review Studio.">
+      <Section title="Diff layout" note="Applies across Files, Attempts and Review.">
         <div className="seg" role="radiogroup" aria-label="Default diff layout">
           {(["unified", "split"] as const).map((mode) => (
             <button

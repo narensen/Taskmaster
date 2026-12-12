@@ -149,3 +149,30 @@ test("Review recovers a failed diff and keeps edits after a failed save", async 
   await page.getByRole("button", { name: "Cancel", exact: true }).last().click();
   await expect(editor).toHaveValue("Updated receipt");
 });
+
+test("Attempts recovers saved patches without duplicating the current run review", async ({ daemon, openFixture, page }) => {
+  await finishedRun(daemon.fixture!, "attempt-history", planForPage("catalog"));
+  let failed = true;
+  await page.route("**/api/runs/attempt-history/attempts/*", route => failed
+    ? route.fulfill({ status: 503, json: { error: "raw error" } })
+    : route.fulfill({ json: { attempts: [{ outcome: "merged", diff: "diff --git a/catalog.ts b/catalog.ts\n--- a/catalog.ts\n+++ b/catalog.ts\n@@ -1 +1 @@\n-const limit = 10;\n+const limit = 20;\n" }] } }));
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+    await openFixture("/runs/attempt-history");
+    await page.getByRole("button", { name: "Show side panel" }).click();
+    await page.getByRole("tab", { name: "Attempts" }).click();
+    const panel = page.getByTestId("right-panel");
+    if (failed) {
+      await expect(panel).toContainText("Couldn’t load attempts");
+      failed = false;
+      await panel.getByRole("button", { name: "Try again" }).click();
+    }
+    await expect(panel).toContainText("catalog.ts");
+    await expect(panel.getByRole("tab", { name: "Diff" })).toHaveCount(0);
+    expect(await panel.locator(".toolbar").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (process.env.TM_ATTEMPT_SHOTS && width !== 320) {
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({ path: process.env.TM_ATTEMPT_SHOTS + "/" + (width === 1440 ? "d" : "m") + "-attempts.png" });
+    }
+  }
+});

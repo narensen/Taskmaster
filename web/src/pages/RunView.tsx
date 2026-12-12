@@ -2,7 +2,7 @@ import "./RunView.css";
 import { useNarrow } from "../shell/useNarrow";
 // A run is a clean T3 Code-style activity thread: live headline on top, your prompt,
 // Master with its Overall Plan, and each parallel Worker with click-to-inspect activity
-// and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
+// and accessed files. A toggleable side panel holds files, attempts, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, Crosshair, FileCode2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
@@ -23,7 +23,7 @@ import { Link, navigate } from "../router";
 import { setRunChrome } from "../shell/runChrome";
 import { Problem } from "../ui";
 import { ApprovalDock } from "../run/ApprovalDock";
-import { DiffTab, type Scope } from "../run/Diff";
+import { AttemptsTab } from "../run/Diff";
 import { Flow, FlowSkeleton, fileTarget, subagentRoute } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
 import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
@@ -54,16 +54,17 @@ const views = [
 type Lens = (typeof views)[number][0];
 type StreamFilter = "all" | "active" | "edits" | "issues";
 
-const PANELS = ["files", "diff", "preview", "computer", "terminal"] as const;
+const PANELS = ["files", "attempts", "preview", "computer", "terminal"] as const;
 const TAB_LABEL: Record<(typeof PANELS)[number], string> = {
   files: "Files",
-  diff: "Diff",
+  attempts: "Attempts",
   preview: "Preview",
   computer: "Computer",
   terminal: "Terminal",
 };
 
 function panelTab(saved: string | undefined): (typeof PANELS)[number] {
+  if (saved === "diff") return "attempts";
   if (saved === "browser" || saved === "search") return "preview";
   if (saved && (PANELS as readonly string[]).includes(saved)) return saved as (typeof PANELS)[number];
   return "files";
@@ -481,7 +482,7 @@ export function RunView({ id }: { id: string }) {
   const [fileOpen, setFileOpen] = useState<{ path: string; line?: number; n: number } | null>(null);
   const splitPanel = usePanelRef();
   const split = useDefaultLayout({ id: "taskmaster-run", storage: localStorage });
-  const [diffRequest, setDiffRequest] = useState<{ scope: Scope; page?: string; attempt?: number; n: number } | null>(null);
+  const [reviewUnit, setReviewUnit] = useState<string | null>(null);
   const [diffStats, setDiffStats] = useState<DiffStats | null>(null);
   // Opening a file in one run should never steal space from the next one.
   // Keep tabs mounted once used so hiding the panel preserves local edits.
@@ -621,7 +622,8 @@ export function RunView({ id }: { id: string }) {
   }, [id, detail?.branch, phase, pageStatesKey]);
 
   const openPageDiff = useCallback((page: string) => {
-    emit("diff", { scope: "page", page });
+    setReviewUnit(page);
+    setLens("review");
   }, []);
 
   const restartWorker = useCallback(
@@ -826,10 +828,6 @@ export function RunView({ id }: { id: string }) {
   useOn("files-toggle", () => {
     if (tab === "files" && panelOpen && !narrow) setPanelOpen(false);
     else openTab("files");
-  });
-  useOn<{ scope: Scope; page?: string; attempt?: number }>("diff", (req) => {
-    setDiffRequest({ ...req, n: Date.now() });
-    openTab("diff");
   });
   useOn<Chip>("chip-jump", (chip) => {
     if (chip.kind === "file") {
@@ -1108,7 +1106,7 @@ export function RunView({ id }: { id: string }) {
       </div>
       <div className="panel-body">
         {panelReady && tab === "files" && <FilesPanel run={id} open={fileOpen} layout="vertical" visible={sideVisible} />}
-        {panelReady && tab === "diff" && <DiffTab run={id} detail={detail} request={diffRequest} visible={sideVisible} />}
+        {panelReady && tab === "attempts" && <AttemptsTab run={id} detail={detail} visible={sideVisible} />}
         {panelReady && tab === "preview" && (
           <div className="preview-stack">
             <LivePreview
@@ -1157,7 +1155,7 @@ export function RunView({ id }: { id: string }) {
               className="agent-diff-btn mono"
               data-testid="run-diff-stat"
               title={`View full run diff (${totalDiff.files} file${totalDiff.files === 1 ? "" : "s"})`}
-              onClick={() => emit("diff", { scope: "run" })}
+              onClick={() => { setReviewUnit(null); setLens("review"); }}
             >
               <span className="diff-add">+{totalDiff.added}</span>
               {totalDiff.removed > 0 && <span className="diff-del">-{totalDiff.removed}</span>}
@@ -1379,6 +1377,8 @@ export function RunView({ id }: { id: string }) {
         {lens === "review" && (
           <ReviewLens
             id={id}
+            scope={reviewUnit}
+            setScope={setReviewUnit}
             detail={detail}
             diffStats={diffStats}
             ghReady={!!gh}
@@ -1476,7 +1476,7 @@ export function RunView({ id }: { id: string }) {
               <EndLine
                 detail={detail}
                 diffStats={diffStats}
-                onDiff={() => setLens("review")}
+                onDiff={() => { setReviewUnit(null); setLens("review"); }}
                 onPreview={() => openLivePreview()}
                 onRetry={() => {
                   void data.reload();

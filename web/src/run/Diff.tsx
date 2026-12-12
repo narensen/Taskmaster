@@ -1,13 +1,11 @@
-// The diff tab: this attempt, this page, or the whole run against where it started. Find
-// in the open diff, mark a file viewed until it changes again, and click a changed line's
-// gutter to queue a comment to that page's worker as fix text for its next repair.
-
+// Stored worker attempts have their own history. Current changes belong in Review.
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type Attempt, type RunDetail } from "../api";
+import { api, type RunDetail } from "../api";
 import { KnownPath, openPathMenu, resolvedPath } from "../paths";
 import { toast } from "../overlay";
 import { prefs, setPrefs, usePrefs } from "../prefs";
-import { globMatch } from "./model";
+import { useQuery } from "@tanstack/react-query";
+import { Loading, Problem } from "../ui";
 import { useReviewComments, type ReviewComment } from "./reviewDrafts";
 import { SelectMenu } from "../components/SelectMenu";
 import {
@@ -19,7 +17,6 @@ import {
   type DiffStyle,
 } from "../components/CodeDiff";
 
-export type Scope = "attempt" | "page" | "run";
 
 interface Line {
   kind: "add" | "del" | "ctx" | "hunk";
@@ -104,24 +101,18 @@ const AUTO_COLLAPSE_FILE_LINES = 300;
 const AUTO_COLLAPSE_TOTAL_LINES = 800;
 const MAX_LINES_PER_FILE = 400;
 
-export function DiffTab({
-  run,
-  detail,
-  request,
-  visible = true,
-}: {
-  run: string;
-  detail: RunDetail | null;
-  request: { scope: Scope; page?: string; attempt?: number; n: number } | null;
-  visible?: boolean;
-}) {
+export function AttemptsTab({ run, detail, visible }: { run: string; detail: RunDetail | null; visible: boolean }) {
   const pages = detail?.plan?.pages ?? [];
-  const [scope, setScope] = useState<Scope>(request?.scope ?? "run");
-  const [page, setPage] = useState<string>(request?.page ?? pages[0]?.id ?? "");
-  const [attempt, setAttempt] = useState<number>(request?.attempt ?? 0);
-  const [attempts, setAttempts] = useState<Attempt[]>([]);
-  const [text, setText] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
+  const [unit, setUnit] = useState("");
+  const page = unit || pages[0]?.id || "";
+  const [attempt, setAttempt] = useState(0);
+  const history = useQuery({
+    queryKey: ["attempts", run, page, detail?.phase],
+    queryFn: () => api.attempts(run, page),
+    enabled: visible && !!page, retry: false, gcTime: 0, networkMode: "always",
+  });
+  const attempts = history.data ?? [];
+  const text = attempts[attempt]?.diff ?? "";
   const [find, setFind] = useState("");
   const [hit, setHit] = useState(0);
   const [comment, setComment] = useState<{ file: string; line: number; text: string } | null>(null);
@@ -135,41 +126,6 @@ export function DiffTab({
     setOpenFiles({});
     setFullFiles({});
   }, [text]);
-
-  useEffect(() => {
-    if (!request) return;
-    setScope(request.scope);
-    if (request.page) setPage(request.page);
-    if (request.attempt !== undefined) setAttempt(request.attempt);
-  }, [request]);
-
-  useEffect(() => {
-    if (!page && pages[0]) setPage(pages[0].id);
-  }, [pages, page]);
-
-  useEffect(() => {
-    if (!visible || !page) return;
-    api.attempts(run, page).then(setAttempts).catch(() => setAttempts([]));
-  }, [visible, run, page]);
-
-  useEffect(() => {
-    if (!visible) return;
-    setError(null);
-    if (scope === "attempt") {
-      const a = attempts[attempt];
-      setText(a?.diff ?? "");
-      if (!a) setError(attempts.length ? "Pick an attempt." : "This page has no stored attempt.");
-      else if (!a.diff) setError("This attempt kept no diff.");
-      return;
-    }
-    api
-      .diff(run, scope, scope === "page" ? page : undefined)
-      .then((d) => setText(d.diff))
-      .catch((err) => {
-        setText("");
-        setError(err instanceof Error ? err.message : String(err));
-      });
-  }, [visible, run, scope, page, attempt, attempts, detail?.phase]);
 
   const files = useMemo(() => parseDiff(text), [text]);
   const totalLines = useMemo(() => files.reduce((n, f) => n + f.lines.length, 0), [files]);
@@ -200,22 +156,14 @@ export function DiffTab({
     m?.scrollIntoView({ block: "center" });
   }, [hit, find, files]);
 
-  const owner = (file: string): string | null => {
-    if (scope !== "run") return page || null;
-    return pages.find((pg) => globMatch(pg.owned_glob, file))?.id ?? null;
-  };
-
-  const ownerTarget = (file: string): string => {
-    const pg = owner(file);
-    return pg ? `page:${pg}` : "master";
-  };
+  const ownerTarget = () => `page:${page}`;
 
   const viewedKey = (file: string) => `${run}:${file}`;
   const isViewed = (f: FileDiff) => p.viewed[viewedKey(f.path)] === f.hash;
 
   const submit = () => {
     if (!comment || !comment.text.trim()) return;
-    addDraft(comment.file, comment.line, comment.text.trim(), ownerTarget(comment.file));
+    addDraft(comment.file, comment.line, comment.text.trim(), ownerTarget());
     setComment(null);
   };
 
@@ -228,8 +176,8 @@ export function DiffTab({
           `${res.count} comment${res.count === 1 ? "" : "s"} grouped by owning worker in one turn.`,
         );
       }
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t send the review notes. Try again.");
     }
   };
 
@@ -238,60 +186,45 @@ export function DiffTab({
   return (
     <div className="diff-tab">
       <div className="toolbar">
-        <div className="seg" role="radiogroup" aria-label="Diff scope">
-          {(["attempt", "page", "run"] as Scope[]).map((s) => (
-            <button key={s} role="radio" aria-checked={scope === s} className={scope === s ? "on" : ""} onClick={() => setScope(s)}>
-              {s === "attempt" ? "this attempt" : s === "page" ? "this page" : "whole run"}
+        {page && <SelectMenu variant="inline" ariaLabel="Unit" value={page}
+          options={pages.map(pg => ({ value: pg.id, label: pg.id }))}
+          onChange={id => { setUnit(id); setAttempt(0); setComment(null); }} />}
+        {attempts.length > 0 && <SelectMenu variant="inline" ariaLabel="Attempt" value={String(attempt)}
+          options={attempts.map((a, i) => ({ value: String(i), label: `#${i + 1} ${a.outcome}` }))}
+          onChange={v => { setAttempt(Number(v)); setComment(null); }} />}
+        {text && <>
+          <input
+            className="find"
+            aria-label="Find in attempt" placeholder="Find in attempt"
+            value={find}
+            onChange={(e) => {
+              setFind(e.target.value);
+              setHit(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") setHit((h) => (e.shiftKey ? h - 1 + hits : h + 1) % Math.max(1, hits));
+            }}
+          />
+          {find && <span className="muted small">{hits ? `${(hit % hits) + 1}/${hits}` : "0/0"}</span>}
+          <DiffStyleToggle value={p.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
+          {drafts.length > 0 && (
+            <button
+              type="button"
+              className="primary small"
+              data-testid="send-review-notes"
+              disabled={sendingDrafts}
+              onClick={() => void sendAll()}
+              title={`Send ${drafts.length} draft comment${drafts.length === 1 ? "" : "s"} as ${draftOwnerCount} worker note${draftOwnerCount === 1 ? "" : "s"}`}
+            >
+              {sendingDrafts ? "Sending…" : `Send ${draftOwnerCount} note${draftOwnerCount === 1 ? "" : "s"} (${drafts.length})`}
             </button>
-          ))}
-        </div>
-        {scope !== "run" && (
-          <SelectMenu
-            variant="inline"
-            ariaLabel="Page"
-            value={page}
-            options={pages.map((pg) => ({ value: pg.id, label: pg.id }))}
-            onChange={setPage}
-          />
-        )}
-        {scope === "attempt" && (
-          <SelectMenu
-            variant="inline"
-            ariaLabel="Attempt"
-            value={String(attempt)}
-            options={attempts.map((a, i) => ({ value: String(i), label: `#${i + 1} ${a.outcome}` }))}
-            onChange={(v) => setAttempt(Number(v))}
-          />
-        )}
-        <input
-          className="find"
-          placeholder="Find in diff"
-          value={find}
-          onChange={(e) => {
-            setFind(e.target.value);
-            setHit(0);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") setHit((h) => (e.shiftKey ? h - 1 + hits : h + 1) % Math.max(1, hits));
-          }}
-        />
-        {find && <span className="muted small">{hits ? `${(hit % hits) + 1}/${hits}` : "0/0"}</span>}
-        <DiffStyleToggle value={p.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
-        {drafts.length > 0 && (
-          <button
-            type="button"
-            className="primary small"
-            data-testid="send-review-notes"
-            disabled={sendingDrafts}
-            onClick={() => void sendAll()}
-            title={`Send ${drafts.length} draft comment${drafts.length === 1 ? "" : "s"} as ${draftOwnerCount} worker note${draftOwnerCount === 1 ? "" : "s"}`}
-          >
-            {sendingDrafts ? "Sending…" : `Send ${draftOwnerCount} note${draftOwnerCount === 1 ? "" : "s"} (${drafts.length})`}
-          </button>
-        )}
+          )}
+        </>}
       </div>
-      {error && <div className="tab-empty">{error}</div>}
-      {!error && files.length === 0 && <div className="tab-empty">No changes in this scope.</div>}
+      {!page ? <div className="tab-empty">No units in this run.</div> :
+        history.isPending ? <Loading label="Loading attempts" /> :
+        history.error ? <Problem error="Couldn’t load attempts for this unit." onRetry={() => void history.refetch()} /> :
+        !files.length && <div className="tab-empty">{attempts.length ? "No changes were saved for this attempt." : "No attempts recorded for this unit."}</div>}
       <div className="diff-body" ref={body}>
         {files.map((f) => {
           const viewed = isViewed(f);

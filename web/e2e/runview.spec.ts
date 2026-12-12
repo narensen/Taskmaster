@@ -63,15 +63,17 @@ test("run view shows live headline, reasoning glimpses, Master overall plan, and
     await expect(worker.getByTestId("agent-headline")).toHaveAttribute("aria-expanded", "false");
     await expect(worker.getByTestId("agent-activity")).toHaveCount(0);
 
-    // Per-worker and total diff stats render and clicking opens the scoped Diff tab
+    // Per-worker and total diff stats render and clicking opens Review for that unit
     await expect(page.getByTestId("run-diff-stat")).toBeVisible();
     const workerDiff = worker.getByTestId("worker-diff-stat");
     await expect(workerDiff).toBeVisible();
     await expect(workerDiff).toContainText(/\+\d+/);
     await workerDiff.click();
-    const rightPanel = page.getByTestId("right-panel");
-    await expect(rightPanel).toBeVisible();
-    await expect(rightPanel.getByRole("tab", { name: "Diff" })).toHaveAttribute("aria-selected", "true");
+    const review = page.getByTestId("review-lens");
+    await expect(review).toBeVisible();
+    await expect(review.getByRole("button", { name: /home/, pressed: true })).toBeVisible();
+    await page.getByTestId("run-diff-stat").click();
+    await expect(review.locator("summary").filter({ hasText: "Browse changes" })).toBeVisible();
 
     // Contrast holds in both dark and light themes on the redesigned Run View
     expect(await lowContrast(page)).toEqual([]);

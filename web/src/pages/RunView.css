@@ -247,3 +247,13 @@
   .shell .run .flow-end .flow-role h2 { width: 100%; }
   .shell .review-hunk-actions button { min-height: 36px; }
 }
+
+.run .diff-tab { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.run .diff-tab .diff-body { min-height: 0; overflow: auto; }
+.run .diff-tab .toolbar { gap: 8px; flex-wrap: wrap; }
+.run .diff-tab .toolbar .find { flex: 1 1 130px; min-width: 0; }
+.run .diff-tab .diff-file-head { flex-wrap: wrap; }
+.run .diff-tab .diff-file-head :is(.diff-add,.diff-del) { padding: 0; background: transparent; }
+@media (max-width: 700px) {
+  .run .diff-tab .toolbar :is(button,input) { min-height: 40px; }
+}

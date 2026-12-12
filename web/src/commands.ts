@@ -181,7 +181,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
     list.push({ id: "agent-verifier", label: "Verifier", group: "Agent", run: () => ctx.focusAgent("verifier") });
     for (const [tab, label] of [
       ["files", "Files"],
-      ["diff", "Diff"],
+      ["attempts", "Attempts"],
       ["preview", "Preview"],
       ["terminal", "Terminal"],
     ] as const) {

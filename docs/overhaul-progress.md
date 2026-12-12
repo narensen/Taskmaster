@@ -1,6 +1,6 @@
 # Taskmaster overhaul · local milestone report
 
-The baseline is `163a1c1`. All commits are local. The numbered directories contain real Chromium screenshots at 1440 × 900 and 390 × 844 from isolated projects. The phone column shows the web app. Subagent, attempt, tracker and review examples use scripted responses. Device testing is still due.
+The baseline is `163a1c1`. All commits are local. The numbered directories contain real Chromium screenshots at 1440 × 900 and 390 × 844 from isolated projects. The phone column shows the web app. Conversation history, subagent, attempt, tracker and review examples use scripted responses. Device testing is still due.
 
 ## Evidence
 
@@ -39,12 +39,14 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Review report | [Desktop](ui-shots/03-runs/d-review.png) | [Phone](ui-shots/03-runs/m-review.png) |
 | Saved worker attempts | [Desktop](ui-shots/03-runs/d-attempts.png) | [Phone](ui-shots/03-runs/m-attempts.png) |
 | Computer settings | [Desktop](ui-shots/05-settings/d-computer-settings.png) | [Phone](ui-shots/05-settings/m-computer-settings.png) |
+| Long conversations | [Desktop](ui-shots/03-runs/d-history.png) | [Phone](ui-shots/03-runs/m-history.png) |
+| History retry | [Desktop](ui-shots/03-runs/d-history-retry.png) | [Phone](ui-shots/03-runs/m-history-retry.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
 ## Local verification during milestone 03
 
-Workspace Clippy passed with warnings denied. All 1,020 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 134 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,020 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 137 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -673,4 +675,37 @@ Added paired Computer settings captures after checking the form below the naviga
 docs/ui-audit.md                                  | +5 -0
 docs/ui-shots/05-settings/d-computer-settings.png | binary · 149,882 bytes
 docs/ui-shots/05-settings/m-computer-settings.png | binary · 55,637 bytes
+```
+
+### `ea45ba6` Report run and settings verification with paired screenshots and commit statistics
+
+Recorded the previous run and settings milestone with 68 screenshot links.
+
+```text
+docs/overhaul-progress.md | +309 -3
+```
+
+### `94bcba3` Bound initial run history and recover interrupted searches without retry loops
+
+Render 20 recent turns, open distant matches directly and retry interrupted reads at the same cursor.
+
+```text
+web/e2e/run-history.spec.ts    | +80 -0
+web/src/api.ts                 | +1 -1
+web/src/pages/RunView.css      | +24 -0
+web/src/pages/RunView.tsx      | +49 -31
+web/src/pages/SubagentView.tsx | +8 -17
+web/src/run/model.ts           | +51 -24
+```
+
+### `3344e77` Record conversation history and retry behavior at both widths
+
+Documented the long conversation and recovery checks with paired captures.
+
+```text
+docs/ui-audit.md                          | +2 -1
+docs/ui-shots/03-runs/d-history-retry.png | binary · 115,004 bytes
+docs/ui-shots/03-runs/d-history.png       | binary · 115,915 bytes
+docs/ui-shots/03-runs/m-history-retry.png | binary · 62,758 bytes
+docs/ui-shots/03-runs/m-history.png       | binary · 60,623 bytes
 ```

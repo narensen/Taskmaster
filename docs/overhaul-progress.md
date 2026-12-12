@@ -1,6 +1,6 @@
 # Taskmaster overhaul · local milestone report
 
-The baseline is `163a1c1`. All commits are local. The numbered directories contain real Chromium screenshots at 1440 × 900 and 390 × 844 from isolated projects. The phone column shows the web app. Device testing is still due.
+The baseline is `163a1c1`. All commits are local. The numbered directories contain real Chromium screenshots at 1440 × 900 and 390 × 844 from isolated projects. The phone column shows the web app. Subagent, attempt, tracker and review examples use scripted responses. Device testing is still due.
 
 ## Evidence
 
@@ -22,12 +22,29 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Bots in light mode | [Desktop](ui-shots/04-bots/d-bots-light.png) | [Phone](ui-shots/04-bots/m-bots-light.png) |
 | New bot | [Desktop](ui-shots/04-bots/d-editor.png) | [Phone](ui-shots/04-bots/m-editor.png) |
 | Directory error | [Desktop](ui-shots/04-bots/d-boterror.png) | [Phone](ui-shots/04-bots/m-boterror.png) |
+| Run activity | [Desktop](ui-shots/03-runs/d-run.png) | [Phone](ui-shots/03-runs/m-run.png) |
+| Agents | [Desktop](ui-shots/03-runs/d-run-Agents.png) | [Phone](ui-shots/03-runs/m-run-Agents.png) |
+| Plan | [Desktop](ui-shots/03-runs/d-run-Plan.png) | [Phone](ui-shots/03-runs/m-run-Plan.png) |
+| Review | [Desktop](ui-shots/03-runs/d-run-Review.png) | [Phone](ui-shots/03-runs/m-run-Review.png) |
+| Review tools | [Desktop](ui-shots/03-runs/d-review-tools.png) | [Phone](ui-shots/03-runs/m-review-tools.png) |
+| Checkpoints | [Desktop](ui-shots/03-runs/d-checkpoints.png) | [Phone](ui-shots/03-runs/m-checkpoints.png) |
+| Result | [Desktop](ui-shots/03-runs/d-summary.png) | [Phone](ui-shots/03-runs/m-summary.png) |
+| Usage | [Desktop](ui-shots/03-runs/d-run-Usage.png) | [Phone](ui-shots/03-runs/m-run-Usage.png) |
+| Run subagent | [Desktop](ui-shots/03-runs/d-subagent.png) | [Phone](ui-shots/03-runs/m-subagent.png) |
+| Bot subagent | [Desktop](ui-shots/03-runs/d-botagent.png) | [Phone](ui-shots/03-runs/m-botagent.png) |
+| Reviews | [Desktop](ui-shots/03-runs/d-reviews.png) | [Phone](ui-shots/03-runs/m-reviews.png) |
+| New review | [Desktop](ui-shots/03-runs/d-newreview.png) | [Phone](ui-shots/03-runs/m-newreview.png) |
+| Issues | [Desktop](ui-shots/03-runs/d-issues.png) | [Phone](ui-shots/03-runs/m-issues.png) |
+| Reviews retry | [Desktop](ui-shots/03-runs/d-reviewerror.png) | [Phone](ui-shots/03-runs/m-reviewerror.png) |
+| Review report | [Desktop](ui-shots/03-runs/d-review.png) | [Phone](ui-shots/03-runs/m-review.png) |
+| Saved worker attempts | [Desktop](ui-shots/03-runs/d-attempts.png) | [Phone](ui-shots/03-runs/m-attempts.png) |
+| Computer settings | [Desktop](ui-shots/05-settings/d-computer-settings.png) | [Phone](ui-shots/05-settings/m-computer-settings.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Verification through milestone 02
+## Local verification during milestone 03
 
-Workspace Clippy passed with warnings denied. All 1,018 workspace tests passed. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 118 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,020 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 134 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -367,4 +384,293 @@ docs/ui-shots/04-bots/m-boterror.png      | binary · 24,660 bytes
 docs/ui-shots/04-bots/m-bots-light.png    | binary · 27,341 bytes
 docs/ui-shots/04-bots/m-bots.png          | binary · 26,792 bytes
 docs/ui-shots/04-bots/m-editor.png        | binary · 31,481 bytes
+```
+
+### `f6db2d5` Record local milestone statistics, verification and screenshot pairs
+
+Indexed local verification, captures and per-file changes through the start milestone.
+
+```text
+docs/overhaul-progress.md | +370 -0
+```
+
+### `138b7e8` Isolate scripted browser providers from unrelated installed CLIs
+
+Restricted the scripted provider fixture to its own tools for reproducible runs.
+
+```text
+web/e2e/setup.ts | +4 -1
+```
+
+### `8acb866` Open run tools on demand and fit all five views at phone width
+
+Gave the main thread the full pane and made all five views accessible at 320px.
+
+```text
+web/e2e/run-navigation.spec.ts | +30 -0
+web/src/overlay.tsx            | +16 -21
+web/src/pages/RunView.css      | +66 -0
+web/src/pages/RunView.tsx      | +45 -144
+web/src/prefs.ts               | +0 -3
+```
+
+### `f02d58b` Show recorded agents on every run and recover worker updates independently
+
+Linked participants to their activity and isolated worker board errors.
+
+```text
+web/e2e/run-navigation.spec.ts | +32 -1
+web/src/pages/RunView.css      | +38 -0
+web/src/pages/RunView.tsx      | +25 -40
+web/src/query.ts               | +2 -2
+web/src/run/Flow.tsx           | +12 -12
+web/src/run/SwarmLens.tsx      | +326 -270
+```
+
+### `fa0b10a` Report recorded check results independently of merges, requests and warnings
+
+Separated observed check verdicts from tool calls and merge status across clients.
+
+```text
+crates/tm-daemon/src/report.rs         | +108 -64
+mobile/src/screens/RunDetailScreen.tsx | +11 -0
+mobile/src/types.ts                    | +3 -0
+web/e2e/run-navigation.spec.ts         | +22 -0
+web/src/api.ts                         | +1 -1
+web/src/pages/RunView.css              | +6 -0
+web/src/pages/RunView.tsx              | +16 -44
+web/src/run/MissionLens.tsx            | +1 -1
+web/src/run/ReviewLens.tsx             | +11 -14
+```
+
+### `602670c` Fit plan dependencies to each pane and balance usage metrics
+
+Used a readable ordered plan for narrow panes and balanced the metrics grid.
+
+```text
+web/e2e/run-navigation.spec.ts | +19 -0
+web/src/pages/RunView.css      | +47 -0
+web/src/run/MissionLens.tsx    | +42 -20
+```
+
+### `97c7000` Consolidate checkpoints in Activity with retry, fork settings and confirmed restore
+
+Kept checkpoint history and confirmed restore in one place.
+
+```text
+web/e2e/ade-runs.spec.ts       | +7 -4
+web/e2e/fixes.spec.ts          | +1 -1
+web/e2e/run-navigation.spec.ts | +18 -0
+web/src/api.ts                 | +1 -5
+web/src/pages/RunView.css      | +7 -0
+web/src/pages/RunView.tsx      | +2 -31
+web/src/run/RunMilestones.tsx  | +93 -196
+web/src/run/TelemetryLens.tsx  | +2 -123
+```
+
+### `ec1bab7` Prioritize changed files, recover failed reviews and protect unsaved edits
+
+Moved secondary actions behind Review tools and protected unsaved file changes.
+
+```text
+web/e2e/appearance.ts          | +24 -0
+web/e2e/fixes.spec.ts          | +1 -0
+web/e2e/parity.spec.ts         | +2 -2
+web/e2e/phase3.spec.ts         | +1 -0
+web/e2e/production.spec.ts     | +1 -1
+web/e2e/run-navigation.spec.ts | +32 -1
+web/e2e/start.spec.ts          | +2 -23
+web/src/pages/RunView.css      | +85 -0
+web/src/pages/RunView.tsx      | +3 -6
+web/src/run/ReviewLens.tsx     | +218 -231
+```
+
+### `70bde5f` Require Python integration tools in CI and explain missing local dependencies
+
+Made missing Python integration dependencies fail the strict CI run.
+
+```text
+.github/workflows/ci.yml          | +1 -0
+crates/tm-daemon/src/doc_tools.rs | +16 -0
+crates/tm-daemon/src/gates.rs     | +3 -0
+crates/tm-daemon/src/tests.rs     | +17 -0
+```
+
+### `89ea772` Keep the streamed plan payload out of finished run summaries
+
+Kept serialized plan chunks in the transcript while showing prose in the result.
+
+```text
+crates/tm-daemon/src/report.rs | +32 -1
+web/e2e/production.spec.ts     | +1 -0
+```
+
+### `56b3b12` Preserve occupied worktrees when preparing and retiring run checkouts
+
+Preserved uncommitted files in locked and occupied worker directories during retries.
+
+```text
+crates/tm-daemon/src/api/desk.rs | +0 -4
+crates/tm-daemon/src/engine.rs   | +16 -24
+crates/tm-daemon/src/preview.rs  | +1 -4
+```
+
+### `a2cf867` Record run-view fixes and paired desktop and phone captures
+
+Paired eight desktop and phone captures with the run issue register.
+
+```text
+docs/overhaul-decisions.md               | +5 -1
+docs/ui-audit.md                         | +8 -2
+docs/ui-shots/03-runs/d-checkpoints.png  | binary · 134,119 bytes
+docs/ui-shots/03-runs/d-review-tools.png | binary · 154,295 bytes
+docs/ui-shots/03-runs/d-run-Agents.png   | binary · 110,801 bytes
+docs/ui-shots/03-runs/d-run-Plan.png     | binary · 123,027 bytes
+docs/ui-shots/03-runs/d-run-Review.png   | binary · 155,539 bytes
+docs/ui-shots/03-runs/d-run-Usage.png    | binary · 144,324 bytes
+docs/ui-shots/03-runs/d-run.png          | binary · 129,878 bytes
+docs/ui-shots/03-runs/d-summary.png      | binary · 141,627 bytes
+docs/ui-shots/03-runs/m-checkpoints.png  | binary · 51,886 bytes
+docs/ui-shots/03-runs/m-review-tools.png | binary · 57,103 bytes
+docs/ui-shots/03-runs/m-run-Agents.png   | binary · 50,122 bytes
+docs/ui-shots/03-runs/m-run-Plan.png     | binary · 54,563 bytes
+docs/ui-shots/03-runs/m-run-Review.png   | binary · 58,524 bytes
+docs/ui-shots/03-runs/m-run-Usage.png    | binary · 66,743 bytes
+docs/ui-shots/03-runs/m-run.png          | binary · 62,115 bytes
+docs/ui-shots/03-runs/m-summary.png      | binary · 70,579 bytes
+```
+
+### `4bfea17` Keep race comparisons readable on phones and recover interrupted results
+
+Stacked comparisons when narrow and blocked merges from stale results.
+
+```text
+web/e2e/race.spec.ts   | +30 -4
+web/src/api.ts         | +8 -7
+web/src/pages/Race.css | +38 -0
+web/src/pages/Race.tsx | +92 -85
+web/src/styles.css     | +6 -0
+```
+
+### `6175e6d` Make shared runs legible and preserve feedback through delivery failures
+
+Handled expired links, read-only shares, long snapshots and interrupted drafts.
+
+```text
+web/e2e/parity.spec.ts      | +2 -2
+web/e2e/shared-run.spec.ts  | +58 -0
+web/src/api.ts              | +1 -1
+web/src/format.ts           | +2 -2
+web/src/pages/SharedRun.css | +58 -0
+web/src/pages/SharedRun.tsx | +118 -153
+```
+
+### `9653fda` Recover subagent activity and coalesce bot session reads during streaming
+
+Tested sibling navigation and limited a 201-event burst to two successful reads including initial load.
+
+```text
+web/e2e/ade-runs.spec.ts       | +57 -1
+web/src/App.tsx                | +3 -3
+web/src/api.ts                 | +1 -1
+web/src/pages/SubagentView.css | +35 -0
+web/src/pages/SubagentView.tsx | +125 -99
+web/src/run/Flow.tsx           | +2 -2
+```
+
+### `ccc955b` Keep review drafts, distinguish cancelled checks and recover issue browsing
+
+Kept review drafts across tab changes, recovered tracker failures and distinguished cancellation.
+
+```text
+crates/tm-daemon/src/api.rs   | +1 -0
+crates/tm-daemon/src/tests.rs | +6 -1
+web/e2e/reviews.spec.ts       | +97 -0
+web/src/App.tsx               | +1 -1
+web/src/api.ts                | +6 -5
+web/src/pages/Reviews.css     | +64 -0
+web/src/pages/Reviews.tsx     | +210 -285
+```
+
+### `3c08b37` Document comparison, sharing, subagent and review behavior at both widths
+
+Captured reviews, issues, subagents, race and sharing and updated the audit.
+
+```text
+docs/ui-audit.md                        | +5 -2
+docs/ui-shots/03-runs/d-botagent.png    | binary · 58,306 bytes
+docs/ui-shots/03-runs/d-issues.png      | binary · 72,973 bytes
+docs/ui-shots/03-runs/d-newreview.png   | binary · 96,288 bytes
+docs/ui-shots/03-runs/d-race.png        | binary · 72,691 bytes
+docs/ui-shots/03-runs/d-review.png      | binary · 68,621 bytes
+docs/ui-shots/03-runs/d-reviewerror.png | binary · 66,531 bytes
+docs/ui-shots/03-runs/d-reviews.png     | binary · 68,589 bytes
+docs/ui-shots/03-runs/d-shared.png      | binary · 52,638 bytes
+docs/ui-shots/03-runs/d-subagent.png    | binary · 85,372 bytes
+docs/ui-shots/03-runs/m-botagent.png    | binary · 31,756 bytes
+docs/ui-shots/03-runs/m-issues.png      | binary · 33,609 bytes
+docs/ui-shots/03-runs/m-newreview.png   | binary · 55,470 bytes
+docs/ui-shots/03-runs/m-race.png        | binary · 36,680 bytes
+docs/ui-shots/03-runs/m-review.png      | binary · 25,943 bytes
+docs/ui-shots/03-runs/m-reviewerror.png | binary · 27,795 bytes
+docs/ui-shots/03-runs/m-reviews.png     | binary · 28,158 bytes
+docs/ui-shots/03-runs/m-shared.png      | binary · 44,013 bytes
+docs/ui-shots/03-runs/m-subagent.png    | binary · 34,179 bytes
+```
+
+### `18aa8ad` Open current changes in Review and reserve the side panel for saved attempts
+
+Routed current changes to Review and limited the side panel to saved patches and their notes.
+
+```text
+web/e2e/run-navigation.spec.ts | +27 -0
+web/e2e/runview.spec.ts        | +6 -4
+web/src/commands.ts            | +1 -1
+web/src/pages/RunView.css      | +10 -0
+web/src/pages/RunView.tsx      | +13 -13
+web/src/pages/Settings.tsx     | +1 -1
+web/src/prefs.ts               | +1 -1
+web/src/run/Diff.tsx           | +56 -123
+web/src/run/ReviewLens.tsx     | +10 -6
+```
+
+### `ce31e00` Record the review and attempt split with regression evidence
+
+Recorded the navigation change, recovery evidence and paired Attempts images.
+
+```text
+docs/overhaul-decisions.md           | +2 -2
+docs/ui-audit.md                     | +2 -1
+docs/ui-shots/03-runs/d-attempts.png | binary · 140,126 bytes
+docs/ui-shots/03-runs/m-attempts.png | binary · 29,715 bytes
+```
+
+### `ad2d82b` Load Computer settings before editing and isolate voice status failures
+
+Prevented a delayed voice status response from replacing edits and kept saved model choices during discovery.
+
+```text
+web/e2e/ops.spec.ts                          | +2 -2
+web/e2e/settings.spec.ts                     | +28 -0
+web/src/api.ts                               | +3 -3
+web/src/components/ComputerSettingsPanel.tsx | +36 -72
+```
+
+### `6f8a982` Keep phone Settings navigation clear of Computer controls after scrolling
+
+Made stacked navigation scroll away and tested that phone controls remain tappable.
+
+```text
+web/e2e/settings.spec.ts | +16 -0
+web/src/styles.css       | +32 -0
+```
+
+### `de4c525` Record Computer settings recovery and scrolled phone layout
+
+Added paired Computer settings captures after checking the form below the navigation.
+
+```text
+docs/ui-audit.md                                  | +5 -0
+docs/ui-shots/05-settings/d-computer-settings.png | binary · 149,882 bytes
+docs/ui-shots/05-settings/m-computer-settings.png | binary · 55,637 bytes
 ```

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "lint": "oxlint --deny-warnings --ignore-pattern src/vendor src e2e vite.config.ts",
     "typecheck": "tsc -b",
     "preview": "vite preview",
     "e2e": "npm run build && cargo build -p tm-daemon --example ui_fixture --manifest-path ../Cargo.toml && playwright test",
@@ -40,6 +41,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "oxlint": "^1.97.0",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   }

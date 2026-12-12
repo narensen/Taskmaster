@@ -27,6 +27,8 @@ export async function finishedRun(fixture: { url: string; token: string }, id: s
 }
 
 export const test = base.extend<{ daemon: Daemon; open: (path: string) => Promise<Page>; openFixture: (path: string) => Promise<Page> }>({
+  // Playwright requires destructuring even for a fixture with no dependencies.
+  // oxlint-disable-next-line no-empty-pattern
   daemon: async ({}, use) => {
     await use(JSON.parse(readFileSync(STATE, "utf8")) as Daemon);
   },

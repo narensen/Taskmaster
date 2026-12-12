@@ -36,7 +36,7 @@ export function applyRuns(prev: Map<string, RunSummary>, res: Delta): Map<string
     const next = new Map(prev);
     for (const run of res.runs) next.set(run.id, run);
     const alive = new Set(res.all_ids);
-    for (const id of [...next.keys()]) if (!alive.has(id)) next.delete(id);
+    for (const id of next.keys()) if (!alive.has(id)) next.delete(id);
     // A row it never sent: ask for everything.
     return res.all_ids.every((id) => next.has(id)) ? next : null;
   }

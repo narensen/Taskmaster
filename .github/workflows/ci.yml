@@ -69,6 +69,7 @@ jobs:
             web/package-lock.json
             site/package-lock.json
       - run: npm ci
+      - run: npm run lint
       - run: npm run build
       - run: cd ../site && npm ci && npm test && node build.mjs --offline
 

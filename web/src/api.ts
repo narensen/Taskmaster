@@ -1443,7 +1443,7 @@ async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: u
     response = await fetch(server() + path, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      ...(method !== "GET" && body !== undefined && { body: JSON.stringify(body) }),
     });
   } catch {
     setReachable(false);

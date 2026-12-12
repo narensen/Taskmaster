@@ -257,7 +257,7 @@ test("RunView nests parallel child subagents under their parent with live bar an
     { at: now, agent: { id: "master", role: "planner", harness: "antigravity", model: "gemini", call: 1 }, kind: "start", brief: "Coordinate research" },
     { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-1", title: "Rust Architecture Researcher", isolation: "inherit" },
     { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-2", title: "Frontend UX Researcher", isolation: "inherit" },
-    { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-3", title: "Computer Operator", kind: "computer", isolation: "inherit" },
+    { at: now, agent: { id: "master", role: "planner", call: 1 }, kind: "delegate_start", child: "delegate/d1-3", title: "Computer Operator", isolation: "inherit" },
     {
       at: now,
       agent: {

@@ -772,7 +772,7 @@ function useRuns(signedIn: boolean) {
             }
           }
           const alive = new Set(res.all_ids);
-          for (const id of [...byId.current.keys()]) {
+          for (const id of byId.current.keys()) {
             if (!alive.has(id)) {
               byId.current.delete(id);
               changed = true;

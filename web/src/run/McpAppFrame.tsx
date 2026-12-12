@@ -217,7 +217,7 @@ export function ElicitationPanel({
                         onChange={(e) =>
                           setFormState((prev) => ({
                             ...prev,
-                            [item.id]: { ...(prev[item.id] ?? {}), [k]: e.target.value },
+                            [item.id]: { ...prev[item.id], [k]: e.target.value },
                           }))
                         }
                       />

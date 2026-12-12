@@ -1373,7 +1373,7 @@ const AgentsTab = memo(function AgentsTab({
       queryClient.setQueryData(qk.settings, {
         ...before,
         roles: { ...before.roles, [role]: pick?.harness },
-        models: { ...(before.models ?? {}), [role]: pick?.model ?? null },
+        models: { ...before.models, [role]: pick?.model ?? null },
       });
     }
     const request = pick ? rememberChoice(next) : api.setRoleDefaults({ roles: { [role]: "" } });

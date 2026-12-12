@@ -225,7 +225,7 @@ function humanizeActivityHint(toolRaw: string, summaryRaw: string): string {
   }
   if (tool.includes("computer_act")) {
     if (host) return `Opening ${host}`;
-    const appMatch = summary.match(/(?:switch_app|open_app|focus_window)\s+"?([^"\n\[]+)"?/i);
+    const appMatch = summary.match(/(?:switch_app|open_app|focus_window)\s+"?([^"\n[]+)"?/i);
     if (appMatch?.[1]) return `Switching to ${appMatch[1].trim()}`;
     return "Working on screen";
   }

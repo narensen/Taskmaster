@@ -179,7 +179,7 @@ export function problemWith(providers: Provider[], pick: RoleDefault | null): st
 export async function rememberChoice(choice: Choice): Promise<DaemonSettings> {
   const { roles, models } = toRequest(choice);
   const settings = queryClient.getQueryData<DaemonSettings>(keys.settings);
-  const merged: Models = { ...(settings?.models ?? {}) };
+  const merged: Models = { ...settings?.models };
   for (const role of ALL_ROLES) if (roles[role]) merged[role] = models[role] ?? null;
   const saved = await api.setRoleDefaults({ roles, models: merged });
   queryClient.setQueryData(keys.settings, saved);

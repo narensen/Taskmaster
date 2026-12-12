@@ -1,6 +1,6 @@
 # UI audit: flaws, inventory and coherence
 
-Status: audit only, Dec 12 2026. Based on `origin/main` at 163a1c1. This document describes what exists and what is wrong. It does not prescribe a design.
+Baseline captured on Dec 12 2026. Based on `origin/main` at 163a1c1. This document describes what exists and what is wrong. It does not prescribe a design.
 
 Scope: the web app (`web/src`, also the Tauri desktop shell), the mobile app (`mobile/`), and the public site (`site/`).
 
@@ -11,6 +11,18 @@ Not captured, or only read in source: Race (needs two installed providers), Shar
 Shot names: `d-` desktop 1440x900, `m-` mobile web 390x844, then `dark` or `light`, then the page. Example: `d-dark-home.png`. Duplicate bot names in the bot shots come from the seeding, not the app.
 
 ---
+
+## Delivery record
+
+A check mark in the index closes that specific issue. The descriptions and references below preserve the baseline. New captures are in numbered subdirectories under [ui-shots](ui-shots/). The original shot set was absent from this checkout.
+
+### 01 · Setup and build
+
+- F1 fixed in 2cca0d3. The client accepts stdio, HTTP and legacy SSE. Discovery and invocation now agree on SSE, including a project with only that connector. The OAuth action starts sign-in.
+- F11 and §1.3 fixed in cde72ef. Removed four personal placeholders. Pairing and password sign-in each have a primary action. The unreachable state offers a host change or retry, with instructions for locating a pairing code on a reachable host.
+- Additional defect found during the walkthrough. Opening Connection on a project without actions or tracked folders crashed the app. The daemon now returns arrays, and the client also handles omitted fields from earlier versions.
+- Web build, type check, lint, workspace Clippy, the Rust legacy SSE dispatch test and ten browser tests covering setup, connection and sharing passed. The new lint command runs in CI (a9ac671).
+- [Desktop sign-in](ui-shots/01-setup/d-signin.png) · [Phone sign-in](ui-shots/01-setup/m-signin.png) · [All setup captures](ui-shots/01-setup/). Shell overflow remains visible in these baseline captures of signed-in pages.
 
 ## 1. Flaws
 
@@ -211,7 +223,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 
 | # | Item | Evidence |
 |---|---|---|
-| F1 | `main` fails type-checking: MCP upsert body type allows only stdio or http, but the UI and daemon have a legacy SSE transport | `web/src/api.ts:2864`; `settings/OpsPanels.tsx:253,319` |
+| F1 ✓ | `main` fails type-checking: MCP upsert body type allows only stdio or http, but the UI and daemon have a legacy SSE transport | `web/src/api.ts:2864`; `settings/OpsPanels.tsx:253,319` |
 | F2 | Wake word wired in `AssistantWorkspace` only | present in `AssistantWorkspace.tsx:748-756`, `ComputerSettingsPanel.tsx:415-420`, `voiceRouting.ts`; absent from `Orb.tsx`, Home and run composers, mobile |
 | F3 | Failed bots request leaves a permanent skeleton | `d-dark-error-bots`; `pages/Bots.tsx` only toasts |
 | F4 | Provider health shows raw errors and never settles | `d-dark-providers-loaded` |
@@ -221,7 +233,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F8 | Diff includes machine files under `.flow/` as if source | `d-dark-run-panel-diff`, `d-dark-run-lens-review` |
 | F9 | Swarm lens is an empty form on normal runs | `d-dark-run-lens-swarm` |
 | F10 | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
-| F11 | Two placeholders contain a person's name | `d-dark-connect` |
+| F11 ✓ | Two placeholders contain a person's name | `d-dark-connect` |
 | F12 | Bot cards and watch results exist only inside one bot's chat and drawer | `AssistantWorkspace.tsx:432-446`, `2636`, `2903` |
 | F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
 | F14 | `/computer` and `/bots?bot=taskmaster-pa` are two entries to the same assistant | `pages/Computer.tsx`, `pages/Bots.tsx` |

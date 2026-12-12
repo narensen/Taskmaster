@@ -27446,3 +27446,9 @@ a,
   background: var(--ink) !important;
   border-color: transparent !important;
 }
+
+.shell.theme-dark :is(button.primary,.button.primary,.composer-foot-unified .send-btn,.comp-send-btn:not(.is-stop)) {
+  background-color: var(--cta-bg) !important;
+  border-color: var(--cta-bg) !important;
+  color: var(--cta-ink) !important;
+}

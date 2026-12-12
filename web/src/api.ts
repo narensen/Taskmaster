@@ -1448,7 +1448,7 @@ async function checkReachability() {
   }
 }
 
-async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<T> {
+async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: unknown, timeoutMs?: number): Promise<T> {
   const headers: Record<string, string> = {};
   const bearer = token();
   if (bearer) headers.authorization = `Bearer ${bearer}`;
@@ -1457,6 +1457,7 @@ async function call<T>(method: "GET" | "POST" | "DELETE", path: string, body?: u
   try {
     response = await fetch(server() + path, {
       method,
+      signal: timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined,
       headers,
       ...(method !== "GET" && body !== undefined && { body: JSON.stringify(body) }),
     });
@@ -2548,8 +2549,8 @@ export const api = {
     computer_use?: boolean;
   }) =>
     call<{ id: string; runs: { run: string; provider: string }[] }>("POST", "/api/races", body),
-  race: (id: string) => call<RaceView>("GET", `/api/races/${enc(id)}`),
-  pickRace: (id: string, run: string) => call<RaceView>("POST", `/api/races/${enc(id)}/pick`, { run }),
+  race: (id: string) => call<RaceView>("GET", `/api/races/${enc(id)}`, undefined, 15_000),
+  pickRace: (id: string, run: string) => call<RaceView>("POST", `/api/races/${enc(id)}/pick`, { run }, 30_000),
   setRunFlags: (
     id: string,
     flags: {
@@ -2673,8 +2674,8 @@ export const api = {
   exportSettings: () => call<{ settings: Record<string, unknown>; note: string }>("GET", "/api/settings/export"),
   importSettings: (settings: unknown) => call<DaemonSettings>("POST", "/api/settings/import", { settings }),
   resetSettings: () => call<DaemonSettings>("POST", "/api/settings/reset", {}),
-  preview: (id: string) => call<PreviewView>("GET", `/api/runs/${enc(id)}/preview`),
-  startPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview`, {}),
+  preview: (id: string) => call<PreviewView>("GET", `/api/runs/${enc(id)}/preview`, undefined, 15_000),
+  startPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview`, {}, 30_000),
   restartPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/restart`, {}),
   stopPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/stop`, {}),
   projectServer: () => call<ServerView>("GET", "/api/server"),
@@ -3136,9 +3137,9 @@ export const api = {
   listShares: () => call<{ shares: ShareMeta[] }>("GET", "/api/shares").then((r) => r.shares),
   revokeShare: (id: string) => call<{ ok: boolean }>("POST", `/api/shares/${enc(id)}/revoke`, {}),
   readPublicShare: (id: string, sig: string) =>
-    call<{ meta: ShareMeta; bundle: Record<string, unknown>; comments?: ShareCommentView[] }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`),
+    call<{ meta: ShareMeta; bundle: Record<string, unknown>; comments?: ShareCommentView[] }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`, undefined, 15_000),
   postShareComment: (id: string, sig: string, body: { author: string; kind: "comment" | "prompt"; text: string }) =>
-    call<{ comment: ShareCommentView; comments: ShareCommentView[] }>("POST", `/api/share/${enc(id)}/comments?sig=${enc(sig)}`, body),
+    call<{ comment: ShareCommentView; comments: ShareCommentView[] }>("POST", `/api/share/${enc(id)}/comments?sig=${enc(sig)}`, body, 30_000),
 
   linkRunRun: (id: string, body: { target_run: string; relation?: string; title?: string }) =>
     call<RunLinksPayload>("POST", `/api/runs/${enc(id)}/links/run`, body),

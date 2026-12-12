@@ -1,0 +1,38 @@
+.race-page {
+  overflow-wrap: anywhere;
+  container-type: inline-size;
+}
+.race-page .race-head h1 { margin: 0 0 8px; }
+.race-page .race-prompt { font-size: 16px; white-space: pre-wrap; }
+.race-page .race-head .small { margin: 0; }
+.race-page .race-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 294px), 1fr));
+  margin: 0;
+  gap: 24px;
+}
+.shell .race-page .race-col {
+  padding: 16px 0 0;
+  gap: 16px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  opacity: 1;
+}
+.race-page .race-col-head { font-size: 16px; flex-wrap: wrap; }
+.race-page .race-col-head .prov-logo { color: var(--ink); }
+.race-page .race-facts { gap: 8px 18px; font-variant-numeric: tabular-nums; }
+.race-page .race-facts dd { justify-content: end; text-align: right; }
+.race-page .race-facts dd span, .race-page .race-error {
+  background: none;
+  color: var(--ink);
+  padding: 0;
+}
+.race-page .race-actions { margin-top: auto; }
+.race-page .race-actions > *, .race-page .race-preview-btn { min-height: 40px; }
+@container (max-width: 610px) {
+  .race-page .race-grid { grid-template-columns: minmax(0, 1fr); }
+  .race-page .race-actions > * { flex: 1; white-space: normal; }
+  .race-page .race-actions > *, .race-page .race-preview-btn { min-height: 44px; }
+}

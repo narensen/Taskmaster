@@ -29,7 +29,9 @@ test("Phase 3: GitChip workbench, split-pane workspace tabs, and inline voice di
   await expect(splitBtn).toBeVisible();
   await splitBtn.click();
   await expect(page.getByTestId("workspace-split")).toBeVisible();
-  await expect(page.getByTestId("workspace-tabs")).toBeVisible();
+  await expect(page.getByTestId("workspace-tabs")).toHaveCount(0);
+  await page.getByLabel("Split pane view").selectOption("/reviews");
+  await expect(page.getByLabel("Split pane view")).toHaveValue("/reviews");
   await splitBtn.click();
   await expect(page.getByTestId("workspace-split")).toHaveCount(0);
 });

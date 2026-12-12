@@ -1134,11 +1134,11 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Workspace complexity" note="Focused hides advanced internals and emphasizes live preview; Studio shows everything.">
+      <Section title="Run view" note="Choose whether to open a live preview alongside a run.">
         <div className="seg" role="radiogroup" aria-label="Workspace complexity" data-testid="workspace-mode-picker">
           {([
-            ["studio", "Studio (Full)"],
-            ["focused", "Focused (Builder)"],
+            ["studio", "Standard"],
+            ["focused", "Preview first"],
           ] as const).map(([wm, label]) => (
             <button
               key={wm}
@@ -1153,7 +1153,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Text size" note="Adjust interface scale (or press Ctrl/Cmd + / - / 0).">
+      <Section title="Text size" note="Choose the interface text size. Browser zoom works independently.">
         <div className="seg" role="radiogroup" aria-label="Text size" data-testid="font-scale-picker">
           {([13, 14, 15, 16] as const).map((sz) => (
             <button

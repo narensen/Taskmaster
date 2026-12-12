@@ -28,7 +28,7 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
     "taskmaster://pair#offer=demo-offer&url=https://demo.supabase.co",
   );
 
-  // Settings text-size picker scales root font-size and Ctrl+0 resets to 14px.
+  // Settings text-size picker scales root font-size independently of browser zoom.
   await open("/settings");
   await page.getByRole("tab", { name: "Appearance" }).click();
   const picker = page.getByTestId("font-scale-picker");
@@ -36,6 +36,8 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
   await picker.getByRole("radio", { name: "16px" }).click();
   await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe("16px");
   await page.keyboard.press("Control+0");
+  await expect(picker.getByRole("radio", { name: "16px" })).toHaveAttribute("aria-checked", "true");
+  await picker.getByRole("radio", { name: "14px" }).click();
   await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).fontSize)).toBe("14px");
 
   // Opening Skills inside Knowledge Hub does not silently hijack pathname to /skills.

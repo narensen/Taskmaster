@@ -7,8 +7,8 @@ import { Tip } from "./Tip";
 
 type ShipInfo = Awaited<ReturnType<typeof api.ship>>;
 
-export function ServerButton() {
-  const [open, setOpen] = useState(false);
+export function ServerButton({ startOpen = false }: { startOpen?: boolean }) {
+  const [open, setOpen] = useState(startOpen);
   const [view, setView] = useState<ServerView | null>(null);
   const [connect, setConnect] = useState<ConnectView | null>(null);
   const [ship, setShip] = useState<ShipInfo | null>(null);
@@ -192,14 +192,14 @@ export function ServerButton() {
           ref={pop}
           className="server-pop"
           role="dialog"
-          aria-label="Launch server"
+          aria-label="Project tools"
           data-testid="server-popover"
           style={place}
         >
           <div className="server-pop-head">
             <div className="server-pop-title">
               <Server size={13} strokeWidth={1.75} aria-hidden />
-              <span>Launch server</span>
+              <span>Project tools</span>
               <span className={`server-state-pill st-${state}`}>
                 {running && view?.port ? `:${view.port}` : starting ? "Starting" : state === "failed" ? "Failed" : "Stopped"}
               </span>
@@ -586,12 +586,12 @@ export function ServerButton() {
           )}
         </div>
       )}
-      <Tip label="Launch project dev server or expose Taskmaster" side="bottom">
+      <Tip label="Project tools" side="bottom">
         <button
           ref={btn}
           type="button"
           className={`tb-btn tb-server-btn ${active ? "is-active" : ""} ${open ? "on" : ""}`}
-          aria-label={running && view?.port ? `Server running on port ${view.port}` : "Launch server"}
+          aria-label={running && view?.port ? `Server running on port ${view.port}` : "Project tools"}
           aria-expanded={open}
           data-testid="launch-server-btn"
           onClick={() => setOpen((v) => !v)}
@@ -602,7 +602,7 @@ export function ServerButton() {
             <Play size={12} strokeWidth={2} aria-hidden />
           )}
           <span className="tb-server-label">
-            {running && view?.port ? `Server :${view.port}` : starting ? "Starting…" : "Launch server"}
+            {running && view?.port ? `Server :${view.port}` : starting ? "Starting…" : "Project tools"}
           </span>
           <ChevronDown size={11} className="prov-chev" aria-hidden />
         </button>

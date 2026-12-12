@@ -6,21 +6,9 @@ test("Bot chat defaults to Computer Off (no desktop mode chrome until opted in) 
 }) => {
   await open("/");
 
-  // Embedded sidebar bots load cleanly with flat icons (no per-row WebGL canvas thrash).
-  const rail = page.getByTestId("bot-roster-rail");
-  await expect(rail).toBeVisible();
-  await expect(page.getByTestId("bot-roster-taskmaster-pa")).toBeVisible();
-  await expect(rail.locator("canvas")).toHaveCount(0);
-
-  // Sidebar group chevron uses a single rotating icon rather than swapping DOM nodes.
-  const firstToggle = page.locator(".nav-section-toggle").first();
-  await expect(firstToggle.locator(".nav-chev")).toHaveCount(1);
-  await firstToggle.click();
-  await expect(firstToggle.locator(".nav-chev.closed")).toHaveCount(1);
-  await firstToggle.click();
-  await expect(firstToggle.locator(".nav-chev.closed")).toHaveCount(0);
-
-  // Navigate to a bot: focused sidebar rail keeps bots rendered without blanking and applies upward reveal class.
+  // The roster is contextual. Normal project work pays no roster fetch or WebGL cost.
+  await expect(page.getByTestId("bot-roster-rail")).toHaveCount(0);
+  await page.getByRole("navigation", { name: "Workspace" }).getByRole("link", { name: "Bots" }).click();
   await page.getByTestId("bot-roster-taskmaster-pa").click();
   await expect(page).toHaveURL(/\/bots\?bot=taskmaster-pa/);
   const focusedRail = page.getByTestId("bot-roster-rail");
@@ -180,7 +168,7 @@ test("Settings Tools renders discovered agent MCPs without leaking secrets and C
   await expect(discovered).toContainText("LINEAR_API_KEY");
 });
 
-test("App blocks Ctrl/Cmd+wheel and gesture pinch zoom while keeping normal wheel scroll intact", async ({ open, page }) => {
+test("Browser zoom and pinch gestures remain available", async ({ open, page }) => {
   await open("/");
   const check = await page.evaluate(() => {
     const target = document.querySelector(".shell") ?? document.body;
@@ -198,10 +186,10 @@ test("App blocks Ctrl/Cmd+wheel and gesture pinch zoom while keeping normal whee
     };
   });
   expect(check).toEqual({
-    ctrlPrevented: true,
+    ctrlPrevented: false,
     normalPrevented: false,
-    gesturePrevented: true,
-    shellTouchAction: "pan-x pan-y",
+    gesturePrevented: false,
+    shellTouchAction: "manipulation",
   });
 });
 
@@ -330,11 +318,7 @@ test("Home Strip/Kanban Board toggle, Workspace Focused mode, Surface Tone, and 
   await expect(page.getByTestId("kanban-card-ux-kanban-run")).toBeVisible();
   await page.getByTestId("home-view-strip").click();
 
-  // Workspace Focused mode hides Knowledge group while Studio restores it.
-  await page.getByTestId("workspace-mode-toggle").getByRole("tab", { name: "Focused" }).click();
-  await expect(page.locator("aside.side")).not.toContainText("Knowledge");
-  await page.getByTestId("workspace-mode-toggle").getByRole("tab", { name: "Studio" }).click();
-  await expect(page.locator("aside.side")).toContainText("Knowledge");
+  await expect(page.getByRole("navigation", { name: "Workspace" })).toContainText("Knowledge");
 
   // Settings Soft Slate monochrome surface tone
   await openFixture("/settings?tab=appearance");

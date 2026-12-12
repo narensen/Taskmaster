@@ -3,22 +3,19 @@ import { Group as PanelGroup, Panel, Separator } from "react-resizable-panels";
 import { X } from "lucide-react";
 import { navigate } from "../router";
 
-export interface WorkspaceTabItem {
-  path: string;
-  label: string;
-}
+import type { RunSummary } from "../api";
 
 export function SplitWorkspace({
   path,
   splitPath,
   setSplitPath,
-  wsTabs,
+  runs,
   renderPage,
 }: {
   path: string;
   splitPath: string;
   setSplitPath: (next: string | null) => void;
-  wsTabs: WorkspaceTabItem[];
+  runs: RunSummary[];
   renderPage: (targetPath: string) => ReactNode;
 }) {
   return (
@@ -43,13 +40,15 @@ export function SplitWorkspace({
                 <option value="/reviews">Reviews</option>
                 <option value="/runs/new">New Run</option>
                 <option value="/knowledge">Knowledge</option>
-                {wsTabs
-                  .filter((t) => !["/files", "/reviews", "/runs/new", "/knowledge"].includes(t.path))
-                  .map((t) => (
-                    <option key={t.path} value={t.path}>
-                      {t.label}
-                    </option>
-                  ))}
+                <option value="/">Home</option>
+                <option value="/bots">Bots</option>
+                <option value="/routines">Routines</option>
+                <option value="/providers">Models</option>
+                <option value="/connect">Connect</option>
+                <option value="/settings">Settings</option>
+                {runs.slice(0, 20).map(({ id }) => (
+                  <option key={id} value={`/runs/${encodeURIComponent(id)}`}>{id}</option>
+                ))}
               </select>
               <div className="row gap">
                 <button

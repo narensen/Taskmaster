@@ -1,3 +1,4 @@
+import { useNarrow } from "../shell/useNarrow";
 // A run is a clean T3 Code-style activity thread: live headline on top, your prompt,
 // Master with its Overall Plan, and each parallel Worker with click-to-inspect activity
 // and accessed files. A toggleable side panel holds files, diff, preview, and terminal.
@@ -60,17 +61,6 @@ function panelTab(saved: string | undefined): (typeof PANELS)[number] {
   if (saved === "browser" || saved === "search") return "preview";
   if (saved && (PANELS as readonly string[]).includes(saved)) return saved as (typeof PANELS)[number];
   return "files";
-}
-
-function useNarrow(): boolean {
-  const [narrow, setNarrow] = useState(() => window.matchMedia("(max-width: 900px)").matches);
-  useEffect(() => {
-    const q = window.matchMedia("(max-width: 900px)");
-    const on = () => setNarrow(q.matches);
-    q.addEventListener("change", on);
-    return () => q.removeEventListener("change", on);
-  }, []);
-  return narrow;
 }
 
 function typingTarget(target: EventTarget | null): boolean {

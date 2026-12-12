@@ -139,7 +139,7 @@ test("Launch server launches/stops workspace dev server and sidebar layout has z
     const side = document.querySelector("aside.side")!;
     const sr = side.getBoundingClientRect();
     const nav = side.querySelector(".nav")!.getBoundingClientRect();
-    const sys = [...side.querySelectorAll(".nav-section-toggle")].find((b) => b.textContent?.includes("System"))!.getBoundingClientRect();
+    const sys = side.querySelector(".nav a:last-child")!.getBoundingClientRect();
     const foot = side.querySelector(".side-foot")!.getBoundingClientRect();
     const runEl = [...side.querySelectorAll(".runrow")].find((r) => r.textContent?.includes(targetId))!;
     const title = runEl.querySelector(".run-title")!.getBoundingClientRect();

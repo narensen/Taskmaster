@@ -18,7 +18,7 @@ test("the title bar shows the project, then where you are, on the app's own surf
 test("gallery and computer omit project crumbs and git chip, while new run keeps them", async ({ open, page }) => {
   await open("/");
   const crumbs = page.getByRole("navigation", { name: "Where you are" });
-  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Gallery");
+  await expect(crumbs.locator("[aria-current=page]")).toHaveText("Home");
   await expect(crumbs.getByRole("link", { name: "project" })).toHaveCount(0);
   await expect(page.getByTestId("git-chip")).toHaveCount(0);
   await expect(page.locator(".runlist")).toBeVisible();
@@ -217,7 +217,7 @@ test("the sidebar lists another machine's runs with its own Needs you, and an un
   });
 });
 
-test("Studio Step 1: collapsible sidebar, footer PA mood, project home, and mobile bottom bar", async ({ open, page }) => {
+test("Main destinations, pending decisions and keyboard-accessible phone navigation", async ({ open, page }) => {
   await page.setViewportSize({ width: 1280, height: 768 });
   const handoffSession = {
     id: "comp-need-home-1",
@@ -303,24 +303,20 @@ test("Studio Step 1: collapsible sidebar, footer PA mood, project home, and mobi
 
   await open("/");
 
-  // 1. Monochrome dark default + collapsible groups + RunList >= 50% laptop sidebar budget + no Races link
   await expect(page.locator(".shell")).toHaveClass(/theme-dark/);
   const side = page.getByRole("complementary", { name: "Main" });
-  await expect(side.getByRole("button", { name: "Studio" })).toHaveAttribute("aria-expanded", "true");
-  await expect(side.getByRole("button", { name: "Work" })).toHaveAttribute("aria-expanded", "true");
-  await expect(side.getByRole("button", { name: "Knowledge" })).toHaveAttribute("aria-expanded", "false");
-  await expect(side.getByRole("button", { name: "System" })).toHaveAttribute("aria-expanded", "false");
-  await expect(side.getByRole("link", { name: "Races" })).toHaveCount(0);
-  await expect(side.getByRole("link", { name: "New run" })).toBeVisible();
-  await side.getByRole("button", { name: "Knowledge" }).click();
-  await expect(side.getByRole("link", { name: "Dictionary" })).toBeVisible();
+  for (const name of ["Home", "Bots", "Routines", "Knowledge", "Models", "Connect", "New run"]) {
+    await expect(side.getByRole("link", { name, exact: true })).toBeVisible();
+  }
+  await expect(side.getByRole("link", { name: "Dictionary" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Provider usage" })).toHaveCount(1);
 
   const ratio = await page.evaluate(() => {
     const sideBox = document.querySelector(".side")!.getBoundingClientRect();
     const listBox = document.querySelector(".runlist")!.getBoundingClientRect();
     return listBox.height / sideBox.height;
   });
-  expect(ratio).toBeGreaterThanOrEqual(0.48);
+  expect(ratio).toBeGreaterThanOrEqual(0.40);
 
   // 2. Gallery stays a project list. A bot that needs you shows on the footer, not as a gallery card.
   await expect(page.locator(".home-needs-bot-card")).toHaveCount(0);
@@ -329,11 +325,35 @@ test("Studio Step 1: collapsible sidebar, footer PA mood, project home, and mobi
   await expect(side.locator(".side-bot-mood")).toHaveText("Needs you");
   await expect(side.getByRole("button", { name: "Toggle floating orb" })).toBeVisible();
 
-  // 4. Mobile 390x844 bottom bar opens Runs drawer cleanly
+  // The menu is the only drawer trigger.
   await page.setViewportSize({ width: 390, height: 844 });
   await open("/");
   const bottomBar = page.getByRole("navigation", { name: "Quick navigation" });
   await expect(bottomBar).toBeVisible();
-  await bottomBar.getByRole("button", { name: "Runs" }).click();
+  await expect(bottomBar.getByRole("link", { name: "Routines" })).toBeVisible();
+  const menu = page.getByRole("button", { name: "Menu" });
+  await menu.click();
   await expect(page.locator(".side.open")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Close navigation" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+});
+
+test("navigation fits a small phone, keeps tools reachable and leaves no history tabs", async ({ openFixture, page, daemon }) => {
+  await finishedRun(daemon.fixture!, "narrow-run", "Plan this small product quickly. A bookshop.");
+  await page.setViewportSize({ width: 320, height: 680 });
+  for (const [path, title] of [["/", "Home"], ["/settings", "Settings"], ["/runs/narrow-run", "narrow-run"]]) {
+    await openFixture(path!);
+    const header = page.getByRole("banner").first();
+    await expect(header.getByText(title!, { exact: true })).toBeVisible();
+    await expect(page.getByTestId("workspace-tabs")).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0);
+    expect(await header.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  }
+  await page.getByRole("button", { name: "Workspace tools" }).click();
+  const tools = page.getByRole("dialog", { name: "Workspace tools" });
+  await expect(tools.getByRole("button", { name: "Project tools" })).toBeVisible();
+  await expect(tools.getByRole("button", { name: "Approval mode" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(tools).toHaveCount(0);
 });

@@ -2,9 +2,7 @@ import { Suspense, lazy, memo, useCallback, useContext, useEffect, useMemo, useR
 import {
   Archive,
   ArchiveRestore,
-  BookOpen,
   Bot,
-  Bug,
   ChevronDown,
   Circle,
   CircleAlert,
@@ -20,12 +18,12 @@ import {
   GitPullRequest,
   Hand,
   LayoutGrid,
+  Layers3,
   Pin,
   PinOff,
   Play,
   Plug,
   Plus,
-  Puzzle,
   Search,
   Settings,
   Sparkles,
@@ -40,7 +38,7 @@ import { Gallery } from "./pages/Gallery";
 import { BootScreenLoader, RouteLoader } from "./components/LaunchLoader";
 import { ConfirmDialog, ContextMenu, Toasts, confirmDialog, emit, openMenu, toast, undoLatest, useOn, type Chip } from "./overlay";
 import { openRunInEditor } from "./paths";
-import { UsageButton } from "./components/UsageControl";
+import { useNarrow } from "./shell/useNarrow";
 import { RunInteractionPopup, useWaitingRunInteractions } from "./components/RunInteractionPopup";
 import { BotAvatar, DEFAULT_MODEL_COLORS } from "./components/BotAvatar";
 import { applySavedCustomTheme } from "./components/ThemeEditorPanel";
@@ -81,77 +79,31 @@ export { typing };
 
 type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: string) => boolean };
 
-const STUDIO_NAV: NavItem[] = [
-  { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" },
+const DESTINATIONS: NavItem[] = [
+  { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" || p === "/runs/new" },
   { to: "/bots", label: "Bots", icon: Bot, active: (p) => p === "/bots" || p.startsWith("/bots/") || p === "/computer" },
   { to: "/routines", label: "Routines", icon: Clock },
-];
-
-const WORK_NAV: NavItem[] = [
   { to: "/reviews", label: "Reviews", icon: GitPullRequest },
   { to: "/files", label: "Files", icon: FolderTree },
-];
-
-const KNOWLEDGE_NAV: NavItem[] = [
-  { to: "/knowledge", label: "Knowledge", icon: Compass },
-  { to: "/dictionary", label: "Dictionary", icon: BookOpen },
-  { to: "/errorography", label: "Errorography", icon: Bug },
-  { to: "/skills", label: "Skills", icon: Puzzle },
-];
-
-const SYSTEM_NAV: NavItem[] = [
-  { to: "/providers", label: "Providers", icon: Cpu },
+  { to: "/knowledge", label: "Knowledge", icon: Compass, active: (p) => ["/knowledge", "/dictionary", "/errorography", "/skills"].includes(p) },
+  { to: "/providers", label: "Models", icon: Cpu },
   { to: "/connect", label: "Connect", icon: Plug },
-  { to: "/settings", label: "Settings", icon: Settings },
 ];
 
-function SidebarGroup({
-  label,
-  items,
-  open,
-  onToggle,
-  path,
-  onPick,
-  hasAlert,
-}: {
-  label: string;
-  items: NavItem[];
-  open: boolean;
-  onToggle: () => void;
-  path: string;
-  onPick: () => void;
-  hasAlert?: boolean;
-}) {
+function Navigation({ path, showBots, onPick }: { path: string; showBots: boolean; onPick: () => void }) {
   return (
-    <div className="side-nav-group">
-      <button type="button" className="nav-section-toggle" aria-expanded={open} onClick={onToggle}>
-        <ChevronDown size={11} strokeWidth={1.8} className={open ? "nav-chev" : "nav-chev closed"} aria-hidden />
-        <span>{label}</span>
-      </button>
-      {open && (
-        <div className="nav-sub">
-          {items.map((item) => {
-            const on = item.active ? item.active(path) : path === item.to || path.startsWith(item.to + "/");
-            const Icon = item.icon;
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                className={on ? "on" : ""}
-                aria-current={on ? "page" : undefined}
-                onClick={onPick}
-              >
-                <Icon size={15.5} strokeWidth={1.7} />
-                <span>{item.label}</span>
-                {hasAlert && item.to === "/bots" && (
-                  <span className="nav-alert-dot" aria-label="Needs your input" />
-                )}
-              </Link>
-            );
-          })}
-        </div>
-      )}
-    </div>
+    <nav className="nav destinations" aria-label="Workspace">
+      {DESTINATIONS.map(({ to, label, active, icon: Icon }) => {
+        if (!showBots && (to === "/bots" || to === "/routines")) return null;
+        const on = active ? active(path) : path === to || path.startsWith(to + "/");
+        return (
+          <Link key={to} to={to} className={on ? "on" : ""} aria-current={on ? "page" : undefined} onClick={onPick}>
+            <Icon size={16} strokeWidth={1.7} aria-hidden />
+            {label}
+          </Link>
+        );
+      })}
+    </nav>
   );
 }
 
@@ -342,11 +294,10 @@ function Screen({ path }: { path: string }) {
   if (path === "/settings") return <SettingsPage />;
   if (path === "/connect") return <ConnectPage />;
   return (
-    <div className="page">
-      <h1>Nothing here</h1>
-      <p>
-        <Link to="/">Back to the gallery</Link>
-      </p>
+    <div className="page missing-page">
+      <h1>Page not found</h1>
+      <p>The address may have changed. Search your workspace or return home to find a run.</p>
+      <Link to="/">Back to Home</Link>
     </div>
   );
 }
@@ -363,11 +314,11 @@ const PAGE_NAMES: Record<string, string> = {
   "/computer": "Computer",
   "/routines": "Routines",
   "/files": "Files",
-  "/knowledge": "Knowledge Hub",
+  "/knowledge": "Knowledge",
   "/dictionary": "Dictionary",
-  "/errorography": "Errorography",
+  "/errorography": "Mistakes",
   "/reviews": "Reviews",
-  "/providers": "Providers",
+  "/providers": "Models",
   "/skills": "Skills",
   "/settings": "Settings",
   "/connect": "Connect",
@@ -377,7 +328,7 @@ const PAGE_NAMES: Record<string, string> = {
 /** Project, then the run or page: parents dimmed, the current one in full ink. */
 function crumbsFor(path: string, project: string): Crumb[] {
   const home: Crumb = { label: project, to: "/" };
-  if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Gallery" }];
+  if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Home" }];
   if (path === "/computer") return [{ label: "Computer" }];
   if (path === "/bots") return [{ label: "Bots" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
@@ -871,13 +822,11 @@ function SideBots({
   search,
   signedIn,
   onPick,
-  embedded = false,
 }: {
   path: string;
   search: string;
   signedIn: boolean;
   onPick: () => void;
-  embedded?: boolean;
 }) {
   const [bots, setBots] = useState<BotRecord[]>(() => cachedSideBots);
   const [liveByBot, setLiveByBot] = useState<Map<string, string>>(() => cachedLiveByBot);
@@ -963,13 +912,12 @@ function SideBots({
 
   return (
     <section
-      className={`side-bots ${embedded ? "is-embedded" : "is-focused"}`}
-      data-reveal={embedded ? "embedded" : "focused"}
+      className="side-bots is-focused"
       aria-label="Bots"
       data-testid="bot-roster-rail"
     >
       <div className="side-bots-head">
-        <Link to="/bots" className="side-bots-title" onClick={onPick} title="Open Bot Store">
+        <Link to="/bots" className="side-bots-title" onClick={onPick} title="All bots">
           <span>Bots</span>
           {bots.length > 0 && <span className="side-bots-count">{bots.length}</span>}
         </Link>
@@ -1088,7 +1036,6 @@ function SideFooter({ path, onPick, showBots }: { path: string; onPick: () => vo
               <Settings size={15} strokeWidth={1.6} />
             </Link>
           </Tip>
-          <UsageButton />
         </div>
       </div>
     </div>
@@ -1309,22 +1256,39 @@ export function App() {
   const [palette, setPalette] = useState<PaletteState | null>(null);
   const [drawer, setDrawer] = useState(false);
   const closeDrawer = useCallback(() => setDrawer(false), []);
-  const onKnowledgeRoute = KNOWLEDGE_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
-  const onSystemRoute = SYSTEM_NAV.some((item) => path === item.to || path.startsWith(item.to + "/"));
-  const [studioOpen, setStudioOpen] = useState(true);
-  const [workOpen, setWorkOpen] = useState(true);
+  const narrow = useNarrow();
+  const sidebar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!narrow) closeDrawer();
+  }, [narrow, closeDrawer]);
+  useEffect(() => {
+    if (!drawer) return;
+    const opener = document.activeElement;
+    const panel = sidebar.current!;
+    panel.querySelector<HTMLElement>("button[aria-label='Close navigation']")?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeDrawer();
+      if (e.key !== "Tab" || !panel.contains(e.target as Node)) return;
+      const buttons = Array.from(panel.querySelectorAll<HTMLElement>("a[href],button:not(:disabled),input"))
+        .filter((item) => item.getClientRects().length && item.tabIndex >= 0);
+      const start = buttons[0], end = buttons.at(-1);
+      if (e.target === (e.shiftKey ? start : end)) {
+        e.preventDefault();
+        (e.shiftKey ? end : start)?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      if (opener instanceof HTMLElement) opener.focus({ preventScroll: true });
+    };
+  }, [drawer, closeDrawer]);
   useEffect(() => {
     applySavedCustomTheme();
   }, []);
   useEffect(() => {
     applyLocaleDocument((p.locale ?? "en") as LocaleCode);
   }, [p.locale]);
-  const [knowledgeOpen, setKnowledgeOpen] = useState(onKnowledgeRoute);
-  const [systemOpen, setSystemOpen] = useState(onSystemRoute);
-  useEffect(() => {
-    if (onKnowledgeRoute) setKnowledgeOpen(true);
-    if (onSystemRoute) setSystemOpen(true);
-  }, [onKnowledgeRoute, onSystemRoute]);
   const [term, setTerm] = useState(false);
   const [termMounted, setTermMounted] = useState(false);
   const [keys, setKeys] = useState(false);
@@ -1362,34 +1326,6 @@ export function App() {
   }, [runs.data]);
 
   useLastProject(signedIn ? settings.data?.project : undefined);
-
-  // Map Ctrl/Cmd + / - / 0 to persisted interface text scale (13–16px) while preserving native zoom accessibility.
-  useEffect(() => {
-    const SCALES = [13, 14, 15, 16] as const;
-    const onScaleKey = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key === "+" || e.key === "=") {
-        e.preventDefault();
-        setPrefs((cur) => {
-          const idx = SCALES.indexOf(cur.fontScale ?? 14);
-          return { fontScale: SCALES[Math.min(SCALES.length - 1, (idx < 0 ? 1 : idx) + 1)]! };
-        });
-      } else if (e.key === "-" || e.key === "_") {
-        e.preventDefault();
-        setPrefs((cur) => {
-          const idx = SCALES.indexOf(cur.fontScale ?? 14);
-          return { fontScale: SCALES[Math.max(0, (idx < 0 ? 1 : idx) - 1)]! };
-        });
-      } else if (e.key === "0") {
-        e.preventDefault();
-        setPrefs({ fontScale: 14 });
-      }
-    };
-    window.addEventListener("keydown", onScaleKey, true);
-    return () => {
-      window.removeEventListener("keydown", onScaleKey, true);
-    };
-  }, []);
 
   const toggleTerm = useCallback(() => {
     setTermMounted(true);
@@ -1494,71 +1430,11 @@ export function App() {
     }
     return { mood, statusLabel, waitingComputer, clearWaitingComputer };
   }, [runs.data, p.seenRuns, waitingComputer, clearWaitingComputer]);
-  const [wsTabs, setWsTabs] = useState<Array<{ path: string; label: string }>>(() => {
-    try {
-      const raw = localStorage.getItem("tm:workspace-tabs:v1");
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed.slice(0, 8);
-      }
-    } catch {
-      // Ignore corrupt storage.
-    }
-    return [];
-  });
   const [splitPath, setSplitPath] = useState<string | null>(null);
 
-  const labelForTab = useCallback((p: string): string => {
-    if (p === "/" || p === "/runs") return "Home";
-    if (p === "/gallery") return "Gallery";
-    if (p === "/runs/new") return "New Run";
-    if (p.startsWith("/runs/")) return decodeURIComponent(p.slice("/runs/".length));
-    if (p.startsWith("/reviews/")) return `Review ${decodeURIComponent(p.slice("/reviews/".length))}`;
-    if (p.startsWith("/races/")) return `Race ${decodeURIComponent(p.slice("/races/".length))}`;
-    if (PAGE_NAMES[p]) return PAGE_NAMES[p]!;
-    const raw = p.replace(/^\//, "");
-    return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : "Home";
-  }, []);
-
-  useEffect(() => {
-    if (!signedIn || path === "/orb" || path === "/pair") return;
-    setWsTabs((prev) => {
-      const label = labelForTab(path);
-      const exists = prev.find((t) => t.path === path);
-      const next = exists
-        ? prev.map((t) => (t.path === path ? { path, label } : t))
-        : [...prev, { path, label }].slice(-8);
-      try {
-        localStorage.setItem("tm:workspace-tabs:v1", JSON.stringify(next));
-      } catch {
-        // Ignore storage errors.
-      }
-      return next;
-    });
-  }, [path, signedIn, labelForTab]);
-
   const toggleSplit = useCallback(() => {
-    setSplitPath((cur) => (cur ? null : path === "/files" ? "/reviews" : "/files"));
-  }, [path]);
-
-  const closeWsTab = useCallback(
-    (targetPath: string) => {
-      setWsTabs((prev) => {
-        const next = prev.filter((t) => t.path !== targetPath);
-        try {
-          localStorage.setItem("tm:workspace-tabs:v1", JSON.stringify(next));
-        } catch {
-          // Ignore.
-        }
-        if (targetPath === path && next.length > 0) {
-          navigate(next[next.length - 1]!.path);
-        }
-        return next;
-      });
-      setSplitPath((cur) => (cur === targetPath ? null : cur));
-    },
-    [path],
-  );
+    if (!narrow) setSplitPath((cur) => (cur ? null : path === "/files" ? "/reviews" : "/files"));
+  }, [path, narrow]);
 
   useEffect(() => {
     const onSplitKey = (e: KeyboardEvent) => {
@@ -1577,11 +1453,6 @@ export function App() {
   const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/computer" && path !== "/bots";
   const botSurface = path === "/computer" || path === "/bots";
   const showBots = p.showBots !== false;
-  const studioNav = useMemo(
-    () => (showBots ? STUDIO_NAV : STUDIO_NAV.filter((item) => item.to === "/")),
-    [showBots],
-  );
-
   const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];
   if (shareId) {
     return (
@@ -1616,17 +1487,20 @@ export function App() {
               onTerminal={toggleTerm}
               onMenu={() => setDrawer(!drawer)}
               terminalOpen={term}
+              narrow={narrow}
+              menuOpen={drawer}
               splitOpen={splitPath !== null}
-              onToggleSplit={toggleSplit}
+              onToggleSplit={narrow ? undefined : toggleSplit}
               showGit={showGit}
               extra={/^\/runs\/(?!new$)[^/]+/.test(path) ? <RunBar /> : null}
             />
-            <aside className={`side ${drawer ? "open" : ""} ${botSurface ? "side-no-gallery" : ""}`} aria-label="Main">
+            <aside ref={sidebar} inert={narrow && !drawer} className={`side ${drawer ? "open" : ""} ${botSurface ? "side-no-gallery" : ""}`} aria-label="Main">
               <div className="side-brand-row">
                 <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
-                  <img className="side-brand-mark" src="/favicon-32.png" alt="" width={18} height={18} />
+                  <Layers3 size={18} strokeWidth={1.8} aria-hidden />
                   <span>Taskmaster</span>
                 </Link>
+                {narrow && <button type="button" className="icon" aria-label="Close navigation" onClick={closeDrawer}><X size={18} /></button>}
                 <Tip label="New run" keys="N">
                   <Link
                     to="/runs/new"
@@ -1645,127 +1519,21 @@ export function App() {
                   <kbd>{MOD} K</kbd>
                 </button>
               </div>
-              {showBots && <SideBots path={path} search={search} signedIn={signedIn} embedded={!botSurface} onPick={closeDrawer} />}
-              <nav className="nav">
-                <SidebarGroup
-                  label="Studio"
-                  items={studioNav}
-                  open={studioOpen}
-                  onToggle={() => setStudioOpen((v) => !v)}
-                  path={path}
-                  onPick={closeDrawer}
-                  hasAlert={showBots && !!waitingComputer?.handoff}
-                />
-                <SidebarGroup
-                  label="Work"
-                  items={WORK_NAV}
-                  open={workOpen}
-                  onToggle={() => setWorkOpen((v) => !v)}
-                  path={path}
-                  onPick={closeDrawer}
-                />
-                {(p.workspaceMode ?? "studio") !== "focused" && (
-                  <SidebarGroup
-                    label="Knowledge"
-                    items={KNOWLEDGE_NAV}
-                    open={knowledgeOpen}
-                    onToggle={() => setKnowledgeOpen((v) => !v)}
-                    path={path}
-                    onPick={closeDrawer}
-                  />
-                )}
-                <SidebarGroup
-                  label="System"
-                  items={
-                    (p.workspaceMode ?? "studio") === "focused"
-                      ? SYSTEM_NAV.filter((item) => item.to !== "/connect")
-                      : SYSTEM_NAV
-                  }
-                  open={systemOpen}
-                  onToggle={() => setSystemOpen((v) => !v)}
-                  path={path}
-                  onPick={closeDrawer}
-                />
-              </nav>
-              <div className="side-mode-row">
-                <div className="seg seg-compact side-mode-seg" role="tablist" aria-label="Workspace mode" data-testid="workspace-mode-toggle">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={(p.workspaceMode ?? "studio") === "studio"}
-                    className={(p.workspaceMode ?? "studio") === "studio" ? "on" : ""}
-                    onClick={() => setPrefs({ workspaceMode: "studio" })}
-                    title="Full Studio view with Knowledge, Swarm & Telemetry"
-                  >
-                    Studio
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={(p.workspaceMode ?? "studio") === "focused"}
-                    className={(p.workspaceMode ?? "studio") === "focused" ? "on" : ""}
-                    onClick={() => setPrefs({ workspaceMode: "focused" })}
-                    title="Streamlined Builder mode with preview-first focus"
-                  >
-                    Focused
-                  </button>
-                </div>
-              </div>
-              <RunList runs={runs.data} path={path} onPick={closeDrawer} />
+              <Navigation path={path} showBots={showBots} onPick={closeDrawer} />
+              {showBots && botSurface && <SideBots path={path} search={search} signedIn={signedIn} onPick={closeDrawer} />}
+              {!botSurface && <RunList runs={runs.data} path={path} onPick={closeDrawer} />}
               <SideFooter path={path} onPick={closeDrawer} showBots={showBots} />
             </aside>
             {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
-            <main className="main">
+            <main className="main" inert={drawer}>
               <ConnectionBanner />
-              {(wsTabs.length > 1 || splitPath !== null) && (
-                <div className="ws-tab-bar" data-testid="workspace-tabs" role="tablist" aria-label="Open workspace tabs">
-                  <div className="ws-tab-list">
-                    {wsTabs.map((t) => {
-                      const active = t.path === path;
-                      return (
-                        <div key={t.path} className={`ws-tab ${active ? "on" : ""}`}>
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={active}
-                            className="ws-tab-btn"
-                            onClick={() => navigate(t.path)}
-                            title={t.path}
-                          >
-                            <span className="clip">{t.label}</span>
-                          </button>
-                          {wsTabs.length > 1 && (
-                            <button
-                              type="button"
-                              className="ws-tab-close"
-                              aria-label={`Close ${t.label}`}
-                              onClick={() => closeWsTab(t.path)}
-                            >
-                              <X size={11} />
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  <button
-                    type="button"
-                    className="ws-tab-add"
-                    title="New run tab"
-                    aria-label="New run tab"
-                    onClick={() => navigate("/runs/new")}
-                  >
-                    <Plus size={12} />
-                  </button>
-                </div>
-              )}
-              {splitPath ? (
+              {splitPath && !narrow ? (
                 <Suspense fallback={<RouteLoader label="Opening split pane…" />}>
                   <SplitWorkspaceLazy
                     path={path}
                     splitPath={splitPath}
                     setSplitPath={setSplitPath}
-                    wsTabs={wsTabs}
+                    runs={runs.data}
                     renderPage={(targetPath) => <Page path={targetPath} />}
                   />
                 </Suspense>
@@ -1775,7 +1543,7 @@ export function App() {
                 </div>
               )}
             </main>
-            <nav className="mobile-bottom-bar" aria-label="Quick navigation">
+            <nav inert={drawer} className="mobile-bottom-bar" aria-label="Quick navigation">
               <Link
                 to="/"
                 className={`mbar-item ${path === "/" || path === "/runs" ? "on" : ""}`}
@@ -1784,15 +1552,6 @@ export function App() {
                 <LayoutGrid size={16} strokeWidth={1.7} />
                 <span>Home</span>
               </Link>
-              <button
-                type="button"
-                className={`mbar-item ${drawer ? "on" : ""}`}
-                aria-expanded={drawer}
-                onClick={() => setDrawer((v) => !v)}
-              >
-                <GitBranch size={16} strokeWidth={1.7} />
-                <span>Runs</span>
-              </button>
               {showBots ? (
                 <Link
                   to="/bots"
@@ -1813,6 +1572,10 @@ export function App() {
                   <span>Files</span>
                 </Link>
               )}
+              <Link to={showBots ? "/routines" : "/reviews"} className={`mbar-item ${path === (showBots ? "/routines" : "/reviews") ? "on" : ""}`} onClick={closeDrawer}>
+                {showBots ? <Clock size={17} /> : <GitPullRequest size={17} />}
+                <span>{showBots ? "Routines" : "Reviews"}</span>
+              </Link>
               <button
                 type="button"
                 className="mbar-item"
@@ -1822,7 +1585,7 @@ export function App() {
                 }}
               >
                 <Search size={16} strokeWidth={1.7} />
-                <span>Palette</span>
+                <span>Search</span>
               </button>
             </nav>
             {termMounted && <QuickTerminal open={term} onClose={() => setTerm(false)} />}

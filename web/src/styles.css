@@ -27452,3 +27452,35 @@ a,
   border-color: var(--cta-bg) !important;
   color: var(--cta-ink) !important;
 }
+
+/* A stacked navigation rail must scroll away before the form reaches the top. */
+@media (max-width: 800px) {
+  .page.settings.settings-modern { grid-template-columns: minmax(0, 1fr); }
+  .settings-modern .settings-bar-sticky { position: static; }
+  .settings-modern .settings-bar-tabs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  .settings-modern .settings-bar-tab { min-height: 44px; padding-inline: 8px; }
+  .settings-modern .settings-bar-jumps:has(a:only-of-type) { display: none; }
+}
+.shell.theme-dark .settings-modern .settings-bar-tab.on {
+  background: var(--bg-active);
+  box-shadow: none;
+}
+.shell.theme-dark .settings-modern .settings-body {
+  background: var(--bg-elev) !important;
+  box-shadow: none !important;
+}
+.settings-modern #computer-settings .settings-body, .comp-settings-panel { width: 100%; min-width: 0; }
+.comp-settings-panel .comp-settings-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
+@media (max-width: 800px) {
+  .comp-settings-panel .comp-settings-grid { grid-template-columns: minmax(0, 1fr); }
+  .comp-settings-panel .comp-settings-field :is(select,input) { width: 100%; min-width: 0; min-height: 44px; }
+  .comp-settings-panel .comp-logs-bar { flex-wrap: wrap; gap: 10px; }
+  .comp-settings-panel .comp-logs-bar button { min-height: 40px; }
+}
+.comp-settings-panel .comp-settings-rows > .row { flex-wrap: wrap; }

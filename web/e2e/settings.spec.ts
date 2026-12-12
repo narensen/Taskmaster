@@ -138,3 +138,19 @@ test("Computer waits for saved settings and a late voice response cannot overwri
   await expect(page.getByTestId("voice-engine-summary")).toContainText("Speech engine status unavailable");
   await expect(mode).toHaveValue("host");
 });
+
+test("Settings navigation clears the form when a phone scrolls to Computer", async ({ page, open }) => {
+  for (const width of [320, 390, 768]) {
+    await page.setViewportSize({ width, height: 740 });
+    await open("/settings?tab=computer");
+    const panel = page.getByTestId("computer-settings-panel");
+    await expect(panel).toBeVisible();
+    await panel.evaluate(el => el.scrollIntoView({ block: "start" }));
+    await expect.poll(() => page.locator(".settings-bar-sticky").evaluate(el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(52);
+    await panel.getByTestId("computer-settings-save").click({ trial: true });
+    const select = panel.getByLabel("Preferred desktop mode");
+    await select.click({ trial: true });
+    expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (width < 500) expect(await select.evaluate(el => el.clientWidth)).toBeGreaterThan(200);
+  }
+});

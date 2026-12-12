@@ -2534,6 +2534,10 @@ export const api = {
   /** O5: the same request once per provider (2 or 3), each held on its branch. */
   createRace: (body: {
     prompt: string;
+    template?: string;
+    attachments?: StagedAttachmentInput[];
+    goal?: string;
+    goal_max_turns?: number;
     providers: string[];
     models?: Record<string, string>;
     mode?: RunMode;

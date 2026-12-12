@@ -29,6 +29,9 @@ pub struct NewRace {
     max_cost_usd: Option<f64>,
     permission_mode: Option<String>,
     computer_use: Option<bool>,
+    attachments: Vec<super::StagedAttachment>,
+    goal: Option<String>,
+    goal_max_turns: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -38,7 +41,12 @@ pub struct Pick {
 
 /// `POST /api/races`: start the same request once per provider, each held on its branch.
 pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<NewRace>) -> Reply {
-    let prompt = body.prompt.trim().to_string();
+    let (prompt, goal) = super::prompt_and_goal(Some(body.prompt), body.goal.as_deref(), body.goal_max_turns);
+    let prompt = prompt.unwrap_or_default().trim().to_string();
+    let uploads = super::decode_uploads(body.attachments)?;
+    if let Some(name) = &body.template {
+        crate::template::load(name).map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    }
     if prompt.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "a race needs a prompt"));
     }
@@ -95,7 +103,7 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
                 continue_over_budget: false,
                 mode,
                 permission_mode,
-                goal: None,
+                goal: goal.clone(),
                 hold: true,
                 race: Some(id.clone()),
                 computer_use: body.computer_use,
@@ -106,9 +114,16 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
     }
     let race = Race { id: id.clone(), prompt, created: crate::time::rfc3339_now(), runs: entrants, winner: None, picked_at: None };
     let records = app.records();
+    // Every provider sees the same inputs from its first turn.
+    for (run, request) in &requests {
+        super::save_uploads(&project, run, &uploads)?;
+        if let Some(spec) = &goal {
+            records.save_goal(run, &crate::goals::GoalProgress::initial(spec))?;
+        }
+        records.save_request(run, request)?;
+    }
     records.save_race(&race).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
     for (run, request) in requests {
-        records.save_request(&run, &request).map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
         let yes = body.yes || (request.mode == crate::RunMode::Agent && request.plan.is_none());
         let decision = if yes { Decision::Approve } else { Decision::Continue };
         app.start(&run, request, decision)?;

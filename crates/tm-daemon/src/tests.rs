@@ -3491,7 +3491,10 @@ mod http {
         assert_eq!(client.post("/api/races", json!({ "prompt": "A page", "providers": ["grok", "nope"] })).await.0, 400);
         assert_eq!(client.post("/api/races", json!({ "prompt": "", "providers": ["grok", "codex"] })).await.0, 400);
         let (status, made) = client
-            .post("/api/races", json!({ "prompt": "A landing page", "providers": ["grok", "codex"], "mode": "code", "yes": true }))
+            .post("/api/races", json!({
+                "prompt": "A landing page", "providers": ["grok", "codex"], "mode": "code", "yes": true,
+                "attachments": [{ "name": "brief.txt", "mime": "text/plain", "data_base64": "Z28=" }]
+            }))
             .await;
         assert_eq!(status, 202, "{made}");
         let race = made["id"].as_str().unwrap().to_string();
@@ -3501,6 +3504,10 @@ mod http {
             let done = client.settled(run, "done").await;
             assert_eq!(done["merged"], false, "a racing run is held on its branch: {done}");
             assert_eq!(done["race"], race.as_str());
+            let files = crate::attachments::list(&tmp.0, run);
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, "brief.txt");
+            assert_eq!(files[0].bytes, 2);
             let roles = &done["roles"];
             let provider = run.rsplit('-').next().unwrap();
             assert_eq!((roles["master"].as_str(), roles["worker"].as_str()), (Some(provider), Some(provider)));
@@ -3588,6 +3595,10 @@ mod http {
         let dest = workspace.join(&name);
         let bad = json!({ "name": name, "prompt": "Build a store", "mode": "invalid" });
         assert_eq!(client.post("/api/projects", bad).await.0, 400);
+        let invalid_file = json!({
+            "name": name, "prompt": "Build a store", "attachments": [{ "name": "empty.png", "data_base64": "" }]
+        });
+        assert_eq!(client.post("/api/projects", invalid_file).await.0, 400);
         assert!(!dest.exists(), "rejected first runs leave the folder available for retry");
         let (_, still) = client.get("/api/settings").await;
         assert_eq!(still["project"], settings["project"]);

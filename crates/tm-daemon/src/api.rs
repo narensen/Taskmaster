@@ -618,8 +618,10 @@ impl Server {
 }
 
 fn router(app: Arc<App>) -> Router {
+    // 10 MiB of attachments expand to ~13.4 MiB in base64. Leave room for the prompt.
+    let upload = axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024);
     let private = Router::new()
-        .route("/api/runs", get(list_runs).post(create_run))
+        .route("/api/runs", get(list_runs).post(create_run).layer(upload))
         .route("/api/runs/{id}", get(show_run).delete(delete_run))
         .route("/api/runs/{id}/events", get(run_events))
         .route("/api/runs/{id}/ledger", get(run_ledger))
@@ -637,7 +639,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/tree", get(studio::session_tree))
         .route("/api/runs/{id}/compact", post(studio::compact_run))
         .route("/api/runs/{id}/compactions", get(studio::list_compactions))
-        .route("/api/races", post(race::create_race))
+        .route("/api/races", post(race::create_race).layer(upload))
         .route("/api/races/{id}", get(race::show_race))
         .route("/api/races/{id}/pick", post(race::pick_winner))
         .route("/api/runs/{id}/undo", post(undo_run))
@@ -647,7 +649,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/providers/usage", get(provider_usage))
         .route("/api/providers/usage/refresh", post(provider_usage_refresh))
         .route("/api/templates", get(templates))
-        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects", get(list_projects).post(create_project).layer(upload))
         .route("/api/projects/open", post(open_project))
         .route("/api/project-config", get(desk::project_config))
         .route("/api/project-config/trust", post(desk::trust_project_config))
@@ -903,7 +905,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/bots/{id}/pages/{page}", get(ops::get_bot_page))
         .route("/api/bots/{id}/tasks", get(ops::list_bot_tasks))
         .route("/api/bots/{id}/watches/runs", get(ops::list_bot_watch_runs))
-        .route("/api/runs/{id}/attachments", get(ops::list_attachments).post(ops::add_attachment))
+        .route("/api/runs/{id}/attachments", get(ops::list_attachments).post(ops::add_attachment).layer(upload))
         .route("/api/runs/{id}/pr/status", get(ops::pr_status))
         .route("/api/runs/{id}/pr/sync", post(ops::pr_sync))
         .route("/api/runs/{id}/contracts/propose", post(ops::propose_contract))
@@ -2273,6 +2275,37 @@ pub(crate) struct StagedAttachment {
     data_base64: String,
 }
 
+struct Upload {
+    name: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+// Decode once per submission, including a race with up to three entrants.
+fn decode_uploads(files: Vec<StagedAttachment>) -> Result<Vec<Upload>, ApiError> {
+    let mut total = 0;
+    let mut uploads = Vec::new();
+    for file in files {
+        let bytes = crate::attachments::decode_base64(&file.data_base64)
+            .map_err(|_| fail(StatusCode::BAD_REQUEST, "an attachment could not be read"))?;
+        total += bytes.len();
+        if bytes.is_empty() || total > crate::attachments::MAX_ATTACHMENT_BYTES {
+            return Err(fail(StatusCode::BAD_REQUEST, "attachments must be nonempty and total at most 10 MiB"));
+        }
+        let mime = if file.mime.trim().is_empty() { "application/octet-stream".into() } else { file.mime };
+        uploads.push(Upload { name: file.name, mime, bytes });
+    }
+    Ok(uploads)
+}
+
+fn save_uploads(project: &std::path::Path, id: &str, files: &[Upload]) -> Result<(), ApiError> {
+    for file in files {
+        crate::attachments::save(project, id, &file.name, &file.mime, &file.bytes)
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "could not save the attachments"))?;
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct NewRun {
@@ -2442,13 +2475,9 @@ impl App {
         };
         let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
         let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
+        let uploads = decode_uploads(body.attachments)?;
+        save_uploads(&app.project(), &id, &uploads)?;
         app.records().save_request(&id, &request)?;
-        for att in &body.attachments {
-            if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
-                let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
-                let _ = crate::attachments::save(&app.project(), &id, &att.name, mime, &bytes);
-            }
-        }
         if let Some(spec) = &goal {
             app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
         }
@@ -3413,6 +3442,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
             return Err(fail(StatusCode::CONFLICT, format!("`{}` already exists", dest.display())));
         }
     }
+    let uploads = decode_uploads(body.attachments)?;
     // Validate a first run before creating its directory or changing the open project.
     let (prompt, goal) = prompt_and_goal(body.prompt.filter(|text| !text.trim().is_empty()), body.goal.as_deref(), body.goal_max_turns);
     let switch = body.switch.unwrap_or(prompt.is_some() || body.plan.is_some());
@@ -3474,13 +3504,8 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
     SCOPED_PROJECT
         .scope(new_ctx, async move {
             let id = format!("run-{}", random_hex(4)?);
+            save_uploads(&path, &id, &uploads)?;
             app.records().save_request(&id, &request)?;
-            for att in &body.attachments {
-                if let Ok(bytes) = crate::attachments::decode_base64(&att.data_base64) {
-                    let mime = if att.mime.trim().is_empty() { "application/octet-stream" } else { att.mime.as_str() };
-                    let _ = crate::attachments::save(&path, &id, &att.name, mime, &bytes);
-                }
-            }
             if let Some(spec) = &goal {
                 app.records().save_goal(&id, &crate::goals::GoalProgress::initial(spec))?;
             }

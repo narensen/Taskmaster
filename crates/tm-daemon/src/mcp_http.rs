@@ -1442,7 +1442,7 @@ impl McpHubExtension {
         let vault = crate::mesh::default_vault();
         let servers: Vec<UserMcpServer> = list_mcp_servers(&self.project)
             .into_iter()
-            .filter(|s| s.enabled && (matches!(s.transport.as_str(), "http" | "sse") || s.pooled))
+            .filter(UserMcpServer::uses_hub)
             .collect();
         let mut all = Vec::new();
         for srv in servers {
@@ -1597,7 +1597,7 @@ impl tm_dictionary::mcp::Extension for McpHubExtension {
             let servers = crate::mcp_user::servers_for_role(&project, &role_owned);
             let srv = servers
                 .into_iter()
-                .find(|s| s.name == srv_name && s.enabled && (s.transport == "http" || s.pooled))
+                .find(|s| s.name == srv_name && s.uses_hub())
                 .ok_or_else(|| format!("MCP server `{srv_name}` not found or not allowed for role `{role_owned}`"))?;
             call_http_tool_for_run(&srv, &vault, &tool_name, call_args, Some(run_id))
                 .map_err(|e| format!("{e:#}"))
@@ -1890,7 +1890,23 @@ mod tests {
         assert_eq!(outcome.tools.len(), 1);
         assert_eq!(outcome.tools[0].name, "sse_echo");
 
-        let reply = call_http_tool(&srv, &vault, "sse_echo", json!({ "msg": "ping" }))
+        // Exercise the same discovery and role-scoped dispatch used by a run.
+        assert!(srv.uses_hub());
+        crate::mcp_user::upsert(&dir, &vault, srv, &BTreeMap::new()).unwrap();
+        let hub = McpHubExtension::new(dir.clone());
+        hub.refresh();
+        let grant = tm_dictionary::mcp::Grant {
+            run: "legacy".into(),
+            page: "main".into(),
+            unit: String::new(),
+        };
+        let tool = "mcp_legacy_sse__sse_echo";
+        assert!(hub.tools_for_grant(&grant).iter().any(|t| t["name"] == tool));
+        let reply = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(tm_dictionary::mcp::Extension::call(&hub, &grant, tool, &json!({ "msg": "ping" })))
             .expect("SSE tools/call succeeds");
         assert_eq!(reply["content"][0]["text"], "sse:ping");
 

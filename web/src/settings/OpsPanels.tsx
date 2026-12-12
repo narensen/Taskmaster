@@ -11,6 +11,7 @@ import {
   type GcReport,
   type McpStarterPack,
   type McpToolInfo,
+  type McpTransport,
   type NodeHealth,
   type NotificationConfig,
   type RegistryServerEntry,
@@ -250,7 +251,7 @@ export function UserMcpSection() {
   const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
   const discovered = useCachedLoad(keys.mcpDiscover, api.discoverMcp, 60_000);
   const [name, setName] = useState("");
-  const [transport, setTransport] = useState<"stdio" | "http" | "sse">("stdio");
+  const [transport, setTransport] = useState<McpTransport>("stdio");
   const [command, setCommand] = useState("");
   const [argsText, setArgsText] = useState("");
   const [httpUrl, setHttpUrl] = useState("");
@@ -400,7 +401,7 @@ export function UserMcpSection() {
     try {
       await api.upsertMcp({
         name: entry.id,
-        transport: entry.transport === "http" ? "http" : "stdio",
+        transport: entry.transport,
         command: entry.command ?? "",
         args: entry.args ?? [],
         url: entry.url ?? undefined,
@@ -621,7 +622,7 @@ export function UserMcpSection() {
                           </button>
                         )}
                         {isHttp && (srv.oauth || !srv.oauth_connected || srv.health === "needs_reconnect") && (
-                          <button type="button" className="small" onClick={() => void (srv.oauth ? connectOAuth(srv.name) : probe(srv.name))}>
+                          <button type="button" className="small" onClick={() => void connectOAuth(srv.name)}>
                             {srv.health === "needs_reconnect" ? "Reconnect" : srv.oauth ? "Sign in" : "OAuth Connect"}
                           </button>
                         )}
@@ -826,7 +827,7 @@ export function UserMcpSection() {
               { value: "http", label: "Streamable HTTP" },
               { value: "sse", label: "HTTP + SSE (legacy)" },
             ]}
-            onChange={(v) => setTransport(v as "stdio" | "http" | "sse")}
+            onChange={setTransport}
             testId="mcp-transport-select"
           />
           {transport === "stdio" ? (

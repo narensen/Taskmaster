@@ -78,6 +78,16 @@ pub struct UserMcpServer {
     pub description: Option<String>,
 }
 
+impl UserMcpServer {
+    pub fn is_remote(&self) -> bool {
+        matches!(self.transport.as_str(), "http" | "sse")
+    }
+
+    pub fn uses_hub(&self) -> bool {
+        self.enabled && (self.is_remote() || self.pooled)
+    }
+}
+
 fn default_true() -> bool {
     true
 }

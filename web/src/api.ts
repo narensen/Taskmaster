@@ -1736,9 +1736,11 @@ export interface DiscoveredAgentMcp {
   already_added: boolean;
 }
 
+export type McpTransport = "stdio" | "http" | "sse";
+
 export interface UserMcpServer {
   name: string;
-  transport?: "stdio" | "http" | "sse" | string;
+  transport?: McpTransport;
   command: string;
   args: string[];
   url?: string | null;
@@ -1777,7 +1779,7 @@ export interface CuratedMcpPreset {
   title: string;
   category: string;
   description: string;
-  transport: "http" | "stdio" | string;
+  transport: McpTransport;
   url?: string | null;
   command?: string | null;
   args: string[];
@@ -1804,7 +1806,7 @@ export interface RegistryServerEntry {
   title: string;
   description: string;
   version: string;
-  transport: "http" | "stdio" | string;
+  transport: McpTransport;
   url?: string | null;
   command?: string | null;
   args: string[];
@@ -2861,7 +2863,7 @@ export const api = {
   mcpServers: () => call<{ servers: UserMcpServer[] }>("GET", "/api/mcp").then((r) => r.servers),
   upsertMcp: (body: {
     name: string;
-    transport?: "stdio" | "http";
+    transport?: McpTransport;
     command?: string;
     args?: string[];
     url?: string;

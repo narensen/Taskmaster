@@ -483,7 +483,7 @@ pub(crate) async fn mcp_gateway_up(
 ) -> Reply {
     let project = app.project();
     let servers = crate::mcp_user::list(&project);
-    let Some(srv) = servers.into_iter().find(|s| s.name == name && s.enabled && s.transport == "http") else {
+    let Some(srv) = servers.into_iter().find(|s| s.name == name && s.enabled && s.is_remote()) else {
         return Err(fail(StatusCode::NOT_FOUND, format!("enabled HTTP MCP server `{name}` not found")));
     };
     let res = tokio::task::spawn_blocking(move || {

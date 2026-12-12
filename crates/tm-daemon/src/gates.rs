@@ -2502,6 +2502,9 @@ mod tests {
 
     #[test]
     fn mutation_gate_runs_in_isolated_temp_copy_with_project_test_command() {
+        if !crate::tests::python_ready(std::path::Path::new("python3"), "pytest") {
+            return;
+        }
         let root = std::env::temp_dir().join(format!("tm-mut-iso-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let tests_dir = root.join("tests");

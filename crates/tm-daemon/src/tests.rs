@@ -18,6 +18,23 @@ use tokio::sync::{Barrier, Notify, mpsc, watch};
 use crate::store::Records;
 use crate::{Config, Harnesses, Outcome, drive, evaluate, run_directory};
 
+/// Local test runs can lack optional Python tools. CI provisions them and
+/// requires these tests. Never swallow failures from the test itself.
+pub(crate) fn python_ready(interpreter: &Path, module: &str) -> bool {
+    let probe = std::process::Command::new(interpreter)
+        .args(["-c", "import importlib, sys; importlib.import_module(sys.argv[1])", module])
+        .output();
+    let reason = match probe {
+        Ok(out) if out.status.success() => return true,
+        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        Err(err) => err.to_string(),
+    };
+    let why = format!("{} cannot import {module}: {reason}", interpreter.display());
+    assert!(std::env::var_os("TM_REQUIRE_PY_TESTS").is_none(), "{why}");
+    eprintln!("skipping Python integration test: {why}");
+    false
+}
+
 enum Mode {
     Write,
     Outside,

@@ -3850,6 +3850,7 @@ async fn list_reviews(State(app): State<Arc<App>>) -> Reply {
         jobs.push(json!({
             "id": job["id"],
             "status": job["status"],
+            "cancelled": job["error"] == "cancelled",
             "at": job["at"],
             "target": job["target"],
             "run": job["run"],

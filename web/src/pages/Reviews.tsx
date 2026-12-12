@@ -1,33 +1,42 @@
 import { useEffect, useState } from "react";
-import { Bug, ChevronRight, ClipboardList, ExternalLink, GitCompare, Plus, Search, X } from "lucide-react";
-import { api, type IssueSummaryItem, type Judged, type TrackerStatusPayload } from "../api";
+import { useQuery } from "@tanstack/react-query";
+import { ChevronRight, ExternalLink, Plus, Search, X } from "lucide-react";
+import { api, type Judged, type TrackerStatusPayload } from "../api";
 import { useProviders, useSettings } from "../query";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { RsiPrompt } from "../components/RsiPrompt";
 import { ago } from "../format";
 import { Link, navigate } from "../router";
-import { Badge, Code, Empty, Field, Loading, Problem, Spinner, useAction, useLoad } from "../ui";
-import { toast } from "../overlay";
+import { Code, Empty, Field, Loading, Problem, useAction, useLoad } from "../ui";
+import { confirmDialog, toast } from "../overlay";
+import { providerName } from "../providers/logos";
+import "./Reviews.css";
 
 export function Reviews() {
-  const reviews = useLoad(api.reviews, [], 5000);
   const [tab, setTab] = useState<"reviews" | "issues">("reviews");
   const [open, setOpen] = useState(false);
 
+  // One request per visible reviews list every five seconds while a job runs.
+  const reviews = useQuery({
+    queryKey: ["reviews"], queryFn: api.reviews, gcTime: 0, retry: false, networkMode: "always",
+    enabled: tab === "reviews",
+    refetchInterval: ({ state }) => !state.error && state.data?.some(r => r.status === "running") ? 5000 : false,
+  });
   return (
-    <div className="page">
+    <div className="page reviews-page">
       <header className="page-head">
         <div className="grow">
-          <h1>Reviews & Issues</h1>
+          <h1>{tab === "reviews" ? "Reviews" : "Issues"}</h1>
           <p className="page-lede">
-            Review repositories and pull requests with dual-harness verification, or browse Linear, Jira, and GitHub issues to launch fixes.
+            {tab === "reviews" ? "Review a branch, pull request or local changes with a second pass to verify findings."
+              : "Choose an open issue to start a run."}
           </p>
         </div>
         <div className="row gap">
-          <button type="button" className={tab === "reviews" ? "btn" : "btn ghost"} onClick={() => setTab("reviews")}>
+          <button type="button" aria-pressed={tab === "reviews"} className={tab === "reviews" ? "btn" : "btn ghost"} onClick={() => setTab("reviews")}>
             Reviews
           </button>
-          <button type="button" className={tab === "issues" ? "btn" : "btn ghost"} onClick={() => setTab("issues")}>
+          <button type="button" aria-pressed={tab === "issues"} className={tab === "issues" ? "btn" : "btn ghost"} onClick={() => setTab("issues")}>
             Issues
           </button>
           {tab === "reviews" && (
@@ -38,36 +47,23 @@ export function Reviews() {
           )}
         </div>
       </header>
+      {open && <div hidden={tab !== "reviews"}><NewReviewForm /></div>}
       {tab === "issues" ? (
         <IssuesBrowser />
       ) : (
         <>
-          {open && <NewReviewForm />}
-          <Problem error={reviews.error} onRetry={reviews.reload} />
-          {reviews.loading && !reviews.data && <Loading rows={3} tall label="Loading reviews" />}
-          {reviews.data && reviews.data.length === 0 && !open && (
-            <Empty
-              title="No reviews yet"
-              icon={<ClipboardList size={18} strokeWidth={1.5} />}
-              action={
-                <button className="primary" onClick={() => setOpen(true)}>
-                  <Plus size={15} aria-hidden /> New review
-                </button>
-              }
-            >
-              Point a reviewer at a repository, a branch or a pull request. A finished run also has a Review button of its own.
-            </Empty>
+          {reviews.error && <Problem error={reviews.data ? "Review updates paused." : "Couldn’t load reviews for this project."} onRetry={() => void reviews.refetch()} />}
+          {reviews.isPending && <Loading rows={3} tall label="Loading reviews" />}
+          {reviews.data?.length === 0 && !open && !reviews.error && (
+            <Empty title="No reviews yet">Choose New review to check this project or another repository.</Empty>
           )}
           <div className="cards">
             {(reviews.data ?? []).map((review) => (
               <Link key={review.id} to={`/reviews/${encodeURIComponent(review.id)}`} className="card review-row">
-                <span className="review-ico" aria-hidden>
-                  <GitCompare size={15} />
-                </span>
                 <div className="grow">
                 <div className="row between gap">
-                  <span className="mono clip strong">{review.target}</span>
-                  <StatusBadge status={review.status} />
+                  <strong>{review.target}</strong>
+                  <span className="review-status">{review.cancelled ? "Cancelled" : review.status}</span>
                 </div>
                 <div className="row gap muted small">
                   <span>{ago(review.at)}</span>
@@ -88,227 +84,138 @@ export function Reviews() {
   );
 }
 
+const trackerNames = { github: "GitHub", linear: "Linear", jira: "Jira" };
+type Tracker = keyof typeof trackerNames;
+
 function IssuesBrowser() {
-  const [trackers, setTrackers] = useState<TrackerStatusPayload | null>(null);
-  const [tracker, setTracker] = useState<string>("github");
-  const [query, setQuery] = useState("");
-  const [issues, setIssues] = useState<IssueSummaryItem[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Awaited<ReturnType<typeof api.readIssue>> | null>(null);
-  const [connectKind, setConnectKind] = useState<"linear" | "jira" | null>(null);
-  const [linKey, setLinKey] = useState("");
-  const [jiraUrl, setJiraUrl] = useState("");
-  const [jiraEmail, setJiraEmail] = useState("");
-  const [jiraToken, setJiraToken] = useState("");
-
-  const loadIssues = async (tr = tracker, q = query) => {
-    setLoading(true);
-    try {
-      const list = await api.issues({ tracker: tr, state: "open", q: q || undefined, limit: 30 });
-      setIssues(list);
-    } catch (e) {
-      toast("Issue load failed", e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void api.trackers().then((t) => {
-      setTrackers(t);
-      const initial = t.linear.connected ? "linear" : t.jira.connected ? "jira" : "github";
-      setTracker(initial);
-      void loadIssues(initial, "");
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const fixInRun = async (url: string, prompt: string) => {
-    try {
-      const res = await api.createRun({ prompt });
-      await api.linkRunIssue(res.id, url).catch(() => null);
-      navigate(`/runs/${encodeURIComponent(res.id)}`);
-    } catch (e) {
-      toast("Could not start run", e instanceof Error ? e.message : String(e));
-    }
-  };
-
+  const setup = useLoad(api.trackers, []);
+  const [chosen, choose] = useState<Tracker>();
+  const [editing, setEditing] = useState(false);
+  const trackers = setup.data;
+  if (setup.error) return <Problem error="Couldn’t load issue tracker settings." onRetry={setup.reload} />;
+  if (!trackers) return <Loading label="Loading issue trackers" />;
+  const tracker = chosen ?? (trackers.linear.connected ? "linear" : trackers.jira.connected ? "jira" : "github");
+  const connected = tracker === "github" ? trackers.github.available : trackers[tracker].connected;
   return (
-    <div className="stack" style={{ gap: 14 }}>
-      <div className="card row between gap wrap">
-        <div className="row gap wrap">
-          {(["github", "linear", "jira"] as const).map((k) => {
-            const on =
-              k === "github"
-                ? !!trackers?.github.available
-                : k === "linear"
-                  ? !!trackers?.linear.connected
-                  : !!trackers?.jira.connected;
-            return (
-              <button
-                key={k}
-                type="button"
-                className={tracker === k ? "btn small" : "btn small ghost"}
-                onClick={() => {
-                  setTracker(k);
-                  void loadIssues(k, query);
-                }}
-              >
-                <Bug size={13} aria-hidden /> {k.toUpperCase()} {on ? "· Connected" : ""}
-              </button>
-            );
-          })}
-        </div>
-        <div className="row gap">
-          <button type="button" className="btn small ghost" onClick={() => setConnectKind(connectKind === "linear" ? null : "linear")}>
-            Configure Linear
-          </button>
-          <button type="button" className="btn small ghost" onClick={() => setConnectKind(connectKind === "jira" ? null : "jira")}>
-            Configure Jira
-          </button>
-        </div>
-      </div>
-
-      {connectKind === "linear" && (
-        <form
-          className="card row gap wrap"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void api.saveTracker({ kind: "linear", api_key: linKey }).then((t) => {
-              setTrackers(t);
-              setLinKey("");
-              setConnectKind(null);
-              setTracker("linear");
-              void loadIssues("linear", query);
-              toast("Linear connected");
-            }).catch((err) => toast("Linear failed", String(err)));
-          }}
-        >
-          <input className="grow" type="password" placeholder="Linear Personal API Key (lin_api_...)" value={linKey} onChange={(e) => setLinKey(e.target.value)} />
-          <button type="submit" className="btn primary small">Save Linear</button>
-        </form>
-      )}
-
-      {connectKind === "jira" && (
-        <form
-          className="card stack"
-          style={{ gap: 8 }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            void api.saveTracker({ kind: "jira", base_url: jiraUrl, email: jiraEmail, api_token: jiraToken }).then((t) => {
-              setTrackers(t);
-              setJiraToken("");
-              setConnectKind(null);
-              setTracker("jira");
-              void loadIssues("jira", query);
-              toast("Jira connected");
-            }).catch((err) => toast("Jira failed", String(err)));
-          }}
-        >
-          <div className="row gap wrap">
-            <input className="grow" placeholder="https://your-site.atlassian.net" value={jiraUrl} onChange={(e) => setJiraUrl(e.target.value)} />
-            <input className="grow" placeholder="Account email" value={jiraEmail} onChange={(e) => setJiraEmail(e.target.value)} />
-            <input className="grow" type="password" placeholder="Jira API token" value={jiraToken} onChange={(e) => setJiraToken(e.target.value)} />
-            <button type="submit" className="btn primary small">Save Jira</button>
-          </div>
-        </form>
-      )}
-
-      <form
-        className="row gap"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void loadIssues(tracker, query);
-        }}
-      >
-        <input className="grow" placeholder="Filter issues by title…" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <button type="submit" className="btn small">
-          <Search size={13} aria-hidden /> Search
-        </button>
-      </form>
-
-      {loading && <Loading rows={3} label="Loading issues" />}
-
-      <div className="grid two" style={{ alignItems: "start" }}>
-        <div className="cards">
-          {issues.map((it) => (
-            <button
-              key={it.url || it.key}
-              type="button"
-              className={`card ${selectedUrl === (it.url || it.key) ? "on" : ""}`}
-              style={{ textAlign: "left" }}
-              onClick={() => {
-                const target = it.url || it.key;
-                setSelectedUrl(target);
-                void api.readIssue(target).then(setDetail).catch((err) => toast("Read failed", String(err)));
-              }}
-            >
-              <div className="row between gap">
-                <span className="mono small muted">{it.key}</span>
-                <span className="chip small">{it.state}</span>
-              </div>
-              <div className="strong small" style={{ marginTop: 4 }}>{it.title}</div>
-              {it.labels.length > 0 && (
-                <div className="row gap wrap" style={{ marginTop: 6 }}>
-                  {it.labels.slice(0, 4).map((l) => (
-                    <span key={l} className="chip small muted">{l}</span>
-                  ))}
-                </div>
-              )}
-            </button>
-          ))}
-          {!loading && issues.length === 0 && (
-            <div className="card muted small">No open issues found for {tracker}.</div>
-          )}
-        </div>
-
-        {detail && (
-          <div className="card stack" style={{ gap: 10 }}>
-            <div className="row between gap wrap">
-              <strong className="mono">{detail.details.issue.key ?? detail.details.issue.url}</strong>
-              <div className="row gap">
-                <a className="small muted row" style={{ gap: 4 }} href={detail.details.issue.url} target="_blank" rel="noreferrer">
-                  Open <ExternalLink size={12} />
-                </a>
-                <button
-                  type="button"
-                  className="btn primary small"
-                  onClick={() => void fixInRun(detail.details.issue.url, detail.prompt)}
-                >
-                  Fix in new run
-                </button>
-              </div>
-            </div>
-            <div className="strong">{detail.details.title}</div>
-            {detail.details.body && (
-              <pre className="small" style={{ whiteSpace: "pre-wrap", margin: 0, maxHeight: 240, overflow: "auto" }}>
-                {detail.details.body}
-              </pre>
-            )}
-            {detail.details.comments.length > 0 && (
-              <div className="stack" style={{ gap: 6, borderTop: "1px solid var(--line)", paddingTop: 8 }}>
-                <span className="small muted">Comments</span>
-                {detail.details.comments.map((c, idx) => (
-                  <div key={idx} className="small">
-                    <strong>{c.author}:</strong> {c.body}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+    <div className="stack">
+      <div className="row gap wrap" role="group" aria-label="Issue tracker">
+        {(["github", "linear", "jira"] as const).map(k => (
+          <button key={k} aria-pressed={tracker === k} className={tracker === k ? "" : "ghost"}
+            onClick={() => { choose(k); setEditing(false); }}>{trackerNames[k]}</button>
+        ))}
+        {tracker !== "github" && connected && (
+          <button className="ghost" onClick={() => setEditing(!editing)}>{editing ? "Cancel" : "Edit connection"}</button>
         )}
       </div>
+      {tracker !== "github" && (!connected || editing) ? (
+        <TrackerForm key={tracker} tracker={tracker} settings={trackers} onSave={data => {
+          setup.setData(data);
+          choose(tracker);
+          setEditing(false);
+        }} />
+      ) : connected ? <IssueList key={tracker} tracker={tracker} /> :
+        <Empty title="No Git remote" action={<button onClick={() => void setup.reload()}>Refresh connection</button>}>
+          Open a repository with a GitHub remote to see its issues.
+        </Empty>}
     </div>
   );
 }
 
-function StatusBadge({ status }: { status: "running" | "done" | "failed" }) {
+function TrackerForm({ tracker, settings, onSave }: {
+  tracker: "linear" | "jira"; settings: TrackerStatusPayload; onSave: (data: TrackerStatusPayload) => void;
+}) {
+  const action = useAction();
   return (
-    <Badge tone={status === "done" ? "good" : status === "failed" ? "bad" : "busy"}>
-      {status === "running" && <span className="pulse" aria-hidden />}
-      {status}
-    </Badge>
+    <form className="stack tracker-form" onSubmit={event => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      const value = (key: string) => String(fields.get(key) || "").trim();
+      void action.run("save", async () => {
+        const result = await api.saveTracker(tracker === "linear" ? { kind: tracker, api_key: value("key") }
+          : { kind: tracker, base_url: value("url"), email: value("email"), api_token: value("key") });
+        onSave(result);
+      });
+    }}>
+      <h2>Connect {trackerNames[tracker]}</h2>
+      {tracker === "jira" && <>
+        <Field label="Jira site"><input name="url" type="url" required defaultValue={settings.jira.base_url ?? ""} /></Field>
+        <Field label="Account email"><input name="email" type="email" required defaultValue={settings.jira.email ?? ""} /></Field>
+      </>}
+      <Field label={tracker === "linear" ? "Linear API key" : "Jira API token"}>
+        <input name="key" type="password" required autoComplete="off" />
+      </Field>
+      {!!action.error && <Problem error="Couldn’t save the connection. Check the details and try again." />}
+      <button className="primary" disabled={!!action.busy}>{action.busy ? "Saving…" : "Save connection"}</button>
+    </form>
+  );
+}
+
+function IssueList({ tracker }: { tracker: Tracker }) {
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("");
+  const [selected, select] = useState("");
+  const issues = useQuery({
+    queryKey: ["issues", tracker, filter], gcTime: 0, retry: false, networkMode: "always",
+    queryFn: () => api.issues({ tracker, state: "open", q: filter || undefined, limit: 30 }),
+  });
+  if (selected) return <IssueDetail url={selected} close={() => select("")} />;
+  return (
+    <div className="stack">
+      <form className="row gap" onSubmit={event => {
+        event.preventDefault();
+        if (filter === search.trim()) void issues.refetch();
+        else setFilter(search.trim());
+      }}>
+        <input className="grow" aria-label="Filter issues by title" placeholder="Filter issues by title"
+          type="search" value={search} onChange={e => setSearch(e.target.value)} />
+        <button type="submit"><Search size={14} aria-hidden /> Search</button>
+      </form>
+      {issues.isPending ? <Loading label="Loading issues" /> :
+        issues.error ? <Problem error={`Couldn’t load ${trackerNames[tracker]} issues.`} onRetry={() => void issues.refetch()} /> :
+        issues.data.length === 0 ? <Empty title={filter ? "No matching issues" : "No open issues"} /> :
+        <div className="issue-list">
+          {issues.data.map(it => (
+            <button key={it.url || it.key} className="ghost" onClick={() => select(it.url || it.key)}>
+              <span className="small muted">{it.key} · {it.state}</span>
+              <strong>{it.title}</strong>
+              {it.labels.length > 0 && <span className="small muted">{it.labels.join(" · ")}</span>}
+            </button>
+          ))}
+        </div>}
+    </div>
+  );
+}
+
+function IssueDetail({ url, close }: { url: string; close: () => void }) {
+  const issue = useLoad(() => api.readIssue(url), [url]);
+  const action = useAction();
+  const details = issue.data?.details;
+  const start = () => void action.run("start", async () => {
+    if (!issue.data) return;
+    const run = await api.createRun({ prompt: issue.data.prompt });
+    try {
+      await api.linkRunIssue(run.id, issue.data.details.issue.url);
+    } catch {
+      toast("Run started without an issue link", "You can add the link in Review tools.");
+    }
+    navigate(`/runs/${encodeURIComponent(run.id)}`);
+  });
+  return (
+    <section className="stack issue-detail">
+      <button className="ghost" onClick={close} disabled={!!action.busy}>Back to issues</button>
+      {issue.error ? <Problem error="Couldn’t open this issue." onRetry={issue.reload} /> : !details ? <Loading label="Opening issue" /> :
+        <>
+          <h2>{details.title}</h2>
+          <div className="row gap wrap">
+            <a href={details.issue.url} target="_blank" rel="noreferrer">{details.issue.key || "Open issue"} <ExternalLink size={12} aria-hidden /></a>
+            <button className="primary" disabled={!!action.busy} onClick={start}>{action.busy ? "Starting…" : "Fix in new run"}</button>
+          </div>
+          {!!action.error && <Problem error="Couldn’t start the run. Check your model connection and try again." />}
+          <p>{details.body}</p>
+          {details.comments.length > 0 && <h3>Comments</h3>}
+          {details.comments.map((comment, index) => <p key={index}><strong>{comment.author}</strong> {comment.body}</p>)}
+        </>}
+    </section>
   );
 }
 
@@ -359,20 +266,23 @@ function NewReviewForm() {
   return (
     <form className="card stack review-form" onSubmit={submit}>
       <h2>New review</h2>
-      <Field label="What to review" hint="A path, a repository URL or a pull request URL. Empty: this project.">
+      <Field label="What to review" hint="Enter a path, repository or pull request URL. Leave blank to review this project.">
         <input value={target} onChange={(e) => setTarget(e.target.value)} placeholder="https://github.com/owner/repo/pull/12" spellCheck={false} />
       </Field>
-      <div className="grid three">
-        <Field label="Base">
-          <input value={base} onChange={(e) => setBase(e.target.value)} placeholder="main" spellCheck={false} />
-        </Field>
-        <Field label="Head">
-          <input value={head} onChange={(e) => setHead(e.target.value)} placeholder="HEAD" spellCheck={false} />
-        </Field>
-        <Field label="Pull request">
-          <input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} inputMode="numeric" placeholder="#" />
-        </Field>
-      </div>
+      <details className="review-revisions">
+        <summary>Branches and pull request number</summary>
+        <div className="grid three">
+          <Field label="Base">
+            <input value={base} onChange={(e) => setBase(e.target.value)} placeholder="main" spellCheck={false} />
+          </Field>
+          <Field label="Head">
+            <input value={head} onChange={(e) => setHead(e.target.value)} placeholder="HEAD" spellCheck={false} />
+          </Field>
+          <Field label="Pull request">
+            <input value={pr} onChange={(e) => setPr(e.target.value.replace(/\D/g, ""))} inputMode="numeric" placeholder="#" />
+          </Field>
+        </div>
+      </details>
       <div className="grid two">
         <Field label="Reviewer">
           <ProviderPicker
@@ -397,8 +307,10 @@ function NewReviewForm() {
         <input type="checkbox" checked={dirty} onChange={(e) => setDirty(e.target.checked)} />
         <span>Review uncommitted changes</span>
       </label>
-      {reviewer === verifier && <p className="warning">The same harness checking its own report shares its blind spots.</p>}
-      <Problem error={action.error} />
+      {reviewer && reviewer === verifier && reviewerModel === verifierModel &&
+        <p className="muted">The same model will review and verify these changes.</p>}
+      {providers.isError && <Problem error="Couldn’t load models." onRetry={() => void providers.refetch()} />}
+      {!!action.error && <Problem error="Couldn’t start this review. Check the target, references and model connections." />}
       <button className="primary" disabled={action.busy !== null}>
         {action.busy ? "Starting…" : "Start the review"}
       </button>
@@ -407,53 +319,66 @@ function NewReviewForm() {
 }
 
 export function ReviewView({ id }: { id: string }) {
-  const job = useLoad(() => api.review(id), [id], 4000);
+  // At most one request every four seconds per visible running review. Final reports are stable.
+  const job = useQuery({
+    queryKey: ["review", id], queryFn: () => api.review(id), gcTime: 0, retry: false, networkMode: "always",
+    refetchInterval: ({ state }) => !state.error && state.data?.status === "running" ? 4000 : false,
+  });
+  const stop = useAction();
+  const cancel = async () => {
+    if (!await confirmDialog({ title: "Stop this review?", body: "You’ll need to start a new review to finish checking these changes.", confirmLabel: "Stop review" })) return;
+    await stop.run("stop", () => api.cancelReview(id));
+    void job.refetch();
+  };
   const [showRejected, setShowRejected] = useState(false);
-  if (!job.data) return <div className="page">{job.error ? <Problem error={job.error} onRetry={job.reload} /> : <Loading rows={3} label="Opening the review" />}</div>;
+  const back = <Link className="reviews-back" to="/reviews">Back to reviews</Link>;
+  if (!job.data) return (
+    <div className="page reviews-page">
+      {back}
+      {job.error ? <Problem error="Couldn’t open this review." onRetry={() => void job.refetch()} />
+        : <Loading rows={3} label="Opening the review" />}
+    </div>
+  );
   const j = job.data;
+  const title = j.title || j.target.split("/").filter(Boolean).pop() || "Project review";
   const findings = j.report?.findings ?? [];
   const confirmed = findings.filter((f) => f.outcome === "confirmed");
   const rejected = findings.filter((f) => f.outcome === "rejected");
 
   return (
-    <div className="page">
-      <nav className="crumbs back-crumbs" aria-label="Breadcrumb">
-        <Link to="/reviews">Reviews</Link>
-        <span className="crumb-sep">/</span>
-        <span className="mono crumb-here">{j.id}</span>
-      </nav>
+    <div className="page reviews-page">
+      {back}
+      {!!job.error && <Problem error="Review updates paused." onRetry={() => void job.refetch()} />}
       <header className="review-head">
         <div className="row gap wrap">
-          <h1 className="clip">{j.target.split("/").filter(Boolean).pop() ?? j.target}</h1>
-          <StatusBadge status={j.status} />
+          <h1>{title}</h1>
+          <span role="status" className="review-status">{j.error === "cancelled" ? "Cancelled" : j.status}</span>
         </div>
-        <div className="mono small muted break">{j.target}</div>
+        {title !== j.target && <div className="mono small muted break">{j.target}</div>}
         <div className="row wrap gap muted small review-meta">
-          <span>
-            {j.reviewer} reviewed, {j.verifier} checked
-          </span>
+          <span>Reviewer · {providerName(j.reviewer)}</span>
+          <span>Verifier · {providerName(j.verifier)}</span>
           <span>{ago(j.at)}</span>
-          {j.report && (
-            <span className="mono">
-              {j.report.base.slice(0, 10)}..{j.report.dirty ? "working tree" : j.report.head.slice(0, 10)}
-            </span>
-          )}
+          {j.report && <span className="mono">{j.report.base.slice(0, 10)}..{j.report.dirty ? "working tree" : j.report.head.slice(0, 10)}</span>}
         </div>
+        {j.run && <Link to={`/runs/${encodeURIComponent(j.run)}?lens=review`}>See changes in the run</Link>}
       </header>
-      {j.status === "running" && (
-        <div className="banner status-strip" role="status">
-          <Spinner label="Reviewing. This takes a few minutes." />
-        </div>
-      )}
-      {j.error && <p className="error-line">{j.error}</p>}
-      {j.status === "failed" && j.error !== "cancelled" && (
+      {j.status === "running" && <>
+        <button className="ghost stop-review" disabled={!!stop.busy} onClick={() => void cancel()}>
+          {stop.busy ? "Stopping…" : "Stop review"}
+        </button>
+        {!!stop.error && <Problem error="Couldn’t stop this review. Try again." />}
+      </>}
+      {j.status === "failed" && j.error !== "cancelled" && <>
+        <Problem error="The review stopped before it finished. Check your model connection and review target." />
         <RsiPrompt kind="review" review={j.id} error={j.error} />
-      )}
-      {j.report && !j.report.reviewed && <Empty title="Nothing changed, so nothing was reviewed" icon={<GitCompare size={18} strokeWidth={1.5} />} />}
+      </>}
+      {j.status === "done" && !j.report && !j.text && <Empty title="No report was saved" />}
+      {j.report && !j.report.reviewed && <Empty title="No changes to review" />}
       {j.report?.reviewed && (
         <>
           <h2 className="section-title">
-            {confirmed.length ? `${confirmed.length} confirmed finding${confirmed.length === 1 ? "" : "s"}` : "No finding held up"}
+            {confirmed.length ? `${confirmed.length} confirmed finding${confirmed.length === 1 ? "" : "s"}` : "No confirmed findings"}
           </h2>
           <div className="list">
             {confirmed.map((finding, i) => (
@@ -461,8 +386,8 @@ export function ReviewView({ id }: { id: string }) {
             ))}
           </div>
           {rejected.length > 0 && (
-            <button className="link" onClick={() => setShowRejected(!showRejected)}>
-              {showRejected ? "Hide" : "Show"} {rejected.length} finding{rejected.length === 1 ? "" : "s"} the verifier disproved
+            <button className="link" aria-expanded={showRejected} onClick={() => setShowRejected(!showRejected)}>
+              {showRejected ? "Hide" : "Show"} {rejected.length} rejected finding{rejected.length === 1 ? "" : "s"}
             </button>
           )}
           {showRejected && (
@@ -482,7 +407,7 @@ export function ReviewView({ id }: { id: string }) {
       )}
       {j.text && (
         <details className="report-text">
-          <summary className="muted">The report as text</summary>
+          <summary className="muted">Text report</summary>
           <Code>{j.text}</Code>
         </details>
       )}
@@ -497,7 +422,7 @@ function FindingItem({ finding }: { finding: Judged }) {
         {finding.file}:{finding.line}
       </div>
       <p>{finding.failure}</p>
-      {finding.why && <p className="muted small">Disproved: {finding.why}</p>}
+      {finding.why && <p className="muted small">{finding.why}</p>}
     </div>
   );
 }

@@ -571,6 +571,7 @@ export interface ReviewReport {
 
 export interface ReviewSummary {
   id: string;
+  cancelled?: boolean;
   status: "running" | "done" | "failed";
   at: string;
   target: string;
@@ -2786,7 +2787,7 @@ export const api = {
   importAllSkills: () => call<{ imported: string[]; count: number }>("POST", "/api/skills/import-all", {}),
   gh: () => call<GhStatus>("GET", "/api/gh"),
   ghPr: (n: number) => call<{ number: number; title: string; url: string; state: string }>("GET", `/api/gh/pr/${n}`),
-  trackers: () => call<TrackerStatusPayload>("GET", "/api/integrations/trackers"),
+  trackers: () => call<TrackerStatusPayload>("GET", "/api/integrations/trackers", undefined, 20_000),
   saveTracker: (body: { kind: "linear" | "jira"; api_key?: string; base_url?: string; email?: string; api_token?: string }) =>
     call<TrackerStatusPayload>("POST", "/api/integrations/trackers", body),
   deleteTracker: (kind: "linear" | "jira") =>
@@ -2798,12 +2799,12 @@ export const api = {
     if (opts?.q) qs.set("q", opts.q);
     if (opts?.limit) qs.set("limit", String(opts.limit));
     const tail = qs.toString();
-    return call<{ issues: IssueSummaryItem[] }>("GET", `/api/issues${tail ? `?${tail}` : ""}`).then((r) => r.issues);
+    return call<{ issues: IssueSummaryItem[] }>("GET", `/api/issues${tail ? `?${tail}` : ""}`, undefined, 20_000).then((r) => r.issues);
   },
   readIssue: (url: string) =>
     call<{ details: { issue: { key?: string; url: string; host: string }; title: string; body: string; labels: string[]; state?: string; assignee?: string; comments: { author: string; body: string; created_at?: string }[] }; prompt: string }>(
       "GET",
-      `/api/issues/read?url=${enc(url)}`,
+      `/api/issues/read?url=${enc(url)}`, undefined, 20_000,
     ),
   runLinks: (id: string) => call<RunLinksPayload>("GET", `/api/runs/${enc(id)}/links`),
   linkRunIssue: (id: string, url: string) => call<RunLinksPayload>("POST", `/api/runs/${enc(id)}/links/issue`, { url }),
@@ -2854,8 +2855,8 @@ export const api = {
   pushGit: (body?: { remote?: string; branch?: string }) => call<{ remote: string; branch: string }>("POST", "/api/git/push", body ?? {}),
   cloneRepo: (body: { url: string; name?: string }) => call<{ path: string; name: string }>("POST", "/api/git/clone", body),
 
-  reviews: () => call<{ reviews: ReviewSummary[] }>("GET", "/api/reviews").then((r) => r.reviews),
-  review: (id: string) => call<ReviewJob>("GET", `/api/reviews/${enc(id)}`),
+  reviews: () => call<{ reviews: ReviewSummary[] }>("GET", "/api/reviews", undefined, 20_000).then((r) => r.reviews),
+  review: (id: string) => call<ReviewJob>("GET", `/api/reviews/${enc(id)}`, undefined, 20_000),
   reviewRun: (id: string, focus?: string) => call<{ id: string }>("POST", `/api/runs/${enc(id)}/review`, focus ? { focus } : {}),
   cancelReview: (id: string) => call<{ id: string }>("POST", `/api/reviews/${enc(id)}/cancel`, {}),
   createReview: (body: NewReview) => call<{ id: string }>("POST", "/api/reviews", body),

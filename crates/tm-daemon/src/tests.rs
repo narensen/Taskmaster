@@ -4053,8 +4053,13 @@ mod http {
         assert_eq!(findings[0]["outcome"], "confirmed");
         assert!(job["text"].as_str().unwrap().contains("[bug] src/lib.ts:1"));
         assert!(job["report"]["usage"]["input"].as_u64().unwrap() >= 200);
+        let jobs = tmp.0.join(".taskmaster/reviews/jobs");
+        std::fs::write(jobs.join("stopped.json"), r#"{"id":"stopped","status":"running","target":"demo"}"#).unwrap();
+        assert_eq!(client.post("/api/reviews/stopped/cancel", json!({})).await.0, 202);
         let (_, listed) = client.get("/api/reviews").await;
-        assert!(listed["reviews"].as_array().unwrap().iter().any(|row| row["id"] == id.as_str() && row["confirmed"] == 1));
+        let rows = listed["reviews"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["id"] == id.as_str() && row["confirmed"] == 1 && row["cancelled"] == false));
+        assert!(rows.iter().any(|row| row["id"] == "stopped" && row["cancelled"] == true));
         assert!(read(&tmp.0.join(".taskmaster/reviews/history.jsonl")).contains("wrong total"));
     }
 

@@ -342,7 +342,7 @@ function crumbsFor(path: string, project: string): Crumb[] {
     ];
   }
   if (path.startsWith("/runs/")) return [home, { label: "Runs", to: "/" }, { label: decodeURIComponent(path.slice("/runs/".length)) }];
-  if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: decodeURIComponent(path.slice("/reviews/".length)) }];
+  if (path.startsWith("/reviews/")) return [home, { label: "Reviews", to: "/reviews" }, { label: "Review" }];
   if (path.startsWith("/races/")) return [home, { label: "Runs", to: "/" }, { label: "Race" }];
   return [home, { label: "Not found" }];
 }

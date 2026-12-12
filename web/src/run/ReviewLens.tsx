@@ -1,8 +1,3 @@
-// Lens 3 — Review & Ship Studio:
-// Full-bleed unit-grouped diff workspace with click-a-line inline review comments
-// routed directly to the owning unit's worker (`page:<id>`), split Live Preview toggle,
-// on-demand AI Review trigger, Draft PR, and Undo Merge controls.
-
 import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -11,7 +6,6 @@ import {
   Copy,
   Eye,
   FileDiff,
-  GitFork,
   GitPullRequest,
   Layers,
   MessageSquarePlus,
@@ -40,7 +34,8 @@ import {
   type RunLinksPayload,
   type StackLayerPlan,
 } from "../api";
-import { toast } from "../overlay";
+import { confirmDialog, toast } from "../overlay";
+import { useNarrow } from "../shell/useNarrow";
 import { ExternalLink } from "../paths";
 import { setPrefs, usePrefs } from "../prefs";
 import { navigate } from "../router";
@@ -83,19 +78,22 @@ export function ReviewLens({
   const pages = detail.plan?.pages ?? [];
   const [scope, setScope] = useState<"run" | string>("run");
   const [rawDiff, setRawDiff] = useState<string>("");
+  const narrow = useNarrow();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [find, setFind] = useState("");
   const [showAllFiles, setShowAllFiles] = useState<Set<string>>(() => new Set());
+  const [showTools, setShowTools] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
 
-  // ReviewLens 2.0: Change-Stack Tour, Blast-Radius Graph, Hunk Accept/Revert, Inline Editor, Stacked PRs
+  // ReviewLens 2.0: Layers, Blast-Radius Graph, Hunk Accept/Revert, Inline Editor, Stacked PRs
   const [tour, setTour] = useState<ReviewTour | null>(null);
   const [activeLayer, setActiveLayer] = useState<string>("all");
   const [showBlastGraph, setShowBlastGraph] = useState(false);
   const [diffNonce, setDiffNonce] = useState(0);
   const [acceptedHunks, setAcceptedHunks] = useState<Set<string>>(() => new Set());
   const [editingFile, setEditingFile] = useState<string | null>(null);
+  const [original, setOriginal] = useState("");
   const [editDraft, setEditDraft] = useState("");
   const [editLoading, setEditLoading] = useState(false);
   const [editSaving, setEditSaving] = useState(false);
@@ -116,12 +114,15 @@ export function ReviewLens({
   const [prWatch, setPrWatch] = useState(false);
   const [runLinks, setRunLinks] = useState<RunLinksPayload | null>(null);
   const [linkInput, setLinkInput] = useState("");
+  const [linkError, setLinkError] = useState(false);
+  const [linkRetry, setLinkRetry] = useState(0);
 
   useEffect(() => {
     let alive = true;
-    api.runLinks(id).then((res) => { if (alive) setRunLinks(res); }).catch(() => null);
+    setLinkError(false);
+    api.runLinks(id).then((res) => { if (alive) setRunLinks(res); }).catch(() => { if (alive) setLinkError(true); });
     return () => { alive = false; };
-  }, [id]);
+  }, [id, linkRetry]);
 
   useEffect(() => {
     const knownUrl = detail.pr_url ?? detail.flags?.pr_url;
@@ -173,10 +174,10 @@ export function ReviewLens({
         if (!alive) return;
         setRawDiff(res.diff);
       })
-      .catch((err) => {
+      .catch(() => {
         if (!alive) return;
         setRawDiff("");
-        setError(err instanceof Error ? err.message : String(err));
+        setError("Couldn’t load the changes for this run.");
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -268,8 +269,8 @@ export function ReviewLens({
         );
         onReload();
       }
-    } catch (err) {
-      toast("Could not send review notes", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not send review notes", "Check the project and try again.");
     }
   };
 
@@ -280,8 +281,8 @@ export function ReviewLens({
       const job = await api.review(started.id);
       setReviewJob(job);
       toast("Adversarial review started", `Review ${started.id}`, 2500);
-    } catch (err) {
-      toast("Review failed to start", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Review failed to start", "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
@@ -293,8 +294,8 @@ export function ReviewLens({
       const res = await api.draftPr(id);
       setPrUrl(res.url);
       toast("Draft PR created", res.url, 3500);
-    } catch (err) {
-      toast("Could not draft PR", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not draft PR", "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
@@ -313,8 +314,8 @@ export function ReviewLens({
         3000,
       );
       if (report.queued_notes.length > 0) onReload();
-    } catch (err) {
-      toast("PR sync failed", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("PR sync failed", "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
@@ -334,34 +335,8 @@ export function ReviewLens({
         2800,
       );
       if (res.watch.synced_notes > 0) onReload();
-    } catch (err) {
-      toast("PR watch update failed", err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const undoMerge = async () => {
-    setBusyAction("undo");
-    try {
-      const res = await api.undo(id);
-      toast("Merge undone", `Reverted ${res.files} files in ${res.commit}`, 3000);
-      onReload();
-    } catch (err) {
-      toast("Could not undo merge", err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const forkRun = async () => {
-    setBusyAction("fork");
-    try {
-      const res = await api.forkRun(id, { yes: detail.mode === "agent" });
-      toast("Run forked", `Opening ${res.id}`, 2500);
-      navigate(`/runs/${encodeURIComponent(res.id)}`);
-    } catch (err) {
-      toast("Could not fork run", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("PR watch update failed", "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
@@ -377,21 +352,33 @@ export function ReviewLens({
         toast("Stacked PRs opened", `${urls.length} PR(s) created in sequence`, 3500);
         if (urls[0]) setPrUrl(urls[0]);
       }
-    } catch (err) {
-      toast("Stacked PRs failed", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Stacked PRs failed", "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
   };
 
+  const closeEditor = async () => {
+    if (editLoading || editSaving) return false;
+    if (editingFile && original !== editDraft && !await confirmDialog({
+      title: "Discard unsaved changes?", body: `Your edits to ${editingFile} will be lost.`,
+      confirmLabel: "Discard edits", danger: true,
+    })) return false;
+    setEditingFile(null);
+    return true;
+  };
+
   const startInlineEdit = async (filePath: string) => {
+    if (!await closeEditor()) return;
     setEditingFile(filePath);
     setEditLoading(true);
     try {
       const res = await api.file(filePath);
+      setOriginal(res.content);
       setEditDraft(res.content);
-    } catch (err) {
-      toast("Could not open file for editing", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not open file for editing", "Check the project and try again.");
       setEditingFile(null);
     } finally {
       setEditLoading(false);
@@ -407,8 +394,8 @@ export function ReviewLens({
       setEditingFile(null);
       setDiffNonce((n) => n + 1);
       onReload();
-    } catch (err) {
-      toast("Could not save file", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not save file", "Your edits are still here. Check file access and try again.");
     } finally {
       setEditSaving(false);
     }
@@ -429,14 +416,18 @@ export function ReviewLens({
       });
       return;
     }
+    if (!await confirmDialog({
+      title: "Revert these lines?", body: `This removes the selected change from ${filePath}.`,
+      confirmLabel: "Revert lines", danger: true,
+    })) return;
     setBusyAction(`hunk:${hunkKey}`);
     try {
       await api.applyRunHunk(id, { patch, action: "revert", path: filePath });
       toast("Hunk reverted", filePath, 2500);
       setDiffNonce((n) => n + 1);
       onReload();
-    } catch (err) {
-      toast("Could not revert hunk", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not revert hunk", "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
@@ -447,28 +438,16 @@ export function ReviewLens({
 
   return (
     <div className="review-studio" data-testid="review-lens">
-      {/* Ship Action Bar */}
       <header className="review-bar">
         <div className="review-bar-left">
-          <span className="studio-pill tone-indigo">
-            <FileDiff size={13} aria-hidden /> {files.length} file{files.length === 1 ? "" : "s"}
-          </span>
-          {totalStat && (
-            <span className="mono small review-totals">
-              <span className="diff-add">+{totalStat.added}</span>{" "}
-              <span className="diff-del">-{totalStat.removed}</span>
-            </span>
-          )}
-          <span className="muted small">
-            {viewedCount}/{files.length} viewed
-          </span>
+          <span className="muted small">{viewedCount} of {files.length} viewed</span>
           <label className="review-search">
             <Search size={13} aria-hidden />
             <input
               type="text"
               value={find}
               onChange={(e) => setFind(e.target.value)}
-              placeholder="Filter files or diff lines…"
+              aria-label="Filter changes" placeholder="Find a file or line…"
             />
           </label>
         </div>
@@ -489,85 +468,167 @@ export function ReviewLens({
             </button>
           )}
           <DiffStyleToggle value={prefs.diffStyle} onChange={(diffStyle) => setPrefs({ diffStyle })} />
-          {tour && (
-            <button
-              type="button"
-              className={`ghost small ${showBlastGraph ? "on" : ""}`}
-              data-testid="toggle-blast-graph"
-              onClick={() => setShowBlastGraph((v) => !v)}
-            >
-              <Network size={13} aria-hidden /> Blast ({tour.summary.total_impacted_files})
-            </button>
-          )}
-          <button
-            type="button"
-            className={`ghost small ${showPreview ? "on" : ""}`}
-            onClick={() => setShowPreview((v) => !v)}
-          >
-            <Eye size={13} aria-hidden /> Split Preview
+          <button type="button" className="small ghost" aria-expanded={showTools} onClick={() => setShowTools(!showTools)}>
+            Review tools
           </button>
-          <button type="button" className="small" disabled={busyAction !== null} onClick={() => void runReview()}>
-            <ShieldCheck size={13} aria-hidden /> {busyAction === "review" ? "Starting…" : "AI Review"}
-          </button>
-          {detail.branch && (
-            <>
-              <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void syncPr()}>
-                <RefreshCw size={13} aria-hidden /> {busyAction === "pr-sync" ? "Syncing…" : "Sync PR CI"}
-              </button>
-              <button
-                type="button"
-                className={`ghost small ${prWatch ? "on" : ""}`}
-                disabled={busyAction !== null}
-                onClick={() => void togglePrWatch()}
-                data-testid="pr-watch-btn"
-              >
-                <RefreshCw size={13} aria-hidden /> {prWatch ? "Watching PR" : "Watch PR"}
-              </button>
-            </>
-          )}
-          <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void forkRun()}>
-            <GitFork size={13} aria-hidden /> Fork
-          </button>
-          {detail.merged && !detail.undone && !detail.active && (
-            <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void undoMerge()}>
-              <RotateCcw size={13} aria-hidden /> Undo Merge
-            </button>
-          )}
-          {detail.phase === "done" && detail.branch && (
-            <button
-              type="button"
-              className="ghost small"
-              data-testid="stack-prs-btn"
-              disabled={busyAction !== null}
-              onClick={() => void previewOrPushStack(true)}
-            >
-              <Layers size={13} aria-hidden /> Stack PRs
-            </button>
-          )}
-          {detail.phase === "done" && (
-            <button
-              type="button"
-              className={`ghost small ${deployOpen ? "on" : ""}`}
-              data-testid="review-deploy-btn"
-              onClick={() => setDeployOpen((v) => !v)}
-              title="Deploy or publish this build"
-            >
-              <Rocket size={13} aria-hidden /> Deploy
-            </button>
-          )}
-          {detail.phase === "done" && ghReady && detail.branch && !prUrl && (
-            <button type="button" className="primary small" disabled={busyAction !== null} onClick={() => void draftPr()}>
-              <GitPullRequest size={13} aria-hidden /> {busyAction === "pr" ? "Drafting…" : "Draft PR"}
-            </button>
-          )}
-          {prUrl && (
-            <ExternalLink href={prUrl}>
-              PR{prStatus?.pr?.number ? ` #${prStatus.pr.number}` : ""}
-              {prStatus?.pr?.state ? ` (${prStatus.pr.state.toLowerCase()})` : ""}
-            </ExternalLink>
-          )}
         </div>
       </header>
+      {showTools && (
+        <section className="review-tools" aria-label="Review tools">
+          <div className="review-bar-actions">
+            {tour && (
+              <button
+                type="button"
+                className={`ghost small ${showBlastGraph ? "on" : ""}`}
+                data-testid="toggle-blast-graph"
+                onClick={() => setShowBlastGraph((v) => !v)}
+              >
+                <Network size={13} aria-hidden /> Impact ({tour.summary.total_impacted_files})
+              </button>
+            )}
+            <button
+              type="button"
+              className={`ghost small ${showPreview ? "on" : ""}`}
+              onClick={() => setShowPreview((v) => !v)}
+            >
+              <Eye size={13} aria-hidden /> Preview beside changes
+            </button>
+            <button type="button" className="small" disabled={busyAction !== null} onClick={() => void runReview()}>
+              <ShieldCheck size={13} aria-hidden /> {busyAction === "review" ? "Starting…" : "Start review"}
+            </button>
+            {detail.branch && (
+              <>
+                <button type="button" className="ghost small" disabled={busyAction !== null} onClick={() => void syncPr()}>
+                  <RefreshCw size={13} aria-hidden /> {busyAction === "pr-sync" ? "Syncing…" : "Refresh PR checks"}
+                </button>
+                <button
+                  type="button"
+                  className={`ghost small ${prWatch ? "on" : ""}`}
+                  disabled={busyAction !== null}
+                  onClick={() => void togglePrWatch()}
+                  data-testid="pr-watch-btn"
+                >
+                  <RefreshCw size={13} aria-hidden /> {prWatch ? "Watching PR" : "Watch PR"}
+                </button>
+              </>
+            )}
+            {detail.phase === "done" && detail.branch && (
+              <button
+                type="button"
+                className="ghost small"
+                data-testid="stack-prs-btn"
+                disabled={busyAction !== null}
+                onClick={() => void previewOrPushStack(true)}
+              >
+                <Layers size={13} aria-hidden /> Plan stacked PRs
+              </button>
+            )}
+            {detail.phase === "done" && (
+              <button
+                type="button"
+                className={`ghost small ${deployOpen ? "on" : ""}`}
+                data-testid="review-deploy-btn"
+                onClick={() => setDeployOpen((v) => !v)}
+                title="Deploy or publish this build"
+              >
+                <Rocket size={13} aria-hidden /> Deploy
+              </button>
+            )}
+            {detail.phase === "done" && ghReady && detail.branch && !prUrl && (
+              <button type="button" className="primary small" disabled={busyAction !== null} onClick={() => void draftPr()}>
+                <GitPullRequest size={13} aria-hidden /> {busyAction === "pr" ? "Drafting…" : "Draft PR"}
+              </button>
+            )}
+            {prUrl && (
+              <ExternalLink href={prUrl}>
+                PR{prStatus?.pr?.number ? ` #${prStatus.pr.number}` : ""}
+                {prStatus?.pr?.state ? ` (${prStatus.pr.state.toLowerCase()})` : ""}
+              </ExternalLink>
+            )}
+          </div>
+          <div className="review-banner" style={{ flexWrap: "wrap", gap: 8 }} data-testid="run-links-bar">
+            {linkError && <span role="alert">Couldn’t load links. <button type="button" onClick={() => setLinkRetry((n) => n + 1)}>Retry</button></span>}
+            {(runLinks?.pull_requests ?? []).map((pr) => (
+              <span key={pr.url} className="row gap small">
+                <ExternalLink href={pr.url}>
+                  PR #{pr.number || "?"}
+                  {pr.watching ? " · watching" : ""}
+                </ExternalLink>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label={`Unlink PR #${pr.number}`}
+                  onClick={() => void api.unlinkRunPr(id, { url: pr.url }).then(setRunLinks).catch(() => toast("Couldn’t remove this link. Try again."))}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+            {(runLinks?.issues ?? []).map((iss) => (
+              <span key={iss.url} className="row gap small">
+                <ExternalLink href={iss.url}>
+                  {iss.key}
+                  {iss.state ? ` (${iss.state})` : ""}
+                </ExternalLink>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label={`Unlink issue ${iss.key}`}
+                  onClick={() => void api.unlinkRunIssue(id, iss.url).then(setRunLinks).catch(() => toast("Couldn’t remove this link. Try again."))}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+            {(runLinks?.runs ?? []).map((lr) => (
+              <span key={lr.run_id} className="row gap small">
+                <a href={`/runs/${encodeURIComponent(lr.run_id)}`} className="mono">
+                  {lr.relation}: {lr.run_id}
+                </a>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label={`Unlink run ${lr.run_id}`}
+                  onClick={() => void api.unlinkRunRun(id, lr.run_id).then(setRunLinks).catch(() => toast("Couldn’t remove this link. Try again."))}
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+            <form
+              className="row"
+              style={{ gap: 6, marginLeft: "auto" }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                const raw = linkInput.trim();
+                if (!raw) return;
+                const isRun = /^run-[A-Za-z0-9_-]+$/.test(raw);
+                const isPr = /\/pull\/|\/merge_requests\/|\/pull-requests\/|\/pulls\//i.test(raw);
+                const p = isRun
+                  ? api.linkRunRun(id, { target_run: raw })
+                  : isPr
+                    ? api.linkRunPr(id, { url: raw })
+                    : api.linkRunIssue(id, raw);
+                void p
+                  .then((res) => {
+                    setRunLinks(res);
+                    setLinkInput("");
+                    toast(isRun ? "Linked run" : isPr ? "Linked pull request" : "Linked issue");
+                  })
+                  .catch(() => toast("Couldn’t add this link. Check the address or ID and try again."));
+              }}
+            >
+              <input
+                value={linkInput}
+                onChange={(e) => setLinkInput(e.target.value)}
+                aria-label="Link issue, pull request or run" placeholder="Issue, pull request or run ID"
+                style={{ width: 240, minWidth: 0 }}
+              />
+              <button type="submit" className="ghost small" disabled={!linkInput.trim()}>Link</button>
+            </form>
+          </div>
+        </section>
+      )}
 
       {(prSyncReport || (prStatus && prStatus.checks.length > 0)) && (
         <div className="review-banner" data-testid="pr-sync-banner">
@@ -606,88 +667,6 @@ export function ReviewLens({
           </button>
         </div>
       )}
-
-      <div className="review-banner" style={{ flexWrap: "wrap", gap: 8 }} data-testid="run-links-bar">
-        <span className="small muted">Linked</span>
-        {(runLinks?.pull_requests ?? []).map((pr) => (
-          <span key={pr.url} className="chip small">
-            <ExternalLink href={pr.url}>
-              PR #{pr.number || "?"}
-              {pr.watching ? " · watching" : ""}
-            </ExternalLink>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Unlink PR #${pr.number}`}
-              onClick={() => void api.unlinkRunPr(id, { url: pr.url }).then(setRunLinks).catch(() => null)}
-            >
-              <X size={11} />
-            </button>
-          </span>
-        ))}
-        {(runLinks?.issues ?? []).map((iss) => (
-          <span key={iss.url} className="chip small">
-            <ExternalLink href={iss.url}>
-              {iss.key}
-              {iss.state ? ` (${iss.state})` : ""}
-            </ExternalLink>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Unlink issue ${iss.key}`}
-              onClick={() => void api.unlinkRunIssue(id, iss.url).then(setRunLinks).catch(() => null)}
-            >
-              <X size={11} />
-            </button>
-          </span>
-        ))}
-        {(runLinks?.runs ?? []).map((lr) => (
-          <span key={lr.run_id} className="chip small">
-            <a href={`/runs/${encodeURIComponent(lr.run_id)}`} className="mono">
-              {lr.relation}: {lr.run_id}
-            </a>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Unlink run ${lr.run_id}`}
-              onClick={() => void api.unlinkRunRun(id, lr.run_id).then(setRunLinks).catch(() => null)}
-            >
-              <X size={11} />
-            </button>
-          </span>
-        ))}
-        <form
-          className="row"
-          style={{ gap: 6, marginLeft: "auto" }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            const raw = linkInput.trim();
-            if (!raw) return;
-            const isRun = /^run-[A-Za-z0-9_-]+$/.test(raw);
-            const isPr = /\/pull\/|\/merge_requests\/|\/pull-requests\/|\/pulls\//i.test(raw);
-            const p = isRun
-              ? api.linkRunRun(id, { target_run: raw })
-              : isPr
-                ? api.linkRunPr(id, { url: raw })
-                : api.linkRunIssue(id, raw);
-            void p
-              .then((res) => {
-                setRunLinks(res);
-                setLinkInput("");
-                toast(isRun ? "Linked run" : isPr ? "Linked pull request" : "Linked issue");
-              })
-              .catch((err) => toast("Link failed", err instanceof Error ? err.message : String(err)));
-          }}
-        >
-          <input
-            value={linkInput}
-            onChange={(e) => setLinkInput(e.target.value)}
-            placeholder="Link issue URL/key, PR URL, or run-id…"
-            style={{ width: 240 }}
-          />
-          <button type="submit" className="ghost small">Link</button>
-        </form>
-      </div>
 
       {stackPreview && (
         <div className="review-banner review-stack-banner" data-testid="stack-prs-banner">
@@ -850,7 +829,7 @@ export function ReviewLens({
             <div className="review-blast-col">
               <div className="review-rail-title">Reverse-Dependency Edges ({tour.graph.edges.length})</div>
               {tour.graph.edges.length === 0 ? (
-                <div className="muted small">No downstream reverse-dependency edges recorded in `.flow`.</div>
+                <div className="muted small">No dependent files were found.</div>
               ) : (
                 tour.graph.edges.slice(0, 14).map((edge, idx) => (
                   <div key={idx} className="review-blast-edge mono small">
@@ -866,11 +845,13 @@ export function ReviewLens({
       )}
 
       <div className={`review-body ${showPreview ? "with-preview" : ""}`}>
-        {/* Left Change-Stack Tour, Unit & File Rail */}
-        <aside className="review-rail" aria-label="Diff scopes">
+        {/* Left Layers, Unit & File Rail */}
+        <details className="review-scopes" open={!narrow}>
+          <summary>Browse changes</summary>
+          <aside className="review-rail" aria-label="Diff scopes">
           {tour && tour.layers.length > 0 && (
             <div className="review-tour-block" data-testid="review-tour-layers">
-              <div className="review-rail-title">Change-Stack Tour</div>
+              <div className="review-rail-title">Layers</div>
               <button
                 type="button"
                 className={`review-scope-btn ${activeLayer === "all" ? "on" : ""}`}
@@ -945,14 +926,17 @@ export function ReviewLens({
               </div>
             </>
           )}
-        </aside>
+          </aside>
+        </details>
 
         {/* Center Unified Diff with Inline Line Comments */}
         <div className="review-diff-pane">
           {loading && <div className="muted small review-placeholder">Loading diff…</div>}
-          {!loading && error && <div className="muted small review-placeholder">{error}</div>}
+          {!loading && error && <div role="alert" className="review-placeholder">
+            {error} <button type="button" onClick={() => setDiffNonce((n) => n + 1)}>Retry</button>
+          </div>}
           {!loading && !error && filteredFiles.length === 0 && (
-            <div className="muted small review-placeholder">No diff changes in this scope yet.</div>
+            <div className="muted small review-placeholder">{find ? "No changes match your search." : "No changes in this selection."}</div>
           )}
 
           {filteredFiles.map((file) => {
@@ -987,8 +971,9 @@ export function ReviewLens({
                       type="button"
                       className={`ghost small ${isEditing ? "on" : ""}`}
                       data-testid="review-edit-file"
+                      disabled={editLoading || editSaving}
                       onClick={() => {
-                        if (isEditing) setEditingFile(null);
+                        if (isEditing) void closeEditor();
                         else void startInlineEdit(file.path);
                       }}
                     >
@@ -1012,14 +997,16 @@ export function ReviewLens({
                       <>
                         <textarea
                           className="review-inline-textarea mono"
+                          aria-label={`Edit ${file.path}`}
+                          readOnly={editSaving}
                           value={editDraft}
                           onChange={(e) => setEditDraft(e.target.value)}
                           spellCheck={false}
                         />
                         <div className="row between gap">
-                          <span className="muted small">Saves directly to {file.path} and updates `.flow`.</span>
+                          <span className="muted small">Saves to {file.path}.</span>
                           <div className="row gap">
-                            <button type="button" className="ghost small" onClick={() => setEditingFile(null)}>
+                            <button type="button" className="ghost small" disabled={editSaving} onClick={() => void closeEditor()}>
                               Cancel
                             </button>
                             <button

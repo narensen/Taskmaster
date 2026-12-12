@@ -1,3 +1,4 @@
+import { expectNeutral } from "./appearance";
 import { test, expect, CHOSEN } from "./fixtures";
 
 test("the project destination changes without losing the prompt or its files", async ({ page, openFixture }) => {
@@ -94,29 +95,7 @@ test("empty and failed model checks offer setup or retry while the draft stays p
 });
 
 test("the start flow and bot directory keep neutral surfaces and bare status text in dark mode", async ({ page, openFixture }) => {
-  const check = async () => {
-    const issues = await page.evaluate(() => {
-      const problems = new Set<string>();
-      const surfaces = ".start-page *, .start-options *, .bot-directory *, .side *, .titlebar *";
-      for (const el of document.querySelectorAll(surfaces)) {
-        if (!el.getClientRects().length) continue;
-        const style = getComputedStyle(el);
-        for (const prop of ["color", "backgroundColor", "borderTopColor"] as const) {
-          if (prop === "borderTopColor" && parseFloat(style.borderTopWidth) === 0) continue;
-          const rgb = style[prop].match(/^rgba?\((\d+), (\d+), (\d+)/);
-          if (rgb && (rgb[1] !== rgb[2] || rgb[2] !== rgb[3])) {
-            problems.add(`${el.getAttribute("class") || el.tagName} ${prop} ${style[prop]}`);
-          }
-        }
-        if (el.matches(".start-state,.bot-directory-activity") &&
-          (style.backgroundColor !== "rgba(0, 0, 0, 0)" || style.borderTopWidth !== "0px")) {
-          problems.add("Boxed status");
-        }
-      }
-      return [...problems];
-    });
-    expect(issues).toEqual([]);
-  };
+  const check = () => expectNeutral(page, ".start-page *, .start-options *, .bot-directory *, .side *, .titlebar *");
   await openFixture("/");
   await expect(page.locator(".shell.theme-dark")).toBeVisible();
   await page.getByTestId("gallery-options-btn").click();

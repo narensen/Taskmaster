@@ -179,7 +179,7 @@ test("Launch server launches/stops workspace dev server and sidebar layout has z
   expect(mobileAudit.footBottom).toBeLessThanOrEqual(mobileAudit.innerH + 1);
 });
 
-test("Finished run shows TLDR proof matrix and Launch server exposes Ship & release section", async ({
+test("Finished run shows a summary and Launch server exposes Ship & release section", async ({
   open,
   openFixture,
   page,
@@ -202,5 +202,5 @@ test("Finished run shows TLDR proof matrix and Launch server exposes Ship & rele
   await openFixture(`/runs/${runId}`);
   const summary = page.getByTestId("done-summary");
   await expect(summary).toBeVisible();
-  await expect(page.getByTestId("done-takeaway")).toContainText("TL;DR");
+  await expect(page.getByTestId("done-takeaway")).toContainText("Summary");
 });

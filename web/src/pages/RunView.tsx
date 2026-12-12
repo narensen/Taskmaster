@@ -295,11 +295,11 @@ function EndLine({
         <h2>{word}</h2>
         {!soloAgentRun && detail.pages.length > 0 && (
           <span className="flow-state">
-            {passed} of {detail.pages.length} page{detail.pages.length === 1 ? "" : "s"} passed
+            {passed} of {detail.pages.length} units passed
           </span>
         )}
         {diffStats && diffStats.total.files > 0 && (
-          <span className="flow-diff-badge mono">
+          <span className="muted small mono">
             {diffStats.total.files} file{diffStats.total.files === 1 ? "" : "s"} · +{diffStats.total.added} -{diffStats.total.removed}
           </span>
         )}
@@ -317,7 +317,7 @@ function EndLine({
 
       {takeaway && (
         <div className="flow-summary-body" data-testid="done-takeaway">
-          <div className="flow-tldr-label mono">TL;DR</div>
+          <h3 className="flow-tldr-label">Summary</h3>
           <Rich text={takeaway} />
         </div>
       )}
@@ -392,9 +392,6 @@ function EndLine({
         <RsiPrompt kind="run" run={detail.id} error={detail.error ?? undefined} compact />
       )}
 
-      <p className="flow-life">
-        {detail.pages.map((p) => `${p.id} ${p.state}`).join("  ·  ")}
-      </p>
       <div className="flow-actions">
         <button type="button" className="primary small" data-testid="done-preview" onClick={onPreview}>
           <MonitorPlay size={13} aria-hidden /> Preview app

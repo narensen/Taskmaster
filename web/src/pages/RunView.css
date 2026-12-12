@@ -162,3 +162,88 @@
 .run-fork label { flex: 1 1 184px; display: grid; gap: 6px; min-width: 0; color: var(--muted); font-size: 13px; }
 .run-fork :is(input,select) { min-width: 0; width: 100%; color: var(--ink); }
 .run-main .run-fork :is(button,select,input) { min-height: 40px; }
+
+.run-main .review-studio .review-bar,
+.run-main .review-studio .review-confidence-card,
+.run-main .review-tools .review-banner {
+  padding: 6px 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.run-main .review-studio .review-confidence-card { border-bottom: 1px solid var(--line); }
+.run-main .review-studio .review-bar-left { flex: 1 1 260px; }
+.run-main .review-studio .review-search { flex: 1; min-width: 120px; }
+.run-main .review-studio .review-search input { width: 100%; min-width: 0; }
+.review-tools { display: grid; gap: 10px; border-block: 1px solid var(--line); padding-block: 12px; }
+.review-tools form { min-width: 0; max-width: 100%; }
+.review-scopes { min-width: 0; }
+.review-scopes summary { cursor: pointer; color: var(--ink); font-size: 13px; padding-block: 10px; }
+.run-main .review-studio { container-type: inline-size; }
+.run-main .review-body > *, .run-main .review-bar > * { min-width: 0; }
+.run-main .review-inline-editor .row { flex-wrap: wrap; overflow-wrap: anywhere; }
+@container (max-width: 780px) {
+  .run-main .review-studio .review-body { grid-template-columns: minmax(0,1fr); }
+  .run-main .review-studio .review-bar-actions { flex-wrap: wrap; justify-content: space-between; }
+  .run-main .review-studio .review-bar-actions button { min-height: 38px; }
+  .run-main .review-studio .review-bar { gap: 6px; }
+  .run-main .review-studio .review-confidence-row { flex-wrap: wrap; }
+}
+.shell .review-tools { grid-template-columns: minmax(0,1fr); }
+.shell .review-tools > * { min-width: 0; }
+.shell .review-tools .review-banner form { flex: 1 1 260px; }
+.shell .review-tools .review-banner input { flex: 1 1 auto; }
+.shell .review-studio :is(.review-risk-pill, .review-layer-tag, .diff-add, .diff-del) {
+  background: transparent;
+  color: var(--ink-2);
+  border: 0;
+  padding: 0;
+}
+.shell .review-file-head { flex-wrap: wrap; }
+.shell .review-file-head .review-file-meta,
+.shell .review-file-head .review-file-meta code {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  max-width: 100%;
+}
+.shell .review-file-head .review-file-meta code { font-size: 13px; }
+.shell .review-line.kind-hunk .review-code { flex: 1; min-width: 0; }
+.shell .review-hunk-bar { flex-wrap: wrap; gap: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.shell .review-hunk-actions { flex-wrap: wrap; }
+.shell.theme-dark .run .run-main,
+.shell.theme-dark .run .run-main :is(.flow-top,.composer-bar,.run-scroll,.flow-note) {
+  background: var(--bg);
+  color: var(--ink);
+}
+.shell.theme-dark .run .run-main :is(.flow-end,.flow-ask,.composer) { background: var(--bg-elev) !important; }
+.shell.theme-dark .run .run-main :is(button.primary,button.send-btn) {
+  color: var(--bg) !important;
+  background: var(--ink) !important;
+  border-color: transparent !important;
+}
+.shell.theme-dark .review-studio {
+  --syn-foreground: var(--ink);
+  --syn-token-keyword: var(--ink);
+  --syn-token-constant: var(--ink);
+  --syn-token-string: var(--ink-2);
+  --syn-token-string-expression: var(--ink-2);
+  --syn-token-comment: var(--muted);
+  --syn-token-function: var(--ink);
+  --syn-token-parameter: var(--ink-2);
+  --syn-token-punctuation: var(--muted);
+}
+.shell.theme-dark .review-studio .review-line.kind-add { background: #252525; }
+.shell.theme-dark .review-studio .review-line.kind-del { background: #101010; }
+@media (max-width: 600px) {
+  .shell .run .run-composer-foot .run-composer-hint { display: none; }
+  .shell .run .run-composer-foot .composer-group { flex: 1 1 100%; justify-content: flex-start; }
+  .shell .run .run-composer-foot .composer-end-actions { justify-content: flex-end; }
+  .shell .run .run-milestones { gap: 2px; }
+  .shell .run .run-milestones > span { font-size: 12px; }
+  .shell .run .run-milestones button { padding-inline: 2px; min-height: 38px; }
+  .shell .run .flow-top-status .flow-top-headline { max-width: 100%; min-width: 0; }
+  .shell .run .plan-worker-glob .glob-file { flex: none; }
+  .shell .run .flow-end .flow-role { flex-wrap: wrap; gap: 6px 12px; }
+  .shell .run .flow-end .flow-role h2 { width: 100%; }
+  .shell .review-hunk-actions button { min-height: 36px; }
+}

@@ -1,3 +1,4 @@
+import { expectNeutral } from "./appearance";
 import { test, expect, finishedRun, planForPage } from "./fixtures";
 
 test("run tools stay closed until requested and phone navigation fits without scrolling", async ({ daemon, openFixture, page }) => {
@@ -17,7 +18,8 @@ test("run tools stay closed until requested and phone navigation fits without sc
     await expect(button).toBeInViewport({ ratio: 0.99 });
     await button.click();
     await expect(button).toHaveAttribute("aria-current", "page");
-    expect(await page.evaluate(() => [...document.querySelectorAll(".flow-top, .flow-top-actions, .run-navigation, .run-navigation nav")]
+    await expectNeutral(page, ".run-main, .run-main *, .titlebar *");
+    expect(await page.evaluate(() => [...document.querySelectorAll(".flow-top, .flow-top-actions, .run-navigation, .run-navigation nav, .run-composer-foot .composer-group")]
       .filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.className))).toEqual([]);
   }
   const toggle = page.getByRole("button", { name: "Show side panel" });
@@ -117,4 +119,33 @@ test("checkpoint failures offer retry and restoring history requires confirmatio
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(drawer).toBeVisible();
   expect(reads).toBe(2);
+});
+
+test("Review recovers a failed diff and keeps edits after a failed save", async ({ daemon, openFixture, page }) => {
+  await finishedRun(daemon.fixture!, "review-retry", planForPage("receipts"));
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.route("**/api/runs/review-retry/diff?*", (route) =>
+    route.fulfill({ status: 503, json: { error: "raw daemon detail" } }), { times: 1 });
+  await openFixture("/runs/review-retry?lens=review");
+  const review = page.getByTestId("review-lens");
+  await expect(review.getByRole("alert")).toContainText("Couldn’t load");
+  await review.getByRole("button", { name: "Retry" }).click();
+  const edit = review.getByTestId("review-edit-file").first();
+  await expect(edit).toBeVisible();
+  await review.getByRole("button", { name: "Review tools" }).click();
+  expect(await review.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0);
+  await edit.click();
+  const editor = page.getByTestId("review-inline-editor").getByRole("textbox");
+  await expect(editor).toBeVisible();
+  await editor.fill("Updated receipt");
+  await page.route("**/api/**", (route) => route.request().method() === "GET"
+    ? route.continue()
+    : route.fulfill({ status: 503, json: { error: "raw daemon detail" } }));
+  await page.getByTestId("review-save-file").click();
+  await expect(page.getByText("Could not save file")).toBeVisible();
+  await expect(editor).toHaveValue("Updated receipt");
+  await edit.click();
+  await expect(page.getByText("Discard unsaved changes?")).toBeVisible();
+  await page.getByRole("button", { name: "Cancel", exact: true }).last().click();
+  await expect(editor).toHaveValue("Updated receipt");
 });

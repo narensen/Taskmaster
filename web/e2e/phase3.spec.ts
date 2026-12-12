@@ -54,6 +54,7 @@ test("Phase 3: ReviewLens 2.0 tour, blast-radius graph, stacked PR preview, and 
   await expect(page.getByTestId("review-lens")).toBeVisible();
   await expect(page.getByTestId("review-tour-layers")).toBeVisible();
 
+  await page.getByRole("button", { name: "Review tools" }).click();
   const blastBtn = page.getByTestId("toggle-blast-graph");
   await expect(blastBtn).toBeVisible();
   await blastBtn.click();

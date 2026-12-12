@@ -21,7 +21,7 @@ const GUIDES: Record<string, string> = {
 
 /** True once the list has loaded and nothing usable is installed. */
 export function noneInstalled(list: Provider[] | undefined): boolean {
-  return !!list && list.length > 0 && list.every((p) => !p.installed);
+  return !!list && list.every((p) => !p.installed);
 }
 
 function copy(text: string) {
@@ -66,7 +66,12 @@ export function ProviderSetup({
       queryFn: () => api.providers(undefined, true),
       staleTime: 0,
     });
+    if (noneInstalled(fresh)) {
+      toast("No model found", "Check the address or finish installing a provider, then try again.");
+      return false;
+    }
     onConfigured?.(fresh);
+    return true;
   };
 
   const saveApiKey = async (e: FormEvent) => {
@@ -77,10 +82,9 @@ export function ProviderSetup({
     try {
       await api.setProviderKey("openrouter", trimmed);
       setApiKey("");
-      await refreshProvidersAndAutoSeed();
-      toast("OpenRouter connected", "Models loaded and ready to run.", 2800);
-    } catch (err) {
-      toast("Could not save OpenRouter key", err instanceof Error ? err.message : String(err));
+      if (await refreshProvidersAndAutoSeed()) toast("OpenRouter configured");
+    } catch {
+      toast("Couldn’t finish setup", "Check the key and try again.");
     } finally {
       setSaving(false);
     }
@@ -90,10 +94,9 @@ export function ProviderSetup({
     setSaving(true);
     try {
       await api.setProviderEndpoint("openrouter", { base_url: baseUrl.trim() });
-      await refreshProvidersAndAutoSeed();
-      toast(`${label} connected`, "Ready for runs without a cloud CLI.", 2800);
-    } catch (err) {
-      toast("Could not connect endpoint", err instanceof Error ? err.message : String(err));
+      if (await refreshProvidersAndAutoSeed()) toast(`${label} configured`);
+    } catch {
+      toast("Couldn’t connect to the model", "Check the address and make sure the server is running.");
     } finally {
       setSaving(false);
     }
@@ -104,10 +107,10 @@ export function ProviderSetup({
       <div className="setup-quick-card" data-testid="quick-key-setup">
         <div className="setup-quick-head">
           <Sparkles size={14} aria-hidden />
-          <strong>Start in 15 seconds without installing a CLI</strong>
+          <strong>Connect a model</strong>
         </div>
         <p className="muted small">
-          Paste an OpenRouter key (access Claude, GPT, Gemini, DeepSeek) or connect a local Ollama / LM Studio server.
+          Use an OpenRouter key or connect a local model with Ollama or LM Studio.
         </p>
         <form className="setup-quick-form" onSubmit={(e) => void saveApiKey(e)}>
           <KeyRound size={13} className="muted" aria-hidden />
@@ -120,7 +123,7 @@ export function ProviderSetup({
             data-testid="setup-openrouter-key"
           />
           <button type="submit" className="primary small" disabled={saving || !apiKey.trim()} data-testid="setup-save-key">
-            {saving ? "Connecting…" : "Connect & Ready"}
+            {saving ? "Connecting…" : "Connect"}
           </button>
           <a
             className="ghost small"
@@ -151,7 +154,7 @@ export function ProviderSetup({
             onClick={() => setShowCustomUrl((v) => !v)}
             data-testid="toggle-custom-endpoint"
           >
-            {showCustomUrl ? "Hide local / custom URL" : "Use Ollama / local OpenAI URL"}
+            {showCustomUrl ? "Hide local / custom URL" : "Enter a server address"}
           </button>
         </div>
         {showCustomUrl && (
@@ -178,13 +181,12 @@ export function ProviderSetup({
         )}
       </div>
 
-      <h2 id="setup-first-title">Install a coding CLI to start</h2>
+      <h2 id="setup-first-title">Use a coding CLI</h2>
       <p className="muted">
-        Or drive the coding CLIs already on this machine. Install at least one, sign in to it, then check again. Any of
-        them can play any role.
+        Install a provider on this machine and sign in. Then check again.
       </p>
       <ul className="setup-first-list">
-        {providers.map((p) => (
+        {providers.filter((p) => p.id !== "openrouter" && p.install).map((p) => (
           <li key={p.id}>
             <span className="setup-first-name">
               <ProviderLogo id={p.id} size={15} />
@@ -208,13 +210,13 @@ export function ProviderSetup({
       </ul>
       <div className="setup-first-foot">
         <Link to="/providers" className="button small">
-          Install from Providers
+          Open Models
         </Link>
         <button
           type="button"
           className="ghost small"
           disabled={checking}
-          onClick={() => void queryClient.fetchQuery({ queryKey: keys.providers, queryFn: () => api.providers(undefined, true), staleTime: 0 })}
+          onClick={() => void refreshProvidersAndAutoSeed().catch(() => toast("Couldn’t check models", "Try again when the host is online."))}
         >
           <RefreshCw size={13} aria-hidden className={checking ? "spin-icon" : ""} /> {checking ? "Checking…" : "Check again"}
         </button>

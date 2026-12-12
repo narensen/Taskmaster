@@ -1,4 +1,4 @@
-import { test, expect, finishedRun } from "./fixtures";
+import { test, expect, finishedRun, planForPage } from "./fixtures";
 
 test("Bot chat defaults to Computer Off (no desktop mode chrome until opted in) and sidebar bots animate smoothly without blanking", async ({
   open,
@@ -301,11 +301,7 @@ test("Home has one recent runs list with review actions, appearance and run mile
   daemon,
 }) => {
   test.setTimeout(90_000);
-  await finishedRun(daemon.fixture!, "recent-run", {
-    contracts: [],
-    pages: [{ id: "gifts", route: "/gifts", owned_glob: "app/gifts/**", cites: [], brief: "Gift cards." }],
-    estimate: { tokens: 0, usd: 0 },
-  });
+  await finishedRun(daemon.fixture!, "recent-run", planForPage("gifts"));
 
   await openFixture("/");
   const recent = page.getByRole("region", { name: "Recent runs" });

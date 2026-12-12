@@ -1,4 +1,4 @@
-import { test, expect, finishedRun } from "./fixtures";
+import { test, expect, finishedRun, planForPage } from "./fixtures";
 
 test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale works, and Knowledge keeps URL", async ({ open, openFixture, page }) => {
   const loadedScripts: string[] = [];
@@ -82,13 +82,7 @@ test("Phase 1: coding routes skip BotScene3D, /phone pairs cleanly, font scale w
 test("Phase 1: RunView lens shortcuts 1..5 match visual order and ReviewLens toggles Unified/Split diff", async ({ openFixture, page, daemon }) => {
   test.setTimeout(60_000);
   const fixture = daemon.fixture!;
-  // Other specs may already have merged the scripted shop. A distinct page
-  // ensures the diff contains real source even when all tests run together.
-  await finishedRun(fixture, "phase1-diff-run", {
-    contracts: [],
-    pages: [{ id: "catalog", route: "/catalog", owned_glob: "app/catalog/**", cites: [], brief: "Display a catalog." }],
-    estimate: { tokens: 0, usd: 0 },
-  });
+  await finishedRun(fixture, "phase1-diff-run", planForPage("catalog"));
 
   await openFixture("/runs/phase1-diff-run");
   await expect(page.getByTestId("lens-bar")).toBeVisible();

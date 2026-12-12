@@ -14,6 +14,16 @@ export interface Daemon {
   fixture: { url: string; token: string } | null;
 }
 
+/** The suite shares a checkout. Give each review a distinct page so earlier
+ * merges of the default shop cannot turn it into an empty diff. */
+export function planForPage(id: string): Plan {
+  return {
+    contracts: [],
+    pages: [{ id, route: `/${id}`, owned_glob: `app/${id}/**`, cites: [], brief: `Build ${id}.` }],
+    estimate: { tokens: 0, usd: 0 },
+  };
+}
+
 /** Start a run on the scripted daemon and wait until it has finished. */
 export async function finishedRun(fixture: { url: string; token: string }, id: string, input: string | Plan): Promise<void> {
   const headers = { "content-type": "application/json", authorization: `Bearer ${fixture.token}` };

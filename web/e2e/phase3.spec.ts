@@ -1,6 +1,6 @@
-import { test, expect, finishedRun } from "./fixtures";
+import { test, expect, finishedRun, planForPage } from "./fixtures";
 
-test("Phase 3: GitChip workbench, split-pane workspace tabs, and inline voice dictation", async ({
+test("Phase 3: GitChip workbench, split view, and inline voice dictation", async ({
   open,
   page,
 }) => {
@@ -24,7 +24,7 @@ test("Phase 3: GitChip workbench, split-pane workspace tabs, and inline voice di
   await page.keyboard.press("Escape");
   await expect(workbench).toHaveCount(0);
 
-  // 3. Multi-tab & split-pane workspace toggle in TitleBar.
+  // 3. Splitting the workspace does not add history tabs.
   const splitBtn = page.getByTestId("split-pane-btn");
   await expect(splitBtn).toBeVisible();
   await splitBtn.click();
@@ -44,7 +44,7 @@ test("Phase 3: ReviewLens 2.0 tour, blast-radius graph, stacked PR preview, and 
   test.setTimeout(60_000);
   const fixture = daemon.fixture!;
   const id = `p3-ui-${Date.now().toString(36)}`;
-  await finishedRun(fixture, id, "Plan this small product quickly. A tiny shop.");
+  await finishedRun(fixture, id, planForPage("orders"));
 
   await openFixture(`/runs/${encodeURIComponent(id)}`);
   await expect(page.getByTestId("lens-bar")).toBeVisible();
@@ -65,9 +65,6 @@ test("Phase 3: ReviewLens 2.0 tour, blast-radius graph, stacked PR preview, and 
     await expect(page.getByTestId("stack-prs-banner")).toBeVisible();
   }
 
-  const editBtns = page.getByTestId("review-edit-file");
-  if ((await editBtns.count()) > 0) {
-    await editBtns.first().click();
-    await expect(page.getByTestId("review-inline-editor")).toBeVisible();
-  }
+  await page.getByTestId("review-edit-file").first().click();
+  await expect(page.getByTestId("review-inline-editor")).toBeVisible();
 });

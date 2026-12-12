@@ -11,12 +11,14 @@ test("a race runs the request per provider, holds both, and merges only the one 
     body: JSON.stringify({ roles: CHOSEN }),
   });
   await openFixture("/runs/new");
+  await page.getByRole("button", { name: "Options", exact: true }).click();
   await page.getByTestId("race-button").click();
   const pop = page.getByTestId("race-popover");
   await pop.getByTestId("race-grok").click();
   await pop.getByTestId("race-codex").click();
   await expect(page.getByTestId("race-button")).toContainText("Race");
   await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Close options" }).click();
   await page.getByRole("checkbox", { name: "Build without asking me to approve the plan" }).check();
   await page.locator(".composer-input").click();
   await page.keyboard.type("A small bookshop");

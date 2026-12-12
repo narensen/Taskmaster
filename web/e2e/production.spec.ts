@@ -31,6 +31,7 @@ async function pickIfNeeded(page: Page) {
     await pop.getByRole("option", { name: /Provider default/ }).click();
     await expect(pop).toBeHidden();
   }
+  await page.getByRole("button", { name: "Close options" }).click();
 }
 
 test("home offers this project, a new folder, and a clone", async ({ open, page }) => {
@@ -88,7 +89,9 @@ test("a new project is a git repository", async ({ openFixture, page, daemon }) 
   try {
     await openFixture("/");
     await page.getByTestId("project-mode-new").click();
+    await page.getByRole("button", { name: "Options", exact: true }).click();
     await page.getByTestId("new-project-name").fill(name);
+    await page.getByRole("button", { name: "Close options" }).click();
     await pickIfNeeded(page);
     await page.locator(".composer-input").click();
     await page.keyboard.type("A one page site");
@@ -96,6 +99,10 @@ test("a new project is a git repository", async ({ openFixture, page, daemon }) 
     await page.waitForURL(/\/runs\/run-/);
     const created = (await (await fetch(`${fixture.url}/api/settings`, { headers: auth(fixture.token) })).json()) as { project: string };
     expect(created.project.endsWith(`/${name}`)).toBe(true);
+    await page.reload();
+    await expect(page.getByTestId("run-headline")).toBeVisible();
+    const restored = await (await fetch(`${fixture.url}/api/settings`, { headers: auth(fixture.token) })).json();
+    expect(restored.project).toBe(created.project);
     execFileSync("git", ["-C", created.project, "rev-parse", "--is-inside-work-tree"]);
     const id = new URL(page.url()).pathname.split("/").pop()!;
     await fetch(`${fixture.url}/api/runs/${id}/cancel`, { method: "POST", headers: auth(fixture.token) });
@@ -124,7 +131,7 @@ test("a folder on this machine can be cloned from Home", async ({ open, page, da
     await page.getByTestId("project-mode-clone").click();
     await page.getByLabel("Git address").fill(source);
     await page.getByLabel("Folder name").fill(folder);
-    await page.getByRole("button", { name: "Clone" }).click();
+    await page.getByRole("button", { name: "Clone repository" }).click();
     await expect
       .poll(async () => {
         const opened = (await (await fetch(`${daemon.url}/api/settings`, { headers: auth(daemon.token) })).json()) as { project: string };

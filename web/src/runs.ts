@@ -46,12 +46,6 @@ export function ordered(runs: RunSummary[], showArchived: boolean): { run: RunSu
 }
 
 
-/** The home strip: last opened in this browser, then the usual gallery order. */
-export function byRecent(list: { run: RunSummary; group: Group }[]): { run: RunSummary; group: Group }[] {
-  const recent = prefs().recentRuns ?? {};
-  return [...list].sort((a, b) => (recent[b.run.id] ?? 0) - (recent[a.run.id] ?? 0) || list.indexOf(a) - list.indexOf(b));
-}
-
 type Flag = "pinned" | "settled" | "archived" | "never_settle";
 
 const VERB: Record<Flag, [string, string]> = {
@@ -126,6 +120,7 @@ export function migrateLocalFlags(runs: RunSummary[]) {
 }
 
 export interface RunsState {
+  status?: "pending" | "ready" | "error";
   runs: RunSummary[];
   reload: () => void;
 }

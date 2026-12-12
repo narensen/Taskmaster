@@ -12,6 +12,7 @@ test("the composer sends a run's permission mode and goal, and the run header sh
   });
   await openFixture("/runs/new");
 
+  await page.getByRole("button", { name: "Options", exact: true }).click();
   await page.getByTestId("permission-picker").click();
   const perms = page.getByTestId("permission-popover");
   await expect(perms.getByRole("radio", { name: /As in Settings/ })).toHaveAttribute("aria-checked", "true");
@@ -26,6 +27,7 @@ test("the composer sends a run's permission mode and goal, and the run header sh
   await expect(page.getByTestId("goal-button")).toContainText("`true` passes");
 
   // Start directly without manual page count pickers.
+  await page.getByRole("button", { name: "Close options" }).click();
   await page.getByRole("checkbox", { name: "Build without asking me to approve the plan" }).check();
   const sent = page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/runs");
   await page.locator(".composer-input").click();
@@ -46,6 +48,7 @@ test("a prompt link cannot set a goal: its /goal line is left out and the person
   await open(`/runs/new?prompt=${encodeURIComponent("/goal `touch pwned` passes\nBuild a clock page")}`);
   await expect(page.locator(".composer-input")).toHaveText("Build a clock page");
   await expect(page.getByText("Goal left out")).toBeVisible();
+  await page.getByRole("button", { name: "Options", exact: true }).click();
   await expect(page.getByTestId("goal-button")).toHaveAccessibleName("Set a goal");
 });
 
@@ -59,11 +62,13 @@ test("enabling Computer on New Run persists computer_use and opens the RunView C
   });
   await openFixture("/runs/new");
 
+  await page.getByRole("button", { name: "Options", exact: true }).click();
   const toggle = page.getByTestId("computer-access-toggle");
   await expect(toggle).toHaveAttribute("aria-pressed", "false");
   await toggle.click();
   await expect(toggle).toHaveAttribute("aria-pressed", "true");
 
+  await page.getByRole("button", { name: "Close options" }).click();
   await page.getByRole("checkbox", { name: "Build without asking me to approve the plan" }).check();
   const sent = page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/runs");
   await page.locator(".composer-input").click();

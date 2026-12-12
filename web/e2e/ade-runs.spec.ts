@@ -16,7 +16,6 @@ test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Lo
   await modePicker.click();
   await expect(page.getByTestId("mode-agent")).toBeVisible();
   await expect(page.getByTestId("mode-code")).toContainText("Swarm");
-  await expect(page.getByTestId("workspace-picker")).toBeVisible();
 
   // Switching to Direct Agent hides the Auto-approve plan gate and swaps Model for Agent picker.
   await page.getByTestId("mode-agent").click();
@@ -26,11 +25,13 @@ test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Lo
   await expect(page.getByTestId("master-model-picker")).toHaveCount(0);
 
   // Pick Worktree · Hold for PR option cleanly.
+  await page.getByRole("button", { name: "Options", exact: true }).click();
   await page.getByTestId("workspace-picker").click();
   await expect(page.getByTestId("workspace-popover")).toBeVisible();
   await page.getByTestId("workspace-hold-checkbox").check();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("workspace-picker")).toContainText("Worktree · PR");
+  await page.getByRole("button", { name: "Close options" }).click();
 
   const sent = page.waitForRequest((req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/runs");
   await page.locator(".composer-input").click();

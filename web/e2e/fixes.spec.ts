@@ -107,7 +107,9 @@ test("RunView Files supports Add to prompt and Shift-click Close N, and cite pop
     await expect(citePop).toBeVisible();
     await expect(citePop.getByRole("button", { name: "Ask in new run" })).toBeVisible();
     await citePop.getByRole("button", { name: "Ask in new run" }).click();
-    await expect(page).toHaveURL(/\/runs\/new\?prompt=/);
+    await expect(page).toHaveURL(/\/runs\/new$/);
+    await expect(page.locator(".composer-input")).toHaveText(/^> .+/);
+    await expect(page.getByTestId("mode-picker")).toHaveAttribute("data-mode", "agent");
   } finally {
     await fetch(`${daemon.fixture!.url}/api/projects/open`, {
       method: "POST",
@@ -286,37 +288,32 @@ test("Zero-CLI quick onboarding connects local endpoint and starter recipes pre-
   await open("/");
   await expect(page.getByTestId("quick-key-setup")).toBeVisible();
   await page.getByTestId("connect-local-ollama").click();
+  await page.getByTestId("templates-toggle").click();
   await expect(page.getByTestId("starter-recipes")).toBeVisible();
 
   await page.getByTestId("recipe-react-spa").click();
   await expect(page.locator(".home-composer .composer-input")).toContainText("React + TypeScript dashboard");
 });
 
-test("Home Strip/Kanban Board toggle, Workspace Focused mode, Surface Tone, and RunView milestones/confidence/deploy work", async ({
+test("Home has one recent runs list with review actions, appearance and run milestones", async ({
   openFixture,
   page,
   daemon,
 }) => {
   test.setTimeout(90_000);
-  const f = daemon.fixture!;
-  const headers = { "content-type": "application/json", authorization: `Bearer ${f.token}` };
-  await fetch(`${f.url}/api/runs`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ id: "ux-kanban-run", prompt: "Plan this small product quickly. A tiny shop.", yes: true, roles: { master: "grok", mid: "grok", worker: "grok", reviewer: "grok", verifier: "grok" } }),
+  await finishedRun(daemon.fixture!, "recent-run", {
+    contracts: [],
+    pages: [{ id: "gifts", route: "/gifts", owned_glob: "app/gifts/**", cites: [], brief: "Gift cards." }],
+    estimate: { tokens: 0, usd: 0 },
   });
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    const r = (await (await fetch(`${f.url}/api/runs/ux-kanban-run`, { headers })).json()) as { active: boolean };
-    if (!r.active) break;
-    await new Promise((res) => setTimeout(res, 100));
-  }
 
   await openFixture("/");
-  await page.getByTestId("home-view-board").click();
-  await expect(page.getByTestId("run-kanban-board")).toBeVisible();
-  await expect(page.getByTestId("kanban-card-ux-kanban-run")).toBeVisible();
-  await page.getByTestId("home-view-strip").click();
+  const recent = page.getByRole("region", { name: "Recent runs" });
+  await expect(recent.getByRole("link", { name: /recent-run/ })).toHaveAttribute("href", "/runs/recent-run");
+  await recent.getByRole("button", { name: "Actions for recent-run" }).click();
+  await expect(page.getByRole("link", { name: "Review changes", exact: true })).toHaveAttribute("href", "/runs/recent-run?lens=review");
+  await page.getByRole("button", { name: "Pin", exact: true }).click();
+  await expect(recent.getByRole("button", { name: "Actions for recent-run" })).toHaveAttribute("aria-expanded", "false");
 
   await expect(page.getByRole("navigation", { name: "Workspace" })).toContainText("Knowledge");
 
@@ -327,7 +324,7 @@ test("Home Strip/Kanban Board toggle, Workspace Focused mode, Surface Tone, and 
   await page.getByTestId("surface-tone-picker").getByRole("radio", { name: /Obsidian/ }).click();
 
   // RunView milestones, checkpoints drawer, confidence review card & deploy options
-  await openFixture("/runs/ux-kanban-run");
+  await openFixture("/runs/recent-run");
   await expect(page.getByTestId("run-milestones")).toBeVisible();
   await page.getByTestId("run-checkpoints-btn").click();
   await expect(page.getByTestId("run-checkpoints-drawer")).toBeVisible();
@@ -434,7 +431,7 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
               {
                 id: "el-test-1",
                 server: "linear",
-                run_id: "ux-kanban-run",
+                run_id: "recent-run",
                 mode: "form",
                 message: "Select target Linear team key",
                 requestedSchema: {
@@ -453,14 +450,14 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
     return route.fulfill({ json: { elicitation: { id: "el-test-1", resolved: true, action: "accept" } } });
   });
 
-  await openFixture("/runs/ux-kanban-run");
+  await openFixture("/runs/recent-run");
   await expect(page.getByTestId("mcp-elicitation-panel")).toBeVisible();
   await page.getByTestId("elicit-el-test-1").getByPlaceholder("Team key").fill("ENG");
   await page.getByTestId("elicit-el-test-1").getByRole("button", { name: "Submit" }).click();
   await expect(page.getByTestId("mcp-elicitation-panel")).toHaveCount(0);
 
-  await openFixture("/runs/ux-kanban-run?lens=telemetry");
-  const otelReq = page.waitForResponse((r) => r.url().includes("/api/runs/ux-kanban-run/otel") && r.status() === 200);
+  await openFixture("/runs/recent-run?lens=telemetry");
+  const otelReq = page.waitForResponse((r) => r.url().includes("/api/runs/recent-run/otel") && r.status() === 200);
   await page.getByTestId("export-otel-btn").click();
   await otelReq;
 });

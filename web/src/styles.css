@@ -27266,6 +27266,17 @@ a,
   --line-strong: #444;
   --glass-bg: var(--bg-elev);
   --glass-bg-strong: var(--bg-elev-2);
+  --sym-muted: var(--muted);
+  --sym-info: var(--ink-2);
+  --sym-violet: var(--ink-2);
+  --sym-cyan: var(--ink-2);
+  --sym-bad: var(--ink);
+  --sym-good: var(--ink);
+  --sym-warn: var(--ink);
+  --cta-bg: var(--ink);
+  --cta-ink: var(--bg);
+  --cta-hover: var(--ink-2);
+  --ask: var(--ink);
   --accent: var(--ink);
   --good: var(--ink);
   --bad: var(--ink);
@@ -27353,7 +27364,15 @@ a,
 .shell .titlebar .git-chip span:first-of-type { text-overflow: ellipsis; overflow: hidden; }
 .shell .titlebar .git-chip .git-chip-dirty, .mobile-tools .git-chip-dirty { color: var(--ink); }
 .shell .titlebar .crumbs .crumb { font-size: 13px; }
-.missing-page { max-width: 520px; margin: auto; display: grid; gap: 14px; }
+.route > .page.missing-page {
+  width: min(100%, 480px);
+  margin: auto;
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  padding: 24px;
+  gap: 14px;
+}
 .missing-page p { color: var(--muted); font-size: 15px; line-height: 1.6; }
 .missing-page a { text-decoration: underline; text-underline-offset: 4px; }
 :is(.shell,.signin,.mobile-tools) :is(button,a,input,select,summary,textarea,[tabindex]):focus-visible {
@@ -27412,4 +27431,18 @@ a,
     max-height: calc(100dvh - 76px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     overflow: auto;
   }
+}
+
+/* Keep active navigation and run indicators neutral in the desktop and phone rails. */
+.shell.theme-dark .side :is(.nav a.on,.side-bot-row.on,.runrow.on) {
+  background-color: var(--bg-active) !important;
+  color: var(--ink) !important;
+}
+.shell.theme-dark .side .runlist .run-ico { color: var(--muted) !important; }
+.shell.theme-dark :is(.titlebar button.tb-btn, .titlebar .tb-actions .tb-btn) { color: var(--muted) !important; }
+.shell.theme-dark .start-page .ask-head-row h1 { color: var(--ink) !important; }
+.shell.theme-dark :is(.start-page,.start-options,.bot-directory,.bot-editor) button.primary {
+  color: var(--bg) !important;
+  background: var(--ink) !important;
+  border-color: transparent !important;
 }

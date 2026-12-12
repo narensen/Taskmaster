@@ -1,47 +1,21 @@
-// Home: a chatbox that starts a new project (or a clone), the open project's recent run
-// cards in a strip, and a Show all popup for the rest. Bots live on their own pages.
-// A new run in the open project starts from inside it (/runs/new), not here. Nothing here scans the disk.
-
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Archive,
-  ArchiveRestore,
-  ArrowLeft,
-  ArrowRight,
   ArrowUp,
-  CheckCircle2,
-  ChevronRight,
-  CircleAlert,
+  Archive, ArchiveRestore, Ellipsis, FileDiff, Pin, PinOff,
+  ChevronDown,
   Coins,
   Link2,
+  ListChecks,
   Paperclip,
-  Pin,
-  PinOff,
   Settings2,
-  Shield,
-  ShieldAlert,
   X,
 } from "lucide-react";
-import { api, callAt, type DoctorReport, type PermissionMode, type RunSummary, type WorkspaceMode } from "../api";
-import { RoleDeck } from "../components/RoleDeck";
-import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
-import { SelectMenu } from "../components/SelectMenu";
-import { StarterRecipes, type StarterRecipe } from "../components/StarterRecipes";
-import { RunKanbanBoard } from "../components/RunKanbanBoard";
-import { afterStart, problemWith, SEATS, seatChoice, suggestLineup, toRequest, useChoice, type Choice } from "../rolechoice";
-import { prefetchRun, useProviders, useSettings } from "../query";
-import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
-import { runStarted } from "../notify";
-import { Loading } from "../ui";
-import { Link, navigate } from "../router";
-import { ExternalLink } from "../paths";
-import { approvalLabel, isUnpriced, phaseLabel, tokens, usd } from "../format";
-import { isRunUnread, markRunSeen, motionOn, setPrefs, usePrefs } from "../prefs";
-import { byRecent, flagsOf, ordered, toggleFlag, useRuns } from "../runs";
-import { dropOnRun } from "../App";
-import { consumeCloneRequest } from "../commands";
+import { api, ApiError, type RunSummary, type PermissionMode, type WorkspaceMode } from "../api";
+import { Link, navigate, useSearch } from "../router";
 import { Composer, messageText, type ComposerHandle, type Message } from "../composer";
+import { Field, Loading, Problem, useAction } from "../ui";
+import { toast } from "../overlay";
+import { RoleDeck } from "../components/RoleDeck";
 import { DictateButton } from "../components/DictateButton";
 import { ModePicker, useRunMode } from "../components/ModePicker";
 import {
@@ -49,24 +23,34 @@ import {
   ComputerAccessButton,
   GoalButton,
   PermissionPicker,
+  permissionLabel,
+  RaceButton,
   WorkspacePicker,
   readStagedAttachments,
   type GoalChoice,
   type StagedAttachment,
 } from "../components/RunOptions";
-import { toast } from "../overlay";
-import { openProject } from "../openProject";
-import { Problem, useAction, useLoad } from "../ui";
+import { promptLink, readPromptLink } from "../promptLink";
+import { ProviderPicker, WorkersPicker } from "../components/ProviderPicker";
+import { SelectMenu } from "../components/SelectMenu";
+import { StarterRecipes, type StarterRecipe } from "../components/StarterRecipes";
+import { afterStart, problemWith, SEATS, seatChoice, suggestLineup, toRequest, useChoice } from "../rolechoice";
+import { prefetchRun, useProviders, useSettings } from "../query";
+import { ProviderSetup, noneInstalled } from "../components/ProviderSetup";
+import { runStarted } from "../notify";
+
+import * as Popover from "@radix-ui/react-popover";
+import * as Dialog from "@radix-ui/react-dialog";
+import { useQuery } from "@tanstack/react-query";
+import { consumeCloneRequest } from "../commands";
+import { ago, isUnpriced, phaseLabel, tokens, usd } from "../format";
+import { markRunSeen, usePrefs } from "../prefs";
+import { flagsOf, groupOf, toggleFlag, useRuns } from "../runs";
+import { dropOnRun } from "../App";
+import { openProject, projectChanged } from "../openProject";
+import "./Gallery.css";
 
 const FILLER = new Set(["a", "an", "the", "with", "and", "for", "of", "to", "in", "on", "my", "our", "that", "which", "where", "build", "make", "create", "me", "please", "simple", "small", "tiny", "new", "using", "it", "is", "has", "have"]);
-
-const BUDGET_PRESETS = [
-  { label: "Unlimited", value: "" },
-  { label: "$0.50", value: "0.5" },
-  { label: "$2", value: "2" },
-  { label: "$5", value: "5" },
-  { label: "$15", value: "15" },
-];
 
 /** A folder name from a project's description: its first few telling words. */
 export function folderName(prompt: string): string {
@@ -85,346 +69,122 @@ export function morphName(id: string): string {
   return `run-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 }
 
-const shots = new Map<string, string | null>();
-const prompts = new Map<string, string | null>();
+const BUDGET_PRESETS = [
+  { label: "Unlimited", value: "" },
+  { label: "$0.50", value: "0.5" },
+  { label: "$2", value: "2" },
+  { label: "$5", value: "5" },
+  { label: "$15", value: "15" },
+];
 
-/** True once `el` has come within a screen of the viewport, so off-screen cards fetch nothing. */
-function useSeen(el: RefObject<HTMLElement | null>): boolean {
-  const [seen, setSeen] = useState(false);
-  useEffect(() => {
-    const node = el.current;
-    if (seen || !node) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setSeen(true);
-      return;
-    }
-    const io = new IntersectionObserver((hits) => hits.some((h) => h.isIntersecting) && setSeen(true), { rootMargin: "400px" });
-    io.observe(node);
-    return () => io.disconnect();
-  }, [el, seen]);
-  return seen;
-}
-
-function useShot(run: RunSummary, visible: boolean): { shot: string | null | undefined; prompt: string | null | undefined } {
-  const key = `${run.id}:${run.pages.length}:${run.phase}`;
-  const [shot, setShot] = useState<string | null | undefined>(shots.get(key));
-  // A daemon that sends the first line with the list saves a request per card.
-  const listed = "prompt_head" in run;
-  const [fetched, setPrompt] = useState<string | null | undefined>(prompts.get(run.id));
-  const prompt = listed ? (run.prompt_head ?? null) : fetched;
-  useEffect(() => {
-    let stale = false;
-    if (!visible) return;
-    if (!shots.has(key)) {
-      api
-        .screens(run.id)
-        .then(async (pages) => {
-          const primary = pages.filter((p) => !p.includes("--"));
-          const last = primary[primary.length - 1] ?? pages[pages.length - 1];
-          const url = last ? await api.screen(run.id, last) : null;
-          shots.set(key, url);
-          if (!stale) setShot(url);
-        })
-        .catch(() => !stale && setShot(null));
-    }
-    if (!listed && !prompts.has(run.id)) {
-      api
-        .run(run.id)
-        .then((detail) => {
-          const first = detail.prompt?.split("\n").find((l) => l.trim()) ?? null;
-          prompts.set(run.id, first);
-          if (!stale) setPrompt(first);
-        })
-        .catch(() => !stale && setPrompt(null));
-    }
-    return () => {
-      stale = true;
-    };
-  }, [key, run.id, listed, visible]);
-  return { shot, prompt };
-}
-
-function RunCard({ run, folder }: { run: RunSummary; group?: string; index?: number; folder: string | null }) {
-  const card = useRef<HTMLElement>(null);
-  const { shot, prompt } = useShot(run, useSeen(card));
-  const p = usePrefs();
+function RecentRun({ run }: { run: RunSummary }) {
+  const [open, setOpen] = useState(false);
   const flags = flagsOf(run);
-  const unread = isRunUnread(run, p.seenRuns);
-  const needsYou = !!run.needs_you || (run.pending_approvals ?? 0) > 0 || run.phase === "awaiting_approval";
+  const route = `/runs/${encodeURIComponent(run.id)}`;
+  const when = run.last_at ?? run.started_at;
+  const needsYou = groupOf(run) === "Needs you";
   return (
-    <article
-      ref={card}
-      className={`card gallery-card ${unread ? "unread" : ""} ${needsYou ? "needs-you" : ""}`}
-      data-unread={unread ? "true" : undefined}
-      data-run-state={run.state}
-      title={run.state_reason}
+    <li className="start-row" data-run-state={run.state}
       onMouseEnter={() => prefetchRun(run.id)}
       onFocus={() => prefetchRun(run.id)}
-      onDragOver={(e) => e.dataTransfer.types.includes("Files") && e.preventDefault()}
-      onDrop={(e) => {
-        if (e.dataTransfer.files.length) {
-          e.preventDefault();
-          void dropOnRun(run.id, e.dataTransfer.files);
+      onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()}
+      onDrop={(event) => {
+        if (event.dataTransfer.files.length) {
+          event.preventDefault();
+          void dropOnRun(run.id, event.dataTransfer.files);
         }
-      }}
-    >
-      <Link morph to={`/runs/${encodeURIComponent(run.id)}`} onClick={() => markRunSeen(run)} className="frame-link" aria-label={`Open ${run.id}`} style={{ viewTransitionName: morphName(run.id) } as React.CSSProperties}>
-        {shot ? (
-          <img className="frame shot" src={shot} alt={`Latest page of ${run.id}`} loading="lazy" decoding="async" />
-        ) : (
-          <div className="frame typed" data-testid="typed-frame">
-            <div className="typed-line">{folder || run.id}</div>
-            {prompt && <div className="typed-sub clip">{prompt}</div>}
-            <div className="typed-phase" title={run.state_reason}>
-              {needsYou ? "Needs you" : phaseLabel(run)}
-            </div>
-          </div>
-        )}
+      }}>
+      <Link morph to={route} onClick={() => markRunSeen(run)} className="start-row-link"
+        style={{ viewTransitionName: morphName(run.id) }}>
+        <span className="start-row-copy">
+          <strong className="clip">{run.prompt_head || run.id}</strong>
+          <span className="clip">{[run.prompt_head && run.id, when && ago(when),
+            isUnpriced(run.spent) ? `${tokens(run.spent.tokens)} tokens` : usd(run.spent.cost_usd)].filter(Boolean).join(" · ")}</span>
+        </span>
+        <span className="start-state" data-waiting={needsYou} title={run.state_reason}>
+          {needsYou ? "Needs you" : run.merged ? "Merged" : phaseLabel(run)}
+        </span>
       </Link>
-      <div className="card-foot">
-        <div className="grow">
-          <Link morph to={`/runs/${encodeURIComponent(run.id)}`} onClick={() => markRunSeen(run)} className="card-title clip">
-            {run.id}
-            {needsYou && (
-              <span className="needs-pill" title={run.state_reason ?? "Needs your attention"} style={{ marginLeft: 6 }}>
-                <CircleAlert size={11} strokeWidth={2} aria-hidden />
-                Needs you
-              </span>
-            )}
-          </Link>
-          <div className="card-meta clip" title={run.state_reason}>
-            {needsYou ? "Needs you" : phaseLabel(run)} · {run.pages.length} page{run.pages.length === 1 ? "" : "s"} · {isUnpriced(run.spent) ? `${tokens(run.spent.tokens)} tokens` : usd(run.spent.cost_usd)}
-          </div>
-        </div>
-        <div className="card-actions">
-          <button className="icon" title={flags.pinned ? "Unpin" : "Pin"} onClick={() => toggleFlag(run, "pinned")}>
-            {flags.pinned ? <PinOff size={14} aria-hidden /> : <Pin size={14} aria-hidden />}
-            <span className="sr-only">{flags.pinned ? "unpin" : "pin"}</span>
+      <Popover.Root open={open} onOpenChange={setOpen}>
+        <Popover.Trigger asChild>
+          <button type="button" className="icon start-more" aria-label={`Actions for ${run.id}`}>
+            <Ellipsis size={18} />
           </button>
-          <button className="icon" title={flags.archived ? "Unarchive" : "Archive"} onClick={() => toggleFlag(run, "archived")}>
-            {flags.archived ? <ArchiveRestore size={14} aria-hidden /> : <Archive size={14} aria-hidden />}
-            <span className="sr-only">{flags.archived ? "unarchive" : "archive"}</span>
-          </button>
-        </div>
-      </div>
-    </article>
+        </Popover.Trigger>
+        <Popover.Portal container={document.querySelector(".shell")}>
+          <Popover.Content className="start-actions" aria-label={`Actions for ${run.id}`} align="end" collisionPadding={12}>
+            <Link to={`${route}?lens=review`} onClick={() => markRunSeen(run)}>
+              <FileDiff size={16} aria-hidden /> Review changes
+            </Link>
+            <button onClick={() => { setOpen(false); toggleFlag(run, "pinned"); }}>
+              {flags.pinned ? <><PinOff size={16} /> Unpin</> : <><Pin size={16} /> Pin</>}
+            </button>
+            <button onClick={() => { setOpen(false); toggleFlag(run, "archived"); }}>
+              {flags.archived ? <><ArchiveRestore size={16} /> Unarchive</> : <><Archive size={16} /> Archive</>}
+            </button>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+    </li>
   );
 }
 
-function DaemonCard({ url, token, pinned }: { url: string; token: string | null; pinned: boolean; index?: number }) {
-  const state = useLoad(() => callAt<{ runs: RunSummary[] }>(url, token, "/api/runs"), [url, token], 15000);
-  return (
-    <article className="card gallery-card">
-      <div className="frame typed">
-        <div className="typed-line">{url}</div>
-        <div className="typed-phase">
-          {state.error ? "not reachable with the saved token" : state.data ? `${state.data.runs.length} runs` : <span className="skeleton">…</span>}
-        </div>
-      </div>
-      <div className="card-foot">
-        <div className="grow">
-          <ExternalLink href={url}>{url.replace(/^https?:\/\//, "")}</ExternalLink>
-          <div className="muted small">another daemon</div>
-        </div>
-        <button
-          className="icon"
-          onClick={() => setPrefs((p) => ({ daemons: p.daemons.map((d) => (d.url === url ? { ...d, pinned: !d.pinned } : d)) }))}
-        >
-          {pinned ? <PinOff size={14} aria-hidden /> : <Pin size={14} aria-hidden />}
-          <span className="sr-only">{pinned ? "unpin" : "pin"}</span>
-        </button>
-      </div>
-    </article>
-  );
-}
-
-function useFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean, onClose: () => void) {
-  useEffect(() => {
-    if (!active || !ref.current) return;
-    const root = ref.current;
-    const sel = "a[href], button:not([disabled]), input, textarea, select, [tabindex]:not([tabindex='-1'])";
-    const list = () => [...root.querySelectorAll<HTMLElement>(sel)].filter((el) => el.tabIndex !== -1 && !el.closest("[disabled]"));
-    const previously = document.activeElement as HTMLElement | null;
-    list()[0]?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
+function RecentRuns({ project }: { project?: string }) {
+  const { runs, status, reload } = useRuns();
+  const { recentRuns, showArchived } = usePrefs();
+  // 6–24 polls/minute × runs. Recompute on snapshot changes only. Keep the
+  // six highest-priority rows in one pass, without fetching any row details.
+  const visible = useMemo(() => {
+    const rows: { run: RunSummary; weight: number; time: number }[] = [];
+    for (const run of runs) {
+      const group = groupOf(run);
+      if (group === "Snoozed" || (group === "Archived" && !showArchived)) continue;
+      const weight = group === "Needs you" ? 3 : flagsOf(run).pinned ? 2 : group === "Working" ? 1 : 0;
+      const time = Math.max(recentRuns?.[run.id] ?? 0, Date.parse(run.last_at || run.started_at || "") || 0);
+      const i = rows.findIndex((item) => weight > item.weight || (weight === item.weight && time > item.time));
+      if (i !== -1 || rows.length < 6) {
+        rows.splice(i === -1 ? rows.length : i, 0, { run, weight, time });
+        if (rows.length > 6) rows.pop();
       }
-      if (e.key !== "Tab") return;
-      const items = list();
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (!first || !last) return;
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      previously?.focus();
-    };
-  }, [active, onClose, ref]);
-}
-
-function scrollStrip(el: HTMLElement | null, dir: 1 | -1) {
-  if (!el) return;
-  const card = el.querySelector<HTMLElement>(".gallery-card");
-  const gap = 16;
-  const w = card ? card.offsetWidth + gap : Math.max(200, el.clientWidth * 0.7);
-  el.scrollBy({ left: dir * w, behavior: motionOn() ? "smooth" : "auto" });
-}
-
-function ShowAll({
-  open,
-  onClose,
-  list,
-  daemons,
-  archived,
-  folder,
-}: {
-  open: boolean;
-  onClose: () => void;
-  list: { run: RunSummary; group: string }[];
-  daemons: { url: string; token: string | null; pinned: boolean }[];
-  archived: number;
-  folder: string | null;
-}) {
-  const p = usePrefs();
-  const box = useRef<HTMLDivElement>(null);
-  const titleId = useId();
-  const [q, setQ] = useState("");
-  useFocusTrap(box, open, onClose);
-  useEffect(() => {
-    if (open) setQ("");
-  }, [open]);
-  const query = q.trim().toLowerCase();
-  const runs = query
-    ? list.filter(({ run, group }) => {
-        const prompt = prompts.get(run.id) ?? "";
-        return run.id.toLowerCase().includes(query) || group.toLowerCase().includes(query) || prompt.toLowerCase().includes(query);
-      })
-    : list;
-  const others = query ? daemons.filter((d) => d.url.toLowerCase().includes(query)) : daemons;
-  if (!open) return null;
+    }
+    return rows;
+  }, [runs, recentRuns, showArchived]);
   return (
-    <div className="showall-back" onMouseDown={onClose}>
-      <div
-        ref={box}
-        className="showall-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        data-testid="show-all-dialog"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="showall-head">
-          <h2 id={titleId}>All runs</h2>
-          <input
-            data-testid="show-all-search"
-            type="search"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            placeholder="Search runs"
-            aria-label="Search runs"
-          />
-          <button type="button" className="icon" aria-label="Close" onClick={onClose}>
-            <X size={16} />
-          </button>
-        </div>
-        <div className="showall-body">
-          {runs.length === 0 && others.length === 0 ? (
-            <div className="muted" style={{ padding: "12px 4px" }}>
-              Nothing matches “{q}”.
-            </div>
-          ) : (
-            <div className="gallery">
-              {runs.map(({ run, group }, i) => (
-                <RunCard key={run.id} run={run} group={group} index={i} folder={folder} />
-              ))}
-              {others.map((d, i) => (
-                <DaemonCard key={d.url} {...d} index={i} />
-              ))}
-            </div>
-          )}
-        </div>
-        {archived > 0 || p.showArchived ? (
-          <div className="showall-foot">
-            <label className="check">
-              <input type="checkbox" checked={p.showArchived} onChange={(e) => setPrefs({ showArchived: e.target.checked })} />
-              Show archived ({archived})
-            </label>
-          </div>
-        ) : null}
-      </div>
-    </div>
+    <section className="start-recent" aria-label="Recent runs">
+      <h2 className="clip">Recent runs{project && <> in <span>{project}</span></>}</h2>
+      {status === "pending" ? <Loading label="Loading runs" rows={2} /> :
+        status === "error" ? <Problem error="Couldn’t refresh your runs." onRetry={reload} /> :
+        !visible.length && <p className="muted">Your runs will appear here.</p>}
+      {!!visible.length && <ul>{visible.map(({ run }) => <RecentRun key={run.id} run={run} />)}</ul>}
+    </section>
   );
 }
 
-function shortWorkspacePrefix(dir: string | null | undefined): string {
-  if (!dir) return "folder/";
-  const clean = dir.replace(/\/+$/, "");
-  const homeMatch = clean.match(/^\/(?:home|Users)\/[^/]+(\/.*)?$/);
-  const display = homeMatch ? `~${homeMatch[1] ?? ""}` : clean;
-  if (display.length <= 28) return `${display}/`;
-  const parts = display.split("/").filter(Boolean);
-  if (parts.length >= 2) return `…/${parts.slice(-2).join("/")}/`;
-  return `${display.slice(-24)}/`;
-}
-
-export function Gallery() {
-  const { runs } = useRuns();
-  const p = usePrefs();
-  const settings = useSettings();
+export function Gallery({ currentProject = false }: { currentProject?: boolean }) {
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneUrl, setCloneUrl] = useState("");
+  const [cloneName, setCloneName] = useState("");
+  const [newName, setNewName] = useState("");
+  const cloneAction = useAction();
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const options = useRef<HTMLButtonElement>(null);
+  const optionOpener = useRef<HTMLElement | null>(null);
+  const closeOptions = useRef<HTMLButtonElement>(null);
+  const submitting = useRef(false);
+  const search = useSearch();
+  const [advanced, setAdvanced] = useState(false);
+  const templates = useQuery({ queryKey: ["templates"], queryFn: api.templates, enabled: advanced });
+  const doctor = useQuery({ queryKey: ["doctor"], queryFn: api.doctor, enabled: advanced });
   const providers = useProviders();
-  const list = byRecent(ordered(runs, p.showArchived));
-  const needsRuns = useMemo(() => list.filter((x) => x.group === "Needs you"), [list]);
-  const archived = ordered(runs, true).filter((x) => x.group === "Archived").length;
-  const daemons = [...p.daemons].sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  const project = settings.data?.project;
-  const name = project ? project.split(/[/\\]/).filter(Boolean).pop() ?? project : null;
-  const workspace = settings.data?.workspace?.replace(/[/\\]$/, "") ?? null;
-  const access = approvalLabel(settings.data?.approvals?.mode);
-  const { choice, setSeat, applyChoice, missing, fresh } = useChoice(settings.data);
-  const [remember, setRemember] = useState(false);
-  const [rolesOpen, setRolesOpen] = useState(false);
-  const rolesPopRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!rolesOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector(".prov-pop, .select-pop")) {
-        setRolesOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [rolesOpen]);
-  const masterPick = seatChoice(choice, "master");
-  const workerPick = seatChoice(choice, "worker");
-  const providerList = providers.data ?? [];
-  // First run with no coding CLI: a setup panel takes the place of the role picker.
-  const firstRun = noneInstalled(providers.data);
-
-  const strip = useRef<HTMLDivElement>(null);
-  const showAllBtn = useRef<HTMLButtonElement>(null);
-  const composer = useRef<ComposerHandle>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [allOpen, setAllOpen] = useState(false);
-  const [mode, setMode] = useState<"new" | "clone">("new");
+  const [template, setTemplate] = useState("");
+  const settings = useSettings();
+  const [yes, setYes] = useState(false);
   const [runMode, setRunMode] = useRunMode();
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("worktree");
+  const [workspace, setWorkspace] = useState<WorkspaceMode>("worktree");
   const [holdBranch, setHoldBranch] = useState(false);
-  const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
   const [permission, setPermission] = useState<PermissionMode | null>(null);
   const [goal, setGoal] = useState<GoalChoice | null>(null);
+  const [race, setRace] = useState<string[]>([]);
   const [computerAccess, setComputerAccess] = useState<boolean>(() => Boolean(settings.data?.computer_use));
   const computerTouched = useRef(false);
   useEffect(() => {
@@ -432,48 +192,22 @@ export function Gallery() {
       setComputerAccess(Boolean(settings.data.computer_use));
     }
   }, [settings.data?.computer_use]);
-  const [newName, setNewName] = useState("");
-  const [cloneUrl, setCloneUrl] = useState("");
-  const [cloneName, setCloneName] = useState("");
+  const [remember, setRemember] = useState(false);
+  const [budgetCap, setBudgetCap] = useState<string>("");
   const [issueOpen, setIssueOpen] = useState(false);
   const [issueUrl, setIssueUrl] = useState("");
+  const [readingFiles, setReadingFiles] = useState(false);
   const [importingIssue, setImportingIssue] = useState(false);
-  const [budgetCap, setBudgetCap] = useState("");
-  const [selectedTemplate, setSelectedTemplate] = useState("");
-  const [autoApprove, setAutoApprove] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const { choice, setSeat, applyChoice, missing, fresh } = useChoice(settings.data);
+  const composer = useRef<ComposerHandle>(null);
+  const action = useAction();
+  const list = providers.data ?? [];
+  const master = seatChoice(choice, "master");
+  const worker = seatChoice(choice, "worker");
+  const project = settings.data?.project?.split(/[/\\]/).filter(Boolean).pop();
 
-  const autoFillDefaults = (list: typeof providerList) => {
-    const suggested = suggestLineup(list);
-    if (!suggested) return false;
-    const next: Choice = {
-      master: suggested.master.pick,
-      mid: suggested.mid.pick,
-      worker: suggested.worker.pick,
-      reviewer: suggested.checker.pick,
-      verifier: suggested.checker.pick,
-    };
-    applyChoice(next);
-    return true;
-  };
-
-  const applyRecipe = (recipe: StarterRecipe) => {
-    setMode("new");
-    setSelectedTemplate((cur) => (cur === recipe.template ? "" : recipe.template));
-    if (recipe.mode) setRunMode(recipe.mode);
-    composer.current?.setText(recipe.prompt);
-    composer.current?.focus();
-    if (missing.length > 0) {
-      autoFillDefaults(providerList);
-    }
-  };
-  const doctor = useLoad(api.doctor, []);
-  const doctorReport: DoctorReport | null = doctor.data ?? null;
-  const doctorTone = useMemo(() => {
-    if (!doctorReport) return "muted";
-    if (!doctorReport.ok) return "rose";
-    if (doctorReport.checks.some((c) => c.status === "warn")) return "amber";
-    return "emerald";
-  }, [doctorReport]);
   const budgetOptions = useMemo(() => {
     const base = BUDGET_PRESETS.map((b) => ({ value: b.value, label: b.label }));
     if (budgetCap && !base.some((b) => b.value === budgetCap)) {
@@ -481,6 +215,55 @@ export function Gallery() {
     }
     return base;
   }, [budgetCap]);
+
+  const cloning = cloneOpen && !currentProject;
+  const racing = currentProject && race.length > 0;
+  const needsChoice = runMode === "code" ? missing.length > 0 : !worker;
+  const setup = noneInstalled(providers.data);
+  const doctorReport = doctor.data;
+  const seedModels = (freshProviders: typeof list) => {
+    const suggested = suggestLineup(freshProviders);
+    if (suggested) applyChoice({
+      master: suggested.master.pick, mid: suggested.mid.pick, worker: suggested.worker.pick,
+      reviewer: suggested.checker.pick, verifier: suggested.checker.pick,
+    });
+  };
+
+  useEffect(() => {
+    const open = () => {
+      consumeCloneRequest();
+      setCloneOpen(true);
+    };
+    if (consumeCloneRequest()) setCloneOpen(true);
+    else if (currentProject) setCloneOpen(false);
+    window.addEventListener("taskmaster-clone", open);
+    return () => window.removeEventListener("taskmaster-clone", open);
+  }, [currentProject]);
+
+  useEffect(() => {
+    if (!currentProject) return;
+    if (window.matchMedia("(min-width: 800px) and (pointer: fine)").matches) composer.current?.focus();
+    // A prompt link fills the composer; it never sends. The query goes, so a reload does not
+    // put it back over what the person typed since.
+    const link = readPromptLink(window.location.search);
+    if (!link) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    composer.current?.setText(link.prompt);
+    if (link.mode) setRunMode(link.mode);
+    if (link.removed)
+      toast(
+        "Hidden characters removed",
+        `The link's prompt had ${link.removed} character${link.removed === 1 ? "" : "s"} you could not see, which can hide instructions for an agent. Read it before you send.`,
+        10000,
+      );
+    if (link.goal)
+      toast(
+        "Goal left out",
+        `The link asked for the goal “${link.goal}”. A goal can run a command on this machine, so set it yourself with Goal if you want it.`,
+        10000,
+      );
+  }, [currentProject, search, setRunMode]);
+
   const importIssue = async () => {
     const raw = issueUrl.trim();
     if (!raw) return;
@@ -499,174 +282,180 @@ export function Gallery() {
       setIssueOpen(false);
       setIssueUrl("");
       toast("Issue imported", res.closing_link, 2500);
-    } catch (err) {
-      toast("Invalid issue URL", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t import this issue", "Check the GitHub or GitLab link and try again.");
     } finally {
       setImportingIssue(false);
     }
   };
-  const action = useAction();
-  const cloneAction = useAction();
 
-  useEffect(() => {
-    composer.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const open = () => {
-      consumeCloneRequest();
-      setMode("clone");
-    };
-    if (consumeCloneRequest()) setMode("clone");
-    window.addEventListener("taskmaster-clone", open);
-    return () => window.removeEventListener("taskmaster-clone", open);
-  }, []);
-
-  const onStripKey = (e: ReactKeyboardEvent) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-    e.preventDefault();
-    scrollStrip(strip.current, e.key === "ArrowRight" ? 1 : -1);
+  const onAttachFiles = async (files: FileList | null) => {
+    setReadingFiles(true);
+    try {
+      const next = await readStagedAttachments(files, (title, detail) => toast(title, detail));
+      if (next.length > 0) setStagedFiles((prev) => [...prev, ...next]);
+    } catch {
+      toast("Couldn’t read this file", "Try attaching it again.");
+    } finally {
+      setReadingFiles(false);
+    }
   };
 
   const submit = (message?: Message) => {
     const m = message ?? composer.current?.read();
-    if (!m) return;
+    if (!m || submitting.current || cloning || readingFiles) return;
     const prompt = messageText(m);
+    submitting.current = true;
     void action.run("create", async () => {
       if (!prompt) throw new Error("Write what to build first.");
+      if (!settings.data || settings.error) throw new Error("Refresh project settings before starting.");
+      // A cold catalog can be waiting on an unrelated CLI. The daemon joins
+      // concurrent probes for each selected provider. At most five per submit.
+      const selected = racing ? race : runMode === "code"
+        ? Object.values(choice).map((pick) => pick.harness)
+        : worker ? [worker.harness] : [];
+      const available = providers.data ?? (selected.length
+        ? (await Promise.all([...new Set(selected)].map((id) => api.providers(id)))).flat()
+        : (await providers.refetch({ cancelRefetch: false })).data);
+      if (!available) throw new Error("Couldn’t load models. Retry the connection.");
+      if (noneInstalled(available)) throw new Error("Connect a model below before starting.");
+      if (racing && race.length < 2) {
+        setAdvanced(true);
+        throw new Error("Select at least two providers to race.");
+      }
+      const attachments = stagedFiles.map(({ name, mime, data_base64 }) => ({ name, mime, data_base64 }));
+      for (const file of m.attachments) {
+        if (file.thumb) attachments.push({
+          name: file.label, mime: file.thumb.slice(5).split(";")[0] || "image/png", data_base64: file.thumb,
+        });
+      }
+      if (stagedFiles.reduce((total, item) => total + item.bytes, 0) +
+          m.attachments.reduce((total, item) => total + (item.thumb ? item.bytes ?? 0 : 0), 0) > 10 * 1024 * 1024) {
+        throw new Error("Keep attachments under 10 MB in total.");
+      }
+      const max_cost_usd = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
+      if (max_cost_usd !== undefined && (!Number.isFinite(max_cost_usd) || max_cost_usd <= 0)) {
+        setAdvanced(true);
+        throw new Error("Enter a positive budget or leave it blank.");
+      }
+      const shared = {
+        prompt, attachments, max_cost_usd, mode: runMode, template: template.trim() || undefined,
+        permission_mode: permission ?? undefined, computer_use: computerAccess,
+        goal: goal?.condition, goal_max_turns: goal?.maxTurns, yes: runMode === "agent" || yes,
+      };
+      if (racing) {
+        const made = await api.createRace({ ...shared, providers: race });
+        navigate(`/races/${encodeURIComponent(made.id)}`);
+        return;
+      }
       let effectiveChoice = choice;
       if (runMode !== "code") {
-        const wProblem = problemWith(providerList, workerPick);
-        if (!workerPick || wProblem) {
-          setRolesOpen(true);
-          throw new Error(workerPick ? `Model: ${wProblem}` : "Choose a provider for the model.");
+        const workerProblem = problemWith(available, worker);
+        if (!worker || workerProblem) {
+          setAdvanced(true);
+          throw new Error(worker ? `Model: ${workerProblem}` : "Choose a provider for the model.");
         }
-        if (runMode === "auto" && missing.length > 0) {
+        if (missing.length > 0) {
           effectiveChoice = {
-            master: choice.master ?? workerPick,
-            mid: choice.mid ?? workerPick,
-            worker: workerPick,
-            reviewer: choice.reviewer ?? workerPick,
-            verifier: choice.verifier ?? workerPick,
+            master: choice.master ?? worker,
+            mid: choice.mid ?? worker,
+            worker,
+            reviewer: choice.reviewer ?? worker,
+            verifier: choice.verifier ?? worker,
           };
         }
       } else {
         if (missing.length) {
-          setRolesOpen(true);
-          throw new Error(`Choose a provider for ${missing.map((x) => SEATS.find((y) => y.id === x)!.label.toLowerCase()).join(", ")}.`);
+          setAdvanced(true);
+          throw new Error(`Choose a provider for ${missing.map((s) => SEATS.find((x) => x.id === s)!.label.toLowerCase()).join(", ")}.`);
         }
         for (const seat of SEATS) {
-          const problem = problemWith(providerList, seatChoice(choice, seat.id));
-          if (problem) {
-            setRolesOpen(true);
-            throw new Error(`${seat.label}: ${problem}`);
+          const problem = problemWith(available, seatChoice(choice, seat.id));
+          if (problem) { setAdvanced(true); throw new Error(`${seat.label}: ${problem}`); }
+        }
+      }
+      const { roles, models } = toRequest(effectiveChoice);
+      const parallel = runMode === "agent" ? 1 : undefined;
+      const request = { ...shared, roles, models, parallel, workspace, hold: workspace === "worktree" && holdBranch };
+      let id: string;
+      if (currentProject) {
+        ({ id } = await api.createRun(request));
+        void afterStart(effectiveChoice, settings.data, remember);
+      } else {
+        const typed = newName.trim();
+        const base = typed || folderName(prompt);
+        let result;
+        for (let n = 1; n <= 6 && !result; n++) {
+          try {
+            result = await api.createProject({ ...request, name: n === 1 ? base : `${base}-${n}` });
+          } catch (err) {
+            if (!(err instanceof Error && /already exists/.test(err.message))) throw err;
+            if (typed) {
+              setAdvanced(true);
+              throw new Error("That folder is taken. Choose a different name.");
+            }
           }
         }
+        if (!result) throw new Error("Choose a different folder name in Options.");
+        projectChanged(result.project);
+        if (!result.id) throw new Error("The folder was created. Start a run in it to continue.");
+        id = result.id;
+        const next = await settings.refetch();
+        if (next.data?.project === result.project) void afterStart(effectiveChoice, next.data, remember);
       }
-      const { roles, models: chosen } = toRequest(effectiveChoice);
-      const parallel = runMode === "agent" ? 1 : undefined;
-      const parsedCap = budgetCap.trim() ? Number(budgetCap.trim()) : undefined;
-      const max_cost_usd = parsedCap && Number.isFinite(parsedCap) && parsedCap > 0 ? parsedCap : undefined;
-      // The folder is named for the description unless a name was given; a taken name gets a number.
-      const typed = newName.trim();
-      const base = typed || folderName(prompt);
-      let created: { project: string; id?: string } | null = null;
-      for (let n = 1; n <= 6 && !created; n++) {
-        const name = n === 1 ? base : `${base}-${n}`;
-        try {
-          created = await api.createProject({
-            name,
-            prompt,
-            roles,
-            models: chosen,
-            parallel,
-            yes: runMode === "agent" ? true : autoApprove,
-            max_cost_usd,
-            template: selectedTemplate || undefined,
-            mode: runMode,
-            permission_mode: permission ?? undefined,
-            goal: goal?.condition,
-            goal_max_turns: goal?.maxTurns,
-            computer_use: computerAccess,
-            workspace: workspaceMode,
-            hold: workspaceMode === "worktree" ? holdBranch : false,
-            attachments: stagedFiles.map((f) => ({ name: f.name, mime: f.mime, data_base64: f.data_base64 })),
-          });
-        } catch (err) {
-          const taken = err instanceof Error && /already exists/.test(err.message);
-          if (!taken || typed) throw err;
-        }
-      }
-      if (!created) throw new Error(`Folders named ${base} already exist. Give the project a name.`);
-      if (!created.id) throw new Error("The project was created, but the first run did not start.");
-      setStagedFiles([]);
-      setSelectedTemplate("");
-      void afterStart(effectiveChoice, settings.data, true);
-      runStarted(created.id);
-      composer.current?.clear();
-      setNewName("");
-      navigate(`/runs/${encodeURIComponent(created.id)}`);
-    });
+      runStarted(id);
+      navigate(`/runs/${encodeURIComponent(id)}`);
+    }).finally(() => { submitting.current = false; });
   };
 
   const clone = () => {
+    if (cloneAction.busy || submitting.current) return;
     void cloneAction.run("clone", async () => {
       const url = cloneUrl.trim();
       if (!url) throw new Error("Paste a git address first.");
       const made = await api.cloneRepo({ url, name: cloneName.trim() || undefined });
+      setCloneOpen(false);
       setCloneUrl("");
       setCloneName("");
       openProject(made.path, made.name);
     });
   };
 
+  const error = action.error instanceof Error && !(action.error instanceof ApiError)
+    ? action.error.message : action.error ? "Couldn’t start. Check your project, model and options, then try again." : null;
+  const approve = runMode !== "agent" && (
+    <label className="start-check">
+      <input type="checkbox" checked={yes} onChange={(e) => setYes(e.target.checked)}
+        data-testid={currentProject ? undefined : "gallery-auto-approve"}
+        aria-label="Build without asking me to approve the plan" />
+      Auto-approve plan
+    </label>
+  );
+  const summary = [
+    computerAccess && "Computer on", !racing && workspace === "local" && "Local checkout",
+    !racing && workspace === "worktree" && holdBranch && "Hold branch", permission && permissionLabel(permission),
+    goal && "Goal set", budgetCap && `$${budgetCap} limit${racing ? " per run" : ""}`,
+    racing && `Race · ${race.length} providers`, !currentProject && yes && runMode !== "agent" && "Auto-approve plan",
+    !currentProject && newName.trim(),
+  ].filter(Boolean).join(" · ");
+
   return (
-    <div className="page wide gallery-page">
-      <div className="home-above">
-        <div className="home-mode-bar">
-          <div className="home-mode" role="tablist" aria-label="Choose workspace action">
-            <button
-              type="button"
-              role="tab"
-              data-testid="project-mode-new"
-              className={mode === "new" ? "on" : ""}
-              aria-selected={mode === "new"}
-              onClick={() => setMode("new")}
-            >
-              New project
-            </button>
-            <button
-              type="button"
-              role="tab"
-              data-testid="project-mode-clone"
-              className={mode === "clone" ? "on" : ""}
-              aria-selected={mode === "clone"}
-              onClick={() => setMode("clone")}
-            >
-              Clone
-            </button>
-            {project && (
-              <>
-                <span className="home-mode-sep" aria-hidden />
-                <Link
-                  to="/runs/new"
-                  className="home-mode-link"
-                  data-testid="project-mode-this"
-                  title={`Start a run inside ${name}`}
-                >
-                  New run in {name}
-                  <ChevronRight size={12} aria-hidden />
-                </Link>
-              </>
-            )}
-          </div>
+    <div className={`start-page ${currentProject ? "in-project" : ""}`}>
+      <div className="ask-hero">
+        <div className="ask-head-row">
+          <h1 data-testid="home-heading">{cloning ? "Clone a repository" : currentProject ? "Start a new run" : "Start a new project"}</h1>
         </div>
-        <h1 data-testid="home-heading">
-          {mode === "clone" ? "Clone a repository" : "Start a new project"}
-        </h1>
-        {mode === "clone" && (
+        <nav aria-label="Project destination" className="home-mode">
+          <Link to="/" data-testid="project-mode-new" aria-current={!cloning && !currentProject ? "page" : undefined}
+            onClick={() => setCloneOpen(false)}>New project</Link>
+          <button type="button" data-testid="project-mode-clone" aria-pressed={cloning}
+            onClick={() => { setCloneOpen(true); navigate("/"); }}>Clone repo</button>
+          {project && <Link to="/runs/new" className="clip" data-testid="project-mode-this"
+            aria-current={currentProject ? "page" : undefined} title={`Run in ${project}`}>In {project}</Link>}
+        </nav>
+        {cloning && (
           <form
-            className="home-clone"
+            className="start-clone"
             data-testid="clone-form"
             onSubmit={(e) => {
               e.preventDefault();
@@ -689,133 +478,126 @@ export function Gallery() {
               spellCheck={false}
               autoComplete="off"
             />
-            <button type="submit" className="small primary" disabled={cloneAction.busy !== null}>
+            <button type="submit" aria-label="Clone repository" className="small primary" disabled={cloneAction.busy !== null || !cloneUrl.trim()}>
               {cloneAction.busy ? "Cloning…" : "Clone"}
             </button>
-            <Problem error={cloneAction.error} />
+            <Problem error={cloneAction.error && "Couldn’t clone this repository. Check the address, access and folder name."} />
           </form>
         )}
-      </div>
-      <div className="home-composer" hidden={mode === "clone"}>
-        <Composer
-          ref={composer}
-          bus
-          placeholder="Describe a new project… (@ files, $ skills, / commands)"
-          onSend={(m) => submit(m)}
-          footer={
-              <div className="composer-foot-unified">
-                <div className="composer-group composer-models">
-                  <input
-                    ref={fileRef}
-                    type="file"
-                    multiple
-                    className="sr-only"
-                    aria-hidden
-                    tabIndex={-1}
-                    onChange={async (e) => {
-                      const next = await readStagedAttachments(e.target.files, (title, detail) => toast(title, detail));
-                      if (next.length > 0) setStagedFiles((prev) => [...prev, ...next]);
-                      e.target.value = "";
-                    }}
-                  />
-                  <ModePicker value={runMode} onChange={setRunMode} />
-                  {runMode !== "code" ? (
-                    <ProviderPicker
-                      label={runMode === "agent" ? "Direct agent provider" : "Model provider"}
-                      variant="pill"
-                      side="bottom"
-                      providers={providerList}
-                      loading={providers.isLoading}
-                      value={workerPick}
-                      onChange={(pick) => setSeat("worker", pick)}
-                      onMoreRoles={() => setRolesOpen((v) => !v)}
-                      testId="gallery-agent-picker"
-                    />
-                  ) : (
-                    <>
-                      <ProviderPicker
-                        label="Quick master model"
-                        variant="pill"
-                        prefix="Master"
-                        side="bottom"
-                        providers={providerList}
-                        loading={providers.isLoading}
-                        value={masterPick}
-                        onChange={(pick) => setSeat("master", pick)}
-                        onMoreRoles={() => setRolesOpen((v) => !v)}
-                        testId="gallery-master-picker"
-                      />
-                      <WorkersPicker
-                        providers={providerList}
-                        loading={providers.isLoading}
-                        value={workerPick}
-                        onChange={(pick) => setSeat("worker", pick)}
-                        side="bottom"
-                        onMoreRoles={() => setRolesOpen((v) => !v)}
-                      />
-                    </>
-                  )}
-                  <WorkspacePicker
-                    value={workspaceMode}
-                    onChange={setWorkspaceMode}
-                    hold={holdBranch}
-                    onHold={setHoldBranch}
+        <div className="home-composer" hidden={cloning}>
+          <Composer
+            ref={composer}
+            bus
+            disabled={action.busy !== null}
+            placeholder={!currentProject ? "Describe a new project…" : runMode === "agent"
+              ? "Describe what to build or fix…" : "Describe the task to plan and build…"}
+            onSend={submit}
+            footer={
+              <div className="start-toolbar">
+                <div className="start-models">
+                <ModePicker value={runMode} onChange={setRunMode} />
+                {runMode !== "code" ? (
+                  <ProviderPicker
+                    label={runMode === "agent" ? "Direct agent provider" : "Model provider"}
+                    variant="pill"
                     side="bottom"
+                    providers={list}
+                    loading={providers.isLoading}
+                    value={worker}
+                    onChange={(pick) => setSeat("worker", pick)}
+                    onMoreRoles={() => setAdvanced(true)}
+                    testId={currentProject ? "agent-model-picker" : "gallery-agent-picker"}
                   />
-                  <ComputerAccessButton
-                    value={computerAccess}
-                    onChange={(next) => {
-                      computerTouched.current = true;
-                      setComputerAccess(next);
-                    }}
-                  />
-                  <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
-                  <GoalButton value={goal} onChange={setGoal} side="bottom" />
+                ) : (
+                  <>
+                    <ProviderPicker
+                      label="Quick master model"
+                      variant="pill"
+                      prefix="Master"
+                      side="bottom"
+                      providers={list}
+                      loading={providers.isLoading}
+                      value={master}
+                      onChange={(pick) => setSeat("master", pick)}
+                      onMoreRoles={() => setAdvanced(true)}
+                      testId={currentProject ? "master-model-picker" : "gallery-master-picker"}
+                    />
+                    <WorkersPicker
+                      providers={list}
+                      loading={providers.isLoading}
+                      value={worker}
+                      onChange={(pick) => setSeat("worker", pick)}
+                      side="bottom"
+                      onMoreRoles={() => setAdvanced(true)}
+                    />
+                  </>
+                )}
                 </div>
-                <div className="composer-group composer-end-actions">
-                  <DictateButton composer={composer} testId="gallery-dictate-btn" />
-                  <button
-                    type="button"
-                    className="comp-icon-btn attach-btn"
-                    aria-label="Attach files"
-                    title="Attach files"
-                    onClick={() => fileRef.current?.click()}
-                  >
-                    <Paperclip size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`comp-icon-btn ${issueOpen ? "is-active" : ""}`}
-                    data-testid="gallery-issue-btn"
-                    aria-label="Import issue URL"
-                    title="Import a GitHub or GitLab issue URL"
-                    aria-expanded={issueOpen}
-                    onClick={() => setIssueOpen((v) => !v)}
-                  >
-                    <Link2 size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="send-btn"
-                    aria-label="Create the project"
-                    disabled={action.busy !== null}
-                    onClick={() => submit()}
-                  >
-                    {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={15} />}
+                <div className="start-controls">
+                  <button className="icon" type="button" aria-label={currentProject ? "Attach" : "Attach files"}
+                    title="Attach files" disabled={readingFiles} onClick={() => fileInput.current?.click()}><Paperclip size={17} /></button>
+                  <DictateButton composer={composer} testId={currentProject ? "new-run-dictate-btn" : "gallery-dictate-btn"} />
+                  <button ref={options} type="button" className="icon" title="Models & options" aria-label="Options"
+                    aria-haspopup="dialog" aria-expanded={advanced} data-testid="gallery-options-btn"
+                    onClick={() => setAdvanced(true)}><Settings2 size={18} /></button>
+                  <button type="button" className="start-send" disabled={!!action.busy || readingFiles}
+                    aria-label={!currentProject ? "Create the project" : runMode === "agent" ? "Start the agent" : "Start planning"}
+                    onClick={() => submit()}>
+                    {action.busy ? <span className="spin" aria-hidden /> : <ArrowUp size={19} />}
                   </button>
                 </div>
               </div>
+            }
+          />
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          accept="image/*,.txt,.md,.json,.log,.csv"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            void onAttachFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
+        <AttachmentStrip testId={currentProject ? "staged-attachments" : "gallery-staged-attachments"} files={stagedFiles} onRemove={(idx) => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))} />
+          <div className="start-tools">
+            <button type="button" className="start-text" aria-expanded={templatesOpen}
+              onClick={() => setTemplatesOpen(!templatesOpen)}
+              data-testid="templates-toggle">
+              {template || "Templates"} <ChevronDown size={13} />
+            </button>
+            <button type="button" className="start-text" aria-label="Import issue" aria-expanded={issueOpen}
+              data-testid="gallery-issue-btn" onClick={() => setIssueOpen(!issueOpen)}>
+              <Link2 size={14} />Import issue
+            </button>
+            {currentProject && <button className="icon" type="button" title="Copy prompt link" data-testid="copy-prompt-link"
+              aria-label="Copy a link to this prompt" onClick={async () => {
+                const text = composer.current && messageText(composer.current.read());
+                if (!text) return toast("Write a prompt first");
+                try { await navigator.clipboard.writeText(promptLink(text, runMode)); toast("Prompt link copied"); }
+                catch { toast("Couldn’t copy the link", "Allow clipboard access and try again."); }
+              }}><ListChecks size={16} /></button>}
+            {currentProject && approve}
+            {needsChoice && !setup && !providers.error && !providers.isLoading && (
+              <button type="button" className="start-text start-choose" onClick={(event) => { optionOpener.current = event.currentTarget; setAdvanced(true); }}>Choose providers</button>
+            )}
+          </div>
+          {runMode === "agent" && <p className="start-summary" data-testid="direct-mode-note">The agent starts immediately without a plan review.</p>}
+          {summary && <p className="start-summary">{summary}</p>}
+          {templatesOpen &&
+            <StarterRecipes activeTemplate={template} onPick={(recipe: StarterRecipe) => {
+              setTemplate(recipe.template);
+              if (recipe.mode) setRunMode(recipe.mode);
+              composer.current?.setText(recipe.prompt);
+              setTemplatesOpen(false);
+              composer.current?.focus();
+            }} />
           }
-        />
-        <AttachmentStrip
-          files={stagedFiles}
-          onRemove={(idx) => setStagedFiles((prev) => prev.filter((_, i) => i !== idx))}
-          testId="gallery-staged-attachments"
-        />
         {issueOpen && (
           <form
             className="ask-issue-bar"
-            data-testid="gallery-issue-bar"
+            data-testid={currentProject ? "issue-import-bar" : "gallery-issue-bar"}
             onSubmit={(e) => {
               e.preventDefault();
               void importIssue();
@@ -823,12 +605,12 @@ export function Gallery() {
           >
             <input
               className="grow mono"
-              placeholder="Paste GitHub or GitLab issue URL (e.g. https://github.com/org/repo/issues/42)"
+              aria-label="Issue URL" placeholder="Paste GitHub or GitLab issue URL"
               value={issueUrl}
               onChange={(e) => setIssueUrl(e.target.value)}
               autoFocus
             />
-            <button type="submit" className="small primary" disabled={importingIssue || !issueUrl.trim()}>
+            <button className="small primary" disabled={importingIssue || !issueUrl.trim()}>
               {importingIssue ? "Importing…" : "Import"}
             </button>
             <button type="button" className="icon" onClick={() => setIssueOpen(false)} aria-label="Close issue import">
@@ -836,102 +618,71 @@ export function Gallery() {
             </button>
           </form>
         )}
-        {mode === "new" && (
-          <div className="home-meta">
-            <label className="home-meta-left home-inline-folder">
-              <span className="mono muted home-folder-prefix" title={workspace ?? undefined} data-testid="new-project-folder">
-                {shortWorkspacePrefix(workspace)}
-                {newName.trim() ? <span className="sr-only">{newName.trim()}</span> : null}
-              </span>
-              <input
-                data-testid="new-project-name"
-                className="home-folder-input mono"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="auto-named-from-prompt"
-                aria-label="Folder name"
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </label>
-            <div className="home-meta-right">
-              <button
-                type="button"
-                className={`home-options-btn ${rolesOpen ? "on" : ""}`}
-                data-testid="gallery-options-btn"
-                aria-expanded={rolesOpen}
-                onClick={() => setRolesOpen((v) => !v)}
-              >
-                <Settings2 size={11} aria-hidden />
-                <span>
-                  Options
-                  {budgetCap ? ` · $${budgetCap}` : ""}
-                  {autoApprove && runMode !== "agent" ? " · Auto" : ""}
-                </span>
-              </button>
-              <span className="home-meta-access">
-                <Shield size={11} aria-hidden />
-                {access}
-              </span>
-            </div>
-          </div>
-        )}
-        <Problem error={action.error} />
-        {mode === "new" &&
-          !firstRun &&
-          !rolesOpen &&
-          (runMode === "code" ? missing.length > 0 : !workerPick) && (
-          <p className="home-choose">
-            <button type="button" className="link" onClick={() => setRolesOpen(true)}>
-              Choose providers
-            </button>
-            {runMode === "code" ? " for each role, then you only do this once" : ""}
-            {providerList.some((pr) => pr.installed) && (
-              <>
-                {" · "}
-                <button
-                  type="button"
-                  className="link strong"
-                  data-testid="home-auto-pick"
-                  onClick={() => {
-                    if (autoFillDefaults(providerList)) {
-                      toast("Balanced lineup selected", "Every role is set and ready to run.", 2200);
-                    }
-                  }}
-                >
-                  Auto-pick best lineup
-                </button>
-              </>
-            )}
-            .
-          </p>
-        )}
-        {mode === "new" && !firstRun && (
-          <StarterRecipes activeTemplate={selectedTemplate} onPick={applyRecipe} />
-        )}
+          {settings.error && <Problem error="Couldn’t load project settings." onRetry={() => void settings.refetch()} />}
+          {providers.error && <Problem error="Couldn’t load models." onRetry={() => void providers.refetch()} />}
+          {!advanced && <Problem error={error} />}
+          {setup && <ProviderSetup providers={list} checking={providers.isFetching} onConfigured={seedModels} />}
+        </div>
       </div>
-      <div className="home-below">
-        {firstRun && (
-          <ProviderSetup
-            providers={providerList}
-            checking={providers.isFetching}
-            onConfigured={(freshProviders) => {
-              autoFillDefaults(freshProviders);
-            }}
-          />
-        )}
-        <div className="roles-pop-anchor">
-          {rolesOpen && (
-            <div ref={rolesPopRef} className="home-roles ask-advanced roles-popup" role="dialog" aria-label="Models & options">
-              <div className="row between">
-                <h2 className="section-title">Models &amp; options</h2>
-                <button type="button" className="icon" aria-label="Close roles" onClick={() => setRolesOpen(false)}>
-                  <X size={14} />
-                </button>
+      {!currentProject && !cloning && <RecentRuns project={project} />}
+      <Dialog.Root open={advanced} onOpenChange={setAdvanced}>
+        <Dialog.Portal container={document.querySelector(".shell")}>
+          <Dialog.Overlay className="start-shade" />
+          <Dialog.Content className="start-options" aria-describedby={undefined}
+            onOpenAutoFocus={(event) => { event.preventDefault(); closeOptions.current?.focus(); }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              const opener = optionOpener.current;
+              (opener?.isConnected ? opener : options.current)?.focus();
+              optionOpener.current = null;
+            }}>
+            <header>
+              <Dialog.Title>Models &amp; options</Dialog.Title>
+              <Dialog.Close ref={closeOptions} className="icon" aria-label="Close options"><X size={18} /></Dialog.Close>
+            </header>
+            <div className="start-options-body">
+              <Problem error={error} />
+              {!currentProject && <Field label="Folder name" hint={settings.data?.workspace}>
+                <input value={newName} onChange={(e) => setNewName(e.target.value)} data-testid="new-project-name"
+                  placeholder="Name it from my prompt" spellCheck={false} autoComplete="off" />
+              </Field>}
+              <div className="start-settings">
+                {!racing && <WorkspacePicker
+                  value={workspace}
+                  onChange={setWorkspace}
+                  hold={holdBranch}
+                  onHold={setHoldBranch}
+                  side="bottom"
+                />}
+                <ComputerAccessButton
+                  value={computerAccess}
+                  onChange={(next) => {
+                    computerTouched.current = true;
+                    setComputerAccess(next);
+                  }}
+                />
+                <PermissionPicker value={permission} onChange={setPermission} side="bottom" />
+                <GoalButton value={goal} onChange={setGoal} side="bottom" />
+                {currentProject && <RaceButton providers={list} value={race} onChange={setRace} side="bottom" />}
+                <SelectMenu
+                  ariaLabel="Run budget cap"
+                  title="Maximum USD spend cap for this run"
+                  variant="pill"
+                  side="bottom"
+                  icon={<Coins size={12} />}
+                  prefix="Cap: "
+                  value={budgetCap}
+                  options={budgetOptions}
+                  onChange={setBudgetCap}
+                  testId={currentProject ? "budget-cap-picker" : "gallery-budget-select"}
+                />
               </div>
+              {racing && <p className="muted">Each provider gets its own branch and budget. Choose the winner after reviewing the changes.</p>}
+              {!currentProject && approve}
+              {providers.error && <Problem error="Couldn’t load models." onRetry={() => void providers.refetch()} />}
               <RoleDeck
                 choice={choice}
-                providers={providerList}
+                providers={list}
                 loading={providers.isLoading}
                 onSeat={setSeat}
                 remember={remember}
@@ -939,174 +690,43 @@ export function Gallery() {
                 fresh={fresh}
                 missing={missing}
               />
-              <div className="home-run-extras">
-                <SelectMenu
-                  ariaLabel="Run budget cap"
-                  title="Maximum USD spend cap for this run"
-                  variant="pill"
-                  side="top"
-                  icon={<Coins size={12} />}
-                  prefix="Cap: "
-                  value={budgetCap}
-                  options={budgetOptions}
-                  onChange={setBudgetCap}
-                  testId="gallery-budget-select"
-                />
-                {runMode !== "agent" && (
-                  <label
-                    className={`auto-approve-switch ${autoApprove ? "on" : ""}`}
-                    title="Build without asking me to approve the plan"
-                  >
-                    <input
-                      type="checkbox"
-                      className="auto-approve-input"
-                      data-testid="gallery-auto-approve"
-                      aria-label="Auto-approve plan"
-                      checked={autoApprove}
-                      onChange={(e) => setAutoApprove(e.target.checked)}
-                    />
-                    <span className="auto-approve-track" aria-hidden>
-                      <span className="auto-approve-thumb" />
-                    </span>
-                    <span className="auto-approve-label">Auto-approve plan</span>
-                  </label>
-                )}
-                {doctorReport && (
-                  <span className={`home-doctor-status tone-${doctorTone}`} data-testid="gallery-doctor-status">
-                    {doctorTone === "emerald" ? (
-                      <CheckCircle2 size={12} aria-hidden />
-                    ) : doctorTone === "rose" ? (
-                      <ShieldAlert size={12} aria-hidden />
-                    ) : (
-                      <AlertTriangle size={12} aria-hidden />
-                    )}
-                    <span>{doctorReport.summary}</span>
-                  </span>
-                )}
+              <div className="grid two">
+                <Field label="Start from" hint="Choose a template or enter a folder.">
+                  <input list="templates" value={template} onChange={(e) => setTemplate(e.target.value)} placeholder={currentProject ? "Current project" : "Empty project"} spellCheck={false} />
+                  <datalist id="templates">
+                    {(templates.data ?? []).map((name) => (
+                      <option key={name} value={name} />
+                    ))}
+                  </datalist>
+                </Field>
+                <Field label="Custom budget cap (USD)" hint="Leave blank for no limit.">
+                  <input
+                    type="number"
+                    min="0.1"
+                    step="0.5"
+                    className="mono"
+                    value={budgetCap}
+                    onChange={(e) => setBudgetCap(e.target.value)}
+                    placeholder="unlimited"
+                  />
+                </Field>
               </div>
+              {templates.error && <Problem error="Couldn’t load templates." onRetry={() => void templates.refetch()} />}
+              {doctor.error && <Problem error="Couldn’t check project readiness." onRetry={() => void doctor.refetch()} />}
+              {doctorReport && <details className="start-checks">
+                <summary data-testid="doctor-pill">Project checks · {doctorReport.summary}</summary>
+                <ul data-testid="doctor-drawer">
+                  {doctorReport.checks.map((check) => <li key={check.id}>
+                    <strong>{check.label} · {check.status}</strong>
+                    <p>{check.detail}</p>{check.fix && <p>{check.fix}</p>}
+                  </li>)}
+                </ul>
+              </details>}
             </div>
-          )}
-        </div>
-      {needsRuns.length > 0 && (
-        <section className="home-needs-rail" aria-label="Needs you" data-testid="home-needs-rail">
-          <div className="home-needs-head">
-            <h2>
-              <CircleAlert size={15} aria-hidden />
-              Needs you
-            </h2>
-            <span className="needs-pill">
-              {needsRuns.length}
-            </span>
-          </div>
-          <div className="home-needs-strip">
-            {needsRuns.map(({ run, group }, i) => (
-              <RunCard key={`need:${run.id}`} run={run} group={group} index={i} folder={name} />
-            ))}
-          </div>
-        </section>
-      )}
-      {!settings.data && runs.length === 0 && <Loading rows={2} tall label="Loading the gallery" />}
-      {settings.data && list.length === 0 && (
-        <section className="home-empty home-empty-springboard" aria-label="No runs yet">
-          <p>
-            {name ? (
-              <>
-                No runs in <strong>{name}</strong> yet. <Link to="/runs/new">Start one inside it</Link>, pick a recipe above, or describe a new project.
-              </>
-            ) : (
-              "No projects yet. Pick a recipe above or describe what you want to build."
-            )}
-          </p>
-          <div className="home-empty-actions">
-            {name && (
-              <Link to="/runs/new" className="button small">
-                Start run in {name}
-              </Link>
-            )}
-            {mode !== "clone" && (
-              <button type="button" className="ghost small" onClick={() => setMode("clone")}>
-                Import from Git
-              </button>
-            )}
-          </div>
-        </section>
-      )}
-      {list.length > 0 && (
-        <section className="home-recent" aria-label="Recent runs">
-          <div className="home-recent-head">
-            <h2>Recent runs{name ? <> in <span className="mono">{name}</span></> : null}</h2>
-            <div className="home-recent-actions">
-              <div className="seg seg-compact" role="tablist" aria-label="Runs layout" data-testid="home-view-toggle">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={p.homeView !== "board"}
-                  className={p.homeView !== "board" ? "on" : ""}
-                  onClick={() => setPrefs({ homeView: "strip" })}
-                  data-testid="home-view-strip"
-                >
-                  Strip
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={p.homeView === "board"}
-                  className={p.homeView === "board" ? "on" : ""}
-                  onClick={() => setPrefs({ homeView: "board" })}
-                  data-testid="home-view-board"
-                >
-                  Board
-                </button>
-              </div>
-              {p.homeView !== "board" && (
-                <>
-                  <button type="button" className="icon" aria-label="Previous runs" onClick={() => scrollStrip(strip.current, -1)}>
-                    <ArrowLeft size={16} />
-                  </button>
-                  <button type="button" className="icon" aria-label="Next runs" onClick={() => scrollStrip(strip.current, 1)}>
-                    <ArrowRight size={16} />
-                  </button>
-                </>
-              )}
-              <button ref={showAllBtn} type="button" className="ghost small" data-testid="show-all" onClick={() => setAllOpen(true)}>
-                Show all
-                <ChevronRight size={14} aria-hidden />
-              </button>
-            </div>
-          </div>
-          {p.homeView === "board" ? (
-            <RunKanbanBoard list={list} folder={name} />
-          ) : (
-            <div
-              ref={strip}
-              className="home-strip"
-              data-testid="run-strip"
-              tabIndex={0}
-              aria-label="Recently used runs"
-              onKeyDown={onStripKey}
-            >
-              {list.map(({ run, group }, i) => (
-                <RunCard key={run.id} run={run} group={group} index={i} folder={name} />
-              ))}
-              {daemons.map((d, i) => (
-                <DaemonCard key={d.url} {...d} index={list.length + i} />
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {archived > 0 || p.showArchived ? (
-        <div className="row gap wrap small gallery-foot">
-          <label className="check">
-            <input type="checkbox" checked={p.showArchived} onChange={(e) => setPrefs({ showArchived: e.target.checked })} />
-            Show archived ({archived})
-          </label>
-        </div>
-      ) : null}
-      </div>
-
-      <ShowAll open={allOpen} onClose={() => setAllOpen(false)} list={list} daemons={daemons} archived={archived} folder={name} />
+            <footer><Dialog.Close className="primary small">Done</Dialog.Close></footer>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

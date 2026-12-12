@@ -9,7 +9,6 @@ export type Density = "comfortable" | "compact";
 export type ThemeName = "dark" | "light";
 export type SurfaceTone = "obsidian" | "slate";
 export type WorkspaceModePref = "studio" | "focused";
-export type HomeViewPref = "strip" | "board";
 export type DiffStylePref = "unified" | "split";
 export type FontScalePref = 13 | 14 | 15 | 16;
 
@@ -83,8 +82,6 @@ export interface Prefs {
   surfaceTone: SurfaceTone;
   /** Workspace complexity preset: full Studio vs streamlined Builder/Focused view. */
   workspaceMode: WorkspaceModePref;
-  /** Gallery run layout: scrollable horizontal strip or 4-column Kanban mission board. */
-  homeView: HomeViewPref;
   /** UI language locale (11 locales supported). */
   locale: "en" | "es" | "fr" | "de" | "ja" | "zh" | "ko" | "pt" | "hi" | "ar" | "ru";
 }
@@ -124,7 +121,6 @@ const DEFAULTS: Prefs = {
   showBots: true,
   surfaceTone: "obsidian",
   workspaceMode: "studio",
-  homeView: "strip",
   locale: "en",
 };
 

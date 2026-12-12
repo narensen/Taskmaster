@@ -149,7 +149,6 @@ const loaders = {
   dictionary: () => import("./pages/Dictionary"),
   errorography: () => import("./pages/Errorography"),
   knowledge: () => import("./pages/Knowledge"),
-  newRun: () => import("./pages/NewRun"),
   computer: () => import("./pages/Computer"),
   bots: () => import("./pages/Bots"),
   routines: () => import("./pages/Routines"),
@@ -166,7 +165,6 @@ const loaders = {
 const Dictionary = lazy(() => loaders.dictionary().then((m) => ({ default: m.Dictionary })));
 const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m.Errorography })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
-const NewRun = lazy(() => loaders.newRun().then((m) => ({ default: m.NewRun })));
 const ComputerPage = lazy(() => loaders.computer().then((m) => ({ default: m.Computer })));
 const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
 const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Routines })));
@@ -192,7 +190,6 @@ function usePrefetchScreens() {
     let idle: number | undefined;
     const go = () => {
       void loaders.run().catch(() => undefined);
-      void loaders.newRun().catch(() => undefined);
       void loaders.settings().catch(() => undefined);
     };
     // Wait until initial launch settles so home paint and API requests finish uncontended.
@@ -275,7 +272,7 @@ function Screen({ path }: { path: string }) {
   let params: Record<string, string> | null;
   if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
   if (path === "/phone") return <PhonePairPage />;
-  if (path === "/runs/new") return <NewRun />;
+  if (path === "/runs/new") return <Gallery currentProject />;
   if (path === "/bots") return <BotsPage />;
   if (path === "/computer") return <ComputerPage />;
   if (path === "/routines") return <RoutinesPage />;
@@ -695,6 +692,8 @@ function useLastProject(project: string | undefined) {
  */
 function useRuns(signedIn: boolean) {
   const [data, setData] = useState<RunSummary[]>([]);
+  const [status, setStatus] = useState<"pending" | "ready" | "error">("pending");
+  const generation = useRef(0);
   const seqRef = useRef<number | undefined>(undefined);
   const byId = useRef<Map<string, { raw: string; run: RunSummary }>>(new Map());
   const orderRef = useRef<string[]>([]);
@@ -708,8 +707,11 @@ function useRuns(signedIn: boolean) {
         setData((prev) => (prev.length === 0 ? prev : []));
         return;
       }
+      const current = generation.current;
       try {
         const res = await api.runsDelta(full ? undefined : seqRef.current);
+        if (generation.current !== current) return;
+        setStatus("ready");
         if (typeof res.seq === "number") seqRef.current = res.seq;
         let changed = false;
 
@@ -769,7 +771,7 @@ function useRuns(signedIn: boolean) {
           setData(nextList);
         }
       } catch {
-        // Connection banner handles offline state; next tick retries.
+        if (generation.current === current) setStatus("error");
       }
     },
     [signedIn],
@@ -778,8 +780,21 @@ function useRuns(signedIn: boolean) {
   const hasActive = useMemo(() => data.some((r) => r.active), [data]);
 
   useEffect(() => {
-    seqRef.current = undefined;
-    void fetchRuns(true);
+    const reset = () => {
+      generation.current++;
+      seqRef.current = undefined;
+      byId.current.clear();
+      orderRef.current = [];
+      setData([]);
+      setStatus("pending");
+      void fetchRuns(true);
+    };
+    reset();
+    window.addEventListener("taskmaster-project-changed", reset);
+    return () => {
+      generation.current++;
+      window.removeEventListener("taskmaster-project-changed", reset);
+    };
   }, [signedIn, fetchRuns]);
 
   useEffect(() => {
@@ -805,7 +820,7 @@ function useRuns(signedIn: boolean) {
   useEffect(() => {
     if (data.length) migrateLocalFlags(data);
   }, [data]);
-  return { data, reload };
+  return { data, status, reload };
 }
 
 let cachedSideBots: BotRecord[] = [];
@@ -1406,7 +1421,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [runs.data, path, toggleTerm]);
 
-  const runsState = useMemo(() => ({ runs: runs.data ?? [], reload: () => void runs.reload() }), [runs.data, runs.reload]);
+  const runsState = useMemo(() => ({ runs: runs.data, status: runs.status, reload: runs.reload }), [runs.data, runs.status, runs.reload]);
   const studioState = useMemo<StudioState>(() => {
     const list = runs.data ?? [];
     const needsYouCount = list.filter((r) => groupOf(r) === "Needs you").length;
@@ -1538,7 +1553,7 @@ export function App() {
                   />
                 </Suspense>
               ) : (
-                <div key={path} className="route">
+                <div key={path === "/runs/new" || path === "/runs" ? "/" : path} className="route">
                   <Page path={path} />
                 </div>
               )}

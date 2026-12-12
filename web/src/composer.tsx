@@ -57,6 +57,10 @@ let keyCache: Promise<string[]> | null = null;
 let skillCache: Promise<Skill[]> | null = null;
 let projectCache: Promise<ProjectEntry[]> | null = null;
 
+export function forgetProjectSuggestions() {
+  fileCache = keyCache = projectCache = skillCache = null;
+}
+
 function files() {
   return (fileCache ??= api.files().catch(() => ((fileCache = null), [])));
 }

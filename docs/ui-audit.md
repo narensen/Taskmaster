@@ -24,6 +24,30 @@ A check mark in the index closes that specific issue. The descriptions and refer
 - Web build, type check, lint, workspace Clippy, the Rust legacy SSE dispatch test and ten browser tests covering setup, connection and sharing passed. The new lint command runs in CI (a9ac671).
 - [Desktop sign-in](ui-shots/01-setup/d-signin.png) · [Phone sign-in](ui-shots/01-setup/m-signin.png) · [All setup captures](ui-shots/01-setup/). Shell overflow remains visible in these baseline captures of signed-in pages.
 
+### 02 · Navigation and starting work
+
+- F5, F6 and F10 fixed in 77b09e6. Replaced history tabs, nested navigation groups and the Studio switch with one list, search and explicit split view. Kept the bot list in context. Removed the duplicate Usage control. Phone tools now open from the title bar. The drawer restores focus on Escape. Missing links offer a route home. The launch menu still needs separation of project, reach and release actions.
+- F7 and ``1.4–1.5 fixed in 00f39c9. Both addresses use one centred composer. Drafts and attachments survive switching project modes. The options dialog scrolls between a fixed title and Done action, including at 320 × 520. Templates and advanced controls open on request. Replaced the board, strip, extra list dialog and separate Needs you rail with one recent list prioritising decisions. Search and the virtualized sidebar retain the full history.
+- Additional fixes in 24c19ba, 1df97e0, 33e84db and 1001997. Starting early waits for the selected provider. Model setup can recover from a failed check. Invalid requests do not create or switch projects. First-turn files are staged before launch, including across race entrants.
+- [Home](ui-shots/02-start/d-home.png) · [Phone Home](ui-shots/02-start/m-home.png) · [Options](ui-shots/02-start/d-home-Options.png) · [Phone options](ui-shots/02-start/m-home-Options.png) · [More captures](ui-shots/02-start/). At 320px the title bar, sidebar, form, options and directory passed computed tests for neutral colors and content width. F20 remains open for other views.
+
+### 03 · Runs, in progress
+
+- F8 fixed in 22c6163 and 9dea595. Machine files no longer count as project changes in Git review, CLI totals, patches or reports. Review tests now build distinct source pages in the shared fixture repository. An empty source diff no longer passes for a useful review.
+- F18 fixed for fixture coverage. Created a two-provider race and an interactive share on the scripted daemon and opened each at both sizes. [Race](ui-shots/03-runs/d-race.png) · [Phone race](ui-shots/03-runs/m-race.png) · [Shared run](ui-shots/03-runs/d-shared.png) · [Phone share](ui-shots/03-runs/m-shared.png). These capture current behavior. Visual cleanup and loading states are outstanding.
+
+### 04 · Bots, in progress
+
+- F3 and F17 fixed in 399fc15, d8c3040 and c9e0fb0. An interrupted directory request offers Retry without triggering a global reconnect cycle. Failed edits keep unsaved changes. Duplicate names are rejected at the form and store. Older collisions receive distinct names and retain their IDs.
+- `1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. Chat artwork, Inbox and Computer navigation still need work.
+- [Directory](ui-shots/04-bots/d-bots.png) · [Phone directory](ui-shots/04-bots/m-bots.png) · [Failed request](ui-shots/04-bots/d-boterror.png) · [Phone retry](ui-shots/04-bots/m-boterror.png) · [Editor and light theme](ui-shots/04-bots/).
+
+### 07 · Native, in progress
+
+- F19 remains open. The mobile app now has a single menu, Home, Inbox, a neutral palette, live activity, readable plans, budget recovery and provider switching. Logic tests, TypeScript checks and both Expo exports pass. Physical devices, relay scoping, full pairing and voice remain unverified. Tauri compiled locally with the debug sidecar. The phone screenshots in this record show the responsive web client.
+
+See the [milestone report](overhaul-progress.md) for local commits, file statistics, captures and verification limits.
+
 ## 1. Flaws
 
 Evidence is a shot name, a source location, or both. The tag at the start of an item says whether it is visual (V), functional (F) or naming/coherence (C). F1 to F20 keep the numbering from the earlier plan.
@@ -225,22 +249,22 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 |---|---|---|
 | F1 ✓ | `main` fails type-checking: MCP upsert body type allows only stdio or http, but the UI and daemon have a legacy SSE transport | `web/src/api.ts:2864`; `settings/OpsPanels.tsx:253,319` |
 | F2 | Wake word wired in `AssistantWorkspace` only | present in `AssistantWorkspace.tsx:748-756`, `ComputerSettingsPanel.tsx:415-420`, `voiceRouting.ts`; absent from `Orb.tsx`, Home and run composers, mobile |
-| F3 | Failed bots request leaves a permanent skeleton | `d-dark-error-bots`; `pages/Bots.tsx` only toasts |
+| F3 ✓ | Failed bots request leaves a permanent skeleton | `d-dark-error-bots`; `pages/Bots.tsx` only toasts |
 | F4 | Provider health shows raw errors and never settles | `d-dark-providers-loaded` |
-| F5 | Workspace tabs accumulate without limit and show on phones | `d-dark-tab-pileup`, `m-dark-bots` |
-| F6 | Title bar overflows 390px by 170 to 230px; breadcrumb collapses to one letter | measured; `m-dark-bots`, `m-dark-settings` |
-| F7 | "Models & options" popover clipped by the viewport and covers cards | `d-dark-home-options` |
-| F8 | Diff includes machine files under `.flow/` as if source | `d-dark-run-panel-diff`, `d-dark-run-lens-review` |
+| F5 ✓ | Workspace tabs accumulate without limit and show on phones | `d-dark-tab-pileup`, `m-dark-bots` |
+| F6 ✓ | Title bar overflows 390px by 170 to 230px; breadcrumb collapses to one letter | measured; `m-dark-bots`, `m-dark-settings` |
+| F7 ✓ | "Models & options" popover clipped by the viewport and covers cards | `d-dark-home-options` |
+| F8 ✓ | Diff includes machine files under `.flow/` as if source | `d-dark-run-panel-diff`, `d-dark-run-lens-review` |
 | F9 | Swarm lens is an empty form on normal runs | `d-dark-run-lens-swarm` |
-| F10 | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
+| F10 ✓ | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
 | F11 ✓ | Two placeholders contain a person's name | `d-dark-connect` |
 | F12 | Bot cards and watch results exist only inside one bot's chat and drawer | `AssistantWorkspace.tsx:432-446`, `2636`, `2903` |
 | F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
 | F14 | `/computer` and `/bots?bot=taskmaster-pa` are two entries to the same assistant | `pages/Computer.tsx`, `pages/Bots.tsx` |
 | F15 | Bot chat header and inspector repeat Screen, Canvas, Memory, Routines | `d-dark-bot-inspector-screen` |
 | F16 | Settings > Agents mixes updates, computer use and provider roles in one 3,097px page | `d-dark-settings` |
-| F17 | Bots can be created with a duplicate name; no uniqueness hint | seeding duplicates were accepted |
-| F18 | Race and Shared run pages could not be exercised; no screenshots, no fixture seeds | n/a |
+| F17 ✓ | Bots can be created with a duplicate name; no uniqueness hint | seeding duplicates were accepted |
+| F18 ✓ | Race and Shared run pages could not be exercised; no screenshots, no fixture seeds | n/a |
 | F19 | Mobile app has different tokens, status colors and tab set from the web app | `mobile/src/theme.ts`, `mobile/App.tsx` |
 | F20 | No guard that the taste rules hold | pills, hue and bot colors shipped |
 

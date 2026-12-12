@@ -37,3 +37,10 @@ Prefer incremental state over polling. Document frequency × cardinality before 
 8. Verify the public install and upgrade path, accessible navigation, error states, latency and long lists. Enforce monochrome, bare glyphs, plain status and overflow in tests throughout delivery (F20). Check every item in audit sections 1–3 and every plan acceptance criterion.
 
 For each milestone record fixed and outstanding items, small local commits with per-file additions and removals, checks and desktop/phone screenshots. Run workspace Clippy with warnings denied, workspace tests, web build, lint, Playwright, site checks, mobile logic and type checks, and Tauri checks. Local checks and hosted CI have separate results. Never push or create a PR without an instruction to do so. Resume from the first unfinished acceptance criterion, inspect git status and leave unrelated edits alone.
+
+## Findings to verify in the remaining work
+
+- Run recovery and evidence. Exercise the locked primary worktree fallback in `engine.rs` before any cleanup. Distinguish completed checks from tool calls, timeouts, gate warnings and explicit waivers in persisted summaries. Preserve the difference between merging and verification. Test project-specific Python requirements in CI.
+- Bot decisions. Derive Inbox from one bounded feed per workspace. Revalidate the exact recipient, unabridged content, arguments and revision on Send. A failed edit, offer or delivery must keep the item actionable. Verify pooled connectors at the point of use and remove unusable catalog entries.
+- Watches. Round-trip the feed specification through create and edit. Dispatch each source to its own adapter. Test scoring against the default threshold, preview without deduplication writes, scheduling outside scan minutes and delivery retries. Keep private pages and watch URLs local unless explicitly shared.
+- Phone. Scope lists and approvals to the same relay project as mutations, handle archived and snoozed runs, deduplicate notifications across refreshes and bound preview startup polling. Exercise switching hosts during a pending action.

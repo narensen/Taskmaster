@@ -117,8 +117,8 @@ export function pageTone(state: PageState): Tone {
 export const CHANGE: Record<ChangeKind, string> = {
   contracts_locked: "Contracts locked",
   shared_repaired: "Shared files repaired",
-  page_built: "Page built",
-  page_repaired: "Page repaired",
+  page_built: "Unit built",
+  page_repaired: "Unit repaired",
   entry_amended: "Dictionary entry amended",
   review_finding: "Review finding",
   verify_failed: "Verification failed",

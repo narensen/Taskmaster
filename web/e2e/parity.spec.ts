@@ -95,8 +95,8 @@ test("Parity suite: Interactive public shared trajectory comments and Reviews is
   await page.goto(href!);
   const comments = page.getByTestId("shared-run-comments");
   await expect(comments).toBeVisible();
-  await comments.getByPlaceholder("Your name (optional)").fill("Guest Reviewer");
-  await comments.getByPlaceholder("Leave review feedback or a follow-up instruction…").fill("Looks clean from E2E");
+  await comments.getByLabel("Name (optional)").fill("Guest Reviewer");
+  await comments.getByRole("textbox", { name: "Comment" }).fill("Looks clean from E2E");
   await comments.getByRole("button", { name: "Send" }).click();
   await expect(comments).toContainText("Looks clean from E2E");
 });

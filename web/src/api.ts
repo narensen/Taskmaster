@@ -3137,7 +3137,7 @@ export const api = {
   listShares: () => call<{ shares: ShareMeta[] }>("GET", "/api/shares").then((r) => r.shares),
   revokeShare: (id: string) => call<{ ok: boolean }>("POST", `/api/shares/${enc(id)}/revoke`, {}),
   readPublicShare: (id: string, sig: string) =>
-    call<{ meta: ShareMeta; bundle: Record<string, unknown>; comments?: ShareCommentView[] }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`, undefined, 15_000),
+    call<{ meta: ShareMeta; bundle: Partial<RunBundle>; comments?: ShareCommentView[] }>("GET", `/api/share/${enc(id)}?sig=${enc(sig)}`, undefined, 15_000),
   postShareComment: (id: string, sig: string, body: { author: string; kind: "comment" | "prompt"; text: string }) =>
     call<{ comment: ShareCommentView; comments: ShareCommentView[] }>("POST", `/api/share/${enc(id)}/comments?sig=${enc(sig)}`, body, 30_000),
 

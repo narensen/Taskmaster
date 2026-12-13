@@ -445,19 +445,22 @@ impl WatchEngineStore {
             // Record story key only after passing all cheap filters so rejected duplicates never shadow later valid items.
             batch_stories.insert(sk);
 
+            // Scans × capped candidates. Missing social metrics carry no weight for
+            // RSS, Atom and JSON Feed. Give first-seen undated items a one-hour discount.
             let age_hours = if item.published_at > 0 {
                 (now_unix.saturating_sub(item.published_at) as f64) / 3600.0
             } else {
-                2.0
+                1.0
             };
             let freshness = 1.0 / (1.0 + age_hours / 6.0);
-            let rel_eng = if item.engagement > 0.0 {
-                (item.engagement / item.author_followers.max(100.0)).clamp(0.0, 1.0)
+            let relevance = if item.engagement > 0.0 || item.author_followers > 0.0 {
+                let engagement = (item.engagement / item.author_followers.max(100.0)).clamp(0.0, 1.0);
+                0.55 * freshness + 0.45 * engagement
             } else {
-                0.25
+                freshness
             };
             let weight = if item.source_weight > 0.0 { item.source_weight } else { 1.0 };
-            let score = (0.55 * freshness + 0.45 * rel_eng) * weight;
+            let score = relevance * weight;
             scored.push((score, item.clone()));
         }
 
@@ -1092,6 +1095,35 @@ mod tests {
             retention_days: 14,
             backoff: WatchBackoff::default(),
         }
+    }
+
+    #[test]
+    fn default_thresholds_allow_fresh_feed_items_without_social_metrics() {
+        let path = std::env::temp_dir().join(format!("tm-feed-score-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let store = WatchEngineStore::for_test(path.clone());
+        let mut spec = mk_spec("rss");
+        spec.thresholds = WatchThresholds::default();
+        let now = 1_700_000_000;
+        let items = [
+            ("Today", now - 60),
+            ("Undated", 0),
+            ("Earlier", now - 6 * 3600),
+            ("Expired", now - 25 * 3600),
+        ].map(|(name, published_at)| NormalizedFeedItem {
+            source: "https://news.example/feed".into(),
+            title: name.into(),
+            item_id: name.into(),
+            published_at,
+            ..empty_item()
+        });
+        let (ranking, _, dropped) = store.filter_and_score_new_items(&spec, &items, now);
+        assert_eq!(dropped, 1);
+        assert_eq!(ranking.len(), 3);
+        assert_eq!(ranking[0].0.title, "Today");
+        assert!(ranking[0].1 > ranking[1].1 && ranking[1].1 >= spec.thresholds.alert);
+        assert!((spec.thresholds.digest..spec.thresholds.alert).contains(&ranking[2].1));
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[test]

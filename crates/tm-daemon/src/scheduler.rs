@@ -1350,23 +1350,6 @@ async fn execute_claimed_routine_with_options(
     webhook_payload: Option<String>,
     manual_trigger: bool,
 ) -> Result<Option<String>> {
-    match routine.mode.as_str() {
-        "virtual" => {
-            if crate::virtual_desktop::active_virtual_display().is_none() {
-                let _ = tokio::task::spawn_blocking(crate::virtual_desktop::start).await?;
-            }
-        }
-        "host" => {
-            if crate::virtual_desktop::active_virtual_display().is_some() {
-                let _ = tokio::task::spawn_blocking(|| {
-                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Host)
-                })
-                .await?;
-            }
-        }
-        _ => {}
-    }
-
     // Watch Engine (`kind == "feed"`): run HTTP URL/RSS pre-filter & seen-store BEFORE spinning up any model call.
     let mut feed_watch_prompt_extra = String::new();
     if routine.kind == "feed"
@@ -1535,6 +1518,24 @@ async fn execute_claimed_routine_with_options(
             digest_items.len(),
             lines.join("\n")
         );
+    }
+
+    // A silent scan must not start a desktop or switch the user’s active display.
+    match routine.mode.as_str() {
+        "virtual" => {
+            if crate::virtual_desktop::active_virtual_display().is_none() {
+                let _ = tokio::task::spawn_blocking(crate::virtual_desktop::start).await?;
+            }
+        }
+        "host" => {
+            if crate::virtual_desktop::active_virtual_display().is_some() {
+                let _ = tokio::task::spawn_blocking(|| {
+                    crate::virtual_desktop::set_mode(crate::virtual_desktop::DesktopMode::Host)
+                })
+                .await?;
+            }
+        }
+        _ => {}
     }
 
     // Fast path: macro-only routine (no AI prompt needed).

@@ -19349,7 +19349,6 @@ html.theme-dark {
 /* Settings & Runtimes Tactile Matte Surfaces */
 .shell.theme-dark .settings-modern .settings-body,
 .shell.theme-dark .update-box,
-.shell.theme-dark .runtimes.card,
 .shell.theme-dark .ask-advanced {
   background: #1A1A1F !important;
   border-color: rgba(255, 255, 255, 0.065) !important;
@@ -26340,12 +26339,6 @@ a,
   min-width: 0;
   max-width: 100%;
   flex: 1 1 180px;
-}
-
-.provider-title > span.muted {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .provider-actions {

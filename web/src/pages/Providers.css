@@ -1,0 +1,49 @@
+.shell .route > .page.models-page { max-width: 1080px; margin-inline: auto; width: 100%; overflow-anchor: none; }
+.shell .models-page .page-head, .shell .models-page .runtime-row { flex-wrap: wrap; }
+.shell .models-page .provider, .shell .models-page .runtimes-section, .shell .models-page .runtime-row > span { min-width: 0; overflow-wrap: anywhere; }
+.shell .models-page .provider-status > li { max-width: 100%; }
+.shell .models-page .provider-status span { min-width: 0; }
+.shell .models-page .runtime-row > span { white-space: normal; }
+.shell .models-page .facts code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.shell .models-page form :is(input,select) { max-width: 100%; min-width: 0; }
+.shell.theme-dark .models-page :is(.provider,.runtimes,.card,.provider-notes) {
+  background: var(--bg); border-color: var(--line); color: var(--ink); box-shadow: none;
+}
+.shell.theme-dark .models-page :is(.good,.ask,.bad) { color: var(--ink); }
+@media (max-width: 620px) {
+  .shell .route > .page.models-page { padding: 22px 16px 56px; }
+  .shell .models-page .runtime-row { display: flex; gap: 8px; }
+  .shell .models-page .runtimes-section form :is(input,select) { flex: 1 0 100% !important; }
+}
+.shell .models-page .providers { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.shell .models-page .provider {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 18px 0;
+  gap: 7px 16px;
+  background: none;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+}
+.shell .models-page .provider-head { display: contents; }
+.shell .models-page .provider-title { grid-area: 1 / 1; gap: 10px; min-width: 0; }
+.shell .models-page .provider-title .strong { font-size: 16px; }
+.shell .models-page .provider-actions { grid-area: 1 / 2 / span 2; align-self: center; }
+.shell .models-page .provider > :not(header) { min-width: 0; grid-column: 1 / -1; }
+.shell .models-page .provider > .provider-status { grid-column: 1; gap: 4px 16px; }
+.shell .models-page .provider .small, .shell .models-page .provider-more { font-size: 13px; }
+.shell .models-page .provider p { margin: 0; }
+.shell .models-page .provider-more { margin: 0; border: 0; padding: 0; }
+.shell .models-page .provider-more summary { width: fit-content; padding: 4px 0; }
+.shell .models-page button.small { min-height: 34px; }
+.shell .models-page .provider > :is(.provider-status,.provider-more,p) { padding-inline-start: 26px; }
+@media (max-width: 760px) {
+  .shell .models-page .provider { display: flex; gap: 12px; }
+  .shell .models-page .provider-title { flex-basis: auto; }
+  .shell .models-page .provider-actions { order: 1; align-self: flex-start; }
+  .shell .models-page .provider > :is(.confirm-line,.job-panel) { order: 2; }
+  .shell .models-page .provider > :is(.provider-status,.provider-more,p) { padding-inline-start: 0; }
+  .shell .models-page button.small { min-height: 40px; }
+}

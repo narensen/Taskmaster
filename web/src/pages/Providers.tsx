@@ -13,7 +13,9 @@ import {
 } from "../api";
 import { toast } from "../overlay";
 import { keys, queryClient } from "../query";
-import { Loading, Problem, useLoad } from "../ui";
+import { Loading, Problem } from "../ui";
+import { useQuery } from "@tanstack/react-query";
+import "./Providers.css";
 
 const ACTION_DONE: Record<SetupAction, string> = { install: "Installed", update: "Updated", login: "Signed in" };
 
@@ -60,7 +62,7 @@ function StateLine({ job }: { job: SetupJob }) {
     );
   if (job.state === "done") return <span className="job-state good">{ACTION_DONE[job.action]}</span>;
   if (job.state === "cancelled") return <span className="job-state">Stopped</span>;
-  return <span className="job-state bad">{job.error ?? "Failed"}</span>;
+  return <span className="job-state bad">Setup stopped. Check the output and try again.</span>;
 }
 
 function JobPanel({ job, onClose, onCheckAuth }: { job: SetupJob; onClose: () => void; onCheckAuth?: () => void }) {
@@ -85,8 +87,8 @@ function JobPanel({ job, onClose, onCheckAuth }: { job: SetupJob; onClose: () =>
     setSending(true);
     try {
       await api.jobInput(job.id, body);
-    } catch (err) {
-      toast("Not sent", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t send input. Check the connection and try again.");
     } finally {
       setSending(false);
     }
@@ -267,8 +269,8 @@ function JobPanel({ job, onClose, onCheckAuth }: { job: SetupJob; onClose: () =>
   return panel;
 }
 
-function StatusRow({ status }: { status: ProviderStatus | undefined }) {
-  if (!status) return <div className="provider-status muted small">Checking…</div>;
+function StatusRow({ status, checking }: { status: ProviderStatus | undefined; checking: boolean }) {
+  if (!status) return <div className="provider-status muted small">{checking ? "Checking…" : "Status unavailable."}</div>;
   const signIn =
     status.signed_in === true ? (
       <span className="good">
@@ -316,6 +318,7 @@ function ProviderCard({
   id,
   name,
   status,
+  checking,
   models,
   job: latest,
   onChanged,
@@ -323,6 +326,7 @@ function ProviderCard({
   id: string;
   name: string;
   status: ProviderStatus | undefined;
+  checking: boolean;
   models: Provider | undefined;
   job: SetupJob | undefined;
   onChanged: () => void;
@@ -343,8 +347,8 @@ function ProviderCard({
       setEndpointDraft("");
       toast(`${name}: endpoint set to ${res.base_url}`);
       onChanged();
-    } catch (err) {
-      toast("Could not save endpoint", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t save the endpoint. Check the address and try again.");
     } finally {
       setSavingKey(false);
     }
@@ -357,8 +361,8 @@ function ProviderCard({
       setApiKeyOpen(false);
       toast(res.configured ? `${name}: API key saved` : `${name}: API key cleared`);
       onChanged();
-    } catch (err) {
-      toast("Could not save API key", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t save the API key. Check the key and try again.");
     } finally {
       setSavingKey(false);
     }
@@ -367,14 +371,19 @@ function ProviderCard({
     if (done.state === "done") toast(`${name}: ${ACTION_DONE[done.action].toLowerCase()}`);
     onChanged();
   });
-  const busy = job?.state === "running";
+  const [starting, setStarting] = useState(false);
+  const busy = starting || job?.state === "running";
   const start = async (action: SetupAction) => {
+    if (busy) return;
+    setStarting(true);
     try {
       const started = await api.startProviderJob(id, action);
       setHidden(null);
       setJob(started);
-    } catch (err) {
-      toast(`Could not ${action === "login" ? "sign in" : action}`, err instanceof Error ? err.message : String(err));
+    } catch {
+      toast(`Couldn’t start ${action === "login" ? "sign-in" : action}. Check the provider and try again.`);
+    } finally {
+      setStarting(false);
     }
   };
   const installed = status?.installed ?? models?.installed ?? false;
@@ -386,8 +395,7 @@ function ProviderCard({
           <ProviderLogo id={id} size={16} />
           <span className="strong" id={`p-${id}`}>
             {name}
-          </span>{" "}
-          <span className="muted">{id}</span>
+          </span>
         </span>
         <span className="provider-actions">
           {isApiKeyProvider ? (
@@ -413,7 +421,7 @@ function ProviderCard({
                 </button>
               )}
             </>
-          ) : (
+          ) : status && (
             <>
               {!installed && (
                 <button className="primary small" disabled={busy || !status} onClick={() => void start("install")}>
@@ -438,7 +446,7 @@ function ProviderCard({
           )}
         </span>
       </header>
-      <StatusRow status={status} />
+      <StatusRow status={status} checking={checking} />
       {isApiKeyProvider && apiKeyOpen && (
         <form
           className="confirm-line small"
@@ -508,25 +516,22 @@ function ProviderCard({
       {status?.notes.length ? (
         <ul className="provider-notes small muted">
           {status.notes.map((n) => (
-            <li key={n}>{n}</li>
+            <li key={n}>{n.startsWith("sign-in:") ? "Couldn’t confirm sign-in."
+              : n.startsWith("version:") ? "Couldn’t read the installed version."
+              : n.startsWith("latest version:") ? "Couldn’t check for updates."
+              : "Some provider details are unavailable."}</li>
           ))}
         </ul>
       ) : null}
-      {models?.error && <div className="error-line small">{models.error}</div>}
-      <details className="provider-more">
+      {models?.error && <p className="muted small">{/timed? out|timeout/i.test(models.error)
+        ? "The model list took too long to load." : "Couldn’t read the model list. Check the provider and try again."}</p>}
+      {(status?.path || models?.models.length || models?.install || models?.login) ? <details className="provider-more">
         <summary>
-          {models ? (models.models.length ? `${models.models.length} models${def ? `, ${def.name} by default` : ""}` : "No models returned") : "Models"}
-          <span className="muted"> · commands</span>
+          {models?.models.length ? `${models.models.length} models${def ? `, ${def.name} by default` : ""}` : "Provider details"}
         </summary>
         <dl className="facts small">
-          <dt>install</dt>
-          <dd>
-            <code>{models?.install ?? "…"}</code>
-          </dd>
-          <dt>sign in</dt>
-          <dd>
-            <code>{models?.login ?? "…"}</code>
-          </dd>
+          {models?.install && <><dt>Install</dt><dd><code>{models.install}</code></dd></>}
+          {models?.login && <><dt>Sign in</dt><dd><code>{models.login}</code></dd></>}
           {status?.path && (
             <>
               <dt>path</dt>
@@ -546,7 +551,7 @@ function ProviderCard({
             ))}
           </ul>
         )}
-      </details>
+      </details> : null}
     </section>
   );
 }
@@ -561,8 +566,8 @@ function RuntimeRow({ rt, job: latest, onChanged }: { rt: RuntimeStatus; job: Se
     try {
       setJob(await api.installRuntime(rt.id));
       setHidden(null);
-    } catch (err) {
-      toast(`Could not install ${rt.name}`, err instanceof Error ? err.message : String(err));
+    } catch {
+      toast(`Couldn’t install ${rt.name}. Check the connection and try again.`);
     }
   };
   return (
@@ -593,40 +598,47 @@ function RuntimeRow({ rt, job: latest, onChanged }: { rt: RuntimeStatus; job: Se
 const ORDER = ["claude", "grok", "agy", "codex", "opencode", "openrouter"];
 
 export function Providers() {
-  const setup = useLoad(() => api.setup(), []);
-  const models = useLoad(() => api.providers(), []);
-  // After an install, an update or a sign-in, the lists are asked for again, not from the cache.
+  const setup = useQuery({ queryKey: ["provider-setup"], queryFn: api.setup, retry: false, gcTime: 0 });
+  const fresh = useRef(false);
+  const models = useQuery({
+    queryKey: ["provider-catalog"], retry: false, gcTime: 0,
+    queryFn: async () => {
+      const bypassCache = fresh.current;
+      fresh.current = false;
+      const result = await api.providers(undefined, bypassCache);
+      queryClient.setQueryData(keys.providers, result);
+      return result;
+    },
+  });
   const reload = () => {
-    void setup.reload();
-    void api.providers(undefined, true).then(
-      (fresh) => {
-        models.setData(fresh);
-        queryClient.setQueryData(keys.providers, fresh);
-      },
-      () => void models.reload(),
-    );
+    fresh.current = true;
+    void setup.refetch();
+    void models.refetch();
   };
   const ids = useMemo(() => {
     const known = new Set([...(setup.data?.providers ?? []).map((p) => p.id), ...(models.data ?? []).map((p) => p.id)]);
-    return ORDER.filter((id) => known.has(id) || (!setup.data && !models.data));
+    return [...ORDER.filter(id => known.has(id)), ...[...known].filter(id => !ORDER.includes(id))];
   }, [setup.data, models.data]);
   const jobFor = (kind: string, target: string) => setup.data?.jobs.find((j) => j.kind === kind && j.target === target);
-  const loading = setup.loading && !setup.data && models.loading && !models.data;
+  const loading = setup.isPending && models.isPending;
   return (
-    <div className="page">
+    <div className="page models-page">
       <header className="page-head">
         <div className="grow">
-          <h1>Providers</h1>
+          <h1>Models</h1>
           <p className="page-lede">
-            Install, update, and authenticate the coding CLIs available to Taskmaster.
+            Connect a provider to see its models. Choose a model when you start a run.
           </p>
         </div>
-        <button onClick={reload} disabled={setup.loading}>
+        <button onClick={reload} disabled={setup.isFetching || models.isFetching}>
           <RefreshCw size={14} aria-hidden /> Check again
         </button>
       </header>
 
-      <Problem error={setup.error ?? models.error} onRetry={reload} />
+      <Problem error={setup.isError && models.isError ? "Couldn’t load providers or models."
+        : setup.isError ? "Couldn’t check provider status. Model lists are still available."
+        : models.isError ? "Couldn’t load model lists. You can still manage providers." : null} />
+      {!ids.length && setup.isSuccess && models.isSuccess && <p>No providers found. Add a profile below.</p>}
       {loading ? (
         <div className="providers">
           <Loading rows={1} tall label="Checking each provider" />
@@ -643,6 +655,7 @@ export function Providers() {
                 id={id}
                 name={status?.name ?? listed?.name ?? id}
                 status={status}
+                checking={setup.isPending}
                 models={listed}
                 job={jobFor("provider", id)}
                 onChanged={reload}
@@ -654,16 +667,16 @@ export function Providers() {
 
       <section className="runtimes-section" aria-labelledby="runtimes-h">
         <h2 id="runtimes-h">Runtimes</h2>
-        <p className="muted small">The five CLIs are self-contained programs. Builds, checks, skills and MCP servers still start these, so install the ones a project needs.</p>
-        {setup.data ? (
+        <p className="muted small">Install the tools your project uses for builds, checks and connectors.</p>
+        {setup.data ? setup.data.runtimes.length ? (
           <ul className="runtimes card">
             {setup.data.runtimes.map((rt) => (
-              <RuntimeRow key={rt.id} rt={rt} job={jobFor("runtime", rt.id)} onChanged={() => void setup.reload()} />
+              <RuntimeRow key={rt.id} rt={rt} job={jobFor("runtime", rt.id)} onChanged={() => void setup.refetch()} />
             ))}
           </ul>
-        ) : (
-          <Loading rows={3} label="Checking runtimes" />
-        )}
+        ) : <p>No runtimes reported.</p> : setup.isPending
+          ? <Loading rows={3} label="Checking runtimes" />
+          : <p>Runtime status unavailable.</p>}
       </section>
 
       <NativeProfilesSection />
@@ -672,7 +685,8 @@ export function Providers() {
 }
 
 function NativeProfilesSection() {
-  const [profiles, setProfiles] = useState<import("../api").NativeProviderProfileView[]>([]);
+  const profileCheck = useQuery({ queryKey: ["model-profiles"], queryFn: () => api.nativeProviders(true), retry: false, gcTime: 0 });
+  const profiles = profileCheck.data ?? [];
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState<"open_ai_compat" | "anthropic" | "gemini">("open_ai_compat");
@@ -681,10 +695,7 @@ function NativeProfilesSection() {
   const [apiKey, setApiKey] = useState("");
   const [saving, setSaving] = useState(false);
 
-  const load = () => {
-    void api.nativeProviders(true).then(setProfiles).catch(() => setProfiles([]));
-  };
-  useEffect(load, []);
+  const load = () => void profileCheck.refetch();
 
   const addProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -708,8 +719,8 @@ function NativeProfilesSection() {
       setApiKey("");
       toast("Saved provider profile");
       load();
-    } catch (err) {
-      toast("Could not save profile", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t save this profile. Check the endpoint and model name.");
     } finally {
       setSaving(false);
     }
@@ -719,20 +730,23 @@ function NativeProfilesSection() {
     <section className="runtimes-section" aria-labelledby="native-profiles-h" data-testid="native-provider-profiles">
       <div className="row between gap wrap">
         <div>
-          <h2 id="native-profiles-h">Multi-Instance &amp; Local Provider Profiles</h2>
-          <p className="muted small">Register multiple named endpoints (OpenAI-compatible, Anthropic, Gemini, Ollama, vLLM, OpenRouter) with encrypted `0600` keys.</p>
+          <h2 id="native-profiles-h">Provider profiles</h2>
+          <p className="muted small">Use a local model server or add a compatible endpoint.</p>
         </div>
-        <button type="button" className="ghost small" onClick={load}>
-          <RefreshCw size={12} aria-hidden /> Probe local models
+        <button type="button" className="ghost small" disabled={profileCheck.isFetching} onClick={load}>
+          <RefreshCw size={12} aria-hidden /> Check profiles
         </button>
       </div>
       <div className="stack" style={{ gap: 10 }}>
+        {profileCheck.isPending && <p role="status">Checking profiles…</p>}
+        {profileCheck.isError && <p role="alert">Couldn’t load profiles. Check the connection and try again.</p>}
+        {profileCheck.isSuccess && !profiles.length && <p className="muted">No profiles saved.</p>}
         {profiles.length > 0 && (
           <ul className="runtimes card">
             {profiles.map((p) => (
               <li key={p.id} className="runtime-row">
                 <span className="strong">{p.name}</span>
-                <span className="badge quiet">{p.kind}</span>
+                <span className="small muted">{p.kind === "open_ai_compat" ? "OpenAI compatible" : p.kind}</span>
                 <span className="small muted mono clip">{p.base_url}</span>
                 <span className="small mono">{p.default_model}</span>
                 {p.local_models && p.local_models.length > 0 && (
@@ -750,7 +764,7 @@ function NativeProfilesSection() {
                           toast("Removed profile", p.name);
                           load();
                         })
-                        .catch((err) => toast("Delete failed", String(err)))
+                        .catch(() => toast("Couldn’t remove the profile. Try again."))
                     }
                   >
                     Remove
@@ -761,16 +775,16 @@ function NativeProfilesSection() {
           </ul>
         )}
         <form className="card row gap wrap" onSubmit={(e) => void addProfile(e)}>
-          <input placeholder="profile-id (e.g. ollama-coder)" value={id} onChange={(e) => setId(e.target.value)} style={{ width: 170 }} />
-          <input placeholder="Display name" value={name} onChange={(e) => setName(e.target.value)} style={{ width: 140 }} />
+          <input aria-label="Profile ID" placeholder="profile-id (e.g. ollama-coder)" value={id} onChange={(e) => setId(e.target.value)} style={{ width: 170 }} />
+          <input aria-label="Display name" placeholder="Display name" value={name} onChange={(e) => setName(e.target.value)} style={{ width: 140 }} />
           <select aria-label="Protocol" value={kind} onChange={(e) => setKind(e.target.value as "open_ai_compat" | "anthropic" | "gemini")}>
             <option value="open_ai_compat">OpenAI-compatible</option>
             <option value="anthropic">Anthropic</option>
             <option value="gemini">Gemini</option>
           </select>
-          <input placeholder="Base URL (https://…)" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
-          <input placeholder="Default model" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 150 }} />
-          <input type="password" placeholder="API key (optional)" value={apiKey} onChange={(e) => setApiKey(e.target.value)} style={{ width: 150 }} />
+          <input aria-label="Base URL" placeholder="Base URL (https://…)" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
+          <input aria-label="Default model" placeholder="Default model" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 150 }} />
+          <input type="password" aria-label="API key" placeholder="API key (optional)" value={apiKey} onChange={(e) => setApiKey(e.target.value)} style={{ width: 150 }} />
           <button type="submit" className="btn small" disabled={saving || !id.trim() || !baseUrl.trim() || !model.trim()}>
             {saving ? "Saving…" : "Add profile"}
           </button>

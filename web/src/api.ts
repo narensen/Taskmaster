@@ -2235,14 +2235,14 @@ export const api = {
   /** The providers' model lists. The daemon answers from a recent list unless `fresh`. */
   providers: (harness?: string, fresh = false) => {
     const query = [harness ? `harness=${enc(harness)}` : "", fresh ? "fresh=1" : ""].filter(Boolean).join("&");
-    return call<{ providers: Provider[] }>("GET", `/api/providers${query ? `?${query}` : ""}`).then((r) => r.providers);
+    return call<{ providers: Provider[] }>("GET", `/api/providers${query ? `?${query}` : ""}`, undefined, 30_000).then((r) => r.providers);
   },
   /** Provider 5-hour/7-day usage windows and cumulative token/cost activity. */
   providerUsage: () =>
     call<ProviderUsageSnapshot>("GET", "/api/providers/usage"),
   refreshProviderUsage: () =>
     call<ProviderUsageSnapshot>("POST", "/api/providers/usage/refresh", {}),
-  setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup"),
+  setup: () => call<{ providers: ProviderStatus[]; runtimes: RuntimeStatus[]; jobs: SetupJob[] }>("GET", "/api/setup", undefined, 30_000),
   localLlms: () =>
     call<{ active_base_url: string; endpoints: { id: string; name: string; base_url: string }[] }>(
       "GET",
@@ -3158,7 +3158,7 @@ export const api = {
     call<{ ok: boolean; run_id: string }>("POST", "/api/history/import", body),
 
   nativeProviders: (probeLocal = true) =>
-    call<{ providers: NativeProviderProfileView[] }>("GET", `/api/native-providers?probe_local=${probeLocal ? "1" : "0"}`).then((r) => r.providers),
+    call<{ providers: NativeProviderProfileView[] }>("GET", `/api/native-providers?probe_local=${probeLocal ? "1" : "0"}`, undefined, 15_000).then((r) => r.providers),
   upsertNativeProvider: (body: {
     id: string;
     name: string;

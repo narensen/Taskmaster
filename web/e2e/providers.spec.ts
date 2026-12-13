@@ -166,3 +166,34 @@ test("the provider actions are reachable from the keyboard with a visible focus 
   const ring = await install.evaluate((el) => getComputedStyle(el).boxShadow);
   expect(ring).not.toBe("none");
 });
+
+test("Models settles failed checks, keeps usable providers and retries without exposing diagnostics", async ({ open, page }) => {
+  let offline = true;
+  await page.route("**/api/setup", route => offline
+    ? route.fulfill({ status: 503, json: { error: "private setup failure" } })
+    : route.fulfill({ json: overview }));
+  await page.route(/\/api\/providers(\?.*)?$/, route => route.fulfill({ json: { providers: [
+    { id: "codex", name: "Codex", installed: true, models: [], error: "codex catalog is not JSON" },
+    { id: "opencode", name: "OpenCode", installed: true, models: [], error: "opencode timed out after 20s" },
+  ] }}));
+  await page.route("**/api/native-providers?*", route => route.fulfill({ json: { providers: [] } }));
+  await open("/providers");
+  const main = page.locator(".page").first();
+  await expect(main.getByRole("alert")).toContainText("Couldn’t check provider status");
+  await expect(main).not.toContainText(/private setup|not JSON|after 20s|Checking…/);
+  await expect(main.getByText("Checking runtimes")).toHaveCount(0);
+  await expect(main.getByText("Runtime status unavailable.")).toBeVisible();
+  await expect(main.getByText("The model list took too long to load.")).toBeVisible();
+  offline = false;
+  await main.getByRole("button", { name: "Check again", exact: true }).click();
+  await expect(main.getByTestId("runtime")).toHaveCount(3);
+  await expect(main.getByRole("alert")).toHaveCount(0);
+  await expect(main.getByTestId("provider").filter({hasText:"Claude Code"})).toContainText("Signed in");
+  for (const [size, width, height] of [["d",1440,900],["m",390,844],["s",320,680]] as const) {
+    await page.setViewportSize({ width, height });
+    expect(await main.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (process.env.MODEL_SHOTS && size !== "s") {
+      await page.screenshot({path: `${process.env.MODEL_SHOTS}/${size}-models.png`, animations:"disabled"});
+    }
+  }
+});

@@ -248,6 +248,7 @@ ${rows.map((r) => `<tr><th scope="row">${escape(r.title ?? `${r.name}: ${r.label
 <a class="button primary" href="${download}">Download${latest ? ` <small>${escape(latest.tag)}</small>` : ""}</a>
 <a class="button" href="#install">Install</a>
 </div>
+<pre class="cmd hero-cmd"><code>./scripts/install.sh &amp;&amp; taskmaster setup &amp;&amp; taskmaster serve .</code></pre>
 </div>
 <div class="machine" data-state="done" aria-hidden="true">
 <div class="machine-bar"><span class="dot"></span><span>taskmaster run</span><span class="live" data-phase>done</span></div>
@@ -266,14 +267,14 @@ ${rows.map((r) => `<tr><th scope="row">${escape(r.title ?? `${r.name}: ${r.label
 <section class="band" aria-labelledby="studio"><div class="wrap">
 <div class="split">
 <div>
-<h2 id="studio">The studio stays local</h2>
-<p>The terminal (<code>taskmaster</code> or <code>tm</code>), the desktop app, and the web Studio at <code>127.0.0.1:8737</code> talk to the same daemon. Workers run behind a sandbox. Only the files a unit owns merge back.</p>
+<h2 id="studio">Runs stay local</h2>
+<p>The terminal (<code>taskmaster</code> or <code>tm</code>), the desktop app, and the web app at <code>127.0.0.1:8737</code> talk to the same daemon. Workers run behind a sandbox. Only the files a unit owns merge back.</p>
 <p>Code Mode batches edits and asks the project's own checks. Warm language servers report diagnostics after each write. <code>.flow</code> answers with the code graph instead of whole files.</p>
 </div>
 <div>
-<h2 id="computer">The computer stays off</h2>
-<p>Computer access is a separate switch in Settings. Off, nothing looks at your screen. On, a Computer Team can use your display inside a visible frame, or an isolated virtual desktop that does not share it.</p>
-<p>Logins, 2FA, and payment pages pause for you. Stop is always on the frame.</p>
+<h2 id="computer">Bots, watches, and your phone</h2>
+<p>Bots keep their own instructions, memory, and per-bot connector grants over HTTP, SSE, or stdio with vaulted credentials. Feed and connector watches monitor sources, hold quiet hours, and queue drafts in Inbox for explicit approval before anything is sent.</p>
+<p>Computer access stays off until you turn it on. Pair your phone over local Wi-Fi, Tailscale, or cloud relay to review diffs, approve decisions, and steer work by local voice.</p>
 </div>
 </div>
 <figure class="shot">

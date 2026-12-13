@@ -98,4 +98,6 @@ test("landing page includes the interactive run stage replay switcher", () => {
   assert.match(html, /data-replay/);
   assert.match(html, /data-replay-tab="worktrees"/);
   assert.match(html, /data-replay-panel="preview"/);
+  assert.match(html, /class="cmd hero-cmd"/);
+  assert.match(html, /Bots, watches, and your phone/);
 });

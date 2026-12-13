@@ -26,9 +26,9 @@
   --line: #1f1f1f;
   --line-strong: #2a2a2a;
   --focus: #5c5c5c;
-  --good: #16a34a;
+  --good: #e6e6e6;
   --bad: #f87171;
-  --ask: #d97706;
+  --ask: #b5b5b5;
   --mono: "Ubuntu Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --wide: 1080px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -93,6 +93,7 @@ img { max-width: 100%; height: auto; display: block; }
 
 .stage { padding: 48px 0 56px; }
 .stage-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 460px); gap: 48px; align-items: end; }
+.stage-grid > * { min-width: 0; }
 .stage h1 { font-size: clamp(28px, 3.4vw, 40px); line-height: 1.15; font-weight: 700; margin: 0; max-width: 18ch; }
 .lede { color: var(--ink-2); max-width: 42ch; margin: 20px 0 28px; font-size: 16px; }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
@@ -152,6 +153,11 @@ section.band h2 { font-size: 22px; line-height: 1.25; font-weight: 700; margin: 
 pre.cmd {
   margin: 0; padding: 16px; border: 1px solid var(--line-strong); overflow-x: auto;
   font: 14px/1.6 var(--mono); color: var(--ink);
+}
+pre.cmd.hero-cmd {
+  margin-top: 16px; padding: 10px 12px; border-color: var(--line);
+  font-size: 13px; line-height: 1.5; color: var(--ink-2);
+  white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .closing { display: flex; justify-content: space-between; align-items: end; gap: 24px; flex-wrap: wrap; }
 

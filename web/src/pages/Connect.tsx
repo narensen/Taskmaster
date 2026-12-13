@@ -29,6 +29,7 @@ import { QrCode } from "../components/QrCode";
 import { ago } from "../format";
 import { toast } from "../overlay";
 import { setPrefs, usePrefs, type OtherDaemon } from "../prefs";
+import "./Devices.css";
 import { Problem, useLoad } from "../ui";
 
 const ROUTE_NAME: Record<ConnectRoute["kind"], string> = {
@@ -56,11 +57,15 @@ function KindIcon({ kind }: { kind: DeviceKind | string }) {
   return <Laptop {...props} />;
 }
 
-function copy(text: string, what: string) {
-  void navigator.clipboard?.writeText(text).then(
-    () => toast(`${what} copied`, undefined, 2000),
-    () => toast(`${what} was not copied`, "Select it and copy it by hand."),
-  );
+async function copy(text: string, what: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`${what} copied`, undefined, 2000);
+    return true;
+  } catch {
+    toast(`${what} was not copied`, "Select it and copy it by hand.");
+    return false;
+  }
 }
 
 function CopyButton({ text, what, testId }: { text: string; what: string; testId?: string }) {
@@ -70,8 +75,8 @@ function CopyButton({ text, what, testId }: { text: string; what: string; testId
       type="button"
       className="ghost small connect-copy"
       data-testid={testId}
-      onClick={() => {
-        copy(text, what);
+      onClick={async () => {
+        if (!await copy(text, what)) return;
         setDone(true);
         window.setTimeout(() => setDone(false), 1500);
       }}
@@ -84,7 +89,7 @@ function CopyButton({ text, what, testId }: { text: string; what: string; testId
 
 function Card({ id, icon, title, note, children }: { id: string; icon: ReactNode; title: string; note?: ReactNode; children: ReactNode }) {
   return (
-    <section className="settings-section connect-card" id={id} aria-labelledby={`h-${id}`}>
+    <section className="settings-section connect-card" id={id} tabIndex={-1} aria-labelledby={`h-${id}`}>
       <div className="settings-head">
         <h2 className="section-title connect-title" id={`h-${id}`}>
           {icon}
@@ -136,16 +141,16 @@ function Reach({ view, onChange }: { view: ConnectView | null; onChange: () => P
       </div>
       {switchable && (
         <div className="connect-reach-actions" data-testid="connect-only-here">
-          {view.only_this_computer && <span className="muted small">Only this computer can reach Taskmaster now.</span>}
+          {view.only_this_computer && <span className="muted small">For a phone, enable access on a trusted network.</span>}
           <div className="connect-reach-buttons">
             {mode !== "lan" && (
               <button type="button" className="small" disabled={busy !== null} onClick={() => void switchMode("lan")} data-testid="connect-lan">
-                {busy === "lan" ? "Connecting…" : "LAN connect"}
+                {busy === "lan" ? "Connecting…" : "Use local network"}
               </button>
             )}
             {mode !== "tailscale" && (
               <button type="button" className="small" disabled={busy !== null} onClick={() => void switchMode("tailscale")} data-testid="connect-tailscale">
-                {busy === "tailscale" ? "Connecting…" : "Tailscale connect"}
+                {busy === "tailscale" ? "Connecting…" : "Use Tailscale"}
               </button>
             )}
             {!view.only_this_computer && view.can_disconnect !== false && (
@@ -156,7 +161,7 @@ function Reach({ view, onChange }: { view: ConnectView | null; onChange: () => P
           </div>
         </div>
       )}
-      <Problem error={error} />
+      <Problem error={error && "Couldn’t change network access. Check the network and try again."} />
     </div>
   );
 }
@@ -223,7 +228,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
       id="pair"
       icon={<Link2 size={15} aria-hidden />}
       title="Pair a device"
-      note="A one-time link signs a phone, a tablet or another computer in: scan the code or open the link there. It works once, for ten minutes."
+      note="Scan the QR code or open the link on your device. The link works once and expires in 10 minutes."
     >
       <div className="connect-form">
         <label className="connect-field">
@@ -243,7 +248,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
           {busy ? "Making…" : offer ? "Make another" : "Make pairing link"}
         </button>
       </div>
-      <Problem error={error} />
+      <Problem error={error && "Couldn’t create a pairing link. Try again."} />
       {offer && link && (
         <div className={`connect-offer ${expired ? "expired" : ""}`} data-testid="pair-offer">
           <QrCode value={link.url} label={`QR code for the pairing link to ${link.address}`} />
@@ -274,7 +279,7 @@ function PairCard({ view, devices, onChange }: { view: ConnectView | null; devic
               )}
             </p>
             {link.kind === "this-computer" && (
-              <p className="small connect-warn">Only a browser on this computer can open this address. {view?.only_this_computer ? "Use LAN connect or Tailscale connect above for other devices." : "Pick another address for a phone."}</p>
+              <p className="small connect-warn">Only a browser on this computer can open this address. {view?.only_this_computer ? "Enable network access above and make a new link." : "Pick another address for a phone."}</p>
             )}
             <p className="muted small">Treat the link like a password: anyone who opens it first gets in.</p>
           </div>
@@ -299,8 +304,8 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
     try {
       await api.renameDevice(device.id, name.trim());
       onChange();
-    } catch (err) {
-      toast("Not renamed", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Not renamed", "Check your connection and try again.");
     }
   };
   const revoke = async () => {
@@ -312,8 +317,8 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
       await api.revokeDevice(device.id);
       toast("Revoked", `${device.label} is signed out.`, 3000);
       onChange();
-    } catch (err) {
-      toast("Not revoked", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Not revoked", "Check your connection and try again.");
     }
   };
   return (
@@ -341,7 +346,7 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
         ) : (
           <span className="connect-device-name">
             {device.label}
-            {device.current && <span className="badge quiet">This device</span>}
+            {device.current && <span className="muted small">This device</span>}
           </span>
         )}
         <span className="muted small">
@@ -358,6 +363,8 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
                 key={sc}
                 type="button"
                 className={`chip small ${active ? "on" : ""}`}
+                aria-pressed={active}
+                disabled={active && list.length === 1 && sc === "read"}
                 title={`Toggle ${sc} permission`}
                 onClick={() => {
                   const next = active ? list.filter((x) => x !== sc) : [...list, sc];
@@ -367,10 +374,10 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
                       toast("Updated permissions", `${device.label}: ${(next.length ? next : ["read"]).join(", ")}`);
                       onChange();
                     })
-                    .catch((e) => toast("Failed to update scopes", String(e)));
+                    .catch(() => toast("Couldn’t update permissions", "Refresh the device list and try again."));
                 }}
               >
-                {sc}
+                {{ read: "Read", "runs:write": "Manage runs", approve: "Approve", admin: "Admin" }[sc]}
               </button>
             );
           })}
@@ -391,8 +398,9 @@ function DeviceRow({ device, onChange }: { device: Device; onChange: () => void 
 function DevicesCard({ devices, error, onChange }: { devices: Device[] | null; error: unknown; onChange: () => void }) {
   const people = (devices ?? []).filter((d) => d.kind !== "agent");
   return (
-    <Card id="devices" icon={<Smartphone size={15} aria-hidden />} title="Devices" note="Everything signed in to this daemon. Revoking one signs it out at once.">
-      <Problem error={error} onRetry={onChange} />
+    <Card id="devices" icon={<Smartphone size={15} aria-hidden />} title="Signed-in devices" note="Revoke access to sign a device out immediately.">
+      <Problem error={error && "Couldn’t load signed-in devices."} onRetry={onChange} />
+      {!devices && !error && <p role="status">Loading devices…</p>}
       {devices && people.length === 0 && <p className="muted small">No devices yet.</p>}
       <ul className="connect-devices" data-testid="devices">
         {people.map((d) => (
@@ -474,7 +482,7 @@ function MachinesCard() {
       id="machines"
       icon={<Server size={15} aria-hidden />}
       title="Other machines"
-      note={<>On the other machine, open Connect, make a pairing link of kind “Another machine”, and paste it here. Its runs show up beside this one's in the gallery.</>}
+      note="On the other computer, open Devices and choose Another machine. Paste its pairing link here."
     >
       <form
         className="connect-form"
@@ -488,7 +496,7 @@ function MachinesCard() {
           {busy ? "Adding…" : "Add machine"}
         </button>
       </form>
-      <Problem error={error} />
+      <Problem error={error && "Couldn’t add this machine. Check its address and use a fresh pairing link."} />
       {p.daemons.length > 0 && (
         <ul className="connect-devices">
           {p.daemons.map((d) => (
@@ -598,6 +606,7 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
     try {
       const response = await fetch(url, {
         method: "POST",
+        signal: AbortSignal.timeout(10000),
         headers: { "content-type": "application/json", authorization: `Bearer ${minted.token}` },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
@@ -612,8 +621,8 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
     <Card
       id="agents"
       icon={<Plug size={15} aria-hidden />}
-      title="Outside agents (MCP)"
-      note="Let Claude Code, Codex, Cursor or any MCP client start runs here, wait for them, read what they did and steer them. Each agent gets its own token; revoke it to cut it off."
+      title="Outside agents"
+      note="Give an MCP client permission to start and manage runs here. Each agent gets a separate token you can revoke."
     >
       <div className="connect-form">
         <label className="connect-field grow">
@@ -638,11 +647,11 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
           {busy ? "Making…" : minted ? "Make another token" : "Make a token"}
         </button>
       </div>
-      <Problem error={error} />
+      <Problem error={error && "Couldn’t create an agent token. Try again."} />
       <div className="connect-mcp">
-        <div className="tabs connect-clients" role="tablist" aria-label="Agent">
+        <div className="tabs connect-clients" role="group" aria-label="Agent setup format">
           {CLIENTS.map((c) => (
-            <button key={c.id} type="button" role="tab" aria-selected={client === c.id} className={client === c.id ? "on" : ""} onClick={() => setClient(c.id)}>
+            <button key={c.id} type="button" aria-pressed={client === c.id} className={client === c.id ? "on" : ""} onClick={() => setClient(c.id)}>
               {c.label}
             </button>
           ))}
@@ -687,7 +696,7 @@ function AgentsCard({ view, devices, onChange }: { view: ConnectView | null; dev
           </div>
         </div>
         {routes[activeRoute]?.kind === "this-computer" && routes.length === 1 && (
-          <p className="muted small">The address is this computer's, so the agent must run here. Use LAN connect or Tailscale connect above for an agent on another machine.</p>
+          <p className="muted small">The address is this computer's, so the agent must run here. Enable network access above for an agent on another machine.</p>
         )}
       </div>
       {agents.length > 0 && (
@@ -720,8 +729,8 @@ function SupabasePhoneRow({ phone, onRevoke }: { phone: SupabasePhone; onRevoke:
       await api.revokeSupabasePhone(phone.id);
       toast("Phone revoked", `${phone.label} can no longer reach this machine via Supabase.`, 3000);
       onRevoke();
-    } catch (err) {
-      toast("Could not revoke", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not revoke", "Check your connection and try again.");
     }
   };
   return (
@@ -791,8 +800,8 @@ function SupabaseCard() {
     try {
       const { sql } = await api.supabaseMigration();
       copy(sql, "Supabase SQL migration");
-    } catch (err) {
-      toast("Could not load SQL", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not load SQL", "Check your connection and try again.");
     }
   };
 
@@ -845,8 +854,9 @@ function SupabaseCard() {
       id="cloud-supabase"
       icon={<Cloud size={15} aria-hidden />}
       title="Cloud relay (Supabase)"
-      note="Reach this laptop from a phone anywhere over the internet while Taskmaster is running. Your secret key stays in this computer's vault."
+      note="Use Supabase for phone access over the internet. Keep Taskmaster running on this computer."
     >
+      <Problem error={status.error && "Couldn’t load relay settings."} onRetry={status.reload} />
       <form className="connect-form" onSubmit={(e) => void save(e)}>
         <label className="connect-field">
           <span>Project URL</span>
@@ -905,7 +915,7 @@ function SupabaseCard() {
         </div>
       </form>
 
-      <Problem error={error} />
+      <Problem error={error && "Couldn’t update the relay. Check the project details and try again."} />
 
       {s && (s.configured || s.last_error) && (
         <div className="connect-sub" style={{ marginTop: 12 }}>
@@ -933,7 +943,7 @@ function SupabaseCard() {
           <p className="small muted" style={{ marginTop: 6 }}>
             Synced tables &amp; namespaces: Runs, Computer &amp; Screens, Interactions, Personal Memories (<code>tm_user_memories</code>), Usage &amp; Spend, Notifications, Routines &amp; Schedules, Settings, Skills, Errorography, and Swarms (<code>tm_cloud_state</code>).
           </p>
-          {s.last_error && <p className="small connect-warn" style={{ marginTop: 6 }}>{s.last_error}</p>}
+          {s.last_error && <p className="small connect-warn" style={{ marginTop: 6 }}>The relay couldn’t connect. Check the project URL and keys.</p>}
         </div>
       )}
 
@@ -1080,13 +1090,20 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
 
   const st = status.data;
   const activeSessions = sessions.data?.sessions ?? [];
+  if (!st) return (
+    <Card id="direct-auth" icon={<KeyRound size={15} aria-hidden />} title="Remote sign-in">
+      {status.error
+        ? <Problem error="Couldn’t check remote sign-in." onRetry={status.reload} />
+        : <p role="status">Checking sign-in…</p>}
+    </Card>
+  );
 
   return (
     <Card
       id="direct-auth"
       icon={<KeyRound size={15} aria-hidden />}
-      title="Direct Remote Login (No Tailscale)"
-      note="Set an owner username & password + optional public HTTPS URL (reverse proxy, VPS, or Cloudflare Tunnel) to control Taskmaster directly from anywhere."
+      title="Remote sign-in"
+      note="Set an owner password to sign in from another device. Use HTTPS for access over the internet."
     >
       <div className="stack" data-testid="direct-auth-card">
         <div className="row between wrap gap">
@@ -1111,21 +1128,21 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
           <form className="ops-form-grid" onSubmit={(e) => void setup(e)} data-testid="connect-auth-setup">
             <input
               className="mono"
-              placeholder="Owner username"
+              aria-label="Owner username" autoComplete="username" placeholder="Owner username"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               data-testid="connect-auth-username"
             />
             <input
               type="password"
-              placeholder="Password (min 8 chars)"
+              aria-label="Password, at least 8 characters" autoComplete="new-password" placeholder="Password, at least 8 characters"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               data-testid="connect-auth-password"
             />
             <input
               className="mono ops-span-full"
-              placeholder="Public HTTPS URL (optional, e.g. https://tm.yourdomain.com)"
+              aria-label="Public HTTPS URL (optional)" autoComplete="url" placeholder="Public HTTPS URL (optional)"
               value={publicUrl}
               onChange={(e) => setPublicUrl(e.target.value)}
               data-testid="connect-auth-public-url"
@@ -1145,7 +1162,7 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
             <form className="row gap wrap" onSubmit={(e) => void savePublicUrl(e)}>
               <input
                 className="grow mono"
-                placeholder="https://tm.yourdomain.com"
+                aria-label="Public HTTPS URL" autoComplete="url" placeholder="Public HTTPS URL"
                 value={publicUrl}
                 onChange={(e) => setPublicUrl(e.target.value)}
                 data-testid="connect-auth-public-url"
@@ -1160,13 +1177,13 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
                 <form className="ops-form-grid" onSubmit={(e) => void rotate(e)}>
                   <input
                     type="password"
-                    placeholder="Current password"
+                    aria-label="Current password" autoComplete="current-password" placeholder="Current password"
                     value={currentPassword}
                     onChange={(e) => setCurrentPassword(e.target.value)}
                   />
                   <input
                     type="password"
-                    placeholder="New password (min 8 chars)"
+                    aria-label="New password, at least 8 characters" autoComplete="new-password" placeholder="New password, at least 8 characters"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                   />
@@ -1176,6 +1193,7 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
                     </button>
                   </div>
                 </form>
+                <Problem error={sessions.error && "Couldn’t load sessions."} onRetry={sessions.reload} />
                 {activeSessions.length > 0 && (
                   <ul className="plain-list">
                     {activeSessions.map((s) => (
@@ -1186,8 +1204,9 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
                         </div>
                         <button
                           type="button"
-                          className="icon"
-                          onClick={() => void api.authRevokeSession(s.id).then(() => sessions.reload())}
+                          className="small ghost"
+                          aria-label={`Revoke ${s.label}`}
+                          onClick={() => void api.authRevokeSession(s.id).then(() => sessions.reload()).catch(() => toast("Couldn’t revoke this session"))}
                         >
                           revoke
                         </button>
@@ -1199,47 +1218,7 @@ function DirectLoginCard({ onChange }: { onChange: () => void }) {
             </details>
           </>
         )}
-        <Problem error={error} />
-      </div>
-    </Card>
-  );
-}
-
-function IntegrationsCard() {
-  const ghSnippet = `name: Taskmaster Review\non:\n  pull_request:\njobs:\n  review:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: tm-review --sarif --post-pr`;
-  return (
-    <Card
-      id="workflows"
-      icon={<Link2 size={15} aria-hidden />}
-      title="GitHub, Chat & Automation Bridges"
-      note="Trigger reviews on PRs, connect webhooks, or run tasks from Slack/Discord bots."
-    >
-      <div className="stack">
-        <div className="ops-row">
-          <div className="grow">
-            <strong>Headless PR Review Action</strong>
-            <p className="muted small">Drop into <code>.github/workflows/taskmaster-review.yml</code> for cross-model PR review.</p>
-          </div>
-          <CopyButton text={ghSnippet} what="GitHub Action workflow" testId="copy-gh-action" />
-        </div>
-        <div className="ops-row">
-          <div className="grow">
-            <strong>Webhook &amp; Chat Notifications</strong>
-            <p className="muted small">Send completion, approval, and failure alerts to Slack, Discord, or custom HTTPS webhooks.</p>
-          </div>
-          <a className="button small ghost" href="/settings?tab=alerts">
-            Configure webhooks
-          </a>
-        </div>
-        <div className="ops-row">
-          <div className="grow">
-            <strong>Chrome &amp; Computer Sessions</strong>
-            <p className="muted small">Reuse authenticated browser profiles or enable isolated Virtual Desktop mode in Settings.</p>
-          </div>
-          <a className="button small ghost" href="/bots?bot=taskmaster-pa">
-            Open Taskmaster chat
-          </a>
-        </div>
+        <Problem error={error && "Couldn’t update remote sign-in. Check your details and try again."} />
       </div>
     </Card>
   );
@@ -1248,11 +1227,21 @@ function IntegrationsCard() {
 export function Connect() {
   const view = useLoad(api.connect, []);
   const devices = useLoad(api.devices, [], 5000);
-  // `/connect#agents` (from the palette or a link) opens at that card.
+  // The palette can jump between sections without remounting Devices.
+  const ready = !!view.data;
   useEffect(() => {
-    const id = window.location.hash.slice(1);
-    if (id) window.setTimeout(() => document.getElementById(id)?.scrollIntoView({ block: "start" }), 50);
-  }, [view.data]);
+    if (!ready) return;
+    const showSection = () => {
+      if (window.location.pathname !== "/connect") return;
+      const section = document.getElementById(window.location.hash.slice(1));
+      if (!section?.matches(".device-sections > section")) return;
+      section.focus({ preventScroll: true });
+      section.scrollIntoView({ block: "start" });
+    };
+    showSection();
+    window.addEventListener("popstate", showSection);
+    return () => window.removeEventListener("popstate", showSection);
+  }, [ready]);
   const reload = () => {
     void view.reload();
     void devices.reload();
@@ -1265,16 +1254,16 @@ export function Connect() {
           <p className="page-lede">Pair a phone, manage remote access and connect outside agents.</p>
         </div>
       </header>
-      <Problem error={view.error} onRetry={() => void view.reload()} />
+      <Problem error={view.error && "Couldn’t load network access."} onRetry={view.reload} />
+      {view.loading && !view.data && <p role="status">Checking network access…</p>}
       <Reach view={view.data} onChange={() => view.reload()} />
-      <div className="connect-grid">
-        <DirectLoginCard onChange={reload} />
+      <div className="device-sections">
         <PairCard view={view.data} devices={devices.data} onChange={reload} />
-        <SupabaseCard />
         <DevicesCard devices={devices.data} error={devices.error} onChange={reload} />
-        <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
+        <DirectLoginCard onChange={reload} />
         <MachinesCard />
-        <IntegrationsCard />
+        <SupabaseCard />
+        <AgentsCard view={view.data} devices={devices.data} onChange={reload} />
       </div>
     </div>
   );

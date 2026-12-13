@@ -90,3 +90,31 @@ test("connect page shows LAN connect and Tailscale connect buttons instead of CL
     await expect(reach).not.toContainText("Local network");
   }
 });
+
+test("Devices retries network access without losing pairing input and fits small phones", async ({ page, open }) => {
+  let fail = true;
+  await page.route("**/api/connect", route => fail
+    ? route.fulfill({ status: 503, json: { error: "private network detail" } })
+    : route.continue());
+  await open("/connect");
+  const problem = page.getByRole("alert").filter({ hasText: "Couldn’t load network access." });
+  await expect(problem).toBeVisible();
+  await expect(page.locator(".connect-page")).not.toContainText("private network detail");
+  const label = page.getByTestId("pair-label");
+  await label.fill("Reading room");
+  fail = false;
+  await problem.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByTestId("connect-reach")).toBeVisible();
+  await expect(label).toHaveValue("Reading room");
+  await expect(page.getByTestId("direct-auth-card")).toBeVisible();
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+    await expect(page.getByTestId("pair-make")).toBeInViewport();
+    const main = page.locator(".connect-page");
+    expect(await main.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (process.env.CONNECTOR_SHOTS && width !== 320) {
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({path: process.env.CONNECTOR_SHOTS + (width === 390 ? "/m-devices.png" : "/d-devices.png"), animations: "disabled"});
+    }
+  }
+});

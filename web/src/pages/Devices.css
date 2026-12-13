@@ -1,0 +1,47 @@
+.shell .page.connect-page { max-width: 960px; overflow-wrap: anywhere; }
+.connect-page .connect-reach, .connect-page .connect-route {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.connect-page .connect-reach-actions { border: 0; }
+.connect-page .connect-route { flex-wrap: wrap; min-width: 0; }
+.shell .device-sections .connect-card {
+  display: grid;
+  grid-template-columns: minmax(200px, 30%) minmax(0, 1fr);
+  gap: 28px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  padding: 24px 0;
+  margin: 0;
+}
+.device-sections .connect-card :is(.settings-head, .settings-body) {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  background: transparent;
+}
+.device-sections .settings-head p { line-height: 1.55; margin: 6px 0 0; }
+.device-sections .connect-title { color: var(--ink); font-size: 16px; letter-spacing: normal; text-transform: none; }
+.device-sections .connect-field { min-width: 0; flex: 1 1 136px; }
+.device-sections .connect-field input { min-width: 0; width: 100%; }
+.device-sections .connect-device-name { white-space: normal; flex-wrap: wrap; }
+.device-sections .connect-form > button { min-height: 36px; }
+.device-sections .connect-device { flex-wrap: wrap; }
+.device-sections .connect-device-main { flex-basis: 210px; }
+.device-sections .connect-device-actions { margin-left: auto; }
+@media (max-width: 1100px) {
+  .shell .device-sections .connect-card { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 20px 0; }
+}
+@media (max-width: 600px) {
+  .connect-page :is(button, input, .select-trigger) { min-height: 44px; }
+  .device-sections .connect-form > button { width: 100%; }
+  .device-sections .connect-form > *, .device-sections input { max-width: 100%; min-width: 0; }
+  .device-sections .connect-offer-side { min-width: 0; flex-basis: 100%; }
+}
+.device-sections .connect-clients { flex-wrap: wrap; height: auto; }
+.device-sections .ops-form-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
+.device-sections .connect-card :is(input, .select-trigger) { min-height: 36px; }

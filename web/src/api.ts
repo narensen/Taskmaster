@@ -1404,7 +1404,7 @@ export async function pairAt(link: string, label: string): Promise<{ url: string
       body: JSON.stringify({ code: parsed.code, label, kind: "machine" }),
     });
   } catch {
-    throw new Error(`Cannot reach ${parsed.base}. Is it on this network, and is LAN connect or Tailscale connect enabled there?`);
+    throw new Error(`Cannot reach ${parsed.base}. Is it on this network, and is local network or Tailscale access enabled there?`);
   }
   const body = (await response.json().catch(() => null)) as { token?: string; error?: string } | null;
   if (!response.ok || !body?.token) throw new Error(body?.error ?? "That link was refused: it may be used or expired. Ask for a new one.");

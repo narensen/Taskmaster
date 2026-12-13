@@ -6767,12 +6767,6 @@ button.glob-file:hover { color: var(--ink); border-color: var(--line-strong); ba
 
 /* ---- Connect: pair devices, machines and outside agents ---- */
 .connect-page { max-width: 1080px; }
-.connect-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
-  gap: var(--s4);
-  align-items: start;
-}
 .connect-card { scroll-margin-top: 16px; }
 .connect-title { display: flex; align-items: center; gap: 8px; }
 .connect-title svg { color: var(--muted); }
@@ -6867,9 +6861,6 @@ button.glob-file:hover { color: var(--ink); border-color: var(--line-strong); ba
   font-size: var(--fs-xs);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-@media (max-width: 900px) {
-  .connect-grid { grid-template-columns: 1fr; }
 }
 
 /* ---- The daemon stopped answering ---- */

@@ -196,7 +196,7 @@ export function SignIn() {
 
         {health && mode === "pair" && methods.includes("pairing") && (
           <form onSubmit={pair} className="stack">
-            <Field label="Pairing code" hint="Find the code in the startup terminal or daemon log. If you’re signed in elsewhere, open Connect there to create a pairing link.">
+            <Field label="Pairing code" hint="Find the code in the startup terminal or daemon log. If you’re signed in elsewhere, open Devices there to create a pairing link.">
               <input
                 className="code-input"
                 value={code}

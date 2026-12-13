@@ -462,6 +462,7 @@ export function AssistantWorkspace({
   };
 
   useEffect(() => {
+    userPicked.current = false;
     setOpenPage(null);
     setNotedLines([]);
     loadBotWork(currentBotId);
@@ -1302,8 +1303,13 @@ export function AssistantWorkspace({
         loadSessions();
         return;
       }
-      const harness = selectedProvider || activeProvider?.id || undefined;
-      const model = selectedModel || undefined;
+      const useBotDefaults = !userPicked.current && Boolean(activeBot?.harness?.trim());
+      const harness = useBotDefaults
+        ? activeBot?.harness?.trim() || undefined
+        : selectedProvider || activeProvider?.id || undefined;
+      const model = useBotDefaults
+        ? activeBot?.model?.trim() || undefined
+        : selectedModel || undefined;
       const existingThread = threads.find((t) => t.botId === currentBotId);
       const parentId =
         parentOverride !== undefined

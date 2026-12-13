@@ -1196,6 +1196,38 @@ impl ComputerTeamManager {
         }
     }
 
+    /// Snapshot terminal session fields before releasing `self.sessions` so
+    /// `add_milestone` never re-locks the mutex on the same thread.
+    fn record_completion_milestone(&self, session_id: &str) {
+        let completion = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions.get(session_id).map(|s| {
+                (
+                    s.status.clone(),
+                    s.error.clone(),
+                    s.limit.as_ref().and_then(|l| l.reset.clone()),
+                )
+            })
+        };
+        if let Some((status, err, reset)) = completion {
+            match status.as_str() {
+                "done" => self.add_milestone(session_id, "Finished", "done"),
+                "paused" => {
+                    let msg = match reset.filter(|r| !r.trim().is_empty()) {
+                        Some(r) => format!("Paused: provider quota, retrying at {r}"),
+                        None => "Paused: provider quota".into(),
+                    };
+                    self.add_milestone(session_id, &msg, "blocked");
+                }
+                "failed" => {
+                    let short: String = err.unwrap_or_else(|| "Failed".into()).chars().take(80).collect();
+                    self.add_milestone(session_id, &format!("Failed: {short}"), "failed");
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Record a checkpoint and push it to live viewers.
     pub fn add_milestone(&self, session_id: &str, text: &str, kind: &str) {
         let mut added = None;
@@ -2722,25 +2754,7 @@ impl ComputerTeamManager {
         if let Some((ptask, pver, psteps)) = learned {
             crate::computer_logs::learn_playbook_from_session(&ptask, pver, &psteps);
         }
-        if let Some((status, err, reset)) = self.sessions.lock().unwrap().get(session_id).map(|s| {
-            (s.status.clone(), s.error.clone(), s.limit.as_ref().and_then(|l| l.reset.clone()))
-        }) {
-            match status.as_str() {
-                "done" => self.add_milestone(session_id, "Finished", "done"),
-                "paused" => {
-                    let msg = match reset.filter(|r| !r.trim().is_empty()) {
-                        Some(r) => format!("Paused: provider quota, retrying at {r}"),
-                        None => "Paused: provider quota".into(),
-                    };
-                    self.add_milestone(session_id, &msg, "blocked");
-                }
-                "failed" => {
-                    let short: String = err.unwrap_or_else(|| "Failed".into()).chars().take(80).collect();
-                    self.add_milestone(session_id, &format!("Failed: {short}"), "failed");
-                }
-                _ => {}
-            }
-        }
+        self.record_completion_milestone(session_id);
         self.steer_inbox.lock().unwrap().remove(session_id);
         // Broadcast final completion status, update tracked BotTask, and push notification for background jobs.
         if let Some(snap) = self.get(session_id) {
@@ -6344,5 +6358,60 @@ for line in sys.stdin:
             job: crate::bot_jobs::JobState::default(),
         };
         assert_eq!(compute_status_line(&s), "Paused: provider quota, retrying at in 2m");
+    }
+
+    #[tokio::test]
+    async fn completion_milestone_releases_session_lock_across_done_paused_and_failed() {
+        let mgr = Arc::new(ComputerTeamManager::new_ephemeral());
+        let cases = [
+            ("s-done", "done", None, None, "Finished", "done"),
+            (
+                "s-paused",
+                "paused",
+                None,
+                Some("in 5m".to_string()),
+                "Paused: provider quota, retrying at in 5m",
+                "blocked",
+            ),
+            (
+                "s-failed",
+                "failed",
+                Some("HTTP 503 Service Unavailable".to_string()),
+                None,
+                "Failed: HTTP 503 Service Unavailable",
+                "failed",
+            ),
+        ];
+
+        for (id, status, err, reset, expected_text, expected_kind) in cases {
+            let worker = running_job(&mgr, id);
+            mgr.update_session(id, |s| {
+                s.status = status.into();
+                s.error = err.clone();
+                s.limit = reset.clone().map(|r| ComputerLimit {
+                    kind: "rate_limit".into(),
+                    provider: "local".into(),
+                    sentence: "Rate limited".into(),
+                    reset: Some(r),
+                    retry_at_unix: None,
+                    disposition: Some("retryable".into()),
+                });
+            });
+            let mgr_c = Arc::clone(&mgr);
+            let id_s = id.to_string();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::task::spawn_blocking(move || mgr_c.record_completion_milestone(&id_s)),
+            )
+            .await
+            .expect("record_completion_milestone deadlocked on self.sessions")
+            .unwrap();
+
+            let snap = mgr.get(id).expect("session readable after completion milestone");
+            let latest = snap.job.latest_milestone().expect("milestone recorded");
+            assert_eq!(latest.text, expected_text);
+            assert_eq!(latest.kind, expected_kind);
+            worker.abort();
+        }
     }
 }

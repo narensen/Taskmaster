@@ -226,7 +226,14 @@ export interface NativeProviderInfo {
   preset: boolean;
 }
 
+export interface ConnectorStatus {
+  name: string;
+  health: string;
+}
+
 export interface BotSummary {
+  custom_mcps?: string[];
+  connectors?: ConnectorStatus[];
   id: string;
   name: string;
   tagline?: string;

@@ -4,7 +4,9 @@
 //! (e.g. Sentry/Linear/DB tokens) are stored in [`crate::secrets::OsKeychain`] rather than
 //! written into the JSON file or returned to the browser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -219,6 +221,7 @@ pub fn upsert_with_client_secret(
         list.push(server.clone());
     }
     save_all(project, &list)?;
+    invalidate_health(project, &name);
     Ok(server)
 }
 
@@ -234,6 +237,7 @@ pub fn remove(project: &Path, vault: &dyn SecretVault, name: &str) -> anyhow::Re
     }
     servers.retain(|s| s.name != name);
     save_all(project, &servers)?;
+    invalidate_health(project, name);
     Ok(servers.len() != before)
 }
 
@@ -249,18 +253,72 @@ pub fn pin_schema_hash(project: &Path, name: &str, hash: Option<String>) -> anyh
     Ok(Some(updated))
 }
 
-/// Plain-text connector health status per Section 4.13 (`connected`, `needs sign-in`, `tools changed`, `disabled`).
-pub fn connector_health_label(server: &UserMcpServer, schema_changed: bool) -> &'static str {
+// UI polls and relay snapshots × configured servers. A status lookup never opens a
+// connection. The generation handle keeps late checks from reviving a removed server.
+#[derive(Default)]
+struct Observation {
+    checked: Option<Instant>,
+    schema: Option<String>,
+    auth_failed: bool,
+    signed_in: bool,
+}
+
+type HealthMap = HashMap<(PathBuf, String), Arc<Mutex<Observation>>>;
+
+fn observations() -> &'static Mutex<HealthMap> {
+    static CACHE: OnceLock<Mutex<HealthMap>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+pub fn invalidate_health(project: &Path, name: &str) {
+    observations().lock().unwrap().remove(&(project.to_owned(), name.to_owned()));
+}
+
+pub fn connector_health_label(project: &Path, server: &UserMcpServer) -> &'static str {
     if !server.enabled {
         return "disabled";
-    }
-    if schema_changed {
-        return "tools changed";
     }
     if server.oauth.is_some() && !server.oauth_connected {
         return "needs sign-in";
     }
-    "connected"
+    let entry = observations().lock().unwrap().get(&(project.to_owned(), server.name.clone())).cloned();
+    let Some(entry) = entry else { return "not checked" };
+    let state = entry.lock().unwrap();
+    if state.signed_in != server.oauth_connected
+        || state.checked.is_none_or(|t| t.elapsed() > Duration::from_secs(900))
+    {
+        return "not checked";
+    }
+    if state.auth_failed {
+        return "needs sign-in";
+    }
+    match &state.schema {
+        None => "unreachable",
+        Some(hash) if server.pinned_schema_hash.as_ref().is_some_and(|pin| pin != hash) => "tools changed",
+        Some(_) => "connected",
+    }
+}
+
+pub fn check_connector(project: &Path, server: &UserMcpServer) -> anyhow::Result<crate::mcp_http::ProbeOutcome> {
+    anyhow::ensure!(server.enabled, "Connector is disabled.");
+    let entry = Arc::new(Mutex::new(Observation::default()));
+    observations().lock().unwrap().insert((project.to_owned(), server.name.clone()), entry.clone());
+    let vault = crate::mesh::default_vault();
+    let result = crate::mcp_http::probe_server(server, &vault);
+    *entry.lock().unwrap() = Observation {
+        signed_in: server.oauth_connected,
+        checked: Some(Instant::now()),
+        schema: result.as_ref().ok().map(|outcome| outcome.schema_hash.clone()),
+        auth_failed: result.as_ref().is_err_and(|err| err.is::<crate::mcp_http::SignInRequired>()),
+    };
+    result
+}
+
+pub fn connector_summaries(project: &Path) -> Vec<serde_json::Value> {
+    list(project).iter().map(|server| serde_json::json!({
+        "name": server.name,
+        "health": connector_health_label(project, server),
+    })).collect()
 }
 
 /// Persist an auto-registered OAuth `client_id` (from RFC 7591 DCR or CIMD) alongside any client secret.
@@ -779,6 +837,30 @@ pub fn import_agent_mcp_from(
 mod tests {
     use super::*;
     use crate::secrets::OsKeychain;
+
+    #[test]
+    fn connector_health_is_project_scoped_and_expires() {
+        let path = Path::new("health-project");
+        let mut server: UserMcpServer = serde_json::from_value(serde_json::json!({"name":"news"})).unwrap();
+        let status = |s: &UserMcpServer| connector_health_label(path, s);
+        assert_eq!(status(&server), "not checked");
+        let entry = Arc::new(Mutex::new(Observation { checked: Some(Instant::now()), ..Default::default() }));
+        observations().lock().unwrap().insert((path.to_owned(), server.name.clone()), entry.clone());
+        assert_eq!(status(&server), "unreachable");
+        entry.lock().unwrap().auth_failed = true;
+        assert_eq!(status(&server), "needs sign-in");
+        entry.lock().unwrap().auth_failed = false;
+        entry.lock().unwrap().schema = Some("v1".into());
+        assert_eq!(status(&server), "connected");
+        assert_eq!(connector_health_label(Path::new("other-project"), &server), "not checked");
+        server.pinned_schema_hash = Some("v2".into());
+        assert_eq!(status(&server), "tools changed");
+        entry.lock().unwrap().checked = None;
+        assert_eq!(status(&server), "not checked");
+        server.enabled = false;
+        assert_eq!(status(&server), "disabled");
+        invalidate_health(path, &server.name);
+    }
 
     #[test]
     fn filters_mcp_servers_by_role_and_keeps_secret_env_out_of_json() {

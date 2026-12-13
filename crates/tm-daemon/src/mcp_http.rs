@@ -30,6 +30,15 @@ use crate::secrets::SecretVault;
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const DIRECT_TOOL_LIMIT: usize = 14;
 
+#[derive(Debug)]
+pub struct SignInRequired;
+impl std::fmt::Display for SignInRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sign in to this connector again.")
+    }
+}
+impl std::error::Error for SignInRequired {}
+
 #[derive(Debug, Clone)]
 struct PendingOAuth {
     server_name: String,
@@ -764,9 +773,10 @@ fn connect_sse_session(
         .build();
     let req = agent.get(sse_url).set("Accept", "text/event-stream");
     let req = apply_server_headers(req, server, vault)?;
-    let resp = req
-        .call()
-        .with_context(|| format!("connecting to legacy SSE MCP server {}", server.name))?;
+    let resp = match req.call() {
+        Err(ureq::Error::Status(401, _)) => return Err(SignInRequired.into()),
+        other => other.with_context(|| format!("connecting to legacy SSE MCP server {}", server.name))?,
+    };
     let mut reader = BufReader::new(resp.into_reader());
     let pending: Arc<Mutex<HashMap<String, mpsc::SyncSender<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -902,6 +912,9 @@ pub fn proxy_sse_jsonrpc_raw(
             if let Some((ref key, _)) = wait_rx {
                 session.pending.lock().unwrap().remove(key);
             }
+            if code == 401 {
+                return Err(SignInRequired.into());
+            }
             let val = parse_sse_or_json_body(&ct, &text);
             if val.get("error").is_some() {
                 return Ok(val);
@@ -986,6 +999,7 @@ pub fn proxy_jsonrpc_raw(
         let req = build_authed_post(&agent, session_hdr)?;
         let resp = match req.send_json(body.clone()) {
             Ok(r) => r,
+            Err(ureq::Error::Status(401, _)) => return Err(SignInRequired.into()),
             Err(ureq::Error::Status(code, r)) => {
                 let text = r.into_string().unwrap_or_default();
                 let val = serde_json::from_str(&text).unwrap_or(json!({ "error": { "code": code, "message": text } }));
@@ -1160,7 +1174,7 @@ pub fn call_stdio_jsonrpc(
     params: Value,
 ) -> anyhow::Result<Value> {
     let (command, args, env) = resolve_stdio_env(server, vault)?;
-    let fp = format!("{command}|{:?}|{}", args, env.len());
+    let fp = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&command, &args, &env))?));
     let mut pool = stdio_pool().lock().unwrap();
     let needs_spawn = match pool.get_mut(&server.name) {
         Some(proc_ref) => proc_ref.fingerprint != fp || proc_ref.child.try_wait().ok().flatten().is_some(),
@@ -1236,13 +1250,8 @@ pub fn probe_http_server(
         );
     }
     let result = dispatch_jsonrpc(server, vault, "tools/list", json!({}))?;
-    let tools = result["tools"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| serde_json::from_value::<RemoteMcpTool>(v).ok())
-        .collect();
+    let tools: Vec<RemoteMcpTool> = serde_json::from_value(result["tools"].clone())
+        .context("Connector returned an invalid tool list.")?;
     Ok(tools)
 }
 

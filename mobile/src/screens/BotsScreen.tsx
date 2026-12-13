@@ -43,6 +43,7 @@ interface BotsScreenProps {
 
 export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [bots, setBots] = useState<BotSummary[]>([{ id: "taskmaster-pa", name: "Taskmaster" }]);
+  const [showConnectors, setShowConnectors] = useState(false);
   const [activeBotId, setActiveBotId] = useState<string>("taskmaster-pa");
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [messages, setMessages] = useState<BotMessageRow[]>([]);
@@ -112,7 +113,9 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
     [client, activeBot.voice, activeBot.id]
   );
 
+  const loadVersion = useRef(0);
   const loadData = useCallback(async () => {
+    const version = ++loadVersion.current;
     try {
       const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows] = await Promise.all([
         client.listBots(),
@@ -123,7 +126,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         client.listBotPages(activeBot.id).catch(() => []),
         client.listBotTasks(activeBot.id).catch(() => []),
       ]);
-      if (botsList.length > 0) setBots(botsList);
+      if (version !== loadVersion.current) return;
+      setBots(botsList);
       setSessions(sessList);
       setMessages(msgRows);
       setCards(
@@ -138,20 +142,26 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       }
       setCloudFallback(caps.cloudFallback);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (version === loadVersion.current) setError("Couldn’t refresh this conversation. Pull down to try again.");
     }
   }, [client, activeBot.id]);
 
   useEffect(() => {
     setOpenPage(null);
+    setShowConnectors(false);
     setError(null);
     setSteeringOpen(false);
     setSteerInput("");
     pendingCancelRef.current = false;
     lastReadbackAtRef.current = null;
     lastDraftEditedRef.current = false;
-    void loadData();
-    const timer = setInterval(() => void loadData(), 6000);
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function poll() {
+      await loadData();
+      if (!stopped) timer = setTimeout(poll, 6000);
+    }
+    void poll();
     const sub = client.subscribeBotMessages(activeBot.id, {
       onMessage: (row) => {
         setMessages((prev) =>
@@ -161,7 +171,9 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       onComputerState: (nextSessions) => setSessions(nextSessions),
     });
     return () => {
-      clearInterval(timer);
+      stopped = true;
+      ++loadVersion.current;
+      clearTimeout(timer);
       sub.close();
     };
   }, [client, activeBot.id, loadData]);
@@ -397,6 +409,19 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
               <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>+ New</Text>
             </Pressable>
           </ScrollView>
+          {!!activeBot.connectors?.length && (
+            <View style={{ paddingHorizontal: 16 }}>
+              <Pressable accessibilityRole="button" accessibilityState={{ expanded: showConnectors }}
+                onPress={() => setShowConnectors(open => !open)} style={{ minHeight: 44, justifyContent: "center" }}>
+                <Text style={{ color: theme.ink }}>{showConnectors ? "Hide connectors" : "Connectors"} · {activeBot.connectors.length}</Text>
+              </Pressable>
+              {showConnectors && <ScrollView style={{ maxHeight: 152 }}>
+                {activeBot.connectors.map(item => (
+                  <Text key={item.name} style={{ color: theme.muted, paddingVertical: 6 }}>{item.name} · {item.health}</Text>
+                ))}
+              </ScrollView>}
+            </View>
+          )}
           {newBotOpen ? (
             <View style={[styles.steerRow, { paddingHorizontal: 12, marginBottom: 6 }]}>
               <TextInput

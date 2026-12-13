@@ -635,3 +635,20 @@ test("Inbox uses one feed for all bots and keeps closed cards out of relay decis
   assert.equal(feed.open_count, 85);
   assert.deepEqual(feed.watch_runs, watch_runs);
 });
+
+test("bot connectors expose only granted statuses on direct and relay connections", async () => {
+  const data = {
+    bots: [{ id: "writer", custom_mcps: ["Mail"] }, { id: "none" }, { id: "all", custom_mcps: ["*"] }],
+    connectors: [{ name: "mail", health: "needs sign-in", url: "unused" }, { name: "news", health: "connected" }],
+  };
+  for (const relay of [false, true]) {
+    const client = new TaskmasterClient(relay ? { ...connection, tier: "relay" } : connection, async url => {
+      assert.match(String(url), relay ? /namespace=eq.bots/ : /api\/bots\?connectors=1/);
+      return Response.json(relay ? [{ state_json: data }] : data);
+    });
+    const [writer, none, all] = await client.listBots();
+    assert.deepEqual(writer.connectors, [{ name: "mail", health: "needs sign-in" }]);
+    assert.deepEqual(none.connectors, []);
+    assert.equal(all.connectors.length, 2);
+  }
+});

@@ -1559,16 +1559,7 @@ async fn collect_snapshot(
                 "pages": redact_json_value(json!(crate::bot_cards::BotPagesStore::global().list_recent(40))),
                 "tasks": redact_json_value(json!(crate::bot_cards::BotTasksStore::global().list_recent(40))),
                 "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).into_iter().take(40).collect::<Vec<_>>(),
-                "connectors": crate::mcp_user::list(&project_path)
-                    .iter()
-                    .map(|s| json!({
-                        "name": s.name,
-                        "transport": s.transport,
-                        "enabled": s.enabled,
-                        "oauth_connected": s.oauth_connected,
-                        "health": crate::mcp_user::connector_health_label(s, false),
-                    }))
-                    .collect::<Vec<_>>(),
+                "connectors": crate::mcp_user::connector_summaries(&project_path),
             },
             "updated_at": now_ts,
         }),

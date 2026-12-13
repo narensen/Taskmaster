@@ -396,7 +396,8 @@ fn default_mcp_transport() -> String {
 }
 
 pub(super) async fn list_mcp(State(app): State<Arc<App>>) -> Reply {
-    let servers = crate::mcp_user::list(&app.project());
+    let project = app.project();
+    let servers = crate::mcp_user::list(&project);
     let enriched: Vec<Value> = servers
         .iter()
         .map(|s| {
@@ -404,7 +405,7 @@ pub(super) async fn list_mcp(State(app): State<Arc<App>>) -> Reply {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "health".into(),
-                    json!(crate::mcp_user::connector_health_label(s, false)),
+                    json!(crate::mcp_user::connector_health_label(&project, s)),
                 );
             }
             val
@@ -505,15 +506,15 @@ pub(super) async fn remove_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPa
 
 /// `POST /api/mcp/{name}/probe` — probe a Streamable HTTP or stdio MCP server, returning tools + schema fingerprint.
 pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
-    let srv = find_mcp_server(&app, &name)?;
-    let srv_clone = srv.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
-        let vault = crate::mesh::default_vault();
-        crate::mcp_http::probe_server(&srv_clone, &vault)
-    })
-    .await
-    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| fail(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let project = app.project();
+    let srv = crate::mcp_user::list(&project).into_iter().find(|s| s.name == name)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Connector not found."))?;
+    let check = srv.clone();
+    let path = project.clone();
+    let result = tokio::task::spawn_blocking(move || crate::mcp_user::check_connector(&path, &check))
+        .await.map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "Connector check interrupted."))?;
+    app.supabase.wake_sync();
+    let outcome = result.map_err(|_| fail(StatusCode::BAD_GATEWAY, "Could not check this connector."))?;
 
     if outcome.rug_pull_changed {
         crate::bot_cards::ToolClassStore::global()
@@ -532,7 +533,7 @@ pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPat
             )
         })
         .collect();
-    let health = crate::mcp_user::connector_health_label(&srv, outcome.rug_pull_changed);
+    let health = crate::mcp_user::connector_health_label(&project, &srv);
     ok(json!({
         "server": name,
         "health": health,
@@ -614,10 +615,11 @@ pub(super) async fn mcp_oauth_callback(
 }
 
 /// `POST /api/mcp/{name}/oauth/disconnect` — clear vaulted OAuth tokens for an MCP server.
-pub(super) async fn mcp_oauth_disconnect(UrlPath(name): UrlPath<String>) -> Reply {
+pub(super) async fn mcp_oauth_disconnect(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
     let vault = crate::mesh::default_vault();
     crate::mcp_http::disconnect_oauth(&name, &vault)
         .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+    crate::mcp_user::invalidate_health(&app.project(), &name);
     ok(json!({ "ok": true, "server": name }))
 }
 
@@ -2368,7 +2370,10 @@ pub(crate) async fn delete_user_memory(
 }
 
 /// `GET /api/bots` — list all bots (Taskmaster Chad PA first, plus specialist & custom bots) and cute avatar presets.
-pub(crate) async fn list_bots() -> Reply {
+pub(crate) async fn list_bots(
+    State(app): State<Arc<App>>,
+    Query(options): Query<HashMap<String, String>>,
+) -> Reply {
     let store = crate::bots::BotStore::global();
     let bots = store.list();
     let avatars = crate::bots::avatar_presets();
@@ -2386,6 +2391,8 @@ pub(crate) async fn list_bots() -> Reply {
     ];
     ok(json!({
         "bots": bots,
+        "connectors": (options.get("connectors").is_some_and(|v| v == "1"))
+            .then(|| crate::mcp_user::connector_summaries(&app.project())),
         "avatars": avatars,
         "color_presets": color_presets,
         "capabilities": capabilities,

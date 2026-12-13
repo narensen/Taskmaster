@@ -8,6 +8,7 @@ import type {
   BotMessageRow,
   BotPage,
   BotSummary,
+  ConnectorStatus,
   BotTask,
   ComputerSessionSummary,
   IssueSummary,
@@ -564,10 +565,10 @@ export class TaskmasterClient {
   }
 
   async listBots(): Promise<BotSummary[]> {
-    return this.withAutoFallback(
+    type Directory = { bots?: BotSummary[]; connectors?: ConnectorStatus[] };
+    const directory = await this.withAutoFallback<Directory>(
       async () => {
-        const res = await this.directJson<{ bots: BotSummary[] }>("/api/bots");
-        return res.bots ?? [];
+        return this.directJson<Directory>("/api/bots?connectors=1");
       },
       async () => {
         const base = normalizeBaseUrl(this.machine.supabaseUrl!);
@@ -578,10 +579,18 @@ export class TaskmasterClient {
           { headers: this.supabaseRestHeaders() }
         );
         if (!res.ok) throw new Error(`Could not load bots (${res.status}).`);
-        const rows = (await res.json()) as Array<{ state_json?: { bots?: BotSummary[] } }>;
-        return rows[0]?.state_json?.bots ?? [{ id: "taskmaster-pa", name: "Taskmaster" }];
+        const rows = (await res.json()) as Array<{ state_json?: Directory }>;
+        return rows[0]?.state_json ?? {};
       }
     );
+    // Each six-second refresh indexes the snapshot once. Only granted names reach the view.
+    const statuses = new Map((directory.connectors ?? []).map(({ name, health }) => [name.toLowerCase(), { name, health }]));
+    const all = Array.from(statuses.values());
+    return (directory.bots ?? []).map(bot => {
+      const grants = bot.custom_mcps ?? [];
+      return { ...bot, connectors: grants.includes("*") ? all : grants.map(name =>
+        statuses.get(name.toLowerCase()) ?? { name, health: "not available" }) };
+    });
   }
 
   async converseBot(prompt: string): Promise<{

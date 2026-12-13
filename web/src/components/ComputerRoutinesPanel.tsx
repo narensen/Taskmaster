@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Check, Clock, Copy, Edit3, Eye, Play, Plus, RefreshCw, Repeat, Trash2, Webhook, X } from "lucide-react";
 import { api, type ComputerRoutine } from "../api";
 import { toast } from "../overlay";
 import { navigate } from "../router";
-import { Switch } from "../ui";
+import { FeedWatchFields, WatchHistory, watchDraft, watchPayload } from "./FeedWatchFields";
+import "./Routines.css";
+import { Problem, Switch } from "../ui";
 
 const ONCE_PRESETS = [
   { label: "In 1m", when: "1m" },
@@ -44,6 +46,7 @@ function formatCountdownOrTime(iso?: string | null): string {
 }
 
 export function ComputerRoutinesPanel({
+  botId = "taskmaster-pa",
   refreshKey = 0,
   harness,
   model,
@@ -52,6 +55,7 @@ export function ComputerRoutinesPanel({
   onOpenSession,
   onCountChange,
 }: {
+  botId?: string;
   refreshKey?: number;
   harness?: string;
   model?: string;
@@ -67,8 +71,13 @@ export function ComputerRoutinesPanel({
   const [search, setSearch] = useState("");
 
   // Composer / editor state
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [kind, setKind] = useState<"once" | "cron" | "webhook" | "watch">("once");
+  const [editing, setEditing] = useState<ComputerRoutine>();
+  const editingId = editing?.id;
+  const [watch, setWatch] = useState(() => watchDraft(botId));
+  const [saveError, setSaveError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const titleInput = useRef<HTMLInputElement>(null);
+  const [kind, setKind] = useState<"once" | "cron" | "webhook" | "watch" | "feed">("once");
   const [name, setName] = useState("");
   const [when, setWhen] = useState("15m");
   const [schedule, setSchedule] = useState("morning");
@@ -89,10 +98,11 @@ export function ComputerRoutinesPanel({
     try {
       const res = await api.computerRoutines();
       setRoutines(res.routines);
+      setLoadError("");
       setNowLocal(res.now_local ?? null);
       onCountChange?.(res.routines.filter((r) => r.enabled).length);
-    } catch (err) {
-      toast("Could not load routines", err instanceof Error ? err.message : String(err));
+    } catch {
+      setLoadError("Couldn’t refresh routines.");
     } finally {
       setLoading(false);
     }
@@ -110,20 +120,26 @@ export function ComputerRoutinesPanel({
   }, [load]);
 
   const resetForm = () => {
-    setEditingId(null);
+    setEditing(undefined);
+    setSaveError("");
+    setWatch(watchDraft(botId));
+    setMode("virtual");
     setName("");
     setPrompt("");
     setMacroName("");
     setWhen("15m");
-    setSchedule("morning");
+    setSchedule(kind === "feed" ? "every_15m" : "morning");
     setWatchPath("");
     setNotify(true);
     setLinkThread(false);
   };
 
   const startEdit = (r: ComputerRoutine) => {
-    setEditingId(r.id);
-    if (r.kind === "once" || r.kind === "webhook" || r.kind === "watch") {
+    setEditing(r);
+    setSaveError("");
+    setWatch(watchDraft(r.bot_id ?? "taskmaster-pa", r.watch));
+    titleInput.current?.focus();
+    if (r.kind === "once" || r.kind === "webhook" || r.kind === "watch" || r.kind === "feed") {
       setKind(r.kind);
     } else {
       setKind("cron");
@@ -145,6 +161,17 @@ export function ComputerRoutinesPanel({
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (!prompt.trim() && !macroName.trim()) return;
+    setSaveError("");
+    if (kind === "feed") {
+      const urls = watchPayload(watch).sources.map(s => s.url ?? "");
+      if (!urls.length || urls.length > 12 || urls.some(url => {
+        try {
+          const parsed = new URL(url);
+          return !["https:", "http:"].includes(parsed.protocol) || !!parsed.username || !!parsed.password;
+        } catch { return true; }
+      })) return setSaveError("Enter one to twelve public HTTP or HTTPS feed addresses, one per line.");
+      if (new Set(urls).size !== urls.length) return setSaveError("Remove duplicate feed addresses.");
+    }
     setSaving(true);
     try {
       const created = await api.upsertComputerRoutine({
@@ -153,19 +180,22 @@ export function ComputerRoutinesPanel({
         kind,
         when: kind === "once" ? when.trim() || "15m" : undefined,
         schedule:
-          kind === "cron"
+          kind === "cron" || kind === "feed"
             ? schedule.trim() || "morning"
             : kind === "webhook"
               ? "webhook"
               : undefined,
+        watch: kind === "feed" ? watchPayload(watch) : undefined,
+        bot_id: kind === "feed" ? watch.botId : editing ? editing.bot_id ?? undefined : botId,
+        enabled: editing ? routines.find(r => r.id === editing.id)?.enabled ?? editing.enabled : undefined,
         watch_path: kind === "watch" ? watchPath.trim() : undefined,
         prompt: prompt.trim(),
         macro_name: macroName.trim() || undefined,
-        mode,
-        harness: harness || undefined,
-        model: model || undefined,
+        mode: editing?.mode === "keep" && mode === "virtual" ? "keep" : mode,
+        harness: editing ? editing.harness ?? undefined : harness || undefined,
+        model: editing ? editing.model ?? undefined : model || undefined,
         notify,
-        parent_session_id: !editingId && linkThread && activeSessionId ? activeSessionId : undefined,
+        parent_session_id: editing ? editing.parent_session_id ?? undefined : linkThread && activeSessionId ? activeSessionId : undefined,
       });
       toast(
         editingId
@@ -185,8 +215,8 @@ export function ComputerRoutinesPanel({
       );
       resetForm();
       await load();
-    } catch (err) {
-      toast("Invalid schedule", err instanceof Error ? err.message : String(err));
+    } catch {
+      setSaveError("Couldn’t save. Check the schedule and required fields, then try again.");
     } finally {
       setSaving(false);
     }
@@ -262,6 +292,7 @@ export function ComputerRoutinesPanel({
 
   return (
     <div className="comp-routines-panel" data-testid="computer-routines-panel">
+      <Problem error={loadError} onRetry={() => void load()} />
       <div className="comp-logs-bar">
         <span className="small muted mono">{nowLocal ?? "Local clock"}</span>
         <div className="row gap small">
@@ -300,6 +331,7 @@ export function ComputerRoutinesPanel({
               role="tab"
               aria-selected={kind === "once"}
               className={`comp-drawer-tab ${kind === "once" ? "is-on" : ""}`}
+              disabled={editing?.kind === "feed"}
               onClick={() => setKind("once")}
             >
               <Clock size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
@@ -310,6 +342,7 @@ export function ComputerRoutinesPanel({
               role="tab"
               aria-selected={kind === "cron"}
               className={`comp-drawer-tab ${kind === "cron" ? "is-on" : ""}`}
+              disabled={editing?.kind === "feed"}
               onClick={() => setKind("cron")}
             >
               <Repeat size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
@@ -320,6 +353,7 @@ export function ComputerRoutinesPanel({
               role="tab"
               aria-selected={kind === "webhook"}
               className={`comp-drawer-tab ${kind === "webhook" ? "is-on" : ""}`}
+              disabled={editing?.kind === "feed"}
               onClick={() => setKind("webhook")}
               data-testid="routine-tab-webhook"
             >
@@ -331,11 +365,21 @@ export function ComputerRoutinesPanel({
               role="tab"
               aria-selected={kind === "watch"}
               className={`comp-drawer-tab ${kind === "watch" ? "is-on" : ""}`}
+              disabled={editing?.kind === "feed"}
               onClick={() => setKind("watch")}
               data-testid="routine-tab-watch"
             >
               <Eye size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-              Watch
+              File change
+            </button>
+            <button type="button" role="tab" aria-selected={kind === "feed"}
+              className={`comp-drawer-tab ${kind === "feed" ? "is-on" : ""}`}
+              onClick={() => {
+                if (!editing && kind !== "feed" && schedule === "morning") setSchedule("every_15m");
+                setKind("feed");
+                setSaveError("");
+              }}>
+              Feed watch
             </button>
           </div>
           <div className="row gap small">
@@ -350,7 +394,7 @@ export function ComputerRoutinesPanel({
               onChange={(e) => setMode(e.target.value as "virtual" | "host")}
               aria-label="Execution desktop mode"
             >
-              <option value="virtual">Virtual (:99)</option>
+              <option value="virtual">Virtual desktop</option>
               <option value="host">My Screen</option>
             </select>
           </div>
@@ -369,7 +413,7 @@ export function ComputerRoutinesPanel({
               </button>
             ))}
           </div>
-        ) : kind === "cron" ? (
+        ) : kind === "feed" ? null : kind === "cron" ? (
           <div className="comp-logs-filters">
             {CRON_PRESETS.map((p) => (
               <button
@@ -394,6 +438,7 @@ export function ComputerRoutinesPanel({
           <label className="comp-routine-field">
             <span className="comp-routine-field-label">Title</span>
             <input
+              ref={titleInput}
               placeholder="Title (optional)"
               value={name}
               onChange={(e) => setName(e.target.value)}
@@ -430,6 +475,13 @@ export function ComputerRoutinesPanel({
                 aria-label="Webhook URL token"
               />
             </label>
+          ) : kind === "feed" ? (
+            <label className="comp-routine-field">Check feeds
+              <select value={schedule} onChange={e => setSchedule(e.target.value)}>
+                {!CRON_PRESETS.some(p => p.expr === schedule) && <option value={schedule}>{schedule}</option>}
+                {CRON_PRESETS.map(p => <option key={p.expr} value={p.expr}>{p.label}</option>)}
+              </select>
+            </label>
           ) : (
             <label className="comp-routine-field">
               <span className="comp-routine-field-label">Schedule (cron)</span>
@@ -443,11 +495,13 @@ export function ComputerRoutinesPanel({
           )}
         </div>
 
+        {kind === "feed" && <FeedWatchFields draft={watch} setDraft={setWatch} />}
         <textarea
+          aria-label="Instructions"
           rows={fullPage ? 3 : 2}
           className="comp-routine-prompt"
           placeholder={
-            kind === "once"
+            kind === "feed" ? "What should the bot look for and how should it respond?" : kind === "once"
               ? "What should Computer wake up and do later?"
               : "What should this routine do on every trigger?"
           }
@@ -455,7 +509,7 @@ export function ComputerRoutinesPanel({
           onChange={(e) => setPrompt(e.target.value)}
         />
 
-        {fullPage && (
+        {fullPage && kind !== "feed" && (
           <div className="comp-routine-inputs">
             <input
               className="mono"
@@ -475,7 +529,8 @@ export function ComputerRoutinesPanel({
         )}
 
         <div className="row between gap small">
-          {!editingId && activeSessionId ? (
+          <Problem error={saveError} />
+          {!editingId && activeSessionId && kind !== "feed" ? (
             <label className="comp-live-check small muted" title="Attach next run to open chat thread">
               <input
                 type="checkbox"
@@ -486,13 +541,13 @@ export function ComputerRoutinesPanel({
             </label>
           ) : (
             <span className="small muted">
-              {editingId ? `Editing ${editingId}` : "Runs automatically via daemon"}
+              {editing ? `Editing ${editing.name}` : kind === "feed" ? "Keep Taskmaster running to scan feeds." : "Runs on this computer"}
             </span>
           )}
           <button
             type="submit"
             className="primary small"
-            disabled={saving || (!prompt.trim() && !macroName.trim())}
+            disabled={saving || (!prompt.trim() && (kind === "feed" || !macroName.trim())) || (kind === "feed" && watch.saved?.sources.some(s => s.kind === "mcp"))}
             data-testid="computer-routine-submit"
           >
             <Plus size={12} />{" "}
@@ -502,7 +557,7 @@ export function ComputerRoutinesPanel({
                 ? "Save changes"
                 : kind === "once"
                   ? "Schedule task"
-                  : "Save routine"}
+                  : kind === "feed" ? "Create watch" : "Save routine"}
           </button>
         </div>
       </form>
@@ -550,9 +605,9 @@ export function ComputerRoutinesPanel({
         )}
       </div>
 
-      {filtered.length === 0 ? (
+      {loadError && !routines.length ? null : filtered.length === 0 ? (
         <div className="comp-drawer-placeholder small muted">
-          No matching routines or future tasks. Ask Computer in chat (“check in 20m”, “every weekday at 9am”) or create one above.
+          {loading ? "Loading routines…" : routines.length ? "No routines match these filters." : "No routines yet. Use the form above to create one."}
         </div>
       ) : (
         <div className="comp-logs-list">
@@ -561,7 +616,7 @@ export function ComputerRoutinesPanel({
               <div className="row between gap small">
                 <div className="row gap small" style={{ minWidth: 0 }}>
                   <strong className="clip">{r.name}</strong>
-                  <span className="comp-log-tag mono">{r.kind === "once" ? "once" : r.schedule}</span>
+                  <span className="comp-log-tag mono">{r.kind === "once" ? "Once" : r.kind === "feed" ? "Feed watch" : r.kind === "watch" ? "File change" : r.schedule}</span>
                   {r.created_by === "agent" && <span className="comp-log-tag">self-scheduled</span>}
                   {r.macro_name && <span className="comp-log-tag mono">macro:{r.macro_name}</span>}
                   <span className="comp-log-tag mono muted">{r.mode}</span>
@@ -579,6 +634,7 @@ export function ComputerRoutinesPanel({
 
               <div className="small muted comp-routine-desc">{r.prompt || `Macro: ${r.macro_name}`}</div>
 
+              {r.kind === "feed" && <WatchHistory routine={r} />}
               {r.last_acknowledged_at && (
                 <div className="small muted mono">
                   Acknowledged {formatCountdownOrTime(r.last_acknowledged_at)}

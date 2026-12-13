@@ -2736,6 +2736,7 @@ export function AssistantWorkspace({
               />
             ) : drawerTab === "routines" ? (
               <ComputerRoutinesPanel
+                botId={currentBotId}
                 refreshKey={sessions.length * 1000 + turns.length}
                 harness={selectedProvider}
                 model={selectedModel}

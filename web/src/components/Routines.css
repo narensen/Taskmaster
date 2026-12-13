@@ -1,0 +1,21 @@
+.comp-routines-panel { container-type: inline-size; min-width: 0; }
+.comp-routines-panel .comp-routine-form { padding: 14px 0 18px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; gap: 16px; }
+.comp-routines-panel .comp-routine-inputs { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+.comp-routines-panel :is(.comp-routine-field,.watch-fields label) { display: grid; gap: 6px; color: var(--ink); font-size: 13px; min-width: 0; }
+.comp-routines-panel .comp-routine-form :is(input:not([type="checkbox"]),textarea,select) { min-width: 0; width: 100%; min-height: 38px; color: var(--ink); }
+.comp-routines-panel .comp-routine-form .comp-routine-mode { width: auto; }
+.watch-fields,.watch-results { display: grid; min-width: 0; gap: 12px; }
+.watch-fields textarea { resize: vertical; }
+.watch-results { border-left: 2px solid var(--line); padding-left: 12px; overflow-wrap: anywhere; }
+.watch-results p { margin: 0; }
+.comp-routines-panel .comp-routine-card { padding: 16px 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; gap: 10px; }
+.comp-routines-panel .comp-routine-card .comp-log-tag { color: var(--muted); padding: 0; border: none; background: none; }
+.comp-routines-panel :is(.row,.comp-logs-bar,.comp-drawer-tabs,.comp-logs-filters),.routines-page > .comp-drawer-tabs { flex-wrap: wrap; height: auto; min-width: 0; }
+.comp-routines-panel .comp-routine-card summary { width: fit-content; cursor: pointer; }
+.comp-routines-panel .comp-routine-card { overflow-wrap: anywhere; }
+.comp-routines-panel .comp-routine-form .problem { flex-basis: 100%; }
+@container (max-width: 540px) {
+  .comp-routines-panel .comp-routine-inputs { grid-template-columns: minmax(0,1fr); }
+  .comp-routines-panel .comp-routine-form :is(button,select,input:not([type="checkbox"])) { min-height: 42px; }
+  .comp-routines-panel .comp-routine-form button[type="submit"] { width: 100%; }
+}

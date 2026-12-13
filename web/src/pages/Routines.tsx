@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Clock, Play, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
+import { Play, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
 import { api, type SavedMacro, type WorkflowDefView, type WorkflowExecutionView } from "../api";
 import { ComputerRoutinesPanel } from "../components/ComputerRoutinesPanel";
 import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
@@ -62,26 +62,12 @@ export function Routines() {
 
   return (
     <div className="page routines-page" data-testid="routines-page">
-      <div className="page-head row between gap wrap">
+      <header className="page-head">
         <div>
-          <h1 className="page-title row gap small">
-            <Clock size={18} aria-hidden />
-            <span>Routines &amp; Scheduling</span>
-          </h1>
-          <p className="muted small">
-            Manage recurring Computer routines, self-scheduled future tasks, project coding schedules, saved macros, and Computer Settings.
-          </p>
+          <h1>Routines</h1>
+          <p className="page-lede">Schedule work or have a bot watch feeds and draft replies for review.</p>
         </div>
-        <div className="row gap small">
-          <button
-            type="button"
-            className="ghost small"
-            onClick={() => navigate("/bots")}
-          >
-            Back to Bots
-          </button>
-        </div>
-      </div>
+      </header>
 
       <div className="comp-drawer-tabs" role="tablist" aria-label="Routines management sections">
         <button
@@ -91,7 +77,7 @@ export function Routines() {
           className={`comp-drawer-tab ${tab === "computer" ? "is-on" : ""}`}
           onClick={() => setTab("computer")}
         >
-          Computer routines
+          Tasks and watches
         </button>
         <button
           type="button"

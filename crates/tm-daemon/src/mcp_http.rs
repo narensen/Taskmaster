@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1057,10 +1057,12 @@ fn looks_secret_header(k: &str) -> bool {
 
 // --- Pooled Stdio MCP Client Bridge ---
 
+type StdioRequest = (Value, mpsc::Sender<anyhow::Result<Value>>);
+const STDIO_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct StdioProc {
     child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    requests: mpsc::SyncSender<StdioRequest>,
     next_id: u64,
     fingerprint: String,
 }
@@ -1072,9 +1074,21 @@ impl Drop for StdioProc {
     }
 }
 
-fn stdio_pool() -> &'static Mutex<HashMap<String, StdioProc>> {
-    static POOL: OnceLock<Mutex<HashMap<String, StdioProc>>> = OnceLock::new();
-    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+impl StdioProc {
+    fn exchange(&self, message: Value, timeout: Duration) -> anyhow::Result<Value> {
+        let (tx, rx) = mpsc::channel();
+        self.requests.try_send((message, tx)).map_err(|_| anyhow::anyhow!("MCP worker unavailable"))?;
+        rx.recv_timeout(timeout).context("waiting for MCP stdio response")?
+    }
+}
+
+// Serialize calls for a single process only. Never hold the directory lock during I/O.
+type StdioSlot = Arc<Mutex<Option<StdioProc>>>;
+
+fn stdio_slot(name: &str) -> StdioSlot {
+    static POOL: OnceLock<Mutex<HashMap<String, StdioSlot>>> = OnceLock::new();
+    let mut pool = POOL.get_or_init(Default::default).lock().unwrap();
+    pool.entry(name.to_owned()).or_default().clone()
 }
 
 type StdioCommandSpec = (String, Vec<String>, Vec<(String, String)>);
@@ -1106,7 +1120,11 @@ fn resolve_stdio_env(srv: &UserMcpServer, vault: &dyn SecretVault) -> anyhow::Re
 fn stdio_read_id(stdout: &mut BufReader<ChildStdout>, target_id: u64) -> anyhow::Result<Value> {
     for _ in 0..256 {
         let mut line = String::new();
-        let read = stdout.read_line(&mut line).context("reading MCP stdio reply")?;
+        let limit = 8 * 1024 * 1024;
+        let read = std::io::Read::take(&mut *stdout, limit).read_line(&mut line).context("reading MCP stdio reply")?;
+        if read as u64 == limit {
+            bail!("MCP stdio reply exceeded the line limit");
+        }
         if read == 0 {
             bail!("MCP stdio server closed output stream unexpectedly");
         }
@@ -1124,7 +1142,7 @@ fn stdio_read_id(stdout: &mut BufReader<ChildStdout>, target_id: u64) -> anyhow:
     bail!("timed out waiting for matching JSON-RPC id={target_id}")
 }
 
-fn spawn_stdio_proc(command: &str, args: &[String], env: &[(String, String)], fp: String) -> anyhow::Result<StdioProc> {
+fn spawn_stdio_proc(command: &str, args: &[String], env: &[(String, String)], fp: String, timeout: Duration) -> anyhow::Result<StdioProc> {
     let mut cmd = Command::new(command);
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -1136,6 +1154,26 @@ fn spawn_stdio_proc(command: &str, args: &[String], env: &[(String, String)], fp
     let mut child = cmd.spawn().with_context(|| format!("spawning stdio MCP command `{command}`"))?;
     let mut stdin = child.stdin.take().context("missing stdio stdin")?;
     let mut stdout = BufReader::new(child.stdout.take().context("missing stdio stdout")?);
+
+    // One worker per pooled child bounds both blocked writes and silent reads.
+    // Own the child before initialization so every failed handshake reaps it.
+    let (requests, queue) = mpsc::sync_channel::<StdioRequest>(1);
+    let process = StdioProc { child, requests, next_id: 2, fingerprint: fp };
+    std::thread::Builder::new().name("mcp-stdio".into()).spawn(move || {
+        for (message, reply) in queue {
+            let result = (|| {
+                writeln!(stdin, "{message}")?;
+                stdin.flush()?;
+                match message.get("id").and_then(Value::as_u64) {
+                    Some(id) => stdio_read_id(&mut stdout, id),
+                    None => Ok(Value::Null),
+                }
+            })();
+            if reply.send(result).is_err() {
+                break;
+            }
+        }
+    })?;
 
     let init = json!({
         "jsonrpc": "2.0",
@@ -1151,20 +1189,13 @@ fn spawn_stdio_proc(command: &str, args: &[String], env: &[(String, String)], fp
             "clientInfo": { "name": "taskmaster", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    writeln!(stdin, "{}", serde_json::to_string(&init)?)?;
-    stdin.flush()?;
-    let _ = stdio_read_id(&mut stdout, 1)?;
+    let response = process.exchange(init, timeout)?;
+    if response.get("error").is_some() || !response["result"].is_object() {
+        bail!("MCP stdio initialization failed");
+    }
     let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} });
-    writeln!(stdin, "{}", serde_json::to_string(&note)?)?;
-    stdin.flush()?;
-
-    Ok(StdioProc {
-        child,
-        stdin,
-        stdout,
-        next_id: 2,
-        fingerprint: fp,
-    })
+    process.exchange(note, timeout)?;
+    Ok(process)
 }
 
 pub fn call_stdio_jsonrpc(
@@ -1175,28 +1206,20 @@ pub fn call_stdio_jsonrpc(
 ) -> anyhow::Result<Value> {
     let (command, args, env) = resolve_stdio_env(server, vault)?;
     let fp = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&command, &args, &env))?));
-    let mut pool = stdio_pool().lock().unwrap();
-    let needs_spawn = match pool.get_mut(&server.name) {
-        Some(proc_ref) => proc_ref.fingerprint != fp || proc_ref.child.try_wait().ok().flatten().is_some(),
-        None => true,
-    };
-    if needs_spawn {
-        pool.remove(&server.name);
-        let spawned = spawn_stdio_proc(&command, &args, &env, fp)?;
-        pool.insert(server.name.clone(), spawned);
+    let slot = stdio_slot(&server.name);
+    let mut current = slot.lock().unwrap();
+    if current.as_mut().is_none_or(|p| p.fingerprint != fp || p.child.try_wait().ok().flatten().is_some()) {
+        *current = None;
+        *current = Some(spawn_stdio_proc(&command, &args, &env, fp, STDIO_TIMEOUT)?);
     }
-    let proc_ref = pool.get_mut(&server.name).unwrap();
+    let proc_ref = current.as_mut().unwrap();
     let id = proc_ref.next_id;
     proc_ref.next_id += 1;
     let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-    if writeln!(proc_ref.stdin, "{}", serde_json::to_string(&req)?).is_err() || proc_ref.stdin.flush().is_err() {
-        pool.remove(&server.name);
-        bail!("failed writing JSON-RPC to stdio MCP `{}`", server.name);
-    }
-    let reply = match stdio_read_id(&mut proc_ref.stdout, id) {
+    let reply = match proc_ref.exchange(req, STDIO_TIMEOUT) {
         Ok(v) => v,
         Err(e) => {
-            pool.remove(&server.name);
+            *current = None;
             return Err(e);
         }
     };
@@ -1641,6 +1664,20 @@ mod tests {
     use super::*;
     use crate::mcp_user::McpOAuthConfig;
     use std::collections::BTreeMap;
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_stdio_handshake_times_out_and_other_connectors_remain_available() {
+        let slot = stdio_slot("silent-fixture");
+        let _guard = slot.lock().unwrap();
+        assert!(stdio_slot("independent-fixture").try_lock().is_ok());
+        let args = ["-c".into(), "exec sleep 10".into()];
+        let started = Instant::now();
+        let result = spawn_stdio_proc("sh", &args, &[], String::new(), Duration::from_millis(100));
+        let error = result.err().expect("silent child must time out");
+        assert!(matches!(error.downcast_ref::<mpsc::RecvTimeoutError>(), Some(mpsc::RecvTimeoutError::Timeout)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn oauth_pkce_generates_valid_s256_authorize_url() {

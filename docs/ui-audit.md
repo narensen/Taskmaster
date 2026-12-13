@@ -73,9 +73,13 @@ A check mark in the index closes that specific issue. The descriptions and refer
 
 ### 06 · Routines and watches, in progress
 
-- F13 remains open. In 54052b9, first-seen articles without social metrics can now reach the default alert threshold. The previous maximum for an unweighted feed was 0.6625 against a threshold of 0.78. Undated entries get a one-hour age estimate. Empty scans no longer switch the desktop.
+- In 54052b9, first-seen articles without social metrics can now reach the default alert threshold. The previous maximum for an unweighted feed was 0.6625 against a threshold of 0.78. Undated entries get a one-hour age estimate. Empty scans no longer switch the desktop.
 - A watch edit retains the last claimed minute. The scheduler checks the saved routine again after polling, before committing source progress. A changed or deleted routine discards the outdated result.
-- Next, preserve the structured feed definition and bot when editing. The API currently drops the definition and the form treats a feed as a recurring task. Add creation, read-only preview and history. Keep file change triggers separate. Connector polling, scheduled digests, retry and draft delivery still need end-to-end tests.
+- F13 fixed for naming and feed setup in dab2120, d42ed14 and c16a3b5. Choose New routine → Trigger → Feed watch for RSS, Atom and JSON feeds. File change monitors a path. The watch editor preserves the selected bot, schedule, filters, output, and paused state after reload. Old clients cannot silently convert a feed to a recurring task.
+- 275e53d applies the shared network resolver and a 2 MiB limit to feed responses. Preview ranks a copy of the sources without writing cursors, history or seen items. A local Rust fixture verifies repeated preview. Chromium uses a scripted positive response and the real daemon for a blocked address, create, pause, edit, reload and deletion.
+- 42a3cfc separates failed workflow and macro reads from empty states. A section link survives reload and browser Back. Computer settings links redirect to the existing Settings category.
+- [List](ui-shots/06-routines/d-list.png) · [Phone](ui-shots/06-routines/m-list.png) · [Watch](ui-shots/06-routines/d-watch.png) · [Phone](ui-shots/06-routines/m-watch.png) · [Workflows](ui-shots/06-routines/d-workflows.png) · [Phone](ui-shots/06-routines/m-workflows.png) · [Macros](ui-shots/06-routines/d-macros.png) · [Phone](ui-shots/06-routines/m-macros.png)
+- §4.12 remains partial. Connector sources and fallback, ordinary HTML pages, advanced filter and delivery controls, scheduled digests independent of scan minutes, cross-kind history, native editing and sustained draft delivery still need work. The draft output gives the bot instructions. Delivery of a real watch-generated draft has not been verified.
 
 ### 07 · Native, in progress
 
@@ -214,12 +218,11 @@ Shots: `d-dark-bot-chat`, `d-dark-bot-inspector-screen`, `-canvas`, `-memory`, `
 
 Shots: `d-dark-routines`, `-project-schedules`, `-workflows-webhooks`, `-saved-macros`, `-computer-settings`, `m-dark-routines`.
 
-- **F. Form before list.** A creation form (Future task, Routine, Webhook, Watch; quick times In 1m, In 15m, In 1h, Tomorrow 9am; title, time, text area, macro name, notify checkbox, "Schedule task") comes first; the list below it is empty (All 0, Scheduled 0, History).
-- **C. Naming collision (F13).** "Watch" in the form is a file-path watcher (`watch_path`, `ComputerRoutinesPanel.tsx:71,126,161`), not the feed scanner in the bots plan (4.12).
-- **C. Five tabs for scheduled things.** Computer routines, Project schedules, Workflows & Webhooks, Saved macros, Computer settings.
-- **C.** "Computer settings" appears here and in Settings.
-- **V.** Title "Routines & Scheduling" with a clock glyph and a long lede; a "Back to Bots" button; a virtual-desktop selector "Virtual (:99)" sits at the right of the form.
-- **F.** No run history across kinds.
+- **Fixed · list first.** Saved routines appear immediately. New routine and Edit open a focused form. Cancel returns focus to New routine.
+- **Fixed · F13.** Trigger offers Feed watch and File change separately. Feed watches support multiple public feeds, bot ownership, filtering, preview, output selection and per-watch scan history.
+- **Fixed · navigation.** Four destinations have stable URLs and use a single selector at phone widths. Removed the duplicate Computer settings panel. Old links open Settings → Computer.
+- **Fixed · heading and execution controls.** The page is called Routines. Removed the extra Back to Bots button. Desktop choice and notifications live under Execution settings.
+- **Partial · history.** Feed scans show time, outcome, items scanned and new items. A single history across routine kinds is outstanding.
 
 ### 1.15 Knowledge (`pages/Knowledge.tsx` 502, plus Dictionary, Errorography, Skills)
 
@@ -294,7 +297,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F10 ✓ | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
 | F11 ✓ | Two placeholders contain a person's name | `d-dark-connect` |
 | F12 | Fixed · Inbox brings decisions and watch scans together across bots | 78c8f65, 57423e5 |
-| F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
+| F13 ✓ | File change and Feed watch have distinct triggers and editors. Remaining §4.12 work is tracked above. | `ComputerRoutinesPanel.tsx`, `FeedWatchFields.tsx` |
 | F14 | Fixed · Computer shortcuts resolve to Bots | 6d8a53e |
 | F15 | Fixed · One Tools selector for all bot panels | 467234a |
 | F16 | Fixed · Agents, Permissions, Computer and Help each own their settings | a4c09e1 |
@@ -416,9 +419,7 @@ Required by the bots plan but not fully present in the UI:
 
 ### 2.12 Routines (`pages/Routines.tsx`, `ComputerRoutinesPanel.tsx`)
 
-Exists: tabs Computer routines, Project schedules, Workflows & Webhooks, Saved macros, Computer settings. Kinds in the form: once (future task), cron (routine), webhook, watch (file path watcher). Quick times, title, run after/time, prompt, macro name, desktop notify checkbox, "Schedule task". List with All, Scheduled, History, refresh. Schedules also in Settings > Operations (`SchedulesSection`, `OpsPanels.tsx:123`).
-Watch engine exists in the daemon (`crates/tm-daemon/src/watch_engine.rs`) and watch runs can be listed per bot (`api.ts:2420-2423`, `/api/bots/{id}/watches/runs`).
-Required by the bots plan (4.12) and not present in the UI: per-watch sources (connector first, URL or RSS polling otherwise), include and exclude terms, age window, per-run budgets, quiet versus relayed runs, seen-store and dedup state, run history with "nothing new" runs, dry-run of the pre-filter, drafts as output.
+Routines has Tasks and watches, Project schedules, Workflows and Saved macros. The editor supports one-time tasks, recurring schedules, webhooks, file changes and feed watches. The daemon stores the watch on the routine and exposes history per bot and routine. Preview uses the daemon’s feed filter without launching a model. See §06 for the remaining §4.12 requirements.
 
 ### 2.13 Needs-me items (no single surface today)
 
@@ -534,7 +535,7 @@ Conflicts:
 | Provider, harness, runtime, CLI, model, profile | Providers page, composer | The composer shows "Claude Code" next to "Sonnet 5.5" |
 | Computer (page, capability, drawer tab, permission, "Local computer use") | `/computer`, Settings > Computer | One word, many meanings |
 | Taskmaster (bot name), "Chad PA" (code and ids, 28 mentions) | `AssistantWorkspace`, ids | Internal name differs from the product name |
-| Watch (file path watcher) versus Watch (feed scanner in the bots plan) | `ComputerRoutinesPanel.tsx:71`; bots plan 4.12 | Same word, different behavior |
+| File change and Feed watch | `ComputerRoutinesPanel.tsx`, bots plan 4.12 | Resolved in c16a3b5 |
 | Routine, Schedule, Scheduled run, Workflow, Webhook, Macro, Future task | Routines tabs, Settings > Operations | Several words for scheduled things |
 | Connect, Connectors, MCP, Integrations, Outside agents, Bridges | `Connect.tsx`, `OpsPanels.tsx` | Three MCP directions under similar names |
 | Run, Job, Session, Turn, Thread | run pages, bot chat | `BotJobCard`, "Job failed" and "session" |

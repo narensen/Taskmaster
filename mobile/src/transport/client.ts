@@ -13,6 +13,7 @@ import type {
   ComputerSessionSummary,
   IssueSummary,
   MachineProfile,
+  MobileRoutineSummary,
   NativeProviderInfo,
   PreviewStatus,
   ProjectSummary,
@@ -602,6 +603,98 @@ export class TaskmasterClient {
     return this.withAutoFallback(
       () => this.directJson("/api/bots/converse", { method: "POST", body: { prompt } }),
       () => this.sendRelayCommand("bot.converse", { prompt })
+    );
+  }
+
+  async listRoutines(botId?: string): Promise<MobileRoutineSummary[]> {
+    const raw = await this.withAutoFallback<Array<Record<string, unknown>>>(
+      async () => {
+        const res = await this.directJson<{ routines?: Array<Record<string, unknown>> }>("/api/computer/routines");
+        return res.routines ?? [];
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const id = encodeURIComponent(this.machine.supabaseMachineId!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${id}&namespace=eq.routines&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) throw new Error(`Could not load routines (${res.status}).`);
+        const rows = (await res.json()) as Array<{ state_json?: { computer?: { routines?: Array<Record<string, unknown>> } } }>;
+        return rows[0]?.state_json?.computer?.routines ?? [];
+      }
+    );
+    // Keep private feed URLs, local paths and webhook tokens out of phone state even on older hosts.
+    const summaries: MobileRoutineSummary[] = raw.map((r) => {
+      const watch = r.watch as Record<string, unknown> | undefined;
+      const ws = r.watch_summary as MobileRoutineSummary["watch_summary"] | undefined;
+      const watchSummary = ws ?? (watch ? {
+        source_count: Array.isArray(watch.sources) ? watch.sources.length : 0,
+        output: typeof watch.output === "string" ? watch.output : "draft",
+        digest_times: Array.isArray(watch.digest_times) ? watch.digest_times.map(String) : [],
+        quiet_hours: typeof watch.quiet_hours === "string" ? watch.quiet_hours : null,
+        paused: Boolean((watch.backoff as Record<string, unknown> | undefined)?.paused_reason),
+      } : null);
+      return {
+        id: String(r.id ?? ""),
+        name: String(r.name ?? ""),
+        kind: String(r.kind ?? "cron"),
+        schedule: String(r.schedule ?? ""),
+        bot_id: typeof r.bot_id === "string" ? r.bot_id : null,
+        enabled: Boolean(r.enabled),
+        run_count: Number(r.run_count ?? 0),
+        last_run_at: typeof r.last_run_at === "string" ? r.last_run_at : null,
+        last_status: typeof r.last_status === "string" ? r.last_status : null,
+        next_run_at: typeof r.next_run_at === "string" ? r.next_run_at : null,
+        watch_summary: watchSummary,
+      };
+    });
+    if (!botId) return summaries;
+    return summaries.filter((r) => (r.bot_id || "taskmaster-pa") === botId);
+  }
+
+  async toggleRoutine(routineId: string, enabled: boolean): Promise<{ ok?: boolean }> {
+    return this.withAutoFallback(
+      () => this.directJson(`/api/computer/routines/${encodeURIComponent(routineId)}/toggle`, {
+        method: "POST",
+        body: { enabled },
+      }),
+      () => this.sendRelayCommand("watch.pause", { routine_id: routineId, enabled })
+    );
+  }
+
+  async runRoutine(routineId: string): Promise<{ session_id?: string | null }> {
+    return this.withAutoFallback(
+      () => this.directJson(`/api/computer/routines/${encodeURIComponent(routineId)}/run`, {
+        method: "POST",
+        body: {},
+      }),
+      () => this.sendRelayCommand("routine.run", { routine_id: routineId })
+    );
+  }
+
+  async createFeedWatch(body: {
+    bot_id: string;
+    name: string;
+    schedule: string;
+    prompt: string;
+    urls: string[];
+    output?: "draft" | "summary" | "page";
+  }): Promise<{ ok?: boolean }> {
+    const payload = {
+      name: body.name,
+      kind: "feed",
+      bot_id: body.bot_id,
+      schedule: body.schedule,
+      prompt: body.prompt,
+      watch: {
+        sources: body.urls.map((url) => ({ kind: "rss", url })),
+        output: body.output ?? "draft",
+      },
+    };
+    return this.withAutoFallback(
+      () => this.directJson("/api/computer/routines", { method: "POST", body: payload }),
+      () => this.sendRelayCommand("routine.upsert", payload)
     );
   }
 

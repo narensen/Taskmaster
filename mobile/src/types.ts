@@ -301,6 +301,26 @@ export interface BotInbox {
   relay?: boolean;
 }
 
+export interface MobileRoutineSummary {
+  id: string;
+  name: string;
+  kind: "cron" | "once" | "webhook" | "watch" | "feed" | string;
+  schedule: string;
+  bot_id?: string | null;
+  enabled: boolean;
+  run_count: number;
+  last_run_at?: string | null;
+  last_status?: string | null;
+  next_run_at?: string | null;
+  watch_summary?: {
+    source_count: number;
+    output: string;
+    digest_times?: string[];
+    quiet_hours?: string | null;
+    paused?: boolean;
+  } | null;
+}
+
 export interface BotCard {
   id: string;
   bot_id: string;

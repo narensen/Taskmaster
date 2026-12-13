@@ -19,6 +19,7 @@ import type {
   BotSummary,
   BotTask,
   ComputerSessionSummary,
+  MobileRoutineSummary,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
 import { BotCardMobile } from "../components/BotCardMobile";
@@ -44,6 +45,13 @@ interface BotsScreenProps {
 export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [bots, setBots] = useState<BotSummary[]>([{ id: "taskmaster-pa", name: "Taskmaster" }]);
   const [showConnectors, setShowConnectors] = useState(false);
+  const [showRoutines, setShowRoutines] = useState(false);
+  const [routines, setRoutines] = useState<MobileRoutineSummary[]>([]);
+  const [newWatchOpen, setNewWatchOpen] = useState(false);
+  const [watchTitle, setWatchTitle] = useState("");
+  const [watchUrl, setWatchUrl] = useState("");
+  const [watchPrompt, setWatchPrompt] = useState("");
+  const [routineBusyId, setRoutineBusyId] = useState<string | null>(null);
   const [activeBotId, setActiveBotId] = useState<string>("taskmaster-pa");
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [messages, setMessages] = useState<BotMessageRow[]>([]);
@@ -117,7 +125,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const loadData = useCallback(async () => {
     const version = ++loadVersion.current;
     try {
-      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows] = await Promise.all([
+      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows, routineRows] = await Promise.all([
         client.listBots(),
         client.listComputerSessions(),
         client.listBotMessages(activeBot.id, 0),
@@ -125,6 +133,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         client.listBotCards(activeBot.id).catch(() => []),
         client.listBotPages(activeBot.id).catch(() => []),
         client.listBotTasks(activeBot.id).catch(() => []),
+        client.listRoutines(activeBot.id).catch(() => []),
       ]);
       if (version !== loadVersion.current) return;
       setBots(botsList);
@@ -137,6 +146,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       );
       setPages(pageRows);
       setTasks(taskRows);
+      setRoutines(routineRows);
       if (msgRows.length > 0) {
         lastSeqRef.current = Math.max(...msgRows.map((m) => m.seq || 0));
       }
@@ -409,6 +419,166 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
               <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>+ New</Text>
             </Pressable>
           </ScrollView>
+          <View style={{ paddingHorizontal: 16 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: showRoutines }}
+                onPress={() => setShowRoutines((open) => !open)}
+                style={{ minHeight: 44, justifyContent: "center" }}
+              >
+                <Text style={{ color: theme.ink }}>
+                  {showRoutines ? "Hide watches" : "Watches & routines"} · {routines.length}
+                </Text>
+              </Pressable>
+              {showRoutines ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setNewWatchOpen((v) => !v)}
+                  style={{ minHeight: 44, justifyContent: "center", paddingHorizontal: 8 }}
+                >
+                  <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>
+                    {newWatchOpen ? "Cancel" : "+ New watch"}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+            {showRoutines ? (
+              <View style={{ gap: 8, paddingBottom: 8 }}>
+                {newWatchOpen ? (
+                  <View style={{ gap: 6, borderBottomWidth: 1, borderBottomColor: theme.line, paddingBottom: 10 }}>
+                    <TextInput
+                      value={watchTitle}
+                      onChangeText={setWatchTitle}
+                      placeholder="Watch title (optional)"
+                      placeholderTextColor={theme.muted}
+                      style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
+                    />
+                    <TextInput
+                      value={watchUrl}
+                      onChangeText={setWatchUrl}
+                      placeholder="https://example.org/feed.xml"
+                      placeholderTextColor={theme.muted}
+                      autoCapitalize="none"
+                      style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
+                    />
+                    <TextInput
+                      value={watchPrompt}
+                      onChangeText={setWatchPrompt}
+                      placeholder="What should the bot look for and draft?"
+                      placeholderTextColor={theme.muted}
+                      style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
+                    />
+                    <Pressable
+                      disabled={routineBusyId === "new"}
+                      onPress={async () => {
+                        const cleanUrl = watchUrl.trim();
+                        const cleanPrompt = watchPrompt.trim();
+                        if (!cleanUrl || !cleanPrompt) {
+                          setError("Enter a public feed URL and instructions.");
+                          return;
+                        }
+                        setRoutineBusyId("new");
+                        setError(null);
+                        try {
+                          await client.createFeedWatch({
+                            bot_id: activeBot.id,
+                            name: watchTitle.trim() || "Feed watch",
+                            schedule: "hourly",
+                            prompt: cleanPrompt,
+                            urls: [cleanUrl],
+                            output: "draft",
+                          });
+                          setWatchTitle("");
+                          setWatchUrl("");
+                          setWatchPrompt("");
+                          setNewWatchOpen(false);
+                          await loadData();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : "Could not save watch.");
+                        } finally {
+                          setRoutineBusyId(null);
+                        }
+                      }}
+                      style={[styles.sendBtn, { backgroundColor: theme.accentBg, alignSelf: "flex-start" }]}
+                    >
+                      <Text style={{ color: theme.accentInk, fontSize: 12, fontWeight: "600" }}>
+                        {routineBusyId === "new" ? "Saving..." : "Create watch"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+                {routines.length === 0 ? (
+                  <Text style={{ color: theme.muted, fontSize: 12 }}>No routines for {activeBot.name} yet.</Text>
+                ) : (
+                  <ScrollView style={{ maxHeight: 180 }}>
+                    {routines.map((rt) => {
+                      const active = rt.enabled && !rt.watch_summary?.paused;
+                      return (
+                        <View
+                          key={rt.id}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            paddingVertical: 6,
+                            borderBottomWidth: 1,
+                            borderBottomColor: theme.line,
+                            gap: 8,
+                          }}
+                        >
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: theme.ink, fontSize: 13, fontWeight: "600" }} numberOfLines={1}>
+                              {rt.name}
+                            </Text>
+                            <Text style={{ color: theme.muted, fontSize: 11 }} numberOfLines={1}>
+                              {active ? "Active" : "Paused"}
+                              {rt.last_status ? ` · ${rt.last_status}` : ""}
+                              {rt.watch_summary ? ` · ${rt.watch_summary.source_count} sources` : ""}
+                            </Text>
+                          </View>
+                          <Pressable
+                            disabled={routineBusyId === rt.id}
+                            onPress={async () => {
+                              setRoutineBusyId(rt.id);
+                              try {
+                                await client.toggleRoutine(rt.id, !active);
+                                await loadData();
+                              } catch {
+                                setError("Couldn’t change routine status.");
+                              } finally {
+                                setRoutineBusyId(null);
+                              }
+                            }}
+                            style={[styles.ghostBtn, { borderColor: theme.line }]}
+                          >
+                            <Text style={{ color: theme.ink, fontSize: 11 }}>{active ? "Pause" : "Resume"}</Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={routineBusyId === rt.id}
+                            onPress={async () => {
+                              setRoutineBusyId(rt.id);
+                              try {
+                                await client.runRoutine(rt.id);
+                                await loadData();
+                              } catch {
+                                setError("Couldn’t run routine.");
+                              } finally {
+                                setRoutineBusyId(null);
+                              }
+                            }}
+                            style={[styles.ghostBtn, { borderColor: theme.line }]}
+                          >
+                            <Text style={{ color: theme.ink, fontSize: 11 }}>Run</Text>
+                          </Pressable>
+                        </View>
+                      );
+                    })}
+                  </ScrollView>
+                )}
+              </View>
+            ) : null}
+          </View>
           {!!activeBot.connectors?.length && (
             <View style={{ paddingHorizontal: 16 }}>
               <Pressable accessibilityRole="button" accessibilityState={{ expanded: showConnectors }}

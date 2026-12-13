@@ -656,3 +656,60 @@ test("bot connectors expose only granted statuses on direct and relay connection
     assert.equal(all.connectors.length, 2);
   }
 });
+
+test("mobile routine management strips private feed URLs and supports direct and relay controls", async () => {
+  const legacyRoutine = {
+    id: "rt-news",
+    name: "Tech news",
+    kind: "feed",
+    schedule: "0 * * * *",
+    bot_id: "scout",
+    enabled: true,
+    run_count: 4,
+    last_status: "silent",
+    webhook_token: "wh-secret",
+    watch: {
+      sources: [{ kind: "rss", url: "https://private.example/secret.xml" }],
+      output: "draft",
+      digest_times: ["09:00"],
+      quiet_hours: "22:00-07:00",
+      backoff: { failures: 5, paused_reason: "internal error" },
+    },
+  };
+  const directCalls = [];
+  const direct = new TaskmasterClient(connection, async (url, init) => {
+    directCalls.push({ url: String(url), method: init?.method, body: init?.body });
+    if (String(url).endsWith("/api/computer/routines") && (!init?.method || init.method === "GET")) {
+      return Response.json({ routines: [legacyRoutine] });
+    }
+    return Response.json({ ok: true });
+  });
+  const list = await direct.listRoutines("scout");
+  assert.equal(list.length, 1);
+  assert.equal(JSON.stringify(list).includes("secret.xml"), false);
+  assert.equal(JSON.stringify(list).includes("wh-secret"), false);
+  assert.equal(list[0].watch_summary?.source_count, 1);
+  assert.equal(list[0].watch_summary?.paused, true);
+  await direct.toggleRoutine("rt-news", false);
+  await direct.runRoutine("rt-news");
+  await direct.createFeedWatch({
+    bot_id: "scout",
+    name: "Releases",
+    schedule: "hourly",
+    prompt: "Draft release summaries",
+    urls: ["https://news.example/rss"],
+  });
+  assert.ok(directCalls.some((c) => c.url.endsWith("/api/computer/routines/rt-news/toggle")));
+  assert.ok(directCalls.some((c) => c.url.endsWith("/api/computer/routines/rt-news/run")));
+  assert.ok(directCalls.some((c) => c.url.endsWith("/api/computer/routines") && c.method === "POST"));
+
+  const relay = new TaskmasterClient({ ...connection, tier: "relay" }, async (url) => {
+    if (String(url).includes("namespace=eq.routines")) {
+      return Response.json([{ state_json: { computer: { routines: [legacyRoutine] } } }]);
+    }
+    return Response.json({ ok: true });
+  });
+  const relayList = await relay.listRoutines("scout");
+  assert.equal(relayList.length, 1);
+  assert.equal(JSON.stringify(relayList).includes("secret.xml"), false);
+});

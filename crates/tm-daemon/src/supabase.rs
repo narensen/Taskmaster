@@ -1328,10 +1328,21 @@ async fn collect_snapshot(
 
     // Pending approvals across all concurrently active projects
     for ctx in app.all_ctxs() {
-        for apr in ctx.live.approvals.list(None) {
-            let aid = apr["id"].as_str().unwrap_or_default();
+        let proj_path = ctx.path.to_string_lossy().to_string();
+        let proj_name = ctx
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        for mut apr in ctx.live.approvals.list(None) {
+            let aid = apr["id"].as_str().unwrap_or_default().to_string();
             if aid.is_empty() {
                 continue;
+            }
+            if let Some(obj) = apr.as_object_mut() {
+                obj.insert("project".into(), json!(proj_path));
+                obj.insert("project_name".into(), json!(proj_name));
             }
             let iid = format!("approval:{aid}");
             if seen_interactions.insert(iid.clone()) {

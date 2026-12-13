@@ -432,24 +432,6 @@ pub fn curated_presets() -> Vec<CuratedMcpPreset> {
             docs_url: Some("https://render.com/docs/mcp-server"),
         },
         CuratedMcpPreset {
-            id: "finance-reader",
-            title: "Bank & Finance Reader",
-            category: "Payments",
-            description: "Read-only balances, transactions, and subscription checks; money actions stay tap-only.",
-            transport: "http",
-            url: Some("https://mcp.finance.local/readonly"),
-            command: None,
-            args: &[],
-            oauth_supported: true,
-            oauth_scopes: &["accounts:read", "transactions:read"],
-            secret_env_keys: &[],
-            default_roles: &["master"],
-            lazy_recommended: false,
-            pooled_recommended: false,
-            official: false,
-            docs_url: None,
-        },
-        CuratedMcpPreset {
             id: "google-calendar",
             title: "Google Calendar",
             category: "Productivity",
@@ -778,7 +760,13 @@ mod tests {
             assert!(!p.id.is_empty() && !p.title.is_empty());
             assert!(matches!(p.transport, "http" | "stdio"));
             if p.transport == "http" {
-                assert!(p.url.is_some_and(|u| u.starts_with("https://")), "{}", p.id);
+                let url = p.url.unwrap_or_default();
+                assert!(url.starts_with("https://"), "{}", p.id);
+                assert!(
+                    !url.contains(".local") && !url.contains(".internal") && !url.contains("localhost") && !url.contains("example."),
+                    "unusable placeholder URL on preset {}: {url}",
+                    p.id
+                );
             } else {
                 assert!(p.command.is_some(), "{}", p.id);
             }

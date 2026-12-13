@@ -50,14 +50,21 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Permissions | [Desktop](ui-shots/05-settings/d-permissions.png) | [Phone](ui-shots/05-settings/m-permissions.png) |
 | Computer access | [Desktop](ui-shots/05-settings/d-computer.png) | [Phone](ui-shots/05-settings/m-computer.png) |
 | Custom MCP | [Desktop](ui-shots/05-settings/d-custom.png) | [Phone](ui-shots/05-settings/m-custom.png) |
+| Connector catalog | [Desktop](ui-shots/05-settings/d-catalog.png) | [Phone](ui-shots/05-settings/m-catalog.png) |
+| Custom connector | [Desktop](ui-shots/05-settings/d-connector-setup.png) | [Phone](ui-shots/05-settings/m-connector-setup.png) |
+| Tool permissions and bot access | [Desktop](ui-shots/05-settings/d-grants.png) | [Phone](ui-shots/05-settings/m-grants.png) |
+| Devices | [Desktop](ui-shots/05-settings/d-devices.png) | [Phone](ui-shots/05-settings/m-devices.png) |
+| Pairing sign-in | [Desktop](ui-shots/05-settings/d-pairing.png) | [Phone](ui-shots/05-settings/m-pairing.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Local verification through Settings and custom MCP setup
+## Local verification through Connectors, Devices and feed scoring
 
-Workspace Clippy passed with warnings denied. All 1,022 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 19 logic tests, type checking and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 148 enabled web browser tests passed across two runs. The first process was terminated after 132 passes. The remaining specs and the full shell group passed in a 29-test rerun. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,028 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 20 logic tests and type checking. Android and iOS exports passed in an earlier milestone. Tauri passed an all-targets Cargo check using the local debug sidecar. All 151 enabled browser tests passed in the final run. Six release screenshot tasks are opt-in and were skipped.
 
 Settings tests cover legacy anchors, keyboard focus, approval rollback, and first controls at 320px. Custom MCP tests cover a failed save, header vaulting, hidden credential removal, and legacy SSE persistence. Eleven focused daemon tests also passed, including a two-endpoint legacy SSE server.
+
+The connector fixture runs a local HTTP service. Tests cover unavailable and signed-out states, schema changes, stale grants, a silent local process, pairing a second browser, revocation and recovery after losing network settings. The mobile directory shows granted connector status. Previously saved name-only read permissions require review under the new project and connector scope. Live OAuth and provider-specific catalog entries still need verification.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -943,4 +950,187 @@ Recorded the custom setup walkthrough and the remaining connector health work.
 docs/ui-audit.md                       | +2 -0
 docs/ui-shots/05-settings/d-custom.png | binary · 130,836 bytes
 docs/ui-shots/05-settings/m-custom.png | binary · 48,495 bytes
+```
+
+### `712499a` Report Settings and custom MCP verification with per-file statistics
+
+Recorded Settings and custom server setup verification with per-file statistics.
+
+```text
+docs/overhaul-progress.md | +67 -2
+```
+
+### `77af852` Report observed connector health to desktop and paired phones
+
+Showed observed connector health for granted services in the desktop client and paired phone directory.
+
+```text
+crates/tm-daemon/src/api/ops.rs      | +21 -14
+crates/tm-daemon/src/mcp_http.rs     | +20 -11
+crates/tm-daemon/src/mcp_user.rs     | +89 -7
+crates/tm-daemon/src/supabase.rs     | +1 -10
+mobile/scripts/mobile-logic.test.mjs | +17 -0
+mobile/src/screens/BotsScreen.tsx    | +30 -5
+mobile/src/transport/client.ts       | +14 -5
+mobile/src/types.ts                  | +7 -0
+```
+
+### `644c16e` Mediate bot and specialist connector calls through live grants and reviewed drafts
+
+Routed bot and specialist calls through active grants and reviewed drafts, scoped tool permissions to the project and connector, and checked access again at execution.
+
+```text
+crates/tm-daemon/src/api/ops.rs       | +43 -46
+crates/tm-daemon/src/computer_team.rs | +184 -162
+crates/tm-daemon/src/mcp_user.rs      | +39 -0
+```
+
+### `a491ab1` perf, style : overhaul
+
+Moved the catalog, installed services, grants and custom setup into Connectors and kept existing Settings links working.
+
+```text
+web/e2e/connectors.spec.ts                | +100 -0
+web/e2e/first-use.spec.ts                 | +7 -3
+web/e2e/fixes.spec.ts                     | +4 -3
+web/e2e/ops.spec.ts                       | +2 -2
+web/e2e/phase4.spec.ts                    | +1 -1
+web/e2e/shell.spec.ts                     | +1 -1
+web/src/App.tsx                           | +10 -4
+web/src/commands.ts                       | +1 -0
+web/src/components/AssistantWorkspace.tsx | +1 -1
+web/src/pages/Connect.tsx                 | +2 -2
+web/src/pages/Connectors.css              | +67 -0
+web/src/pages/Connectors.tsx              | +286 -0
+web/src/pages/Inbox.tsx                   | +1 -1
+web/src/pages/Settings.tsx                | +6 -3
+web/src/router.tsx                        | +7 -0
+web/src/settings/ConnectorRow.tsx         | +161 -0
+web/src/settings/OpsPanels.tsx            | +1 -514
+web/src/shell/SplitWorkspace.tsx          | +2 -1
+```
+
+### `1f8e604` Verify persisted connector grants and cleared credentials after reopening setup
+
+Checked grant persistence and removal of hidden credentials after reopening setup.
+
+```text
+web/e2e/connectors.spec.ts | +2 -2
+web/e2e/first-use.spec.ts  | +4 -0
+```
+
+### `3ba2a2c` Keep recent runs visible on short desktops and isolate the MCP browser fixture
+
+Restored room for recent runs on short desktops and gave the MCP elicitation test its own finished run.
+
+```text
+web/e2e/fixes.spec.ts | +6 -4
+web/src/styles.css    | +2 -2
+```
+
+### `a43a436` Reject stale bot connector edits before they can restore revoked access
+
+Compared the previous grant list on save to prevent a stale editor from silently restoring access.
+
+```text
+crates/tm-daemon/src/bots.rs          | +21 -0
+web/e2e/bot-directory.spec.ts         | +1 -1
+web/src/api.ts                        | +1 -0
+web/src/components/BotEditorModal.tsx | +4 -2
+web/src/settings/ConnectorRow.tsx     | +7 -3
+```
+
+### `d10fb90` Refresh cached connector health and exercise expanded grants at three widths
+
+Refreshed expiring local health observations once per minute while visible and checked expanded permissions at three widths.
+
+```text
+web/e2e/connectors.spec.ts   | +8 -0
+web/src/pages/Connectors.tsx | +7 -5
+```
+
+### `679a840` Lead Devices with pairing and revocation and recover failed access checks
+
+Replaced uneven device cards with ordered sections, preserved pairing input on retry and removed duplicate and broken shortcuts.
+
+```text
+web/e2e/connect.spec.ts   | +28 -0
+web/src/api.ts            | +1 -1
+web/src/commands.ts       | +5 -5
+web/src/pages/Connect.tsx | +89 -100
+web/src/pages/Devices.css | +47 -0
+web/src/pages/SignIn.tsx  | +1 -1
+web/src/styles.css        | +0 -9
+```
+
+### `6fb7197` Bound local MCP exchanges and isolate stalled processes by connector
+
+Bound both sides of a local MCP exchange and reaped silent children without holding a global process lock.
+
+```text
+crates/tm-daemon/src/mcp_http.rs | +74 -37
+```
+
+### `e886829` Resolve connector tool permissions in a batch and persist changed entries once
+
+Resolved preset identity once per probe and batched permission updates without changing the order of returned tools.
+
+```text
+crates/tm-daemon/src/api/ops.rs   | +3 -3
+crates/tm-daemon/src/bot_cards.rs | +53 -31
+crates/tm-daemon/src/mcp_user.rs  | +20 -6
+```
+
+### `7e9a665` Check agent setup selection and the Devices hint after sign-in recovery
+
+Tested sign-in guidance after a failed health check and switching between client-specific agent instructions.
+
+```text
+web/e2e/first-use.spec.ts | +8 -0
+web/e2e/parity.spec.ts    | +8 -4
+```
+
+### `861405c` Record connector and device decisions with desktop and phone evidence
+
+Recorded the new destinations, retired shortcuts and ten screenshots from isolated browser sessions.
+
+```text
+docs/overhaul-decisions.md                      | +6 -0
+docs/ui-audit.md                                | +9 -7
+docs/ui-shots/05-settings/d-catalog.png         | binary · 119,683 bytes
+docs/ui-shots/05-settings/d-connector-setup.png | binary · 85,280 bytes
+docs/ui-shots/05-settings/d-devices.png         | binary · 124,728 bytes
+docs/ui-shots/05-settings/d-grants.png          | binary · 118,014 bytes
+docs/ui-shots/05-settings/d-pairing.png         | binary · 33,641 bytes
+docs/ui-shots/05-settings/m-catalog.png         | binary · 56,673 bytes
+docs/ui-shots/05-settings/m-connector-setup.png | binary · 48,979 bytes
+docs/ui-shots/05-settings/m-devices.png         | binary · 55,400 bytes
+docs/ui-shots/05-settings/m-grants.png          | binary · 46,077 bytes
+docs/ui-shots/05-settings/m-pairing.png         | binary · 26,540 bytes
+```
+
+### `54052b9` Let fresh feeds qualify without social metrics and keep silent scans off the desktop
+
+Ranked feeds without social data by freshness and deferred desktop changes until the watch has something to report.
+
+```text
+crates/tm-daemon/src/scheduler.rs    | +18 -17
+crates/tm-daemon/src/watch_engine.rs | +37 -5
+```
+
+### `f73b195` Discard stale watch results and retain the claimed minute across edits
+
+Rejected stale watch progress before recording results and kept the current scan minute after an edit.
+
+```text
+crates/tm-daemon/src/scheduler.rs | +39 -19
+```
+
+### `fb6b4dd` Record feed scoring and the remaining watch editor gaps
+
+Recorded the scoring rule, stale scan protection and remaining work on watch editing, preview and delivery.
+
+```text
+docs/overhaul-decisions.md | +1 -1
+docs/ui-audit.md           | +6 -0
 ```

@@ -63,12 +63,13 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Files | [Desktop](ui-shots/07-knowledge/d-files.png) | [Phone](ui-shots/07-knowledge/m-files.png) |
 | Provider profiles | [Desktop](ui-shots/07-knowledge/d-profiles.png) | [Phone](ui-shots/07-knowledge/m-profiles.png) |
 | Orb | [Desktop](ui-shots/08-voice/d-orb.png) | [Phone](ui-shots/08-voice/m-orb.png) |
+| Public site | [Desktop](ui-shots/09-site/d-site.png) | [Phone](ui-shots/09-site/m-site.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
 ## Local verification through full overhaul milestone
 
-Workspace Clippy passed with warnings denied (`cargo clippy --workspace --offline --all-targets -- -D warnings`). All **1,036** Rust workspace tests passed with `TM_REQUIRE_PY_TESTS=1` (0 failed, 0 ignored). Tauri passed an all-targets Cargo check (`desktop/src-tauri`). The web production build, TypeScript check and `oxlint` lint passed (0 warnings, 0 errors across 181 files). The Expo mobile app passed `tsc --noEmit` and **22** logic tests. The public site passed **8** unit tests and **4** Playwright browser checks. All **162** enabled Playwright browser tests passed in the final full-suite run (6 opt-in release screenshot tasks skipped).
+Workspace Clippy passed with warnings denied (`cargo clippy --workspace --offline --all-targets -- -D warnings`). All **1,036** Rust workspace tests passed with `TM_REQUIRE_PY_TESTS=1` (0 failed, 0 ignored). Tauri passed an all-targets Cargo check (`desktop/src-tauri`). The web production build, TypeScript check and `oxlint` lint passed (0 warnings, 0 errors across 182 files). The Expo mobile app passed `tsc --noEmit` and **22** logic tests. The public site passed **8** unit tests and **4** Playwright browser checks. All **163** enabled Playwright browser tests passed in the final full-suite run (6 opt-in release screenshot tasks skipped).
 
 Routines and watches (§4.12) now cover RSS, Atom, JSON Feed, ordinary HTML pages (`kind: "url"`), and read-only MCP connector sources with automatic URL fallback, independent `digest_times` scheduling outside scan cron, quiet-hours deferral, delivery rollback on failure, cross-kind execution history, stripped cloud relay snapshots, and native mobile watch/routine controls. Knowledge, Files, Provider profiles, Orb, and Project tools are unified in pure monochrome without boxed status pills or icon tiles, with `voice_wake_word` wired across Orb, Home/Run composers, bot chat, and mobile. Mobile relay lists and approvals scope to `activeProject`, exclude archived/snoozed runs from Inbox, deduplicate notifications across refreshes, guard callbacks against host switches, and bound preview startup polling. `web/e2e/taste-guard.spec.ts` verifies F20 across all 14 primary routes at 1440px, 390px, and 320px.
 
@@ -1404,4 +1405,53 @@ Aligned the launch loader background assertion in `fixes.spec.ts` with pure blac
 
 ```text
 web/e2e/fixes.spec.ts | +1 -1
+```
+
+### `d4520be` Update audit register, decisions, and milestone progress with full green local checks
+
+Updated the audit register, architectural decisions, and milestone progress report with verified local check counts.
+
+```text
+docs/overhaul-decisions.md | +18 -7
+docs/overhaul-progress.md  | +178 -11
+docs/ui-audit.md           | +22 -12
+```
+
+### `43c938a` Surface bots, contextual groups, and full destinations in Command Palette
+
+Added Bots ahead of project files in Command Palette, filtered out `.taskmaster/` and `.flow/` internals, removed redundant `"Commands"` hints, and added all primary destinations.
+
+```text
+web/e2e/palette.spec.ts | +37 -0
+web/src/commands.ts     | +15 -9
+web/src/palette.tsx     | +99 -33
+```
+
+### `1f58660` Render RunView plan counts and file globs as clean borderless text
+
+Removed boxed pill borders from RunView plan counters, dependency labels, and file glob items.
+
+```text
+web/src/pages/RunView.css | +12 -0
+```
+
+### `bad7638` Rename Theme Studio and link Settings schedules to Routines
+
+Renamed `Theme Studio` to `Theme & colors` and linked Settings > Operations schedules to Routines.
+
+```text
+web/src/pages/Settings.tsx     | +2 -2
+web/src/settings/OpsPanels.tsx | +7 -0
+```
+
+### `4bb15a0` Keep public site dark mode monochrome and surface quick install and bots overview
+
+Kept public site dark mode monochrome, added an inline quick-install command in the hero, and updated product copy for runs, bots, watches, connectors, and mobile pairing.
+
+```text
+docs/ui-shots/09-site/d-site.png | binary · 95,551 bytes
+docs/ui-shots/09-site/m-site.png | binary · 36,166 bytes
+site/build.mjs                   | +6 -5
+site/src/site.css                | +8 -2
+site/test.mjs                    | +2 -0
 ```

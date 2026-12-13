@@ -71,6 +71,12 @@ A check mark in the index closes that specific issue. The descriptions and refer
 - §4.13 partial. A saved connector starts as not checked. A local HTTP fixture verified unreachability, a sign-in challenge, a successful tool check, grants, read-only marking, schema pinning and reset. Older name-only permissions require review again. Stale edits cannot restore revoked grants. Mobile shows the observed state of granted connectors. Live OAuth, multiple service accounts, provider-specific presets and full phone management remain unverified.
 - [Catalog](ui-shots/05-settings/d-catalog.png) · [Phone](ui-shots/05-settings/m-catalog.png) · [Setup](ui-shots/05-settings/d-connector-setup.png) · [Phone](ui-shots/05-settings/m-connector-setup.png) · [Grants](ui-shots/05-settings/d-grants.png) · [Phone](ui-shots/05-settings/m-grants.png) · [Devices](ui-shots/05-settings/d-devices.png) · [Phone](ui-shots/05-settings/m-devices.png)
 
+### 06 · Routines and watches, in progress
+
+- F13 remains open. In 54052b9, first-seen articles without social metrics can now reach the default alert threshold. The previous maximum for an unweighted feed was 0.6625 against a threshold of 0.78. Undated entries get a one-hour age estimate. Empty scans no longer switch the desktop.
+- A watch edit retains the last claimed minute. The scheduler checks the saved routine again after polling, before committing source progress. A changed or deleted routine discards the outdated result.
+- Next, preserve the structured feed definition and bot when editing. The API currently drops the definition and the form treats a feed as a recurring task. Add creation, read-only preview and history. Keep file change triggers separate. Connector polling, scheduled digests, retry and draft delivery still need end-to-end tests.
+
 ### 07 · Native, in progress
 
 - F19 remains open. The mobile app now has a single menu, Home, Inbox, a neutral palette, live activity, readable plans, budget recovery and provider switching. Logic tests, TypeScript checks and both Expo exports pass. Physical devices, relay scoping, full pairing and voice remain unverified. Tauri compiled locally with the debug sidecar. The phone screenshots in this record show the responsive web client.

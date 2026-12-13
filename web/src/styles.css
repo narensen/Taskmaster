@@ -27325,3 +27325,8 @@ a,
   .comp-settings-panel .comp-logs-bar button { min-height: 40px; }
 }
 .comp-settings-panel .comp-settings-rows > .row { flex-wrap: wrap; }
+
+/* Leave room for recent runs on shorter desktops with all nine destinations. */
+@media (min-width: 901px) and (max-height: 820px) {
+  .shell .side > .nav.destinations a { height: 30px; min-height: 30px; }
+}

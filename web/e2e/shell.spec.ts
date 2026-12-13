@@ -94,6 +94,7 @@ test("a provider and model are picked in place, and the first run saves them", a
 
 test("Command-K finds a file and a command, and switches the theme", async ({ open, page }) => {
   await open("/");
+  await expect(page.getByRole("button", { name: /^Search Ctrl/ })).toBeVisible();
   await page.keyboard.press("Control+k");
   const palette = page.getByRole("dialog", { name: "Command palette" });
   await expect(palette).toBeVisible();
@@ -306,7 +307,7 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
 
   await expect(page.locator(".shell")).toHaveClass(/theme-dark/);
   const side = page.getByRole("complementary", { name: "Main" });
-  for (const name of ["Home", "Bots", "Routines", "Knowledge", "Models", "Connect", "New run"]) {
+  for (const name of ["Home", "Inbox", "Bots", "Routines", "Knowledge", "Models", "Connect", "New run"]) {
     await expect(side.getByRole("link", { name, exact: true })).toBeVisible();
   }
   await expect(side.getByRole("link", { name: "Dictionary" })).toHaveCount(0);

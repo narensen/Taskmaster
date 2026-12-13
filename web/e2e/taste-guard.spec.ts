@@ -20,6 +20,8 @@ const ROUTES = [
 test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and overflow-free at desktop, phone, and 320px", async ({ open, page }) => {
   for (const route of ROUTES) {
     await open(route);
+    await page.locator(".tm-boot").waitFor({ state: "detached", timeout: 5000 }).catch(() => {});
+    await page.locator("main, .orb-root").first().waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
     await page.waitForTimeout(120);
 
     for (const [width, height] of [

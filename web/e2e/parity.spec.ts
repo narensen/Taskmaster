@@ -66,10 +66,11 @@ test("Parity suite: Settings diagnostics, cred-proxy, pricing, workflows, theme/
   await open("/providers");
   const prof = page.getByTestId("native-provider-profiles");
   await expect(prof).toBeVisible();
-  await prof.getByPlaceholder("profile-id (e.g. ollama-coder)").fill("e2e-custom-llm");
-  await prof.getByPlaceholder("Base URL (https://…)").fill("https://api.example.invalid/v1");
-  await prof.getByPlaceholder("Default model").fill("gpt-4o-mini");
   await prof.getByRole("button", { name: "Add profile" }).click();
+  await prof.getByLabel("Profile ID").fill("e2e-custom-llm");
+  await prof.getByLabel("Base URL").fill("https://api.example.invalid/v1");
+  await prof.getByLabel("Default model").fill("gpt-4o-mini");
+  await prof.getByRole("button", { name: "Save profile" }).click();
   await expect(prof).toContainText("e2e-custom-llm");
 });
 

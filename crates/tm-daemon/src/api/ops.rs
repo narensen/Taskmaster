@@ -520,9 +520,9 @@ pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPat
     if outcome.rug_pull_changed {
         crate::bot_cards::ToolClassStore::global().reset_server_on_schema_change(&scope, &outcome.schema_hash);
     }
-    let classes: Vec<_> = outcome.tools.iter()
-        .map(|t| crate::mcp_user::tool_class(&scope, &srv, &t.name, &outcome.schema_hash))
-        .collect();
+    let classes = crate::mcp_user::tool_classes(
+        &scope, &srv, outcome.tools.iter().map(|tool| tool.name.as_str()), &outcome.schema_hash,
+    );
     let health = crate::mcp_user::connector_health_label(&project, &srv);
     ok(json!({
         "server": name,

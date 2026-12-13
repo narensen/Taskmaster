@@ -908,44 +908,50 @@ impl ToolClassStore {
         preset_class: Option<&str>,
         current_schema_hash: Option<&str>,
     ) -> ToolClassEntry {
-        let k = Self::key(server, tool);
+        self.resolve_many(server, [(tool, preset_class)], current_schema_hash).pop().unwrap()
+    }
+
+    /// Probes × tools: one lookup per tool, at most one disk write per batch.
+    pub fn resolve_many<'a>(
+        &self,
+        server: &str,
+        tools: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        current_schema_hash: Option<&str>,
+    ) -> Vec<ToolClassEntry> {
         let mut guard = self.entries.lock().unwrap();
-        if let Some(existing) = guard.get_mut(&k) {
-            if let (Some(prev), Some(cur)) = (existing.schema_hash.as_deref(), current_schema_hash)
-                && !prev.is_empty()
-                && prev != cur
-            {
-                existing.class = "unknown".into();
-                existing.set_by = "default".into();
-                existing.schema_hash = Some(cur.to_string());
-                let out = existing.clone();
-                self.persist_locked(&guard);
-                return out;
+        let mut changed = false;
+        let mut classes = Vec::new();
+        for (tool, preset) in tools {
+            let key = Self::key(server, tool);
+            if let Some(existing) = guard.get_mut(&key) {
+                if let (Some(prev), Some(cur)) = (existing.schema_hash.as_deref(), current_schema_hash)
+                    && !prev.is_empty() && prev != cur
+                {
+                    existing.class = "unknown".into();
+                    existing.set_by = "default".into();
+                    existing.schema_hash = Some(cur.to_owned());
+                    changed = true;
+                }
+                classes.push(existing.clone());
+                continue;
             }
-            return existing.clone();
-        }
-        if let Some(pc) = preset_class {
             let entry = ToolClassEntry {
-                server: server.trim().to_string(),
-                tool: tool.trim().to_string(),
-                class: pc.to_string(),
-                set_by: "preset".into(),
-                schema_hash: current_schema_hash.map(str::to_string),
+                server: server.trim().to_owned(),
+                tool: tool.trim().to_owned(),
+                class: preset.unwrap_or("unknown").into(),
+                set_by: if preset.is_some() { "preset" } else { "default" }.into(),
+                schema_hash: current_schema_hash.map(str::to_owned),
             };
-            if current_schema_hash.is_some_and(|h| !h.is_empty()) {
-                guard.insert(k, entry.clone());
-                self.persist_locked(&guard);
+            if preset.is_some() && current_schema_hash.is_some_and(|h| !h.is_empty()) {
+                guard.insert(key, entry.clone());
+                changed = true;
             }
-            return entry;
+            classes.push(entry);
         }
-        // Custom / uncatalogued tools always default to `unknown` (gated as outbound until approved read-only).
-        ToolClassEntry {
-            server: server.trim().to_string(),
-            tool: tool.trim().to_string(),
-            class: "unknown".into(),
-            set_by: "default".into(),
-            schema_hash: current_schema_hash.map(str::to_string),
+        if changed {
+            self.persist_locked(&guard);
         }
+        classes
     }
 
     /// On schema hash change during probe/pin, reset all saved tools for `server` to `"unknown"`.
@@ -1141,6 +1147,22 @@ mod tests {
         assert_eq!(page[1].bot_id, "bot1");
         assert_eq!(store.inbox(80).0[0].id, "c0");
         assert_eq!(store.relay_cards(), (page, total));
+    }
+
+    #[test]
+    fn bulk_classes_keep_order_and_persist_schema_resets() {
+        let path = std::env::temp_dir().join(format!("tm-bulk-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = ToolClassStore::for_test(path.clone());
+        let tools = [("list", Some("read")), ("custom", None), ("post", Some("outbound"))];
+        let classes = store.resolve_many("notes", tools, Some("v1"));
+        assert_eq!(classes.iter().map(|c| c.class.as_str()).collect::<Vec<_>>(), ["read", "unknown", "outbound"]);
+        assert_eq!(store.list_for_server("notes").len(), 2);
+        store.resolve_many("notes", tools, Some("v2"));
+        let saved = ToolClassStore::for_test(path.clone()).list_for_server("notes");
+        assert_eq!(saved.len(), 2);
+        assert!(saved.iter().all(|c| c.class == "unknown" && c.schema_hash.as_deref() == Some("v2")));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

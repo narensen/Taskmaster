@@ -338,15 +338,29 @@ pub fn tool_class(
     tool: &str,
     schema_hash: &str,
 ) -> crate::bot_cards::ToolClassEntry {
-    // A custom connector named after a preset must not inherit its permissions.
-    let preset = crate::mcp_registry::preset_by_id(&server.name).filter(|p| {
+    tool_classes(scope, server, [tool], schema_hash).pop().unwrap()
+}
+
+pub fn tool_classes<'a>(
+    scope: &str,
+    server: &UserMcpServer,
+    tools: impl IntoIterator<Item = &'a str>,
+    schema_hash: &str,
+) -> Vec<crate::bot_cards::ToolClassEntry> {
+    // Compare the configured endpoint once per probe. A matching name alone grants nothing.
+    let trusted = crate::mcp_registry::preset_by_id(&server.name).is_some_and(|p| {
         server.transport == p.transport && server.url.as_deref() == p.url
             && server.command == p.command.unwrap_or_default() && server.args == p.args
     });
-    let default = preset.and_then(|_| crate::mcp_registry::preset_tool_classification(&server.name, tool));
-    let mut class = crate::bot_cards::ToolClassStore::global().resolve(scope, tool, default, Some(schema_hash));
-    class.server.clone_from(&server.name);
-    class
+    let defaults = tools.into_iter().map(|tool| {
+        let preset = if trusted { crate::mcp_registry::preset_tool_classification(&server.name, tool) } else { None };
+        (tool, preset)
+    });
+    let mut classes = crate::bot_cards::ToolClassStore::global().resolve_many(scope, defaults, Some(schema_hash));
+    for class in &mut classes {
+        class.server.clone_from(&server.name);
+    }
+    classes
 }
 
 pub fn bot_servers(project: &Path, bot_id: &str) -> Vec<UserMcpServer> {

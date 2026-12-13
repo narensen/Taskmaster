@@ -1,6 +1,6 @@
 # Taskmaster overhaul · local milestone report
 
-The baseline is `163a1c1`. All commits are local. The numbered directories contain real Chromium screenshots at 1440 × 900 and 390 × 844 from isolated projects. The phone column shows the web app. Conversation history, subagent, attempt, tracker and review examples use scripted responses. Device testing is still due.
+The baseline is `163a1c1`. All commits are local. The numbered directories contain real Chromium screenshots at 1440 × 900 and 390 × 844 from isolated projects. The phone column shows the web app. Inbox, Models, conversation history, subagent, attempt, tracker and review examples use scripted responses. Device testing is still due.
 
 ## Evidence
 
@@ -43,12 +43,15 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | History retry | [Desktop](ui-shots/03-runs/d-history-retry.png) | [Phone](ui-shots/03-runs/m-history-retry.png) |
 | Bot chat | [Desktop](ui-shots/04-bots/d-chat.png) | [Phone](ui-shots/04-bots/m-chat.png) |
 | Bot tools | [Desktop](ui-shots/04-bots/d-bot-tools.png) | [Phone](ui-shots/04-bots/m-bot-tools.png) |
+| Inbox | [Desktop](ui-shots/04-bots/d-inbox.png) | [Phone](ui-shots/04-bots/m-inbox.png) |
+| Models | [Desktop](ui-shots/05-settings/d-models.png) | [Phone](ui-shots/05-settings/m-models.png) |
+| Draft review | [Desktop](ui-shots/04-bots/d-draft.png) | [Phone](ui-shots/04-bots/m-draft.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Local verification through bot chat
+## Local verification through Inbox and Models
 
-Workspace Clippy passed with warnings denied. All 1,020 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed four browser tests. The Expo app passed 18 logic tests, both type checks and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 139 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,022 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 19 logic tests, type checking and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 143 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -761,4 +764,118 @@ docs/ui-shots/04-bots/d-bot-tools.png | binary · 75,410 bytes
 docs/ui-shots/04-bots/d-chat.png      | binary · 70,073 bytes
 docs/ui-shots/04-bots/m-bot-tools.png | binary · 13,625 bytes
 docs/ui-shots/04-bots/m-chat.png      | binary · 45,301 bytes
+```
+
+### `63c3e12` Report bot workspace changes and full browser verification
+
+Reported bot workspace checks and the paired screenshots.
+
+```text
+docs/overhaul-progress.md | +55 -2
+```
+
+### `6a8f071` Page pending bot requests across assistants and prioritize them in relay snapshots
+
+Read requests for all bots in one page and keep unanswered items ahead of completed activity in the relay.
+
+```text
+crates/tm-daemon/src/api.rs       | +1 -0
+crates/tm-daemon/src/api/ops.rs   | +18 -0
+crates/tm-daemon/src/bot_cards.rs | +45 -3
+crates/tm-daemon/src/supabase.rs  | +3 -1
+```
+
+### `9a88a86` Read the complete JSON-RPC body in the legacy SSE fixture
+
+Read split HTTP requests completely and skip SSE replies for JSON-RPC notifications.
+
+```text
+crates/tm-daemon/src/mcp_http.rs | +38 -8
+```
+
+### `cba717a` Keep pending requests and bind draft delivery to the exact reviewed arguments
+
+Keep unanswered cards during cleanup, show complete draft fields, preserve edits after failure and reject stale sends.
+
+```text
+crates/tm-daemon/src/bot_cards.rs         | +40 -16
+mobile/scripts/mobile-logic.test.mjs      | +4 -3
+mobile/src/components/BotCardMobile.tsx   | +15 -11
+mobile/src/screens/BotsScreen.tsx         | +5 -3
+mobile/src/transport/client.ts            | +1 -0
+web/src/api.ts                            | +1 -0
+web/src/components/AssistantWorkspace.tsx | +7 -5
+web/src/components/BotCard.tsx            | +20 -10
+web/src/pages/Orb.tsx                     | +23 -10
+```
+
+### `78c8f65` Bring run decisions, bot requests and quiet watch scans into Inbox
+
+Open pending decisions from the sidebar, inspect watch outcomes and review drafts before acting.
+
+```text
+crates/tm-daemon/src/computer_team.rs | +1 -1
+web/e2e/inbox.spec.ts                 | +83 -0
+web/src/App.tsx                       | +8 -1
+web/src/api.ts                        | +4 -0
+web/src/pages/Inbox.css               | +44 -0
+web/src/pages/Inbox.tsx               | +135 -0
+```
+
+### `57423e5` Show bot decisions and recent watch scans in the phone Inbox over direct and relay connections
+
+Surface bot requests and watch summaries alongside run decisions on mobile, including the synced relay snapshot.
+
+```text
+mobile/App.tsx                        | +2 -2
+mobile/scripts/mobile-logic.test.mjs  | +18 -0
+mobile/src/components/BotRequests.tsx | +85 -0
+mobile/src/screens/RunsScreen.tsx     | +3 -1
+mobile/src/transport/client.ts        | +22 -0
+mobile/src/types.ts                   | +11 -0
+```
+
+### `84f0a58` Document Inbox, draft review and phone behavior with paired captures
+
+Documented F12 and the reviewed payload contract with paired screenshots.
+
+```text
+docs/bots-end-goal-plan.md        | +2 -1
+docs/overhaul-decisions.md        | +1 -1
+docs/ui-audit.md                  | +6 -3
+docs/ui-shots/04-bots/d-draft.png | binary · 51,917 bytes
+docs/ui-shots/04-bots/d-inbox.png | binary · 68,574 bytes
+docs/ui-shots/04-bots/m-draft.png | binary · 27,008 bytes
+docs/ui-shots/04-bots/m-inbox.png | binary · 41,686 bytes
+```
+
+### `2ff2470` Keep recent runs visible with Inbox on compact desktops and wait for Search before shortcuts
+
+Preserved recent run space at 768px height and made shortcut checks wait for the shell.
+
+```text
+web/e2e/shell.spec.ts | +2 -1
+web/src/styles.css    | +5 -0
+```
+
+### `5b13679` Give Models independent checks and retries for provider status, catalogs and profiles
+
+Bound provider and runtime requests, preserved usable results during errors and aligned provider rows.
+
+```text
+web/e2e/providers.spec.ts   | +31 -0
+web/src/api.ts              | +3 -3
+web/src/pages/Providers.css | +49 -0
+web/src/pages/Providers.tsx | +89 -75
+web/src/styles.css          | +0 -7
+```
+
+### `388f199` Record provider recovery checks and responsive Models layouts
+
+Updated F4 and recorded the desktop and mobile web layouts after retry.
+
+```text
+docs/ui-audit.md                       | +5 -4
+docs/ui-shots/05-settings/d-models.png | binary · 103,219 bytes
+docs/ui-shots/05-settings/m-models.png | binary · 50,297 bytes
 ```

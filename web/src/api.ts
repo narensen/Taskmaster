@@ -3814,6 +3814,7 @@ export interface BotsListResponse {
 }
 
 export interface BotUpsertPayload {
+  expected_custom_mcps?: string[];
   id?: string;
   name?: string;
   tagline?: string;

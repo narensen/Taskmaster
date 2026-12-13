@@ -114,14 +114,16 @@ function BotEditor({
       } else {
         const result = confirming && bot
           ? await api.resetBot(bot.id)
-          : bot ? await api.updateBot(bot.id, patch) : await api.saveBot(patch);
+          : bot ? await api.updateBot(bot.id, patch.custom_mcps ? { ...patch, expected_custom_mcps: bot.custom_mcps ?? [] } : patch) : await api.saveBot(patch);
         toast(`${confirming ? "Reset" : bot ? "Updated" : "Created"} ${result.bot.name}`);
         onSaved(result.bot);
       }
       window.dispatchEvent(new Event("taskmaster-bots-changed"));
       onClose();
     } catch (err) {
-      if (err instanceof Error && /already exists/i.test(err.message)) {
+      if (err instanceof Error && /connector access changed/i.test(err.message)) {
+        setError("Connector access changed elsewhere. Reopen this bot to review its permissions.");
+      } else if (err instanceof Error && /already exists/i.test(err.message)) {
         setError("A bot already has this name. Choose a different name.");
         nameField.current?.select();
       } else {

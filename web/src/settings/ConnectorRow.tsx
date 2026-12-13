@@ -66,9 +66,13 @@ export function ConnectorRow({ server, names, bots, refresh }: Props) {
       setError("Choose up to 24 connectors in the bot editor first.");
       return;
     }
-    await run("grant", "Couldn’t change bot access. Refresh and try again.", async () => {
-      await api.updateBot(bot.id, { custom_mcps: next });
-      await bots.refetch({ throwOnError: true });
+    await run("grant", "Couldn’t change bot access. Review the current permissions and try again.", async () => {
+      try {
+        await api.updateBot(bot.id, { custom_mcps: next, expected_custom_mcps: previous });
+        window.dispatchEvent(new Event("taskmaster-bots-changed"));
+      } finally {
+        await bots.refetch({ throwOnError: true });
+      }
     });
   }
 

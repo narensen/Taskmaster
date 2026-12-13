@@ -179,7 +179,7 @@ test("narrow screens fit long names and support explicit grants, scrolling and E
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= innerHeight)).toBe(true);
   const saved = page.waitForRequest("**/api/bots/scout");
   await dialog.getByTestId("bot-save-btn").click();
-  expect((await saved).postDataJSON()).toEqual({ capabilities: [], custom_mcps: ["calendar"] });
+  expect((await saved).postDataJSON()).toEqual({ capabilities: [], custom_mcps: ["calendar"], expected_custom_mcps: [] });
 });
 
 test("old Computer links open the owning bot and keep an older linked request reachable", async ({ page, open }) => {

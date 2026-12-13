@@ -439,6 +439,7 @@ pub struct BotUpsert {
     pub starters: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
     pub custom_mcps: Option<Vec<String>>,
+    pub expected_custom_mcps: Option<Vec<String>>,
     pub voice: Option<String>,
     pub auto_speak: Option<bool>,
     pub onboarding: Option<BotOnboarding>,
@@ -794,6 +795,10 @@ impl BotStore {
             .filter(|s| !s.is_empty())
             .and_then(|eid| guard.iter().position(|b| b.id == eid));
 
+        if let Some(expected) = &patch.expected_custom_mcps {
+            anyhow::ensure!(existing_idx.is_some_and(|idx| &guard[idx].custom_mcps == expected),
+                "Connector access changed. Reload before editing permissions.");
+        }
         let saved = if let Some(idx) = existing_idx {
             let mut b = guard[idx].clone();
             if let Some(ref name) = patch.name {
@@ -1192,6 +1197,22 @@ mod tests {
 
     fn named(name: &str) -> BotUpsert {
         BotUpsert { name: Some(name.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn stale_connector_access_cannot_restore_a_revoked_grant() {
+        let store = BotStore::open(None);
+        let bot = store.upsert(BotUpsert { custom_mcps: Some(vec!["notes".into()]), ..named("Helper") }).unwrap();
+        let mut edit = BotUpsert {
+            id: Some(bot.id.clone()),
+            expected_custom_mcps: Some(bot.custom_mcps),
+            custom_mcps: Some(vec![]),
+            ..Default::default()
+        };
+        store.upsert(edit.clone()).unwrap();
+        edit.custom_mcps = Some(vec!["notes".into(), "calendar".into()]);
+        assert!(store.upsert(edit).unwrap_err().to_string().contains("Connector access changed"));
+        assert!(store.get(&bot.id).unwrap().custom_mcps.is_empty());
     }
 
     #[test]

@@ -78,9 +78,28 @@ test("feed watches keep the chosen bot, filters, delivery and paused state after
     await expect(form.getByRole("combobox", { name: "Bot", exact: true })).toHaveValue(bot.id);
     await form.getByLabel("When items match").selectOption("summary");
     await form.getByLabel("Include any of").fill("security");
+    await form.getByText("Connector source, filters & digest schedule").click();
+    await form.getByLabel("Allow authors").fill("maintainer");
+    await form.getByLabel("Block authors").fill("spam-bot");
+    await form.getByLabel("Digest times (24h HH:MM)").fill("09:15, 18:00");
+    await form.getByLabel("Quiet hours (HH:MM-HH:MM)").fill("22:00-07:00");
     await form.getByRole("button", { name: "Save changes" }).click();
     await expect.poll(async () => (await find())?.watch?.output).toBe("summary");
-    expect(await find()).toMatchObject({ enabled: false, bot_id: bot.id, watch: { include: ["security"], exclude: ["preview"] } });
+    expect(await find()).toMatchObject({
+      enabled: false,
+      bot_id: bot.id,
+      watch: {
+        include: ["security"],
+        exclude: ["preview"],
+        authors_allow: ["maintainer"],
+        authors_block: ["spam-bot"],
+        digest_times: ["09:15", "18:00"],
+        quiet_hours: "22:00-07:00",
+      },
+    });
+    await expect(page.getByText(/Digest 09:15, 18:00 · Quiet 22:00-07:00/)).toBeVisible();
+    await page.getByRole("button", { name: "History" }).click();
+    await expect(page.getByText("Recent executions across routines and workflows")).toBeVisible();
     const downgrade = await call("computer/routines", { id: saved.id, kind: "cron", prompt: "Check", schedule: "hourly" });
     expect(downgrade.status).toBe(400);
     expect((await find())?.kind).toBe("feed");

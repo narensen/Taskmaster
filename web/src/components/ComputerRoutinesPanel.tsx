@@ -81,6 +81,12 @@ export function ComputerRoutinesPanel({
   const [nowLocal, setNowLocal] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"all" | "active" | "agent" | "done">("all");
+  const historyList = useQuery({
+    queryKey: ["routine-history"],
+    queryFn: api.computerRoutineHistory,
+    enabled: filter === "done",
+    retry: false,
+  });
   const [search, setSearch] = useState("");
 
   // Composer / editor state
@@ -182,14 +188,28 @@ export function ComputerRoutinesPanel({
     if (!prompt.trim() && !macroName.trim()) return;
     setSaveError("");
     if (kind === "feed") {
-      const urls = watchPayload(watch).sources.map(s => s.url ?? "");
-      if (!urls.length || urls.length > 12 || urls.some(url => {
+      const payload = watchPayload(watch);
+      const urlList = payload.sources.map((s) => s.url?.trim() ?? "").filter(Boolean);
+      if (!payload.sources.length || payload.sources.length > 12) {
+        return setSaveError("Enter one to twelve public HTTP or HTTPS feed addresses, or choose a connector source.");
+      }
+      if (urlList.some((url) => {
         try {
           const parsed = new URL(url);
           return !["https:", "http:"].includes(parsed.protocol) || !!parsed.username || !!parsed.password;
         } catch { return true; }
       })) return setSaveError("Enter one to twelve public HTTP or HTTPS feed addresses, one per line.");
-      if (new Set(urls).size !== urls.length) return setSaveError("Remove duplicate feed addresses.");
+      if (new Set(urlList).size !== urlList.length) return setSaveError("Remove duplicate feed addresses.");
+      const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (payload.digest_times?.some((t) => !hhmm.test(t))) {
+        return setSaveError("Use 24-hour HH:MM times for digest schedule, such as 09:00, 18:00.");
+      }
+      if (payload.quiet_hours) {
+        const parts = payload.quiet_hours.split("-");
+        if (parts.length !== 2 || !hhmm.test(parts[0]!.trim()) || !hhmm.test(parts[1]!.trim())) {
+          return setSaveError("Use HH:MM-HH:MM for quiet hours, such as 22:00-07:00.");
+        }
+      }
     }
     setSaving(true);
     try {
@@ -541,7 +561,7 @@ export function ComputerRoutinesPanel({
           <button
             type="submit"
             className="primary small"
-            disabled={saving || (!prompt.trim() && (kind === "feed" || !macroName.trim())) || (kind === "feed" && watch.saved?.sources.some(s => s.kind === "mcp"))}
+            disabled={saving || (!prompt.trim() && (kind === "feed" || !macroName.trim()))}
             data-testid="computer-routine-submit"
           >
             <Plus size={12} />{" "}
@@ -605,8 +625,10 @@ export function ComputerRoutinesPanel({
               {r.kind === "feed" && <div className="muted small">
                 {owners.get(r.bot_id ?? "taskmaster-pa") ?? (directory.data ? "Bot unavailable" : "Loading bot…")}
                 {" · "}{scheduleNames.get(r.schedule) ?? r.schedule}
-                {" · "}{r.watch?.sources.length ?? 0} {r.watch?.sources.length === 1 ? "feed" : "feeds"}
+                {" · "}{r.watch?.sources.length ?? 0} {r.watch?.sources.some((s) => s.kind === "mcp") ? (r.watch.sources.length === 1 ? "source" : "sources") : r.watch?.sources.length === 1 ? "feed" : "feeds"}
                 {" · "}{r.watch?.output === "draft" ? "Draft replies" : r.watch?.output === "page" ? "Digest page" : "Chat summary"}
+                {r.watch?.digest_times?.length ? ` · Digest ${r.watch.digest_times.join(", ")}` : ""}
+                {r.watch?.quiet_hours ? ` · Quiet ${r.watch.quiet_hours}` : ""}
               </div>}
               <div className="small muted comp-routine-desc">{r.prompt || `Macro: ${r.macro_name}`}</div>
 
@@ -734,6 +756,49 @@ export function ComputerRoutinesPanel({
             </div>
           ))}
         </div>
+      )}
+      {filter === "done" && (
+        <section className="stack" style={{ gap: 8, marginTop: 12 }} aria-label="Execution history">
+          <div className="row between gap small">
+            <strong className="small">Recent executions across routines and workflows</strong>
+            <button type="button" className="ghost small" disabled={historyList.isFetching} onClick={() => void historyList.refetch()}>
+              <RefreshCw size={11} aria-hidden /> {historyList.isFetching ? "Loading…" : "Refresh history"}
+            </button>
+          </div>
+          <Problem error={historyList.error && "Couldn’t load execution history."} onRetry={() => void historyList.refetch()} />
+          {historyList.isPending && <p role="status" className="small muted">Loading execution history…</p>}
+          {historyList.data && historyList.data.history.length === 0 && (
+            <p className="small muted">No routine or workflow executions recorded yet.</p>
+          )}
+          {historyList.data && historyList.data.history.length > 0 && (
+            <ol className="watch-results">
+              {historyList.data.history.slice(0, 30).map((entry) => (
+                <li key={entry.id} className="small">
+                  <time className="mono muted">{entry.ran_at ? new Date(entry.ran_at * 1000).toLocaleString() : "—"}</time>
+                  {" · "}<strong>{entry.name}</strong>
+                  {" · "}<span className="muted">{entry.kind}</span>
+                  {" · "}<span>{entry.outcome}</span>
+                  {entry.summary && <span className="muted"> · {entry.summary}</span>}
+                  {entry.session_id && (
+                    <>
+                      {" · "}
+                      <button
+                        type="button"
+                        className="link small"
+                        onClick={() => {
+                          if (onOpenSession) onOpenSession(entry.session_id!);
+                          else navigate(`/bots?session=${encodeURIComponent(entry.session_id!)}`);
+                        }}
+                      >
+                        Open chat
+                      </button>
+                    </>
+                  )}
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
       )}
       </>}
     </div>

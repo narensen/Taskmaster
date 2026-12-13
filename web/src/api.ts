@@ -1977,6 +1977,18 @@ export interface FeedWatch {
   backoff?: { failures: number; paused_reason?: string; next_retry_at?: number };
 }
 
+export interface RoutineHistoryEntry {
+  id: string;
+  routine_id: string;
+  name: string;
+  kind: string;
+  bot_id?: string | null;
+  outcome: string;
+  ran_at: number;
+  session_id?: string | null;
+  summary?: string | null;
+}
+
 export interface ComputerRoutine {
   id: string;
   name: string;
@@ -3015,9 +3027,15 @@ export const api = {
   runSchedule: (id: string) => call<{ run_id: string }>("POST", `/api/schedules/${enc(id)}/run`, {}),
   computerRoutines: () =>
     call<{ now_local?: string | null; routines: ComputerRoutine[] }>("GET", "/api/computer/routines"),
-  previewWatch: (watch: FeedWatch) =>
+  computerRoutineHistory: () =>
+    call<{ history: RoutineHistoryEntry[] }>("GET", "/api/computer/routines/history"),
+  previewWatch: (watch: FeedWatch, botId?: string) =>
     call<{ scanned: number; failed: number; skipped: number; matches: { title: string; delivery: "alert" | "digest" }[] }>(
-      "POST", "/api/computer/routines/preview", watch,
+      "POST",
+      botId && watch.sources.some((s) => s.kind === "mcp")
+        ? `/api/computer/routines/preview?bot_id=${enc(botId)}`
+        : "/api/computer/routines/preview",
+      watch,
     ),
   upsertComputerRoutine: (body: {
     id?: string;

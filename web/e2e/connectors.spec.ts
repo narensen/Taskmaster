@@ -59,6 +59,14 @@ test("connector status follows real HTTP checks, schema changes and bot grants",
     await check.click();
     await expect(access).toBeChecked();
     await expect(read).toBeChecked();
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+      expect(await row.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      if (process.env.CONNECTOR_SHOTS && width !== 320) {
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: process.env.CONNECTOR_SHOTS + (width === 390 ? "/m-grants.png" : "/d-grants.png"), animations: "disabled" });
+      }
+    }
     state = "changed";
     await check.click();
     await expect(status).toHaveText("tools changed");

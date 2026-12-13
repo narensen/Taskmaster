@@ -11,7 +11,9 @@ import { ConnectorRow } from "../settings/ConnectorRow";
 import "./Connectors.css";
 
 export function Connectors() {
-  const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
+  // One cached list per visible page per minute, regardless of connector count.
+  // Read the daemon’s expiring observations without contacting remote servers.
+  const loaded = useQuery({ queryKey: keys.mcpServers, queryFn: api.mcpServers, staleTime: 30_000, refetchInterval: 60_000 });
   const discovered = useCachedLoad(keys.mcpDiscover, api.discoverMcp, 60_000);
   const custom = new URLSearchParams(useSearch()).get("add") === "custom";
   const [filter, setFilter] = useState("");
@@ -20,7 +22,7 @@ export function Connectors() {
   const packs = catalog.data?.packs ?? [];
   const bots = useQuery({ queryKey: ["bots", "directory"], queryFn: api.bots, retry: false });
   const refresh = async () => {
-    await Promise.all([loaded.reload(), discovered.reload()]);
+    await Promise.all([loaded.refetch(), discovered.reload()]);
   };
   const [importing, setImporting] = useState<string | null>(null);
   const [presetCat, setPresetCat] = useState<string>("All");
@@ -133,9 +135,9 @@ export function Connectors() {
           <Link className="button primary" to="/connectors?add=custom"><Plus size={16} aria-hidden />Custom MCP</Link>}
       </header>
 
-      {loaded.loading && <p role="status">Loading connectors…</p>}
-      <Problem error={loaded.error && "Couldn’t load connectors."} onRetry={() => void loaded.reload()} />
-      {custom && <CustomConnector servers={loaded.data} onSaved={async () => {
+      {loaded.isPending && <p role="status">Loading connectors…</p>}
+      <Problem error={loaded.error && "Couldn’t load connectors."} onRetry={() => void loaded.refetch()} />
+      {custom && <CustomConnector servers={loaded.data ?? null} onSaved={async () => {
         await refresh();
         navigate("/connectors", true);
       }} />}

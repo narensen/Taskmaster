@@ -125,3 +125,30 @@ test("routine sections preserve browser history and old settings links", async (
   await expect(page).toHaveURL(/settings\?tab=computer$/);
   await expect(page.getByTestId("computer-settings-panel")).toBeVisible();
 });
+
+for (const [section, endpoint, empty] of [
+  ["workflows", "workflows", "No saved workflows yet."],
+  ["macros", "computer/macros", "No macros yet."],
+] as const) {
+  test(section + " distinguishes failed requests from empty lists", async ({ page, open }) => {
+    let fail = true;
+    await page.route("**/api/" + endpoint, route => fail
+      ? route.fulfill({status: 503, json: {error: "private diagnostic"}})
+      : route.fulfill({json: section === "workflows" ? {workflows: [], logs: []} : {macros: []}}));
+    await open("/routines?tab=" + section);
+    const alert = page.getByRole("alert").filter({hasText:"Couldn’t load"});
+    await expect(alert).toBeVisible();
+    await expect(page.getByText(empty, {exact:false})).toHaveCount(0);
+    fail = false;
+    await alert.getByRole("button", {name:"Try again"}).click();
+    await expect(page.getByText(empty, {exact:false})).toBeVisible();
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+      expect(await page.getByTestId("routines-page").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      if (process.env.WATCH_SHOTS && width !== 320) {
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: process.env.WATCH_SHOTS + (width === 390 ? "/m-" : "/d-") + section + ".png", animations:"disabled" });
+      }
+    }
+  });
+}

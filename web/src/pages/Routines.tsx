@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Problem } from "../ui";
 import { Play, RefreshCw, Trash2 } from "lucide-react";
-import { api, type SavedMacro, type WorkflowDefView, type WorkflowExecutionView } from "../api";
+import { api } from "../api";
 import { ComputerRoutinesPanel } from "../components/ComputerRoutinesPanel";
-import { toast } from "../overlay";
+import { confirmDialog, toast } from "../overlay";
 import { Link, navigate, useSearch } from "../router";
 import { SchedulesSection } from "../settings/OpsPanels";
 
@@ -16,46 +18,26 @@ const SECTIONS = {
 export function Routines() {
   const requested = new URLSearchParams(useSearch()).get("tab");
   const tab = requested && Object.hasOwn(SECTIONS, requested) ? requested : "computer";
-  const [workflows, setWorkflows] = useState<WorkflowDefView[]>([]);
-  const [wfLogs, setWfLogs] = useState<WorkflowExecutionView[]>([]);
+  const workflowList = useQuery({ queryKey: ["workflows"], queryFn: api.workflows, enabled: tab === "workflows", retry: false });
+  const { workflows = [], logs: wfLogs = [] } = workflowList.data ?? {};
+  const [saving, setSaving] = useState(false);
+  const [running, setRunning] = useState<string>();
   const [wfName, setWfName] = useState("");
   const [wfTrigger, setWfTrigger] = useState<"manual" | "webhook">("manual");
   const [wfStepKind, setWfStepKind] = useState<"run" | "shell" | "notify">("shell");
   const [wfStepCmd, setWfStepCmd] = useState("");
   const [wfSecret, setWfSecret] = useState("");
-  const [macros, setMacros] = useState<SavedMacro[]>([]);
-  const [loadingMacros, setLoadingMacros] = useState(false);
+  const macroList = useQuery({ queryKey: ["computer-macros"], queryFn: api.computerMacros, enabled: tab === "macros", retry: false });
+  const macros = macroList.data ?? [];
   const [runningMacro, setRunningMacro] = useState<string | null>(null);
-
-  const loadMacros = useCallback(async () => {
-    setLoadingMacros(true);
-    try {
-      setMacros(await api.computerMacros());
-    } catch (err) {
-      toast("Could not load macros", err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingMacros(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (tab === "macros") {
-      void loadMacros();
-    } else if (tab === "workflows") {
-      void api.workflows().then((res) => {
-        setWorkflows(res.workflows);
-        setWfLogs(res.logs);
-      }).catch(() => null);
-    }
-  }, [tab, loadMacros]);
 
   const runMacro = async (name: string) => {
     setRunningMacro(name);
     try {
       await api.runComputerMacro(name);
       toast("Macro completed", name);
-    } catch (err) {
-      toast("Macro failed", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Couldn’t run the macro. Check computer access and try again.");
     } finally {
       setRunningMacro(null);
     }
@@ -97,11 +79,11 @@ export function Routines() {
       {tab === "workflows" && (
         <div className="comp-routines-panel stack" style={{ gap: 12 }} data-testid="routines-workflows-panel">
           <form
-            className="card stack"
-            style={{ gap: 8 }}
+            className="workflow-form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (!wfName.trim() || !wfStepCmd.trim()) return;
+              if (saving || !wfName.trim() || !wfStepCmd.trim()) return;
+              setSaving(true);
               void api
                 .upsertWorkflow({
                   name: wfName.trim(),
@@ -119,49 +101,51 @@ export function Routines() {
                   ],
                 })
                 .then((r) => {
-                  setWorkflows(r.workflows);
+                  void workflowList.refetch();
                   setWfName("");
                   setWfStepCmd("");
                   setWfSecret("");
                   toast("Saved workflow", r.workflow.name);
                 })
-                .catch((err) => toast("Workflow error", String(err)));
+                .catch(() => toast("Couldn’t save the workflow. Your changes are still here."))
+                .finally(() => setSaving(false));
             }}
           >
-            <strong className="small">Create Custom Workflow</strong>
-            <div className="row gap wrap">
-              <input placeholder="Workflow name" value={wfName} onChange={(e) => setWfName(e.target.value)} style={{ flex: 1, minWidth: 160 }} />
-              <select aria-label="Trigger" value={wfTrigger} onChange={(e) => setWfTrigger(e.target.value as "manual" | "webhook")}>
-                <option value="manual">Manual trigger</option>
-                <option value="webhook">HMAC Webhook POST</option>
-              </select>
-              <select aria-label="Step kind" value={wfStepKind} onChange={(e) => setWfStepKind(e.target.value as "run" | "shell" | "notify")}>
-                <option value="shell">Shell command</option>
-                <option value="run">Launch agent run</option>
-                <option value="notify">Push notification</option>
-              </select>
+            <label>Name
+              <input aria-label="Workflow name" placeholder="Workflow name" value={wfName} onChange={e => setWfName(e.target.value)} />
+            </label>
+            <div className="comp-routine-inputs">
+              <label>Trigger
+                <select value={wfTrigger} onChange={e => setWfTrigger(e.target.value as "manual" | "webhook")}>
+                  <option value="manual">Manual</option>
+                  <option value="webhook">Signed webhook</option>
+                </select>
+              </label>
+              <label>Action
+                <select value={wfStepKind} onChange={e => setWfStepKind(e.target.value as "run" | "shell" | "notify")}>
+                  <option value="shell">Shell command</option>
+                  <option value="run">Start a run</option>
+                  <option value="notify">Send a notification</option>
+                </select>
+              </label>
             </div>
             {wfTrigger === "webhook" && (
-              <input
-                type="password"
-                placeholder="Webhook HMAC secret (stored in keychain)"
-                value={wfSecret}
-                onChange={(e) => setWfSecret(e.target.value)}
-              />
+              <label>Webhook secret
+                <input type="password" placeholder="Saved in the keychain" value={wfSecret} onChange={e => setWfSecret(e.target.value)} />
+              </label>
             )}
-            <div className="row gap">
-              <input
-                placeholder={wfStepKind === "run" ? "Prompt for launched run…" : "Command or notification message…"}
-                value={wfStepCmd}
-                onChange={(e) => setWfStepCmd(e.target.value)}
-                style={{ flex: 1 }}
-              />
-              <button type="submit" className="btn small" disabled={!wfName.trim() || !wfStepCmd.trim()}>
-                Save workflow
-              </button>
-            </div>
+            <label>{wfStepKind === "run" ? "Prompt" : wfStepKind === "shell" ? "Command" : "Message"}
+              <textarea rows={2} placeholder={wfStepKind === "run" ? "Prompt for launched run…" : "Command or notification message…"}
+                value={wfStepCmd} onChange={e => setWfStepCmd(e.target.value)} />
+            </label>
+            <button type="submit" className="primary" disabled={saving || !wfName.trim() || !wfStepCmd.trim()}>
+              {saving ? "Saving…" : "Save workflow"}
+            </button>
           </form>
 
+          {workflowList.isPending && <p role="status">Loading workflows…</p>}
+          <Problem error={workflowList.error && "Couldn’t load workflows."} onRetry={() => void workflowList.refetch()} />
+          {workflowList.isSuccess && !workflows.length && <p className="muted">No saved workflows yet.</p>}
           {workflows.map((wf) => (
             <div key={wf.id} className="comp-routine-card stack" style={{ gap: 6 }}>
               <div className="row between gap wrap">
@@ -174,26 +158,31 @@ export function Routines() {
                   <button
                     type="button"
                     className="small"
-                    onClick={() =>
-                      void api
-                        .triggerWorkflow(wf.id)
-                        .then((r) => {
-                          setWfLogs((prev) => [r.execution, ...prev]);
-                          toast(r.execution.ok ? "Workflow finished" : "Workflow failed");
-                        })
-                        .catch((err) => toast("Trigger failed", String(err)))
-                    }
+                    disabled={!!running}
+                    onClick={async () => {
+                      setRunning(wf.id);
+                      try {
+                        const { execution } = await api.triggerWorkflow(wf.id);
+                        toast(execution.ok ? "Workflow finished" : "Workflow failed");
+                        await workflowList.refetch();
+                      } catch {
+                        toast("Couldn’t confirm the run. Check recent executions before retrying.");
+                      } finally {
+                        setRunning(undefined);
+                      }
+                    }}
                   >
                     <Play size={11} /> Trigger
                   </button>
                   <button
                     type="button"
                     className="ghost small"
-                    onClick={() =>
-                      void api
-                        .deleteWorkflow(wf.id)
-                        .then(() => setWorkflows((prev) => prev.filter((x) => x.id !== wf.id)))
-                    }
+                    disabled={running === wf.id}
+                    aria-label={`Delete ${wf.name}`}
+                    onClick={async () => {
+                      if (!await confirmDialog({ title: "Delete " + wf.name + "?", body: "This removes the workflow and stops its triggers.", confirmLabel: "Delete", danger: true })) return;
+                      await api.deleteWorkflow(wf.id).then(() => workflowList.refetch(), () => toast("Couldn’t delete the workflow"));
+                    }}
                   >
                     <Trash2 size={11} />
                   </button>
@@ -225,11 +214,12 @@ export function Routines() {
         <div className="comp-routines-panel" data-testid="routines-macros-panel">
           <div className="comp-logs-bar">
             <span className="small muted">Run a recorded sequence or use it in a routine.</span>
-            <button type="button" className="ghost small" disabled={loadingMacros} onClick={() => void loadMacros()}>
-              <RefreshCw size={12} /> {loadingMacros ? "Loading…" : "Refresh"}
+            <button type="button" className="ghost small" disabled={macroList.isFetching} onClick={() => void macroList.refetch()}>
+              <RefreshCw size={12} /> {macroList.isFetching ? "Loading…" : "Refresh"}
             </button>
           </div>
-          {macros.length === 0 ? (
+          <Problem error={macroList.error && "Couldn’t load saved macros."} onRetry={() => void macroList.refetch()} />
+          {!macroList.data ? null : macros.length === 0 ? (
             <div className="comp-drawer-placeholder small muted">
               No macros yet. Ask a bot with computer access to record a sequence.
             </div>
@@ -255,7 +245,10 @@ export function Routines() {
                       <button
                         type="button"
                         className="ghost small"
-                        onClick={() => void api.removeComputerMacro(m.name).then(() => loadMacros())}
+                        onClick={async () => {
+                          if (!await confirmDialog({ title: "Delete " + m.name + "?", body: "Routines using this macro will need another recording.", confirmLabel: "Delete", danger: true })) return;
+                          await api.removeComputerMacro(m.name).then(() => macroList.refetch(), () => toast("Couldn’t delete the macro"));
+                        }}
                         aria-label={`Delete macro ${m.name}`}
                       >
                         <Trash2 size={11} />

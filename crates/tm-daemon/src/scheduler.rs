@@ -1116,6 +1116,8 @@ pub fn upsert_routine_at(path: &Path, mut item: ComputerRoutine, now: &WallClock
         if item.webhook_token.is_none() {
             item.webhook_token = existing.webhook_token.clone();
         }
+        // Editing after a scan must not make the current minute due again.
+        item.last_slot_minute = existing.last_slot_minute;
         if item.last_watch_mtime.is_none() && item.watch_path == existing.watch_path {
             item.last_watch_mtime = existing.last_watch_mtime;
         }
@@ -1228,23 +1230,24 @@ pub fn record_routine_status(id: &str, session_id: Option<&str>, status: &str) {
     }
 }
 
-fn update_routine_watch_state(id: &str, watch: crate::watch_engine::WatchSpec) {
-    let Ok(path) = routines_path() else { return };
+/// A scan can finish after an edit, pause, deletion or another manual scan.
+/// Only the claim still on disk may advance cursors or deliver results.
+fn update_routine_watch_state_at(
+    path: &Path,
+    claimed: &ComputerRoutine,
+    watch: &crate::watch_engine::WatchSpec,
+) -> Result<bool> {
     let _g = routine_lock().lock().unwrap();
-    let mut list: Vec<ComputerRoutine> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let mut changed = false;
-    for r in &mut list {
-        if r.id == id {
-            r.watch = Some(watch.clone());
-            changed = true;
-        }
+    let mut list: Vec<ComputerRoutine> = serde_json::from_slice(&std::fs::read(path)?)?;
+    let Some(current) = list.iter_mut().find(|r| r.id == claimed.id) else {
+        return Ok(false);
+    };
+    if current != claimed {
+        return Ok(false);
     }
-    if changed {
-        let _ = write_json_atomic(&path, &list);
-    }
+    current.watch = Some(watch.clone());
+    write_json_atomic(path, &list)?;
+    Ok(true)
 }
 
 pub fn claim_due_routines_at(
@@ -1407,6 +1410,9 @@ async fn execute_claimed_routine_with_options(
                 Some(err),
                 now_unix,
             );
+            if !update_routine_watch_state_at(&routines_path()?, &routine, &next_watch)? {
+                return Ok(None);
+            }
             let paused_reason = next_watch.backoff.paused_reason.clone();
             let _ = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
                 &next_watch,
@@ -1423,7 +1429,6 @@ async fn execute_claimed_routine_with_options(
                 None,
                 Some(err.clone()),
             );
-            update_routine_watch_state(&rid_w, next_watch);
             record_routine_status(&rid_w, None, if paused_reason.is_some() { "paused" } else { "failed" });
             if let Some(reason) = paused_reason {
                 crate::notify::push_inbox(
@@ -1436,10 +1441,12 @@ async fn execute_claimed_routine_with_options(
             return Ok(None);
         }
 
+        watch.backoff = crate::watch_engine::WatchBackoff::default();
+        if !update_routine_watch_state_at(&routines_path()?, &routine, &watch)? {
+            return Ok(None);
+        }
         let (scored_survivors, new_cnt, dropped) =
             crate::watch_engine::WatchEngineStore::global().filter_and_score_new_items(&watch, &fetched, now_unix);
-        watch.backoff = crate::watch_engine::WatchBackoff::default();
-        update_routine_watch_state(&rid_w, watch.clone());
 
         let digest_due = crate::watch_engine::is_digest_due(&watch.digest_times, now_clock.hour, now_clock.min);
         let in_quiet = !manual_trigger
@@ -2624,7 +2631,7 @@ mod tests {
             ComputerRoutine {
                 name: "Feed Watch".into(),
                 kind: "feed".into(),
-                schedule: "*/15 * * * *".into(),
+                schedule: "* * * * *".into(),
                 prompt: "Check feed".into(),
                 watch: Some(crate::watch_engine::WatchSpec {
                     routine_id: String::new(),
@@ -2648,6 +2655,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(feed.watch.as_ref().unwrap().routine_id, feed.id);
+        let claim = claim_due_routines_at(&rpath, &now, &active, false).pop().unwrap();
+        assert_eq!(claim.id, feed.id);
+        let mut progress = claim.watch.clone().unwrap();
+        progress.backoff.failures = 1;
+        assert!(update_routine_watch_state_at(&rpath, &claim, &progress).unwrap());
+
+        let mut edit = feed;
+        edit.watch.as_mut().unwrap().include = vec!["release".into()];
+        upsert_routine_at(&rpath, edit, &now).unwrap();
+        assert!(!update_routine_watch_state_at(&rpath, &claim, &progress).unwrap());
+        assert!(claim_due_routines_at(&rpath, &now, &active, false).is_empty());
+        let saved = list_routines_at(&rpath, &now).into_iter().find(|r| r.id == claim.id).unwrap();
+        assert_eq!(saved.watch.unwrap().include, ["release"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

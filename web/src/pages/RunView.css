@@ -281,3 +281,15 @@
   .run-thread .past-turn-meta { grid-area: 1 / 3; justify-self: end; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .run-thread .past-turn-head .agent-ico { grid-area: 1 / 4; }
 }
+
+/* Keep plan metadata and file globs as clean inline text without boxed pill frames */
+.shell .run :is(.plan-pill, .plan-dep-pill, .glob-file) {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  padding: 0 !important;
+  color: var(--muted);
+}
+.shell .run .glob-file.edited {
+  color: var(--ink-2);
+}

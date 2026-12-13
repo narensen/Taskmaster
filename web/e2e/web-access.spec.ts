@@ -10,7 +10,7 @@ test("Settings Web access persists provider, vaulted key, roles, allowlist and R
   test.setTimeout(90_000);
 
   // 1. Settings -> Web access: configure provider, vaulted API key, role matrix, and allowlist
-  await open("/settings");
+  await open("/settings#web-access");
   const section = page.getByTestId("web-access-section");
   await expect(section).toBeVisible();
 

@@ -11978,32 +11978,8 @@ button.tm-confirm-danger:hover:not(:disabled) {
   color: var(--bg);
 }
 
-.settings-bar-jumps {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow-x: auto;
-  padding: 1px 2px;
-}
 
-.settings-jump-pill {
-  flex: none;
-  font-size: 14px;
-  color: var(--muted);
-  text-decoration: none;
-  padding: 2px 9px;
-  border-radius: 0;
-  border: 1px solid var(--line);
-  background: transparent;
-  white-space: nowrap;
-  transition: color 80ms ease, border-color 80ms ease;
-}
 
-.settings-jump-pill:hover {
-  color: var(--ink);
-  border-color: var(--ink);
-  text-decoration: none;
-}
 
 .settings-content-wrap {
   width: 100%;
@@ -12625,25 +12601,7 @@ body {
   content: none;
 }
 
-.settings-bar-jumps {
-  padding: 8px 0 10px;
-  gap: 14px;
-  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
-}
 
-.settings-jump-pill {
-  border: 0;
-  border-radius: 0;
-  padding: 2px 0;
-  font-size: 14px;
-  color: var(--muted);
-}
-.settings-jump-pill:hover {
-  color: var(--ink);
-  border-color: transparent;
-  text-decoration: underline;
-  text-underline-offset: 4px;
-}
 
 /* 7. Run Studio Lens Bar — crisp hairline tabs */
 .lens-bar {
@@ -13480,28 +13438,7 @@ a.flow-top-perm:hover {
   display: none;
 }
 
-.settings-bar-indicator {
-  position: absolute;
-  left: 0;
-  bottom: 0;
-  width: 1px;
-  height: 2px;
-  background: var(--ink);
-  transform-origin: left center;
-  will-change: transform;
-  pointer-events: none;
-  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
-}
 
-.settings-bar-jumps {
-  height: 32px;
-  min-height: 32px;
-  align-items: center;
-  scrollbar-width: none;
-}
-.settings-bar-jumps::-webkit-scrollbar {
-  display: none;
-}
 
 .settings-modern .settings-section {
   box-shadow: none;
@@ -13985,13 +13922,6 @@ a.flow-top-perm:hover {
   font-weight: 560;
 }
 
-.settings-bar-jumps {
-  padding: 8px 0;
-  gap: 14px;
-  height: auto;
-  min-height: 32px;
-  border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
-}
 
 .settings-modern .settings-tab-pane {
   gap: 0;
@@ -14731,26 +14661,6 @@ button.side-foot-ico-btn:hover:not(:disabled) {
   width: 100%;
   text-align: left;
 }
-.settings-bar-indicator { display: none; }
-.settings-bar-jumps {
-  flex-direction: column;
-  align-items: flex-start;
-  border: 0;
-  padding: 8px 0 0;
-  height: auto;
-  overflow: visible;
-  gap: 2px;
-}
-.settings-bar-jumps .settings-jump-pill {
-  width: 100%;
-  justify-content: flex-start;
-  text-align: left;
-  white-space: normal;
-  border: 0;
-  border-radius: 8px;
-  padding: 4px 8px;
-  min-height: 28px;
-}
 .settings-modern .settings-section,
 .settings-modern .settings-head,
 .settings-modern .settings-body,
@@ -14837,8 +14747,7 @@ button.accent:hover:not(:disabled),
 }
 .settings-bar-tab.on::after,
 .home-tab.on::after,
-.lens-tab.on::after,
-.settings-bar-indicator {
+.lens-tab.on::after {
   content: none;
   background: transparent;
   height: 0;
@@ -15066,8 +14975,6 @@ button.send-btn,
 .home-mode button,
 .home-mode .home-mode-link,
 .settings-bar-tab,
-.settings-jump-pill,
-.settings-bar-jumps .settings-jump-pill,
 .lens-tab,
 .panel-tab,
 .panel-tab-name,
@@ -17955,8 +17862,7 @@ html.theme-dark {
   color: var(--ink-2);
 }
 
-.shell .settings-bar-tab,
-.shell .settings-jump-pill {
+.shell .settings-bar-tab {
   border-radius: var(--r-ctl);
 }
 
@@ -18115,7 +18021,6 @@ html.theme-light {
 .shell .lens-tab:focus-visible,
 .shell .filter-chip:focus-visible,
 .shell .settings-bar-tab:focus-visible,
-.shell .settings-jump-pill:focus-visible,
 .shell .pop-item:focus-visible {
   outline: none !important;
   box-shadow: inset 0 0 0 1.5px var(--line-strong) !important;
@@ -18727,35 +18632,9 @@ html.theme-light {
 }
 
 /* 11. Settings & Providers Refinement */
-.shell .settings-bar-jumps {
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
 
-.shell .settings-jumps-label {
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  font-weight: 600;
-  color: var(--muted);
-  padding: 2px 10px 4px;
-}
 
-.shell .settings-jump-pill {
-  font-size: 12.5px !important;
-  padding: 5px 10px !important;
-  color: var(--muted);
-  text-decoration: none;
-}
 
-.shell .settings-jump-pill:hover {
-  background: var(--bg-hover);
-  color: var(--ink);
-}
 
 .shell .settings-ver-chip {
   display: inline-flex;
@@ -27299,7 +27178,6 @@ a,
     overflow: visible;
   }
   .settings-modern .settings-bar-tab { min-height: 44px; padding-inline: 8px; }
-  .settings-modern .settings-bar-jumps:has(a:only-of-type) { display: none; }
 }
 .shell.theme-dark .settings-modern .settings-bar-tab.on {
   background: var(--bg-active);

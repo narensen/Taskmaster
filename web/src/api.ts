@@ -2667,7 +2667,7 @@ export const api = {
   /** Save role choices. Roles left out keep what was saved; an empty string forgets one. */
   setRoleDefaults: (body: { roles: Partial<Roles>; models?: Models }) => call<DaemonSettings>("POST", "/api/settings", body),
   setApprovals: (body: { approvals?: ApprovalMode; approval_timeout_secs?: number; approvals_master_answers?: boolean }) =>
-    call("POST", "/api/settings", body),
+    call<DaemonSettings>("POST", "/api/settings", body),
   setChecker: (enabled: boolean) => call<DaemonSettings>("POST", "/api/settings", { checker: enabled }),
   setCodeMode: (enabled: boolean) => call<DaemonSettings>("POST", "/api/settings", { code_mode: enabled }),
   setSandbox: (change: { shell?: boolean; package_indexes?: boolean }) => call<DaemonSettings>("POST", "/api/settings", { sandbox: change }),

@@ -36,7 +36,8 @@ test("the model scorecard shows an empty state before any run", async ({ open, p
 });
 
 test("the worker sandbox's shell and package indexes are on by default and each can be turned off", async ({ open, page, daemon }) => {
-  await open("/settings");
+  await open("/settings?tab=agents#sandbox");
+  await expect(page.getByRole("tab", { name: "Permissions" })).toHaveAttribute("aria-selected", "true");
   const shell = page.getByTestId("sandbox-shell-setting").getByRole("switch", { name: "Let builders run commands in the sandbox" });
   const indexes = page.getByTestId("sandbox-indexes-setting").getByRole("switch", { name: "Let fetch tools reach package indexes" });
   await expect(shell).toHaveAttribute("aria-checked", "true");
@@ -71,7 +72,7 @@ test("in the desktop app, Settings shows an available update with its notes and 
       },
     };
   });
-  await open("/settings");
+  await open("/settings?tab=help");
   const updates = page.getByTestId("updates");
   await expect(updates).toContainText("This is Taskmaster 0.4.0");
   await expect(updates).toContainText("Update available: 0.5.0");
@@ -82,9 +83,11 @@ test("in the desktop app, Settings shows an available update with its notes and 
   expect(calls).toContain("install_update");
 });
 
-test("in a browser there is no Updates section", async ({ open, page }) => {
+test("Help offers daemon updates in the browser", async ({ open, page }) => {
   await open("/settings");
   await expect(page.getByRole("heading", { name: "Mid-tier checker" })).toBeVisible();
+  await page.getByRole("tab", { name: "Help" }).click();
+  await expect(page.getByTestId("daemon-updates")).toBeVisible();
   await expect(page.getByTestId("updates")).toHaveCount(0);
 });
 
@@ -97,15 +100,18 @@ test("the master answering low-risk questions and the Labs suggestion are off by
     };
   const master = page.getByTestId("approvals-master").getByRole("switch");
   const labs = page.getByTestId("labs-suggest").getByRole("switch");
-  await expect(master).toHaveAttribute("aria-checked", "false");
   await expect(labs).toHaveAttribute("aria-checked", "false");
-  await master.click();
   await labs.click();
-  await expect(master).toHaveAttribute("aria-checked", "true");
   await expect(labs).toHaveAttribute("aria-checked", "true");
+  await page.getByRole("tab", { name: "Permissions" }).click();
+  await expect(master).toHaveAttribute("aria-checked", "false");
+  await master.click();
+  await expect(master).toHaveAttribute("aria-checked", "true");
   expect(await read()).toMatchObject({ approvals: { master_answers: true }, labs: { suggest_next: true } });
   // Back to the defaults for the other tests.
   await master.click();
+  await expect(master).toHaveAttribute("aria-checked", "false");
+  await page.getByRole("tab", { name: "Agents" }).click();
   await labs.click();
   await expect.poll(async () => (await read()).approvals.master_answers).toBe(false);
   await expect.poll(async () => (await read()).labs.suggest_next).toBe(false);
@@ -153,4 +159,51 @@ test("Settings navigation clears the form when a phone scrolls to Computer", asy
     expect(await panel.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     if (width < 500) expect(await select.evaluate(el => el.clientWidth)).toBeGreaterThan(200);
   }
+});
+
+test("Settings keeps category changes from direct links and focuses search results", async ({ open, page }) => {
+  await open("/settings?tab=computer");
+  const agents = page.getByRole("tab", { name: "Agents" });
+  await agents.click();
+  await expect(agents).toHaveAttribute("aria-selected", "true");
+  await agents.press("ArrowDown");
+  await expect(page.getByRole("tab", { name: "Permissions" })).toBeFocused();
+  await page.reload();
+  await expect(page.getByTestId("approval-policy")).toBeVisible();
+  const search = page.getByRole("searchbox", { name: "Find a setting" });
+  await search.fill("time limit");
+  await search.press("Enter");
+  await expect(page.locator("#time-limit")).toBeFocused();
+  await expect(agents).toHaveAttribute("aria-selected", "true");
+});
+
+test("Settings puts controls within reach at desktop and phone widths", async ({ open, page }) => {
+  for (const width of [1440, 390, 320]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+    await open("/settings");
+    for (const [tab, selector] of [["agents", ".role-line"], ["permissions", "#tool-approvals button"], ["computer", "#computer-use button"]] as const) {
+      if (width < 800) await page.getByLabel("Settings category").selectOption(tab);
+      else await page.getByTestId("settings-tab-" + tab).click();
+      await expect(page.locator(selector).first()).toBeInViewport();
+      await expect(page.locator(".settings-modern")).toBeVisible();
+      expect(await page.locator(".settings-modern").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      if (process.env.SETTINGS_SHOTS && width !== 320) {
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: process.env.SETTINGS_SHOTS + (width === 390 ? "/m-" : "/d-") + tab + ".png", animations: "disabled" });
+      }
+    }
+  }
+});
+
+test("a rejected approval change leaves the saved policy selected", async ({ open, page }) => {
+  await page.route("**/api/settings", route => route.request().method() === "POST"
+    ? route.fulfill({ status: 503, json: { error: "internal detail" } })
+    : route.continue());
+  await open("/settings#tool-approvals");
+  const group = page.getByRole("radiogroup", { name: "Approval mode" });
+  const saved = await group.getByRole("radio", { checked: true }).innerText();
+  await group.getByRole("radio", { checked: false }).first().click();
+  await expect(page.getByRole("alert").filter({ hasText: "Couldn’t save tool approvals" })).toBeVisible();
+  await expect(group.getByRole("radio", { checked: true })).toHaveText(saved);
+  await expect(page.getByText("internal detail")).toHaveCount(0);
 });

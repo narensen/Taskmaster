@@ -1,4 +1,4 @@
-import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Bell,
@@ -9,6 +9,7 @@ import {
   Palette,
   Plug,
   Search,
+  ShieldCheck,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -42,11 +43,11 @@ import { WebAccessSection } from "../settings/WebAccessSection";
 import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { UserMemoryPanel } from "../components/UserMemoryPanel";
 import { Problem, Switch } from "../ui";
-import { useSearch } from "../router";
+import "./Settings.css";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
-type TabId = "agents" | "computer" | "memory" | "connection" | "tools" | "operations" | "appearance" | "alerts" | "help";
+type TabId = "permissions" | "agents" | "computer" | "memory" | "connection" | "tools" | "operations" | "appearance" | "alerts" | "help";
 
 interface TabDef {
   id: TabId;
@@ -60,28 +61,67 @@ const TABS: TabDef[] = [
   {
     id: "agents",
     label: "Agents",
-    note: "Providers, approvals, sandbox, checker, and web access.",
+    note: "Choose who works on this project and how runs finish.",
     icon: Cpu,
     items: [
       ["providers-for-each-role", "Providers for each role"],
-      ["tool-approvals", "Tool approvals"],
       ["time-limit", "Agent time limit"],
       ["settle", "Settling runs"],
       ["labs", "Labs"],
       ["checker", "Mid-tier checker"],
       ["code-mode", "Code Mode"],
+    ],
+  },
+  {
+    id: "permissions",
+    label: "Permissions",
+    note: "Decide what agents can do and what data can leave this computer.",
+    icon: ShieldCheck,
+    items: [
+      ["tool-approvals", "Tool approvals"],
       ["sandbox", "Worker sandbox"],
       ["web-access", "Web access"],
-      ["rsi", "True RSI"],
+      ["rsi", "Error reports"],
       ["telemetry", "Telemetry"],
+    ],
+  },
+  {
+    id: "appearance",
+    label: "Appearance",
+    note: "Chat send behavior, motion, density, theme, text size, diff layout, and workspace modules.",
+    icon: Palette,
+    items: [
+      ["chat", "Chat"],
+      ["motion", "Motion"],
+      ["density", "Density"],
+      ["theme", "Theme"],
+      ["dark-surface-tone", "Dark surface tone"],
+      ["run-view", "Run view"],
+      ["theme-studio", "Theme Studio"],
+      ["language", "Language"],
+      ["text-size", "Text size"],
+      ["diff-layout", "Diff layout"],
+      ["personal-assistant-bots", "Personal Assistant & Bots"],
+    ],
+  },
+  {
+    id: "alerts",
+    label: "Alerts",
+    note: "Desktop notifications, daemon webhooks, and sound.",
+    icon: Bell,
+    items: [
+      ["notifications", "Notifications"],
+      ["daemon-alerts", "Daemon webhooks"],
+      ["sound", "Sound"],
+      ["voice", "Voice"],
     ],
   },
   {
     id: "computer",
     label: "Computer",
-    note: "Dedicated Computer models, desktop safety, presentations, and routines.",
+    note: "Manage desktop access and defaults for routines.",
     icon: Monitor,
-    items: [["computer-settings", "Computer & Routines"]],
+    items: [["computer-use", "Local computer use"], ["computer-settings", "Computer & Routines"]],
   },
   {
     id: "memory",
@@ -129,51 +169,22 @@ const TABS: TabDef[] = [
     ],
   },
   {
-    id: "appearance",
-    label: "Appearance",
-    note: "Chat send behavior, motion, density, theme, text size, diff layout, and workspace modules.",
-    icon: Palette,
-    items: [
-      ["chat", "Chat"],
-      ["motion", "Motion"],
-      ["density", "Density"],
-      ["theme", "Theme"],
-      ["text-size", "Text size"],
-      ["diff-layout", "Diff layout"],
-      ["personal-assistant-bots", "Personal Assistant & Bots"],
-    ],
-  },
-  {
-    id: "alerts",
-    label: "Alerts",
-    note: "Desktop notifications, daemon webhooks, and sound.",
-    icon: Bell,
-    items: [
-      ["notifications", "Notifications"],
-      ["daemon-alerts", "Daemon webhooks"],
-      ["sound", "Sound"],
-    ],
-  },
-  {
     id: "help",
-    label: "Keybindings",
-    note: "Keyboard shortcuts across Taskmaster.",
+    label: "Help",
+    note: "Updates and keyboard shortcuts.",
     icon: Keyboard,
-    items: [["keybindings", "Keybindings"]],
+    items: [["updates", "Updates"], ["keybindings", "Keybindings"]],
   },
 ];
 
-const SECTION_TO_TAB: Record<string, TabId> = Object.fromEntries(
-  TABS.flatMap((t) => t.items.map(([id]) => [id, t.id])),
-) as Record<string, TabId>;
+const SECTION_TO_TAB = new Map(TABS.flatMap(t => t.items.map(([id]) => [id, t.id] as const)));
 
-function initialTab(): TabId {
-  const params = new URLSearchParams(window.location.search);
-  const rawTab = params.get("tab") as TabId | null;
-  if (rawTab && TABS.some((t) => t.id === rawTab)) return rawTab;
-  const hash = decodeURIComponent(window.location.hash.replace(/^#/, ""));
-  if (hash && SECTION_TO_TAB[hash]) return SECTION_TO_TAB[hash];
-  return "agents";
+function readCategory() {
+  const requested = new URLSearchParams(window.location.search).get("tab");
+  const anchor = window.location.hash.slice(1);
+  const owner = SECTION_TO_TAB.get(anchor);
+  const tab = owner ?? TABS.find(t => t.id === requested)?.id ?? "agents";
+  return { tab, section: owner ? anchor : "" };
 }
 
 const KEYS: [string, string][] = [
@@ -376,7 +387,7 @@ function ComputerUseSection() {
   const caps = loaded.data;
   const [busy, setBusy] = useState(false);
   const [mutError, setMutError] = useState<string | null>(null);
-  const error = mutError ?? loaded.error?.message ?? null;
+  const error = mutError ?? (loaded.error && "Couldn’t check desktop access.");
 
   const toggle = async (next: boolean) => {
     setBusy(true);
@@ -385,8 +396,8 @@ function ComputerUseSection() {
       const updated = await api.setComputerUse(next);
       loaded.setData(updated);
       toast(updated.enabled ? "Local computer use enabled" : "Local computer use disabled");
-    } catch (err) {
-      setMutError(err instanceof Error ? err.message : String(err));
+    } catch {
+      setMutError("Couldn’t change desktop access. Try the switch again.");
     } finally {
       setBusy(false);
     }
@@ -396,7 +407,7 @@ function ComputerUseSection() {
     <Section
       id="computer-use"
       title="Local computer use"
-      note="Opt-in desktop control (computer_screen and computer_act): lets Master and Workers see the screen, move/click the cursor, type, press hotkeys, focus windows like Cursor or VS Code, and use the clipboard. Off by default."
+      note="Agents can see your screen, use the mouse and keyboard, switch windows and access the clipboard."
     >
       <div className="update-box" data-testid="computer-use-section">
         <div className="row gap wrap">
@@ -407,24 +418,21 @@ function ComputerUseSection() {
               label="Allow agents to see the screen and control cursor and keyboard"
               onChange={(next) => void toggle(next)}
             />
-            <span className="strong">Allow agents to see the screen and control cursor &amp; keyboard</span>
+            <span className="strong">Allow desktop control</span>
           </div>
         </div>
         {caps && (
-          <div className="small muted" style={{ marginTop: 8 }}>
+          <details className="small muted">
+            <summary>{caps.install_hint ? "Missing desktop tools" : "Desktop tools"}</summary>
             Backends: screen <code className="mono">{caps.screenshot_backend ?? "missing"}</code> · cursor{" "}
             <code className="mono">{caps.pointer_backend ?? "missing"}</code> · keyboard{" "}
             <code className="mono">{caps.keyboard_backend ?? "missing"}</code> · windows{" "}
             <code className="mono">{caps.window_backend ?? "missing"}</code> · clipboard{" "}
             <code className="mono">{caps.clipboard_backend ?? "missing"}</code>
-          </div>
+            {caps.install_hint && <p>Install missing tools with <code className="mono">{caps.install_hint}</code></p>}
+          </details>
         )}
-        {caps?.install_hint && (
-          <div className="small muted" style={{ marginTop: 6 }}>
-            Missing desktop tools — install with: <code className="mono">{caps.install_hint}</code>
-          </div>
-        )}
-        {error && <div className="error-line small">{error}</div>}
+        <Problem error={error} onRetry={loaded.error ? () => void loaded.reload() : undefined} />
       </div>
     </Section>
   );
@@ -1327,39 +1335,9 @@ const HelpTab = memo(function HelpTab() {
   );
 });
 
-const AgentsTab = memo(function AgentsTab({
-  daemon,
-  onRefetchSettings,
-}: {
-  daemon: { data: DaemonSettings | undefined; setData: (next: DaemonSettings) => void };
-  onRefetchSettings: () => void;
-}) {
-  const savedPolicy = daemon.data?.approvals;
-  const [policy, setPolicy] = useState<{ mode: ApprovalMode; timeout: string } | null>(null);
-  const [policyError, setPolicyError] = useState<string | null>(null);
-  const editingTimeout = useRef(false);
-  useEffect(() => {
-    if (savedPolicy && !editingTimeout.current) setPolicy({ mode: savedPolicy.mode, timeout: String(savedPolicy.timeout_secs) });
-  }, [savedPolicy?.mode, savedPolicy?.timeout_secs]); // eslint-disable-line react-hooks/exhaustive-deps
+type SettingsSource = { data: DaemonSettings | undefined; setData: (next: DaemonSettings) => void };
 
-  const savePolicy = (next: { mode: ApprovalMode; timeout: string }) => {
-    setPolicy(next);
-    const secs = Number(next.timeout);
-    if (!Number.isInteger(secs) || secs < 1 || secs > 86400) {
-      setPolicyError("Use a whole number of seconds from 1 to 86400.");
-      return;
-    }
-    setPolicyError(null);
-    if (savedPolicy && savedPolicy.mode === next.mode && savedPolicy.timeout_secs === secs) return;
-    api.setApprovals({ approvals: next.mode, approval_timeout_secs: secs }).then(
-      () => {
-        onRefetchSettings();
-        toast("Tool approvals saved", `${approvalLabel(next.mode)}, denied after ${secs}s`);
-      },
-      (err) => toast("Tool approvals were not saved", err instanceof Error ? err.message : String(err)),
-    );
-  };
-
+const AgentsTab = memo(function AgentsTab({ daemon }: { daemon: SettingsSource }) {
   const roleProviders = useProviders();
   const saved = savedChoice(daemon.data);
   const roleSaveSeq = useRef(0);
@@ -1386,340 +1364,374 @@ const AgentsTab = memo(function AgentsTab({
           2500,
         );
       },
-      (err) => {
+      () => {
         if (seq === roleSaveSeq.current && before) queryClient.setQueryData(qk.settings, before);
-        toast("The choice was not saved", err instanceof Error ? err.message : String(err));
+        toast("Couldn’t save the provider. Try again.");
       },
     );
   };
 
   return (
     <>
-              {isDesktop() ? <Updates /> : <DaemonUpdates />}
-              <ComputerUseSection />
+      <Section title="Providers for each role" note="These defaults apply to new runs in this project. You can change them for a single run.">
+        <Problem error={roleProviders.error && "Couldn’t load providers."} onRetry={() => void roleProviders.refetch()} />
+        <div className="role-table">
+          {ALL_ROLES.map((role) => {
+            const meta = ROLES.find((r) => r.id === role)!;
+            return (
+              <div key={role} className="role-line">
+                <span className="role-line-name">
+                  <RoleMark role={role} size={13} />
+                  {meta.label}
+                </span>
+                <span className="role-line-hint">{meta.hint}</span>
+                <ProviderPicker label={`${meta.label} provider`} providers={roleProviders.data ?? []} loading={roleProviders.isLoading} value={saved[role] ?? null} onChange={(pick) => saveRole(role, pick)} />
+                {saved[role] && (
+                  <button type="button" className="ghost small" aria-label={`Clear ${meta.label} provider`} onClick={() => saveRole(role, null)}>
+                    Clear
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </Section>
 
-              <Section title="Providers for each role" note="Kept for this project by the daemon. New Run starts from these, and you can change any of them there for one run. Nothing is chosen for you.">
-                <Problem error={roleProviders.error} onRetry={() => void roleProviders.refetch()} />
-                <div className="role-table">
-                  {ALL_ROLES.map((role) => {
-                    const meta = ROLES.find((r) => r.id === role)!;
-                    return (
-                      <div key={role} className="role-line">
-                        <span className="role-line-name">
-                          <RoleMark role={role} size={13} />
-                          {meta.label}
-                        </span>
-                        <span className="role-line-hint">{meta.hint}</span>
-                        <ProviderPicker label={`${meta.label} provider`} providers={roleProviders.data ?? []} loading={roleProviders.isLoading} value={saved[role] ?? null} onChange={(pick) => saveRole(role, pick)} />
-                        <button type="button" className="ghost small" disabled={!saved[role]} onClick={() => saveRole(role, null)}>
-                          Forget
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </Section>
+      {daemon.data && (
+        <Section
+          id="time-limit"
+          title="Agent time limit"
+          note="Limit each agent call or let it run until it finishes."
+        >
+          <div className="row gap small" data-testid="time-limit">
+            <span className="muted">Stop an agent after</span>
+            <SelectMenu
+              ariaLabel="Agent time limit"
+              value={String(daemon.data.agents?.timeout_secs ?? 0)}
+              onChange={(v) => {
+                const secs = Number(v);
+                void api.setAgentTimeout(secs).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast("Agent time limit saved", secs === 0 ? "No limit for new runs" : `${limitLabel(secs)} for new runs`);
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                );
+              }}
+              options={limitChoices(daemon.data.agents?.timeout_secs ?? 0).map((secs) => ({
+                value: String(secs),
+                label: limitLabel(secs),
+              }))}
+            />
+          </div>
+        </Section>
+      )}
 
-              {policy && (
-                <Section
-                  title="Tool approvals"
-                  note="Risky tool calls (a shell command, a write outside the worktree) wait for you on the run page; no answer in time is a denial. Ask on every call stops before each one; Approvals off keeps only the automatic gate."
-                >
-                  <div className="row gap wrap" data-testid="approval-policy">
-                    <div className="seg" role="radiogroup" aria-label="Approval mode">
-                      {APPROVAL_MODES.map((m) => (
-                        <button key={m} role="radio" aria-checked={policy.mode === m} className={policy.mode === m ? "on" : ""} onClick={() => savePolicy({ ...policy, mode: m })}>
-                          {approvalLabel(m)}
-                        </button>
-                      ))}
-                    </div>
-                    <label className="row gap small">
-                      <span className="muted">Deny after</span>
-                      <input
-                        type="number"
-                        min={1}
-                        max={86400}
-                        style={{ width: 90 }}
-                        aria-label="Approval timeout in seconds"
-                        value={policy.timeout}
-                        onFocus={() => (editingTimeout.current = true)}
-                        onChange={(e) => setPolicy({ ...policy, timeout: e.target.value })}
-                        onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
-                        onBlur={() => {
-                          editingTimeout.current = false;
-                          savePolicy(policy);
-                        }}
-                      />
-                      <span className="muted">seconds</span>
-                    </label>
-                  </div>
-                  {policyError && <div className="error-line small">{policyError}</div>}
-                  <label className="row gap" data-testid="approvals-master">
-                    <Switch
-                      on={savedPolicy?.master_answers ?? false}
-                      label="Let the master answer a worker's low-risk questions"
-                      onChange={(on) =>
-                        void api.setApprovals({ approvals_master_answers: on }).then(
-                          () => {
-                            onRefetchSettings();
-                            toast(on ? "The master may answer low-risk questions" : "Only you answer questions");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span className="muted small">
-                      Tests, builds and named installs, with a reason. Anything that deletes, publishes or changes the machine still waits for you, and you can
-                      answer first.
-                    </span>
-                  </label>
-                </Section>
-              )}
+      {daemon.data && (
+        <Section
+          id="settle"
+          title="Settling runs"
+          note="Settling stops the preview and removes leftover worktrees. A new message reopens the run."
+        >
+          <div className="row gap wrap small" data-testid="settle-settings">
+            <div className="row gap">
+              <span className="muted">After a merge, wait</span>
+              <SelectMenu
+                ariaLabel="Minutes after a merge"
+                value={String(daemon.data.settle?.after_merge_mins ?? 60)}
+                onChange={(v) =>
+                  void api.setSettle({ settle_after_merge_mins: Number(v) }).then(
+                    (next) => daemon.setData(next),
+                    () => toast("Couldn’t save this setting. Try again."),
+                  )
+                }
+                options={[0, 15, 60, 240, 1440].map((m) => ({
+                  value: String(m),
+                  label: m === 0 ? "no time" : m < 60 ? `${m} minutes` : m === 60 ? "1 hour" : m < 1440 ? `${m / 60} hours` : "1 day",
+                }))}
+              />
+            </div>
+            <div className="row gap">
+              <span className="muted">Settle any run idle for</span>
+              <SelectMenu
+                ariaLabel="Days idle"
+                value={String(daemon.data.settle?.idle_days ?? 7)}
+                onChange={(v) =>
+                  void api.setSettle({ settle_idle_days: Number(v) }).then(
+                    (next) => daemon.setData(next),
+                    () => toast("Couldn’t save this setting. Try again."),
+                  )
+                }
+                options={[0, 1, 3, 7, 14, 30].map((d) => ({
+                  value: String(d),
+                  label: d === 0 ? "never" : d === 1 ? "1 day" : `${d} days`,
+                }))}
+              />
+            </div>
+          </div>
+        </Section>
+      )}
 
-              {daemon.data && (
-                <Section
-                  id="time-limit"
-                  title="Agent time limit"
-                  note="Optional cap on how long a single agent call may run. Off by default (No limit) so workers and planners can finish without arbitrary cutoffs."
-                >
-                  <div className="row gap small" data-testid="time-limit">
-                    <span className="muted">Stop an agent after</span>
-                    <SelectMenu
-                      ariaLabel="Agent time limit"
-                      value={String(daemon.data.agents?.timeout_secs ?? 0)}
-                      onChange={(v) => {
-                        const secs = Number(v);
-                        void api.setAgentTimeout(secs).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast("Agent time limit saved", secs === 0 ? "No limit for new runs" : `${limitLabel(secs)} for new runs`);
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        );
-                      }}
-                      options={limitChoices(daemon.data.agents?.timeout_secs ?? 0).map((secs) => ({
-                        value: String(secs),
-                        label: limitLabel(secs),
-                      }))}
-                    />
-                  </div>
-                </Section>
-              )}
+      {daemon.data && (
+        <Section id="labs" title="Labs" note="Features still being tried. Each is off until you turn it on.">
+          <label className="row gap" data-testid="labs-suggest">
+            <Switch
+              on={daemon.data.labs?.suggest_next ?? false}
+              label="Suggest the next message after a run finishes"
+              onChange={(on) =>
+                void api.setLabs({ labs_suggest_next: on }).then(
+                  (next) => daemon.setData(next),
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span className="muted small">One small call to the master's provider after each turn; Tab in the empty box takes it.</span>
+          </label>
+        </Section>
+      )}
 
-              {daemon.data && (
-                <Section
-                  id="settle"
-                  title="Settling runs"
-                  note="Taskmaster moves a finished run to Settled on its own, on every device, once there is nothing left to do with it. Settling stops its preview and removes its leftover worktrees; a new message takes it out again. A run's menu can say Never."
-                >
-                  <div className="row gap wrap small" data-testid="settle-settings">
-                    <div className="row gap">
-                      <span className="muted">After a merge, wait</span>
-                      <SelectMenu
-                        ariaLabel="Minutes after a merge"
-                        value={String(daemon.data.settle?.after_merge_mins ?? 60)}
-                        onChange={(v) =>
-                          void api.setSettle({ settle_after_merge_mins: Number(v) }).then(
-                            (next) => daemon.setData(next),
-                            (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                          )
-                        }
-                        options={[0, 15, 60, 240, 1440].map((m) => ({
-                          value: String(m),
-                          label: m === 0 ? "no time" : m < 60 ? `${m} minutes` : m === 60 ? "1 hour" : m < 1440 ? `${m / 60} hours` : "1 day",
-                        }))}
-                      />
-                    </div>
-                    <div className="row gap">
-                      <span className="muted">Settle any run idle for</span>
-                      <SelectMenu
-                        ariaLabel="Days idle"
-                        value={String(daemon.data.settle?.idle_days ?? 7)}
-                        onChange={(v) =>
-                          void api.setSettle({ settle_idle_days: Number(v) }).then(
-                            (next) => daemon.setData(next),
-                            (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                          )
-                        }
-                        options={[0, 1, 3, 7, 14, 30].map((d) => ({
-                          value: String(d),
-                          label: d === 0 ? "never" : d === 1 ? "1 day" : `${d} days`,
-                        }))}
-                      />
-                    </div>
-                  </div>
-                </Section>
-              )}
+      {daemon.data && (
+        <Section
+          id="checker"
+          title="Mid-tier checker"
+          note="The mid model reviews large changes and UI changes after checks pass. It can request one repair per page."
+        >
+          <label className="row gap" data-testid="checker-setting">
+            <Switch
+              on={daemon.data.checker?.enabled ?? false}
+              label="Check finished pages with the mid model"
+              onChange={(on) =>
+                void api.setChecker(on).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast(on ? "The checker is on for new runs" : "The checker is off");
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span>{daemon.data.checker?.enabled ? "On: new runs get a second look per page" : "Off"}</span>
+          </label>
+        </Section>
+      )}
 
-              {daemon.data && (
-                <Section id="labs" title="Labs" note="Features still being tried. Each is off until you turn it on.">
-                  <label className="row gap" data-testid="labs-suggest">
-                    <Switch
-                      on={daemon.data.labs?.suggest_next ?? false}
-                      label="Suggest the next message after a run finishes"
-                      onChange={(on) =>
-                        void api.setLabs({ labs_suggest_next: on }).then(
-                          (next) => daemon.setData(next),
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span className="muted small">One small call to the master's provider after each turn; Tab in the empty box takes it.</span>
-                  </label>
-                </Section>
-              )}
+      {daemon.data && (
+        <Section
+          id="code-mode"
+          title="Code Mode"
+          note="Let agents combine tool calls in JavaScript. The same permissions apply. Planners and reviewers keep read-only access."
+        >
+          <label className="row gap" data-testid="code-mode-setting">
+            <Switch
+              on={daemon.data.code_mode?.enabled ?? true}
+              label="Use Code Mode for workers"
+              onChange={(on) =>
+                void api.setCodeMode(on).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast(on ? "Code Mode is on for new runs" : "Code Mode is off");
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span>{daemon.data.code_mode?.enabled ? "On for new runs" : "Off"}</span>
+          </label>
+        </Section>
+      )}
 
-              {daemon.data && (
-                <Section
-                  id="checker"
-                  title="Mid-tier checker"
-                  note="After a page passes its own checks, the mid model reads its diff, its screenshot, its brief and the worker's last words, and answers pass or a short fix list. It runs beside the build, only on pages that change UI files or large ones, and waits at most 20 seconds at the end. Each page is checked once, so it adds at most one repair. Uses the mid role's harness and model."
-                >
-                  <label className="row gap" data-testid="checker-setting">
-                    <Switch
-                      on={daemon.data.checker?.enabled ?? false}
-                      label="Check finished pages with the mid model"
-                      onChange={(on) =>
-                        void api.setChecker(on).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast(on ? "The checker is on for new runs" : "The checker is off");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span>{daemon.data.checker?.enabled ? "On: new runs get a second look per page" : "Off"}</span>
-                  </label>
-                </Section>
-              )}
+    </>
+  );
+});
 
-              {daemon.data && (
-                <Section
-                  id="code-mode"
-                  title="Code Mode"
-                  note="Every agent gets run_code: one call runs a short JavaScript program that reads, edits, patches, searches and checks files, instead of a tool call per step. Builders get the full set; the planner, reviewers and verifiers get a read-only one. It runs in Node with no file, process or network access of its own, under the same permissions as the agent's tools. Claude Code workers use Claude Code's own code mode. On by default for every harness."
-                >
-                  <label className="row gap" data-testid="code-mode-setting">
-                    <Switch
-                      on={daemon.data.code_mode?.enabled ?? true}
-                      label="Use Code Mode for workers"
-                      onChange={(on) =>
-                        void api.setCodeMode(on).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast(on ? "Code Mode is on for new runs" : "Code Mode is off");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span>{daemon.data.code_mode?.enabled ? "On for new runs" : "Off"}</span>
-                  </label>
-                </Section>
-              )}
+const PermissionsTab = memo(function PermissionsTab({ daemon }: { daemon: SettingsSource }) {
+  const [saving, setSaving] = useState(false);
+  const savedPolicy = daemon.data?.approvals;
+  const [policy, setPolicy] = useState<{ mode: ApprovalMode; timeout: string } | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const editingTimeout = useRef(false);
+  useEffect(() => {
+    if (savedPolicy && !editingTimeout.current) setPolicy({ mode: savedPolicy.mode, timeout: String(savedPolicy.timeout_secs) });
+  }, [savedPolicy?.mode, savedPolicy?.timeout_secs]); // eslint-disable-line react-hooks/exhaustive-deps
 
-              {daemon.data && (
-                <Section
-                  id="sandbox"
-                  title="Worker sandbox"
-                  note="A builder whose provider runs inside the sandbox (bubblewrap for Antigravity, Grok and OpenCode; Codex's own) can run commands: its tests, an install, a lockfile update. It can write only its worktree, its own scratch folder and the run's package caches; the rest of this machine is read-only to it. Claude Code workers have no shell either way."
-                >
-                  {daemon.data.sandbox && !daemon.data.sandbox.available && (
-                    <p className="muted small" data-testid="sandbox-missing">
-                      Bubblewrap cannot run on this machine, so no worker gets a shell whatever is set here.
-                    </p>
-                  )}
-                  <label className="row gap" data-testid="sandbox-shell-setting">
-                    <Switch
-                      on={daemon.data.sandbox?.shell ?? true}
-                      label="Let builders run commands in the sandbox"
-                      onChange={(on) =>
-                        void api.setSandbox({ shell: on }).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast(on ? "Builders can run commands in new runs" : "Builders get no shell in new runs");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span>{daemon.data.sandbox?.shell ?? true ? "On: tests and installs run in the sandbox" : "Off: no commands"}</span>
-                  </label>
-                  <label className="row gap" data-testid="sandbox-indexes-setting">
-                    <Switch
-                      on={daemon.data.sandbox?.package_indexes ?? true}
-                      label="Let fetch tools reach package indexes"
-                      onChange={(on) =>
-                        void api.setSandbox({ package_indexes: on }).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast(on ? "Fetches may reach PyPI, npm and crates.io" : "Fetches are refused");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span>{daemon.data.sandbox?.package_indexes ?? true ? "On: PyPI, npm and crates.io only" : "Off"}</span>
-                  </label>
-                </Section>
-              )}
+  const savePolicy = (next: { mode: ApprovalMode; timeout: string }) => {
+    setPolicy(next);
+    const secs = Number(next.timeout);
+    if (!Number.isInteger(secs) || secs < 1 || secs > 86400) {
+      setPolicyError("Use a whole number of seconds from 1 to 86400.");
+      return;
+    }
+    setPolicyError(null);
+    if (savedPolicy && savedPolicy.mode === next.mode && savedPolicy.timeout_secs === secs) return;
+    setSaving(true);
+    api.setApprovals({ approvals: next.mode, approval_timeout_secs: secs }).then(
+      (settings) => {
+        daemon.setData(settings);
+        toast("Tool approvals saved", `${approvalLabel(next.mode)}, denied after ${secs}s`);
+      },
+      () => {
+        if (savedPolicy) setPolicy({ mode: savedPolicy.mode, timeout: String(savedPolicy.timeout_secs) });
+        setPolicyError("Couldn’t save tool approvals. Your previous settings still apply.");
+      },
+    ).finally(() => setSaving(false));
+  };
 
-              <WebAccessSection />
+  return (
+    <>
+      {policy && (
+        <Section
+          title="Tool approvals"
+          note="Choose which actions need your approval. Unanswered requests expire and are denied. Automatic safety checks always apply."
+        >
+          <div className="row gap wrap" data-testid="approval-policy">
+            <div className="seg" role="radiogroup" aria-label="Approval mode">
+              {APPROVAL_MODES.map((m) => (
+                <button key={m} disabled={saving} role="radio" aria-checked={savedPolicy?.mode === m} className={savedPolicy?.mode === m ? "on" : ""} onClick={() => savePolicy({ ...policy, mode: m })}>
+                  {approvalLabel(m)}
+                </button>
+              ))}
+            </div>
+            <label className="row gap small">
+              <span className="muted">Deny after</span>
+              <input
+                type="number"
+                min={1}
+                max={86400}
+                style={{ width: 90 }}
+                disabled={saving}
+                aria-label="Approval timeout in seconds"
+                value={policy.timeout}
+                onFocus={() => (editingTimeout.current = true)}
+                onChange={(e) => setPolicy({ ...policy, timeout: e.target.value })}
+                onKeyDown={(e) => e.key === "Enter" && (e.currentTarget as HTMLInputElement).blur()}
+                onBlur={() => {
+                  editingTimeout.current = false;
+                  savePolicy(policy);
+                }}
+              />
+              <span className="muted">seconds</span>
+            </label>
+          </div>
+          <Problem error={policyError} />
+          <label className="row gap" data-testid="approvals-master">
+            <Switch
+              disabled={saving}
+              on={savedPolicy?.master_answers ?? false}
+              label="Let the master answer a worker's low-risk questions"
+              onChange={(on) => {
+                setSaving(true);
+                void api.setApprovals({ approvals_master_answers: on }).then(
+                  daemon.setData,
+                  () => toast("Couldn’t change who answers questions. Try again."),
+                ).finally(() => setSaving(false));
+              }}
+            />
+            <span>Let the master answer low-risk questions about tests, builds and installs. Deleting, publishing and system changes still need your approval.</span>
+          </label>
+        </Section>
+      )}
 
-              {daemon.data && (
-                <Section
-                  id="rsi"
-                  title="True RSI"
-                  note="When Taskmaster or an agent runs into an error, ask whether you want to preview and pull a redacted GitHub issue on narensen/Taskmaster (or a configured repository). Nothing is ever submitted without your explicit confirmation."
-                >
-                  <label className="row gap" data-testid="rsi-setting">
-                    <Switch
-                      on={daemon.data.rsi?.ask_on_error ?? true}
-                      label="Ask before pulling a GitHub issue on errors"
-                      onChange={(on) =>
-                        void api.setRsi({ ask_on_error: on }).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast(on ? "True RSI error prompts are on" : "True RSI error prompts are off");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span>
-                      {(daemon.data.rsi?.ask_on_error ?? true)
-                        ? `On — target ${daemon.data.rsi?.repo || "narensen/Taskmaster"}`
-                        : "Off"}
-                    </span>
-                  </label>
-                </Section>
-              )}
+      {daemon.data && (
+        <Section
+          id="sandbox"
+          title="Worker sandbox"
+          note="Builders can write to their worktree, temporary files and package caches. Claude Code workers cannot run shell commands."
+        >
+          {daemon.data.sandbox && !daemon.data.sandbox.available && (
+            <p className="muted small" data-testid="sandbox-missing">
+              Bubblewrap cannot run on this machine, so no worker gets a shell whatever is set here.
+            </p>
+          )}
+          <label className="row gap" data-testid="sandbox-shell-setting">
+            <Switch
+              on={daemon.data.sandbox?.shell ?? true}
+              label="Let builders run commands in the sandbox"
+              onChange={(on) =>
+                void api.setSandbox({ shell: on }).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast(on ? "Builders can run commands in new runs" : "Builders get no shell in new runs");
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span>{daemon.data.sandbox?.shell ?? true ? "On: tests and installs run in the sandbox" : "Off: no commands"}</span>
+          </label>
+          <label className="row gap" data-testid="sandbox-indexes-setting">
+            <Switch
+              on={daemon.data.sandbox?.package_indexes ?? true}
+              label="Let fetch tools reach package indexes"
+              onChange={(on) =>
+                void api.setSandbox({ package_indexes: on }).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast(on ? "Fetches may reach PyPI, npm and crates.io" : "Fetches are refused");
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span>{daemon.data.sandbox?.package_indexes ?? true ? "On: PyPI, npm and crates.io only" : "Off"}</span>
+          </label>
+        </Section>
+      )}
 
-              {daemon.data && (
-                <Section
-                  id="telemetry"
-                  title="Telemetry"
-                  note="Off until you turn it on. When it is on, the daemon records a count in its log. It sends that count only if TASKMASTER_TELEMETRY_URL is an https address you set. Prompts, paths, and tokens are never included. With no address, nothing leaves this machine."
-                >
-                  <label className="row gap" data-testid="telemetry-setting">
-                    <Switch
-                      on={daemon.data.telemetry?.enabled ?? false}
-                      label="Send anonymous counts"
-                      onChange={(on) =>
-                        void api.setTelemetry(on).then(
-                          (next) => {
-                            daemon.setData(next);
-                            toast(on ? "Anonymous counts are on" : "Anonymous counts are off");
-                          },
-                          (err) => toast("Not saved", err instanceof Error ? err.message : String(err)),
-                        )
-                      }
-                    />
-                    <span>{daemon.data.telemetry?.enabled ? "On. Nothing is sent until an https collector is configured." : "Off"}</span>
-                  </label>
-                </Section>
-              )}
+      <WebAccessSection />
+
+      {daemon.data && (
+        <Section
+          id="rsi"
+          title="Error reports"
+          note="Offer to prepare a redacted GitHub issue after an error. You review it before sending."
+        >
+          <label className="row gap" data-testid="rsi-setting">
+            <Switch
+              on={daemon.data.rsi?.ask_on_error ?? true}
+              label="Ask before pulling a GitHub issue on errors"
+              onChange={(on) =>
+                void api.setRsi({ ask_on_error: on }).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast(on ? "Error prompts are on" : "Error prompts are off");
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span>
+              {(daemon.data.rsi?.ask_on_error ?? true)
+                ? `On — target ${daemon.data.rsi?.repo || "narensen/Taskmaster"}`
+                : "Off"}
+            </span>
+          </label>
+        </Section>
+      )}
+
+      {daemon.data && (
+        <Section
+          id="telemetry"
+          title="Telemetry"
+          note="Record anonymous counts locally. Sending requires an HTTPS address in TASKMASTER_TELEMETRY_URL. Counts exclude prompts, paths and tokens."
+        >
+          <label className="row gap" data-testid="telemetry-setting">
+            <Switch
+              on={daemon.data.telemetry?.enabled ?? false}
+              label="Send anonymous counts"
+              onChange={(on) =>
+                void api.setTelemetry(on).then(
+                  (next) => {
+                    daemon.setData(next);
+                    toast(on ? "Anonymous counts are on" : "Anonymous counts are off");
+                  },
+                  () => toast("Couldn’t save this setting. Try again."),
+                )
+              }
+            />
+            <span>{daemon.data.telemetry?.enabled ? "On. Nothing is sent until an https collector is configured." : "Off"}</span>
+          </label>
+        </Section>
+      )}
     </>
   );
 });
@@ -1741,26 +1753,23 @@ function prefetchTabData(id: TabId) {
 }
 
 export function Settings() {
-  const search = useSearch();
-  const [tab, setTab] = useState<TabId>(initialTab);
-  const [paneTab, setPaneTab] = useState<TabId>(initialTab);
-  const [visited, setVisited] = useState<Set<TabId>>(() => new Set([initialTab()]));
+  const [location, setLocation] = useState(readCategory);
+  const { tab } = location;
+  const [visited, setVisited] = useState(() => new Set([tab]));
 
   useEffect(() => {
-    const params = new URLSearchParams(search);
-    const rawTab = params.get("tab") as TabId | null;
-    if (rawTab && TABS.some((t) => t.id === rawTab) && rawTab !== tab) {
-      setTab(rawTab);
-      setVisited((prev) => (prev.has(rawTab) ? prev : new Set(prev).add(rawTab)));
-      setPaneTab(rawTab);
-    }
-  }, [search, tab]);
+    const sync = () => setLocation(readCategory());
+    window.addEventListener("popstate", sync);
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", sync);
+    };
+  }, []);
+
   const [filter, setFilter] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
-  const tabsRef = useRef<HTMLDivElement>(null);
-  const indicatorRef = useRef<HTMLSpanElement>(null);
-
   const roleSettings = useSettings();
   const { refetch } = roleSettings;
   const setDaemonData = useCallback((next: DaemonSettings) => {
@@ -1774,70 +1783,37 @@ export function Settings() {
     [roleSettings.data, setDaemonData],
   );
 
-  // Move the underline strictly on the GPU compositor so tab selection feels instant.
-  const syncIndicator = useCallback(() => {
-    const row = tabsRef.current;
-    const ind = indicatorRef.current;
-    if (!row || !ind) return;
-    const btn = row.querySelector<HTMLElement>(`[data-testid="settings-tab-${tab}"]`);
-    if (!btn) return;
-    const x = btn.offsetLeft + 6;
-    const w = Math.max(12, btn.offsetWidth - 12);
-    ind.style.transform = `translate3d(${x}px, 0, 0) scaleX(${w})`;
-  }, [tab]);
-
-  useLayoutEffect(() => {
-    syncIndicator();
-  }, [syncIndicator]);
-
-  useEffect(() => {
-    const row = tabsRef.current;
-    if (!row || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(syncIndicator);
-    ro.observe(row);
-    return () => ro.disconnect();
-  }, [syncIndicator]);
-
-  const selectTab = (next: TabId, scrollToId?: string) => {
-    setTab(next);
-    startTransition(() => {
-      setVisited((prev) => {
-        if (prev.has(next)) return prev;
-        const copy = new Set(prev);
-        copy.add(next);
-        return copy;
-      });
-      setPaneTab(next);
-    });
-    const url = next === "agents" && !scrollToId ? "/settings" : `/settings?tab=${next}${scrollToId ? `#${scrollToId}` : ""}`;
-    window.history.replaceState(null, "", url);
-    if (scrollToId) {
-      window.requestAnimationFrame(() => {
-        document.getElementById(scrollToId)?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    } else if (pageRef.current && pageRef.current.scrollTop > 0) {
-      pageRef.current.scrollTop = 0;
-    }
+  const selectTab = (next: TabId, section = "") => {
+    const url = new URL(window.location.href);
+    if (next === "agents") url.searchParams.delete("tab");
+    else url.searchParams.set("tab", next);
+    url.hash = section;
+    window.history.replaceState(window.history.state, "", url);
+    setLocation({ tab: next, section });
   };
 
-  // A link to one section (#telemetry) switches to that tab and scrolls once loaded.
-  const scrolled = useRef(false);
   useEffect(() => {
-    if (scrolled.current || !window.location.hash || !daemon.data) return;
-    const id = decodeURIComponent(window.location.hash.slice(1));
-    const owner = SECTION_TO_TAB[id];
-    if (owner && owner !== tab) {
-      setTab(owner);
-      setVisited((prev) => (prev.has(owner) ? prev : new Set(prev).add(owner)));
-      setPaneTab(owner);
-      return;
-    }
-    const target = document.getElementById(id);
-    if (target) {
-      scrolled.current = true;
-      target.scrollIntoView();
-    }
-  }, [daemon.data, tab]);
+    setVisited(prev => prev.has(tab) ? prev : new Set(prev).add(tab));
+    const page = pageRef.current;
+    if (!page) return;
+    page.scrollTop = 0;
+    if (!location.section) return;
+    // Some sections appear only after the daemon returns their saved values.
+    const focusSection = () => {
+      const target = document.getElementById(location.section);
+      if (!target || !page.contains(target)) return false;
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+      return true;
+    };
+    if (focusSection()) return;
+    const observer = new MutationObserver(() => {
+      if (focusSection()) observer.disconnect();
+    });
+    observer.observe(page, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [location, tab]);
 
   const activeTabDef = TABS.find((t) => t.id === tab) ?? TABS[0]!;
   const matches = useMemo(() => {
@@ -1881,7 +1857,7 @@ export function Settings() {
             />
           </div>
           {matches && (
-            <div className="settings-search-pop" role="listbox" aria-label="Matching settings">
+            <div className="settings-search-pop" role="group" aria-label="Matching settings">
               {matches.length === 0 ? (
                 <div className="muted small" style={{ padding: "8px 10px" }}>
                   No matching settings.
@@ -1908,7 +1884,11 @@ export function Settings() {
       </header>
 
       <nav className="settings-bar-sticky" aria-label="Settings sections">
-        <div ref={tabsRef} className="settings-bar-tabs" role="tablist" aria-label="Settings categories">
+        <select className="settings-category" aria-label="Settings category" value={tab}
+          onChange={event => selectTab(event.target.value as TabId)}>
+          {TABS.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+        </select>
+        <div className="settings-bar-tabs" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
           {TABS.map((t) => {
             const Icon = t.icon;
             const active = tab === t.id;
@@ -1918,6 +1898,16 @@ export function Settings() {
                 type="button"
                 role="tab"
                 aria-selected={active}
+                tabIndex={active ? 0 : -1}
+                onKeyDown={event => {
+                  const index = TABS.indexOf(t);
+                  const next = { ArrowDown: (index + 1) % TABS.length, ArrowUp: (index + TABS.length - 1) % TABS.length,
+                    Home: 0, End: TABS.length - 1 }[event.key];
+                  if (next === undefined) return;
+                  event.preventDefault();
+                  event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("button")[next]?.focus();
+                  selectTab(TABS[next]!.id);
+                }}
                 className={`settings-bar-tab ${active ? "on" : ""}`}
                 data-testid={`settings-tab-${t.id}`}
                 onMouseEnter={() => prefetchTabData(t.id)}
@@ -1929,39 +1919,32 @@ export function Settings() {
               </button>
             );
           })}
-          <span ref={indicatorRef} className="settings-bar-indicator" aria-hidden />
-        </div>
-        <div className="settings-bar-jumps" aria-label={`${activeTabDef.label} sections`}>
-          <span className="settings-jumps-label">On this page</span>
-          {activeTabDef.items.map(([id, title]) => (
-            <a
-              key={id}
-              href={`#${id}`}
-              className="settings-jump-pill"
-              onClick={(e) => {
-                e.preventDefault();
-                document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-              }}
-            >
-              {title}
-            </a>
-          ))}
         </div>
       </nav>
 
       <div className="settings-content-wrap">
         <div className="settings-main" role="tabpanel" aria-label={activeTabDef.label}>
-          {visited.has("agents") && (
-            <div hidden={paneTab !== "agents"} className="settings-tab-pane">
-              <AgentsTab daemon={daemon} onRefetchSettings={refetchSettings} />
+          {["agents", "permissions", "connection"].includes(tab) && (
+            roleSettings.isLoading ? <p role="status">Loading settings…</p> :
+            <Problem error={roleSettings.error && "Couldn’t load project settings."} onRetry={refetchSettings} />
+          )}
+          {(tab === "permissions" || visited.has("permissions")) && (
+            <div hidden={tab !== "permissions"} className="settings-tab-pane">
+              <PermissionsTab daemon={daemon} />
             </div>
           )}
-          {visited.has("computer") && (
-            <div hidden={paneTab !== "computer"} className="settings-tab-pane">
+          {(tab === "agents" || visited.has("agents")) && (
+            <div hidden={tab !== "agents"} className="settings-tab-pane">
+              {daemon.data && <AgentsTab daemon={daemon} />}
+            </div>
+          )}
+          {(tab === "computer" || visited.has("computer")) && (
+            <div hidden={tab !== "computer"} className="settings-tab-pane">
+              <ComputerUseSection />
               <section id="computer-settings" className="settings-section" aria-labelledby="h-computer-settings">
                 <div className="settings-head">
                   <h2 className="section-title" id="h-computer-settings">Computer &amp; Routines</h2>
-                  <p className="muted small">Configure dedicated models, safety confirmations, strict verification, and defaults separately from coding roles.</p>
+                  <p className="muted small">Choose models and safety checks for desktop tasks.</p>
                 </div>
                 <div className="settings-body">
                   <ComputerSettingsPanel />
@@ -1969,8 +1952,8 @@ export function Settings() {
               </section>
             </div>
           )}
-          {visited.has("memory") && (
-            <div hidden={paneTab !== "memory"} className="settings-tab-pane">
+          {(tab === "memory" || visited.has("memory")) && (
+            <div hidden={tab !== "memory"} className="settings-tab-pane">
               <section id="user-memory" className="settings-section" aria-labelledby="h-user-memory">
                 <div className="settings-head">
                   <h2 className="section-title" id="h-user-memory">Personal User Memory</h2>
@@ -1982,33 +1965,34 @@ export function Settings() {
               </section>
             </div>
           )}
-          {visited.has("connection") && (
-            <div hidden={paneTab !== "connection"} className="settings-tab-pane">
+          {(tab === "connection" || visited.has("connection")) && (
+            <div hidden={tab !== "connection"} className="settings-tab-pane">
               <ConnectionTab daemon={daemon.data} />
             </div>
           )}
-          {visited.has("tools") && (
-            <div hidden={paneTab !== "tools"} className="settings-tab-pane">
+          {(tab === "tools" || visited.has("tools")) && (
+            <div hidden={tab !== "tools"} className="settings-tab-pane">
               <ToolsTab onImported={setDaemonData} />
             </div>
           )}
-          {visited.has("operations") && (
-            <div hidden={paneTab !== "operations"} className="settings-tab-pane">
+          {(tab === "operations" || visited.has("operations")) && (
+            <div hidden={tab !== "operations"} className="settings-tab-pane">
               <OperationsTab />
             </div>
           )}
-          {visited.has("appearance") && (
-            <div hidden={paneTab !== "appearance"} className="settings-tab-pane">
+          {(tab === "appearance" || visited.has("appearance")) && (
+            <div hidden={tab !== "appearance"} className="settings-tab-pane">
               <AppearanceTab />
             </div>
           )}
-          {visited.has("alerts") && (
-            <div hidden={paneTab !== "alerts"} className="settings-tab-pane">
+          {(tab === "alerts" || visited.has("alerts")) && (
+            <div hidden={tab !== "alerts"} className="settings-tab-pane">
               <AlertsTab />
             </div>
           )}
-          {visited.has("help") && (
-            <div hidden={paneTab !== "help"} className="settings-tab-pane">
+          {(tab === "help" || visited.has("help")) && (
+            <div hidden={tab !== "help"} className="settings-tab-pane">
+              {isDesktop() ? <Updates /> : <DaemonUpdates />}
               <HelpTab />
             </div>
           )}

@@ -147,7 +147,7 @@ test("a folder on this machine can be cloned from Home", async ({ open, page, da
 });
 
 test("settings shows one log, and export, import, and reset keep secrets out", async ({ open, page, daemon }) => {
-  await open("/settings");
+  await open("/settings#telemetry");
   const toggle = page.getByTestId("telemetry-setting").getByRole("switch", { name: "Send anonymous counts" });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
 
@@ -168,13 +168,13 @@ test("settings shows one log, and export, import, and reset keep secrets out", a
     mimeType: "application/json",
     buffer: Buffer.from(JSON.stringify({ telemetry: { enabled: true } })),
   });
-  await page.getByTestId("settings-tab-agents").click();
+  await page.getByTestId("settings-tab-permissions").click();
   await expect(toggle).toHaveAttribute("aria-checked", "true");
 
   await page.getByTestId("settings-tab-tools").click();
   await page.getByRole("button", { name: "Reset choices" }).click();
   await page.getByRole("button", { name: "Click again to reset" }).click();
-  await page.getByTestId("settings-tab-agents").click();
+  await page.getByTestId("settings-tab-permissions").click();
   await expect(toggle).toHaveAttribute("aria-checked", "false");
   const saved = (await (await fetch(`${daemon.url}/api/settings`, { headers: auth(daemon.token) })).json()) as { telemetry: { enabled: boolean } };
   expect(saved.telemetry.enabled).toBe(false);

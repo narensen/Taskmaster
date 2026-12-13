@@ -46,12 +46,18 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Inbox | [Desktop](ui-shots/04-bots/d-inbox.png) | [Phone](ui-shots/04-bots/m-inbox.png) |
 | Models | [Desktop](ui-shots/05-settings/d-models.png) | [Phone](ui-shots/05-settings/m-models.png) |
 | Draft review | [Desktop](ui-shots/04-bots/d-draft.png) | [Phone](ui-shots/04-bots/m-draft.png) |
+| Agents | [Desktop](ui-shots/05-settings/d-agents.png) | [Phone](ui-shots/05-settings/m-agents.png) |
+| Permissions | [Desktop](ui-shots/05-settings/d-permissions.png) | [Phone](ui-shots/05-settings/m-permissions.png) |
+| Computer access | [Desktop](ui-shots/05-settings/d-computer.png) | [Phone](ui-shots/05-settings/m-computer.png) |
+| Custom MCP | [Desktop](ui-shots/05-settings/d-custom.png) | [Phone](ui-shots/05-settings/m-custom.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Local verification through Inbox and Models
+## Local verification through Settings and custom MCP setup
 
-Workspace Clippy passed with warnings denied. All 1,022 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 19 logic tests, type checking and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 143 enabled web browser tests passed. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,022 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 19 logic tests, type checking and Android and iOS exports. Tauri passed an all-targets Cargo check using the local debug sidecar. All 148 enabled web browser tests passed across two runs. The first process was terminated after 132 passes. The remaining specs and the full shell group passed in a 29-test rerun. Six release screenshot tasks are opt-in and were skipped.
+
+Settings tests cover legacy anchors, keyboard focus, approval rollback, and first controls at 320px. Custom MCP tests cover a failed save, header vaulting, hidden credential removal, and legacy SSE persistence. Eleven focused daemon tests also passed, including a two-endpoint legacy SSE server.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -878,4 +884,63 @@ Updated F4 and recorded the desktop and mobile web layouts after retry.
 docs/ui-audit.md                       | +5 -4
 docs/ui-shots/05-settings/d-models.png | binary · 103,219 bytes
 docs/ui-shots/05-settings/m-models.png | binary · 50,297 bytes
+```
+
+
+### `4da2f43` Report Inbox and Models verification with commit statistics
+
+Recorded Inbox and Models verification and per-file changes.
+
+```text
+docs/overhaul-progress.md | +120 -3
+```
+
+### `a4c09e1` Give Settings one category menu and keep approval choices tied to saved values
+
+Separated permissions, computer access and updates, preserved section links and restored saved approvals after failed changes.
+
+```text
+web/e2e/production.spec.ts | +3 -3
+web/e2e/settings.spec.ts   | +59 -6
+web/e2e/web-access.spec.ts | +1 -1
+web/src/api.ts             | +1 -1
+web/src/pages/Settings.css | +85 -0
+web/src/pages/Settings.tsx | +508 -524
+web/src/styles.css         | +2 -124
+```
+
+### `ef6c3d5` Record Settings navigation, approval recovery and responsive layouts
+
+Marked F16 fixed and added desktop and phone captures of three categories.
+
+```text
+docs/ui-audit.md                            | +7 -5
+docs/ui-shots/05-settings/d-agents.png      | binary · 131,215 bytes
+docs/ui-shots/05-settings/d-computer.png    | binary · 130,140 bytes
+docs/ui-shots/05-settings/d-permissions.png | binary · 150,465 bytes
+docs/ui-shots/05-settings/m-agents.png      | binary · 52,273 bytes
+docs/ui-shots/05-settings/m-computer.png    | binary · 59,399 bytes
+docs/ui-shots/05-settings/m-permissions.png | binary · 61,382 bytes
+```
+
+### `722fbd0` Validate custom MCP setup and vault every manual header value
+
+Labeled custom MCP inputs, isolated credentials by transport and verified that arbitrary header values stay out of project files and server lists.
+
+```text
+web/e2e/first-use.spec.ts            | +65 -1
+web/src/pages/Settings.tsx           | +2 -1
+web/src/settings/CustomConnector.css | +19 -0
+web/src/settings/CustomConnector.tsx | +113 -0
+web/src/settings/OpsPanels.tsx       | +11 -143
+```
+
+### `2799153` Document custom connector coverage and remaining health checks
+
+Recorded the custom setup walkthrough and the remaining connector health work.
+
+```text
+docs/ui-audit.md                       | +2 -0
+docs/ui-shots/05-settings/d-custom.png | binary · 130,836 bytes
+docs/ui-shots/05-settings/m-custom.png | binary · 48,495 bytes
 ```

@@ -2398,6 +2398,10 @@ export const api = {
       "/api/bots/converse",
       body,
     ),
+  botInbox: (offset = 0) =>
+    call<{ bots: Pick<Bot, "id" | "name">[]; cards: BotCard[]; open_count: number; watch_runs: WatchRun[] }>(
+      "GET", `/api/inbox/bots?offset=${offset}`, undefined, 15000,
+    ),
   botCards: (botId: string, status?: string) =>
     call<{ cards: BotCard[] }>(
       "GET",

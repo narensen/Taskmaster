@@ -17,6 +17,7 @@ import {
   GitMerge,
   GitPullRequest,
   Hand,
+  Inbox,
   LayoutGrid,
   Layers3,
   Pin,
@@ -81,6 +82,7 @@ type NavItem = { to: string; label: string; icon: LucideIcon; active?: (p: strin
 
 const DESTINATIONS: NavItem[] = [
   { to: "/", label: "Home", icon: LayoutGrid, active: (p) => p === "/" || p === "/runs" || p === "/runs/new" },
+  { to: "/inbox", label: "Inbox", icon: Inbox },
   { to: "/bots", label: "Bots", icon: Bot, active: (p) => p === "/bots" || p.startsWith("/bots/") },
   { to: "/routines", label: "Routines", icon: Clock },
   { to: "/reviews", label: "Reviews", icon: GitPullRequest },
@@ -149,6 +151,7 @@ const loaders = {
   dictionary: () => import("./pages/Dictionary"),
   errorography: () => import("./pages/Errorography"),
   knowledge: () => import("./pages/Knowledge"),
+  inbox: () => import("./pages/Inbox"),
   bots: () => import("./pages/Bots"),
   routines: () => import("./pages/Routines"),
   reviews: () => import("./pages/Reviews"),
@@ -164,6 +167,7 @@ const loaders = {
 const Dictionary = lazy(() => loaders.dictionary().then((m) => ({ default: m.Dictionary })));
 const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m.Errorography })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
+const InboxPage = lazy(loaders.inbox);
 const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
 const RoutinesPage = lazy(() => loaders.routines().then((m) => ({ default: m.Routines })));
 const Reviews = lazy(() => loaders.reviews().then((m) => ({ default: m.Reviews })));
@@ -271,6 +275,7 @@ function Screen({ path }: { path: string }) {
   if (path === "/" || path === "/runs" || path === "/pair") return <Gallery />;
   if (path === "/phone") return <PhonePairPage />;
   if (path === "/runs/new") return <Gallery currentProject />;
+  if (path === "/inbox") return <InboxPage />;
   if (path === "/bots") return <BotsPage />;
   if (path === "/routines") return <RoutinesPage />;
   if (path === "/files") return <Files />;
@@ -304,6 +309,7 @@ function projectName(project: string | undefined): string {
 
 const PAGE_NAMES: Record<string, string> = {
   "/runs/new": "New run",
+  "/inbox": "Inbox",
   "/bots": "Bots",
   "/routines": "Routines",
   "/files": "Files",
@@ -322,6 +328,7 @@ const PAGE_NAMES: Record<string, string> = {
 function crumbsFor(path: string, project: string): Crumb[] {
   const home: Crumb = { label: project, to: "/" };
   if (path === "/" || path === "/runs" || path === "/pair") return [{ label: "Home" }];
+  if (path === "/inbox") return [{ label: "Inbox" }];
   if (path === "/bots") return [{ label: "Bots" }];
   if (PAGE_NAMES[path]) return [home, { label: PAGE_NAMES[path]! }];
   if (path.startsWith("/bots/subagents/")) {
@@ -1459,7 +1466,7 @@ export function App() {
 
   const project = projectName(settings.data?.project);
   const crumbs = crumbsFor(path, project);
-  const showGit = path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/bots";
+  const showGit = path !== "/inbox" && path !== "/" && path !== "/runs" && path !== "/pair" && path !== "/bots";
   const botSurface = path === "/bots" || path.startsWith("/bots/subagents/");
   const showBots = p.showBots !== false;
   const shareId = /^\/share\/([^/]+)$/.exec(path)?.[1];

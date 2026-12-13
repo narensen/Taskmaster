@@ -1,0 +1,135 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ArrowRight, ChevronDown, RefreshCw } from "lucide-react";
+import { api } from "../api";
+import { ago } from "../format";
+import { BotCardView } from "../components/BotCard";
+import { Link, navigate, useSearch } from "../router";
+import { groupOf, useRuns } from "../runs";
+import "./Inbox.css";
+
+const kinds: Record<string, string> = {
+  draft: "Review draft", question: "Answer question", offer: "Review routine", connect: "Connect a service",
+};
+const outcomes: Record<string, string> = {
+  silent: "No alert", paused: "Watch paused", failed: "Scan failed", alert: "Alert", digest: "Digest",
+};
+const when = (seconds: number) => ago(new Date(seconds * 1000).toISOString());
+
+export default function Inbox() {
+  const params = new URLSearchParams(useSearch());
+  const card = params.get("card");
+  const bot = params.get("bot");
+  return card && bot ? <Review key={JSON.stringify([bot, card])} id={card} bot={bot} /> : <Queue />;
+}
+
+function Review({ id, bot }: { id: string; bot: string }) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState("");
+  const request = useQuery({
+    queryKey: ["inbox-review", bot, id],
+    queryFn: async () => (await api.botCards(bot, "open")).cards.find(c => c.bot_id === bot && c.id === id) ?? null,
+    retry: false, gcTime: 0, refetchOnWindowFocus: false,
+  });
+  const card = request.data;
+  const chat = new URLSearchParams({ bot });
+  if (card?.session_id) chat.set("session", card.session_id);
+  async function act(action: () => Promise<unknown>, message: string) {
+    if (busy) return false;
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+      if (message) setResult(message);
+      else await request.refetch();
+    } catch {
+      setError(message ? "Couldn’t confirm this action. Check the conversation before trying again." : "Couldn’t save your edit. Your text is still here.");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="page inbox">
+      <header><h1>{card ? kinds[card.kind] || "Review request" : "Inbox"}</h1><Link to="/inbox">Back to Inbox</Link></header>
+      <p className="inbox-source"><Link to={`/bots?${chat}`}>Open conversation</Link></p>
+      {request.isPending ? <p role="status">Checking request…</p>
+        : request.isError ? <p role="alert">Couldn’t check this request. <button onClick={() => void request.refetch()}>Try again</button></p>
+        : result || !card ? <p role="status">{result || "This request is no longer waiting."}</p>
+        : <BotCardView card={card} busy={busy}
+            onOpenConnectors={() => navigate("/settings?tab=tools#mcp-servers")}
+            onAnswer={(c, body) => act(() => api.answerBotCard(bot, c.id, body), body.action === "edit" ? "" : "Response saved.")}
+            onSendDraft={c => act(() => api.sendBotDraftCard(bot, c.id, { via: "tap", reviewed_payload: c.payload }), "Draft sent.")} />}
+      {error && <p role="alert">{error} <button onClick={() => { setError(""); void request.refetch(); }}>Check request</button></p>}
+    </div>
+  );
+}
+
+function Queue() {
+  const runs = useRuns();
+  const pending = runs.runs.filter(run => groupOf(run) === "Needs you");
+  const [offset, setOffset] = useState(0);
+  const feed = useQuery({
+    queryKey: ["bot-inbox", offset],
+    queryFn: () => api.botInbox(offset),
+    retry: false,
+    refetchOnMount: "always",
+    gcTime: 0,
+  });
+  const data = feed.data;
+  const names = new Map(data?.bots.map(bot => [bot.id, bot.name]));
+  const end = offset + (data?.cards.length ?? 0);
+  return (
+    <div className="page inbox">
+      <header>
+        <h1>Inbox</h1>
+        <button type="button" className="ghost" disabled={feed.isFetching} onClick={() => {
+          runs.reload();
+          if (offset) setOffset(0);
+          else void feed.refetch();
+        }}><RefreshCw size={15} /> Refresh</button>
+      </header>
+      <section aria-labelledby="pending-heading">
+        <h2 id="pending-heading">Waiting for you</h2>
+        {runs.status === "pending" && <p role="status">Checking runs…</p>}
+        {runs.status === "error" && <p role="alert">Couldn’t check runs. <button onClick={runs.reload}>Retry runs</button></p>}
+        {pending.map(run => (
+          <Link key={run.id} to={`/runs/${encodeURIComponent(run.id)}`}>
+            <span><small>Run · {run.id}</small>{run.state_reason || "Review this run"}</span><ArrowRight size={16} />
+          </Link>
+        ))}
+        {feed.isPending && <p role="status">Checking bots…</p>}
+        {feed.isError && <p role="alert">Couldn’t refresh bot requests. <button onClick={() => void feed.refetch()}>Try again</button></p>}
+        {data && !feed.isError && !data.open_count && !pending.length && runs.status === "ready" &&
+          <p>No decisions waiting. Run approvals, questions and drafts appear here.</p>}
+        {data?.cards.map(card => (
+          <Link key={card.id} to={`/inbox?${new URLSearchParams({ bot: card.bot_id, card: card.id })}`}>
+            <span><small>{names.get(card.bot_id) || card.bot_id} · {kinds[card.kind] || "Review request"} · {when(card.created_at)}</small>
+              <span className="inbox-preview">{card.prompt || kinds[card.kind]}</span>
+            </span><ArrowRight size={16} />
+          </Link>
+        ))}
+        {(offset > 0 || (data && end < data.open_count)) && <footer>
+          {offset > 0 && <button onClick={() => setOffset(Math.max(0, offset - 80))}>Newer requests</button>}
+          {data && end < data.open_count && <button onClick={() => setOffset(end)}>Older requests</button>}
+        </footer>}
+      </section>
+      {data && !offset && <section aria-labelledby="watch-heading">
+        <h2 id="watch-heading">Recent watch scans</h2>
+        {!data.watch_runs.length && <p>No scans yet. <Link to="/routines">View routines</Link></p>}
+        {data.watch_runs.map(scan => (
+          <details key={scan.id}>
+            <summary>
+              <ChevronDown size={16} aria-hidden />
+              <small>{names.get(scan.bot_id) || scan.bot_id || "Taskmaster"} · {scan.routine_id} · {when(scan.ended_at)}</small>
+              {outcomes[scan.outcome] || "Scan complete"} · {scan.scanned} checked · {scan.new_items} new
+            </summary>
+            <p>{scan.kept_alert} for alerts · {scan.kept_digest} for the digest · {scan.model_scored} scored by a model</p>
+            <p><Link to="/routines">Manage routines</Link></p>
+          </details>
+        ))}
+      </section>}
+    </div>
+  );
+}

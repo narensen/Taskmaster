@@ -3256,7 +3256,7 @@ impl PermissionGate for AskingGate {
                     "draft_ready",
                     &format!("Draft ready via {srv}"),
                     &card.prompt,
-                    Some(&format!("/?bot={}", self.bot_id)),
+                    Some(&format!("/inbox?bot={}&card={}", self.bot_id, card.id)),
                 );
                 return Decision::Deny;
             }

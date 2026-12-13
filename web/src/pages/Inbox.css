@@ -1,0 +1,44 @@
+.shell .route > .page.inbox {
+  padding: clamp(22px, 5vh, 52px) max(18px, (100% - 740px) / 2) 56px;
+  display: block;
+  overflow-y: auto;
+}
+.inbox header, .inbox footer, .inbox section > a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.inbox h1 { font-size: 28px; letter-spacing: -.03em; margin: 0; }
+.inbox h2 { font-size: 17px; margin: 34px 0 8px; }
+.inbox section > a {
+  border-top: 1px solid var(--line);
+  padding: 16px 2px;
+  font-size: 15px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  text-decoration: none;
+  color: var(--ink);
+}
+.inbox section > a:hover { background: var(--bg-hover); }
+.inbox section > a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.inbox small, .inbox p, .inbox section > a svg { color: var(--muted); }
+.inbox small { display: block; margin-bottom: 4px; font-size: 13px; }
+.inbox section > a svg { flex: none; }
+.inbox-preview { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.inbox .bot-inline-card { overflow-wrap: anywhere; background: transparent; border: none; padding: 12px 0; }
+.inbox .bot-inline-card .row, .inbox .bot-card-actions { flex-wrap: wrap; }
+.inbox .bot-inline-card .small { font-size: 14px; }
+.inbox .bot-card-draft-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: none; }
+.inbox .bot-inline-card input { min-width: 0; }
+.inbox .inbox-source { margin: 12px 0 24px; }
+.inbox header > a { flex-shrink: 0; }
+.inbox .bot-inline-card { border-top: 1px solid var(--line); border-radius: 0; gap: 16px; padding: 20px 0; }
+.inbox .bot-card-draft-preview { font-size: 16px; line-height: 1.55; padding: 4px 14px; }
+.inbox .bot-card-actions button { min-height: 40px; padding: 0 14px; }
+.inbox details { border-top: 1px solid var(--line); }
+.inbox summary { padding: 16px 2px; font-size: 15px; cursor: pointer; line-height: 1.45; overflow-wrap: anywhere; list-style: none; }
+.inbox summary::-webkit-details-marker { display: none; }
+.inbox summary svg { float: right; margin-top: 12px; color: var(--muted); }
+.inbox details[open] summary svg { transform: rotate(180deg); }
+.inbox details p { margin: 0 0 16px; line-height: 1.6; }

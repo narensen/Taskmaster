@@ -3,7 +3,7 @@
 // provider" opens a second page with each provider and model for that seat.
 
 import { Command } from "cmdk";
-import { ArrowLeft, CornerDownLeft, FileText, Folder, MessageSquareText, Search } from "lucide-react";
+import { ArrowLeft, Bot, CornerDownLeft, FileText, Folder, MessageSquareText, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type RunSearchHit, type Skill } from "./api";
@@ -80,6 +80,7 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
   const providers = useProviders();
   const settings = useSettings();
   const projects = useQuery({ queryKey: keys.projects, queryFn: api.projects, staleTime: 30_000 });
+  const bots = useQuery({ queryKey: ["palette-bots"], queryFn: api.bots, staleTime: 30_000 });
 
   useEffect(() => {
     void skills().then(setSkills);
@@ -113,36 +114,55 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
   };
 
   const groups = useMemo(() => {
-    const cmd = commands(ctx).map((c) => ({ ...c, group: c.group === "Go" ? "Go to" : c.group }));
-    const extra = [
-      { id: "theme", label: theme === "dark" ? "Switch to the light theme" : "Switch to the dark theme", group: "Commands", hint: "", run: () => setPrefs({ theme: prefs().theme === "dark" ? "light" : "dark" }) },
-      { id: "roles", label: "Switch a role's provider…", group: "Commands", hint: "", run: () => {} },
-      { id: "terminal", label: "Toggle the terminal", group: "Commands", hint: `${MOD} J`, run: () => emit("terminal-toggle", null) },
-      { id: "shortcuts", label: "Keyboard shortcuts", group: "Commands", hint: "?", run: () => emit("shortcuts", null) },
-      { id: "files", label: "Open the files panel", group: "Commands", hint: `${MOD} ⇧ E`, run: () => emit("files-toggle", null) },
+    const cmd = commands(ctx);
+    const runActions = [
+      ...(ctx
+        ? [
+            {
+              id: "review-run",
+              label: "Review this run",
+              group: "Run" as const,
+              hint: ctx.id,
+              run: () =>
+                void api
+                  .reviewRun(ctx.id)
+                  .then(() => toast("Review started", `One reviewer is reading ${ctx.id}'s diff`, 3500))
+                  .catch((err) => toast("The review did not start", err instanceof Error ? err.message : String(err))),
+            },
+          ]
+        : []),
+      ...cmd.filter((c) => c.group === "Run" || c.group === "Panel" || c.group === "Agent"),
     ];
-    if (ctx) {
-      extra.unshift({
-        id: "review",
-        label: "Review this run",
-        group: "Commands",
-        hint: ctx.id,
-        run: () =>
-          void api
-            .reviewRun(ctx.id)
-            .then(() => toast("Review started", `One reviewer is reading ${ctx.id}'s diff`, 3500))
-            .catch((err) => toast("The review did not start", err instanceof Error ? err.message : String(err))),
-      });
-    }
-    const all = [...extra, ...cmd];
-    const commandHits = best(all, text, (c) => `${c.label} ${c.group}`, 40);
-    const runHits = onlyCommands ? [] : best(ordered(runs, showArchived), text, ({ run }) => run.id, text ? 8 : 6);
-    const fileHits = onlyCommands || !text ? [] : best(files.data ?? [], text, (f) => f, 8);
+    const goActions = cmd.filter((c) => c.group === "Go");
+    const appActions = [
+      { id: "roles", label: "Switch a role's provider…", group: "Actions", hint: "Models", run: () => {} },
+      { id: "terminal", label: "Toggle the terminal", group: "Actions", hint: `${MOD} J`, run: () => emit("terminal-toggle", null) },
+      { id: "files-panel", label: "Open the files panel", group: "Actions", hint: `${MOD} ⇧ E`, run: () => emit("files-toggle", null) },
+      { id: "shortcuts", label: "Keyboard shortcuts", group: "Actions", hint: "?", run: () => emit("shortcuts", null) },
+      { id: "theme", label: theme === "dark" ? "Switch to the light theme" : "Switch to the dark theme", group: "Actions", hint: "", run: () => setPrefs({ theme: prefs().theme === "dark" ? "light" : "dark" }) },
+      ...cmd.filter((c) => c.group === "Devices"),
+    ];
+    const modeActions = cmd.filter((c) => c.group === "Mode");
+
+    const runCmdHits = best(runActions, text, (c) => `${c.label} ${c.hint ?? ""}`, 12);
+    const goHits = best(goActions, text, (c) => `${c.label} ${c.hint ?? ""}`, text || onlyCommands ? 20 : 8);
+    const actionHits = best(appActions, text, (c) => `${c.label} ${c.hint ?? ""}`, text || onlyCommands ? 16 : 6);
+    const modeHits = onlyCommands || text ? best(modeActions, text, (c) => `${c.label} ${c.hint ?? ""}`, 16) : [];
+    const runHits = onlyCommands ? [] : best(ordered(runs, showArchived), text, ({ run }) => run.id, text ? 8 : 5);
+    const botHits = onlyCommands ? [] : best(bots.data?.bots ?? [], text, (b) => `${b.name} ${b.tagline} ${b.description ?? ""}`, text ? 6 : 4);
+    const fileHits = onlyCommands || !text
+      ? []
+      : best(
+          (files.data ?? []).filter((f) => !f.startsWith(".taskmaster/") && !f.startsWith(".flow/")),
+          text,
+          (f) => f,
+          8,
+        );
     const projectHits = onlyCommands ? [] : best(projects.data?.projects ?? [], text, (p) => p.name, text ? 6 : 4);
     const skillHits = q.startsWith("/") ? best(skillList, text, (s) => s.name, 20) : [];
     const pageHits = onlyCommands ? [] : best(ctx?.pages ?? [], text, (p) => p, 6);
-    return { commandHits, runHits, fileHits, projectHits, skillHits, pageHits };
-  }, [ctx, theme, text, onlyCommands, runs, showArchived, files.data, projects.data, skillList, q]);
+    return { runCmdHits, goHits, actionHits, modeHits, runHits, botHits, fileHits, projectHits, skillHits, pageHits };
+  }, [ctx, theme, text, onlyCommands, runs, showArchived, bots.data, files.data, projects.data, skillList, q]);
 
   const saved = savedChoice(settings.data);
   const seat = page !== "root" && page !== "roles" ? SEATS.find((s) => s.id === page)! : null;
@@ -186,7 +206,7 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
           className="palette-input"
           value={q}
           onValueChange={setQ}
-          placeholder={page === "root" ? "Projects, runs, files and commands" : seat ? `${seat.label}: choose a provider and model` : "Which role?"}
+          placeholder={page === "root" ? "Projects, runs, bots, files and commands" : seat ? `${seat.label}: choose a provider and model` : "Which role?"}
           autoFocus
         />
         <kbd>esc</kbd>
@@ -259,6 +279,22 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
                 ))}
               </Command.Group>
             )}
+            {groups.botHits.length > 0 && (
+              <Command.Group heading="Bots">
+                {groups.botHits.map((b) => (
+                  <Command.Item
+                    key={b.id}
+                    value={`bot:${b.id}`}
+                    className="pal-item"
+                    onSelect={go(() => navigate(`/bots?bot=${encodeURIComponent(b.id)}`))}
+                  >
+                    <Bot size={14} className="pal-ico" aria-hidden />
+                    <span className="clip">{b.name}</span>
+                    {b.tagline && <span className="pal-meta clip">{b.tagline}</span>}
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
             {groups.fileHits.length > 0 && (
               <Command.Group heading="Files">
                 {groups.fileHits.map((f) => (
@@ -285,12 +321,32 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
                 ))}
               </Command.Group>
             )}
-            {groups.commandHits.length > 0 && (
-              <Command.Group heading="Commands">
-                {groups.commandHits.map((c) => (
+            {groups.runCmdHits.length > 0 && (
+              <Command.Group heading="This run">
+                {groups.runCmdHits.map((c) => (
+                  <Command.Item key={c.id} value={`run-cmd:${c.id}`} className="pal-item" onSelect={go(c.run)}>
+                    <span className="clip">{c.label}</span>
+                    {c.hint && <span className="pal-meta">{c.hint}</span>}
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+            {groups.goHits.length > 0 && (
+              <Command.Group heading="Go to">
+                {groups.goHits.map((c) => (
+                  <Command.Item key={c.id} value={`go:${c.id}`} className="pal-item" onSelect={go(c.run)}>
+                    <span className="clip">{c.label}</span>
+                    {c.hint && <span className="pal-meta clip">{c.hint}</span>}
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+            {groups.actionHits.length > 0 && (
+              <Command.Group heading="Actions">
+                {groups.actionHits.map((c) => (
                   <Command.Item
                     key={c.id}
-                    value={`cmd:${c.id}`}
+                    value={`act:${c.id}`}
                     className="pal-item"
                     onSelect={() => {
                       if (c.id === "roles") {
@@ -303,7 +359,17 @@ export function Palette({ state, onClose }: { state: PaletteState; onClose: () =
                     }}
                   >
                     <span className="clip">{c.label}</span>
-                    <span className="pal-meta">{c.hint || c.group}</span>
+                    {c.hint && <span className="pal-meta clip">{c.hint}</span>}
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+            {groups.modeHits.length > 0 && (
+              <Command.Group heading="Modes">
+                {groups.modeHits.map((c) => (
+                  <Command.Item key={c.id} value={`mode:${c.id}`} className="pal-item" onSelect={go(c.run)}>
+                    <span className="clip">{c.label}</span>
+                    {c.hint && <span className="pal-meta clip">{c.hint}</span>}
                   </Command.Item>
                 ))}
               </Command.Group>

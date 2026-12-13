@@ -825,7 +825,7 @@ fn pinned_resolve(netloc: &str) -> std::io::Result<Vec<SocketAddr>> {
     Ok(addrs)
 }
 
-fn live_agent(timeout_secs: u64) -> ureq::Agent {
+pub(crate) fn live_agent(timeout_secs: u64) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
         .resolver(pinned_resolve)
@@ -834,7 +834,7 @@ fn live_agent(timeout_secs: u64) -> ureq::Agent {
 }
 
 /// Read a response into memory, refusing more than `max_bytes`.
-fn read_capped(resp: ureq::Response, max_bytes: usize) -> anyhow::Result<RawHttpResponse> {
+pub(crate) fn read_capped(resp: ureq::Response, max_bytes: usize) -> anyhow::Result<RawHttpResponse> {
     let status = resp.status();
     let content_type = resp.header("content-type").unwrap_or("").to_string();
     let location = resp.header("location").map(str::to_string);

@@ -3016,7 +3016,7 @@ export const api = {
   computerRoutines: () =>
     call<{ now_local?: string | null; routines: ComputerRoutine[] }>("GET", "/api/computer/routines"),
   previewWatch: (watch: FeedWatch) =>
-    call<{ scanned: number; failed: number; matches: { title: string; delivery: "alert" | "digest" }[] }>(
+    call<{ scanned: number; failed: number; skipped: number; matches: { title: string; delivery: "alert" | "digest" }[] }>(
       "POST", "/api/computer/routines/preview", watch,
     ),
   upsertComputerRoutine: (body: {

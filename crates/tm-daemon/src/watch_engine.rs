@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -425,13 +425,16 @@ impl WatchEngineStore {
     /// Preview uses a copy of the sources and never advances a cursor or creates a run.
     pub fn preview(&self, mut spec: WatchSpec, poll: impl Fn(&mut WatchSourceSpec) -> Result<Vec<NormalizedFeedItem>>) -> Result<Value> {
         spec.validate()?;
+        spec.caps.wall_secs = spec.caps.wall_secs.min(20);
         let mut items = Vec::new();
         let mut failures = 0;
+        let mut attempted = 0;
         let start = std::time::Instant::now();
         for source in &mut spec.sources {
             if start.elapsed().as_secs() >= spec.caps.wall_secs || items.len() >= spec.caps.items_fetched {
                 break;
             }
+            attempted += 1;
             source.etag = None;
             source.last_modified = None;
             match poll(source) {
@@ -439,14 +442,14 @@ impl WatchEngineStore {
                 Err(_) => failures += 1,
             }
         }
-        anyhow::ensure!(failures < spec.sources.len(), "Could not read the feeds.");
+        anyhow::ensure!(failures < attempted, "Could not read the feeds.");
         let (ranked, _, _) = self.filter_and_score_new_items(&spec, &items, unix_now());
         let matches: Vec<_> = ranked.into_iter().filter(|(_, score)| *score >= spec.thresholds.digest)
             .map(|(item, score)| serde_json::json!({
                 "title": if item.title.is_empty() { item.text } else { item.title }.chars().take(180).collect::<String>(),
                 "delivery": if score >= spec.thresholds.alert { "alert" } else { "digest" }
             })).collect();
-        Ok(serde_json::json!({"scanned":items.len(), "failed":failures, "matches":matches}))
+        Ok(serde_json::json!({"scanned":items.len(), "failed":failures, "skipped":spec.sources.len() - attempted, "matches":matches}))
     }
 
     /// Cheap pre-model pipeline: filter seen/old/blocked, cluster stories, rank, cap to `model_items`.
@@ -468,14 +471,14 @@ impl WatchEngineStore {
         now_unix: u64,
     ) -> (Vec<(NormalizedFeedItem, f64)>, usize, usize) {
         let mut disk = self.load_disk(&spec.routine_id);
-        let retention_secs = spec.retention_days.max(1) * 86_400;
+        let retention_secs = spec.retention_days.max(1).saturating_mul(86_400);
         disk.seen
             .retain(|s| now_unix.saturating_sub(s.first_seen_at) <= retention_secs);
 
         let seen_dedup: HashSet<String> = disk.seen.iter().map(|s| s.dedup_key.clone()).collect();
         let seen_stories: HashSet<String> = disk.seen.iter().map(|s| s.story_key.clone()).collect();
         let mut batch_stories: HashSet<String> = HashSet::new();
-        let max_age_secs = spec.max_age_hours.max(1) * 3600;
+        let max_age_secs = spec.max_age_hours.max(1).saturating_mul(3600);
         let include: Vec<String> = spec.include.iter().map(|s| s.to_ascii_lowercase()).collect();
         let exclude: Vec<String> = spec.exclude.iter().map(|s| s.to_ascii_lowercase()).collect();
         let allow_auth: Vec<String> = spec.authors_allow.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -887,12 +890,7 @@ pub fn poll_url_feed(
     let (mut current_url, _) = validate_feed_url(project, &initial_url)?;
 
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(12))
-            .redirects(0)
-            .build()
-    });
+    let agent = AGENT.get_or_init(|| crate::web_access::live_agent(12));
     for _hop in 0..=5 {
         let mut req = agent.get(&current_url).set("user-agent", "taskmaster-watch/1.0");
         if let Some(ref et) = src.etag {
@@ -914,14 +912,17 @@ pub fn poll_url_feed(
                 if resp.status() == 304 {
                     return Ok((Vec::new(), true));
                 }
-                if let Some(et) = resp.header("etag") {
-                    src.etag = Some(et.to_string());
+                let etag = resp.header("etag").map(str::to_owned);
+                let modified = resp.header("last-modified").map(str::to_owned);
+                let raw = crate::web_access::read_capped(resp, 2 * 1024 * 1024)?;
+                let body = std::str::from_utf8(&raw.body)?;
+                let items = parse_feed_body(&initial_url, body);
+                if items.is_empty() && !looks_like_empty_feed(body) {
+                    anyhow::bail!("The address did not return a readable feed.");
                 }
-                if let Some(lm) = resp.header("last-modified") {
-                    src.last_modified = Some(lm.to_string());
-                }
-                let body = resp.into_string().unwrap_or_default();
-                return Ok((parse_feed_body(&initial_url, &body), false));
+                src.etag = etag;
+                src.last_modified = modified;
+                return Ok((items, false));
             }
             Err(ureq::Error::Status(304, _)) => return Ok((Vec::new(), true)),
             Err(ureq::Error::Status(code, resp))
@@ -939,6 +940,15 @@ pub fn poll_url_feed(
         }
     }
     anyhow::bail!("feed exceeded maximum redirect hops")
+}
+
+fn looks_like_empty_feed(body: &str) -> bool {
+    if body.trim_start().starts_with('{') {
+        return serde_json::from_str::<Value>(body).ok()
+            .is_some_and(|value| value["items"].as_array().is_some_and(Vec::is_empty));
+    }
+    (find_xml_open_tag(body, "rss").is_some() && body.contains("</rss>"))
+        || (find_xml_open_tag(body, "feed").is_some() && body.contains("</feed>"))
 }
 
 /// Parse lightweight RSS `<item>`, Atom `<entry>`, or JSON Feed `{ "items": [...] }`.
@@ -1175,6 +1185,16 @@ mod tests {
             retention_days: 14,
             backoff: WatchBackoff::default(),
         }
+    }
+
+    #[test]
+    fn empty_feeds_are_distinct_from_errors_and_html_pages() {
+        assert!(looks_like_empty_feed("<rss version='2.0'><channel></channel></rss>"));
+        assert!(looks_like_empty_feed("<feed></feed>"));
+        assert!(looks_like_empty_feed(r#"{"items":[]}"#));
+        assert!(!looks_like_empty_feed("<html>Sign in</html>"));
+        assert!(!looks_like_empty_feed("<rss>"));
+        assert!(!looks_like_empty_feed(r#"{"error":"Unavailable"}"#));
     }
 
     #[test]

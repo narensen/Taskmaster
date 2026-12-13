@@ -64,12 +64,13 @@ export function FeedWatchFields({ draft, setDraft }: { draft: Draft; setDraft: (
           onClick={() => preview.mutate(watch)}>{preview.isPending ? "Checking…" : "Preview matches"}</button>
       </div>
       <div className="comp-routine-inputs">
-        <label>Include any of<input placeholder="Words or phrases, separated by commas" value={draft.include} onChange={e => update({ include: e.target.value })} /></label>
-        <label>Exclude<input placeholder="Words or phrases, separated by commas" value={draft.exclude} onChange={e => update({ exclude: e.target.value })} /></label>
+        <label>Include any of<input placeholder="Separate phrases with commas" value={draft.include} onChange={e => update({ include: e.target.value })} /></label>
+        <label>Exclude<input placeholder="Separate phrases with commas" value={draft.exclude} onChange={e => update({ exclude: e.target.value })} /></label>
       </div>
       <Problem error={preview.error && "Couldn’t preview these feeds. Check the addresses and try again."} />
       {preview.data && <div role="status" className="watch-results">
-        <strong>{preview.data.matches.length} matches from {preview.data.scanned} items</strong>
+        <strong>{preview.data.matches.length} {preview.data.matches.length === 1 ? "match" : "matches"} from {preview.data.scanned} items</strong>
+        {preview.data.skipped > 0 && <p>Preview stopped at the scan limit. Remaining feeds: {preview.data.skipped}.</p>}
         {preview.data.failed > 0 && <p>{preview.data.failed} feeds couldn’t be read.</p>}
         {preview.data.matches.map((item, i) => <p key={i}>{item.title} · {item.delivery}</p>)}
         <span className="muted small">Preview leaves items unread and sends nothing.</span>

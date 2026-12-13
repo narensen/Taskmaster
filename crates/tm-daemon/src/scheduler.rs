@@ -1380,8 +1380,13 @@ async fn execute_claimed_routine_with_options(
                 let mut srcs = Vec::new();
                 let mut total_calls = 0usize;
                 let mut err_msg = None;
+                let start = std::time::Instant::now();
+                // Scans × sources. Stop before fetching another batch once a budget is spent.
                 for s in &mut watch_poll.sources {
-                    if total_calls >= watch_poll.caps.source_calls.max(1) {
+                    if total_calls >= watch_poll.caps.source_calls.max(1)
+                        || start.elapsed().as_secs() >= watch_poll.caps.wall_secs.max(1)
+                        || all_items.len() >= watch_poll.caps.items_fetched.max(1)
+                    {
                         break;
                     }
                     total_calls += 1;
@@ -1389,7 +1394,10 @@ async fn execute_claimed_routine_with_options(
                         srcs.push(u.clone());
                     }
                     match crate::watch_engine::poll_url_feed(&proj_c, s) {
-                        Ok((items, _not_mod)) => all_items.extend(items),
+                        Ok((items, _not_mod)) => {
+                            let left = watch_poll.caps.items_fetched.max(1) - all_items.len();
+                            all_items.extend(items.into_iter().take(left));
+                        }
                         Err(e) => {
                             if err_msg.is_none() {
                                 err_msg = Some(format!("{e:#}"));

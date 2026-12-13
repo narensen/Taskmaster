@@ -617,3 +617,21 @@ test("native streaming keeps project and authorization in headers and joins spli
   assert.equal(phase, "done");
   assert.deepEqual(agents, [{ kind: "note" }]);
 });
+
+test("Inbox uses one feed for all bots and keeps closed cards out of relay decisions", async () => {
+  const cards = [{ id: "q", bot_id: "scout", status: "open" }, { id: "d", bot_id: "editor", status: "answered" }];
+  const watch_runs = [{ id: "scan", outcome: "silent" }];
+  const direct = new TaskmasterClient(connection, async url => {
+    assert.equal(String(url), "http://host.test/api/inbox/bots?offset=80");
+    return Response.json({ cards: [], bots: [], open_count: 80, watch_runs: [] });
+  });
+  assert.equal((await direct.botInbox(80)).open_count, 80);
+  const relay = new TaskmasterClient({ ...connection, tier: "relay" }, async url => {
+    assert.match(String(url), /namespace=eq.bots/);
+    return Response.json([{ state_json: { cards, watch_runs, open_count: 85 } }]);
+  });
+  const feed = await relay.botInbox();
+  assert.deepEqual(feed.cards, [cards[0]]);
+  assert.equal(feed.open_count, 85);
+  assert.deepEqual(feed.watch_runs, watch_runs);
+});

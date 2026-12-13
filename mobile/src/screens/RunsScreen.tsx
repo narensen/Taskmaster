@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { FlatList, RefreshControl, StyleSheet, View } from "react-native";
 import { Action, Notice, Pressable, Text, TextInput, ui } from "../components/UI";
 import { VoiceButton } from "../components/VoiceButton";
+import { BotRequests } from "../components/BotRequests";
 import { Approval } from "../components/Approval";
 import type { ThemePalette } from "../theme";
 import type { ApprovalItem, RunSummary } from "../types";
@@ -148,10 +149,11 @@ export function RunsScreen(props: RunsScreenProps) {
           </View>}
           {error && <Notice theme={theme} title="Couldn’t refresh this project" detail={error}
             error action="Retry" onPress={onRefresh} />}
+          {inbox && <BotRequests client={client} theme={theme} refreshing={refreshing} />}
           {home && <Composer {...props} />}
           {!inbox && decisions.length > 0 && <Pressable style={[ui.row, { justifyContent: "space-between" }]}
             onPress={() => onNavigate("Inbox")}>
-            <Text style={[ui.title, { color: theme.ink }]}>Inbox · {decisions.length} waiting</Text>
+            <Text style={[ui.title, { color: theme.ink }]}>Inbox · {decisions.length} run decisions</Text>
             <Text style={{ color: theme.ink, fontSize: 22 }}>→</Text>
           </Pressable>}
           {result ? <Text accessibilityLiveRegion="polite" style={[ui.body, { color: theme.ink }]}>{result}</Text> : null}

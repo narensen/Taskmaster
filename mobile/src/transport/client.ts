@@ -4,6 +4,7 @@ import type {
   ApprovalItem,
   BotAside,
   BotCard,
+  BotInbox,
   BotMessageRow,
   BotPage,
   BotSummary,
@@ -592,6 +593,27 @@ export class TaskmasterClient {
     return this.withAutoFallback(
       () => this.directJson("/api/bots/converse", { method: "POST", body: { prompt } }),
       () => this.sendRelayCommand("bot.converse", { prompt })
+    );
+  }
+
+  async botInbox(offset = 0): Promise<BotInbox> {
+    return this.withAutoFallback<BotInbox>(
+      () => this.directJson<BotInbox>(`/api/inbox/bots?offset=${offset}`),
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const id = encodeURIComponent(this.machine.supabaseMachineId!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${id}&namespace=eq.bots&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) throw new Error("Couldn’t load the synced inbox.");
+        const rows = await res.json() as Array<{ state_json?: Partial<BotInbox> }>;
+        const data = rows[0]?.state_json;
+        if (!data?.cards) throw new Error("Waiting for the first inbox sync.");
+        const cards = data.cards.filter(card => card.status === "open");
+        return { bots: data.bots ?? [], cards, open_count: data.open_count ?? cards.length,
+          watch_runs: data.watch_runs ?? [], relay: true };
+      }
     );
   }
 

@@ -227,7 +227,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
           <Text numberOfLines={1} style={[ui.meta, { color: theme.muted }]}>{context}</Text>
         </Pressable>
         {decisions.length > 0 && screen !== "Inbox" &&
-          <Action theme={theme} label={`Inbox ${decisions.length}`} onPress={() => navigate("Inbox")} />}
+          <Action theme={theme} label="Inbox" onPress={() => navigate("Inbox")} />}
       </View>}
       {runId ? <RunDetailScreen key={runId} theme={theme} client={client} runId={runId}
         repoFiles={files.data} approvals={approvals.data} approvalError={approvals.error} onBack={() => setRunId(null)} onRefreshParent={refresh} />
@@ -259,7 +259,7 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
                 <Pressable key={name} style={[styles.destination, { borderColor: theme.line }]}
                   accessibilityState={{ selected: name === screen }} onPress={() => navigate(name)}>
                   <Text style={[ui.title, { color: theme.ink }]}>{name}</Text>
-                  {name === "Inbox" && <Text style={[ui.meta, { color: theme.muted }]}>{decisions.length} waiting</Text>}
+                  {name === "Inbox" && <Text style={[ui.meta, { color: theme.muted }]}>{decisions.length} run decisions</Text>}
                   {name === screen && <Text style={{ color: theme.ink }}>✓</Text>}
                 </Pressable>
               ))}

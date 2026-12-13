@@ -283,6 +283,17 @@ export interface ComputerSessionSummary {
   job?: BotJobState;
 }
 
+export interface BotInbox {
+  bots: BotSummary[];
+  cards: BotCard[];
+  open_count: number;
+  watch_runs: Array<{
+    id: string; bot_id: string; routine_id: string; outcome: string;
+    scanned: number; new_items: number; ended_at: number;
+  }>;
+  relay?: boolean;
+}
+
 export interface BotCard {
   id: string;
   bot_id: string;

@@ -516,22 +516,12 @@ pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPat
     app.supabase.wake_sync();
     let outcome = result.map_err(|_| fail(StatusCode::BAD_GATEWAY, "Could not check this connector."))?;
 
+    let scope = crate::mcp_user::connector_id(&project, &srv);
     if outcome.rug_pull_changed {
-        crate::bot_cards::ToolClassStore::global()
-            .reset_server_on_schema_change(&name, &outcome.schema_hash);
+        crate::bot_cards::ToolClassStore::global().reset_server_on_schema_change(&scope, &outcome.schema_hash);
     }
-    let classes: Vec<_> = outcome
-        .tools
-        .iter()
-        .map(|t| {
-            let preset_cls = crate::mcp_registry::preset_tool_classification(&name, &t.name);
-            crate::bot_cards::ToolClassStore::global().resolve(
-                &name,
-                &t.name,
-                preset_cls,
-                Some(&outcome.schema_hash),
-            )
-        })
+    let classes: Vec<_> = outcome.tools.iter()
+        .map(|t| crate::mcp_user::tool_class(&scope, &srv, &t.name, &outcome.schema_hash))
         .collect();
     let health = crate::mcp_user::connector_health_label(&project, &srv);
     ok(json!({
@@ -544,11 +534,14 @@ pub(super) async fn probe_mcp(State(app): State<Arc<App>>, UrlPath(name): UrlPat
     }))
 }
 
-pub(super) async fn list_mcp_tool_classes(UrlPath(name): UrlPath<String>) -> Reply {
-    ok(json!({
-        "server": name,
-        "classes": crate::bot_cards::ToolClassStore::global().list_for_server(&name),
-    }))
+pub(super) async fn list_mcp_tool_classes(State(app): State<Arc<App>>, UrlPath(name): UrlPath<String>) -> Reply {
+    let server = find_mcp_server(&app, &name)?;
+    let scope = crate::mcp_user::connector_id(&app.project(), &server);
+    let mut classes = crate::bot_cards::ToolClassStore::global().list_for_server(&scope);
+    for entry in &mut classes {
+        entry.server.clone_from(&name);
+    }
+    ok(json!({ "server": name, "classes": classes }))
 }
 
 #[derive(Deserialize)]
@@ -560,6 +553,7 @@ pub(super) struct SetToolClassBody {
 }
 
 pub(super) async fn set_mcp_tool_class(
+    State(app): State<Arc<App>>,
     UrlPath(name): UrlPath<String>,
     Json(body): Json<SetToolClassBody>,
 ) -> Reply {
@@ -567,9 +561,15 @@ pub(super) async fn set_mcp_tool_class(
     if tool.is_empty() {
         return Err(fail(StatusCode::BAD_REQUEST, "`tool` is required"));
     }
-    let entry = crate::bot_cards::ToolClassStore::global()
-        .set_class(&name, tool, &body.class, "user", body.schema_hash)
+    if body.class.eq_ignore_ascii_case("read") && body.schema_hash.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        return Err(fail(StatusCode::BAD_REQUEST, "Check the connector before marking a tool read-only."));
+    }
+    let server = find_mcp_server(&app, &name)?;
+    let scope = crate::mcp_user::connector_id(&app.project(), &server);
+    let mut entry = crate::bot_cards::ToolClassStore::global()
+        .set_class(&scope, tool, &body.class, "user", body.schema_hash)
         .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
+    entry.server = name;
     ok(json!({ "ok": true, "entry": entry }))
 }
 
@@ -2790,33 +2790,30 @@ pub(crate) async fn send_bot_draft_card(
         }
     };
     let args = card.payload["arguments"].clone();
-    let srv = match find_mcp_server(&app, &server_name) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
-            return Err(e);
+    let project = app.project();
+    let actor = bot_id.clone();
+    let attempt = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let srv = crate::mcp_user::bot_server(&project, &actor, &server_name)
+            .ok_or_else(|| anyhow::anyhow!("Connector access changed."))?;
+        if let Some(id) = card.payload["connector_id"].as_str() {
+            anyhow::ensure!(id == crate::mcp_user::connector_id(&project, &srv), "Connector changed.");
         }
-    };
-    if !srv.enabled {
-        crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
-        return Err(fail(StatusCode::BAD_REQUEST, format!("connector `{server_name}` is disabled")));
-    }
-
-    let call_res = match tokio::task::spawn_blocking(move || {
+        let check = crate::mcp_user::check_connector(&project, &srv)?;
+        anyhow::ensure!(!check.rug_pull_changed && check.tools.iter().any(|t| t.name == tool_name),
+            "Tool list changed.");
+        if let Some(hash) = card.payload["schema_hash"].as_str() {
+            anyhow::ensure!(hash == check.schema_hash, "Tool changed.");
+        }
+        anyhow::ensure!(crate::mcp_user::bot_server(&project, &actor, &server_name).as_ref() == Some(&srv),
+            "Connector access changed.");
         let vault = crate::mesh::default_vault();
-        crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args)
-    })
-    .await
-    {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => {
-            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
-            return Err(fail(StatusCode::BAD_GATEWAY, format!("{e:#}")));
-        }
-        Err(e) => {
-            crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
-            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-        }
+        let result = crate::mcp_http::call_http_tool(&srv, &vault, &tool_name, args)?;
+        anyhow::ensure!(result.is_object() && result["isError"] != true, "Tool failed.");
+        Ok(result)
+    }).await;
+    let Ok(Ok(call_res)) = attempt else {
+        crate::bot_cards::BotCardsStore::global().cancel_draft_sending(&bot_id, &card_id);
+        return Err(fail(StatusCode::BAD_GATEWAY, "Delivery unconfirmed. Check connector access and the destination before retrying."));
     };
 
     let summary = call_res.to_string().chars().take(240).collect::<String>();

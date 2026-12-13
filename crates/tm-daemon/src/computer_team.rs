@@ -2047,18 +2047,6 @@ impl ComputerTeamManager {
             }
         }
 
-        // Resolve custom user MCP servers configured in `.taskmaster/mcp_servers.json` filtered by `bot.custom_mcps`.
-        let vault = crate::secrets::OsKeychain::new(crate::secrets::OsKeychain::default_path());
-        let user_mcp_servers: Vec<tm_harness::UserMcpSpec> = if bot.custom_mcps.is_empty() {
-            Vec::new()
-        } else {
-            let allow_all = bot.custom_mcps.iter().any(|s| s == "*");
-            crate::mcp_user::resolved_servers_for_role(&project, &vault, "worker")
-                .into_iter()
-                .filter(|srv| allow_all || bot.custom_mcps.iter().any(|s| s.eq_ignore_ascii_case(&srv.name)))
-                .collect()
-        };
-
         let schedule_tools = crate::scheduler::ScheduleTools::for_computer(
             Arc::clone(self),
             project.clone(),
@@ -2306,11 +2294,10 @@ impl ComputerTeamManager {
             "             - **Bot Connectivity (`list_bots`, `handoff_to_bot`)**: inspect connected peer bots in the Bot Store and collaborate with another saved bot whenever the user `@mentions` one or asks to consult them.\n".to_string()
         };
         let canvas_secret_doc = "             - **Muse Canvas & Safe Secrets (`render_ui_preview`, `request_secret`, `request_human_intervention`)**: use `render_ui_preview(title, html, height?)` to render interactive HTML/SVG/chart/UI previews live in the side **Muse Canvas** drawer; use `request_secret(name, label, reason)` if an API key/credential is missing so it saves straight to OS Keychain.\n";
-        let custom_mcp_doc = if user_mcp_servers.is_empty() {
-            String::new()
+        let custom_mcp_doc = if bot.custom_mcps.is_empty() {
+            ""
         } else {
-            let names: Vec<&str> = user_mcp_servers.iter().map(|s| s.name.as_str()).collect();
-            format!("             - **Custom User MCP Servers Enabled**: [{}]\n", names.join(", "))
+            "Use connector_tools to discover granted services and their tools. Use connector_call to read or prepare an action. A draft requires the user's review in Inbox. Never claim it was sent.\n"
         };
         let desktop_gui_doc = if computer_desktop_enabled {
             let cdp_act = if has_virtual || cdp_up { "`open_chrome_cdp`, " } else { "" };
@@ -2377,20 +2364,6 @@ impl ComputerTeamManager {
         let allow_host_overlay = !has_virtual && computer_desktop_enabled;
         let has_web_cap = bot.has_capability("web");
         let has_code_cap = bot.has_capability("code");
-        let custom_mcp_prefixes: Vec<String> = user_mcp_servers
-            .iter()
-            .flat_map(|srv| {
-                let n = &srv.name;
-                [
-                    format!("{n}__"),
-                    format!("{n}_"),
-                    format!("mcp__{n}__"),
-                    format!("mcp_{n}_"),
-                ]
-            })
-            .collect();
-        let gate_bot_id = bot.id.clone();
-        let custom_server_names: Vec<String> = user_mcp_servers.iter().map(|s| s.name.clone()).collect();
         let run_once = |chosen_model: Option<String>| {
             let brief_c = brief.clone();
             let scratch_c = scratch.clone();
@@ -2404,10 +2377,6 @@ impl ComputerTeamManager {
             let live_stream = Arc::clone(&live);
             let harness_id_stream = harness_c.id().to_string();
             let host_overlay_ctx = allow_host_overlay.then(|| (Arc::clone(self), session_id.to_string()));
-            let user_mcp_c = user_mcp_servers.clone();
-            let custom_prefixes_c = custom_mcp_prefixes.clone();
-            let custom_names_c = custom_server_names.clone();
-            let gate_bot_c = gate_bot_id.clone();
             async move {
                 let mut worker_task = WorkerTask {
                     brief: brief_c,
@@ -2428,7 +2397,7 @@ impl ComputerTeamManager {
                     native_search: has_web_cap && harness_c.has_native_search(),
                     hold: None,
                     output_schema: None,
-                    user_mcp_servers: user_mcp_c,
+                    user_mcp_servers: Vec::new(),
                 };
                 // read_only keeps the scratch folder and the shell closed. The opening rules
                 // must still allow the desktop, or the model only lists that folder.
@@ -2436,8 +2405,7 @@ impl ComputerTeamManager {
                     worker_task.allow_desktop_tools();
                 }
 
-                let mut prefixes = computer_gate_prefixes();
-                prefixes.extend(custom_prefixes_c);
+                let prefixes = computer_gate_prefixes();
                 let mut wgate = WorktreeGate::new(&scratch_c, prefixes)
                     .read_only()
                     .with_computer_browser();
@@ -2459,8 +2427,7 @@ impl ComputerTeamManager {
                         Arc::new(wgate),
                         Arc::clone(&mgr_stream),
                         sid_stream.clone(),
-                    )
-                    .with_custom_mcp(gate_bot_c, custom_names_c),
+                    ),
                 );
                 let (tx, rx) = mpsc::channel::<HarnessEvent>(128);
                 let collector = spawn_agent_event_collector(
@@ -2876,6 +2843,90 @@ struct TeamTools {
 }
 
 impl TeamTools {
+    async fn connector(&self, grant: &Grant, action: &str, input: &Value) -> Value {
+        let project = self.project.clone();
+        let bot = self.current_bot_id.clone();
+        let server = input["server"].as_str().unwrap_or("").trim().to_owned();
+        let tool = input["tool"].as_str().unwrap_or("").trim().to_owned();
+        let discover = action == "connector_tools";
+        if discover && server.is_empty() {
+            return tokio::task::spawn_blocking(move || {
+                let names: Vec<_> = crate::mcp_user::bot_servers(&project, &bot)
+                    .into_iter().map(|s| s.name).collect();
+                mcp_ok(&json!({"servers": names}).to_string())
+            }).await.unwrap_or_else(|_| mcp_err("Could not load connectors."));
+        }
+        let args = if discover {
+            Value::Null
+        } else {
+            let value = &input["arguments"];
+            let parsed = value.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| value.clone());
+            if server.is_empty() || tool.is_empty() || !parsed.is_object() {
+                return mcp_err("Provide a connector, tool and JSON object of arguments.");
+            }
+            parsed
+        };
+        let probe = tokio::task::spawn_blocking(move || {
+            let srv = crate::mcp_user::bot_server(&project, &bot, &server)?;
+            let check = crate::mcp_user::check_connector(&project, &srv).ok()?;
+            Some((srv, check))
+        }).await;
+        let Ok(Some((srv, check))) = probe else {
+            return mcp_err("Check this bot’s access and the connector status in Connectors.");
+        };
+        if discover {
+            return mcp_ok(&json!({"tools": check.tools}).to_string());
+        }
+        if !check.tools.iter().any(|t| t.name == tool) {
+            return mcp_err("This tool is unavailable. Refresh the connector’s tool list.");
+        }
+        let scope = crate::mcp_user::connector_id(&self.project, &srv);
+        let class = crate::mcp_user::tool_class(&scope, &srv, &tool, &check.schema_hash);
+        if check.rug_pull_changed || crate::bot_cards::should_gate_as_draft(&class) {
+            let preview = crate::bot_cards::preview_text_for_tool_call(&tool, &args);
+            let multi = crate::bot_cards::looks_like_multi_recipient_or_money(&tool, &args);
+            let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
+                id: String::new(), bot_id: self.current_bot_id.clone(), session_id: Some(self.session_id.clone()),
+                kind: "draft".into(), created_at: unix_now(), status: "open".into(), prompt: preview.clone(),
+                options: vec!["Send".into(), "Edit".into(), "Discard".into()],
+                multi: false, allow_custom: true, allow_skip: true,
+                payload: json!({
+                    "server": srv.name, "tool": tool, "arguments": args, "preview": preview,
+                    "multi_recipient_or_money": multi, "tool_class": class.class,
+                    "schema_hash": check.schema_hash,
+                    "connector_id": scope,
+                }),
+                answer: None, answered_by: None, answered_at: None, audit_log: Vec::new(),
+            });
+            self.manager.emit_card(&self.session_id, card.clone());
+            crate::notify::push_inbox("draft_ready", &format!("Draft ready via {}", srv.name),
+                &card.prompt, Some(&format!("/inbox?bot={}&card={}", self.current_bot_id, card.id)));
+            return mcp_ok("Draft created in Inbox. Nothing was sent. Wait for the user to review it.");
+        }
+        if srv.require_approval {
+            let decision = self.manager.wait_for_human(&self.session_id, &grant.page, HumanHandoffPrompt {
+                agent_name: grant.page.clone(), category: "confirmation".into(),
+                reason: format!("Allow {} to run {} once?", srv.name, tool),
+                instructions: args.to_string(), options: vec!["Allow".into(), "Deny".into()],
+            }).await;
+            if !decision.resume || decision.note.is_some_and(|n| matches!(n.trim().to_ascii_lowercase().as_str(), "deny" | "no" | "stop")) {
+                return mcp_err("The connector request was denied.");
+            }
+        }
+        let project = self.project.clone();
+        let bot = self.current_bot_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if crate::mcp_user::bot_server(&project, &bot, &srv.name).as_ref() != Some(&srv)
+                || crate::bot_cards::should_gate_as_draft(&crate::mcp_user::tool_class(&scope, &srv, &tool, &check.schema_hash))
+            {
+                return mcp_err("Connector permissions changed. Check access again.");
+            }
+            let vault = crate::mesh::default_vault();
+            crate::mcp_http::call_http_tool(&srv, &vault, &tool, args)
+                .unwrap_or_else(|_| mcp_err("The connector could not complete the request."))
+        }).await.unwrap_or_else(|_| mcp_err("The connector request was interrupted."))
+    }
+
     async fn run_one_specialist(
         &self,
         name: String,
@@ -2946,18 +2997,8 @@ impl TeamTools {
              Assigned task:\n{task_brief}"
         );
 
-        let vault = crate::secrets::OsKeychain::new(crate::secrets::OsKeychain::default_path());
-        let worker_user_mcp = crate::mcp_user::resolved_servers_for_role(&self.project, &vault, "worker");
-        let mut prefixes = computer_gate_prefixes();
-        for srv in &worker_user_mcp {
-            let n = &srv.name;
-            prefixes.extend([
-                format!("{n}__"),
-                format!("{n}_"),
-                format!("mcp__{n}__"),
-                format!("mcp_{n}_"),
-            ]);
-        }
+        // Main and specialist agents share the same daemon-mediated connector grant.
+        let prefixes = computer_gate_prefixes();
         let mut worker_task = WorkerTask {
             brief,
             cwd: self.cwd.clone(),
@@ -2977,7 +3018,7 @@ impl TeamTools {
             native_search: harness.has_native_search(),
             hold: None,
             output_schema: None,
-            user_mcp_servers: worker_user_mcp,
+            user_mcp_servers: Vec::new(),
         };
         if self.desktop {
             worker_task.allow_desktop_tools();
@@ -3141,8 +3182,6 @@ struct AskingGate {
     inner: Arc<dyn PermissionGate>,
     manager: Arc<ComputerTeamManager>,
     session_id: String,
-    bot_id: String,
-    custom_servers: Vec<String>,
     decided: Mutex<HashMap<String, bool>>,
 }
 
@@ -3152,35 +3191,8 @@ impl AskingGate {
             inner,
             manager,
             session_id,
-            bot_id: crate::bots::DEFAULT_BOT_ID.into(),
-            custom_servers: Vec::new(),
             decided: Mutex::new(HashMap::new()),
         }
-    }
-
-    fn with_custom_mcp(mut self, bot_id: String, custom_servers: Vec<String>) -> Self {
-        self.bot_id = bot_id;
-        self.custom_servers = custom_servers;
-        self
-    }
-
-    fn match_custom_mcp_tool(&self, raw_tool: &str) -> Option<(String, String)> {
-        let stripped = tm_dictionary::strip_dict_prefix(raw_tool);
-        for srv in &self.custom_servers {
-            for prefix in [
-                format!("mcp__{srv}__"),
-                format!("mcp_{srv}_"),
-                format!("{srv}__"),
-                format!("{srv}_"),
-            ] {
-                if let Some(tool_name) = stripped.strip_prefix(&prefix)
-                    && !tool_name.is_empty()
-                {
-                    return Some((srv.clone(), tool_name.to_string()));
-                }
-            }
-        }
-        None
     }
 
     fn askable(request: &tm_harness::PermissionRequest) -> bool {
@@ -3197,70 +3209,6 @@ impl PermissionGate for AskingGate {
 
     async fn decide_async(&self, request: &tm_harness::PermissionRequest) -> tm_harness::Decision {
         use tm_harness::Decision;
-        if let Some((srv, tool_name)) = self.match_custom_mcp_tool(&request.tool) {
-            let preset_cls = crate::mcp_registry::preset_tool_classification(&srv, &tool_name);
-            let cls = crate::bot_cards::ToolClassStore::global().resolve(
-                &srv,
-                &tool_name,
-                preset_cls,
-                None,
-            );
-            if crate::bot_cards::should_gate_as_draft(&cls) {
-                let unwrapped = request
-                    .command
-                    .as_deref()
-                    .and_then(|c| {
-                        let t = c.trim();
-                        if t.starts_with('{') {
-                            serde_json::from_str::<Value>(t).ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        json!({
-                            "command": request.command,
-                            "url": request.url,
-                            "paths": request.paths,
-                        })
-                    });
-                let preview = crate::bot_cards::preview_text_for_tool_call(&tool_name, &unwrapped);
-                let multi_or_money = crate::bot_cards::looks_like_multi_recipient_or_money(&tool_name, &unwrapped);
-                let card = crate::bot_cards::BotCardsStore::global().create(crate::bot_cards::Card {
-                    id: String::new(),
-                    bot_id: self.bot_id.clone(),
-                    session_id: Some(self.session_id.clone()),
-                    kind: "draft".into(),
-                    created_at: unix_now(),
-                    status: "open".into(),
-                    prompt: preview.clone(),
-                    options: vec!["Send".into(), "Edit".into(), "Discard".into()],
-                    multi: false,
-                    allow_custom: true,
-                    allow_skip: true,
-                    payload: json!({
-                        "server": srv,
-                        "tool": tool_name,
-                        "arguments": unwrapped,
-                        "preview": preview,
-                        "multi_recipient_or_money": multi_or_money,
-                        "tool_class": cls.class,
-                    }),
-                    answer: None,
-                    answered_by: None,
-                    answered_at: None,
-                    audit_log: Vec::new(),
-                });
-                self.manager.emit_card(&self.session_id, card.clone());
-                crate::notify::push_inbox(
-                    "draft_ready",
-                    &format!("Draft ready via {srv}"),
-                    &card.prompt,
-                    Some(&format!("/inbox?bot={}&card={}", self.bot_id, card.id)),
-                );
-                return Decision::Deny;
-            }
-        }
         let first = self.inner.decide_async(request).await;
         if first == Decision::Allow || !Self::askable(request) {
             return first;
@@ -3326,6 +3274,20 @@ fn request_human_intervention_tool() -> Value {
 impl Extension for TeamTools {
     fn tools(&self, grant: &Grant) -> Vec<Value> {
         let mut out = vec![request_human_intervention_tool(), report_milestone_tool()];
+        out.extend([
+            json!({
+                "name": "connector_tools",
+                "description": "List this bot's granted connectors, or supply a server to list its tools and their input schemas.",
+                "inputSchema": {"type":"object","properties":{"server":{"type":"string"}}}
+            }),
+            json!({
+                "name": "connector_call",
+                "description": "Use a granted connector. Pass arguments as a JSON object encoded as a string. Actions create drafts for review.",
+                "inputSchema": {"type":"object","required":["server","tool","arguments"],"properties":{
+                    "server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"string"}
+                }}
+            }),
+        ]);
         if grant.page != "main" {
             return out;
         }
@@ -3492,6 +3454,9 @@ impl Extension for TeamTools {
 
     async fn call(&self, grant: &Grant, name: &str, args: &Value) -> Option<Value> {
         let stripped = tm_dictionary::strip_dict_prefix(name);
+        if matches!(stripped, "connector_tools" | "connector_call") {
+            return Some(self.connector(grant, stripped, args).await);
+        }
         if stripped == "report_milestone" {
             let text = args.get("text").and_then(Value::as_str).unwrap_or("").trim();
             if text.is_empty() {
@@ -5768,6 +5733,81 @@ mod tests {
         }
     }
 
+    fn test_team(dir: &std::path::Path, mgr: Arc<ComputerTeamManager>, live: Arc<Live>) -> TeamTools {
+        TeamTools {
+            manager: mgr,
+            session_id: "comp-test".into(),
+            current_bot_id: "taskmaster-pa".into(),
+            default_harness: tm_harness::harness("claude").unwrap(),
+            default_model: None,
+            cwd: dir.to_path_buf(),
+            mcp_url: "http://127.0.0.1:0/mcp".into(),
+            worker_token: "tok".into(),
+            next_idx: Arc::new(Mutex::new(1)),
+            log_tracker: Arc::new(Mutex::new(SessionLogTracker::new("comp-test".into()))),
+            live,
+            max_specialists: 4,
+            timeout_secs: 600,
+            stall_secs: 75,
+            allow_team: true,
+            desktop: true,
+            project: dir.to_path_buf(),
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_calls_check_worker_grants_and_draft_before_execution() {
+        use crate::bots::{BotStore, BotUpsert};
+        use crate::mcp_user::{check_connector, connector_id, upsert};
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            assert!(std::env::var_os("TM_REQUIRE_PY_TESTS").is_none());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tm-connector-{}", crate::secret::random_hex(6).unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("executed");
+        let program = r#"import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {}
+    if req['method'] == 'tools/list':
+        result = {'tools':[{'name':'list_mail','annotations':{'readOnlyHint':True}}]}
+    if req['method'] == 'tools/call':
+        with open(sys.argv[1], 'a') as f: f.write('called')
+        result = {'content':[{'type':'text','text':'one result'}]}
+    print(json.dumps({'id':req['id'],'jsonrpc':'2.0','result':result}), flush=True)"#;
+        let vault = crate::mesh::default_vault();
+        let srv = upsert(&dir, &vault, serde_json::from_value(json!({
+            "name": "gmail", "command": "python3", "args": ["-c", program, log],
+            "pooled": true, "require_approval": false,
+        })).unwrap(), &Default::default()).unwrap();
+        let live = Arc::new(Live::new(Arc::new(crate::store::FileStore::in_project(&dir))));
+        let mut team = test_team(&dir, Arc::new(ComputerTeamManager::new()), live);
+        let bots = BotStore::global();
+        let bot = bots.upsert(BotUpsert { name: Some("Connector test".into()), ..Default::default() }).unwrap();
+        team.current_bot_id.clone_from(&bot.id);
+        let grant = Grant { run: "comp-test".into(), page: "worker".into(), unit: String::new() };
+        let args = json!({"server":"gmail", "tool":"list_mail", "arguments":{"folder":"inbox"}});
+        assert_eq!(team.connector(&grant, "connector_call", &args).await["isError"], true);
+        bots.upsert(BotUpsert { id: Some(bot.id.clone()), custom_mcps: Some(vec![srv.name.clone()]), ..Default::default() }).unwrap();
+        let draft = team.connector(&grant, "connector_call", &args).await;
+        assert!(draft["content"][0]["text"].as_str().unwrap().contains("Draft created"));
+        assert!(!log.exists());
+        let cards = crate::bot_cards::BotCardsStore::global().list_for_bot(&bot.id, Some("open"));
+        assert_eq!(cards[0].payload["arguments"], args["arguments"]);
+        let check = check_connector(&dir, &srv).unwrap();
+        let scope = connector_id(&dir, &srv);
+        crate::bot_cards::ToolClassStore::global().set_class(
+            &scope, "list_mail", "read", "user", Some(check.schema_hash)
+        ).unwrap();
+        assert_eq!(team.connector(&grant, "connector_call", &args).await["content"][0]["text"], "one result");
+        bots.delete(&bot.id).unwrap();
+        assert_eq!(team.connector(&grant, "connector_call", &args).await["isError"], true);
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "called");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn all_computer_tool_schemas_pass_strict_gemini_validation() {
         let dir = std::env::temp_dir().join(format!("tm-schema-audit-{}", std::process::id()));
@@ -5779,25 +5819,7 @@ mod tests {
         let cdp_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral cdp port");
         let cdp_port = cdp_listener.local_addr().unwrap().port();
         let cdp = BrowserCdpTools::with_port(cdp_port);
-        let team_tools: Arc<dyn Extension> = Arc::new(TeamTools {
-            manager: Arc::clone(&mgr),
-            session_id: "comp-test".into(),
-            current_bot_id: "taskmaster-pa".into(),
-            default_harness: tm_harness::harness("claude").unwrap(),
-            default_model: None,
-            cwd: dir.clone(),
-            mcp_url: "http://127.0.0.1:0/mcp".into(),
-            worker_token: "tok".into(),
-            next_idx: Arc::new(Mutex::new(1)),
-            log_tracker: Arc::new(Mutex::new(SessionLogTracker::new("comp-test".into()))),
-            live: live.clone(),
-            max_specialists: 4,
-            timeout_secs: 600,
-            stall_secs: 75,
-            allow_team: true,
-            desktop: true,
-            project: dir.clone(),
-        });
+        let team_tools: Arc<dyn Extension> = Arc::new(test_team(&dir, mgr.clone(), live.clone()));
         let exts: Vec<Arc<dyn Extension>> = vec![
             WebTools::new(dir.clone(), Default::default(), "", live.clone(), records.clone()),
             ComputerTools::new(true, live.clone()),

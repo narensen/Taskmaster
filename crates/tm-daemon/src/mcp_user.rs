@@ -321,6 +321,45 @@ pub fn connector_summaries(project: &Path) -> Vec<serde_json::Value> {
     })).collect()
 }
 
+/// Classifications and reviewed drafts belong to a specific service in a project.
+/// Do not put paths, arguments or URLs in the card or the classification file.
+pub fn connector_id(project: &Path, server: &UserMcpServer) -> String {
+    use sha2::{Digest, Sha256};
+    let identity = (&server.name, &server.transport, &server.url, &server.command, &server.args);
+    let mut hash = Sha256::new();
+    hash.update(project.as_os_str().as_encoded_bytes());
+    hash.update(serde_json::to_vec(&identity).expect("serializable MCP identity"));
+    format!("{:x}", hash.finalize())
+}
+
+pub fn tool_class(
+    scope: &str,
+    server: &UserMcpServer,
+    tool: &str,
+    schema_hash: &str,
+) -> crate::bot_cards::ToolClassEntry {
+    // A custom connector named after a preset must not inherit its permissions.
+    let preset = crate::mcp_registry::preset_by_id(&server.name).filter(|p| {
+        server.transport == p.transport && server.url.as_deref() == p.url
+            && server.command == p.command.unwrap_or_default() && server.args == p.args
+    });
+    let default = preset.and_then(|_| crate::mcp_registry::preset_tool_classification(&server.name, tool));
+    let mut class = crate::bot_cards::ToolClassStore::global().resolve(scope, tool, default, Some(schema_hash));
+    class.server.clone_from(&server.name);
+    class
+}
+
+pub fn bot_servers(project: &Path, bot_id: &str) -> Vec<UserMcpServer> {
+    let Some(bot) = crate::bots::BotStore::global().get(bot_id) else { return Vec::new() };
+    servers_for_role(project, "worker").into_iter()
+        .filter(|s| bot.custom_mcps.iter().any(|grant| grant == "*" || grant.eq_ignore_ascii_case(&s.name)))
+        .collect()
+}
+
+pub fn bot_server(project: &Path, bot_id: &str, name: &str) -> Option<UserMcpServer> {
+    bot_servers(project, bot_id).into_iter().find(|s| s.name == name)
+}
+
 /// Persist an auto-registered OAuth `client_id` (from RFC 7591 DCR or CIMD) alongside any client secret.
 pub fn save_registered_oauth(
     project: &Path,

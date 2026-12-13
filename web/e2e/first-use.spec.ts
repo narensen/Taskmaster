@@ -41,6 +41,14 @@ test("an unreachable server offers recovery before asking for a pairing code", a
   await page.unroute("**/api/health");
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByTestId("pair-submit")).toBeVisible();
+  await expect(page.getByText(/open Devices there/)).toBeVisible();
+  if (process.env.CONNECTOR_SHOTS) {
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+      await page.screenshot({ path: process.env.CONNECTOR_SHOTS + (width === 390 ? "/m-pairing.png" : "/d-pairing.png"), animations: "disabled" });
+    }
+  }
   await page.getByText("Where is the log?").click();
   await expect(page.getByText(/daemon\.log/)).toBeVisible();
 });

@@ -51,11 +51,15 @@ test("Parity suite: Settings diagnostics, cred-proxy, pricing, workflows, theme/
   await wfPanel.getByRole("button", { name: "Trigger" }).first().click();
   await expect(wfPanel).toContainText("Recent Executions");
 
-  // 5. Connect -> Expanded MCP Client Wizard ("Use in Another App").
-  await open("/connect");
-  await page.getByRole("tab", { name: "VS Code" }).click();
+  // 5. Devices offers client-specific instructions for the same agent token.
+  await open("/connect#agents");
+  const formats = page.getByRole("group", { name: "Agent setup format" });
+  const vscode = formats.getByRole("button", { name: "VS Code" });
+  await vscode.click();
+  await expect(vscode).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("agent-snippet")).toContainText(".vscode/mcp.json");
-  await page.getByRole("tab", { name: "Windsurf" }).click();
+  await formats.getByRole("button", { name: "Windsurf" }).click();
+  await expect(vscode).toHaveAttribute("aria-pressed", "false");
   await expect(page.getByTestId("agent-snippet")).toContainText("windsurf");
 
   // 6. Providers -> Multi-Instance & Local Provider Profiles.

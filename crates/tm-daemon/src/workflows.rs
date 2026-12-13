@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use ring::hmac;
@@ -11,6 +12,14 @@ use serde_json::{Value, json};
 
 use crate::secret::random_hex;
 use crate::secrets::SecretVault;
+
+static WORKFLOW_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+pub const SUPPORTED_TRIGGERS: &[&str] = &["manual", "webhook", "run_done", "pr_opened"];
+
+pub fn is_supported_trigger(trigger: &str) -> bool {
+    SUPPORTED_TRIGGERS.contains(&trigger)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -39,6 +48,10 @@ impl Default for WorkflowStep {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct WorkflowDef {
@@ -46,7 +59,7 @@ pub struct WorkflowDef {
     pub name: String,
     /// `manual` | `webhook` | `run_done` | `pr_opened`
     pub trigger: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub webhook_secret_hint: String,
@@ -76,15 +89,92 @@ impl Default for WorkflowDef {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowStepRecord {
+    pub step_id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    /// `pending` | `running` | `waiting_child` | `waiting_approval` | `ok` | `failed` | `cancelled` | `blocked` | `skipped` | `uncertain`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+fn default_exec_status() -> String {
+    "ok".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowExecutionLog {
     pub id: String,
     pub workflow_id: String,
+    #[serde(default)]
+    pub workflow_name: String,
     pub trigger: String,
+    /// `running` | `waiting_child` | `waiting_approval` | `needs_recovery` | `ok` | `failed` | `cancelled` | `blocked`
+    #[serde(default = "default_exec_status")]
+    pub status: String,
     pub ok: bool,
     pub started_at: String,
+    #[serde(default)]
     pub finished_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub current_step: usize,
+    #[serde(default)]
+    pub steps: Vec<WorkflowStepRecord>,
+    #[serde(default)]
     pub step_outputs: Vec<Value>,
+}
+
+impl WorkflowExecutionLog {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "ok" | "failed" | "cancelled" | "blocked")
+    }
+
+    pub fn sync_legacy_step_outputs(&mut self) {
+        self.step_outputs = self
+            .steps
+            .iter()
+            .map(|s| {
+                json!({
+                    "step": s.step_id,
+                    "name": s.name,
+                    "kind": s.kind,
+                    "condition": s.condition,
+                    "status": s.status,
+                    "skipped": s.status == "skipped",
+                    "child_run_id": s.child_run_id,
+                    "child_outcome": s.child_outcome,
+                    "exit_code": s.exit_code,
+                    "error": s.error,
+                    "result": s.output.clone().unwrap_or_else(|| json!({
+                        "ok": s.status == "ok",
+                        "status": s.status,
+                        "run_id": s.child_run_id,
+                        "error": s.error,
+                    })),
+                })
+            })
+            .collect();
+    }
 }
 
 fn workflows_path(project: &Path) -> PathBuf {
@@ -96,6 +186,11 @@ fn workflow_runs_path(project: &Path) -> PathBuf {
 }
 
 pub fn list_workflows(project: &Path) -> Vec<WorkflowDef> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    read_workflows_unlocked(project)
+}
+
+fn read_workflows_unlocked(project: &Path) -> Vec<WorkflowDef> {
     std::fs::read_to_string(workflows_path(project))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -103,6 +198,11 @@ pub fn list_workflows(project: &Path) -> Vec<WorkflowDef> {
 }
 
 pub fn save_workflows(project: &Path, items: &[WorkflowDef]) -> anyhow::Result<()> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    save_workflows_unlocked(project, items)
+}
+
+fn save_workflows_unlocked(project: &Path, items: &[WorkflowDef]) -> anyhow::Result<()> {
     let path = workflows_path(project);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -114,24 +214,240 @@ pub fn save_workflows(project: &Path, items: &[WorkflowDef]) -> anyhow::Result<(
 }
 
 pub fn list_workflow_logs(project: &Path) -> Vec<WorkflowExecutionLog> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    read_logs_unlocked(project)
+}
+
+fn read_logs_unlocked(project: &Path) -> Vec<WorkflowExecutionLog> {
     std::fs::read_to_string(workflow_runs_path(project))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-pub fn record_workflow_log(project: &Path, entry: WorkflowExecutionLog) -> anyhow::Result<()> {
-    let mut logs = list_workflow_logs(project);
-    logs.insert(0, entry);
-    logs.truncate(100);
+fn write_logs_unlocked(project: &Path, logs: &[WorkflowExecutionLog]) -> anyhow::Result<()> {
     let path = workflow_runs_path(project);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&logs)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(logs)?)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+pub fn get_execution(project: &Path, exec_id: &str) -> Option<WorkflowExecutionLog> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    read_logs_unlocked(project).into_iter().find(|e| e.id == exec_id)
+}
+
+/// Start a new durable workflow execution. If `dedupe_key` matches an already recorded execution
+/// for the same workflow, returns `(existing, false)` without launching a duplicate.
+pub fn begin_execution(
+    project: &Path,
+    wf: &WorkflowDef,
+    trigger: &str,
+    payload: Value,
+    dedupe_key: Option<String>,
+) -> anyhow::Result<(WorkflowExecutionLog, bool)> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut logs = read_logs_unlocked(project);
+    let clean_key = dedupe_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref key) = clean_key
+        && let Some(existing) = logs
+            .iter()
+            .find(|e| e.workflow_id == wf.id && e.dedupe_key.as_deref() == Some(key.as_str()))
+    {
+        return Ok((existing.clone(), false));
+    }
+    let started_at = crate::time::rfc3339_now();
+    let steps = wf
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| WorkflowStepRecord {
+            step_id: if s.id.trim().is_empty() {
+                format!("step-{}", idx + 1)
+            } else {
+                s.id.clone()
+            },
+            name: if s.name.trim().is_empty() {
+                format!("Step {}", idx + 1)
+            } else {
+                s.name.clone()
+            },
+            kind: s.kind.clone(),
+            condition: s.condition.clone(),
+            status: "pending".into(),
+            child_run_id: None,
+            child_outcome: None,
+            exit_code: None,
+            error: None,
+            output: None,
+            started_at: None,
+            finished_at: None,
+        })
+        .collect();
+    let mut exec = WorkflowExecutionLog {
+        id: format!("wfr-{}", random_hex(4)?),
+        workflow_id: wf.id.clone(),
+        workflow_name: wf.name.clone(),
+        trigger: trigger.to_string(),
+        status: "running".into(),
+        ok: false,
+        started_at,
+        finished_at: String::new(),
+        dedupe_key: clean_key,
+        payload,
+        current_step: 0,
+        steps,
+        step_outputs: Vec::new(),
+    };
+    exec.sync_legacy_step_outputs();
+    logs.insert(0, exec.clone());
+    logs.truncate(150);
+    write_logs_unlocked(project, &logs)?;
+    Ok((exec, true))
+}
+
+/// Persist an updated workflow execution record atomically (inserting if missing).
+pub fn save_execution(project: &Path, mut entry: WorkflowExecutionLog) -> anyhow::Result<()> {
+    entry.sync_legacy_step_outputs();
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut logs = read_logs_unlocked(project);
+    if let Some(slot) = logs.iter_mut().find(|e| e.id == entry.id) {
+        *slot = entry;
+    } else {
+        logs.insert(0, entry);
+        logs.truncate(150);
+    }
+    write_logs_unlocked(project, &logs)
+}
+
+/// Update workflow summary metadata (`run_count`, `last_run_at`, `last_status`) when an execution settles.
+pub fn record_workflow_outcome(
+    project: &Path,
+    workflow_id: &str,
+    status: &str,
+    finished_at: &str,
+) -> anyhow::Result<()> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut list = read_workflows_unlocked(project);
+    if let Some(wf) = list.iter_mut().find(|w| w.id == workflow_id) {
+        wf.run_count = wf.run_count.saturating_add(1);
+        wf.last_run_at = Some(finished_at.to_string());
+        wf.last_status = Some(status.to_string());
+        save_workflows_unlocked(project, &list)?;
+    }
+    Ok(())
+}
+
+/// Called on daemon startup:
+/// - Any shell step left in `running` when the daemon crashed is marked `uncertain` and its
+///   execution moves to `needs_recovery` instead of blindly re-executing side effects.
+/// - Returns IDs of executions that can be safely resumed (e.g. `waiting_child`, `waiting_approval`,
+///   or `running` at a non-shell step).
+pub fn recover_interrupted_on_startup(project: &Path) -> Vec<String> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut logs = read_logs_unlocked(project);
+    let mut changed = false;
+    let mut resumable = Vec::new();
+    for exec in logs.iter_mut() {
+        if exec.is_terminal() || exec.status == "needs_recovery" {
+            continue;
+        }
+        let mut uncertain = false;
+        for step in exec.steps.iter_mut() {
+            if step.status == "running" && step.kind == "shell" {
+                step.status = "uncertain".into();
+                step.error = Some(
+                    "Daemon restarted while this shell command was running; its outcome is uncertain. Choose Retry or Skip to recover.".into(),
+                );
+                uncertain = true;
+                changed = true;
+            }
+        }
+        if uncertain {
+            exec.status = "needs_recovery".into();
+            exec.ok = false;
+            exec.sync_legacy_step_outputs();
+        } else {
+            resumable.push(exec.id.clone());
+        }
+    }
+    if changed {
+        let _ = write_logs_unlocked(project, &logs);
+    }
+    resumable
+}
+
+/// Apply an explicit user recovery decision (`retry` | `skip` | `cancel`) to an execution in
+/// `needs_recovery` or `blocked`. Returns the updated execution ready to advance (or cancelled).
+pub fn resolve_recovery(
+    project: &Path,
+    exec_id: &str,
+    action: &str,
+) -> anyhow::Result<Option<WorkflowExecutionLog>> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut logs = read_logs_unlocked(project);
+    let Some(exec) = logs.iter_mut().find(|e| e.id == exec_id) else {
+        return Ok(None);
+    };
+    if !matches!(exec.status.as_str(), "needs_recovery" | "blocked") {
+        anyhow::bail!("execution `{exec_id}` is `{}` and does not need recovery", exec.status);
+    }
+    let idx = exec
+        .steps
+        .iter()
+        .position(|s| matches!(s.status.as_str(), "uncertain" | "blocked"))
+        .unwrap_or(exec.current_step.min(exec.steps.len().saturating_sub(1)));
+    match action {
+        "retry" => {
+            if let Some(step) = exec.steps.get_mut(idx) {
+                step.status = "pending".into();
+                step.error = None;
+                step.exit_code = None;
+                step.child_run_id = None;
+                step.child_outcome = None;
+                step.output = None;
+                step.started_at = None;
+                step.finished_at = None;
+            }
+            exec.current_step = idx;
+            exec.status = "running".into();
+            exec.finished_at.clear();
+        }
+        "skip" => {
+            if let Some(step) = exec.steps.get_mut(idx) {
+                step.status = "skipped".into();
+                step.error = Some("Skipped during crash recovery".into());
+                step.finished_at = Some(crate::time::rfc3339_now());
+            }
+            exec.current_step = idx + 1;
+            exec.status = "running".into();
+            exec.finished_at.clear();
+        }
+        "cancel" => {
+            if let Some(step) = exec.steps.get_mut(idx) {
+                step.status = "cancelled".into();
+                step.finished_at = Some(crate::time::rfc3339_now());
+            }
+            exec.status = "cancelled".into();
+            exec.ok = false;
+            exec.finished_at = crate::time::rfc3339_now();
+        }
+        other => anyhow::bail!("unknown recovery action `{other}`: use retry, skip, or cancel"),
+    }
+    exec.sync_legacy_step_outputs();
+    let updated = exec.clone();
+    write_logs_unlocked(project, &logs)?;
+    Ok(Some(updated))
+}
+
+pub fn record_workflow_log(project: &Path, entry: WorkflowExecutionLog) -> anyhow::Result<()> {
+    save_execution(project, entry)
 }
 
 pub fn upsert_workflow(
@@ -142,6 +458,13 @@ pub fn upsert_workflow(
     if def.name.trim().is_empty() {
         anyhow::bail!("workflow `name` is required");
     }
+    let trigger = def.trigger.trim();
+    if !is_supported_trigger(trigger) {
+        anyhow::bail!(
+            "unsupported workflow trigger `{trigger}`: use manual, webhook, run_done, or pr_opened"
+        );
+    }
+    def.trigger = trigger.to_string();
     if def.id.trim().is_empty() {
         def.id = format!("wf-{}", random_hex(4)?);
     } else {
@@ -152,11 +475,23 @@ pub fn upsert_workflow(
             .take(48)
             .collect();
     }
+    for (idx, step) in def.steps.iter_mut().enumerate() {
+        if step.id.trim().is_empty() {
+            step.id = format!("step-{}", idx + 1);
+        }
+        if step.name.trim().is_empty() {
+            step.name = format!("Step {}", idx + 1);
+        }
+        if !matches!(step.kind.as_str(), "run" | "shell" | "notify") {
+            anyhow::bail!("unsupported step kind `{}`: use run, shell, or notify", step.kind);
+        }
+    }
     if let Some(sec) = webhook_secret.map(str::trim).filter(|s| !s.is_empty()) {
         crate::web_access::default_vault().set("taskmaster-wf-webhook", &def.id, sec)?;
         def.webhook_secret_hint = "configured".into();
     }
-    let mut list = list_workflows(project);
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut list = read_workflows_unlocked(project);
     if let Some(existing) = list.iter_mut().find(|w| w.id == def.id) {
         if def.webhook_secret_hint.is_empty() {
             def.webhook_secret_hint = existing.webhook_secret_hint.clone();
@@ -168,19 +503,20 @@ pub fn upsert_workflow(
     } else {
         list.push(def.clone());
     }
-    save_workflows(project, &list)?;
+    save_workflows_unlocked(project, &list)?;
     Ok(def)
 }
 
 pub fn delete_workflow(project: &Path, id: &str) -> anyhow::Result<bool> {
-    let mut list = list_workflows(project);
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut list = read_workflows_unlocked(project);
     let before = list.len();
     list.retain(|w| w.id != id);
     if list.len() == before {
         return Ok(false);
     }
     let _ = crate::web_access::default_vault().delete("taskmaster-wf-webhook", id);
-    save_workflows(project, &list)?;
+    save_workflows_unlocked(project, &list)?;
     Ok(true)
 }
 
@@ -300,6 +636,86 @@ mod tests {
 
         assert!(delete_workflow(&dir, &saved.id).unwrap());
         assert!(list_workflows(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workflow_dedupes_triggers_and_flags_interrupted_shell_for_recovery() {
+        let dir = std::env::temp_dir().join(format!("tm-wf-recover-{}", random_hex(4).unwrap()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let wf = upsert_workflow(
+            &dir,
+            WorkflowDef {
+                name: "Deploy after run".into(),
+                trigger: "run_done".into(),
+                enabled: true,
+                steps: vec![
+                    WorkflowStep {
+                        id: "s1".into(),
+                        name: "Child build".into(),
+                        kind: "run".into(),
+                        command_or_prompt: "Build it".into(),
+                        condition: None,
+                        auto_approve: true,
+                    },
+                    WorkflowStep {
+                        id: "s2".into(),
+                        name: "Post deploy".into(),
+                        kind: "shell".into(),
+                        command_or_prompt: "echo deployed".into(),
+                        condition: Some("on_success".into()),
+                        auto_approve: false,
+                    },
+                ],
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        // Trigger deduplication prevents duplicate executions for the same event key.
+        let (mut exec1, created1) =
+            begin_execution(&dir, &wf, "run_done", json!({"run_id":"r1"}), Some("run_done:r1".into())).unwrap();
+        assert!(created1);
+        let (exec_dup, created2) =
+            begin_execution(&dir, &wf, "run_done", json!({"run_id":"r1"}), Some("run_done:r1".into())).unwrap();
+        assert!(!created2);
+        assert_eq!(exec_dup.id, exec1.id);
+
+        // Simulate daemon crash mid-shell-step (step 1 ok, step 2 running).
+        exec1.steps[0].status = "ok".into();
+        exec1.steps[1].status = "running".into();
+        exec1.current_step = 1;
+        exec1.status = "running".into();
+        save_execution(&dir, exec1.clone()).unwrap();
+
+        // Startup recovery MUST surface uncertain shell step as needs_recovery rather than resuming blindly.
+        let resumable = recover_interrupted_on_startup(&dir);
+        assert!(resumable.is_empty());
+        let recovered = get_execution(&dir, &exec1.id).unwrap();
+        assert_eq!(recovered.status, "needs_recovery");
+        assert_eq!(recovered.steps[1].status, "uncertain");
+
+        // Explicit skip resolves recovery and advances cleanly.
+        let skipped = resolve_recovery(&dir, &exec1.id, "skip").unwrap().unwrap();
+        assert_eq!(skipped.status, "running");
+        assert_eq!(skipped.steps[1].status, "skipped");
+        assert_eq!(skipped.current_step, 2);
+
+        // Unsupported trigger is rejected.
+        assert!(upsert_workflow(
+            &dir,
+            WorkflowDef {
+                name: "Bad".into(),
+                trigger: "nonexistent_trigger".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

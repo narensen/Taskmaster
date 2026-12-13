@@ -2,14 +2,13 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
-  CheckCircle2,
   Copy,
   Eye,
-  FileDiff,
   GitPullRequest,
   Layers,
   MessageSquarePlus,
   Network,
+  Paperclip,
   Pencil,
   RefreshCw,
   Rocket,
@@ -22,9 +21,12 @@ import {
 } from "lucide-react";
 import {
   api,
+  ApiError,
   type DiffStats,
+  type FeedbackContextItem,
   type PreviewCapture,
   type PreviewView,
+  type PrPreparePayload,
   type PrStatusReport,
   type PrSyncReport,
   type ReviewFileTour,
@@ -33,7 +35,9 @@ import {
   type RunDetail,
   type RunLinksPayload,
   type StackLayerPlan,
+  type TurnCheckpointInfo,
 } from "../api";
+import { SemanticLink } from "../components/SemanticLink";
 import { confirmDialog, toast } from "../overlay";
 import { useNarrow } from "../shell/useNarrow";
 import { ExternalLink } from "../paths";
@@ -53,6 +57,8 @@ import {
   type DiffStyle,
 } from "../components/CodeDiff";
 
+export type ReviewDiffMode = "turn" | "worker" | "run";
+
 export function ReviewLens({
   scope,
   setScope,
@@ -65,6 +71,9 @@ export function ReviewLens({
   previewRoute,
   onPreviewRouteChange,
   onPreviewStatusChange,
+  defaultDiffMode,
+  selectedTurn: controlledTurn,
+  onAttachFeedback,
 }: {
   id: string;
   scope: string | null;
@@ -77,9 +86,24 @@ export function ReviewLens({
   previewRoute?: string;
   onPreviewRouteChange?: (route: string) => void;
   onPreviewStatusChange?: (view: PreviewView | null) => void;
+  /** Default diff scope ("turn" when opened from a completed chat turn, otherwise "run" or "worker"). */
+  defaultDiffMode?: ReviewDiffMode;
+  /** Specific turn to inspect when `diffMode === "turn"`. */
+  selectedTurn?: number | null;
+  /** Attach a diff hunk or line selection directly into the unified composer. */
+  onAttachFeedback?: (item: FeedbackContextItem) => void;
 }) {
   const prefs = usePrefs();
   const pages = detail.plan?.pages ?? [];
+  const [diffMode, setDiffMode] = useState<ReviewDiffMode>(() => {
+    if (defaultDiffMode) return defaultDiffMode;
+    if (scope !== null) return "worker";
+    return "run";
+  });
+  const [selectedTurn, setSelectedTurn] = useState<number | null>(() => controlledTurn ?? null);
+  const [turnCheckpoints, setTurnCheckpoints] = useState<TurnCheckpointInfo[]>([]);
+  const [turnUnavailable, setTurnUnavailable] = useState<string | null>(null);
+  const [diffRevision, setDiffRevision] = useState<string | null>(null);
   const [rawDiff, setRawDiff] = useState<string>("");
   const narrow = useNarrow();
   const [loading, setLoading] = useState(true);
@@ -88,6 +112,26 @@ export function ReviewLens({
   const [showAllFiles, setShowAllFiles] = useState<Set<string>>(() => new Set());
   const [showTools, setShowTools] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
+
+  // Sync external turn selection (e.g. clicking "View turn N changes" on a chat turn).
+  useEffect(() => {
+    if (controlledTurn !== undefined && controlledTurn !== null) {
+      setSelectedTurn(controlledTurn);
+      setDiffMode("turn");
+    }
+  }, [controlledTurn]);
+
+  useEffect(() => {
+    if (defaultDiffMode) {
+      setDiffMode(defaultDiffMode);
+    }
+  }, [defaultDiffMode]);
+
+  useEffect(() => {
+    if (scope !== null && diffMode === "run") {
+      setDiffMode("worker");
+    }
+  }, [scope, diffMode]);
 
   // ReviewLens 2.0: Layers, Blast-Radius Graph, Hunk Accept/Revert, Inline Editor, Stacked PRs
   const [tour, setTour] = useState<ReviewTour | null>(null);
@@ -111,6 +155,11 @@ export function ReviewLens({
   // Ship actions
   const [prUrl, setPrUrl] = useState<string | null>(() => detail.pr_url ?? detail.flags?.pr_url ?? null);
   const [prStatus, setPrStatus] = useState<PrStatusReport | null>(null);
+  const [prPrepOpen, setPrPrepOpen] = useState(false);
+  const [prPrep, setPrPrep] = useState<PrPreparePayload | null>(null);
+  const [prRemote, setPrRemote] = useState("");
+  const [prBase, setPrBase] = useState("");
+  const [prStaleErr, setPrStaleErr] = useState<{ reviewed: string; current: string } | null>(null);
   const [prSyncReport, setPrSyncReport] = useState<PrSyncReport | null>(null);
   const [reviewJob, setReviewJob] = useState<ReviewJob | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -171,11 +220,31 @@ export function ReviewLens({
     let alive = true;
     setLoading(true);
     setError(null);
-    const req = scope === null ? api.diff(id, "run") : api.diff(id, "page", scope);
+    setTurnUnavailable(null);
+    const activeWorker = scope ?? detail.pages[0]?.id ?? null;
+    const req =
+      diffMode === "turn"
+        ? api.diff(id, "turn", selectedTurn !== null ? { turn: selectedTurn } : undefined)
+        : diffMode === "worker" && activeWorker
+          ? api.diff(id, "worker", { worker: activeWorker })
+          : api.diff(id, "run");
     req
       .then((res) => {
         if (!alive) return;
-        setRawDiff(res.diff);
+        if (res.turns) setTurnCheckpoints(res.turns);
+        if (diffMode === "turn" && res.turn !== undefined && selectedTurn === null) {
+          setSelectedTurn(res.turn);
+        }
+        setDiffRevision(res.revision ?? res.after ?? null);
+        if (res.available === false) {
+          setRawDiff("");
+          setTurnUnavailable(
+            res.reason ?? "Turn-scoped diff is unavailable because checkpoints for this turn are missing.",
+          );
+        } else {
+          setTurnUnavailable(null);
+          setRawDiff(res.diff);
+        }
       })
       .catch(() => {
         if (!alive) return;
@@ -188,7 +257,20 @@ export function ReviewLens({
     return () => {
       alive = false;
     };
-  }, [id, scope, detail.phase, detail.pages.length, diffNonce]);
+  }, [id, scope, diffMode, selectedTurn, detail.phase, detail.pages.length, diffNonce]);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .checkpoints(id)
+      .then((res) => {
+        if (alive && res.turn_checkpoints) setTurnCheckpoints(res.turn_checkpoints);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [id, detail.phase, diffNonce]);
 
   useEffect(() => {
     let alive = true;
@@ -235,11 +317,12 @@ export function ReviewLens({
   }, [files, find, activeLayer, tourByPath, tourOrderByPath]);
 
   const ownerForFile = (filePath: string): string => {
+    if (detail.mode === "agent") return "master";
     if (scope !== null) return `page:${scope}`;
     for (const p of pages) {
       if (globMatch(p.owned_glob, filePath)) return `page:${p.id}`;
     }
-    return pages[0] && detail.mode !== "agent" ? `page:${pages[0].id}` : "master";
+    return pages[0] ? `page:${pages[0].id}` : "master";
   };
 
   const viewedKey = (path: string) => `${id}:${path}`;
@@ -259,6 +342,42 @@ export function ReviewLens({
     addDraft(commentAt.file, commentAt.line, commentText.trim(), ownerForFile(commentAt.file));
     setCommentAt(null);
     setCommentText("");
+  };
+
+  const attachLineToComposer = (filePath: string, lineNo: number, side: "new" | "old" | "context", excerpt?: string) => {
+    if (!onAttachFeedback) return;
+    onAttachFeedback({
+      kind: "diff",
+      path: filePath,
+      revision: diffRevision,
+      side,
+      start_line: lineNo,
+      end_line: lineNo,
+      excerpt: excerpt?.slice(0, 600),
+      note: commentText.trim() || undefined,
+      owner: ownerForFile(filePath),
+    });
+    setCommentAt(null);
+    setCommentText("");
+    toast("Attached to message", `${filePath}:${lineNo}`, 2000);
+  };
+
+  const attachHunkToComposer = (filePath: string, allLines: DiffLine[], hunkIdx: number) => {
+    if (!onAttachFeedback) return;
+    const patch = buildSingleHunkPatch(filePath, allLines, hunkIdx);
+    const { startLine, endLine, side } = hunkBounds(allLines, hunkIdx);
+    onAttachFeedback({
+      kind: "diff",
+      path: filePath,
+      revision: diffRevision,
+      side,
+      start_line: startLine,
+      end_line: endLine,
+      excerpt: patch.slice(0, 1800),
+      owner: ownerForFile(filePath),
+    });
+    const range = startLine && endLine && endLine > startLine ? `:${startLine}-${endLine}` : startLine ? `:${startLine}` : "";
+    toast("Attached diff hunk", `${filePath}${range}`, 2200);
   };
 
   const sendAllDrafts = async () => {
@@ -291,14 +410,67 @@ export function ReviewLens({
     }
   };
 
-  const draftPr = async () => {
+  const openPrPrepare = async () => {
+    setPrPrepOpen(true);
+    setPrStaleErr(null);
+    try {
+      const info = await api.prPrepare(id);
+      setPrPrep(info);
+      setPrRemote(info.prep?.remote || info.suggested_remote || info.remotes[0] || "");
+      setPrBase(info.prep?.base_branch || info.suggested_base || info.branches[0] || "");
+      if (info.stale_head && info.prep) {
+        setPrStaleErr({ reviewed: info.prep.reviewed_head_sha, current: info.current_head_sha });
+      }
+    } catch (err) {
+      toast("Could not load PR target", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const confirmPrReview = async () => {
+    if (!prRemote || !prBase) {
+      toast("Select remote and base branch first");
+      return;
+    }
+    setBusyAction("pr-prep");
+    try {
+      const res = await api.savePrPrepare(id, { remote: prRemote, base_branch: prBase, draft: true });
+      setPrPrep((cur) => (cur ? { ...cur, prep: res.prep, stale_head: false } : cur));
+      setPrStaleErr(null);
+      toast("PR target confirmed", `${prRemote} → ${prBase} (${res.prep.reviewed_head_sha.slice(0, 7)})`, 2600);
+    } catch (err) {
+      toast("Could not save PR target", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const draftPr = async (reReviewed = false) => {
     setBusyAction("pr");
     try {
-      const res = await api.draftPr(id);
+      const res = await api.draftPr(id, {
+        remote: prRemote || undefined,
+        base_branch: prBase || undefined,
+        expected_head_sha: prPrep?.prep?.reviewed_head_sha || prPrep?.current_head_sha || undefined,
+        re_reviewed: reReviewed,
+      });
       setPrUrl(res.url);
-      toast("Draft PR created", res.url, 3500);
-    } catch {
-      toast("Could not draft PR", "Check the project and try again.");
+      setPrPrepOpen(false);
+      setPrStaleErr(null);
+      toast(res.reused ? "Reused existing PR" : "Draft PR created", res.url, 3500);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        const b = err.body as Record<string, unknown> | null;
+        if (b?.code === "stale_head") {
+          setPrPrepOpen(true);
+          setPrStaleErr({
+            reviewed: String(b.reviewed_head_sha ?? ""),
+            current: String(b.current_head_sha ?? ""),
+          });
+          toast("Head changed after review", "Inspect the updated diff and re-confirm before publishing.");
+          return;
+        }
+      }
+      toast("Could not draft PR", err instanceof Error ? err.message : "Check the project and try again.");
     } finally {
       setBusyAction(null);
     }
@@ -443,6 +615,60 @@ export function ReviewLens({
     <div className="review-studio" data-testid="review-lens">
       <header className="review-bar">
         <div className="review-bar-left">
+          <div className="review-scope-switch" role="group" aria-label="Diff scope" data-testid="review-diff-scope">
+            <button
+              type="button"
+              className={`ghost small ${diffMode === "turn" ? "on" : ""}`}
+              aria-pressed={diffMode === "turn"}
+              data-testid="diff-scope-turn"
+              onClick={() => {
+                setDiffMode("turn");
+              }}
+            >
+              This turn
+            </button>
+            {detail.pages.length > 0 && (
+              <button
+                type="button"
+                className={`ghost small ${diffMode === "worker" ? "on" : ""}`}
+                aria-pressed={diffMode === "worker"}
+                data-testid="diff-scope-worker"
+                onClick={() => {
+                  if (scope === null && detail.pages[0]) setScope(detail.pages[0].id);
+                  setDiffMode("worker");
+                }}
+              >
+                This worker
+              </button>
+            )}
+            <button
+              type="button"
+              className={`ghost small ${diffMode === "run" ? "on" : ""}`}
+              aria-pressed={diffMode === "run"}
+              data-testid="diff-scope-run"
+              onClick={() => {
+                setScope(null);
+                setDiffMode("run");
+              }}
+            >
+              Whole run
+            </button>
+            {diffMode === "turn" && turnCheckpoints.length > 1 && (
+              <select
+                className="review-turn-select small"
+                aria-label="Select turn"
+                data-testid="diff-turn-select"
+                value={selectedTurn ?? turnCheckpoints[turnCheckpoints.length - 1]?.turn ?? 1}
+                onChange={(e) => setSelectedTurn(Number(e.target.value))}
+              >
+                {turnCheckpoints.map((tc) => (
+                  <option key={tc.turn} value={tc.turn}>
+                    Turn {tc.turn}{tc.has_turn_diff === false ? " (no diff)" : ""}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
           <span className="muted small">{viewedCount} of {files.length} viewed</span>
           <label className="review-search">
             <Search size={13} aria-hidden />
@@ -538,8 +764,14 @@ export function ReviewLens({
               </button>
             )}
             {detail.phase === "done" && ghReady && detail.branch && !prUrl && (
-              <button type="button" className="primary small" disabled={busyAction !== null} onClick={() => void draftPr()}>
-                <GitPullRequest size={13} aria-hidden /> {busyAction === "pr" ? "Drafting…" : "Draft PR"}
+              <button
+                type="button"
+                className="primary small"
+                data-testid="review-prepare-pr"
+                disabled={busyAction !== null}
+                onClick={() => (prPrepOpen ? setPrPrepOpen(false) : void openPrPrepare())}
+              >
+                <GitPullRequest size={13} aria-hidden /> {busyAction === "pr" ? "Publishing…" : prPrepOpen ? "Close PR prep" : "Prepare PR"}
               </button>
             )}
             {prUrl && (
@@ -549,6 +781,85 @@ export function ReviewLens({
               </ExternalLink>
             )}
           </div>
+          {prPrepOpen && prPrep && (
+            <div className="review-banner stack" data-testid="pr-prepare-panel" style={{ alignItems: "stretch", gap: 8 }}>
+              <div className="row between gap wrap">
+                <strong className="small">Publish pull request target</strong>
+                <span className="mono small muted" data-testid="pr-prep-head">
+                  head {prPrep.current_head_sha.slice(0, 8)}
+                  {prPrep.prep?.reviewed_head_sha ? ` · reviewed ${prPrep.prep.reviewed_head_sha.slice(0, 8)}` : ""}
+                </span>
+              </div>
+              <div className="row gap wrap">
+                <label className="small row gap">
+                  Remote
+                  <select
+                    aria-label="PR target remote"
+                    data-testid="pr-prep-remote"
+                    value={prRemote}
+                    onChange={(e) => setPrRemote(e.target.value)}
+                  >
+                    <option value="">Select remote…</option>
+                    {prPrep.remotes.map((r) => (
+                      <option key={r} value={r}>{r}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="small row gap">
+                  Base branch
+                  <input
+                    aria-label="PR target base branch"
+                    data-testid="pr-prep-base"
+                    list="tm-pr-base-branches"
+                    value={prBase}
+                    onChange={(e) => setPrBase(e.target.value)}
+                    placeholder="main"
+                  />
+                  <datalist id="tm-pr-base-branches">
+                    {prPrep.branches.map((b) => (
+                      <option key={b} value={b} />
+                    ))}
+                  </datalist>
+                </label>
+                <button
+                  type="button"
+                  className="ghost small"
+                  data-testid="pr-prep-confirm"
+                  disabled={busyAction !== null || !prRemote || !prBase}
+                  onClick={() => void confirmPrReview()}
+                >
+                  Confirm target & reviewed head
+                </button>
+                <button
+                  type="button"
+                  className="primary small"
+                  data-testid="pr-prep-publish"
+                  disabled={busyAction !== null || !prRemote || !prBase || !!prStaleErr}
+                  onClick={() => void draftPr(false)}
+                >
+                  <GitPullRequest size={13} aria-hidden /> Publish draft PR
+                </button>
+              </div>
+              {prStaleErr && (
+                <div className="row gap wrap small err" data-testid="pr-stale-head-warning" role="alert">
+                  <AlertTriangle size={14} aria-hidden />
+                  <span>
+                    Head changed after review ({prStaleErr.reviewed.slice(0, 8)} → {prStaleErr.current.slice(0, 8)}).
+                    Re-review the updated diff before publishing.
+                  </span>
+                  <button
+                    type="button"
+                    className="small"
+                    data-testid="pr-rereview-confirm"
+                    disabled={busyAction !== null}
+                    onClick={() => void confirmPrReview()}
+                  >
+                    Mark updated head reviewed
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           <div className="review-banner" style={{ flexWrap: "wrap", gap: 8 }} data-testid="run-links-bar">
             {linkError && <span role="alert">Couldn’t load links. <button type="button" onClick={() => setLinkRetry((n) => n + 1)}>Retry</button></span>}
             {(runLinks?.pull_requests ?? []).map((pr) => (
@@ -644,6 +955,18 @@ export function ReviewLens({
                 (prStatus?.checks ?? []).filter((c) => /fail|error/i.test(c.state)).length}
             </strong>{" "}
             failing
+            {(prSyncReport?.merge_readiness ?? prStatus?.merge_readiness) && (
+              <>
+                {" "}· merge readiness:{" "}
+                <strong data-testid="pr-merge-readiness">
+                  {(prSyncReport?.merge_readiness ?? prStatus?.merge_readiness)?.state === "ready"
+                    ? "ready"
+                    : (prSyncReport?.merge_readiness ?? prStatus?.merge_readiness)?.state === "blocked"
+                      ? "blocked"
+                      : "unknown (not green)"}
+                </strong>
+              </>
+            )}
             {prSyncReport && prSyncReport.queued_notes.length > 0 && ` · woke run with ${prSyncReport.queued_notes.length} repair note(s)`}
           </span>
           <span className="grow" />
@@ -883,8 +1206,11 @@ export function ReviewLens({
           <div className="review-rail-title">Units</div>
           <button
             type="button"
-            className={`review-scope-btn ${scope === null ? "on" : ""}`}
-            onClick={() => setScope(null)}
+            className={`review-scope-btn ${diffMode === "run" && scope === null ? "on" : ""}`}
+            onClick={() => {
+              setScope(null);
+              setDiffMode("run");
+            }}
           >
             <span>All changes</span>
             {totalStat && <span className="mono small diff-add">+{totalStat.added}</span>}
@@ -895,9 +1221,12 @@ export function ReviewLens({
               <button
                 key={p.id}
                 type="button"
-                aria-pressed={scope === p.id}
-                className={`review-scope-btn ${scope === p.id ? "on" : ""}`}
-                onClick={() => setScope(p.id)}
+                aria-pressed={diffMode === "worker" && scope === p.id}
+                className={`review-scope-btn ${diffMode === "worker" && scope === p.id ? "on" : ""}`}
+                onClick={() => {
+                  setScope(p.id);
+                  setDiffMode("worker");
+                }}
               >
                 <span className="row gap">
                   <span className={`review-dot st-${p.state}`} />
@@ -919,12 +1248,18 @@ export function ReviewLens({
                 {files.map((f) => {
                   const isViewed = isFileViewed(f.path, f.hash);
                   return (
-                    <a key={f.path} href={`#rev-file-${f.hash}`} className={`review-file-link ${isViewed ? "viewed" : ""}`}>
-                      {isViewed ? <CheckCircle2 size={12} className="diff-add" /> : <FileDiff size={12} />}
-                      <span className="mono clip" title={f.path}>
-                        {f.path.split("/").pop()}
-                      </span>
-                    </a>
+                    <SemanticLink
+                      key={f.path}
+                      kind="file"
+                      variant="diff"
+                      label={f.path.split("/").pop() ?? f.path}
+                      meta={isViewed ? "viewed" : `+${f.added}`}
+                      title={f.path}
+                      className={`review-file-link ${isViewed ? "viewed" : ""}`}
+                      onClick={() => {
+                        document.getElementById(`rev-file-${f.hash}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                      }}
+                    />
                   );
                 })}
               </div>
@@ -936,11 +1271,36 @@ export function ReviewLens({
         {/* Center Unified Diff with Inline Line Comments */}
         <div className="review-diff-pane">
           {loading && <div className="muted small review-placeholder">Loading diff…</div>}
-          {!loading && error && <div role="alert" className="review-placeholder">
+          {!loading && turnUnavailable && (
+            <div className="review-placeholder review-turn-unavailable" data-testid="turn-diff-unavailable">
+              <p className="review-unavailable-title">Turn-scoped diff unavailable</p>
+              <p className="muted small">{turnUnavailable}</p>
+              <div className="row gap" style={{ marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="ghost small"
+                  data-testid="turn-diff-fallback-run"
+                  onClick={() => {
+                    setScope(null);
+                    setDiffMode("run");
+                  }}
+                >
+                  View whole run instead
+                </button>
+              </div>
+            </div>
+          )}
+          {!loading && !turnUnavailable && error && <div role="alert" className="review-placeholder">
             {error} <button type="button" onClick={() => setDiffNonce((n) => n + 1)}>Retry</button>
           </div>}
-          {!loading && !error && filteredFiles.length === 0 && (
-            <div className="muted small review-placeholder">{find ? "No changes match your search." : "No changes in this selection."}</div>
+          {!loading && !turnUnavailable && !error && filteredFiles.length === 0 && (
+            <div className="muted small review-placeholder">
+              {find
+                ? "No changes match your search."
+                : diffMode === "turn"
+                  ? `No file changes were recorded in turn ${selectedTurn ?? ""}.`
+                  : "No changes in this selection."}
+            </div>
           )}
 
           {filteredFiles.map((file) => {
@@ -1049,6 +1409,8 @@ export function ReviewLens({
                     acceptedHunks={acceptedHunks}
                     busyAction={busyAction}
                     onHunkAction={handleHunkAction}
+                    onAttachHunk={onAttachFeedback ? (hunkIdx) => attachHunkToComposer(file.path, file.lines, hunkIdx) : undefined}
+                    onAttachLine={onAttachFeedback ? (lineNo, side, excerpt) => attachLineToComposer(file.path, lineNo, side, excerpt) : undefined}
                     onShowAll={() => setShowAllFiles((prev) => new Set(prev).add(file.path))}
                   />
                 )}
@@ -1089,6 +1451,36 @@ function buildSingleHunkPatch(filePath: string, allLines: DiffLine[], hunkIndex:
   return `${out.join("\n")}\n`;
 }
 
+function hunkBounds(
+  allLines: DiffLine[],
+  hunkIndex: number,
+): { startLine?: number; endLine?: number; side: "new" | "old" | "context" } {
+  let minNew: number | undefined;
+  let maxNew: number | undefined;
+  let minOld: number | undefined;
+  let maxOld: number | undefined;
+  let hasAdd = false;
+  let hasDel = false;
+  for (let i = hunkIndex + 1; i < allLines.length; i++) {
+    const ln = allLines[i]!;
+    if (ln.kind === "hunk") break;
+    if (ln.kind === "add") hasAdd = true;
+    if (ln.kind === "del") hasDel = true;
+    if (ln.new !== undefined) {
+      minNew = minNew === undefined ? ln.new : Math.min(minNew, ln.new);
+      maxNew = maxNew === undefined ? ln.new : Math.max(maxNew, ln.new);
+    }
+    if (ln.old !== undefined) {
+      minOld = minOld === undefined ? ln.old : Math.min(minOld, ln.old);
+      maxOld = maxOld === undefined ? ln.old : Math.max(maxOld, ln.old);
+    }
+  }
+  if (minNew !== undefined) {
+    return { startLine: minNew, endLine: maxNew ?? minNew, side: hasAdd ? "new" : "context" };
+  }
+  return { startLine: minOld, endLine: maxOld ?? minOld, side: hasDel ? "old" : "context" };
+}
+
 function ReviewFileLines({
   filePath,
   totalLines,
@@ -1108,6 +1500,8 @@ function ReviewFileLines({
   acceptedHunks,
   busyAction,
   onHunkAction,
+  onAttachHunk,
+  onAttachLine,
   onShowAll,
 }: {
   filePath: string;
@@ -1128,6 +1522,8 @@ function ReviewFileLines({
   acceptedHunks: Set<string>;
   busyAction: string | null;
   onHunkAction: (filePath: string, hunkKey: string, patch: string, action: "accept" | "revert") => Promise<void>;
+  onAttachHunk?: (hunkIdx: number) => void;
+  onAttachLine?: (lineNo: number, side: "new" | "old" | "context", excerpt?: string) => void;
   onShowAll: () => void;
 }) {
   const tokens = useDiffTokens(filePath, shownLines);
@@ -1184,6 +1580,20 @@ function ReviewFileLines({
                   if (e.key === "Escape") setCommentAt(null);
                 }}
               />
+              {onAttachLine && (
+                <button
+                  type="button"
+                  className="ghost small"
+                  data-testid="review-attach-line"
+                  onClick={() => {
+                    const matched = shownLines.find((l) => (l.new ?? l.old) === lineNo);
+                    const side = matched?.kind === "del" ? "old" : matched?.kind === "add" ? "new" : "context";
+                    onAttachLine(lineNo, side, matched?.text);
+                  }}
+                >
+                  <Paperclip size={12} aria-hidden /> Attach to message
+                </button>
+              )}
               <button
                 type="button"
                 className="primary small"
@@ -1216,6 +1626,16 @@ function ReviewFileLines({
                         <span>{row.hunkText}</span>
                         {hunkIdx >= 0 && (
                           <span className="review-hunk-actions">
+                            {onAttachHunk && (
+                              <button
+                                type="button"
+                                className="ghost small"
+                                data-testid="review-attach-hunk"
+                                onClick={() => onAttachHunk(hunkIdx)}
+                              >
+                                <Paperclip size={11} aria-hidden /> Attach
+                              </button>
+                            )}
                             <button
                               type="button"
                               className={`ghost small ${accepted ? "on" : ""}`}
@@ -1349,6 +1769,16 @@ function ReviewFileLines({
                         const accepted = acceptedHunks.has(hunkKey);
                         return (
                           <>
+                            {onAttachHunk && (
+                              <button
+                                type="button"
+                                className="ghost small"
+                                data-testid="review-attach-hunk"
+                                onClick={() => onAttachHunk(i)}
+                              >
+                                <Paperclip size={11} aria-hidden /> Attach
+                              </button>
+                            )}
                             <button
                               type="button"
                               className={`ghost small ${accepted ? "on" : ""}`}

@@ -503,6 +503,19 @@ pub(crate) async fn fork_run(
     let (_, ptail) = app.live().read(&id, ptotal.saturating_sub(200));
     let from_map = BTreeMap::from([("parent".to_string(), id.clone())]);
     let to_map = BTreeMap::from([("fork".to_string(), format!("{} ({})", new_id, req.roles.master))]);
+    let pending_feedback: Vec<tm_core::PendingFeedback> = app
+        .live()
+        .notes(&id)
+        .into_iter()
+        .filter(|n| !n.delivered)
+        .map(|n| tm_core::PendingFeedback {
+            id: n.id,
+            to: n.to,
+            text: n.text,
+            queued: n.queued,
+            context: n.context,
+        })
+        .collect();
     let (handoff_text, packet) = crate::handoff::compile_packet(
         &crate::handoff::Facts {
             plan: req.plan.as_ref(),
@@ -511,6 +524,10 @@ pub(crate) async fn fork_run(
             diff_stat: parent_diff_stat,
             error: parent_status["error"].as_str(),
             said: crate::suggest::last_words(&ptail, 6),
+            pending_feedback,
+            original_prompt: req.prompt.as_deref(),
+            worktree: Some(&project.display().to_string()),
+            handoff_mode: "context_handoff",
         },
         &from_map,
         &to_map,
@@ -518,11 +535,15 @@ pub(crate) async fn fork_run(
     let _ = app.records().save_handoff(
         &new_id,
         &crate::handoff::Handoff {
+            id: format!("ho-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "fork".into())),
+            mode: "context_handoff".into(),
             from: from_map,
             to: to_map,
             text: handoff_text,
             at: rfc3339_now(),
             used: false,
+            acknowledged_at: None,
+            acknowledged_by: None,
             packet: Some(packet),
         },
     );
@@ -939,11 +960,15 @@ pub(super) async fn compact_run(
         let _ = records.save_handoff(
             &id,
             &crate::handoff::Handoff {
+                id: format!("ho-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "cmp".into())),
+                mode: "context_handoff".into(),
                 from,
                 to,
                 text: summary,
                 at: rfc3339_now(),
                 used: false,
+                acknowledged_at: None,
+                acknowledged_by: None,
                 packet: None,
             },
         );

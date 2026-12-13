@@ -65,11 +65,68 @@ impl Drop for Cleanup {
 /// Reserved preview slot key used by the workspace-wide "Launch server" control.
 pub const PROJECT_SERVER_KEY: &str = "__project__";
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewControlView {
+    pub run_id: String,
+    /// `"agent"` | `"draining"` | `"user"`
+    pub mode: String,
+    pub epoch: u64,
+    pub in_flight: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taken_at: Option<String>,
+    pub rejected_stale_actions: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewControlSlot {
+    mode: &'static str,
+    epoch: u64,
+    in_flight: usize,
+    taken_at: Option<String>,
+    rejected_stale_actions: usize,
+}
+
+impl Default for PreviewControlSlot {
+    fn default() -> Self {
+        Self {
+            mode: "agent",
+            epoch: 1,
+            in_flight: 0,
+            taken_at: None,
+            rejected_stale_actions: 0,
+        }
+    }
+}
+
+/// RAII guard for one in-flight agent browser action; decrements `in_flight` on drop.
+pub struct AgentActionGuard {
+    controls: Arc<Mutex<HashMap<String, PreviewControlSlot>>>,
+    run_id: String,
+}
+
+impl Drop for AgentActionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.controls.lock()
+            && let Some(slot) = map.get_mut(&self.run_id)
+        {
+            slot.in_flight = slot.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TakeoverRejected {
+    pub reason: String,
+    pub mode: &'static str,
+    pub epoch: u64,
+}
+
 /// Dev servers started for runs (and the project workspace). Dropping the handle stops each one.
 pub struct Previews {
     project: Mutex<PathBuf>,
     command: String,
     runs: Mutex<HashMap<String, Entry>>,
+    controls: Arc<Mutex<HashMap<String, PreviewControlSlot>>>,
 }
 
 /// Standard frontend subdirectories checked when the repository root has no `package.json` dev script.
@@ -161,7 +218,12 @@ fn install_command(runner: &str) -> &'static str {
 
 impl Previews {
     pub fn new(project: PathBuf, command: String) -> Self {
-        Previews { project: Mutex::new(project), command, runs: Mutex::new(HashMap::new()) }
+        Previews {
+            project: Mutex::new(project),
+            command,
+            runs: Mutex::new(HashMap::new()),
+            controls: Arc::default(),
+        }
     }
 
     /// Resolve which branch worktree to preview for a run: `None` when already merged or when
@@ -606,6 +668,111 @@ impl Previews {
     /// The end of what a run's dev server printed.
     pub fn output(&self, run: &str) -> String {
         self.runs.lock().unwrap().get(run).map(|e| tail(&e.log.lock().unwrap())).unwrap_or_default()
+    }
+
+    pub fn control_status(&self, run: &str) -> PreviewControlView {
+        let map = self.controls.lock().unwrap();
+        let slot = map.get(run).cloned().unwrap_or_default();
+        PreviewControlView {
+            run_id: run.to_string(),
+            mode: slot.mode.to_string(),
+            epoch: slot.epoch,
+            in_flight: slot.in_flight,
+            taken_at: slot.taken_at,
+            rejected_stale_actions: slot.rejected_stale_actions,
+        }
+    }
+
+    /// Guard an agent browser action: rejects immediately if the user has taken over,
+    /// the session is draining, or `expected_epoch` is stale after handover.
+    pub fn begin_agent_action(&self, run: &str, expected_epoch: Option<u64>) -> Result<(u64, AgentActionGuard), TakeoverRejected> {
+        let mut map = self.controls.lock().unwrap();
+        let slot = map.entry(run.to_string()).or_default();
+        if slot.mode != "agent" {
+            slot.rejected_stale_actions += 1;
+            return Err(TakeoverRejected {
+                reason: format!("Browser is under {} control; agent action rejected until user returns control.", slot.mode),
+                mode: slot.mode,
+                epoch: slot.epoch,
+            });
+        }
+        if let Some(exp) = expected_epoch
+            && exp != slot.epoch
+        {
+            slot.rejected_stale_actions += 1;
+            return Err(TakeoverRejected {
+                reason: format!("Stale agent browser action (epoch {exp} != current {}); rejected after handover.", slot.epoch),
+                mode: slot.mode,
+                epoch: slot.epoch,
+            });
+        }
+        slot.in_flight += 1;
+        let epoch = slot.epoch;
+        Ok((
+            epoch,
+            AgentActionGuard {
+                controls: Arc::clone(&self.controls),
+                run_id: run.to_string(),
+            },
+        ))
+    }
+
+    /// Explicitly hand browser control to the user: pauses new agent actions immediately,
+    /// drains in-flight work up to `drain_timeout`, advances epoch, and locks control to `"user"`.
+    pub async fn request_takeover(&self, run: &str, drain_timeout: Duration) -> PreviewControlView {
+        {
+            let mut map = self.controls.lock().unwrap();
+            let slot = map.entry(run.to_string()).or_default();
+            if slot.mode == "agent" {
+                slot.mode = "draining";
+                slot.epoch += 1;
+            }
+        }
+        let deadline = Instant::now() + drain_timeout;
+        while Instant::now() < deadline {
+            let inflight = self
+                .controls
+                .lock()
+                .unwrap()
+                .get(run)
+                .map(|s| s.in_flight)
+                .unwrap_or(0);
+            if inflight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let mut map = self.controls.lock().unwrap();
+        let slot = map.entry(run.to_string()).or_default();
+        slot.mode = "user";
+        if slot.taken_at.is_none() {
+            slot.taken_at = Some(rfc3339_now());
+        }
+        PreviewControlView {
+            run_id: run.to_string(),
+            mode: slot.mode.to_string(),
+            epoch: slot.epoch,
+            in_flight: slot.in_flight,
+            taken_at: slot.taken_at.clone(),
+            rejected_stale_actions: slot.rejected_stale_actions,
+        }
+    }
+
+    /// Explicitly return browser control from the user back to the agent, advancing epoch.
+    pub fn return_to_agent(&self, run: &str) -> PreviewControlView {
+        let mut map = self.controls.lock().unwrap();
+        let slot = map.entry(run.to_string()).or_default();
+        slot.mode = "agent";
+        slot.epoch += 1;
+        slot.taken_at = None;
+        PreviewControlView {
+            run_id: run.to_string(),
+            mode: slot.mode.to_string(),
+            epoch: slot.epoch,
+            in_flight: slot.in_flight,
+            taken_at: None,
+            rejected_stale_actions: slot.rejected_stale_actions,
+        }
     }
 }
 

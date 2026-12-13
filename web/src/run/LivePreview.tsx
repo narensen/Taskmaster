@@ -21,7 +21,7 @@ import {
   Tablet,
   Video,
 } from "lucide-react";
-import { api, type PreviewCapture, type PreviewView, type RunDetail, type SshForwardView } from "../api";
+import { api, type PreviewCapture, type PreviewControlState, type PreviewView, type RunDetail, type SshForwardView } from "../api";
 import { toast } from "../overlay";
 
 const TONE: Record<PreviewView["state"], string> = { none: "quiet", starting: "ask", running: "good", stopped: "quiet", failed: "bad" };
@@ -141,6 +141,13 @@ export function LivePreview({
   const designNoteRef = useRef("");
   const [capturing, setCapturing] = useState(false);
   const [viewport, setViewport] = useState<"desktop" | "tablet" | "mobile">("desktop");
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const [annotateOpen, setAnnotateOpen] = useState(false);
+  const [annotateSelector, setAnnotateSelector] = useState("");
+  const [annotateNote, setAnnotateNote] = useState("");
+  const [control, setControl] = useState<PreviewControlState | null>(null);
+  const [controlBusy, setControlBusy] = useState(false);
   const [pip, setPip] = useState(false);
   const [darkFilter, setDarkFilter] = useState(false);
   const [recording, setRecording] = useState(false);
@@ -169,6 +176,40 @@ export function LivePreview({
       return true;
     });
   }, [detail]);
+
+  useEffect(() => {
+    let alive = true;
+    void api.previewControl(id).then((st) => {
+      if (alive) setControl(st);
+    }).catch(() => undefined);
+    return () => { alive = false; };
+  }, [id]);
+
+  const takeOverBrowser = async () => {
+    setControlBusy(true);
+    try {
+      const next = await api.previewTakeover(id);
+      setControl(next);
+      toast("Browser control taken over", "Agent browser actions are paused until you return control.", 2800);
+    } catch (err) {
+      toast("Could not take over browser", err instanceof Error ? err.message : String(err));
+    } finally {
+      setControlBusy(false);
+    }
+  };
+
+  const returnBrowserToAgent = async () => {
+    setControlBusy(true);
+    try {
+      const next = await api.previewReturnControl(id);
+      setControl(next);
+      toast("Returned browser control to agent", undefined, 2400);
+    } catch (err) {
+      toast("Could not return control", err instanceof Error ? err.message : String(err));
+    } finally {
+      setControlBusy(false);
+    }
+  };
 
   const activeRoute = normalizeRoute(route ?? internalRoute);
   const selectRoute = useCallback(
@@ -385,7 +426,13 @@ export function LivePreview({
           region: { x, y, width, height },
         })
         .then((capture) => {
-          onCapture?.(capture);
+          const vp =
+            viewportRef.current === "mobile"
+              ? "360x780 (mobile)"
+              : viewportRef.current === "tablet"
+                ? "768x1024 (tablet)"
+                : "desktop";
+          onCapture?.({ ...capture, viewport: vp });
           setDesignNote("");
           designNoteRef.current = "";
           toast(`Captured region ${width}x${height}`, `Routed to ${capture.owner}`, 2500);
@@ -431,7 +478,13 @@ export function LivePreview({
       void api
         .previewCapture(id, { selector, outer_html, styles, path, source_file, text, note })
         .then((capture) => {
-          onCapture?.(capture);
+          const vp =
+            viewportRef.current === "mobile"
+              ? "360x780 (mobile)"
+              : viewportRef.current === "tablet"
+                ? "768x1024 (tablet)"
+                : "desktop";
+          onCapture?.({ ...capture, viewport: vp });
           setDesignNote("");
           designNoteRef.current = "";
           toast(`Captured ${capture.selector}`, `Routed to ${capture.owner}`, 2500);
@@ -513,6 +566,17 @@ export function LivePreview({
           )}
         </div>
         <div className="row gap wrap">
+          {onCapture && (
+            <button
+              type="button"
+              className={`ghost small ${annotateOpen ? "on" : ""}`}
+              data-testid="preview-annotate-toggle"
+              aria-expanded={annotateOpen}
+              onClick={() => setAnnotateOpen((v) => !v)}
+            >
+              <Crosshair size={12} aria-hidden /> Annotate
+            </button>
+          )}
           {live && view.state === "running" && (
             <>
               <div className="seg mini" role="group" aria-label="Preview viewport">
@@ -629,6 +693,29 @@ export function LivePreview({
               >
                 <Crosshair size={12} aria-hidden /> {designMode ? "Design mode on" : "Design mode"}
               </button>
+              {control?.mode === "user" ? (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={controlBusy}
+                  data-testid="preview-return-btn"
+                  onClick={() => void returnBrowserToAgent()}
+                  title="Explicitly hand browser control back to the agent"
+                >
+                  Return control to agent
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="ghost small"
+                  disabled={controlBusy}
+                  data-testid="preview-takeover-btn"
+                  onClick={() => void takeOverBrowser()}
+                  title="Pause agent browser actions and take manual control of the preview"
+                >
+                  Take over browser
+                </button>
+              )}
               <button
                 type="button"
                 className="ghost small"
@@ -662,6 +749,84 @@ export function LivePreview({
           )}
         </div>
       </div>
+
+      {annotateOpen && onCapture && (
+        <form
+          className="lp-annotate-bar"
+          data-testid="preview-annotate-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const selector = annotateSelector.trim() || "main";
+            const note = annotateNote.trim();
+            if (!note && !annotateSelector.trim()) return;
+            const vp =
+              viewport === "mobile"
+                ? "360x780 (mobile)"
+                : viewport === "tablet"
+                  ? "768x1024 (tablet)"
+                  : "desktop";
+            const matchedPage =
+              detail.mode === "agent" ? undefined : detail.plan?.pages.find((p) => p.route === route);
+            onCapture({
+              owner: matchedPage ? `page:${matchedPage.id}` : "master",
+              page: matchedPage?.id ?? null,
+              source_file: null,
+              selector,
+              outer_html: "",
+              styles: {},
+              path: route || "/",
+              viewport: vp,
+              note: note || null,
+            });
+            setAnnotateSelector("");
+            setAnnotateNote("");
+            setAnnotateOpen(false);
+            toast("Attached preview annotation", `${route || "/"} (${vp})`, 2200);
+          }}
+        >
+          <div className="row gap wrap">
+            <select
+              className="small"
+              aria-label="Annotation viewport"
+              data-testid="preview-annotate-viewport"
+              value={viewport}
+              onChange={(e) => setViewport(e.target.value as "desktop" | "tablet" | "mobile")}
+            >
+              <option value="desktop">Desktop</option>
+              <option value="tablet">Tablet (768px)</option>
+              <option value="mobile">Mobile (360px)</option>
+            </select>
+            <input
+              type="text"
+              className="mono small"
+              aria-label="Preview selector"
+              data-testid="preview-annotate-selector"
+              placeholder="Selector (e.g. header .cta)"
+              value={annotateSelector}
+              onChange={(e) => setAnnotateSelector(e.target.value)}
+            />
+          </div>
+          <div className="row gap">
+            <input
+              type="text"
+              className="small grow"
+              aria-label="Preview annotation note"
+              data-testid="preview-annotate-note"
+              placeholder="What should change in this preview?"
+              value={annotateNote}
+              onChange={(e) => setAnnotateNote(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="primary small"
+              data-testid="preview-attach-note"
+              disabled={!annotateNote.trim() && !annotateSelector.trim()}
+            >
+              Attach to message
+            </button>
+          </div>
+        </form>
+      )}
 
       {view.state === "running" && routes.length > 0 && (
         <div className="lp-routes" role="group" aria-label="Preview routes">
@@ -702,6 +867,21 @@ export function LivePreview({
       {live && view.reason && (
         <div className="small lp-note" data-testid="live-preview-note">
           {view.reason}
+        </div>
+      )}
+      {control?.mode === "user" && (
+        <div className="preview-note row between gap wrap" data-testid="preview-takeover-banner">
+          <span>
+            You have browser control (agent actions paused{control.rejected_stale_actions > 0 ? ` · ${control.rejected_stale_actions} stale action(s) rejected` : ""}). Use Design mode or Annotate to attach feedback, then return control when ready.
+          </span>
+          <button
+            type="button"
+            className="small"
+            disabled={controlBusy}
+            onClick={() => void returnBrowserToAgent()}
+          >
+            Return to agent
+          </button>
         </div>
       )}
       {panelTool === "cookies" && (

@@ -132,6 +132,7 @@ async function waitForBotSession(
   expectedCount: number,
   expectedStatus: "done" | "failed",
   deadlineMs = 15_000,
+  excludeIds: string[] = [],
 ): Promise<{ id: string; status: string; final_reply: string; error?: string | null; parent_session_id?: string | null }> {
   const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
@@ -145,7 +146,8 @@ async function waitForBotSession(
       .filter((s) => s.bot_id === botId)
       .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
     if (matching.length >= expectedCount) {
-      const target = matching[expectedCount - 1]!;
+      const target =
+        matching.find((s) => !excludeIds.includes(s.id)) ?? matching[expectedCount - 1]!;
       // Explicitly hit GET /api/computer/sessions/{id} with a 3s timeout so any lock deadlock fails immediately.
       const detail = await daemonJson<{
         id: string;
@@ -232,7 +234,7 @@ test("Real daemon bot completes two turns with context carryover and survives re
     await input.fill("What codename did I give you earlier?");
     await page.locator(".comp-send-btn").click();
 
-    const turn2 = await waitForBotSession(daemon, botId, 2, "done", 15_000);
+    const turn2 = await waitForBotSession(daemon, botId, 2, "done", 15_000, [turn1.id]);
     expect(turn2.parent_session_id).toBe(turn1.id);
     expect(turn2.final_reply).toContain("Beta reply: codename was ZEBRA-42 from turn one.");
     await expect(page.locator(".comp-messages")).toContainText("Beta reply: codename was ZEBRA-42 from turn one.", { timeout: 10_000 });
@@ -321,7 +323,7 @@ test("Real daemon bot settles on failed after provider HTTP 503 and recovers on 
     await input.fill("Verify recovery after outage.");
     await page.locator(".comp-send-btn").click();
 
-    const okTurn = await waitForBotSession(daemon, botId, 2, "done", 15_000);
+    const okTurn = await waitForBotSession(daemon, botId, 2, "done", 15_000, [failedTurn.id]);
     expect(okTurn.final_reply).toContain("Gamma reply: recovered cleanly after 503 outage.");
     await expect(page.locator(".comp-messages")).toContainText("Gamma reply: recovered cleanly after 503 outage.", { timeout: 10_000 });
     await expect(page.locator(".comp-send-btn.is-stop")).toHaveCount(0, { timeout: 5_000 });

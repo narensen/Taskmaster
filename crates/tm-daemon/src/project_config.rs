@@ -123,11 +123,39 @@ pub fn find_t3_json(project: &Path) -> Option<std::path::PathBuf> {
 
 /// Parse scripts/actions declared in `t3.json` (if present) and merge missing IDs into extras.
 pub fn import_t3_actions(project: &Path) -> anyhow::Result<ProjectExtras> {
+    let (extras, _) = import_t3_actions_with_warnings(project)?;
+    Ok(extras)
+}
+
+/// Supported keys inside each `t3.json` script/action entry.
+const SUPPORTED_T3_ACTION_KEYS: &[&str] = &[
+    "id",
+    "name",
+    "command",
+    "icon",
+    "runOnWorktreeCreate",
+    "runOnSettle",
+    "stopOnSettle",
+    "async",
+    "previewUrl",
+    "autoOpenPreview",
+];
+
+/// Parse `t3.json` actions and report any unsupported keys instead of silently ignoring them.
+pub fn import_t3_actions_with_warnings(project: &Path) -> anyhow::Result<(ProjectExtras, Vec<String>)> {
     let Some(t3_path) = find_t3_json(project) else {
         bail!("no t3.json found in project");
     };
     let raw = fs::read_to_string(&t3_path)?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).context("t3.json is invalid JSON")?;
+    let mut warnings = Vec::new();
+    if let Some(obj) = parsed.as_object() {
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "scripts" | "actions" | "$schema" | "version" | "name") {
+                warnings.push(format!("t3.json top-level key `{key}` has no effect in Taskmaster"));
+            }
+        }
+    }
     let mut extras = load_extras(project);
     let scripts = parsed
         .get("scripts")
@@ -142,6 +170,13 @@ pub fn import_t3_actions(project: &Path) -> anyhow::Result<ProjectExtras> {
         let Some(command) = item.get("command").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
+        if let Some(obj) = item.as_object() {
+            for key in obj.keys() {
+                if !SUPPORTED_T3_ACTION_KEYS.contains(&key.as_str()) {
+                    warnings.push(format!("t3.json action `{name}` key `{key}` is not supported"));
+                }
+            }
+        }
         let id = item
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -165,7 +200,149 @@ pub fn import_t3_actions(project: &Path) -> anyhow::Result<ProjectExtras> {
             auto_open_preview: item.get("autoOpenPreview").and_then(serde_json::Value::as_bool).unwrap_or(false),
         });
     }
-    save_extras(project, &extras)
+    let saved = save_extras(project, &extras)?;
+    Ok((saved, warnings))
+}
+
+/// Canonical SHA-256 trust digest for one project action (`action_id` + exact trimmed `command`).
+/// Any change to `command` produces a different hash and automatically invalidates prior trust.
+pub fn action_trust_hash(action_id: &str, command: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tm-action-v1:");
+    hasher.update(action_id.trim().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(command.trim().as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn is_action_trusted(project: &Path, action_id: &str, command: &str) -> bool {
+    let h = action_trust_hash(action_id, command);
+    is_trusted(project, &h)
+}
+
+pub fn trust_action(project: &Path, action_id: &str, command: &str) -> anyhow::Result<String> {
+    let h = action_trust_hash(action_id, command);
+    trust(project, &h)?;
+    Ok(h)
+}
+
+/// Unified runnable action presented in a run thread (built-in Test / Preview + project actions).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedAction {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    /// `"finite"` (tests, scripts) or `"long_lived"` (dev servers, async previews).
+    pub kind: String,
+    pub source: String,
+    pub hash: String,
+    pub trusted: bool,
+    pub run_on_worktree_create: bool,
+    pub run_on_settle: bool,
+    pub stop_on_settle: bool,
+    pub async_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    pub auto_open_preview: bool,
+}
+
+/// Build the unified list of Test, Preview, and custom ProjectActions for `project` / `worktree_cwd`.
+pub fn resolved_actions(project: &Path, worktree_cwd: Option<&Path>) -> (Vec<ResolvedAction>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    let loaded = load(project).ok().flatten();
+    if let Some(ref l) = loaded {
+        warnings.extend(l.unsupported_keys.iter().map(|k| format!("taskmaster.yaml key `{k}` is not supported")));
+    }
+    let cwd = worktree_cwd.filter(|p| p.is_dir()).unwrap_or(project);
+
+    // 1. Built-in Test action (from taskmaster.yaml `test`, or first check override).
+    let test_cmd = loaded
+        .as_ref()
+        .and_then(|l| l.config.test.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            loaded
+                .as_ref()
+                .and_then(|l| l.config.checks.first().map(|c| c.command.clone()))
+        });
+    if let Some(cmd) = test_cmd {
+        let hash = action_trust_hash("tm:test", &cmd);
+        let trusted = loaded.as_ref().is_some_and(|l| l.trusted) || is_trusted(project, &hash);
+        out.push(ResolvedAction {
+            id: "tm:test".into(),
+            name: "Test".into(),
+            command: cmd,
+            kind: "finite".into(),
+            source: "taskmaster.yaml".into(),
+            hash,
+            trusted,
+            run_on_worktree_create: false,
+            run_on_settle: false,
+            stop_on_settle: false,
+            async_run: false,
+            preview_url: None,
+            auto_open_preview: false,
+        });
+    }
+
+    // 2. Built-in Preview action (from taskmaster.yaml `preview`, or detected dev command).
+    let preview_cmd = loaded
+        .as_ref()
+        .and_then(|l| l.config.preview.clone())
+        .filter(|s| !s.trim().is_empty())
+        .map(|cmd| (cmd, "taskmaster.yaml"))
+        .or_else(|| {
+            crate::preview::dev_command_and_dir_with_token(cwd, "", "${PORT:-3000}")
+                .map(|(_, cmd)| (cmd, "package.json"))
+        });
+    if let Some((cmd, src)) = preview_cmd {
+        let hash = action_trust_hash("tm:preview", &cmd);
+        let trusted = (src == "taskmaster.yaml" && loaded.as_ref().is_some_and(|l| l.trusted))
+            || is_trusted(project, &hash);
+        out.push(ResolvedAction {
+            id: "tm:preview".into(),
+            name: "Preview".into(),
+            command: cmd,
+            kind: "long_lived".into(),
+            source: src.into(),
+            hash,
+            trusted,
+            run_on_worktree_create: false,
+            run_on_settle: false,
+            stop_on_settle: true,
+            async_run: true,
+            preview_url: None,
+            auto_open_preview: true,
+        });
+    }
+
+    // 3. ProjectActions from `.taskmaster/project_extras.json` (including T3 imports).
+    let extras = load_extras(project);
+    for act in extras.actions {
+        if act.command.trim().is_empty() {
+            continue;
+        }
+        let hash = action_trust_hash(&act.id, &act.command);
+        let trusted = is_trusted(project, &hash);
+        let long_lived = act.async_run || act.preview_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+        out.push(ResolvedAction {
+            id: act.id,
+            name: act.name,
+            command: act.command,
+            kind: if long_lived { "long_lived".into() } else { "finite".into() },
+            source: "project_actions".into(),
+            hash,
+            trusted,
+            run_on_worktree_create: act.run_on_worktree_create,
+            run_on_settle: act.run_on_settle,
+            stop_on_settle: act.stop_on_settle,
+            async_run: act.async_run,
+            preview_url: act.preview_url.filter(|u| !u.trim().is_empty()),
+            auto_open_preview: act.auto_open_preview,
+        });
+    }
+    (out, warnings)
 }
 
 /// One deterministic lifecycle hook declared under `hooks:` in `taskmaster.yaml`.
@@ -229,6 +406,8 @@ pub struct LoadedProjectConfig {
     pub hash: String,
     pub has_commands: bool,
     pub trusted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -339,7 +518,12 @@ pub fn matching_check_commands(checks: &[CheckOverride], changed: Option<&[Strin
 /// `test`, `archive`), string list keys (`shared`, `copy`), `checks:` path overrides,
 /// and nested `hooks:` entries.
 pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
+    parse_yaml_with_warnings(text).map(|(cfg, _)| cfg)
+}
+
+pub fn parse_yaml_with_warnings(text: &str) -> anyhow::Result<(ProjectConfig, Vec<String>)> {
     let mut cfg = ProjectConfig::default();
+    let mut unsupported_keys: Vec<String> = Vec::new();
     let mut current_list: Option<&'static str> = None;
     let mut in_checks = false;
     let mut in_hooks = false;
@@ -481,13 +665,15 @@ pub fn parse_yaml(text: &str) -> anyhow::Result<ProjectConfig> {
                     cfg.copy = parse_flow_list(val)?;
                 }
             }
-            _ => {
-                // Ignore unknown keys for forward compatibility.
+            other => {
+                if !other.is_empty() && !unsupported_keys.iter().any(|k| k == other) {
+                    unsupported_keys.push(other.to_string());
+                }
             }
         }
     }
     flush_pending(&mut pending_hook, &mut cfg.hooks);
-    Ok(cfg)
+    Ok((cfg, unsupported_keys))
 }
 
 fn apply_hook_field(h: &mut LifecycleHook, key: &str, raw_val: &str) {
@@ -567,7 +753,7 @@ pub fn load(project: &Path) -> anyhow::Result<Option<LoadedProjectConfig>> {
         return Ok(None);
     }
     let raw = fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
-    let config = parse_yaml(&raw)?;
+    let (config, unsupported_keys) = parse_yaml_with_warnings(&raw)?;
     let hash = config.commands_hash();
     let has_commands = config.has_commands();
     let trusted = !has_commands || is_trusted(project, &hash);
@@ -577,6 +763,7 @@ pub fn load(project: &Path) -> anyhow::Result<Option<LoadedProjectConfig>> {
         hash,
         has_commands,
         trusted,
+        unsupported_keys,
     }))
 }
 

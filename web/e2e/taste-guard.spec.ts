@@ -57,7 +57,7 @@ test("F20 guard: every primary route stays monochrome, pill-free, tile-free, and
 
         for (const el of document.querySelectorAll("body *")) {
           if (!el.getClientRects().length) continue;
-          if (el.closest("[role='alert'], .problem, .diff-add, .diff-del, .hljs, pre code, canvas")) continue;
+          if (el.closest("[role='alert'], .problem, .diff-add, .diff-del, .hljs, pre code, canvas, .tm-sem-link")) continue;
           const style = getComputedStyle(el);
           for (const prop of ["color", "backgroundColor", "borderTopColor"] as const) {
             if (prop === "borderTopColor" && parseFloat(style.borderTopWidth) === 0) continue;

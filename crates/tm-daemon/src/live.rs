@@ -289,6 +289,32 @@ pub struct Note {
     /// together with other queued notes instead of steering the running master (A1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// Structured feedback attachments (diff hunk, terminal excerpt, preview annotation, subagent result).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<tm_core::FeedbackContext>,
+    /// Optional client-generated idempotency key so retries never deliver the same feedback twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+impl Note {
+    /// Render the note text followed by any structured context attachments for an agent prompt.
+    pub fn format_with_context(&self) -> String {
+        let mut out = self.text.trim().to_string();
+        if !self.context.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("Attached context:\n");
+            for (idx, item) in self.context.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&item.format_for_prompt());
+            }
+        }
+        out
+    }
 }
 
 impl Live {
@@ -614,8 +640,40 @@ impl Live {
         mode: Option<&str>,
         queued: bool,
     ) -> anyhow::Result<Note> {
+        let (note, _) = self.add_note_with_context(run, to, text, mode, queued, Vec::new(), None)?;
+        Ok(note)
+    }
+
+    /// Add a note with structured [`tm_core::FeedbackContext`] attachments and an optional
+    /// idempotency `client_id`. Returns `(note, created)`; if a note with the same `client_id`
+    /// already exists for this run, returns that existing note with `created = false` so
+    /// retries never deliver the same feedback twice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_note_with_context(
+        &self,
+        run: &str,
+        to: &str,
+        text: &str,
+        mode: Option<&str>,
+        queued: bool,
+        context: Vec<tm_core::FeedbackContext>,
+        client_id: Option<&str>,
+    ) -> anyhow::Result<(Note, bool)> {
         let _guard = self.notes_lock.lock().unwrap();
         let mut notes = self.notes(run);
+        let client_id = client_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref cid) = client_id
+            && let Some(existing) = notes.iter().find(|n| n.client_id.as_deref() == Some(cid.as_str()))
+        {
+            return Ok((existing.clone(), false));
+        }
+        let sanitized: Vec<tm_core::FeedbackContext> = context
+            .into_iter()
+            .map(tm_core::FeedbackContext::sanitize)
+            .collect();
         let note = Note {
             id: crate::secret::random_hex(4)?,
             to: to.to_string(),
@@ -624,10 +682,12 @@ impl Live {
             delivered: false,
             mode: mode.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string),
             queued,
+            context: sanitized,
+            client_id,
         };
         notes.push(note.clone());
         self.save_notes(run, &notes)?;
-        Ok(note)
+        Ok((note, true))
     }
 
     /// Change or remove a note that has not been delivered. `None` removes it.
@@ -643,12 +703,25 @@ impl Live {
         text: Option<&str>,
         queued: Option<bool>,
     ) -> anyhow::Result<bool> {
+        self.edit_note_with_context(run, id, text, queued, None)
+    }
+
+    /// Change text, `queued` flag, and/or structured `context` on an undelivered note.
+    /// Existing `context` is preserved when `context` is `None`. If all three are `None`, removes the note.
+    pub fn edit_note_with_context(
+        &self,
+        run: &str,
+        id: &str,
+        text: Option<&str>,
+        queued: Option<bool>,
+        context: Option<Vec<tm_core::FeedbackContext>>,
+    ) -> anyhow::Result<bool> {
         let _guard = self.notes_lock.lock().unwrap();
         let mut notes = self.notes(run);
         let Some(index) = notes.iter().position(|note| note.id == id && !note.delivered) else {
             return Ok(false);
         };
-        if text.is_none() && queued.is_none() {
+        if text.is_none() && queued.is_none() && context.is_none() {
             notes.remove(index);
         } else {
             if let Some(text) = text {
@@ -656,6 +729,12 @@ impl Live {
             }
             if let Some(q) = queued {
                 notes[index].queued = q;
+            }
+            if let Some(ctx) = context {
+                notes[index].context = ctx
+                    .into_iter()
+                    .map(tm_core::FeedbackContext::sanitize)
+                    .collect();
             }
         }
         self.save_notes(run, &notes)?;
@@ -811,7 +890,7 @@ impl Live {
                 continue;
             }
             note.delivered = true;
-            out.push(note.text.clone());
+            out.push(note.format_with_context());
         }
         if !out.is_empty() {
             let _ = self.save_notes(run, &notes);
@@ -1408,5 +1487,59 @@ mod tests {
             assert!(live.cached_runs() <= MAX_CACHED_RUNS, "cache grew to {}", live.cached_runs());
         }
         assert_eq!(live.cached_runs(), MAX_CACHED_RUNS);
+    }
+
+    #[test]
+    fn notes_with_context_are_idempotent_redacted_and_preserved_on_edit() {
+        let live = Live::new(tmp("feedback-ctx"));
+        let ctx = vec![
+            tm_core::FeedbackContext::Diff {
+                path: "app/page.tsx".into(),
+                revision: Some("abc123".into()),
+                side: Some("new".into()),
+                start_line: Some(12),
+                end_line: Some(15),
+                excerpt: Some("+broken()".into()),
+                note: Some("fix this".into()),
+                owner: Some("master".into()),
+            },
+            tm_core::FeedbackContext::Terminal {
+                terminal_id: Some("term-1".into()),
+                run_id: Some("r1".into()),
+                worker_id: None,
+                cwd: Some("/tmp/wt".into()),
+                excerpt: "Authorization: Bearer super_secret_token_9999\nError: boom".into(),
+                note: None,
+                redacted: false,
+            },
+        ];
+        let (first, created1) = live
+            .add_note_with_context("r1", "master", "Fix both issues", None, true, ctx.clone(), Some("cid-1"))
+            .unwrap();
+        assert!(created1);
+        assert_eq!(first.context.len(), 2);
+        match &first.context[1] {
+            tm_core::FeedbackContext::Terminal { excerpt, redacted, .. } => {
+                assert!(*redacted);
+                assert!(!excerpt.contains("super_secret_token_9999"));
+                assert!(excerpt.contains("Error: boom"));
+            }
+            other => panic!("expected terminal context, got {other:?}"),
+        }
+
+        // Retrying with the same client_id does NOT create a duplicate note.
+        let (dup, created2) = live
+            .add_note_with_context("r1", "master", "Fix both issues", None, true, ctx, Some("cid-1"))
+            .unwrap();
+        assert!(!created2);
+        assert_eq!(dup.id, first.id);
+        assert_eq!(live.notes("r1").len(), 1);
+
+        // Editing text/queued preserves attached context.
+        assert!(live.edit_note_full("r1", &first.id, Some("Updated message"), Some(false)).unwrap());
+        let saved = live.notes("r1");
+        assert_eq!(saved[0].text, "Updated message");
+        assert!(!saved[0].queued);
+        assert_eq!(saved[0].context.len(), 2);
     }
 }

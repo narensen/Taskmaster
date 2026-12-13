@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! GET  /api/terminals                 the open terminals
-//! POST /api/terminals                 {cols?, rows?} -> a new terminal in the project
+//! POST /api/terminals                 {cols?, rows?, run_id?, worker_id?, fallback_project_root?}
 //! GET  /api/terminals/{id}/stream     ?from=<offset>&token=<t> output as server-sent events
 //! POST /api/terminals/{id}/input      {data}: what was typed, as text
 //! POST /api/terminals/{id}/resize     {cols, rows}
@@ -16,18 +16,20 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use base64::Engine;
 use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tm_core::valid_key;
 use tm_harness::GroupGuard;
 use tm_harness::pty::{self, PtyWriter};
 use tokio::sync::watch;
@@ -36,7 +38,7 @@ use super::{App, ApiError, Reply, fail, ok};
 
 const SCROLLBACK: usize = 512 * 1024;
 /// A person rarely needs more; a runaway script opening shells is stopped here.
-const MAX_OPEN: usize = 12;
+const MAX_OPEN: usize = 24;
 
 #[derive(Default)]
 pub struct Terminals {
@@ -56,15 +58,46 @@ pub struct Term {
     cwd: PathBuf,
     shell: String,
     started: String,
+    run_id: Option<String>,
+    worker_id: Option<String>,
+    source: &'static str,
+    fallback_used: bool,
+    /// `"shell"` | `"finite"` (test/action) | `"long_lived"` (preview/async service)
+    kind: &'static str,
+    action_id: Option<String>,
+    action_name: Option<String>,
+    command: Option<String>,
+    stop_on_settle: bool,
+    configured_preview_url: Option<String>,
+    detected_url: Mutex<Option<String>>,
+    auto_open_preview: bool,
     writer: PtyWriter,
     output: Mutex<Output>,
     changed: watch::Sender<u64>,
     guard: Mutex<Option<GroupGuard>>,
 }
 
+fn detect_local_url(text: &str) -> Option<String> {
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',')) {
+        let clean = token.trim_end_matches(['.', ';', ')']);
+        if (clean.starts_with("http://127.0.0.1:")
+            || clean.starts_with("http://localhost:")
+            || clean.starts_with("http://0.0.0.0:")
+            || clean.starts_with("https://127.0.0.1:")
+            || clean.starts_with("https://localhost:"))
+            && clean.len() > 16
+        {
+            return Some(clean.replace("http://0.0.0.0:", "http://127.0.0.1:"));
+        }
+    }
+    None
+}
+
 impl Term {
-    fn view(&self) -> Value {
+    pub(crate) fn view(&self) -> Value {
         let out = self.output.lock().unwrap();
+        let detected = self.detected_url.lock().unwrap().clone();
+        let ready_url = detected.or_else(|| self.configured_preview_url.clone());
         json!({
             "id": self.id,
             "cwd": self.cwd.display().to_string(),
@@ -72,10 +105,27 @@ impl Term {
             "started": self.started,
             "alive": out.exit.is_none(),
             "code": out.exit.flatten(),
+            "run_id": self.run_id,
+            "worker_id": self.worker_id,
+            "source": self.source,
+            "fallback_used": self.fallback_used,
+            "kind": self.kind,
+            "action_id": self.action_id,
+            "action_name": self.action_name,
+            "command": self.command,
+            "stop_on_settle": self.stop_on_settle,
+            "ready_url": ready_url,
+            "auto_open_preview": self.auto_open_preview,
         })
     }
 
     fn push(&self, chunk: &[u8]) {
+        if self.kind == "long_lived" && self.detected_url.lock().unwrap().is_none() {
+            let snippet = String::from_utf8_lossy(chunk);
+            if let Some(url) = detect_local_url(&snippet) {
+                *self.detected_url.lock().unwrap() = Some(url);
+            }
+        }
         let mut out = self.output.lock().unwrap();
         out.bytes.extend(chunk);
         let over = out.bytes.len().saturating_sub(SCROLLBACK);
@@ -100,6 +150,61 @@ impl Term {
 impl Terminals {
     fn get(&self, id: &str) -> Result<Arc<Term>, ApiError> {
         self.open.lock().unwrap().get(id).cloned().ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no terminal `{id}`")))
+    }
+
+    pub(crate) fn list_run_action_processes(&self, run_id: &str) -> Vec<Value> {
+        let open = self.open.lock().unwrap();
+        let mut list: Vec<Value> = open
+            .values()
+            .filter(|t| t.run_id.as_deref() == Some(run_id) && t.action_id.is_some())
+            .map(|t| t.view())
+            .collect();
+        list.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str()));
+        list
+    }
+
+    /// Stop ONLY the specified process id (leaving all other run processes untouched).
+    pub(crate) fn stop_run_process(&self, run_id: &str, proc_id: &str) -> Result<Value, ApiError> {
+        let term = self.get(proc_id)?;
+        if term.run_id.as_deref() != Some(run_id) {
+            return Err(fail(StatusCode::NOT_FOUND, format!("process `{proc_id}` does not belong to run `{run_id}`")));
+        }
+        term.guard.lock().unwrap().take();
+        let mut out = term.output.lock().unwrap();
+        if out.exit.is_none() {
+            out.exit = Some(None);
+        }
+        let end = out.end;
+        drop(out);
+        term.changed.send_replace(end + 1);
+        Ok(term.view())
+    }
+
+    /// Stop all live processes for `run_id` that requested `stop_on_settle`.
+    pub(crate) fn stop_run_settle_actions(&self, run_id: &str) -> usize {
+        let targets: Vec<Arc<Term>> = self
+            .open
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|t| t.run_id.as_deref() == Some(run_id) && t.stop_on_settle)
+            .cloned()
+            .collect();
+        let mut stopped = 0usize;
+        for term in targets {
+            let had_guard = term.guard.lock().unwrap().take().is_some();
+            if had_guard {
+                stopped += 1;
+                let mut out = term.output.lock().unwrap();
+                if out.exit.is_none() {
+                    out.exit = Some(None);
+                }
+                let end = out.end;
+                drop(out);
+                term.changed.send_replace(end + 1);
+            }
+        }
+        stopped
     }
 }
 
@@ -135,6 +240,172 @@ pub async fn list(State(app): State<Arc<App>>) -> Reply {
 pub struct OpenBody {
     cols: Option<u16>,
     rows: Option<u16>,
+    run_id: Option<String>,
+    worker_id: Option<String>,
+    fallback_project_root: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedCwd {
+    pub cwd: PathBuf,
+    pub run_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub source: &'static str,
+    pub fallback_used: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WorktreeMissing {
+    pub run_id: String,
+    pub worker_id: Option<String>,
+    pub expected_cwd: PathBuf,
+    pub project_root: PathBuf,
+    pub reason: String,
+}
+
+fn resolve_cwd_for_run(
+    project: &Path,
+    run_id: &str,
+    has_branch: bool,
+    recorded_unit_worktree: Option<&str>,
+    worker_id: Option<&str>,
+    fallback_project_root: bool,
+) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
+    let worker_id = worker_id.map(str::trim).filter(|s| !s.is_empty());
+    let (expected, source, label_desc) = match worker_id {
+        None => {
+            if has_branch {
+                (crate::git::worktree_dir(project, run_id, "tree"), "run_worktree", format!("run `{run_id}`"))
+            } else {
+                (project.to_path_buf(), "project", format!("run `{run_id}`"))
+            }
+        }
+        Some("master" | "agent" | "direct" | "run") => {
+            if has_branch {
+                (crate::git::worktree_dir(project, run_id, "tree"), "run_worktree", format!("run `{run_id}`"))
+            } else {
+                (project.to_path_buf(), "project", format!("run `{run_id}`"))
+            }
+        }
+        Some(wid) if wid.starts_with("delegate/") => {
+            let child_id = wid.strip_prefix("delegate/").unwrap_or("");
+            if !valid_key(child_id) {
+                return Err(fail(StatusCode::BAD_REQUEST, "invalid worker_id"));
+            }
+            let base = if has_branch {
+                crate::git::worktree_dir(project, run_id, "tree")
+            } else {
+                project.to_path_buf()
+            };
+            (
+                base.join(".taskmaster").join("delegates").join(child_id),
+                "worker_worktree",
+                format!("worker `{wid}` in run `{run_id}`"),
+            )
+        }
+        Some(wid) => {
+            let key = wid
+                .strip_prefix("page:")
+                .or_else(|| wid.strip_prefix("unit:"))
+                .unwrap_or(wid);
+            if !valid_key(key) {
+                return Err(fail(StatusCode::BAD_REQUEST, "invalid worker_id"));
+            }
+            let wt_root = crate::git::worktree_dir(project, "", "");
+            let recorded = recorded_unit_worktree
+                .map(PathBuf::from)
+                .filter(|p| p.starts_with(&wt_root));
+            let expected = recorded.unwrap_or_else(|| {
+                let label = if matches!(key, "plan" | "review" | "verify" | "notes" | "shared" | "unowned" | "arbitrate") {
+                    key.to_string()
+                } else {
+                    format!("page-{key}")
+                };
+                crate::git::worktree_dir(project, run_id, &label)
+            });
+            (expected, "worker_worktree", format!("worker `{wid}` in run `{run_id}`"))
+        }
+    };
+
+    if expected.is_dir() {
+        return Ok(Ok(ResolvedCwd {
+            cwd: expected,
+            run_id: Some(run_id.to_string()),
+            worker_id: worker_id.map(str::to_string),
+            source,
+            fallback_used: false,
+        }));
+    }
+
+    if fallback_project_root {
+        return Ok(Ok(ResolvedCwd {
+            cwd: project.to_path_buf(),
+            run_id: Some(run_id.to_string()),
+            worker_id: worker_id.map(str::to_string),
+            source: "project_fallback",
+            fallback_used: true,
+        }));
+    }
+
+    Ok(Err(WorktreeMissing {
+        run_id: run_id.to_string(),
+        worker_id: worker_id.map(str::to_string),
+        expected_cwd: expected,
+        project_root: project.to_path_buf(),
+        reason: format!(
+            "The worktree for {label_desc} is not on disk (it may have been merged or cleaned up). Confirm if you want to open in the project root instead."
+        ),
+    }))
+}
+
+pub(crate) fn resolve_terminal_cwd(
+    app: &App,
+    run_id: Option<&str>,
+    worker_id: Option<&str>,
+    fallback_project_root: bool,
+) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
+    let project = app.project();
+    let run_id = run_id.map(str::trim).filter(|s| !s.is_empty());
+    let worker_id = worker_id.map(str::trim).filter(|s| !s.is_empty());
+    let Some(rid) = run_id else {
+        if worker_id.is_some() {
+            return Err(fail(StatusCode::BAD_REQUEST, "worker_id requires run_id"));
+        }
+        return Ok(Ok(ResolvedCwd {
+            cwd: project,
+            run_id: None,
+            worker_id: None,
+            source: "project",
+            fallback_used: false,
+        }));
+    };
+    let _run = app.known(rid)?;
+    let has_branch = app
+        .records()
+        .meta(rid)
+        .ok()
+        .flatten()
+        .and_then(|m| m.branch)
+        .is_some();
+    let recorded_unit_worktree = worker_id.and_then(|wid| {
+        let key = wid
+            .strip_prefix("page:")
+            .or_else(|| wid.strip_prefix("unit:"))
+            .unwrap_or(wid);
+        app.records()
+            .run_state(rid)
+            .ok()
+            .flatten()
+            .and_then(|st| st.units.get(key).and_then(|u| u.worktree.clone()))
+    });
+    resolve_cwd_for_run(
+        &project,
+        rid,
+        has_branch,
+        recorded_unit_worktree.as_deref(),
+        worker_id,
+        fallback_project_root,
+    )
 }
 
 pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> Reply {
@@ -145,7 +416,29 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
     if app.terms.open.lock().unwrap().len() >= MAX_OPEN {
         return Err(fail(StatusCode::CONFLICT, format!("{MAX_OPEN} terminals are open; close one first")));
     }
-    let cwd = app.project();
+    let resolved = match resolve_terminal_cwd(
+        &app,
+        body.run_id.as_deref(),
+        body.worker_id.as_deref(),
+        body.fallback_project_root,
+    )? {
+        Ok(resolved) => resolved,
+        Err(missing) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": missing.reason,
+                    "code": "worktree_missing",
+                    "run_id": missing.run_id,
+                    "worker_id": missing.worker_id,
+                    "expected_cwd": missing.expected_cwd.display().to_string(),
+                    "project_root": missing.project_root.display().to_string(),
+                })),
+            )
+                .into_response());
+        }
+    };
+    let cwd = resolved.cwd;
     let shell = shell();
     let rows = body.rows.unwrap_or(24).clamp(2, 500);
     let cols = body.cols.unwrap_or(80).clamp(10, 1000);
@@ -165,6 +458,18 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
         cwd,
         shell,
         started: crate::time::rfc3339_now(),
+        run_id: resolved.run_id,
+        worker_id: resolved.worker_id,
+        source: resolved.source,
+        fallback_used: resolved.fallback_used,
+        kind: "shell",
+        action_id: None,
+        action_name: None,
+        command: None,
+        stop_on_settle: false,
+        configured_preview_url: None,
+        detected_url: Mutex::new(None),
+        auto_open_preview: false,
         writer,
         output: Mutex::new(Output { bytes: VecDeque::new(), end: 0, exit: None }),
         changed,
@@ -183,6 +488,112 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
         reading.changed.send_replace(end + 1);
     });
     ok(term.view())
+}
+
+pub(crate) struct SpawnActionSpec {
+    pub resolved: ResolvedCwd,
+    pub action_id: String,
+    pub action_name: String,
+    pub command: String,
+    pub kind: &'static str,
+    pub stop_on_settle: bool,
+    pub preview_url: Option<String>,
+    pub auto_open_preview: bool,
+}
+
+impl Terminals {
+    /// Spawn a cancellable PTY process for a worktree-scoped Test, Preview, or Project Action.
+    /// Streams output over `/api/terminals/{id}/stream` and tracks actual exit status + ready URL.
+    pub(crate) fn spawn_action_pty(&self, spec: SpawnActionSpec) -> Result<Value, ApiError> {
+        if !pty::AVAILABLE {
+            return Err(fail(StatusCode::NOT_IMPLEMENTED, pty::UNAVAILABLE));
+        }
+        // Evict finished action processes if we hit MAX_OPEN so new runs aren't blocked by old logs.
+        {
+            let mut open = self.open.lock().unwrap();
+            if open.len() >= MAX_OPEN {
+                let finished_ids: Vec<String> = open
+                    .iter()
+                    .filter(|(_, t)| t.action_id.is_some() && t.output.lock().unwrap().exit.is_some())
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in finished_ids {
+                    open.remove(&k);
+                    if open.len() < MAX_OPEN {
+                        break;
+                    }
+                }
+            }
+            if open.len() >= MAX_OPEN {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!("{MAX_OPEN} terminals/actions are active; stop one first"),
+                ));
+            }
+        }
+        let cwd = spec.resolved.cwd;
+        let shell_bin = if cfg!(windows) { shell() } else { "/bin/sh".to_string() };
+        let args_owned: Vec<String> = if cfg!(windows) {
+            vec!["/C".into(), spec.command.clone()]
+        } else {
+            vec!["-c".into(), spec.command.clone()]
+        };
+        let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        let env = [
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("TASKMASTER_ACTION", "1"),
+        ];
+        let child = pty::spawn(std::path::Path::new(&shell_bin), &args, &cwd, env, 24, 100)
+            .map_err(|err| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{err:#}")))?;
+        let id = {
+            let mut next = self.next.lock().unwrap();
+            *next += 1;
+            format!("act-{}", *next)
+        };
+        let (changed, _) = watch::channel(0);
+        let pty::PtyChild { mut child, guard, writer, mut output } = child;
+        let term = Arc::new(Term {
+            id: id.clone(),
+            cwd,
+            shell: shell_bin,
+            started: crate::time::rfc3339_now(),
+            run_id: spec.resolved.run_id,
+            worker_id: spec.resolved.worker_id,
+            source: spec.resolved.source,
+            fallback_used: spec.resolved.fallback_used,
+            kind: spec.kind,
+            action_id: Some(spec.action_id),
+            action_name: Some(spec.action_name),
+            command: Some(spec.command),
+            stop_on_settle: spec.stop_on_settle,
+            configured_preview_url: spec.preview_url,
+            detected_url: Mutex::new(None),
+            auto_open_preview: spec.auto_open_preview,
+            writer,
+            output: Mutex::new(Output { bytes: VecDeque::new(), end: 0, exit: None }),
+            changed,
+            guard: Mutex::new(Some(guard)),
+        });
+        self.open.lock().unwrap().insert(id, term.clone());
+        let reading = term.clone();
+        tokio::spawn(async move {
+            while let Some(chunk) = output.recv().await {
+                reading.push(&chunk);
+            }
+            let code = child.wait().await.ok().and_then(|status| status.code());
+            {
+                let mut out = reading.output.lock().unwrap();
+                if out.exit.is_none() {
+                    out.exit = Some(code);
+                }
+            }
+            reading.guard.lock().unwrap().take();
+            let end = reading.output.lock().unwrap().end;
+            reading.changed.send_replace(end + 1);
+        });
+        Ok(term.view())
+    }
 }
 
 #[derive(Deserialize)]
@@ -255,4 +666,74 @@ pub async fn stream(
         }
     });
     Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_run_and_worker_worktrees_without_silent_fallback() {
+        let base = std::env::temp_dir().join(format!("tm-terms-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let project = base.canonicalize().unwrap();
+
+        let run_tree = crate::git::worktree_dir(&project, "run-1", "tree");
+        let page_tree = crate::git::worktree_dir(&project, "run-1", "page-home");
+
+        // Missing run worktree must NOT silently fall back to project root.
+        let missing = resolve_cwd_for_run(&project, "run-1", true, None, None, false)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(missing.expected_cwd, run_tree);
+        assert_eq!(missing.project_root, project);
+        assert_eq!(missing.run_id, "run-1");
+
+        // Explicit project-root fallback succeeds and records fallback_used=true.
+        let fallback = resolve_cwd_for_run(&project, "run-1", true, None, None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.cwd, project);
+        assert_eq!(fallback.source, "project_fallback");
+        assert!(fallback.fallback_used);
+
+        // Existing run worktree resolves directly.
+        std::fs::create_dir_all(&run_tree).unwrap();
+        let ok_run = resolve_cwd_for_run(&project, "run-1", true, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_run.cwd, run_tree);
+        assert_eq!(ok_run.source, "run_worktree");
+        assert!(!ok_run.fallback_used);
+
+        // Missing worker worktree does not silently drop to run tree or project root.
+        let missing_worker = resolve_cwd_for_run(&project, "run-1", true, None, Some("page:home"), false)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(missing_worker.expected_cwd, page_tree);
+        assert_eq!(missing_worker.worker_id.as_deref(), Some("page:home"));
+
+        // Existing worker worktree resolves to that worker's worktree.
+        std::fs::create_dir_all(&page_tree).unwrap();
+        let ok_worker = resolve_cwd_for_run(&project, "run-1", true, None, Some("page:home"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_worker.cwd, page_tree);
+        assert_eq!(ok_worker.source, "worker_worktree");
+
+        // Invalid worker_id (path traversal attempt) is rejected.
+        assert!(resolve_cwd_for_run(&project, "run-1", true, None, Some("../etc"), false).is_err());
+
+        // Local-checkout run (no branch) resolves directly to project root.
+        let local_run = resolve_cwd_for_run(&project, "run-2", false, None, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(local_run.cwd, project);
+        assert_eq!(local_run.source, "project");
+        assert!(!local_run.fallback_used);
+
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(crate::git::worktree_dir(&project, "run-1", ""));
+    }
 }

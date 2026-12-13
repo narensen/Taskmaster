@@ -2,10 +2,9 @@
 // walls), click-to-inspect activity & accessed files for Master and every Worker, and a clean
 // Overall Plan card under Master showing worker delegation and phases.
 
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Bot,
   Brain,
   ChevronRight,
   Circle,
@@ -20,16 +19,15 @@ import {
   ListChecks,
   RotateCcw,
   Search,
-  ShieldCheck,
   Square,
   SquareTerminal,
 } from "lucide-react";
 import { api, followCommandOutput, type DiffStat, type DiffStats, type PendingInteraction, type Phase, type Plan, type RunDetail, type ToolApproval } from "../api";
 import { tokens, usd } from "../format";
-import { Link } from "../router";
 import { KnownPath, Rich, looksLikePath } from "../paths";
 import { GlobFiles } from "./GlobFiles";
 import { ReadAloudButton } from "../components/ReadAloudButton";
+import { SemanticLink } from "../components/SemanticLink";
 import { InteractionCard } from "./InteractionCard";
 import { isAgentUnit, unitPrefix, type Call, type Item, type SubagentRef, type Surface, type ToolItem } from "./model";
 
@@ -41,37 +39,45 @@ export function botSubagentRoute(sessionId: string, agentId: string): string {
   return `/bots/subagents/${encodeURIComponent(sessionId)}/${encodeURIComponent(agentId)}`;
 }
 
-function SubagentKindGlyph({ kind }: { kind?: string }) {
-  const k = (kind ?? "").toLowerCase();
-  const Icon =
-    k === "research"
-      ? Search
-      : k === "review"
-        ? ShieldCheck
-        : k === "test" || k === "implementation"
-          ? SquareTerminal
-          : Bot;
-  return <Icon size={13} strokeWidth={1.85} className="subagent-link-ico" aria-hidden />;
-}
+/** Optional handler provided by RunView/Bots so inline subagent links open in the right inspector without leaving the parent chat. */
+export const SubagentInspectContext = createContext<((agentId: string) => void) | null>(null);
 
 export const SubagentInlineLink = memo(function SubagentInlineLink({
   runId,
   subagent,
+  onInspect,
 }: {
   runId: string;
   subagent: SubagentRef;
+  onInspect?: (agentId: string) => void;
 }) {
+  const ctxInspect = useContext(SubagentInspectContext);
+  const handler = onInspect ?? ctxInspect;
+  const k = (subagent.kind ?? "").toLowerCase();
+  const variant =
+    k === "research"
+      ? "research"
+      : k === "review"
+        ? "review"
+        : k === "test" || k === "implementation"
+          ? "test"
+          : "agent";
+  const failed = subagent.state === "failed";
+  const meta = subagent.state === "working" ? "running" : failed ? "failed" : undefined;
+
   return (
-    <Link
+    <SemanticLink
+      kind="agent"
+      variant={variant}
+      label={subagent.title}
+      meta={meta}
+      failed={failed}
       to={subagentRoute(runId, subagent.id)}
+      onClick={handler ? () => handler(subagent.id) : undefined}
       className={`subagent-inline-link state-${subagent.state ?? "done"}`}
-      data-testid="subagent-inline-link"
-      title={`Open subagent ${subagent.title} in its own page`}
-    >
-      <SubagentKindGlyph kind={subagent.kind} />
-      <span className="subagent-inline-title">{subagent.title}</span>
-      {subagent.state === "working" && <span className="subagent-live-dot" aria-label="running" />}
-    </Link>
+      testId="subagent-inline-link"
+      title={handler ? `Inspect ${subagent.title} in side panel` : `Open subagent ${subagent.title} in its own page`}
+    />
   );
 });
 
@@ -1008,6 +1014,7 @@ export const AgentActivity = memo(function AgentActivity({
   force: boolean;
 }) {
   const [rawOpen, setRawOpen] = useState(false);
+  const [hidePassedTools, setHidePassedTools] = useState(false);
   const { editedFiles, readFiles } = surface.summary;
 
   const { timeline, rawOutputs } = useMemo(() => {
@@ -1128,28 +1135,92 @@ export const AgentActivity = memo(function AgentActivity({
       />
     ) : null;
 
+  const isPassedTool = (r: ActivityStepRow): boolean => {
+    if (r.item.t !== "tool") return false;
+    if (r.item.allowed === false) return false;
+    const finished =
+      !!r.call.end ||
+      r.index < r.call.items.length - 1 ||
+      r.item.output !== undefined ||
+      r.item.diff !== undefined;
+    if (!finished) return false;
+    if (r.item.output && /\b(error:|failed|exit code [1-9]|command failed|permission denied)\b/i.test(r.item.output)) {
+      return false;
+    }
+    return true;
+  };
+
+  const passedToolCount = useMemo(() => {
+    let n = 0;
+    for (const block of timeline) {
+      if (block.type === "burst") {
+        for (const r of block.entries) {
+          if (isPassedTool(r)) n++;
+        }
+      }
+    }
+    return n;
+  }, [timeline]);
+
   return (
     <div className="agent-activity" data-testid="agent-activity">
+      {passedToolCount > 0 && (
+        <div className="agent-activity-filter">
+          <button
+            type="button"
+            className="link small muted"
+            data-testid="toggle-passed-tools"
+            aria-pressed={hidePassedTools}
+            onClick={() => setHidePassedTools((v) => !v)}
+          >
+            {hidePassedTools
+              ? `Show ${passedToolCount} passed tool call${passedToolCount === 1 ? "" : "s"}`
+              : `Hide passed tools (${passedToolCount})`}
+          </button>
+        </div>
+      )}
       {timeline.length > 0 ? (
         <div className="agent-timeline">
-          {timeline.map((block) =>
-            block.type === "thought" ? (
-              renderRow(block.row)
-            ) : block.type === "html" ? (
-              renderRow(block.row)
-            ) : block.type === "burst" ? (
-              <WorkBurstRow
-                key={block.key}
-                burst={block}
-                force={force}
-                renderRow={renderRow}
-              />
-            ) : (
+          {timeline.map((block) => {
+            if (block.type === "thought") return renderRow(block.row);
+            if (block.type === "html") return renderRow(block.row);
+            if (block.type === "burst") {
+              if (!hidePassedTools) {
+                return (
+                  <WorkBurstRow
+                    key={block.key}
+                    burst={block}
+                    force={force}
+                    renderRow={renderRow}
+                  />
+                );
+              }
+              // Keep failed tools, denied tools, active tools, and lifecycle errors visible; collapse only passed tool calls.
+              const keptEntries = block.entries.filter((r) => !isPassedTool(r));
+              const collapsed = block.entries.length - keptEntries.length;
+              return (
+                <div key={block.key} className="work-burst-filtered">
+                  {collapsed > 0 && (
+                    <p className="flow-life muted small" data-testid="collapsed-passed-tools">
+                      {collapsed} passed tool call{collapsed === 1 ? "" : "s"} collapsed
+                    </p>
+                  )}
+                  {keptEntries.length > 0 && (
+                    <WorkBurstRow
+                      burst={{ ...block, entries: keptEntries }}
+                      force={true}
+                      renderRow={renderRow}
+                    />
+                  )}
+                </div>
+              );
+            }
+            return (
               <div key={block.key} className="stream-prose" data-agent-text={surface.id}>
                 <Rich text={block.text} />
               </div>
-            ),
-          )}
+            );
+          })}
         </div>
       ) : (
         <p className="flow-life">No steps recorded yet.</p>

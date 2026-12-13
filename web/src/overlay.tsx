@@ -219,15 +219,29 @@ export function useOn<T>(name: string, handler: Handler<T>) {
   }, [name]);
 }
 
-export function Sheet({ open, onClose, children }: { open: boolean; onClose: () => void; children: ReactNode }) {
-  const previous = useRef(document.activeElement);
+export function Sheet({
+  open,
+  onClose,
+  onReturnFocus,
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onReturnFocus?: () => void;
+  children: ReactNode;
+}) {
+  const previous = useRef<Element | null>(null);
+  useEffect(() => {
+    if (open) previous.current = document.activeElement;
+  }, [open]);
   return (
     <Dialog.Root open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
       <Dialog.Portal container={document.querySelector(".shell")}>
         <Dialog.Overlay className="sheet-back">
           <Dialog.Content className="sheet" aria-describedby={undefined} onCloseAutoFocus={(event) => {
             event.preventDefault();
-            if (previous.current instanceof HTMLElement) previous.current.focus();
+            if (onReturnFocus) onReturnFocus();
+            else if (previous.current instanceof HTMLElement) previous.current.focus();
           }}>
             <Dialog.Title className="sr-only">Run tools</Dialog.Title>
             <Dialog.Close className="sheet-grip" aria-label="Close panel" />

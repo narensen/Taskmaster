@@ -19,14 +19,37 @@ use crate::git;
 pub struct CheckpointInfo {
     pub turn: usize,
     pub commit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    pub has_turn_diff: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnDiffRange {
+    Available {
+        before: String,
+        after: String,
+        source: &'static str,
+    },
+    Unavailable {
+        reason: String,
+    },
 }
 
 pub fn turn_ref(run: &str, turn: usize) -> String {
     format!("refs/taskmaster/checkpoints/{run}/turn/{turn}")
 }
 
+pub fn after_ref(run: &str, turn: usize) -> String {
+    format!("refs/taskmaster/checkpoints/{run}/after/{turn}")
+}
+
 pub fn branch_ref(run: &str, turn: usize) -> String {
     format!("refs/taskmaster/checkpoints/{run}/branch/{turn}")
+}
+
+pub fn branch_after_ref(run: &str, turn: usize) -> String {
+    format!("refs/taskmaster/checkpoints/{run}/branch-after/{turn}")
 }
 
 fn ref_prefix(run: &str) -> String {
@@ -75,16 +98,40 @@ pub fn exists(repo: &Path, run: &str, turn: usize) -> bool {
     git::git(repo, &["rev-parse", "--verify", "--quiet", &turn_ref(run, turn)]).is_ok()
 }
 
+/// True when a branch checkpoint ref already exists for `(run, turn)`.
+pub fn branch_exists(repo: &Path, run: &str, turn: usize) -> bool {
+    if !git::is_repo(repo) {
+        return false;
+    }
+    git::git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref(run, turn)]).is_ok()
+}
+
 /// Capture the checkout (tracked + untracked non-ignored files) into a hidden checkpoint ref
 /// using a temporary `GIT_INDEX_FILE`. Never writes a commit onto the user's branch.
 pub fn capture(repo: &Path, run: &str, turn: usize) -> anyhow::Result<Option<String>> {
+    capture_into_ref(repo, run, turn, &turn_ref(run, turn), "before")
+}
+
+/// Capture the checkout state right after `turn` completes so turn-scoped diffs can isolate
+/// only edits attributable to `turn`.
+pub fn capture_after(repo: &Path, run: &str, turn: usize) -> anyhow::Result<Option<String>> {
+    capture_into_ref(repo, run, turn, &after_ref(run, turn), "after")
+}
+
+fn capture_into_ref(
+    repo: &Path,
+    run: &str,
+    turn: usize,
+    ref_name: &str,
+    stage: &str,
+) -> anyhow::Result<Option<String>> {
     if !git::is_repo(repo) {
         return Ok(None);
     }
     let _ = git::ensure_exclude(repo);
     let rand = crate::secret::random_hex(4).unwrap_or_else(|_| "0".into());
     let tmp_idx = std::env::temp_dir().join(format!(
-        "tm-ckpt-{}-{}-{}-{rand}.idx",
+        "tm-ckpt-{}-{}-{}-{stage}-{rand}.idx",
         std::process::id(),
         run.replace('/', "_"),
         turn
@@ -101,7 +148,7 @@ pub fn capture(repo: &Path, run: &str, turn: usize) -> anyhow::Result<Option<Str
     let _ = std::fs::remove_file(&tmp_idx);
     let tree = tree_res?;
 
-    let msg = format!("taskmaster checkpoint {run} turn {turn}");
+    let msg = format!("taskmaster checkpoint {run} turn {turn} ({stage})");
     let mut args = vec!["commit-tree", &tree];
     let head_sha = git::head(repo).ok();
     if let Some(ref parent) = head_sha {
@@ -126,13 +173,21 @@ pub fn capture(repo: &Path, run: &str, turn: usize) -> anyhow::Result<Option<Str
     .trim()
     .to_string();
 
-    let r = turn_ref(run, turn);
-    git::git(repo, &["update-ref", &r, &commit])?;
+    git::git(repo, &["update-ref", ref_name, &commit])?;
     Ok(Some(commit))
 }
 
 /// Also record a run branch's commit SHA before `turn` so branched runs restore cleanly.
 pub fn capture_branch(repo: &Path, run: &str, turn: usize, branch: &str) -> anyhow::Result<Option<String>> {
+    capture_branch_into_ref(repo, &branch_ref(run, turn), branch)
+}
+
+/// Record a run branch's commit SHA right after `turn` completes, before delivery/merge.
+pub fn capture_branch_after(repo: &Path, run: &str, turn: usize, branch: &str) -> anyhow::Result<Option<String>> {
+    capture_branch_into_ref(repo, &branch_after_ref(run, turn), branch)
+}
+
+fn capture_branch_into_ref(repo: &Path, ref_name: &str, branch: &str) -> anyhow::Result<Option<String>> {
     if !git::is_repo(repo) {
         return Ok(None);
     }
@@ -144,9 +199,96 @@ pub fn capture_branch(repo: &Path, run: &str, turn: usize, branch: &str) -> anyh
     if sha.is_empty() {
         return Ok(None);
     }
-    let r = branch_ref(run, turn);
-    git::git(repo, &["update-ref", &r, &sha])?;
+    git::git(repo, &["update-ref", ref_name, &sha])?;
     Ok(Some(sha))
+}
+
+fn rev_verify(repo: &Path, r: &str) -> Option<String> {
+    git::git(repo, &["rev-parse", "--verify", "--quiet", r])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    if ancestor == descendant {
+        return true;
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Resolve the exact before/after commit pair for a turn-scoped diff.
+/// Never falls back to the whole-run diff when checkpoints are missing or history diverged.
+pub fn turn_range(repo: &Path, run: &str, turn: usize) -> TurnDiffRange {
+    if !git::is_repo(repo) {
+        return TurnDiffRange::Unavailable {
+            reason: "This project is not a git repository, so turn-scoped diffs are unavailable.".into(),
+        };
+    }
+
+    // Prefer branch before/after commits when both were recorded for this turn (isolated from
+    // unrelated files in the user's working tree).
+    let b_before = rev_verify(repo, &branch_ref(run, turn));
+    let b_after = rev_verify(repo, &branch_after_ref(run, turn));
+    if let (Some(before), Some(after)) = (b_before, b_after) {
+        if !is_ancestor(repo, &before, &after) {
+            return TurnDiffRange::Unavailable {
+                reason: format!(
+                    "Turn {turn} branch history diverged between checkpoints, so edits cannot be reliably attributed to this turn alone."
+                ),
+            };
+        }
+        return TurnDiffRange::Available {
+            before,
+            after,
+            source: "branch",
+        };
+    }
+
+    // Otherwise use working-tree checkpoints captured immediately before and after the turn.
+    let t_before = rev_verify(repo, &turn_ref(run, turn));
+    let t_after = rev_verify(repo, &after_ref(run, turn));
+    match (t_before, t_after) {
+        (Some(before), Some(after)) => {
+            // Verify the underlying HEAD did not diverge/rebase out from under this turn.
+            let before_head = rev_verify(repo, &format!("{before}^1"));
+            let after_head = rev_verify(repo, &format!("{after}^1"));
+            if let (Some(bh), Some(ah)) = (before_head, after_head)
+                && !is_ancestor(repo, &bh, &ah)
+            {
+                return TurnDiffRange::Unavailable {
+                    reason: format!(
+                        "Branch history changed or was rewritten during turn {turn}, so edits cannot be safely attributed to this turn alone."
+                    ),
+                };
+            }
+            TurnDiffRange::Available {
+                before,
+                after,
+                source: "checkpoint",
+            }
+        }
+        (Some(_), None) => TurnDiffRange::Unavailable {
+            reason: format!(
+                "Turn {turn} has a start checkpoint but no completion checkpoint yet (the turn may still be running or finished before turn diffs were recorded)."
+            ),
+        },
+        (None, Some(_)) => TurnDiffRange::Unavailable {
+            reason: format!(
+                "Turn {turn} is missing its starting checkpoint, so its edits cannot be isolated from earlier changes."
+            ),
+        },
+        (None, None) => TurnDiffRange::Unavailable {
+            reason: format!(
+                "No before/after checkpoints were recorded for turn {turn}. Whole-run diff is available separately."
+            ),
+        },
+    }
 }
 
 /// Restore the working tree of `repo` to match `refs/taskmaster/checkpoints/<run>/turn/<turn>`.
@@ -262,7 +404,15 @@ pub fn list(repo: &Path, run: &str) -> Vec<CheckpointInfo> {
         .filter_map(|line| {
             let (r, sha) = line.split_once(' ')?;
             let turn: usize = r.strip_prefix(&prefix)?.parse().ok()?;
-            Some(CheckpointInfo { turn, commit: sha.trim().to_string() })
+            let after = rev_verify(repo, &after_ref(run, turn))
+                .or_else(|| rev_verify(repo, &branch_after_ref(run, turn)));
+            let has_turn_diff = matches!(turn_range(repo, run, turn), TurnDiffRange::Available { .. });
+            Some(CheckpointInfo {
+                turn,
+                commit: sha.trim().to_string(),
+                after,
+                has_turn_diff,
+            })
         })
         .collect();
     items.sort_by_key(|c| c.turn);
@@ -351,6 +501,54 @@ mod tests {
         assert_eq!(list(&repo, "r1").len(), 1);
         prune_run(&repo, "r1");
         assert!(list(&repo, "r1").is_empty());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn turn_range_isolates_turn_edits_and_rejects_missing_or_diverged_checkpoints() {
+        let repo = temp_repo("turn-range");
+
+        // Turn 1 writes turn1.txt and commits.
+        capture(&repo, "r2", 1).unwrap();
+        std::fs::write(repo.join("turn1.txt"), "from turn 1\n").unwrap();
+        git::git(&repo, &["add", "turn1.txt"]).unwrap();
+        git::git(&repo, &["commit", "-q", "-m", "turn 1"]).unwrap();
+        capture_after(&repo, "r2", 1).unwrap();
+
+        // Unrelated commit happens on branch between turn 1 and turn 2.
+        std::fs::write(repo.join("unrelated.txt"), "outside update\n").unwrap();
+        git::git(&repo, &["add", "unrelated.txt"]).unwrap();
+        git::git(&repo, &["commit", "-q", "-m", "unrelated"]).unwrap();
+
+        // Turn 2 writes turn2.txt only.
+        capture(&repo, "r2", 2).unwrap();
+        std::fs::write(repo.join("turn2.txt"), "from turn 2\n").unwrap();
+        git::git(&repo, &["add", "turn2.txt"]).unwrap();
+        git::git(&repo, &["commit", "-q", "-m", "turn 2"]).unwrap();
+        capture_after(&repo, "r2", 2).unwrap();
+
+        let range2 = turn_range(&repo, "r2", 2);
+        let TurnDiffRange::Available { before, after, .. } = range2 else {
+            panic!("expected available turn 2 range, got {range2:?}");
+        };
+        let diff2 = git::project_diff(&repo, &["--no-color", &before, &after], &[]).unwrap();
+        assert!(diff2.contains("turn2.txt"), "turn 2 diff should contain turn2.txt: {diff2}");
+        assert!(!diff2.contains("turn1.txt"), "turn 2 diff must NOT contain turn 1 edits: {diff2}");
+        assert!(!diff2.contains("unrelated.txt"), "turn 2 diff must NOT contain unrelated branch updates: {diff2}");
+
+        // Missing turn 3 checkpoint returns Unavailable instead of falling back.
+        assert!(matches!(turn_range(&repo, "r2", 3), TurnDiffRange::Unavailable { .. }));
+
+        // Diverged branch history during turn 4 returns Unavailable instead of guessing.
+        capture(&repo, "r2", 4).unwrap();
+        git::git(&repo, &["reset", "--hard", "HEAD~2"]).unwrap();
+        std::fs::write(repo.join("diverged.txt"), "rewritten\n").unwrap();
+        git::git(&repo, &["add", "diverged.txt"]).unwrap();
+        git::git(&repo, &["commit", "-q", "-m", "diverged"]).unwrap();
+        capture_after(&repo, "r2", 4).unwrap();
+        assert!(matches!(turn_range(&repo, "r2", 4), TurnDiffRange::Unavailable { .. }));
+
+        prune_run(&repo, "r2");
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

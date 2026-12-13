@@ -5,6 +5,7 @@ export async function expectNeutral(page: Page, surfaces: string) {
     const problems = new Set<string>();
     for (const el of document.querySelectorAll(surfaces)) {
       if (!el.getClientRects().length) continue;
+      if (el.closest(".tm-sem-link")) continue;
       const style = getComputedStyle(el);
       for (const prop of ["color", "backgroundColor", "borderTopColor"] as const) {
         if (prop === "borderTopColor" && parseFloat(style.borderTopWidth) === 0) continue;

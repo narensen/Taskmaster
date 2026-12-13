@@ -203,7 +203,12 @@ pub fn agent_plan(prompt: &str, notes: &[String], existing_files: usize) -> Plan
 /// The plan of follow-up turn `turn` in Agent mode. `previous` is the plan the run had, so
 /// a project shown in a browser stays one, with its design.
 pub fn turn_plan(turn: usize, notes: &[Note], prompt: Option<&str>, previous: Option<&Plan>, failed: Option<&str>, handoff: Option<&str>) -> Plan {
-    let asked = notes.iter().map(|note| note.text.trim()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let asked = notes
+        .iter()
+        .map(Note::format_with_context)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     let mut brief = asked.clone();
     brief.push_str("\n\nThis is a follow-up on an earlier run of this project.");
     if let Some(error) = failed.map(str::trim).filter(|e| !e.is_empty()) {
@@ -246,7 +251,12 @@ pub fn turn_plan(turn: usize, notes: &[Note], prompt: Option<&str>, previous: Op
 pub fn turn_entry(turn: usize, mode: RunMode, notes: &[Note]) -> (Value, Value) {
     let text = notes.iter().map(|note| note.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
     let ids: Vec<&str> = notes.iter().map(|note| note.id.as_str()).collect();
-    (json!({ "id": "person", "role": "person" }), json!({ "turn": turn, "mode": mode.id(), "text": text, "notes": ids }))
+    let context: Vec<&tm_core::FeedbackContext> = notes.iter().flat_map(|note| note.context.iter()).collect();
+    let mut payload = json!({ "turn": turn, "mode": mode.id(), "text": text, "notes": ids });
+    if !context.is_empty() {
+        payload["context"] = json!(context);
+    }
+    (json!({ "id": "person", "role": "person" }), payload)
 }
 
 #[cfg(test)]
@@ -254,7 +264,7 @@ mod tests {
     use super::*;
 
     fn note(text: &str, mode: Option<&str>) -> Note {
-        Note { id: "n".into(), to: "master".into(), text: text.into(), at: String::new(), delivered: false, mode: mode.map(str::to_string), queued: false }
+        Note { id: "n".into(), to: "master".into(), text: text.into(), at: String::new(), delivered: false, mode: mode.map(str::to_string), queued: false, context: Vec::new(), client_id: None }
     }
 
     #[test]

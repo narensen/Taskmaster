@@ -17574,6 +17574,1475 @@ async fn t3_inspired_etag_thought_preview_pressure_and_mcp_gateway_round_trip() 
     drop(server);
 }
 
+#[tokio::test]
+async fn phase1_workflow_child_completion_approval_cancel_dedupe_recovery_and_events() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    struct ControlledWorkflowHarness {
+        gate_release: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Harness for ControlledWorkflowHarness {
+        fn id(&self) -> &'static str {
+            "claude"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let prompt = &task.brief;
+            if prompt.contains("HOLD_UNTIL_RELEASE") {
+                self.gate_release.notified().await;
+            }
+            if prompt.contains("FORCE_FAIL") {
+                let _ = events
+                    .send(HarnessEvent::Text {
+                        text: "simulated failure".into(),
+                    })
+                    .await;
+                return Ok(RunSummary {
+                    ok: false,
+                    usage: Usage::default(),
+                    cost_usd: Some(0.0),
+                    denied: 0,
+                    freed: None,
+                    requests: None,
+                });
+            }
+            if prompt.contains("owned_glob") || prompt.contains("JSON plan") || prompt.contains("Return ONLY a JSON object") {
+                let p = serde_json::to_string(&plan(&[("a", &[])])).unwrap();
+                let _ = events.send(HarnessEvent::Text { text: p }).await;
+                return Ok(RunSummary {
+                    ok: true,
+                    usage: Usage::default(),
+                    cost_usd: Some(0.0),
+                    denied: 0,
+                    freed: None,
+                    requests: None,
+                });
+            }
+            let file = task.cwd.join("app/a/page.ts");
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, "export const workflowOk = true;\n")?;
+            let _ = events
+                .send(HarnessEvent::Text {
+                    text: "Implemented page a.".into(),
+                })
+                .await;
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage::default(),
+                cost_usd: Some(0.0),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    let tmp = repo("phase1-workflows");
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let mut options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    {
+        let r = release.clone();
+        let c = calls.clone();
+        options.harness = Arc::new(move |_| {
+            Ok(Arc::new(ControlledWorkflowHarness {
+                gate_release: r.clone(),
+                calls: c.clone(),
+            }) as Arc<dyn Harness>)
+        });
+    }
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", &[], Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    // Configure default provider seats so workflow `run` steps can launch child runs.
+    let (st, set_res) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/settings",
+        &[],
+        Some(serde_json::json!({
+            "roles": {
+                "master": "claude",
+                "mid": "claude",
+                "worker": "claude",
+                "reviewer": "claude",
+                "verifier": "claude"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{set_res}");
+
+    // 1. Delayed child run -> on_success shell MUST NOT run until child finishes!
+    let marker_ok = tmp.0.join("wf_after_child.txt");
+    let (st, created) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        &[],
+        Some(serde_json::json!({
+            "name": "Build then marker",
+            "trigger": "manual",
+            "steps": [
+                { "kind": "run", "command_or_prompt": "HOLD_UNTIL_RELEASE build app/a/page.ts", "auto_approve": true },
+                { "kind": "shell", "command_or_prompt": format!("echo done >> {}", marker_ok.display()), "condition": "on_success" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{created}");
+    let wf_id = created["workflow"]["id"].as_str().unwrap().to_string();
+
+    let (st, run_res) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/workflows/{wf_id}/trigger"),
+        &[],
+        Some(serde_json::json!({ "dedupe_key": "manual-delay-1" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{run_res}");
+    let exec_id = run_res["execution"]["id"].as_str().unwrap().to_string();
+    assert_eq!(run_res["execution"]["status"], "waiting_child", "{run_res}");
+    assert!(run_res["execution"]["steps"][0]["child_run_id"].as_str().is_some());
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        !marker_ok.exists(),
+        "on_success shell step ran prematurely while child run was still active!"
+    );
+
+    // Duplicate trigger with the same dedupe_key MUST NOT start a second execution.
+    let (st, dup_res) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/workflows/{wf_id}/trigger"),
+        &[],
+        Some(serde_json::json!({ "dedupe_key": "manual-delay-1" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{dup_res}");
+    assert_eq!(dup_res["deduplicated"], true);
+    assert_eq!(dup_res["execution"]["id"], exec_id);
+
+    // Release the delayed child run and verify workflow settles to `ok` and creates marker ONCE.
+    release.notify_waiters();
+    let mut final_log = serde_json::Value::Null;
+    for _ in 0..80 {
+        let (_, wfs) = call_http(&addr, Some(&tok), "GET", "/api/workflows", &[], None).await;
+        if let Some(found) = wfs["logs"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|l| l["id"] == exec_id))
+            && found["status"] == "ok"
+        {
+            final_log = found.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(final_log["status"], "ok", "workflow did not finish after child completed: {final_log}");
+    assert_eq!(final_log["steps"][0]["child_outcome"], "done");
+    assert_eq!(final_log["steps"][1]["status"], "ok");
+    let marker_lines: Vec<String> = std::fs::read_to_string(&marker_ok)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(marker_lines, vec!["done"]);
+
+    // 2. Approval pause (`auto_approve: false`): waits in `waiting_approval` until approved.
+    let marker_approve = tmp.0.join("wf_after_approve.txt");
+    let (st, created_appr) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        &[],
+        Some(serde_json::json!({
+            "name": "Approve gate",
+            "trigger": "manual",
+            "steps": [
+                { "kind": "run", "command_or_prompt": "plan page a", "auto_approve": false },
+                { "kind": "shell", "command_or_prompt": format!("echo approved > {}", marker_approve.display()), "condition": "on_success" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{created_appr}");
+    let appr_wf_id = created_appr["workflow"]["id"].as_str().unwrap().to_string();
+    let (st, appr_run) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/workflows/{appr_wf_id}/trigger"),
+        &[],
+        Some(serde_json::json!({ "dedupe_key": "approval-1" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{appr_run}");
+    let appr_exec_id = appr_run["execution"]["id"].as_str().unwrap().to_string();
+    let appr_child_id = appr_run["execution"]["steps"][0]["child_run_id"].as_str().unwrap().to_string();
+    let mut saw_waiting_approval = false;
+    for _ in 0..80 {
+        let (_, wfs) = call_http(&addr, Some(&tok), "GET", "/api/workflows", &[], None).await;
+        if let Some(found) = wfs["logs"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|l| l["id"] == appr_exec_id))
+            && found["status"] == "waiting_approval"
+        {
+            saw_waiting_approval = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(saw_waiting_approval, "workflow did not pause in waiting_approval");
+    assert!(!marker_approve.exists(), "on_success shell ran before approval");
+
+    let (st, _) = call_http(&addr, Some(&tok), "POST", &format!("/api/runs/{appr_child_id}/approve"), &[], Some(serde_json::json!({}))).await;
+    assert_eq!(st, 202);
+    let mut appr_done = false;
+    for _ in 0..80 {
+        let (_, wfs) = call_http(&addr, Some(&tok), "GET", "/api/workflows", &[], None).await;
+        if let Some(found) = wfs["logs"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|l| l["id"] == appr_exec_id))
+            && found["status"] == "ok"
+        {
+            appr_done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(appr_done, "workflow did not complete after child approval");
+    assert!(marker_approve.exists());
+
+    // 3. Cancellation vs Failure: cancelled child skips on_success, runs on_failure, settles `cancelled`.
+    let marker_cancel_ok = tmp.0.join("wf_cancel_ok.txt");
+    let marker_cancel_fail = tmp.0.join("wf_cancel_fail.txt");
+    let (st, created_cancel) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        &[],
+        Some(serde_json::json!({
+            "name": "Cancel check",
+            "trigger": "manual",
+            "steps": [
+                { "kind": "run", "command_or_prompt": "HOLD_UNTIL_RELEASE cancel me", "auto_approve": true },
+                { "kind": "shell", "command_or_prompt": format!("echo bad > {}", marker_cancel_ok.display()), "condition": "on_success" },
+                { "kind": "shell", "command_or_prompt": format!("echo caught > {}", marker_cancel_fail.display()), "condition": "on_failure" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{created_cancel}");
+    let cancel_wf_id = created_cancel["workflow"]["id"].as_str().unwrap().to_string();
+    let (st, cancel_run) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/workflows/{cancel_wf_id}/trigger"),
+        &[],
+        Some(serde_json::json!({ "dedupe_key": "cancel-1" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{cancel_run}");
+    let cancel_exec_id = cancel_run["execution"]["id"].as_str().unwrap().to_string();
+    let cancel_child_id = cancel_run["execution"]["steps"][0]["child_run_id"].as_str().unwrap().to_string();
+    let (st, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/runs/{cancel_child_id}/cancel"),
+        &[],
+        Some(serde_json::json!({ "mode": "force" })),
+    )
+    .await;
+    assert!(matches!(st, 200 | 202), "unexpected cancel status {st}");
+    let mut cancel_log = serde_json::Value::Null;
+    for _ in 0..80 {
+        let (_, wfs) = call_http(&addr, Some(&tok), "GET", "/api/workflows", &[], None).await;
+        if let Some(found) = wfs["logs"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|l| l["id"] == cancel_exec_id))
+            && matches!(found["status"].as_str(), Some("cancelled" | "failed" | "ok"))
+        {
+            cancel_log = found.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(cancel_log["status"], "cancelled", "{cancel_log}");
+    assert_eq!(cancel_log["steps"][1]["status"], "skipped");
+    assert_eq!(cancel_log["steps"][2]["status"], "ok");
+    assert!(!marker_cancel_ok.exists());
+    assert!(marker_cancel_fail.exists());
+
+    // 4. Child failure distinguishes `failed` from `cancelled`.
+    let marker_fail_ok = tmp.0.join("wf_fail_ok.txt");
+    let marker_fail_catch = tmp.0.join("wf_fail_catch.txt");
+    let (st, created_fail) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        &[],
+        Some(serde_json::json!({
+            "name": "Failure check",
+            "trigger": "manual",
+            "steps": [
+                { "kind": "run", "command_or_prompt": "FORCE_FAIL fail me", "auto_approve": true },
+                { "kind": "shell", "command_or_prompt": format!("echo nope > {}", marker_fail_ok.display()), "condition": "on_success" },
+                { "kind": "shell", "command_or_prompt": format!("echo failed > {}", marker_fail_catch.display()), "condition": "on_failure" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{created_fail}");
+    let fail_wf_id = created_fail["workflow"]["id"].as_str().unwrap().to_string();
+    let (st, fail_run) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/workflows/{fail_wf_id}/trigger"),
+        &[],
+        Some(serde_json::json!({ "dedupe_key": "fail-1" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{fail_run}");
+    let fail_exec_id = fail_run["execution"]["id"].as_str().unwrap().to_string();
+    let mut fail_log = serde_json::Value::Null;
+    for _ in 0..80 {
+        let (_, wfs) = call_http(&addr, Some(&tok), "GET", "/api/workflows", &[], None).await;
+        if let Some(found) = wfs["logs"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|l| l["id"] == fail_exec_id))
+            && matches!(found["status"].as_str(), Some("failed" | "cancelled" | "ok"))
+        {
+            fail_log = found.clone();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(fail_log["status"], "failed", "{fail_log}");
+    assert_eq!(fail_log["steps"][1]["status"], "skipped");
+    assert_eq!(fail_log["steps"][2]["status"], "ok");
+    assert!(!marker_fail_ok.exists());
+    assert!(marker_fail_catch.exists());
+
+    // 5. Unsupported trigger is rejected rather than silently accepted.
+    let (st, bad_trig) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        &[],
+        Some(serde_json::json!({
+            "name": "Bogus trigger",
+            "trigger": "ci_failed",
+            "steps": [{ "kind": "notify", "command_or_prompt": "hi" }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 400, "expected 400 for unwired trigger: {bad_trig}");
+
+    // 6. End-to-end `run_done` event workflow fires once when a normal run finishes.
+    let marker_run_done = tmp.0.join("wf_run_done.txt");
+    let (st, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        &[],
+        Some(serde_json::json!({
+            "name": "On run done",
+            "trigger": "run_done",
+            "steps": [
+                { "kind": "shell", "command_or_prompt": format!("echo fired >> {}", marker_run_done.display()) }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let planned = serde_json::to_value(plan(&[("a", &[])])).unwrap();
+    let (st, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs",
+        &[],
+        Some(serde_json::json!({
+            "id": "r-wf-done-evt",
+            "plan": planned,
+            "yes": true,
+            "roles": { "worker": "claude", "mid": "claude", "master": "claude", "reviewer": "claude", "verifier": "claude" }
+        })),
+    )
+    .await;
+    assert_eq!(st, 202);
+    for _ in 0..80 {
+        if marker_run_done.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(marker_run_done.exists(), "run_done workflow did not fire");
+    assert_eq!(std::fs::read_to_string(&marker_run_done).unwrap().lines().count(), 1);
+
+    // 7. Crash / restart recovery: interrupted shell step -> `needs_recovery` (NOT blindly re-run),
+    //    then explicit `/recover` with `action: "skip"` settles cleanly.
+    drop(server);
+    let crash_marker = tmp.0.join("wf_crash_side_effect.txt");
+    let crash_wf = crate::workflows::WorkflowDef {
+        id: "wf-crash-test".into(),
+        name: "Crash shell".into(),
+        trigger: "manual".into(),
+        webhook_secret_hint: String::new(),
+        steps: vec![crate::workflows::WorkflowStep {
+            id: "step-1".into(),
+            name: "Side effect".into(),
+            kind: "shell".into(),
+            command_or_prompt: format!("echo side_effect >> {}", crash_marker.display()),
+            condition: Some("on_success".into()),
+            auto_approve: true,
+        }],
+        enabled: true,
+        run_count: 0,
+        last_run_at: None,
+        last_status: None,
+    };
+    crate::workflows::upsert_workflow(&tmp.0, crash_wf.clone(), None).unwrap();
+    let (mut crash_exec, _) = crate::workflows::begin_execution(
+        &tmp.0,
+        &crash_wf,
+        "manual",
+        serde_json::json!({}),
+        Some("crash-restart-1".into()),
+    )
+    .unwrap();
+    crash_exec.status = "running".into();
+    crash_exec.steps[0].status = "running".into();
+    crate::workflows::save_execution(&tmp.0, crash_exec.clone()).unwrap();
+
+    // Restart daemon on the same project directory.
+    let auth2 = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code2 = auth2.code().to_string();
+    let mut options2 = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth2);
+    options2.harness = Arc::new({
+        let r = release.clone();
+        let c = calls.clone();
+        move |_| {
+            Ok(Arc::new(ControlledWorkflowHarness {
+                gate_release: r.clone(),
+                calls: c.clone(),
+            }) as Arc<dyn Harness>)
+        }
+    });
+    let server2 = crate::api::Server::serve(options2).await.unwrap();
+    let addr2 = server2.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired2) = call_http(&addr2, None, "POST", "/api/pair", &[], Some(serde_json::json!({ "code": code2 }))).await;
+    let tok2 = paired2["token"].as_str().unwrap().to_string();
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        !crash_marker.exists(),
+        "daemon restart blindly re-ran uncertain shell step!"
+    );
+    let (_, wfs2) = call_http(&addr2, Some(&tok2), "GET", "/api/workflows", &[], None).await;
+    let recovered_row = wfs2["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["id"] == crash_exec.id)
+        .expect("crash execution present after restart");
+    assert_eq!(recovered_row["status"], "needs_recovery", "{recovered_row}");
+    assert_eq!(recovered_row["steps"][0]["status"], "uncertain");
+
+    let (st, rec_res) = call_http(
+        &addr2,
+        Some(&tok2),
+        "POST",
+        &format!("/api/workflows/executions/{}/recover", crash_exec.id),
+        &[],
+        Some(serde_json::json!({ "action": "skip" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{rec_res}");
+    assert_eq!(rec_res["execution"]["status"], "ok", "{rec_res}");
+    assert!(!crash_marker.exists());
+
+    drop(server2);
+}
+
+#[tokio::test]
+async fn phase2_worktree_actions_trust_invalidation_conflicting_files_and_process_isolation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    let tmp = seeded("phase2-worktree-actions");
+    std::fs::write(tmp.0.join("marker.txt"), "ROOT_FILE\n").unwrap();
+    git_out(&tmp.0, &["add", "marker.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "add root marker"]);
+    let head_sha = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["branch", "taskmaster/p2-run"]);
+
+    // Seed run metadata and a worker worktree with a CONFLICTING `marker.txt`.
+    let records = Records::files(&tmp.0);
+    records
+        .save_events("p2-run", &[tm_core::Event::PlanReady(plan(&[("home", &[])]))])
+        .unwrap();
+    records
+        .save_meta(
+            "p2-run",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: Some("taskmaster/p2-run".into()),
+                base: Some(head_sha),
+                template: None,
+                focused: false,
+                computer_use: None,
+            },
+        )
+        .unwrap();
+
+    let worker_wt = crate::git::worktree_dir(&tmp.0, "p2-run", "page-home");
+    std::fs::create_dir_all(&worker_wt).unwrap();
+    std::fs::write(worker_wt.join("marker.txt"), "WORKER_TREE_FILE\n").unwrap();
+
+    // Seed t3.json including an unsupported key to verify warnings aren't swallowed silently.
+    std::fs::write(
+        tmp.0.join("t3.json"),
+        serde_json::json!({
+            "unknownTopLevel": true,
+            "scripts": [
+                {
+                    "id": "verify-marker",
+                    "name": "Verify marker",
+                    "command": "grep -qx WORKER_TREE_FILE marker.txt",
+                    "noopField": 123
+                },
+                {
+                    "id": "fail-7",
+                    "name": "Exit 7",
+                    "command": "exit 7"
+                },
+                {
+                    "id": "dev-a",
+                    "name": "Dev A",
+                    "command": "echo 'Ready at http://127.0.0.1:41999' && sleep 30",
+                    "async": true,
+                    "stopOnSettle": true,
+                    "autoOpenPreview": true
+                },
+                {
+                    "id": "dev-b",
+                    "name": "Dev B",
+                    "command": "echo 'Ready at http://127.0.0.1:42000' && sleep 30",
+                    "async": true,
+                    "stopOnSettle": false
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    // 1. Import t3.json and verify unsupported config keys are explicitly reported.
+    let (st, imp) = call_http(&addr, Some(&tok), "POST", "/api/project-config/import-t3", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{imp}");
+    let warns = imp["warnings"].as_array().unwrap();
+    assert!(
+        warns.iter().any(|w| w.as_str().unwrap_or("").contains("unknownTopLevel")),
+        "expected warning for unknownTopLevel: {imp}"
+    );
+    assert!(
+        warns.iter().any(|w| w.as_str().unwrap_or("").contains("noopField")),
+        "expected warning for noopField: {imp}"
+    );
+
+    // 2. Missing run worktree returns 409 worktree_missing (never silently falls back to root).
+    let (st, missing) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/verify-marker/run",
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, 409, "{missing}");
+    assert_eq!(missing["code"], "worktree_missing");
+
+    // 3. Targeting worker worktree `page:home` before trust returns 409 approval_required with exact cwd + cmd + hash.
+    let (st, need_appr) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/verify-marker/run",
+        Some(serde_json::json!({ "worker_id": "page:home" })),
+    )
+    .await;
+    assert_eq!(st, 409, "{need_appr}");
+    assert_eq!(need_appr["code"], "approval_required");
+    assert_eq!(need_appr["cwd"], worker_wt.display().to_string());
+    assert_eq!(need_appr["command"], "grep -qx WORKER_TREE_FILE marker.txt");
+    let first_hash = need_appr["hash"].as_str().unwrap().to_string();
+
+    // 4. Approving & running executes inside `worker_wt` (reads WORKER_TREE_FILE, exits 0).
+    let (st, started) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/verify-marker/run",
+        Some(serde_json::json!({ "worker_id": "page:home", "approved_hash": first_hash })),
+    )
+    .await;
+    assert_eq!(st, 200, "{started}");
+    let proc_id = started["process"]["id"].as_str().unwrap().to_string();
+    let mut exit_code = None;
+    for _ in 0..50 {
+        let (_, list) = call_http(&addr, Some(&tok), "GET", "/api/runs/p2-run/actions?worker_id=page:home", None).await;
+        if let Some(p) = list["processes"].as_array().and_then(|a| a.iter().find(|p| p["id"] == proc_id))
+            && p["alive"] == false
+        {
+            exit_code = p["code"].as_i64();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(exit_code, Some(0), "expected worker worktree marker check to exit 0");
+
+    // 5. Editing the command invalidates trust immediately!
+    let mut extras = crate::project_config::load_extras(&tmp.0);
+    extras.actions.iter_mut().find(|a| a.id == "verify-marker").unwrap().command =
+        "grep -qx WORKER_TREE_FILE marker.txt && echo edited".into();
+    crate::project_config::save_extras(&tmp.0, &extras).unwrap();
+    let (st, re_appr) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/verify-marker/run",
+        Some(serde_json::json!({ "worker_id": "page:home" })),
+    )
+    .await;
+    assert_eq!(st, 409, "editing command MUST invalidate trust: {re_appr}");
+    assert_eq!(re_appr["code"], "approval_required");
+    assert_ne!(re_appr["hash"].as_str().unwrap(), first_hash);
+
+    // 6. Failing finite action reports real exit code (7).
+    let (_, list_now) = call_http(&addr, Some(&tok), "GET", "/api/runs/p2-run/actions?worker_id=page:home", None).await;
+    let fail7_hash = list_now["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "fail-7")
+        .unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, fail_started) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/fail-7/run",
+        Some(serde_json::json!({ "worker_id": "page:home", "approved_hash": fail7_hash })),
+    )
+    .await;
+    assert_eq!(st, 200, "{fail_started}");
+    let fail_pid = fail_started["process"]["id"].as_str().unwrap().to_string();
+    let mut fail_code = None;
+    for _ in 0..50 {
+        let (_, list) = call_http(&addr, Some(&tok), "GET", "/api/runs/p2-run/actions?worker_id=page:home", None).await;
+        if let Some(p) = list["processes"].as_array().and_then(|a| a.iter().find(|p| p["id"] == fail_pid))
+            && p["alive"] == false
+        {
+            fail_code = p["code"].as_i64();
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(fail_code, Some(7), "expected actual exit code 7");
+
+    // 7. Start TWO long-lived preview processes: detect actual ready_url, stop ONLY Dev A -> Dev B stays alive!
+    let dev_a_hash = list_now["actions"].as_array().unwrap().iter().find(|a| a["id"] == "dev-a").unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let dev_b_hash = list_now["actions"].as_array().unwrap().iter().find(|a| a["id"] == "dev-b").unwrap()["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, pa) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/dev-a/run",
+        Some(serde_json::json!({ "worker_id": "page:home", "approved_hash": dev_a_hash })),
+    )
+    .await;
+    assert_eq!(st, 200, "{pa}");
+    let (st, pb) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p2-run/actions/dev-b/run",
+        Some(serde_json::json!({ "worker_id": "page:home", "approved_hash": dev_b_hash })),
+    )
+    .await;
+    assert_eq!(st, 200, "{pb}");
+    let id_a = pa["process"]["id"].as_str().unwrap().to_string();
+    let id_b = pb["process"]["id"].as_str().unwrap().to_string();
+
+    // Wait for ready_url detection from PTY output.
+    let mut saw_url_a = None;
+    for _ in 0..40 {
+        let (_, list) = call_http(&addr, Some(&tok), "GET", "/api/runs/p2-run/actions?worker_id=page:home", None).await;
+        if let Some(p) = list["processes"].as_array().and_then(|a| a.iter().find(|p| p["id"] == id_a))
+            && let Some(u) = p["ready_url"].as_str()
+        {
+            saw_url_a = Some(u.to_string());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(saw_url_a.as_deref(), Some("http://127.0.0.1:41999"));
+
+    // Stop ONLY Dev A -> Dev B remains alive!
+    let (st, stopped_a) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/runs/p2-run/actions/processes/{id_a}/stop"),
+        Some(serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(st, 200, "{stopped_a}");
+    assert_eq!(stopped_a["process"]["alive"], false);
+
+    let (_, after_stop) = call_http(&addr, Some(&tok), "GET", "/api/runs/p2-run/actions?worker_id=page:home", None).await;
+    let proc_b = after_stop["processes"].as_array().unwrap().iter().find(|p| p["id"] == id_b).unwrap();
+    assert_eq!(proc_b["alive"], true, "stopping Dev A must NOT stop Dev B!");
+
+    // Clean up Dev B and throwaway worktree dir.
+    let _ = call_http(&addr, Some(&tok), "POST", &format!("/api/runs/p2-run/actions/processes/{id_b}/stop"), Some(serde_json::json!({}))).await;
+    let _ = std::fs::remove_dir_all(crate::git::worktree_dir(&tmp.0, "p2-run", ""));
+    drop(server);
+}
+
+#[tokio::test]
+async fn phase4_provider_handoff_retry_and_git_pr_stale_head_recovery_and_readiness() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    // 1. Unit check: merge readiness NEVER treats unknown/empty/pending checks as green ("ready").
+    let empty_r = crate::pr_loop::evaluate_merge_readiness(&[], &[]);
+    assert_eq!(empty_r.state, "unknown");
+    let unknown_r = crate::pr_loop::evaluate_merge_readiness(
+        &[
+            crate::pr_loop::CiCheck { name: "lint".into(), state: "pass".into(), url: None, log_excerpt: None },
+            crate::pr_loop::CiCheck { name: "e2e".into(), state: "unknown".into(), url: None, log_excerpt: None },
+        ],
+        &[],
+    );
+    assert_eq!(unknown_r.state, "unknown");
+    let blocked_r = crate::pr_loop::evaluate_merge_readiness(
+        &[crate::pr_loop::CiCheck { name: "test".into(), state: "failed".into(), url: None, log_excerpt: None }],
+        &[],
+    );
+    assert_eq!(blocked_r.state, "blocked");
+    let ready_r = crate::pr_loop::evaluate_merge_readiness(
+        &[crate::pr_loop::CiCheck { name: "test".into(), state: "pass".into(), url: None, log_excerpt: None }],
+        &[],
+    );
+    assert_eq!(ready_r.state, "ready");
+
+    // 2. Provider handoff: blocked stop, session_resume vs context_handoff, lossless retry until ack.
+    struct SwitchTestHarness {
+        hold_first: Arc<AtomicBool>,
+        release: Arc<Notify>,
+        fail_next_codex: Arc<AtomicBool>,
+        codex_calls: Arc<AtomicUsize>,
+        hid: &'static str,
+    }
+    #[async_trait]
+    impl Harness for SwitchTestHarness {
+        fn id(&self) -> &'static str {
+            self.hid
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn PermissionGate>,
+            events: mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            if self.hid == "claude" && self.hold_first.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            if task.brief.contains("owned_glob") || task.brief.contains("JSON plan") || task.brief.contains("Return ONLY a JSON object") {
+                let p = serde_json::to_string(&plan(&[("a", &[])])).unwrap();
+                let _ = events.send(HarnessEvent::Text { text: p }).await;
+                return Ok(RunSummary {
+                    ok: true,
+                    usage: Usage::default(),
+                    cost_usd: Some(0.0),
+                    denied: 0,
+                    freed: None,
+                    requests: None,
+                });
+            }
+            if self.hid == "codex" {
+                self.codex_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_next_codex.swap(false, Ordering::SeqCst) {
+                    return Ok(RunSummary {
+                        ok: false,
+                        usage: Usage::default(),
+                        cost_usd: Some(0.0),
+                        denied: 0,
+                        freed: None,
+                        requests: None,
+                    });
+                }
+            }
+            let file = task.cwd.join("app/a/page.ts");
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&file, format!("export const by = '{}';\n", self.hid))?;
+            let _ = events.send(HarnessEvent::Text { text: format!("handled by {}", self.hid) }).await;
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage::default(),
+                cost_usd: Some(0.0),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    let tmp = seeded("phase4-handoff-pr");
+    let hold_first = Arc::new(AtomicBool::new(true));
+    let release = Arc::new(Notify::new());
+    let fail_next_codex = Arc::new(AtomicBool::new(true));
+    let codex_calls = Arc::new(AtomicUsize::new(0));
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let mut options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    {
+        let hf = hold_first.clone();
+        let rel = release.clone();
+        let fnc = fail_next_codex.clone();
+        let cc = codex_calls.clone();
+        options.harness = Arc::new(move |name| {
+            let hid: &'static str = if name == "codex" { "codex" } else { "claude" };
+            Ok(Arc::new(SwitchTestHarness {
+                hold_first: hf.clone(),
+                release: rel.clone(),
+                fail_next_codex: fnc.clone(),
+                codex_calls: cc.clone(),
+                hid,
+            }) as Arc<dyn Harness>)
+        });
+    }
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    let (st, started_p4) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs",
+        Some(serde_json::json!({
+            "id": "r-p4",
+            "prompt": "Keep dark mode monochrome with zero hue accents.",
+            "yes": true,
+            "hold": true,
+            "roles": { "worker": "claude", "mid": "claude", "master": "claude", "reviewer": "claude", "verifier": "claude" }
+        })),
+    )
+    .await;
+    assert_eq!(st, 202, "{started_p4}");
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    // Switching with force_live while provider hasn't stopped returns explicit 409 stop_blocked (no fixed-delay race!).
+    let (st, blocked) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/r-p4/roles",
+        Some(serde_json::json!({ "roles": { "worker": "codex" }, "force_live": true, "stop_timeout_ms": 120 })),
+    )
+    .await;
+    assert_eq!(st, 409, "{blocked}");
+    assert_eq!(blocked["code"], "stop_blocked");
+
+    // Release the run so it finishes cleanly.
+    release.notify_waiters();
+    for _ in 0..80 {
+        let (_, d) = call_http(&addr, Some(&tok), "GET", "/api/runs/r-p4", None).await;
+        if d["active"] == false {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // Queue a note with evidence before switching provider.
+    let (st, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/r-p4/notes",
+        Some(serde_json::json!({
+            "to": "master",
+            "text": "Address review feedback",
+            "queued": true,
+            "context": [{ "kind": "diff", "path": "app/a/page.ts", "start_line": 1 }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Provider switch produces `context_handoff` preserving original_prompt, worktree, and pending_feedback!
+    let (st, sw) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/r-p4/roles",
+        Some(serde_json::json!({ "roles": { "master": "codex", "worker": "codex" } })),
+    )
+    .await;
+    assert_eq!(st, 200, "{sw}");
+    assert_eq!(sw["handoff_mode"], "context_handoff");
+    let pkt = &sw["handoff"]["packet"];
+    assert_eq!(pkt["original_prompt"], "Keep dark mode monochrome with zero hue accents.");
+    assert!(pkt["worktree"].as_str().is_some_and(|w| !w.is_empty()));
+    assert_eq!(pkt["pending_feedback"].as_array().unwrap().len(), 1);
+    assert_eq!(sw["handoff"]["used"], false);
+
+    // Peek handoff does NOT consume it; acknowledge_pending consumes it only once!
+    let records = Records::files(&tmp.0);
+    assert!(crate::handoff::peek_pending_text(&records, "r-p4").is_some());
+    assert!(crate::handoff::peek_pending_text(&records, "r-p4").is_some(), "peek must be idempotent for retries");
+    assert!(crate::handoff::acknowledge_pending(&records, "r-p4", "worker:a"));
+    assert!(crate::handoff::peek_pending_text(&records, "r-p4").is_none());
+    let saved_ho = crate::handoff::peek(&records, "r-p4").unwrap();
+    assert!(saved_ho.used);
+    assert_eq!(saved_ho.acknowledged_by.as_deref(), Some("worker:a"));
+
+    // 3. PR watch deduplication: syncing the same failure + comment twice queues notes ONLY once.
+    let sync_body = serde_json::json!({
+        "pr": "pr-42",
+        "checks": [{ "name": "ci/build", "state": "failed", "log_excerpt": "error in app/a/page.ts:1" }],
+        "comments": [{ "id": "c1", "author": "alice", "path": "app/a/page.ts", "line": 1, "body": "Rename var" }]
+    });
+    let (st, s1) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-p4/pr/sync", Some(sync_body.clone())).await;
+    assert_eq!(st, 200, "{s1}");
+    assert_eq!(s1["sync"]["queued_notes"].as_array().unwrap().len(), 2);
+    assert_eq!(s1["sync"]["merge_readiness"]["state"], "blocked");
+    let (st, s2) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-p4/pr/sync", Some(sync_body)).await;
+    assert_eq!(st, 200, "{s2}");
+    assert_eq!(s2["sync"]["queued_notes"].as_array().unwrap().len(), 0, "duplicate PR sync must not re-queue notes");
+    assert_eq!(s2["sync"]["deduplicated_notes"], 2);
+
+    // 4. Git PR preparation: non-origin remotes, custom base branch, stale-head rejection, push+PR retry recovery!
+    let bare_upstream = std::env::temp_dir().join(format!("tm-bare-up-{}", std::process::id()));
+    let bare_fork = std::env::temp_dir().join(format!("tm-bare-fork-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bare_upstream);
+    let _ = std::fs::remove_dir_all(&bare_fork);
+    std::fs::create_dir_all(&bare_upstream).unwrap();
+    std::fs::create_dir_all(&bare_fork).unwrap();
+    git_out(&bare_upstream, &["init", "--bare"]);
+    git_out(&bare_fork, &["init", "--bare"]);
+    git_out(&tmp.0, &["remote", "add", "upstream", bare_upstream.to_str().unwrap()]);
+    git_out(&tmp.0, &["remote", "add", "fork", bare_fork.to_str().unwrap()]);
+    git_out(&tmp.0, &["branch", "release/v2"]);
+
+    // Seed a done run on branch `taskmaster/r-pr-test`.
+    let base_sha = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["checkout", "-b", "taskmaster/r-pr-test"]);
+    std::fs::write(tmp.0.join("pr_work.txt"), "v1\n").unwrap();
+    git_out(&tmp.0, &["add", "pr_work.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "pr work v1"]);
+    let sha_v1 = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["checkout", "-"]);
+
+    records
+        .save_events(
+            "r-pr-test",
+            &[
+                tm_core::Event::PlanReady(plan(&[("a", &[])])),
+                tm_core::Event::PlanApproved,
+                tm_core::Event::WorkerFinished { page: "a".into(), outcome: tm_core::WorkerOutcome::Passed },
+                tm_core::Event::ReviewFinished { findings: vec![] },
+                tm_core::Event::VerifyFinished { ok: true, failing: std::collections::BTreeMap::new() },
+            ],
+        )
+        .unwrap();
+    records
+        .save_meta(
+            "r-pr-test",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: Some("taskmaster/r-pr-test".into()),
+                base: Some(base_sha),
+                template: None,
+                focused: false,
+                computer_use: None,
+            },
+        )
+        .unwrap();
+    records
+        .save_request(
+            "r-pr-test",
+            &crate::RunRequest {
+                prompt: Some("PR test feature".into()),
+                plan: Some(plan(&[("a", &[])])),
+                parallel: Some(1),
+                hold: true,
+                ..crate::RunRequest::default()
+            },
+        )
+        .unwrap();
+
+    // Multiple remotes without selection must NOT assume `origin`.
+    let (st, no_remote) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-pr-test/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 409, "{no_remote}");
+    assert!(no_remote["error"].as_str().unwrap_or("").contains("multiple git remotes"), "{no_remote}");
+
+    // Save preparation for `upstream` -> `release/v2` at `sha_v1`.
+    let (st, prep) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/r-pr-test/pr/prepare",
+        Some(serde_json::json!({ "remote": "upstream", "base_branch": "release/v2" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{prep}");
+    assert_eq!(prep["prep"]["reviewed_head_sha"], sha_v1);
+    assert_eq!(prep["prep"]["remote"], "upstream");
+    assert_eq!(prep["prep"]["base_branch"], "release/v2");
+
+    // Advance the branch AFTER review -> open_pr MUST reject with 409 `stale_head`!
+    git_out(&tmp.0, &["checkout", "taskmaster/r-pr-test"]);
+    std::fs::write(tmp.0.join("pr_work.txt"), "v2\n").unwrap();
+    git_out(&tmp.0, &["add", "pr_work.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "pr work v2"]);
+    let sha_v2 = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["checkout", "-"]);
+
+    let (st, stale) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-pr-test/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 409, "{stale}");
+    assert_eq!(stale["code"], "stale_head");
+    assert_eq!(stale["reviewed_head_sha"], sha_v1);
+    assert_eq!(stale["current_head_sha"], sha_v2);
+
+    // Re-confirm preparation at `sha_v2`.
+    let (st, prep2) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/r-pr-test/pr/prepare",
+        Some(serde_json::json!({ "remote": "upstream", "base_branch": "release/v2" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{prep2}");
+    assert_eq!(prep2["prep"]["reviewed_head_sha"], sha_v2);
+
+    // Mock `gh` via TASKMASTER_GH: fails FIRST `pr create` (after push succeeds!), succeeds on SECOND,
+    // and records create count so we verify zero duplicate PR creation AND `pr_opened` workflow firing!
+    let mock_gh = tmp.0.join("mock-gh.sh");
+    let gh_count = tmp.0.join("gh-create-count.txt");
+    let pr_wf_marker = tmp.0.join("wf_pr_opened.txt");
+    std::fs::write(
+        &mock_gh,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then echo '{{\"login\":\"tester\"}}'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then echo '[]'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n  printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> {log}\n  n=$(wc -l < {log})\n  if [ \"$n\" -eq 1 ]; then echo 'simulated host 502' >&2; exit 1; fi\n  echo 'https://example.invalid/org/repo/pull/77'\n  exit 0\nfi\nexit 0\n",
+            log = gh_count.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // Register a `pr_opened` workflow to verify Phase 1 `pr_opened` end-to-end too!
+    let (st, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/workflows",
+        Some(serde_json::json!({
+            "name": "On PR opened",
+            "trigger": "pr_opened",
+            "steps": [{ "kind": "shell", "command_or_prompt": format!("echo pr_opened >> {}", pr_wf_marker.display()) }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // SAFETY: set TASKMASTER_GH only for this mock-host assertion block and restore immediately.
+    unsafe { std::env::set_var("TASKMASTER_GH", &mock_gh); }
+    let (st1, first_try) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-pr-test/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st1, 409, "first try must surface PR create failure after push: {first_try}");
+    assert!(first_try["error"].as_str().unwrap_or("").contains("pushed to `upstream`"), "{first_try}");
+
+    // Verify branch was pushed to `upstream` (NOT `fork`!).
+    let up_ref = git_out(&bare_upstream, &["rev-parse", "refs/heads/taskmaster/r-pr-test"]).trim().to_string();
+    assert_eq!(up_ref, sha_v2);
+
+    // Second try succeeds cleanly without failing push and passes `--base release/v2`!
+    let (st2, second_try) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-pr-test/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st2, 200, "{second_try}");
+    assert_eq!(second_try["url"], "https://example.invalid/org/repo/pull/77");
+    assert_eq!(second_try["remote"], "upstream");
+    assert_eq!(second_try["base_branch"], "release/v2");
+    assert_eq!(second_try["reused"], false);
+
+    // Third try reuses persisted PR URL without calling `gh pr create` again (no duplicates)!
+    let (st3, third_try) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-pr-test/pr", Some(serde_json::json!({}))).await;
+    unsafe { std::env::remove_var("TASKMASTER_GH"); }
+    assert_eq!(st3, 200, "{third_try}");
+    assert_eq!(third_try["url"], "https://example.invalid/org/repo/pull/77");
+    assert_eq!(third_try["reused"], true);
+
+    let gh_lines = std::fs::read_to_string(&gh_count).unwrap();
+    assert_eq!(gh_lines.lines().count(), 2, "gh pr create should be called exactly twice (1 fail + 1 success, 0 duplicates): {gh_lines}");
+    assert!(gh_lines.contains("--base release/v2"), "gh pr create must pass explicit --base: {gh_lines}");
+
+    // Verify `pr_opened` workflow fired exactly once!
+    for _ in 0..40 {
+        if pr_wf_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(pr_wf_marker.exists(), "pr_opened workflow did not fire");
+    assert_eq!(std::fs::read_to_string(&pr_wf_marker).unwrap().lines().count(), 1);
+
+    let _ = std::fs::remove_dir_all(&bare_upstream);
+    let _ = std::fs::remove_dir_all(&bare_fork);
+    drop(server);
+}
+
+#[tokio::test]
+async fn phase5_multi_repo_partial_failure_scoped_cleanup_browser_takeover_and_pr_hub() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    let tmp = seeded("phase5-main");
+    let repo_a = seeded("phase5-repo-a");
+    let repo_b = seeded("phase5-repo-b");
+    // Pre-existing branch in repo_a MUST NEVER be deleted by multi-repo cleanup!
+    git_out(&repo_a.0, &["branch", "preexisting-keep"]);
+
+    let head_sha = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["branch", "taskmaster/p5-run"]);
+    let records = Records::files(&tmp.0);
+    records.save_events("p5-run", &[tm_core::Event::PlanReady(plan(&[("a", &[])]))]).unwrap();
+    records
+        .save_meta(
+            "p5-run",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: Some("taskmaster/p5-run".into()),
+                base: Some(head_sha),
+                template: None,
+                focused: false,
+                computer_use: None,
+            },
+        )
+        .unwrap();
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    // 1. Multi-repo task with partial setup failure (repo_b references non-existent base `missing-base`).
+    let (st, created) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/multi-repo/tasks",
+        Some(serde_json::json!({
+            "title": "Cross-repo API migration",
+            "repos": [
+                { "name": "api", "repo_path": repo_a.0.display().to_string(), "remote": "origin", "publish_target": "main" },
+                { "name": "web", "repo_path": repo_b.0.display().to_string(), "base_branch": "missing-base", "publish_target": "main" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{created}");
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["task"]["status"], "partial_failure");
+    assert_eq!(created["task"]["repos"][0]["status"], "ready");
+    assert_eq!(created["task"]["repos"][1]["status"], "failed");
+
+    // Fix repo_b by creating `missing-base`, then retry ONLY failed repo!
+    git_out(&repo_b.0, &["branch", "missing-base"]);
+    let (st, retried) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/retry"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{retried}");
+    assert_eq!(retried["task"]["status"], "ready");
+    assert_eq!(retried["task"]["repos"][1]["status"], "ready");
+
+    // Edit a file inside repo_a's isolated worktree and verify per-repo diff.
+    let wt_a = std::path::PathBuf::from(retried["task"]["repos"][0]["worktree_path"].as_str().unwrap());
+    let branch_a = retried["task"]["repos"][0]["branch"].as_str().unwrap().to_string();
+    std::fs::write(wt_a.join("README.md"), "updated in multi-repo worktree\n").unwrap();
+    let (st, diff_a) = call_http(&addr, Some(&tok), "GET", &format!("/api/multi-repo/tasks/{task_id}/diff?repo=r1"), None).await;
+    assert_eq!(st, 200, "{diff_a}");
+    assert!(diff_a["diff"].as_str().unwrap_or("").contains("updated in multi-repo worktree"), "{diff_a}");
+
+    // Cleanup removes ONLY resources created by this task; pre-existing branch stays intact!
+    let (st, cleaned) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/cleanup"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{cleaned}");
+    assert_eq!(cleaned["task"]["status"], "cleaned");
+    assert_eq!(cleaned["removed_worktrees"], 2);
+    assert_eq!(cleaned["removed_branches"], 2);
+    assert!(!wt_a.exists(), "task-created worktree should be removed");
+    let branches_a = git_out(&repo_a.0, &["branch", "--list"]);
+    assert!(branches_a.contains("preexisting-keep"), "pre-existing branch MUST NOT be touched: {branches_a}");
+    assert!(!branches_a.contains(&branch_a), "task-created branch should be cleaned up: {branches_a}");
+
+    // 2. Explicit browser takeover: agent action succeeds -> takeover pauses & rejects stale actions -> explicit return resumes!
+    let (st, c0) = call_http(&addr, Some(&tok), "GET", "/api/runs/p5-run/preview/control", None).await;
+    assert_eq!(st, 200, "{c0}");
+    assert_eq!(c0["mode"], "agent");
+    let initial_epoch = c0["epoch"].as_u64().unwrap();
+
+    let (st, ok_act) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p5-run/preview/agent-action",
+        Some(serde_json::json!({ "action": "click", "selector": "#ok", "expected_epoch": initial_epoch })),
+    )
+    .await;
+    assert_eq!(st, 200, "{ok_act}");
+
+    let (st, taken) = call_http(&addr, Some(&tok), "POST", "/api/runs/p5-run/preview/takeover", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{taken}");
+    assert_eq!(taken["mode"], "user");
+    assert!(taken["epoch"].as_u64().unwrap() > initial_epoch);
+
+    let (st, blocked) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p5-run/preview/agent-action",
+        Some(serde_json::json!({ "action": "click", "selector": "#stale", "expected_epoch": initial_epoch })),
+    )
+    .await;
+    assert_eq!(st, 409, "{blocked}");
+    assert_eq!(blocked["code"], "user_takeover");
+
+    let (st, returned) = call_http(&addr, Some(&tok), "POST", "/api/runs/p5-run/preview/return", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{returned}");
+    assert_eq!(returned["mode"], "agent");
+    let new_epoch = returned["epoch"].as_u64().unwrap();
+
+    // Stale action referencing pre-handover epoch MUST STILL be rejected after return!
+    let (st, stale_after_return) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p5-run/preview/agent-action",
+        Some(serde_json::json!({ "action": "click", "selector": "#old-epoch", "expected_epoch": initial_epoch })),
+    )
+    .await;
+    assert_eq!(st, 409, "stale pre-handover epoch must be rejected even after return: {stale_after_return}");
+
+    // Action with current epoch succeeds!
+    let (st, resumed_act) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/p5-run/preview/agent-action",
+        Some(serde_json::json!({ "action": "click", "selector": "#fresh", "expected_epoch": new_epoch })),
+    )
+    .await;
+    assert_eq!(st, 200, "{resumed_act}");
+
+    // 3. PR Hub reports run with explicit `unknown` readiness (never green when checks aren't verified).
+    let (st, hub) = call_http(&addr, Some(&tok), "GET", "/api/prs/hub", None).await;
+    assert_eq!(st, 200, "{hub}");
+    let row = hub["items"].as_array().unwrap().iter().find(|i| i["run_id"] == "p5-run").unwrap();
+    assert_eq!(row["branch"], "taskmaster/p5-run");
+    assert_eq!(row["merge_readiness"]["state"], "unknown");
+
+    drop(server);
+}
+
 
 
 

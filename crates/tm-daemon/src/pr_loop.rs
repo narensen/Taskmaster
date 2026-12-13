@@ -4,7 +4,7 @@
 //! failures and inline review comments to the owning plan page by its glob, and turns
 //! them into follow-up notes addressed to `page:<id>` (or `master` for shared files).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -19,6 +19,8 @@ pub struct PrWatchState {
     pub synced_notes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<String>,
+    #[serde(skip)]
+    pub seen_keys: HashSet<String>,
 }
 
 fn pr_watches() -> &'static Mutex<HashMap<String, PrWatchState>> {
@@ -34,6 +36,7 @@ pub fn set_watch(run_id: &str, enabled: bool) -> PrWatchState {
         failing_checks: 0,
         synced_notes: 0,
         last_checked_at: None,
+        seen_keys: HashSet::new(),
     });
     entry.enabled = enabled;
     entry.clone()
@@ -51,6 +54,7 @@ pub fn get_watch(run_id: &str) -> PrWatchState {
             failing_checks: 0,
             synced_notes: 0,
             last_checked_at: None,
+            seen_keys: HashSet::new(),
         })
 }
 
@@ -62,11 +66,96 @@ pub fn record_watch_sync(run_id: &str, failing_checks: usize, synced_notes: usiz
         failing_checks: 0,
         synced_notes: 0,
         last_checked_at: None,
+        seen_keys: HashSet::new(),
     });
     entry.failing_checks = failing_checks;
     entry.synced_notes += synced_notes;
     entry.last_checked_at = Some(crate::time::rfc3339_now());
     entry.clone()
+}
+
+/// Filter out attributed notes already seen for `(run_id, head_sha)` so repeated PR syncs
+/// never enqueue duplicate watch notifications. Returns `(new_notes, skipped_count)`.
+pub fn dedupe_watch_notes(
+    run_id: &str,
+    head_sha: &str,
+    notes: Vec<AttributedNote>,
+) -> (Vec<AttributedNote>, usize) {
+    let mut map = pr_watches().lock().unwrap();
+    let entry = map.entry(run_id.to_string()).or_insert_with(|| PrWatchState {
+        run_id: run_id.to_string(),
+        enabled: false,
+        failing_checks: 0,
+        synced_notes: 0,
+        last_checked_at: None,
+        seen_keys: HashSet::new(),
+    });
+    let mut fresh = Vec::new();
+    let mut skipped = 0usize;
+    for note in notes {
+        let key = format!("{}:{}:{}", note.source, head_sha, note.target);
+        if entry.seen_keys.insert(key) {
+            fresh.push(note);
+        } else {
+            skipped += 1;
+        }
+    }
+    (fresh, skipped)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeReadiness {
+    /// `"ready"` | `"blocked"` | `"unknown"` — an unknown or missing check is NEVER `"ready"`.
+    pub state: String,
+    pub passing: usize,
+    pub failing: usize,
+    pub pending_or_unknown: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+/// Evaluate merge readiness from CI checks and unresolved review comments.
+/// Strictly treats empty, pending, or unknown checks as `"unknown"` (never green/`"ready"`).
+pub fn evaluate_merge_readiness(checks: &[CiCheck], comments: &[PrReviewComment]) -> MergeReadiness {
+    let mut passing = 0usize;
+    let mut failing = 0usize;
+    let mut pending_or_unknown = 0usize;
+    let mut reasons = Vec::new();
+
+    for check in checks {
+        match check.state.trim().to_ascii_lowercase().as_str() {
+            "pass" | "passed" | "success" | "neutral" | "skipped" => passing += 1,
+            "fail" | "failed" | "failure" | "error" | "cancelled" | "timed_out" | "action_required" => {
+                failing += 1;
+                reasons.push(format!("Check `{}` failed ({})", check.name, check.state));
+            }
+            other => {
+                pending_or_unknown += 1;
+                let label = if other.is_empty() { "unknown" } else { other };
+                reasons.push(format!("Check `{}` is {label} (not green)", check.name));
+            }
+        }
+    }
+    if !comments.is_empty() {
+        reasons.push(format!("{} unresolved PR review comment(s)", comments.len()));
+    }
+    let state = if failing > 0 || !comments.is_empty() {
+        "blocked"
+    } else if checks.is_empty() {
+        reasons.push("No CI check results reported yet (unknown readiness)".into());
+        "unknown"
+    } else if pending_or_unknown > 0 {
+        "unknown"
+    } else {
+        "ready"
+    };
+    MergeReadiness {
+        state: state.into(),
+        passing,
+        failing,
+        pending_or_unknown,
+        reasons,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +191,10 @@ pub struct PrSyncReport {
     pub failing_checks: usize,
     pub comments_synced: usize,
     pub queued_notes: Vec<AttributedNote>,
+    #[serde(default)]
+    pub deduplicated_notes: usize,
+    #[serde(default)]
+    pub merge_readiness: MergeReadiness,
 }
 
 /// Find which page of `plan` owns `rel_path`, returning `page:<id>` or `"master"`.
@@ -180,6 +273,10 @@ fn find_path_in_log(log: &str) -> Option<String> {
     None
 }
 
+fn gh_bin() -> String {
+    std::env::var("TASKMASTER_GH").unwrap_or_else(|_| "gh".into())
+}
+
 /// Query `gh pr checks --json name,state,link` for the current branch if `gh` is installed.
 pub fn fetch_gh_checks(project: &Path, pr_ref: Option<&str>) -> Vec<CiCheck> {
     let mut args = vec!["pr", "checks"];
@@ -187,7 +284,7 @@ pub fn fetch_gh_checks(project: &Path, pr_ref: Option<&str>) -> Vec<CiCheck> {
         args.push(r);
     }
     args.extend(["--json", "name,state,link"]);
-    let Ok(out) = std::process::Command::new("gh")
+    let Ok(out) = std::process::Command::new(gh_bin())
         .args(&args)
         .current_dir(project)
         .output()
@@ -218,7 +315,7 @@ pub fn fetch_gh_comments(project: &Path, pr_ref: Option<&str>) -> Vec<PrReviewCo
         view_args.push(r);
     }
     view_args.extend(["--json", "number,url"]);
-    let Ok(meta_out) = std::process::Command::new("gh")
+    let Ok(meta_out) = std::process::Command::new(gh_bin())
         .args(&view_args)
         .current_dir(project)
         .output()
@@ -235,7 +332,7 @@ pub fn fetch_gh_comments(project: &Path, pr_ref: Option<&str>) -> Vec<PrReviewCo
         return Vec::new();
     };
     let api_path = format!("repos/{{owner}}/{{repo}}/pulls/{num}/comments");
-    let Ok(comments_out) = std::process::Command::new("gh")
+    let Ok(comments_out) = std::process::Command::new(gh_bin())
         .args(["api", &api_path])
         .current_dir(project)
         .output()

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronRight, ExternalLink, Plus, Search, X } from "lucide-react";
-import { api, type Judged, type TrackerStatusPayload } from "../api";
+import { api, type Judged, type PrHubItem, type TrackerStatusPayload } from "../api";
 import { useProviders, useSettings } from "../query";
 import { ProviderPicker } from "../components/ProviderPicker";
 import { RsiPrompt } from "../components/RsiPrompt";
@@ -13,7 +13,7 @@ import { providerName } from "../providers/logos";
 import "./Reviews.css";
 
 export function Reviews() {
-  const [tab, setTab] = useState<"reviews" | "issues">("reviews");
+  const [tab, setTab] = useState<"reviews" | "prs" | "issues">("reviews");
   const [open, setOpen] = useState(false);
 
   // One request per visible reviews list every five seconds while a job runs.
@@ -26,15 +26,21 @@ export function Reviews() {
     <div className="page reviews-page">
       <header className="page-head">
         <div className="grow">
-          <h1>{tab === "reviews" ? "Reviews" : "Issues"}</h1>
+          <h1>{tab === "reviews" ? "Reviews" : tab === "prs" ? "Pull requests" : "Issues"}</h1>
           <p className="page-lede">
-            {tab === "reviews" ? "Review a branch, pull request or local changes with a second pass to verify findings."
-              : "Choose an open issue to start a run."}
+            {tab === "reviews"
+              ? "Review a branch, pull request or local changes with a second pass to verify findings."
+              : tab === "prs"
+                ? "Track pull requests, merge readiness, and saved filter views across runs."
+                : "Choose an open issue to start a run."}
           </p>
         </div>
         <div className="row gap">
           <button type="button" aria-pressed={tab === "reviews"} className={tab === "reviews" ? "btn" : "btn ghost"} onClick={() => setTab("reviews")}>
             Reviews
+          </button>
+          <button type="button" aria-pressed={tab === "prs"} className={tab === "prs" ? "btn" : "btn ghost"} data-testid="reviews-tab-prs" onClick={() => setTab("prs")}>
+            Pull requests
           </button>
           <button type="button" aria-pressed={tab === "issues"} className={tab === "issues" ? "btn" : "btn ghost"} onClick={() => setTab("issues")}>
             Issues
@@ -50,6 +56,8 @@ export function Reviews() {
       {open && <div hidden={tab !== "reviews"}><NewReviewForm /></div>}
       {tab === "issues" ? (
         <IssuesBrowser />
+      ) : tab === "prs" ? (
+        <PrHubBrowser />
       ) : (
         <>
           {reviews.error && <Problem error={reviews.data ? "Review updates paused." : "Couldn’t load reviews for this project."} onRetry={() => void reviews.refetch()} />}
@@ -79,6 +87,185 @@ export function Reviews() {
             ))}
           </div>
         </>
+      )}
+    </div>
+  );
+}
+
+const PR_VIEWS_KEY = "taskmaster:pr-hub-views:v1";
+
+interface SavedPrView {
+  id: string;
+  name: string;
+  readiness: "all" | "ready" | "blocked" | "unknown" | "watching";
+  query: string;
+}
+
+function loadSavedPrViews(): SavedPrView[] {
+  try {
+    const raw = localStorage.getItem(PR_VIEWS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function PrHubBrowser() {
+  const hub = useLoad(api.prHub, []);
+  const [readiness, setReadiness] = useState<SavedPrView["readiness"]>("all");
+  const [query, setQuery] = useState("");
+  const [viewName, setViewName] = useState("");
+  const [savedViews, setSavedViews] = useState<SavedPrView[]>(loadSavedPrViews);
+
+  const persistViews = (next: SavedPrView[]) => {
+    setSavedViews(next);
+    try {
+      localStorage.setItem(PR_VIEWS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  };
+
+  const saveCurrentView = () => {
+    const name = viewName.trim();
+    if (!name) return;
+    const next: SavedPrView[] = [
+      ...savedViews.filter((v) => v.name !== name),
+      { id: `${Date.now()}`, name, readiness, query: query.trim() },
+    ];
+    persistViews(next);
+    setViewName("");
+    toast("Saved PR view", name, 2000);
+  };
+
+  if (hub.error) return <Problem error="Couldn’t load pull requests for this project." onRetry={hub.reload} />;
+  if (!hub.data) return <Loading rows={3} tall label="Loading pull requests" />;
+
+  const q = query.trim().toLowerCase();
+  const filtered: PrHubItem[] = hub.data.filter((item) => {
+    if (readiness === "watching" && !item.watching) return false;
+    if (readiness !== "all" && readiness !== "watching" && item.merge_readiness.state !== readiness) return false;
+    if (q) {
+      const hay = `${item.title} ${item.branch ?? ""} ${item.run_id} ${item.pr_url ?? ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  return (
+    <div className="stack" data-testid="pr-hub-panel">
+      <div className="row gap wrap" role="group" aria-label="Pull request readiness filter">
+        {(
+          [
+            ["all", "All"],
+            ["ready", "Ready"],
+            ["blocked", "Blocked"],
+            ["unknown", "Unknown"],
+            ["watching", "Watching"],
+          ] as const
+        ).map(([k, label]) => (
+          <button
+            key={k}
+            type="button"
+            aria-pressed={readiness === k}
+            data-testid={`pr-hub-filter-${k}`}
+            className={readiness === k ? "" : "ghost"}
+            onClick={() => setReadiness(k)}
+          >
+            {label}
+          </button>
+        ))}
+        <input
+          type="search"
+          aria-label="Filter pull requests"
+          data-testid="pr-hub-search"
+          placeholder="Filter by branch, title or run…"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      </div>
+
+      <div className="row gap wrap" data-testid="pr-hub-saved-views">
+        {savedViews.map((v) => (
+          <span key={v.id} className="row gap small">
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => {
+                setReadiness(v.readiness);
+                setQuery(v.query);
+              }}
+            >
+              {v.name}
+            </button>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Remove saved view ${v.name}`}
+              onClick={() => persistViews(savedViews.filter((x) => x.id !== v.id))}
+            >
+              <X size={11} />
+            </button>
+          </span>
+        ))}
+        <input
+          type="text"
+          className="small"
+          aria-label="New saved view name"
+          data-testid="pr-hub-view-name"
+          placeholder="Save filter view as…"
+          value={viewName}
+          onChange={(e) => setViewName(e.target.value)}
+        />
+        <button type="button" className="ghost small" data-testid="pr-hub-save-view" disabled={!viewName.trim()} onClick={saveCurrentView}>
+          Save view
+        </button>
+      </div>
+
+      {filtered.length === 0 ? (
+        <Empty title="No matching pull requests">
+          {hub.data.length === 0
+            ? "Runs with branches or pull requests appear here once created."
+            : "No pull requests match the current filter."}
+        </Empty>
+      ) : (
+        <div className="cards">
+          {filtered.map((item) => (
+            <div key={item.run_id} className="card review-row" data-testid={`pr-hub-row-${item.run_id}`}>
+              <div className="grow stack">
+                <div className="row between gap wrap">
+                  <Link to={`/runs/${encodeURIComponent(item.run_id)}`}>
+                    <strong>{item.title}</strong>
+                  </Link>
+                  <span className="review-status" data-testid="pr-hub-readiness">
+                    {item.merge_readiness.state === "ready"
+                      ? "ready to merge"
+                      : item.merge_readiness.state === "blocked"
+                        ? "blocked"
+                        : "unknown (not green)"}
+                  </span>
+                </div>
+                <div className="row gap wrap muted small">
+                  {item.branch && <span className="mono">{item.branch}</span>}
+                  {item.remote && item.base_branch && (
+                    <span className="mono">
+                      {item.remote} → {item.base_branch}
+                    </span>
+                  )}
+                  {item.stale_head && <span>head changed since review</span>}
+                  {item.watching && <span>watching CI</span>}
+                  {item.pr_url && (
+                    <a href={item.pr_url} target="_blank" rel="noreferrer" className="row gap">
+                      Open PR <ExternalLink size={12} aria-hidden />
+                    </a>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );

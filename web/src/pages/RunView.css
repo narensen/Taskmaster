@@ -300,3 +300,396 @@
   max-width: 100%;
   margin-inline: auto;
 }
+
+/* Direct Agent chat-first navigation subtlety */
+.run-navigation.is-direct-agent .run-nav-secondary {
+  opacity: 0.78;
+  font-size: 12.5px;
+}
+.run-navigation.is-direct-agent .run-nav-secondary[aria-current],
+.run-navigation.is-direct-agent .run-nav-secondary:hover {
+  opacity: 1;
+}
+.run-nav-count {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--ink);
+}
+
+/* Unified actionable feedback chips above composer and on queued notes */
+.feedback-chips-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.feedback-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg-elev);
+  min-width: 0;
+}
+.feedback-chip.is-stale,
+.feedback-chip.is-ambiguous {
+  border-color: var(--line-strong);
+}
+.feedback-chip-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.feedback-chip-owner {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.feedback-owner-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.feedback-owner-pick select {
+  min-width: 0;
+  max-width: 180px;
+}
+.feedback-chip-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.note-context-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 6px;
+}
+
+/* Turn-scoped diff controls inside ReviewLens (both main and side panel) */
+.review-scope-switch {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.review-turn-select {
+  min-height: 28px;
+  padding: 2px 6px;
+}
+.review-turn-unavailable {
+  padding: 18px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-elev);
+}
+.review-unavailable-title {
+  margin: 0 0 6px;
+  font-weight: 550;
+  color: var(--ink);
+}
+.past-turn-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: 6px;
+}
+
+/* Preview annotation bar */
+.lp-annotate-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elev);
+}
+.lp-annotate-bar input,
+.lp-annotate-bar select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Server-resolved worktree terminal pane */
+.run-term-stack {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  gap: 8px;
+}
+.run-term-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 240px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+}
+.run-term-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elev);
+}
+.run-term-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+.run-term-cwd {
+  font-size: 12px;
+  color: var(--ink);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.run-term-worker {
+  max-width: 150px;
+}
+.run-term-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.run-term-body {
+  flex: 1;
+  min-height: 180px;
+  position: relative;
+}
+.run-term-missing {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.run-term-manual {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.run-term-manual textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+}
+.run-term-log-fold {
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+}
+.run-term-log-fold summary {
+  cursor: pointer;
+  padding: 4px 2px;
+}
+
+/* Subagents right-panel & drawer inspector */
+.sub-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 0;
+  padding: 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+.sub-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.sub-inspector-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.sub-inspector-lineage {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 13px;
+}
+.sub-inspector-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.sub-inspector-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+.sub-inspector-ro {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sub-inspector-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.sub-inspector-actions-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sub-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sub-inspector-section p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sub-inspector-kicker {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.sub-inspector-children-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.sub-inspector-steer {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.sub-inspector-steer input {
+  flex: 1;
+  min-width: 0;
+}
+.sub-inspector-ro-note {
+  margin: 0;
+  padding: 6px 8px;
+  border-left: 2px solid var(--line-strong);
+}
+.sub-inspector-body {
+  flex: 1;
+  min-height: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Compact ReviewLens inside the right side panel */
+.run-panel .review-studio .review-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+.run-panel .review-studio .review-bar {
+  padding: 8px 10px;
+  gap: 6px;
+}
+.run-panel .review-studio .review-bar-left {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+@media (max-width: 480px) {
+  .feedback-chip-main {
+    gap: 4px 6px;
+  }
+  .feedback-chip-owner {
+    margin-left: 0;
+  }
+  .run-term-bar {
+    padding: 6px;
+  }
+  .sub-inspector {
+    padding: 8px;
+  }
+}
+
+/* Phase 2: Worktree-scoped Test, Preview, and Project Actions */
+.run-actions-panel {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--bg);
+}
+.run-actions-callout,
+.run-actions-approval {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.run-actions-approval {
+  flex-direction: column;
+}
+.run-actions-approval pre {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  width: 100%;
+  overflow-x: auto;
+}
+.run-action-proc-row {
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+}
+.run-action-pty {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.run-action-pty-body {
+  height: 160px;
+  min-height: 120px;
+  overflow: hidden;
+}
+
+/* Phase 3: Terminal search bar, passed-tools toggle, delivered evidence status */
+.run-term-find {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+}
+.run-term-find input[type="search"] {
+  flex: 1 1 140px;
+  min-width: 110px;
+}
+.agent-activity-filter {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px 0 4px;
+}
+.flow-note.is-delivered {
+  opacity: 0.92;
+}

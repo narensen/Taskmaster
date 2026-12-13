@@ -1,0 +1,102 @@
+/* Theme-aware semantic link accents (agent/thread, file/diff, terminal/preview).
+ * Subtle, WCAG AA+ contrast in both dark and light themes; rest of UI stays monochrome.
+ * Red is reserved exclusively for failed state, never agent identity.
+ */
+
+:root {
+  --sem-agent: #9ec5ff;
+  --sem-agent-hover: rgba(158, 197, 255, 0.12);
+  --sem-file: #7be0c3;
+  --sem-file-hover: rgba(123, 224, 195, 0.12);
+  --sem-runtime: #f2c47d;
+  --sem-runtime-hover: rgba(242, 196, 125, 0.12);
+  --sem-failed: #ff8b8b;
+  --sem-failed-hover: rgba(255, 139, 139, 0.12);
+}
+
+.theme-light,
+:root[data-theme="light"] {
+  --sem-agent: #1d4ed8;
+  --sem-agent-hover: rgba(29, 78, 216, 0.08);
+  --sem-file: #0f6b54;
+  --sem-file-hover: rgba(15, 107, 84, 0.08);
+  --sem-runtime: #8a4b08;
+  --sem-runtime-hover: rgba(138, 75, 8, 0.08);
+  --sem-failed: #b91c1c;
+  --sem-failed-hover: rgba(185, 28, 28, 0.08);
+}
+
+.tm-sem-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 1px 4px;
+  margin: -1px -2px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
+  font-size: 0.92em;
+  line-height: 1.35;
+  text-decoration: none;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background-color 120ms ease, text-decoration-color 120ms ease;
+}
+
+.tm-sem-link:hover {
+  text-decoration: underline;
+}
+
+.tm-sem-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+.tm-sem-link--agent {
+  color: var(--sem-agent);
+}
+.tm-sem-link--agent:hover {
+  background: var(--sem-agent-hover);
+}
+
+.tm-sem-link--file {
+  color: var(--sem-file);
+}
+.tm-sem-link--file:hover {
+  background: var(--sem-file-hover);
+}
+
+.tm-sem-link--runtime {
+  color: var(--sem-runtime);
+}
+.tm-sem-link--runtime:hover {
+  background: var(--sem-runtime-hover);
+}
+
+.tm-sem-link--failed {
+  color: var(--sem-failed);
+}
+.tm-sem-link--failed:hover {
+  background: var(--sem-failed-hover);
+}
+
+.tm-sem-link-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.tm-sem-link-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tm-sem-link-meta {
+  flex: none;
+  font-size: 0.85em;
+  opacity: 0.78;
+}

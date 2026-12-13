@@ -12,7 +12,6 @@ import {
   AppWindow,
   ArrowLeft,
   ArrowUp,
-  Bot as BotIcon,
   Camera,
   Check,
   CheckCircle2,
@@ -86,9 +85,10 @@ import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
 import { refreshProvider, useProviders, useSettings } from "../query";
 import { offeredModel, startingChoice, suggestLineup } from "../rolechoice";
-import { Link, navigate } from "../router";
+import { navigate } from "../router";
 import { useNarrow } from "../shell/useNarrow";
 import { botSubagentRoute } from "../run/Flow";
+import { SemanticLink } from "./SemanticLink";
 import { Switch } from "../ui";
 
 const QUICK_APPS = [
@@ -321,8 +321,9 @@ export function AssistantWorkspace({
     }
   }, [drawerOpen]);
   const [drawerTab, setDrawerTab] = useState<
-    "screen" | "canvas" | "pages" | "tasks" | "memory" | "routines" | "settings" | "logs"
+    "screen" | "canvas" | "pages" | "tasks" | "memory" | "routines" | "settings" | "logs" | "subagent"
   >("canvas");
+  const [inspectedAgent, setInspectedAgent] = useState<{ sessionId: string; agentId: string } | null>(null);
   const [botCards, setBotCards] = useState<BotCard[]>([]);
   const [botPages, setBotPages] = useState<BotPage[]>([]);
   const [botTasks, setBotTasks] = useState<BotTask[]>([]);
@@ -2231,18 +2232,20 @@ export function AssistantWorkspace({
                             <div className="comp-specialists-links" data-testid="comp-specialists">
                               {specialists.map((sp) => (
                                 <div key={sp.id} className="subagent-row-line">
-                                  <Link
+                                  <SemanticLink
+                                    kind="agent"
+                                    label={sp.name}
+                                    meta={sp.status === "working" || sp.status === "running" ? "running" : sp.status === "failed" ? "failed" : undefined}
+                                    failed={sp.status === "failed"}
                                     to={botSubagentRoute(turn.id, sp.id)}
                                     className={`subagent-inline-link state-${sp.status === "failed" ? "failed" : sp.status === "working" || sp.status === "running" ? "working" : "done"}`}
-                                    data-testid="bot-subagent-link"
-                                    title={`Open ${sp.name} (${sp.role}) in its own page`}
-                                  >
-                                    <BotIcon size={13} strokeWidth={1.85} className="subagent-link-ico" aria-hidden />
-                                    <span className="subagent-inline-title">{sp.name}</span>
-                                    {(sp.status === "working" || sp.status === "running") && (
-                                      <span className="subagent-live-dot" aria-label="running" />
-                                    )}
-                                  </Link>
+                                    testId="bot-subagent-link"
+                                    title={`Inspect ${sp.name} (${sp.role}) in side panel`}
+                                    onClick={() => {
+                                      setInspectedAgent({ sessionId: turn.id, agentId: sp.id });
+                                      openTool("subagent");
+                                    }}
+                                  />
                                   <span className="muted small">· {sp.role}</span>
                                   {sp.report && (
                                     <span className="muted small clip">{sp.report.split("\n")[0]}</span>
@@ -2614,6 +2617,7 @@ export function AssistantWorkspace({
                 <option value="routines">Routines{activeRoutineCount ? ` (${activeRoutineCount})` : ""}</option>
                 <option value="settings">Computer settings</option>
                 <option value="logs">Diagnostic logs</option>
+                {inspectedAgent && <option value="subagent">Subagent</option>}
               </select>
               {drawerTab === "screen" && isVirtual && (
                 <label className="comp-live-check small muted" title="Auto-refresh virtual screen">
@@ -2741,6 +2745,55 @@ export function AssistantWorkspace({
               </div>
             ) : drawerTab === "memory" ? (
               <UserMemoryPanel />
+            ) : drawerTab === "subagent" && inspectedAgent ? (
+              (() => {
+                const sess = turns.find((t) => t.id === inspectedAgent.sessionId);
+                const sp = (sess?.agents ?? []).find((item) => item.id === inspectedAgent.agentId);
+                if (!sp) {
+                  return <div className="comp-drawer-placeholder small muted">Subagent record is not loaded in this session.</div>;
+                }
+                const fullHref = botSubagentRoute(inspectedAgent.sessionId, sp.id);
+                const excerpt = (sp.report ?? "").trim();
+                return (
+                  <div className="sub-inspector" data-testid="bot-subagent-inspector">
+                    <div className="sub-inspector-head">
+                      <div className="sub-inspector-title-wrap">
+                        <strong>{sp.name}</strong>
+                        <div className="sub-inspector-meta small muted">
+                          <span>{sp.role}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{sp.status}</span>
+                          <span aria-hidden="true">·</span>
+                          <span data-testid="subagent-readonly-label">Read-only (provider-native)</span>
+                        </div>
+                      </div>
+                      <SemanticLink kind="agent" label="Open full view" to={fullHref} testId="subagent-open-full" />
+                    </div>
+                    <div className="sub-inspector-actions-bar">
+                      <button
+                        type="button"
+                        className="ghost small"
+                        data-testid="subagent-use-result"
+                        onClick={() => {
+                          const refLine = excerpt
+                            ? `[Subagent ${sp.name} (${sp.role})]\n${excerpt.slice(0, 800)}`
+                            : `[Subagent ${sp.name} (${sp.role}) — ${fullHref}]`;
+                          setDraft((prev) => (prev.trim() ? `${prev.trim()}\n\n${refLine}` : refLine));
+                          toast("Attached to parent draft", sp.name, 2000);
+                        }}
+                      >
+                        Use result in parent
+                      </button>
+                    </div>
+                    <p className="muted small">
+                      Provider-native bot specialists are read-only. Attach their output or send follow-ups in the parent chat.
+                    </p>
+                    <div className="sub-inspector-body">
+                      {excerpt ? <BotMarkdown text={excerpt} /> : <p className="muted small">No output reported yet.</p>}
+                    </div>
+                  </div>
+                );
+              })()
             ) : drawerTab === "logs" ? (
               <ComputerLogsPanel
                 refreshKey={

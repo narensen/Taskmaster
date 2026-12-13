@@ -71,6 +71,7 @@ pub mod memory;
 pub mod merge_queue;
 pub mod mesh;
 pub mod metrics;
+pub mod multi_repo;
 pub mod notify;
 pub mod owner_auth;
 pub mod plan_tools;

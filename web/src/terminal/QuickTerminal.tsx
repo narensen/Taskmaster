@@ -2,14 +2,20 @@
 // open project's folder, on the daemon's PTY. Several tabs; drag the top edge to resize;
 // the height is remembered. Hiding it keeps every shell running.
 
-import { Plus, X } from "lucide-react";
+import { FolderOpen, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type TerminalInfo } from "../api";
+import { api, type TerminalInfo, type WorktreeMissingInfo } from "../api";
 import { toast, useOn } from "../overlay";
 import { setPrefs, usePrefs } from "../prefs";
 import { useHealth, useSettings } from "../query";
 import { TerminalSession } from "./Xterm";
+import { isWorktreeMissing } from "./RunTerminalPane";
 import { MOD } from "../desktop";
+
+function activeRunFromUrl(): string | undefined {
+  const m = window.location.pathname.match(/^\/runs\/([^/]+)/);
+  return m?.[1] ? decodeURIComponent(m[1]) : undefined;
+}
 
 const MIN = 140;
 
@@ -24,16 +30,30 @@ export function QuickTerminal({ open, onClose }: { open: boolean; onClose: () =>
   const [height, setHeight] = useState(p.termHeight);
   const [alt, setAlt] = useState<Record<string, boolean>>({});
   const [loaded, setLoaded] = useState(false);
+  const [missing, setMissing] = useState<WorktreeMissingInfo | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const project = settings.data?.project ?? "";
+  const activeTab = tabs.find((t) => t.id === active);
+  const shownCwd = activeTab?.cwd || missing?.expected_cwd || project;
 
-  const add = useCallback(async () => {
+  const add = useCallback(async (fallbackProjectRoot = false) => {
+    const runId = activeRunFromUrl();
+    setMissing(null);
     try {
-      const t = await api.openTerminal(100, 20);
+      const t = await api.openTerminal(
+        100,
+        20,
+        runId ? { run_id: runId, fallback_project_root: fallbackProjectRoot } : undefined,
+      );
       setTabs((all) => [...all, t]);
       setActive(t.id);
     } catch (err) {
-      toast("The terminal did not open", err instanceof Error ? err.message : String(err));
+      const wm = isWorktreeMissing(err);
+      if (wm) {
+        setMissing(wm);
+      } else {
+        toast("The terminal did not open", err instanceof Error ? err.message : String(err));
+      }
     }
   }, []);
 
@@ -138,8 +158,8 @@ export function QuickTerminal({ open, onClose }: { open: boolean; onClose: () =>
             </button>
           )}
         </div>
-        <span className="qterm-cwd mono clip" title={project}>
-          {project}
+        <span className="qterm-cwd mono clip" title={shownCwd}>
+          {shownCwd}
         </span>
         <span className="qterm-hint">
           <kbd>esc</kbd> or <kbd>{MOD} J</kbd> hides it
@@ -153,6 +173,17 @@ export function QuickTerminal({ open, onClose }: { open: boolean; onClose: () =>
           <p className="qterm-none" role="status">
             The terminal is not available on Windows yet. Runs, previews, and everything else in Taskmaster work as usual.
           </p>
+        )}
+        {missing && (
+          <div className="run-term-missing" role="alert" data-testid="qterm-worktree-missing">
+            <p className="small">{missing.error}</p>
+            <p className="mono small muted">Expected: {missing.expected_cwd}</p>
+            <div className="row gap" style={{ marginTop: 8 }}>
+              <button type="button" className="primary small" onClick={() => void add(true)}>
+                <FolderOpen size={13} aria-hidden /> Open in project root
+              </button>
+            </div>
+          </div>
         )}
         {!unavailable && tabs.length === 0 && (
           <div className="qterm-skel" aria-hidden>

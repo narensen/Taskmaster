@@ -46,7 +46,7 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await bar.getByPlaceholder(/Paste GitHub or GitLab issue URL/).fill("https://github.com/acme/demo/issues/42");
   await bar.getByRole("button", { name: "Import", exact: true }).click();
   await expect(bar).toHaveCount(0);
-  await expect(page.getByRole("textbox")).toContainText("Closes #42");
+  await expect(page.getByRole("textbox", { name: /Describe/i })).toContainText("Closes #42");
 
   // 6. Computer Routines drawer schedules and persists a future task
   await open("/computer");
@@ -104,7 +104,7 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
 test("Composer slash commands, Swarm board API, and queued note promotion work end-to-end", async ({ open, openFixture, daemon, page }) => {
   // 1. Composer `/` triggers T3 Code parity slash commands and inserts prompt templates
   await open("/runs/new");
-  const box = page.getByRole("textbox");
+  const box = page.getByRole("textbox", { name: /Describe/i });
   await box.click();
   await page.keyboard.type("/swarm");
   const swarmOpt = page.getByRole("option", { name: /\/swarm/ });

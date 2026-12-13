@@ -5,6 +5,7 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, Check, ChevronRight, Square } from "lucide-react";
 import type { AgentEntry, LedgerEntry, RunDetail } from "../api";
+import { SemanticLink } from "../components/SemanticLink";
 import { Flow } from "./Flow";
 import { turnSurfaces, type Turn } from "./model";
 
@@ -21,6 +22,7 @@ export const PastTurn = memo(function PastTurn({
   ledger,
   onEditFromHere,
   onForkFromHere,
+  onOpenTurnDiff,
   reveal,
 }: {
   turn: Turn;
@@ -33,6 +35,7 @@ export const PastTurn = memo(function PastTurn({
   ledger: LedgerEntry[];
   onEditFromHere?: (turn: number, revertFiles: boolean) => void;
   onForkFromHere?: (turn: number) => void;
+  onOpenTurnDiff?: (turn: number) => void;
 }) {
   const [open, setOpen] = useState(!!reveal);
   const [blown, setBlown] = useState<Set<string>>(() => new Set(reveal ? [reveal] : []));
@@ -84,6 +87,17 @@ export const PastTurn = memo(function PastTurn({
       </button>
       {open && (
         <div className="past-turn-body">
+          {onOpenTurnDiff && (
+            <div className="past-turn-actions">
+              <SemanticLink
+                kind="file"
+                variant="diff"
+                label={`View turn ${turn.n} changes`}
+                testId={`past-turn-diff-${turn.n}`}
+                onClick={() => onOpenTurnDiff(turn.n)}
+              />
+            </div>
+          )}
           <Flow
             detail={past}
             list={list}

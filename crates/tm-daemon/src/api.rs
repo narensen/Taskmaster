@@ -590,6 +590,7 @@ impl Server {
         let _ = app.router.set(router.clone());
         app.spawn_alerts();
         crate::scheduler::spawn_runner(Arc::downgrade(&app));
+        ops::spawn_workflow_supervisor(Arc::downgrade(&app));
         crate::supabase::SupabaseBridge::spawn(app.clone());
         // Opened to LAN or Tailscale from Connect before: open it again.
         if let Ok(settings) = crate::settings::Settings::load(&app.project()) {
@@ -652,6 +653,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/templates", get(templates))
         .route("/api/projects", get(list_projects).post(create_project).layer(upload))
         .route("/api/projects/open", post(open_project))
+        .route("/api/runs/{id}/actions", get(desk::list_run_actions))
+        .route("/api/runs/{id}/actions/{action_id}/trust", post(desk::trust_run_action))
+        .route("/api/runs/{id}/actions/{action_id}/run", post(desk::run_run_action))
+        .route("/api/runs/{id}/actions/processes/{proc_id}/stop", post(desk::stop_run_action_process))
         .route("/api/project-config", get(desk::project_config))
         .route("/api/project-config/trust", post(desk::trust_project_config))
         .route("/api/project-config/generate", post(desk::generate_project_config))
@@ -691,6 +696,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/output/stream", get(desk::command_output_stream))
         .route("/api/runs/{id}/notes", get(desk::notes).post(desk::add_note))
         .route("/api/runs/{id}/notes/batch", post(desk::add_notes_batch))
+        .route("/api/runs/{id}/feedback/check", post(desk::check_feedback))
         .route("/api/runs/{id}/notes/{note}", post(desk::edit_note))
         .route("/api/runs/{id}/notes/{note}/promote", post(desk::promote_note))
         .route("/api/runs/{id}/notes/{note}/reorder", post(desk::reorder_note))
@@ -702,10 +708,20 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/runs/{id}/tour", get(desk::review_tour))
         .route("/api/runs/{id}/hunk", post(desk::apply_run_hunk))
         .route("/api/runs/{id}/pr", post(desk::open_pr))
+        .route("/api/runs/{id}/pr/prepare", get(desk::get_pr_prepare).post(desk::save_pr_prepare))
         .route("/api/runs/{id}/pr/stack", post(desk::open_stacked_prs))
         .route("/api/runs/{id}/preview", get(desk::preview).post(desk::start_preview))
         .route("/api/runs/{id}/preview/restart", post(desk::restart_preview))
         .route("/api/runs/{id}/preview/stop", post(desk::stop_preview))
+        .route("/api/runs/{id}/preview/control", get(desk::preview_control))
+        .route("/api/runs/{id}/preview/takeover", post(desk::preview_takeover))
+        .route("/api/runs/{id}/preview/return", post(desk::preview_return))
+        .route("/api/runs/{id}/preview/agent-action", post(desk::preview_agent_action))
+        .route("/api/prs/hub", get(desk::pr_hub))
+        .route("/api/multi-repo/tasks", get(desk::list_multi_repo_tasks).post(desk::create_multi_repo_task))
+        .route("/api/multi-repo/tasks/{id}/retry", post(desk::retry_multi_repo_task))
+        .route("/api/multi-repo/tasks/{id}/diff", get(desk::multi_repo_task_diff))
+        .route("/api/multi-repo/tasks/{id}/cleanup", post(desk::cleanup_multi_repo_task))
         .route("/api/runs/{id}/preview/capture", post(desk::preview_capture))
         .route("/api/runs/{id}/preview/record", post(desk::preview_record))
         .route("/api/runs/{id}/preview/cookies", post(desk::preview_cookies))
@@ -930,6 +946,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/workflows", get(ops::list_workflows).post(ops::upsert_workflow))
         .route("/api/workflows/{id}", axum::routing::delete(ops::delete_workflow))
         .route("/api/workflows/{id}/trigger", post(ops::trigger_workflow))
+        .route("/api/workflows/executions/{id}/recover", post(ops::recover_workflow_execution))
         .route("/api/ops/cred-proxy/rules", get(ops::list_cred_rules).post(ops::upsert_cred_rule))
         .route("/api/ops/cred-proxy/rules/{id}", axum::routing::delete(ops::delete_cred_rule))
         .route("/api/ops/cred-proxy/request", post(ops::cred_proxy_request))
@@ -1248,6 +1265,7 @@ async fn json_errors(request: Request, next: Next) -> Response {
     reply
 }
 
+#[derive(Debug)]
 pub(crate) struct ApiError(StatusCode, pub(crate) String);
 
 pub(crate) fn fail(status: StatusCode, message: impl Into<String>) -> ApiError {
@@ -1912,6 +1930,45 @@ impl App {
                     SCOPED_PROJECT.sync_scope(settle_ctx, || settler.auto_settle(&run, false))
                 })
                 .await;
+                // Phase 2: honor `stop_on_settle` and trusted `run_on_settle` project actions.
+                let _stopped = app.terms.stop_run_settle_actions(&id);
+                let settle_project = app.project();
+                let settle_cwd = terms::resolve_terminal_cwd(&app, Some(&id), None, true)
+                    .ok()
+                    .and_then(Result::ok)
+                    .map(|r| r.cwd)
+                    .unwrap_or_else(|| settle_project.clone());
+                let extras = crate::project_config::load_extras(&settle_project);
+                for act in extras.actions.into_iter().filter(|a| a.run_on_settle && !a.command.trim().is_empty()) {
+                    if crate::project_config::is_action_trusted(&settle_project, &act.id, &act.command) {
+                        let cwd = settle_cwd.clone();
+                        let cmd = act.command.clone();
+                        let _ = tokio::task::spawn_blocking(move || crate::project_config::run_setup(&cwd, &cmd)).await;
+                    }
+                }
+                ops::on_child_run_settled(&app, &id).await;
+                if let Ok(Some(replayed)) = app.replay(&id)
+                    && matches!(replayed.phase, RunPhase::Done | RunPhase::Failed)
+                {
+                    let cancelled = app
+                        .records()
+                        .events(&id)
+                        .ok()
+                        .and_then(|ev| ev.last().cloned())
+                        == Some(tm_core::Event::Cancelled);
+                    ops::fire_event_workflows(
+                        &app,
+                        "run_done",
+                        &format!("run_done:{id}"),
+                        json!({
+                            "run_id": id,
+                            "phase": format!("{:?}", replayed.phase).to_lowercase(),
+                            "ok": replayed.phase == RunPhase::Done && !cancelled,
+                            "cancelled": cancelled,
+                        }),
+                    )
+                    .await;
+                }
             }
         }));
         Ok(())
@@ -2095,7 +2152,7 @@ impl App {
                 let failed = (run.phase == RunPhase::Failed).then(|| self.records().status(id).ok().flatten()).flatten();
                 let error = failed.as_ref().and_then(|status| status["error"].as_str()).map(str::to_string)
                     .or_else(|| (run.phase == RunPhase::Failed).then(|| "the run did not pass its checks".to_string()));
-                let handoff = crate::handoff::take(&self.records(), id);
+                let handoff = crate::handoff::peek_pending_text(&self.records(), id);
                 let plan = crate::turns::turn_plan(turn, &notes_taken, request.prompt.as_deref(), run.plan.as_ref(), error.as_deref(), handoff.as_deref());
                 let (agent, fields) = crate::turns::turn_entry(turn, mode, &notes_taken);
                 live.push_held(&notes, id, &agent, "turn", fields);

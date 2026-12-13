@@ -1138,6 +1138,20 @@ pub async fn drive(config: Config, harnesses: Harnesses) -> anyhow::Result<Outco
         last_budget_pause: None,
     };
     driver.open_tree(meta.base.as_deref())?;
+    let initial_turn = driver
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::FollowUp | Event::AgentTurn { .. }))
+        .count()
+        + 1;
+    if !crate::checkpoints::exists(&driver.project, &driver.id, initial_turn) {
+        let _ = crate::checkpoints::capture(&driver.tree, &driver.id, initial_turn);
+    }
+    if let Some(ref b) = driver.branch
+        && !crate::checkpoints::branch_exists(&driver.project, &driver.id, initial_turn)
+    {
+        let _ = crate::checkpoints::capture_branch(&driver.project, &driver.id, initial_turn, b);
+    }
     driver.flow_tools.set_flow_root(driver.tree.clone());
     driver.dev_tools.set_root(driver.tree.clone());
     driver.agent_tools.set_root(driver.tree.clone());
@@ -3088,6 +3102,16 @@ impl Driver {
             self.checkpoint("done");
         }
         self.settle_commons(ok)?;
+        let completed_turn = self
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::FollowUp | Event::AgentTurn { .. }))
+            .count()
+            + 1;
+        let _ = crate::checkpoints::capture_after(&self.tree, &self.id, completed_turn);
+        if let Some(ref b) = self.branch {
+            let _ = crate::checkpoints::capture_branch_after(&self.project, &self.id, completed_turn, b);
+        }
         let had_branch = self.branch.is_some();
         self.deliver(ok);
         if ok && !had_branch {
@@ -4118,6 +4142,9 @@ impl Driver {
             eprintln!("taskmaster: {page} was built against an amended entry; discarding it");
             self.push_event(Event::WorkerFinished { page, outcome: WorkerOutcome::Passed })?;
             return Ok(());
+        }
+        if products.iter().any(|(_, p)| p.answer.ok) {
+            let _ = crate::handoff::acknowledge_pending(&self.records, &self.id, &format!("worker:{page}"));
         }
         let text = products.iter().map(|(_, p)| p.answer.text.as_str()).collect::<Vec<_>>().join("\n");
         let refused: Vec<String> = products.iter().flat_map(|(_, p)| p.answer.refused.iter().cloned()).collect();
@@ -8655,7 +8682,7 @@ impl Driver {
     /// What earlier attempts at this page did, plus any cross-harness / fork handoff.
     fn handoff(&self, page: &str, tier: Tier) -> anyhow::Result<String> {
         let mut out = String::new();
-        if let Some(packet) = crate::handoff::take(&self.records, &self.id) {
+        if let Some(packet) = crate::handoff::peek_pending_text(&self.records, &self.id) {
             out.push_str(&crate::handoff::brief_section(&packet));
         }
         let attempts = self.records.attempts(&self.id, page)?;
@@ -8848,12 +8875,16 @@ impl Driver {
             "Read these notes and decide what the agents should do next. Reply in plain text. Do not edit files.\n\n",
         );
         for note in &notes {
-            brief.push_str(&format!("- to {}: {}\n", note.to, note.text.trim()));
+            brief.push_str(&format!("- to {}: {}\n", note.to, note.format_with_context()));
         }
         // A9: after a switch of providers, the master reads what the earlier ones left.
-        if let Some(handoff) = crate::handoff::take(&self.records, &self.id) {
+        // Peek before calling; acknowledge ONLY once the master replies cleanly.
+        let had_handoff = if let Some(handoff) = crate::handoff::peek_pending_text(&self.records, &self.id) {
             brief.push_str(&crate::handoff::brief_section(&handoff));
-        }
+            true
+        } else {
+            false
+        };
         let worktree = self.fresh_worktree("notes")?;
         let mut request = self.read_request(
             &worktree,
@@ -8870,6 +8901,9 @@ impl Driver {
         self.charge(&bill, &answer)?;
         if !answer.ok {
             bail!("the master did not finish reading the notes");
+        }
+        if had_handoff {
+            let _ = crate::handoff::acknowledge_pending(&self.records, &self.id, "master");
         }
         Ok(Some(answer.text))
     }
@@ -9652,6 +9686,29 @@ impl Driver {
                 bail!("taskmaster.yaml setup `{setup_cmd}` failed: {}", clip(output.trim(), 500));
             }
         }
+        // Phase 2: honor trusted `run_on_worktree_create` project actions (from t3.json / extras).
+        let extras = crate::project_config::load_extras(&self.project);
+        for act in extras.actions.into_iter().filter(|a| a.run_on_worktree_create && !a.command.trim().is_empty()) {
+            if crate::project_config::is_action_trusted(&self.project, &act.id, &act.command) {
+                self.terminal(
+                    "command",
+                    serde_json::json!({ "command": act.command, "cwd": path.display().to_string(), "action": act.name }),
+                );
+                let (ok, output) = crate::project_config::run_setup(&path, &act.command)?;
+                self.terminal("output", serde_json::json!({ "ok": ok, "text": output }));
+                if !ok {
+                    bail!("worktree-create action `{}` failed: {}", act.name, clip(output.trim(), 500));
+                }
+            } else {
+                self.terminal(
+                    "output",
+                    serde_json::json!({
+                        "ok": false,
+                        "text": format!("Skipped untrusted worktree-create action `{}` (`{}`); approve it in Actions to enable.", act.name, act.command)
+                    }),
+                );
+            }
+        }
         let pre = snapshot_setup_artifacts(&path);
         if !pre.is_empty() {
             self.setup_artifacts.insert(path.clone(), pre);
@@ -9847,7 +9904,7 @@ impl Driver {
         self.refresh_env_hint();
         let pending: Vec<crate::live::Note> = self.live.notes(&self.id).into_iter().filter(|note| !note.delivered).collect();
         let turn = self.events.iter().filter(|event| matches!(event, Event::FollowUp | Event::AgentTurn { .. })).count() + 2;
-        let _ = crate::checkpoints::capture(&self.project, &self.id, turn);
+        let _ = crate::checkpoints::capture(&self.tree, &self.id, turn);
         if let Some(ref b) = self.branch {
             let _ = crate::checkpoints::capture_branch(&self.project, &self.id, turn, b);
         }
@@ -9861,7 +9918,7 @@ impl Driver {
         let taken = self.live.take_fresh_where(&self.id, |_| true);
         let failed = (self.run.phase == RunPhase::Failed).then_some("the run did not pass its checks");
         let asked = self.records.request(&self.id).ok().flatten().and_then(|request| request.prompt).or_else(|| self.config.prompt.clone());
-        let handoff = crate::handoff::take(&self.records, &self.id);
+        let handoff = crate::handoff::peek_pending_text(&self.records, &self.id);
         let plan = crate::turns::turn_plan(turn, &taken, asked.as_deref(), self.run.plan.as_ref(), failed, handoff.as_deref());
         let (agent, fields) = crate::turns::turn_entry(turn, mode, &taken);
         self.live.push(&self.id, &agent, "turn", fields);

@@ -555,6 +555,12 @@ pub struct NoteBody {
     /// Queue until the active run settles instead of steering the running master (A1).
     #[serde(default)]
     queued: bool,
+    /// Structured feedback attachments (diff, terminal, preview, subagent).
+    #[serde(default)]
+    context: Vec<tm_core::FeedbackContext>,
+    /// Client-generated idempotency key so retries never deliver the same feedback twice.
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 pub fn valid_recipient(to: &str) -> bool {
@@ -566,8 +572,8 @@ pub async fn add_note(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>,
     if !valid_recipient(&body.to) {
         return Err(fail(StatusCode::BAD_REQUEST, "a note goes to master, workers, page:<id>, reviewer or verifier"));
     }
-    if body.text.trim().is_empty() {
-        return Err(fail(StatusCode::BAD_REQUEST, "a note needs text"));
+    if body.text.trim().is_empty() && body.context.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "a note needs text or attached context"));
     }
     let mode = body.mode.as_deref().map(str::trim).filter(|m| !m.is_empty());
     if let Some(mode) = mode
@@ -575,9 +581,21 @@ pub async fn add_note(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>,
     {
         return Err(fail(StatusCode::BAD_REQUEST, format!("unknown mode `{mode}`: use `auto`, `code` or `agent`")));
     }
-    let note = app.live().add_note_full(&id, &body.to, body.text.trim(), mode, body.queued)?;
-    app.live().notify_events(&id);
-    app.wake_for_note(&id)?;
+    let (note, created) = app.live().add_note_with_context(
+        &id,
+        &body.to,
+        body.text.trim(),
+        mode,
+        body.queued,
+        body.context,
+        body.client_id.as_deref(),
+    )?;
+    if created {
+        app.live().notify_events(&id);
+        if !body.queued {
+            app.wake_for_note(&id)?;
+        }
+    }
     ok(json!(note))
 }
 
@@ -595,17 +613,23 @@ pub struct BatchCommentItem {
 pub struct BatchNoteItem {
     to: String,
     text: String,
+    #[serde(default)]
+    context: Vec<tm_core::FeedbackContext>,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct BatchNotesBody {
-    /// Optional pre-grouped notes (`{ to, text }`).
+    /// Optional pre-grouped notes (`{ to, text, context?, client_id? }`).
     notes: Vec<BatchNoteItem>,
     /// Optional diff line comments (`{ file, line, text, to? }`) automatically grouped by owning worker.
     comments: Vec<BatchCommentItem>,
     mode: Option<String>,
     queued: bool,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 /// O3: Batched diff review — groups comments by owning worker (one note per worker carrying every
@@ -623,20 +647,28 @@ pub async fn add_notes_batch(
         return Err(fail(StatusCode::BAD_REQUEST, format!("unknown mode `{mode}`: use `auto`, `code` or `agent`")));
     }
 
-    let mut to_send: Vec<(String, String)> = Vec::new();
-    for item in body.notes {
+    let mut to_send: Vec<(String, String, Vec<tm_core::FeedbackContext>, Option<String>)> = Vec::new();
+    for (idx, item) in body.notes.into_iter().enumerate() {
         let to = item.to.trim();
         let text = item.text.trim();
         if !valid_recipient(to) {
             return Err(fail(StatusCode::BAD_REQUEST, format!("invalid note recipient `{to}`")));
         }
-        if !text.is_empty() {
-            to_send.push((to.to_string(), text.to_string()));
+        if !text.is_empty() || !item.context.is_empty() {
+            let cid = item.client_id.or_else(|| {
+                body.client_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|base| format!("{base}:n{idx}"))
+            });
+            to_send.push((to.to_string(), text.to_string(), item.context, cid));
         }
     }
 
     if !body.comments.is_empty() {
-        let mut grouped: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+        let mut grouped: std::collections::BTreeMap<String, (Vec<String>, Vec<tm_core::FeedbackContext>)> =
+            std::collections::BTreeMap::new();
         for c in body.comments {
             let text = c.text.trim();
             if text.is_empty() {
@@ -656,11 +688,30 @@ pub async fn add_notes_batch(
             } else {
                 format!("- {} — {}", c.file.trim(), text)
             };
-            grouped.entry(target).or_default().push(anchor);
+            let entry = grouped.entry(target.clone()).or_default();
+            entry.0.push(anchor);
+            if !c.file.trim().is_empty() {
+                entry.1.push(tm_core::FeedbackContext::Diff {
+                    path: c.file.trim().to_string(),
+                    revision: None,
+                    side: Some("new".into()),
+                    start_line: (c.line > 0).then_some(c.line),
+                    end_line: (c.line > 0).then_some(c.line),
+                    excerpt: None,
+                    note: Some(text.to_string()),
+                    owner: Some(target),
+                });
+            }
         }
-        for (target, lines) in grouped {
+        for (idx, (target, (lines, ctx))) in grouped.into_iter().enumerate() {
             let combined = format!("Review comments ({}):\n{}", lines.len(), lines.join("\n"));
-            to_send.push((target, combined));
+            let cid = body
+                .client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|base| format!("{base}:c{idx}:{target}"));
+            to_send.push((target, combined, ctx, cid));
         }
     }
 
@@ -669,32 +720,298 @@ pub async fn add_notes_batch(
     }
 
     let mut created = Vec::with_capacity(to_send.len());
-    for (to, text) in to_send {
-        let note = app.live().add_note_full(&id, &to, &text, mode, body.queued)?;
+    let mut any_new = false;
+    for (to, text, context, client_id) in to_send {
+        let (note, is_new) = app.live().add_note_with_context(
+            &id,
+            &to,
+            &text,
+            mode,
+            body.queued,
+            context,
+            client_id.as_deref(),
+        )?;
+        any_new |= is_new;
         created.push(note);
     }
-    app.live().notify_events(&id);
-    app.wake_for_note(&id)?;
-    ok(json!({ "count": created.len(), "notes": created }))
+    if any_new {
+        app.live().notify_events(&id);
+        if !body.queued {
+            app.wake_for_note(&id)?;
+        }
+    }
+    ok(json!({ "count": created.len(), "notes": created, "deduplicated": !any_new }))
 }
 
-fn owner_for_file(run: &tm_core::Run, file: &str) -> String {
-    if let Some(plan) = &run.plan {
-        for page in &plan.pages {
-            if let Ok(glob) = globset::Glob::new(&page.owned_glob)
-                && glob.compile_matcher().is_match(file)
-            {
-                return plan.agent_id(page, None);
+fn is_single_direct_agent_plan(plan: &tm_core::Plan) -> bool {
+    plan.pages.len() == 1
+        && (plan.pages[0].id == "agent" || plan.pages[0].id.starts_with("agent-"))
+}
+
+fn owners_for_file(run: &tm_core::Run, file: &str) -> Vec<String> {
+    let mut owners = Vec::new();
+    let Some(plan) = &run.plan else {
+        return owners;
+    };
+    if is_single_direct_agent_plan(plan) {
+        return vec!["master".to_string()];
+    }
+    for page in &plan.pages {
+        if let Ok(glob) = globset::Glob::new(&page.owned_glob)
+            && glob.compile_matcher().is_match(file)
+        {
+            let id = plan.agent_id(page, None);
+            if !owners.contains(&id) {
+                owners.push(id);
             }
         }
+    }
+    if owners.is_empty() {
         for page in &plan.pages {
             let prefix = page.owned_glob.split('*').next().unwrap_or("").trim_end_matches('/');
             if !prefix.is_empty() && file.starts_with(prefix) {
-                return plan.agent_id(page, None);
+                let id = plan.agent_id(page, None);
+                if !owners.contains(&id) {
+                    owners.push(id);
+                }
             }
         }
     }
-    "master".to_string()
+    owners
+}
+
+fn owners_for_route(run: &tm_core::Run, route: &str) -> Vec<String> {
+    let mut owners = Vec::new();
+    let Some(plan) = &run.plan else {
+        return owners;
+    };
+    if is_single_direct_agent_plan(plan) {
+        return vec!["master".to_string()];
+    }
+    let target = route.split(['?', '#']).next().unwrap_or(route).trim();
+    let norm = if target.len() > 1 {
+        target.trim_end_matches('/')
+    } else {
+        target
+    };
+    for page in &plan.pages {
+        let page_route = page.route.trim();
+        let page_norm = if page_route.len() > 1 {
+            page_route.trim_end_matches('/')
+        } else {
+            page_route
+        };
+        if !page_norm.is_empty() && page_norm == norm {
+            let id = plan.agent_id(page, None);
+            if !owners.contains(&id) {
+                owners.push(id);
+            }
+        }
+    }
+    owners
+}
+
+fn owner_for_file(run: &tm_core::Run, file: &str) -> String {
+    owners_for_file(run, file)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "master".to_string())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct FeedbackCheckBody {
+    context: Vec<tm_core::FeedbackContext>,
+}
+
+fn current_run_revision(
+    project: &Path,
+    run_id: &str,
+    meta: Option<&crate::store::Meta>,
+    status: Option<&Value>,
+) -> Option<String> {
+    let tree = crate::git::worktree_dir(project, run_id, "tree");
+    if tree.is_dir()
+        && let Ok(head) = crate::git::head(&tree)
+        && !head.trim().is_empty()
+    {
+        return Some(head.trim().to_string());
+    }
+    if let Some(branch) = meta.and_then(|m| m.branch.as_deref())
+        && let Ok(rev) = crate::git::git(project, &["rev-parse", branch])
+        && !rev.trim().is_empty()
+    {
+        return Some(rev.trim().to_string());
+    }
+    if let Some(head) = status
+        .and_then(|s| s["merged_head"].as_str().or_else(|| s["merge_commit"].as_str()))
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(head.trim().to_string());
+    }
+    crate::git::head(project).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn check_diff_anchor_staleness(
+    project: &Path,
+    run_id: &str,
+    path: &str,
+    revision: Option<&str>,
+    end_line: Option<u32>,
+    current_rev: Option<&str>,
+) -> (bool, Option<String>) {
+    if let (Some(rev), Some(cur)) = (
+        revision.map(str::trim).filter(|s| !s.is_empty()),
+        current_rev.map(str::trim).filter(|s| !s.is_empty()),
+    ) && !cur.starts_with(rev)
+        && !rev.starts_with(cur)
+    {
+        let short_rev: String = rev.chars().take(8).collect();
+        let short_cur: String = cur.chars().take(8).collect();
+        return (
+            true,
+            Some(format!(
+                "Captured at revision {short_rev}, but the run is now at {short_cur}. Re-check line numbers before sending."
+            )),
+        );
+    }
+    if !path.trim().is_empty() && !path.contains("..") {
+        let tree = crate::git::worktree_dir(project, run_id, "tree");
+        let candidate = if tree.is_dir() { tree.join(path) } else { project.join(path) };
+        if let Ok(content) = std::fs::read_to_string(&candidate) {
+            if let Some(end) = end_line {
+                let line_count = content.lines().count() as u32;
+                if end > line_count && line_count > 0 {
+                    return (
+                        true,
+                        Some(format!(
+                            "`{path}` now has {line_count} lines, so line {end} may no longer match."
+                        )),
+                    );
+                }
+            }
+        } else if end_line.is_some() {
+            return (
+                true,
+                Some(format!("`{path}` is not present in the active tree; the anchor may be stale.")),
+            );
+        }
+    }
+    (false, None)
+}
+
+/// `POST /api/runs/{id}/feedback/check`: resolve owning worker(s), ambiguity, and anchor staleness
+/// for every attached feedback item before sending.
+pub async fn check_feedback(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<FeedbackCheckBody>,
+) -> Reply {
+    let run = app.known(&id)?;
+    let project = app.project();
+    let meta = app.records().meta(&id).ok().flatten();
+    let status = app.records().status(&id).ok().flatten();
+    let current_rev = current_run_revision(&project, &id, meta.as_ref(), status.as_ref());
+
+    let available_workers: Vec<String> = run
+        .plan
+        .as_ref()
+        .map(|plan| {
+            let mut ids: Vec<String> = plan.pages.iter().map(|p| plan.agent_id(p, None)).collect();
+            ids.insert(0, "master".to_string());
+            ids
+        })
+        .unwrap_or_else(|| vec!["master".to_string()]);
+
+    let mut items = Vec::with_capacity(body.context.len());
+    for (index, item) in body.context.iter().enumerate() {
+        let (owners, explicit_owner, stale, stale_reason) = match item {
+            tm_core::FeedbackContext::Diff {
+                path,
+                revision,
+                end_line,
+                owner,
+                ..
+            } => {
+                let owners = owners_for_file(&run, path.trim());
+                let (stale, stale_reason) = check_diff_anchor_staleness(
+                    &project,
+                    &id,
+                    path.trim(),
+                    revision.as_deref(),
+                    *end_line,
+                    current_rev.as_deref(),
+                );
+                (owners, owner.clone(), stale, stale_reason)
+            }
+            tm_core::FeedbackContext::Preview {
+                route,
+                source_file,
+                owner,
+                ..
+            } => {
+                let mut owners = source_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|f| owners_for_file(&run, f))
+                    .unwrap_or_default();
+                if owners.is_empty() {
+                    owners = owners_for_route(&run, route);
+                }
+                (owners, owner.clone(), false, None)
+            }
+            tm_core::FeedbackContext::Terminal { worker_id, .. } => {
+                let owners = worker_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|w| valid_recipient(w))
+                    .map(|w| vec![w.to_string()])
+                    .unwrap_or_default();
+                (owners, None, false, None)
+            }
+            tm_core::FeedbackContext::Subagent { .. } => (vec!["master".to_string()], None, false, None),
+        };
+
+        let valid_override = explicit_owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| valid_recipient(o))
+            .map(str::to_string);
+
+        let ambiguous = owners.len() > 1 && valid_override.is_none();
+        let resolved_owner = if let Some(ov) = valid_override {
+            Some(ov)
+        } else if owners.len() == 1 {
+            Some(owners[0].clone())
+        } else if owners.is_empty() {
+            Some("master".to_string())
+        } else {
+            None
+        };
+
+        let all_owners = if owners.is_empty() {
+            vec!["master".to_string()]
+        } else {
+            owners
+        };
+
+        items.push(json!({
+            "index": index,
+            "owner": resolved_owner,
+            "owners": all_owners,
+            "ambiguous": ambiguous,
+            "stale": stale,
+            "stale_reason": stale_reason,
+            "current_revision": current_rev,
+        }));
+    }
+
+    ok(json!({
+        "current_revision": current_rev,
+        "available_workers": available_workers,
+        "items": items,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -702,6 +1019,8 @@ fn owner_for_file(run: &tm_core::Run, file: &str) -> String {
 pub struct EditNote {
     text: Option<String>,
     queued: Option<bool>,
+    #[serde(default)]
+    context: Option<Vec<tm_core::FeedbackContext>>,
 }
 
 pub async fn edit_note(
@@ -710,11 +1029,11 @@ pub async fn edit_note(
     body: Option<Json<EditNote>>,
 ) -> Reply {
     app.known(&id)?;
-    let (text, queued) = match body {
-        Some(Json(b)) => (b.text.filter(|t| !t.trim().is_empty()), b.queued),
-        None => (None, None),
+    let (text, queued, context) = match body {
+        Some(Json(b)) => (b.text.filter(|t| !t.trim().is_empty()), b.queued, b.context),
+        None => (None, None, None),
     };
-    if app.live().edit_note_full(&id, &note, text.as_deref(), queued)? {
+    if app.live().edit_note_with_context(&id, &note, text.as_deref(), queued, context)? {
         app.live().notify_events(&id);
         if queued == Some(false) {
             app.wake_for_note(&id)?;
@@ -1020,29 +1339,96 @@ pub async fn diff_cached(
 
 fn diff_value(app: &Arc<App>, id: &str, query: &HashMap<String, String>) -> Result<Value, ApiError> {
     app.known(id)?;
-    let meta = app.records().meta(id)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "this run has not started building"))?;
+    let scope = query.get("scope").map(String::as_str).unwrap_or("run");
+    let meta = app.records().meta(id)?;
+
+    if scope == "turn" {
+        let turns = crate::checkpoints::list(&app.project(), id);
+        let events = app.records().events(id).unwrap_or_default();
+        let latest_turn = events
+            .iter()
+            .filter(|e| matches!(e, tm_core::Event::FollowUp | tm_core::Event::AgentTurn { .. }))
+            .count()
+            + 1;
+        let requested_turn = match query.get("turn") {
+            Some(raw) => raw
+                .parse::<usize>()
+                .ok()
+                .filter(|&t| t >= 1)
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "turn must be a positive integer"))?,
+            None => turns
+                .iter()
+                .rev()
+                .find(|c| c.has_turn_diff)
+                .map(|c| c.turn)
+                .unwrap_or(latest_turn),
+        };
+        let base = meta.as_ref().and_then(|m| m.base.clone()).unwrap_or_default();
+        let branch = meta.as_ref().and_then(|m| m.branch.clone()).unwrap_or_default();
+        return match crate::checkpoints::turn_range(&app.project(), id, requested_turn) {
+            crate::checkpoints::TurnDiffRange::Available { before, after, source } => {
+                let text = crate::git::project_diff(&app.project(), &["--no-color", &before, &after], &[])
+                    .map_err(|err| fail(StatusCode::CONFLICT, redact(&err.to_string())))?;
+                let text = crate::git::unroot_worktrees(&app.project(), &text);
+                Ok(json!({
+                    "scope": "turn",
+                    "turn": requested_turn,
+                    "available": true,
+                    "source": source,
+                    "before": before,
+                    "after": after,
+                    "revision": after,
+                    "base": base,
+                    "branch": branch,
+                    "diff": text,
+                    "turns": turns,
+                }))
+            }
+            crate::checkpoints::TurnDiffRange::Unavailable { reason } => Ok(json!({
+                "scope": "turn",
+                "turn": requested_turn,
+                "available": false,
+                "reason": reason,
+                "base": base,
+                "branch": branch,
+                "diff": "",
+                "turns": turns,
+            })),
+        };
+    }
+
+    let meta = meta.ok_or_else(|| fail(StatusCode::NOT_FOUND, "this run has not started building"))?;
     let (Some(base), Some(branch)) = (meta.base.clone(), meta.branch.clone()) else {
         return Err(fail(StatusCode::CONFLICT, "this run built in the project's own working tree, so it has no branch to compare"));
     };
-    let scope = query.get("scope").map(String::as_str).unwrap_or("run");
     // After a merge the branch is gone; its last commit was kept.
     let head = run_head(app, id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
+    let head_rev = crate::git::git(&app.project(), &["rev-parse", "--verify", "--quiet", &head])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| head.clone());
     let files = match scope {
         "run" => Vec::new(),
-        "page" => {
-            let page = query.get("page").filter(|page| valid_key(page)).ok_or_else(|| fail(StatusCode::BAD_REQUEST, "name a page"))?;
-            let files = app.records().page_files(id, page)?;
+        "page" | "worker" => {
+            let raw = query
+                .get("page")
+                .or_else(|| query.get("worker"))
+                .map(|s| s.strip_prefix("page:").or_else(|| s.strip_prefix("unit:")).unwrap_or(s))
+                .filter(|page| valid_key(page))
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "name a page or worker"))?;
+            let files = app.records().page_files(id, raw)?;
             if files.is_empty() {
-                return Ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": "" }));
+                return Ok(json!({ "scope": scope, "available": true, "revision": head_rev, "base": base, "branch": branch, "diff": "" }));
             }
             files
         }
-        _ => return Err(fail(StatusCode::BAD_REQUEST, "scope is run or page; an attempt's diff is in its attempts")),
+        _ => return Err(fail(StatusCode::BAD_REQUEST, "scope is run, page, worker, or turn; an attempt's diff is in its attempts")),
     };
     let text = crate::git::project_diff(&app.project(), &["--no-color", &base, &head], &files)
         .map_err(|err| fail(StatusCode::CONFLICT, redact(&err.to_string())))?;
     let text = crate::git::unroot_worktrees(&app.project(), &text);
-    Ok(json!({ "scope": scope, "base": base, "branch": branch, "diff": text }))
+    Ok(json!({ "scope": scope, "available": true, "revision": head_rev, "base": base, "branch": branch, "diff": text }))
 }
 
 /// Fast per-page `+added / -removed` line counts for a run branch using `git diff --numstat`.
@@ -1192,12 +1578,253 @@ pub fn pr_text(id: &str, prompt: Option<&str>, plan: &tm_core::Plan) -> (String,
     (title, body)
 }
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PrPreparation {
+    pub remote: String,
+    pub base_branch: String,
+    pub branch: String,
+    pub reviewed_head_sha: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_head_sha: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+    pub reviewed_at: String,
+}
+
+fn pr_prep_path(project: &Path, run_id: &str) -> std::path::PathBuf {
+    project.join(".taskmaster").join("runs").join(run_id).join("pr_prep.json")
+}
+
+fn load_pr_prep(project: &Path, run_id: &str) -> Option<PrPreparation> {
+    std::fs::read_to_string(pr_prep_path(project, run_id))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+}
+
+fn save_pr_prep_file(project: &Path, run_id: &str, prep: &PrPreparation) -> Result<(), String> {
+    let path = pr_prep_path(project, run_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create pr_prep dir: {e}"))?;
+    }
+    let data = serde_json::to_string_pretty(prep).map_err(|e| format!("cannot serialize pr_prep: {e}"))?;
+    std::fs::write(&path, data).map_err(|e| format!("cannot write pr_prep: {e}"))
+}
+
+fn list_git_remotes(project: &Path) -> Vec<String> {
+    git(project, &["remote"])
+        .ok()
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn list_git_branches(project: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(raw) = git(project, &["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes"]) {
+        for line in raw.lines().map(str::trim).filter(|l| !l.is_empty() && !l.ends_with("/HEAD")) {
+            let clean = line
+                .split_once('/')
+                .filter(|(prefix, _)| !prefix.eq_ignore_ascii_case("taskmaster"))
+                .map(|(_, rest)| rest)
+                .unwrap_or(line);
+            if !clean.starts_with("taskmaster/") && !out.iter().any(|b| b == clean) {
+                out.push(clean.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_full_sha(project: &Path, rev: &str) -> Option<String> {
+    git(project, &["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_base_branch(project: &Path, remote: &str, branches: &[String]) -> Option<String> {
+    if !remote.is_empty()
+        && let Ok(sym) = git(project, &["symbolic-ref", "--short", &format!("refs/remotes/{remote}/HEAD")])
+    {
+        let trimmed = sym.trim();
+        let name = trimmed.strip_prefix(&format!("{remote}/")).unwrap_or(trimmed);
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    if let Ok(cur) = git(project, &["symbolic-ref", "--short", "HEAD"]) {
+        let cur = cur.trim();
+        if !cur.is_empty() && !cur.starts_with("taskmaster/") {
+            return Some(cur.to_string());
+        }
+    }
+    for cand in ["main", "master", "develop"] {
+        if branches.iter().any(|b| b == cand) {
+            return Some(cand.to_string());
+        }
+    }
+    branches.first().cloned()
+}
+
+/// `GET /api/runs/{id}/pr/prepare` — inspect git remotes, base branches, current vs reviewed head SHA,
+/// and saved PR preparation before publishing.
+pub async fn get_pr_prepare(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let run = app.known(&id)?;
+    let plan = run.plan.clone().unwrap_or_default();
+    let meta = app.records().meta(&id)?;
+    let branch = meta
+        .as_ref()
+        .and_then(|m| m.branch.clone())
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "this run has no branch"))?;
+    let prompt = app.request_for(&id).ok().and_then(|r| r.prompt);
+    let (default_title, default_body) = pr_text(&id, prompt.as_deref(), &plan);
+    let head_ref = run_head(&app, &id, &branch);
+    let project = app.project();
+    let id_c = id.clone();
+    let branch_c = branch.clone();
+    let info = tokio::task::spawn_blocking(move || {
+        let remotes = list_git_remotes(&project);
+        let branches = list_git_branches(&project);
+        let current_head_sha = head_ref
+            .as_deref()
+            .and_then(|r| resolve_full_sha(&project, r))
+            .unwrap_or_default();
+        let prep = load_pr_prep(&project, &id_c);
+        let suggested_remote = prep
+            .as_ref()
+            .map(|p| p.remote.clone())
+            .filter(|r| remotes.iter().any(|x| x == r))
+            .or_else(|| if remotes.len() == 1 { remotes.first().cloned() } else { None })
+            .or_else(|| remotes.iter().find(|r| r.as_str() == "origin").cloned());
+        let suggested_base = prep
+            .as_ref()
+            .map(|p| p.base_branch.clone())
+            .filter(|b| !b.is_empty())
+            .or_else(|| default_base_branch(&project, suggested_remote.as_deref().unwrap_or(""), &branches));
+        let stale_head = prep
+            .as_ref()
+            .is_some_and(|p| !p.reviewed_head_sha.is_empty() && !current_head_sha.is_empty() && p.reviewed_head_sha != current_head_sha);
+        json!({
+            "run_id": id_c,
+            "branch": branch_c,
+            "remotes": remotes,
+            "branches": branches,
+            "current_head_sha": current_head_sha,
+            "suggested_remote": suggested_remote,
+            "suggested_base": suggested_base,
+            "default_title": default_title,
+            "default_body": default_body,
+            "prep": prep,
+            "stale_head": stale_head,
+        })
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?;
+    ok(info)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct SavePrPrepBody {
+    remote: Option<String>,
+    base_branch: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    draft: Option<bool>,
+}
+
+/// `POST /api/runs/{id}/pr/prepare` — persist user-confirmed remote, base branch, and reviewed HEAD SHA.
+pub async fn save_pr_prepare(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<SavePrPrepBody>,
+) -> Reply {
+    let run = app.known(&id)?;
+    let plan = run.plan.clone().unwrap_or_default();
+    let meta = app.records().meta(&id)?;
+    let branch = meta
+        .as_ref()
+        .and_then(|m| m.branch.clone())
+        .ok_or_else(|| fail(StatusCode::CONFLICT, "this run has no branch"))?;
+    let head_ref = run_head(&app, &id, &branch)
+        .ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
+    let prompt = app.request_for(&id).ok().and_then(|r| r.prompt);
+    let (default_title, default_body) = pr_text(&id, prompt.as_deref(), &plan);
+    let project = app.project();
+    let id_c = id.clone();
+    let saved = tokio::task::spawn_blocking(move || -> Result<PrPreparation, String> {
+        let remotes = list_git_remotes(&project);
+        let remote = body
+            .remote
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "choose a git remote before preparing a pull request".to_string())?;
+        if !remotes.iter().any(|r| r == &remote) {
+            return Err(format!("git remote `{remote}` is not configured on this repository"));
+        }
+        let base_branch = body
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "choose a target base branch before preparing a pull request".to_string())?;
+        let current_head_sha = resolve_full_sha(&project, &head_ref)
+            .ok_or_else(|| format!("could not resolve HEAD commit for `{branch}`"))?;
+        let existing = load_pr_prep(&project, &id_c);
+        let prep = PrPreparation {
+            remote,
+            base_branch,
+            branch,
+            reviewed_head_sha: current_head_sha,
+            pushed_head_sha: existing.as_ref().and_then(|e| e.pushed_head_sha.clone()),
+            pushed_remote: existing.as_ref().and_then(|e| e.pushed_remote.clone()),
+            pr_url: existing.as_ref().and_then(|e| e.pr_url.clone()),
+            title: body
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_title)
+                .to_string(),
+            body: body
+                .body
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_body)
+                .to_string(),
+            draft: body.draft.unwrap_or(true),
+            reviewed_at: crate::time::rfc3339_now(),
+        };
+        save_pr_prep_file(&project, &id_c, &prep)?;
+        Ok(prep)
+    })
+    .await
+    .unwrap_or_else(|_| Err("stopped".into()));
+    match saved {
+        Ok(prep) => ok(json!({ "prep": prep, "stale_head": false })),
+        Err(err) => Err(fail(StatusCode::BAD_REQUEST, err)),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct OpenPrBody {
     title: Option<String>,
     body: Option<String>,
     draft: Option<bool>,
+    remote: Option<String>,
+    base_branch: Option<String>,
+    expected_head_sha: Option<String>,
+    re_reviewed: bool,
 }
 
 pub async fn open_pr(
@@ -1215,35 +1842,226 @@ pub async fn open_pr(
     let prompt = app.request_for(&id)?.prompt;
     let (default_title, default_body) = pr_text(&id, prompt.as_deref(), &plan);
     let custom = body.map(|b| b.0).unwrap_or_default();
-    let title = custom.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_title).to_string();
-    let body_text = custom.body.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default_body).to_string();
-    let draft = custom.draft.unwrap_or(true);
     let head = run_head(&app, &id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
     let project = app.project().clone();
-    let made = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        if gh_account(&project)["account"].is_null() {
-            return Err("gh is not signed in on this machine".into());
+    let branch_for_wf = branch.clone();
+    let id_for_prep = id.clone();
+
+    enum OpenPrOutcome {
+        Ok { url: String, reused: bool, remote: String, base_branch: String, head_sha: String },
+        StaleHead { reviewed_head_sha: String, current_head_sha: String },
+        Err(String),
+    }
+
+    let made = tokio::task::spawn_blocking(move || -> OpenPrOutcome {
+        let remotes = list_git_remotes(&project);
+        let branches = list_git_branches(&project);
+        let mut prep = load_pr_prep(&project, &id_for_prep);
+        let current_head_sha = match resolve_full_sha(&project, &head) {
+            Some(sha) => sha,
+            None => return OpenPrOutcome::Err(format!("could not resolve commit for `{branch}`")),
+        };
+
+        // Detect stale head when the branch advanced after review!
+        let reviewed_sha = custom
+            .expected_head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| prep.as_ref().map(|p| p.reviewed_head_sha.clone()).filter(|s| !s.is_empty()));
+        if let Some(ref rev_sha) = reviewed_sha
+            && rev_sha != &current_head_sha
+            && !custom.re_reviewed
+        {
+            return OpenPrOutcome::StaleHead {
+                reviewed_head_sha: rev_sha.clone(),
+                current_head_sha,
+            };
         }
-        // A merged run's branch was deleted locally; push the commit it ended on under its name.
-        let refspec = if head == branch { branch.clone() } else { format!("{head}:refs/heads/{branch}") };
-        git(&project, &["push", "-u", "origin", &refspec])?;
+
+        // Resolve remote without blindly assuming `origin`.
+        let remote = custom
+            .remote
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| prep.as_ref().map(|p| p.remote.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| if remotes.len() == 1 { remotes.first().cloned() } else { None });
+        let Some(remote) = remote else {
+            return OpenPrOutcome::Err(if remotes.is_empty() {
+                "no git remote is configured on this repository".into()
+            } else {
+                format!(
+                    "multiple git remotes exist ({}); confirm the target remote in PR preparation before publishing",
+                    remotes.join(", ")
+                )
+            });
+        };
+        if !remotes.iter().any(|r| r == &remote) {
+            return OpenPrOutcome::Err(format!("git remote `{remote}` is not configured on this repository"));
+        }
+
+        // Resolve base branch explicitly (never silently assume host default).
+        let base_branch = custom
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| prep.as_ref().map(|p| p.base_branch.clone()).filter(|s| !s.is_empty()))
+            .or_else(|| default_base_branch(&project, &remote, &branches));
+        let Some(base_branch) = base_branch else {
+            return OpenPrOutcome::Err("choose a target base branch before publishing".into());
+        };
+
+        let title = custom
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| prep.as_ref().map(|p| p.title.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or(&default_title)
+            .to_string();
+        let body_text = custom
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| prep.as_ref().map(|p| p.body.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or(&default_body)
+            .to_string();
+        let draft = custom.draft.or_else(|| prep.as_ref().map(|p| p.draft)).unwrap_or(true);
+
+        if gh_account(&project)["account"].is_null() {
+            return OpenPrOutcome::Err("gh is not signed in on this machine".into());
+        }
+
+        let mut active_prep = prep.take().unwrap_or_else(|| PrPreparation {
+            remote: remote.clone(),
+            base_branch: base_branch.clone(),
+            branch: branch.clone(),
+            reviewed_head_sha: current_head_sha.clone(),
+            pushed_head_sha: None,
+            pushed_remote: None,
+            pr_url: None,
+            title: title.clone(),
+            body: body_text.clone(),
+            draft,
+            reviewed_at: crate::time::rfc3339_now(),
+        });
+        active_prep.remote = remote.clone();
+        active_prep.base_branch = base_branch.clone();
+        active_prep.title = title.clone();
+        active_prep.body = body_text.clone();
+        active_prep.draft = draft;
+        if custom.re_reviewed || active_prep.reviewed_head_sha.is_empty() {
+            active_prep.reviewed_head_sha = current_head_sha.clone();
+            active_prep.reviewed_at = crate::time::rfc3339_now();
+        }
+
+        // Reuse existing PR URL if already created for this exact head & remote.
+        if let Some(existing_url) = active_prep.pr_url.clone()
+            && active_prep.pushed_head_sha.as_deref() == Some(current_head_sha.as_str())
+            && active_prep.pushed_remote.as_deref() == Some(remote.as_str())
+        {
+            return OpenPrOutcome::Ok {
+                url: existing_url,
+                reused: true,
+                remote,
+                base_branch,
+                head_sha: current_head_sha,
+            };
+        }
+
+        // Skip redundant git push if this exact SHA was already pushed to this remote (push succeeded, PR failed recovery).
+        let already_pushed = active_prep.pushed_head_sha.as_deref() == Some(current_head_sha.as_str())
+            && active_prep.pushed_remote.as_deref() == Some(remote.as_str());
+        if !already_pushed {
+            let refspec = if head == branch { branch.clone() } else { format!("{head}:refs/heads/{branch}") };
+            if let Err(err) = git(&project, &["push", "-u", &remote, &refspec]) {
+                return OpenPrOutcome::Err(err);
+            }
+            active_prep.pushed_head_sha = Some(current_head_sha.clone());
+            active_prep.pushed_remote = Some(remote.clone());
+            let _ = save_pr_prep_file(&project, &id_for_prep, &active_prep);
+        }
+
+        // Check host for an existing open PR for `(branch, base_branch)` before creating a duplicate.
+        if let Ok(list_raw) = gh(&project, &["pr", "list", "--head", &branch, "--base", &base_branch, "--json", "url,state"])
+            && let Ok(items) = serde_json::from_str::<Vec<Value>>(&list_raw)
+            && let Some(existing_url) = items
+                .into_iter()
+                .find(|v| v["state"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("open")))
+                .and_then(|v| v["url"].as_str().map(str::to_string))
+                .filter(|u| !u.is_empty())
+        {
+            active_prep.pr_url = Some(existing_url.clone());
+            let _ = save_pr_prep_file(&project, &id_for_prep, &active_prep);
+            return OpenPrOutcome::Ok {
+                url: existing_url,
+                reused: true,
+                remote,
+                base_branch,
+                head_sha: current_head_sha,
+            };
+        }
+
         let mut args = vec!["pr", "create"];
         if draft {
             args.push("--draft");
         }
-        args.extend(["--head", &branch, "--title", &title, "--body", &body_text]);
-        let out = gh(&project, &args)?;
-        Ok(out.lines().map(str::trim).rfind(|line| line.starts_with("http")).unwrap_or(out.trim()).to_string())
+        args.extend(["--head", &branch, "--base", &base_branch, "--title", &title, "--body", &body_text]);
+        match gh(&project, &args) {
+            Ok(out) => {
+                let url = out
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|line| line.starts_with("http"))
+                    .unwrap_or(out.trim())
+                    .to_string();
+                active_prep.pr_url = Some(url.clone());
+                let _ = save_pr_prep_file(&project, &id_for_prep, &active_prep);
+                OpenPrOutcome::Ok {
+                    url,
+                    reused: false,
+                    remote,
+                    base_branch,
+                    head_sha: current_head_sha,
+                }
+            }
+            Err(err) => OpenPrOutcome::Err(format!(
+                "Branch `{branch}` was pushed to `{remote}`, but creating the PR failed (retry will reuse the push without opening a duplicate): {err}"
+            )),
+        }
     })
     .await
-    .unwrap_or_else(|_| Err("stopped".into()));
+    .unwrap_or_else(|_| OpenPrOutcome::Err("stopped".into()));
+
     match made {
-        Ok(url) => {
-            // A8: the pull request's merge settles the run.
+        OpenPrOutcome::Ok { url, reused, remote, base_branch, head_sha } => {
             app.remember_pr(&id, &url);
-            ok(json!({ "url": url }))
+            super::ops::fire_event_workflows(
+                &app,
+                "pr_opened",
+                &format!("pr_opened:{id}:{url}"),
+                json!({ "run_id": id, "pr_url": url, "branch": branch_for_wf, "remote": remote, "base_branch": base_branch, "head_sha": head_sha }),
+            )
+            .await;
+            ok(json!({ "url": url, "reused": reused, "remote": remote, "base_branch": base_branch, "head_sha": head_sha }))
         }
-        Err(err) => Err(fail(StatusCode::CONFLICT, err)),
+        OpenPrOutcome::StaleHead { reviewed_head_sha, current_head_sha } => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "The branch head changed after review. Re-review the updated diff before publishing.",
+                "code": "stale_head",
+                "reviewed_head_sha": reviewed_head_sha,
+                "current_head_sha": current_head_sha,
+            })),
+        )
+            .into_response()),
+        OpenPrOutcome::Err(err) => Err(fail(StatusCode::CONFLICT, err)),
     }
 }
 
@@ -2989,24 +3807,81 @@ pub async fn save_project_extras(
 
 pub async fn import_t3_actions_route(State(app): State<Arc<App>>) -> Reply {
     let project = app.project();
-    let extras = crate::project_config::import_t3_actions(&project)
+    let (extras, warnings) = crate::project_config::import_t3_actions_with_warnings(&project)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    ok(json!({ "extras": extras }))
+    ok(json!({ "extras": extras, "warnings": warnings }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RunProjectActionBody {
+    pub run_id: Option<String>,
+    pub worker_id: Option<String>,
+    pub fallback_project_root: bool,
+    pub approved_hash: Option<String>,
 }
 
 pub async fn run_project_action(
     State(app): State<Arc<App>>,
     UrlPath(action_id): UrlPath<String>,
+    body: Option<Json<RunProjectActionBody>>,
 ) -> Reply {
     let project = app.project();
+    let body = body.map(|Json(b)| b).unwrap_or_default();
     let extras = crate::project_config::load_extras(&project);
     let Some(action) = extras.actions.into_iter().find(|a| a.id == action_id) else {
         return Err(fail(StatusCode::NOT_FOUND, format!("project action `{action_id}` not found")));
     };
+    let resolved = match super::terms::resolve_terminal_cwd(
+        &app,
+        body.run_id.as_deref(),
+        body.worker_id.as_deref(),
+        body.fallback_project_root,
+    )? {
+        Ok(r) => r,
+        Err(missing) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": missing.reason,
+                    "code": "worktree_missing",
+                    "run_id": missing.run_id,
+                    "worker_id": missing.worker_id,
+                    "expected_cwd": missing.expected_cwd.display().to_string(),
+                    "project_root": missing.project_root.display().to_string(),
+                })),
+            )
+                .into_response());
+        }
+    };
+    let hash = crate::project_config::action_trust_hash(&action.id, &action.command);
+    let mut trusted = crate::project_config::is_action_trusted(&project, &action.id, &action.command);
+    if !trusted {
+        if body.approved_hash.as_deref() == Some(hash.as_str()) {
+            let _ = crate::project_config::trust_action(&project, &action.id, &action.command);
+            trusted = true;
+        } else if body.run_id.is_some() {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("Approve `{}` before running in {}", action.name, resolved.cwd.display()),
+                    "code": "approval_required",
+                    "action_id": action.id,
+                    "name": action.name,
+                    "command": action.command,
+                    "cwd": resolved.cwd.display().to_string(),
+                    "hash": hash,
+                })),
+            )
+                .into_response());
+        }
+    }
+    let _ = trusted;
+    let cwd = resolved.cwd;
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c")
         .arg(&action.command)
-        .current_dir(&project)
+        .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3021,8 +3896,402 @@ pub async fn run_project_action(
         "ok": out.status.success(),
         "exit_code": out.status.code(),
         "action": action.name,
+        "cwd": cwd.display().to_string(),
         "stdout": stdout,
         "stderr": stderr,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RunActionsQuery {
+    pub worker_id: Option<String>,
+    pub fallback_project_root: bool,
+}
+
+/// `GET /api/runs/{id}/actions` — list Test, Preview, and Project Actions resolved against
+/// the selected run/worker worktree, plus live & recent PTY action processes.
+pub async fn list_run_actions(
+    State(app): State<Arc<App>>,
+    UrlPath(run_id): UrlPath<String>,
+    Query(query): Query<RunActionsQuery>,
+) -> Reply {
+    let _run = app.known(&run_id)?;
+    let project = app.project();
+    let resolution = super::terms::resolve_terminal_cwd(
+        &app,
+        Some(&run_id),
+        query.worker_id.as_deref(),
+        query.fallback_project_root,
+    )?;
+    let (cwd_opt, cwd_info, worktree_missing) = match resolution {
+        Ok(r) => (
+            Some(r.cwd.clone()),
+            json!({
+                "cwd": r.cwd.display().to_string(),
+                "source": r.source,
+                "fallback_used": r.fallback_used,
+                "worker_id": r.worker_id,
+            }),
+            Value::Null,
+        ),
+        Err(missing) => (
+            None,
+            Value::Null,
+            json!({
+                "code": "worktree_missing",
+                "error": missing.reason,
+                "run_id": missing.run_id,
+                "worker_id": missing.worker_id,
+                "expected_cwd": missing.expected_cwd.display().to_string(),
+                "project_root": missing.project_root.display().to_string(),
+            }),
+        ),
+    };
+    let (actions, warnings) = crate::project_config::resolved_actions(&project, cwd_opt.as_deref());
+    let processes = app.terms.list_run_action_processes(&run_id);
+    ok(json!({
+        "run_id": run_id,
+        "target": cwd_info,
+        "worktree_missing": worktree_missing,
+        "actions": actions,
+        "processes": processes,
+        "warnings": warnings,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct TrustRunActionBody {
+    pub hash: Option<String>,
+    pub worker_id: Option<String>,
+}
+
+/// `POST /api/runs/{id}/actions/{action_id}/trust` — approve a specific action command hash.
+pub async fn trust_run_action(
+    State(app): State<Arc<App>>,
+    UrlPath((run_id, action_id)): UrlPath<(String, String)>,
+    body: Option<Json<TrustRunActionBody>>,
+) -> Reply {
+    let _run = app.known(&run_id)?;
+    let project = app.project();
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let cwd_opt = super::terms::resolve_terminal_cwd(&app, Some(&run_id), body.worker_id.as_deref(), true)
+        .ok()
+        .and_then(Result::ok)
+        .map(|r| r.cwd);
+    let (actions, _) = crate::project_config::resolved_actions(&project, cwd_opt.as_deref());
+    let Some(action) = actions.into_iter().find(|a| a.id == action_id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("action `{action_id}` not found")));
+    };
+    if let Some(expected) = body.hash.as_deref()
+        && expected != action.hash
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "action command changed since it was inspected; review and approve again",
+        ));
+    }
+    let hash = crate::project_config::trust_action(&project, &action.id, &action.command)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    ok(json!({ "ok": true, "action_id": action.id, "hash": hash, "trusted": true }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RunRunActionBody {
+    pub worker_id: Option<String>,
+    pub fallback_project_root: bool,
+    pub approved_hash: Option<String>,
+}
+
+/// `POST /api/runs/{id}/actions/{action_id}/run` — execute a worktree-scoped Test, Preview,
+/// or Project Action on a cancellable PTY after verifying worktree existence and command trust.
+pub async fn run_run_action(
+    State(app): State<Arc<App>>,
+    UrlPath((run_id, action_id)): UrlPath<(String, String)>,
+    body: Option<Json<RunRunActionBody>>,
+) -> Reply {
+    let _run = app.known(&run_id)?;
+    let project = app.project();
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let resolved = match super::terms::resolve_terminal_cwd(
+        &app,
+        Some(&run_id),
+        body.worker_id.as_deref(),
+        body.fallback_project_root,
+    )? {
+        Ok(r) => r,
+        Err(missing) => {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": missing.reason,
+                    "code": "worktree_missing",
+                    "run_id": missing.run_id,
+                    "worker_id": missing.worker_id,
+                    "expected_cwd": missing.expected_cwd.display().to_string(),
+                    "project_root": missing.project_root.display().to_string(),
+                })),
+            )
+                .into_response());
+        }
+    };
+    let (actions, _) = crate::project_config::resolved_actions(&project, Some(&resolved.cwd));
+    let Some(action) = actions.into_iter().find(|a| a.id == action_id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("action `{action_id}` not found")));
+    };
+    if !action.trusted {
+        if body.approved_hash.as_deref() == Some(action.hash.as_str()) {
+            crate::project_config::trust_action(&project, &action.id, &action.command)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+        } else {
+            return Ok((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("Approve `{}` before running in {}", action.name, resolved.cwd.display()),
+                    "code": "approval_required",
+                    "action_id": action.id,
+                    "name": action.name,
+                    "command": action.command,
+                    "cwd": resolved.cwd.display().to_string(),
+                    "source": resolved.source,
+                    "hash": action.hash,
+                })),
+            )
+                .into_response());
+        }
+    }
+    let kind: &'static str = if action.kind == "long_lived" { "long_lived" } else { "finite" };
+    let proc_view = app.terms.spawn_action_pty(super::terms::SpawnActionSpec {
+        resolved,
+        action_id: action.id,
+        action_name: action.name,
+        command: action.command,
+        kind,
+        stop_on_settle: action.stop_on_settle,
+        preview_url: action.preview_url,
+        auto_open_preview: action.auto_open_preview,
+    })?;
+    ok(json!({ "process": proc_view }))
+}
+
+/// `POST /api/runs/{id}/actions/processes/{proc_id}/stop` — cancel/stop ONLY the targeted process.
+pub async fn stop_run_action_process(
+    State(app): State<Arc<App>>,
+    UrlPath((run_id, proc_id)): UrlPath<(String, String)>,
+) -> Reply {
+    let _run = app.known(&run_id)?;
+    let proc_view = app.terms.stop_run_process(&run_id, &proc_id)?;
+    ok(json!({ "process": proc_view }))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Explicit browser takeover, PR Hub, and Multi-Repo Tasks
+// ---------------------------------------------------------------------------
+
+pub async fn preview_control(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let _run = app.known(&id)?;
+    ok(json!(app.ctx().previews.control_status(&id)))
+}
+
+pub async fn preview_takeover(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let _run = app.known(&id)?;
+    let view = app.ctx().previews.request_takeover(&id, Duration::from_secs(3)).await;
+    ok(json!(view))
+}
+
+pub async fn preview_return(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
+    let _run = app.known(&id)?;
+    let view = app.ctx().previews.return_to_agent(&id);
+    ok(json!(view))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PreviewAgentActionBody {
+    pub action: String,
+    pub selector: Option<String>,
+    pub expected_epoch: Option<u64>,
+}
+
+/// `POST /api/runs/{id}/preview/agent-action` — guarded agent browser action entry point.
+/// Rejects stale or post-takeover actions with `409 { code: "user_takeover" }`.
+pub async fn preview_agent_action(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<PreviewAgentActionBody>,
+) -> Reply {
+    let _run = app.known(&id)?;
+    match app.ctx().previews.begin_agent_action(&id, body.expected_epoch) {
+        Ok((epoch, _guard)) => ok(json!({
+            "ok": true,
+            "run_id": id,
+            "action": body.action,
+            "selector": body.selector,
+            "epoch": epoch,
+        })),
+        Err(rej) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": rej.reason,
+                "code": "user_takeover",
+                "mode": rej.mode,
+                "epoch": rej.epoch,
+            })),
+        )
+            .into_response()),
+    }
+}
+
+/// `GET /api/prs/hub` — aggregate runs with branches or pull requests, merge readiness
+/// (unknown/missing checks are NEVER green), stale-head detection, and watch status.
+pub async fn pr_hub(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let records = app.records();
+    let run_ids = records.run_ids().unwrap_or_default();
+    let mut items = Vec::new();
+    for rid in run_ids {
+        let meta = records.meta(&rid).ok().flatten();
+        let flags = app.run_flags(&rid);
+        let branch = meta.as_ref().and_then(|m| m.branch.clone());
+        let prep = load_pr_prep(&project, &rid);
+        if branch.is_none() && flags.pr_url.is_none() && prep.is_none() {
+            continue;
+        }
+        let replayed = app.replay(&rid).ok().flatten();
+        let phase = replayed
+            .as_ref()
+            .map(|r| format!("{:?}", r.phase).to_lowercase())
+            .unwrap_or_else(|| "unknown".into());
+        let prompt = records.request(&rid).ok().flatten().and_then(|r| r.prompt);
+        let title = prep
+            .as_ref()
+            .map(|p| p.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| prompt.as_deref().and_then(|p| p.lines().next()).map(|l| l.chars().take(80).collect()))
+            .unwrap_or_else(|| rid.clone());
+        let head_ref = branch.as_deref().and_then(|b| run_head(&app, &rid, b));
+        let current_head_sha = head_ref
+            .as_deref()
+            .and_then(|r| resolve_full_sha(&project, r));
+        let stale_head = prep
+            .as_ref()
+            .zip(current_head_sha.as_deref())
+            .is_some_and(|(p, cur)| !p.reviewed_head_sha.is_empty() && p.reviewed_head_sha != cur);
+        let watch = crate::pr_loop::get_watch(&rid);
+        let readiness = if watch.failing_checks > 0 {
+            crate::pr_loop::MergeReadiness {
+                state: "blocked".into(),
+                passing: 0,
+                failing: watch.failing_checks,
+                pending_or_unknown: 0,
+                reasons: vec![format!("{} failing CI check(s)", watch.failing_checks)],
+            }
+        } else {
+            // Never report green unless live checks were explicitly verified passing.
+            crate::pr_loop::evaluate_merge_readiness(&[], &[])
+        };
+        items.push(json!({
+            "run_id": rid,
+            "branch": branch,
+            "pr_url": flags.pr_url.or_else(|| prep.as_ref().and_then(|p| p.pr_url.clone())),
+            "remote": prep.as_ref().map(|p| p.remote.clone()),
+            "base_branch": prep.as_ref().map(|p| p.base_branch.clone()),
+            "head_sha": current_head_sha,
+            "reviewed_head_sha": prep.as_ref().map(|p| p.reviewed_head_sha.clone()),
+            "stale_head": stale_head,
+            "watching": watch.enabled,
+            "failing_checks": watch.failing_checks,
+            "merge_readiness": readiness,
+            "phase": phase,
+            "title": title,
+            "updated_at": watch.last_checked_at.or_else(|| prep.as_ref().map(|p| p.reviewed_at.clone())),
+        }));
+    }
+    ok(json!({ "items": items }))
+}
+
+pub async fn list_multi_repo_tasks(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let tasks = tokio::task::spawn_blocking(move || crate::multi_repo::list_tasks(&project))
+        .await
+        .unwrap_or_default();
+    ok(json!({ "tasks": tasks }))
+}
+
+#[derive(Deserialize)]
+pub struct CreateMultiRepoBody {
+    pub title: String,
+    pub repos: Vec<crate::multi_repo::MultiRepoSpec>,
+}
+
+pub async fn create_multi_repo_task(
+    State(app): State<Arc<App>>,
+    Json(body): Json<CreateMultiRepoBody>,
+) -> Reply {
+    let project = app.project();
+    let task = tokio::task::spawn_blocking(move || {
+        crate::multi_repo::create_task(&project, body.title, body.repos)
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    ok(json!({ "task": task }))
+}
+
+pub async fn retry_multi_repo_task(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let project = app.project();
+    let res = tokio::task::spawn_blocking(move || crate::multi_repo::retry_task(&project, &id))
+        .await
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let Some(task) = res else {
+        return Err(fail(StatusCode::NOT_FOUND, "multi-repo task not found"));
+    };
+    ok(json!({ "task": task }))
+}
+
+#[derive(Deserialize)]
+pub struct MultiRepoDiffQuery {
+    pub repo: String,
+}
+
+pub async fn multi_repo_task_diff(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<MultiRepoDiffQuery>,
+) -> Reply {
+    let project = app.project();
+    let repo_id = query.repo.clone();
+    let (diff, stat) = tokio::task::spawn_blocking(move || {
+        crate::multi_repo::repo_diff(&project, &id, &repo_id)
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
+    .map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    ok(json!({ "repo_id": query.repo, "diff": diff, "stat": stat }))
+}
+
+pub async fn cleanup_multi_repo_task(
+    State(app): State<Arc<App>>,
+    UrlPath(id): UrlPath<String>,
+) -> Reply {
+    let project = app.project();
+    let res = tokio::task::spawn_blocking(move || crate::multi_repo::cleanup_task(&project, &id))
+        .await
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let Some((task, removed_worktrees, removed_branches)) = res else {
+        return Err(fail(StatusCode::NOT_FOUND, "multi-repo task not found"));
+    };
+    ok(json!({
+        "task": task,
+        "removed_worktrees": removed_worktrees,
+        "removed_branches": removed_branches,
     }))
 }
 
@@ -4098,5 +5367,78 @@ mod tests {
         assert_eq!(mime_for_path(Path::new("font.woff2")), "font/woff2");
         assert_eq!(mime_for_path(Path::new("clip.mp4")), "video/mp4");
         assert_eq!(mime_for_path(Path::new("blob.bin")), "application/octet-stream");
+    }
+
+    #[test]
+    fn feedback_ownership_and_staleness_surface_ambiguity_and_drift() {
+        let plan = tm_core::Plan {
+            contracts: vec![],
+            pages: vec![
+                tm_core::PagePlan {
+                    id: "home".into(),
+                    route: "/".into(),
+                    owned_glob: "app/shared/**".into(),
+                    brief: "home".into(),
+                    ..Default::default()
+                },
+                tm_core::PagePlan {
+                    id: "settings".into(),
+                    route: "/settings".into(),
+                    owned_glob: "app/shared/**".into(),
+                    brief: "settings".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut run = tm_core::Run::new(2);
+        run.plan = Some(plan);
+
+        let owners = owners_for_file(&run, "app/shared/Button.tsx");
+        assert_eq!(owners.len(), 2);
+        assert!(owners.contains(&"page:home".to_string()));
+        assert!(owners.contains(&"page:settings".to_string()));
+
+        let route_owners = owners_for_route(&run, "/settings?tab=general");
+        assert_eq!(route_owners, vec!["page:settings".to_string()]);
+
+        let dir = std::env::temp_dir().join(format!("tm-feedback-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app/shared")).unwrap();
+        std::fs::write(dir.join("app/shared/Button.tsx"), "line1\nline2\n").unwrap();
+
+        let (stale_rev, reason_rev) = check_diff_anchor_staleness(
+            &dir,
+            "r1",
+            "app/shared/Button.tsx",
+            Some("11111111"),
+            Some(1),
+            Some("22222222"),
+        );
+        assert!(stale_rev);
+        assert!(reason_rev.unwrap().contains("11111111"));
+
+        let (stale_line, reason_line) = check_diff_anchor_staleness(
+            &dir,
+            "r1",
+            "app/shared/Button.tsx",
+            Some("22222222"),
+            Some(99),
+            Some("22222222"),
+        );
+        assert!(stale_line);
+        assert!(reason_line.unwrap().contains("2 lines"));
+
+        let (fresh, _) = check_diff_anchor_staleness(
+            &dir,
+            "r1",
+            "app/shared/Button.tsx",
+            Some("22222222"),
+            Some(2),
+            Some("22222222"),
+        );
+        assert!(!fresh);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

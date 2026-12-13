@@ -14,8 +14,8 @@ pub mod types;
 pub use citations::{Citation, Citations, page_is_fresh};
 pub use errorography::{Book, Mistake, PROMOTE_AT, ProjectNote, digest, project_lesson};
 pub use session_tree::{
-    CompactionSnapshot, HandoffPacket, SessionNode, SessionTree, compact_transcript_entries,
-    estimate_tokens,
+    CompactionSnapshot, FeedbackContext, HandoffPacket, PendingFeedback, SessionNode, SessionTree,
+    compact_transcript_entries, estimate_tokens, redact_terminal_secrets,
 };
 pub use ledger::{
     LedgerEntry, ModelScore, ModelScorecard, Prices, RECOMMEND_FIRST_PASS, Role, SCORE_MIN_UNITS, STRUGGLING_FIRST_PASS, Shape, Spend, StratifiedScore, Totals, auto_route, forecast,

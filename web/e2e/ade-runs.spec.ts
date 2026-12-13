@@ -5,6 +5,17 @@ test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Lo
   test.setTimeout(60_000);
   const fixture = daemon.fixture!;
   const headers = { "content-type": "application/json", authorization: `Bearer ${fixture.token}` };
+  const before = ((await (await fetch(`${fixture.url}/api/settings`, { headers })).json()) as { project: string })
+    .project;
+  const projName = `adedir${Date.now().toString().slice(-6)}`;
+  const created = await fetch(`${fixture.url}/api/projects`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ name: projName, switch: true }),
+  });
+  expect(created.ok).toBe(true);
+
+  try {
   await fetch(`${fixture.url}/api/settings`, {
     method: "POST",
     headers,
@@ -48,6 +59,13 @@ test("New Run supports Direct Agent mode (no plan approval gate) and Worktree/Lo
   await openFixture("/runs/new");
   await page.getByTestId("mode-picker").click();
   await page.getByTestId("mode-auto").click();
+  } finally {
+    await fetch(`${fixture.url}/api/projects/open`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ path: before }),
+    }).catch(() => undefined);
+  }
 });
 
 test("RunView wires interactive agent questions, Swarm lens, and checkpoint-backed fork", async ({ openFixture, page, daemon }) => {
@@ -436,6 +454,11 @@ test("RunView nests parallel child subagents under their parent with live bar an
   await expect(activity.getByTestId("agent-files")).toContainText("agent_tools.rs");
   await expect(activity.getByTestId("agent-usage")).toContainText("45 out");
   await rustCard.getByTestId("subagent-inline-link").click();
+  const inspector = page.getByTestId("subagent-inspector");
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toContainText("Rust Architecture Researcher");
+  await expect(inspector).toContainText("Mapping agent_tools and code mode pipelines");
+  await inspector.getByTestId("subagent-open-full").click();
   const detail = page.getByTestId("subagent-page");
   await expect(detail.getByRole("heading", { name: "Rust Architecture Researcher" })).toBeVisible();
   await expect(detail).toContainText("Mapping agent_tools and code mode pipelines");

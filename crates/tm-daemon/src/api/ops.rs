@@ -4,7 +4,7 @@
 //! run attachments, PR CI/review sync, mid-flight Contract RFCs, stratified scorecard,
 //! and eval suite inspection.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Json;
@@ -1916,11 +1916,13 @@ pub(crate) async fn pr_status(
     })
     .await
     .unwrap_or_default();
+    let merge_readiness = crate::pr_loop::evaluate_merge_readiness(&checks, &[]);
     ok(json!({
         "pr_url": flags.pr_url,
         "branch": branch,
         "pr": pr_info,
         "checks": checks,
+        "merge_readiness": merge_readiness,
     }))
 }
 
@@ -1981,7 +1983,9 @@ pub(super) async fn pr_sync(
         (req.checks, req.comments)
     };
 
-    let queued = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &comments);
+    let raw_notes = crate::pr_loop::attribute_pr_feedback(&plan, &checks, &comments);
+    let head_sha = default_pr.as_deref().unwrap_or(&id);
+    let (queued, deduplicated_notes) = crate::pr_loop::dedupe_watch_notes(&id, head_sha, raw_notes);
     for note in &queued {
         let _ = app.live().add_note(&id, &note.target, &note.text);
     }
@@ -1989,15 +1993,15 @@ pub(super) async fn pr_sync(
         app.live().notify_events(&id);
         let _ = app.wake_for_note(&id);
     }
-    let failing_checks = checks
-        .iter()
-        .filter(|c| matches!(c.state.to_ascii_lowercase().as_str(), "fail" | "failed" | "failure" | "error"))
-        .count();
+    let merge_readiness = crate::pr_loop::evaluate_merge_readiness(&checks, &comments);
+    let failing_checks = merge_readiness.failing;
     let report = crate::pr_loop::PrSyncReport {
         checks,
         failing_checks,
         comments_synced: comments.len(),
         queued_notes: queued,
+        deduplicated_notes,
+        merge_readiness,
     };
     ok(json!({ "sync": report }))
 }
@@ -3888,14 +3892,37 @@ pub(super) async fn import_external_session(
 }
 
 // ---------------------------------------------------------------------------
-// Durable Custom Workflows Engine + HMAC Webhook Triggers
+// Durable Custom Workflows Engine + HMAC Webhook Triggers + Event Recovery
 // ---------------------------------------------------------------------------
+
+static WORKFLOW_INFLIGHT: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+struct WorkflowFlightGuard(String);
+impl Drop for WorkflowFlightGuard {
+    fn drop(&mut self) {
+        WORKFLOW_INFLIGHT.lock().unwrap().remove(&self.0);
+    }
+}
+
+fn try_claim_execution(exec_id: &str) -> Option<WorkflowFlightGuard> {
+    let mut set = WORKFLOW_INFLIGHT.lock().unwrap();
+    if set.insert(exec_id.to_string()) {
+        Some(WorkflowFlightGuard(exec_id.to_string()))
+    } else {
+        None
+    }
+}
 
 pub(super) async fn list_workflows(State(app): State<Arc<App>>) -> Reply {
     let project = app.project();
     let workflows = crate::workflows::list_workflows(&project);
     let logs = crate::workflows::list_workflow_logs(&project);
-    ok(json!({ "workflows": workflows, "logs": logs }))
+    ok(json!({
+        "workflows": workflows,
+        "logs": logs,
+        "supported_triggers": crate::workflows::SUPPORTED_TRIGGERS,
+    }))
 }
 
 #[derive(Deserialize, Default)]
@@ -3931,70 +3958,447 @@ pub(super) async fn delete_workflow(
     ok(json!({ "ok": true, "deleted": id }))
 }
 
-async fn run_workflow_steps(
+enum ChildRunState {
+    Active,
+    AwaitingApproval,
+    Done,
+    Cancelled,
+    Failed(String),
+    Blocked(String),
+    Unknown(String),
+}
+
+fn inspect_child_run(app: &Arc<App>, run_id: &str) -> ChildRunState {
+    if app.is_active(run_id) {
+        return ChildRunState::Active;
+    }
+    let Ok(Some(run)) = app.replay(run_id) else {
+        return ChildRunState::Unknown(format!("child run `{run_id}` could not be found"));
+    };
+    let events = app.records().events(run_id).unwrap_or_default();
+    let status = app.records().status(run_id).ok().flatten().unwrap_or_default();
+    let cancelled = events.last() == Some(&Event::Cancelled)
+        || status["cancelled"].as_bool().unwrap_or(false);
+    if cancelled {
+        return ChildRunState::Cancelled;
+    }
+    match run.phase {
+        tm_core::RunPhase::Done => ChildRunState::Done,
+        tm_core::RunPhase::AwaitingApproval => ChildRunState::AwaitingApproval,
+        tm_core::RunPhase::Failed => {
+            let err = status["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("child run failed")
+                .to_string();
+            ChildRunState::Failed(err)
+        }
+        other => {
+            // Runs that fail before a plan is committed (e.g. planner rejection or provider error)
+            // write `status.json` with `ok: false` and `error` while `run.phase` stays `Planning`.
+            if status["ok"].as_bool() == Some(false) {
+                let err = status["error"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("child run failed")
+                    .to_string();
+                return ChildRunState::Failed(err);
+            }
+            let reason = status["error"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "child run `{run_id}` stopped in `{other:?}` without reaching a terminal outcome"
+                    )
+                });
+            ChildRunState::Blocked(reason)
+        }
+    }
+}
+
+fn preceding_steps_ok(steps: &[crate::workflows::WorkflowStepRecord], up_to: usize) -> bool {
+    for s in steps.iter().take(up_to) {
+        match s.status.as_str() {
+            "ok" | "skipped" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn settle_execution_status(exec: &mut crate::workflows::WorkflowExecutionLog) {
+    let mut has_cancelled = false;
+    let mut has_blocked = false;
+    let mut has_failed = false;
+    let mut has_uncertain = false;
+    for s in &exec.steps {
+        match s.status.as_str() {
+            "cancelled" => has_cancelled = true,
+            "blocked" => has_blocked = true,
+            "failed" => has_failed = true,
+            "uncertain" => has_uncertain = true,
+            _ => {}
+        }
+    }
+    if has_uncertain {
+        exec.status = "needs_recovery".into();
+        exec.ok = false;
+    } else if has_cancelled {
+        exec.status = "cancelled".into();
+        exec.ok = false;
+    } else if has_blocked {
+        exec.status = "blocked".into();
+        exec.ok = false;
+    } else if has_failed {
+        exec.status = "failed".into();
+        exec.ok = false;
+    } else {
+        exec.status = "ok".into();
+        exec.ok = true;
+    }
+    exec.finished_at = crate::time::rfc3339_now();
+}
+
+/// Advance a durable workflow execution safely.
+/// - Pauses in `waiting_child` / `waiting_approval` while a launched child run is active or
+///   awaiting approval (never runs `on_success` prematurely).
+/// - Distinguishes `done`, `failed`, `cancelled`, and `blocked`/`unknown`.
+/// - Persists `running` before shell execution so crashes surface as `uncertain` / `needs_recovery`.
+/// - Deduplicates concurrent continuations via `WORKFLOW_INFLIGHT`.
+pub(crate) async fn advance_workflow_execution(
     app: &Arc<App>,
-    mut wf: crate::workflows::WorkflowDef,
-    trigger: &str,
-    payload: &Value,
+    exec_id: &str,
 ) -> Result<crate::workflows::WorkflowExecutionLog, super::ApiError> {
     let project = app.project();
-    let started_at = crate::time::rfc3339_now();
-    let mut step_outputs = Vec::new();
-    let mut overall_ok = true;
+    let Some(_flight) = try_claim_execution(exec_id) else {
+        return crate::workflows::get_execution(&project, exec_id)
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown workflow execution `{exec_id}`")));
+    };
+    let Some(mut exec) = crate::workflows::get_execution(&project, exec_id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow execution `{exec_id}`")));
+    };
+    if exec.is_terminal() || exec.status == "needs_recovery" {
+        return Ok(exec);
+    }
+    let wf = crate::workflows::list_workflows(&project)
+        .into_iter()
+        .find(|w| w.id == exec.workflow_id);
 
-    for step in &wf.steps {
-        if !crate::workflows::condition_matches(step.condition.as_deref(), overall_ok, payload) {
-            step_outputs.push(json!({ "step": step.id, "skipped": true }));
+    while exec.current_step < exec.steps.len() {
+        let idx = exec.current_step;
+        let step_def = wf.as_ref().and_then(|w| w.steps.get(idx)).cloned();
+        let prev_ok = preceding_steps_ok(&exec.steps, idx);
+        let cond = exec.steps[idx].condition.clone();
+
+        // Only evaluate condition before starting a step (if a child was already launched, keep tracking it).
+        if exec.steps[idx].status == "pending"
+            && !crate::workflows::condition_matches(cond.as_deref(), prev_ok, &exec.payload)
+        {
+            exec.steps[idx].status = "skipped".into();
+            exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+            exec.current_step = idx + 1;
+            let _ = crate::workflows::save_execution(&project, exec.clone());
             continue;
         }
-        let step_res = match step.kind.as_str() {
-            "shell" => crate::workflows::run_shell_step(&project, &step.command_or_prompt).await,
-            "notify" => {
-                crate::notify::push_inbox("workflow", &wf.name, &step.command_or_prompt, None);
-                json!({ "ok": true, "notified": true })
-            }
-            _ => {
-                let sched = crate::scheduler::ScheduledRun {
-                    name: wf.name.clone(),
-                    prompt: step.command_or_prompt.clone(),
-                    auto_approve: step.auto_approve,
-                    ..Default::default()
-                };
-                match app.launch_scheduled_run(sched).await {
-                    Ok(run_id) => json!({ "ok": true, "run_id": run_id }),
-                    Err(e) => json!({ "ok": false, "error": e.1 }),
+
+        let kind = exec.steps[idx].kind.clone();
+        match kind.as_str() {
+            "run" => {
+                // Launch child run once if not yet started.
+                if exec.steps[idx].child_run_id.is_none() {
+                    let Some(def) = step_def else {
+                        exec.steps[idx].status = "blocked".into();
+                        exec.steps[idx].error = Some("workflow definition was removed before this step started".into());
+                        exec.status = "blocked".into();
+                        exec.ok = false;
+                        exec.finished_at = crate::time::rfc3339_now();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                        let _ = crate::workflows::record_workflow_outcome(&project, &exec.workflow_id, &exec.status, &exec.finished_at);
+                        return Ok(exec);
+                    };
+                    exec.steps[idx].started_at = Some(crate::time::rfc3339_now());
+                    let sched = crate::scheduler::ScheduledRun {
+                        name: exec.workflow_name.clone(),
+                        prompt: def.command_or_prompt.clone(),
+                        auto_approve: def.auto_approve,
+                        ..Default::default()
+                    };
+                    match app.launch_scheduled_run(sched).await {
+                        Ok(run_id) => {
+                            exec.steps[idx].child_run_id = Some(run_id.clone());
+                            exec.steps[idx].child_outcome = Some("active".into());
+                            exec.steps[idx].status = "waiting_child".into();
+                            exec.steps[idx].output = Some(json!({ "run_id": run_id, "status": "waiting_child" }));
+                            exec.status = "waiting_child".into();
+                            let _ = crate::workflows::save_execution(&project, exec.clone());
+                        }
+                        Err(e) => {
+                            exec.steps[idx].status = "failed".into();
+                            exec.steps[idx].error = Some(e.1.clone());
+                            exec.steps[idx].output = Some(json!({ "ok": false, "error": e.1 }));
+                            exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                            exec.current_step = idx + 1;
+                            let _ = crate::workflows::save_execution(&project, exec.clone());
+                            continue;
+                        }
+                    }
+                }
+
+                // Check current state of the child run; pause if still active or awaiting approval.
+                let child_id = exec.steps[idx].child_run_id.clone().unwrap_or_default();
+                match inspect_child_run(app, &child_id) {
+                    ChildRunState::Active => {
+                        exec.steps[idx].status = "waiting_child".into();
+                        exec.steps[idx].child_outcome = Some("active".into());
+                        exec.status = "waiting_child".into();
+                        exec.sync_legacy_step_outputs();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                        return Ok(exec);
+                    }
+                    ChildRunState::AwaitingApproval => {
+                        exec.steps[idx].status = "waiting_approval".into();
+                        exec.steps[idx].child_outcome = Some("awaiting_approval".into());
+                        exec.status = "waiting_approval".into();
+                        exec.sync_legacy_step_outputs();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                        return Ok(exec);
+                    }
+                    ChildRunState::Done => {
+                        exec.steps[idx].status = "ok".into();
+                        exec.steps[idx].child_outcome = Some("done".into());
+                        exec.steps[idx].error = None;
+                        exec.steps[idx].output = Some(json!({ "ok": true, "run_id": child_id, "outcome": "done" }));
+                        exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.status = "running".into();
+                        exec.current_step = idx + 1;
+                        exec.sync_legacy_step_outputs();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                    }
+                    ChildRunState::Cancelled => {
+                        exec.steps[idx].status = "cancelled".into();
+                        exec.steps[idx].child_outcome = Some("cancelled".into());
+                        exec.steps[idx].error = Some(format!("child run `{child_id}` was cancelled"));
+                        exec.steps[idx].output = Some(json!({ "ok": false, "run_id": child_id, "outcome": "cancelled" }));
+                        exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.status = "running".into();
+                        exec.current_step = idx + 1;
+                        exec.sync_legacy_step_outputs();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                    }
+                    ChildRunState::Failed(err) => {
+                        exec.steps[idx].status = "failed".into();
+                        exec.steps[idx].child_outcome = Some("failed".into());
+                        exec.steps[idx].error = Some(err.clone());
+                        exec.steps[idx].output = Some(json!({ "ok": false, "run_id": child_id, "outcome": "failed", "error": err }));
+                        exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.status = "running".into();
+                        exec.current_step = idx + 1;
+                        exec.sync_legacy_step_outputs();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                    }
+                    ChildRunState::Blocked(reason) | ChildRunState::Unknown(reason) => {
+                        exec.steps[idx].status = "blocked".into();
+                        exec.steps[idx].child_outcome = Some("unknown".into());
+                        exec.steps[idx].error = Some(reason.clone());
+                        exec.steps[idx].output = Some(json!({ "ok": false, "run_id": child_id, "outcome": "blocked", "error": reason }));
+                        exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.status = "blocked".into();
+                        exec.ok = false;
+                        exec.finished_at = crate::time::rfc3339_now();
+                        exec.sync_legacy_step_outputs();
+                        let _ = crate::workflows::save_execution(&project, exec.clone());
+                        let _ = crate::workflows::record_workflow_outcome(&project, &exec.workflow_id, &exec.status, &exec.finished_at);
+                        return Ok(exec);
+                    }
                 }
             }
-        };
-        let step_ok = step_res["ok"].as_bool().unwrap_or(false);
-        if !step_ok {
-            overall_ok = false;
+            "shell" => {
+                let Some(def) = step_def else {
+                    exec.steps[idx].status = "blocked".into();
+                    exec.steps[idx].error = Some("workflow definition was removed before shell step started".into());
+                    exec.status = "blocked".into();
+                    exec.ok = false;
+                    exec.finished_at = crate::time::rfc3339_now();
+                    let _ = crate::workflows::save_execution(&project, exec.clone());
+                    let _ = crate::workflows::record_workflow_outcome(&project, &exec.workflow_id, &exec.status, &exec.finished_at);
+                    return Ok(exec);
+                };
+                // Persist `running` BEFORE executing shell so a crash surfaces `uncertain`/`needs_recovery`.
+                exec.steps[idx].status = "running".into();
+                exec.steps[idx].started_at = Some(crate::time::rfc3339_now());
+                exec.status = "running".into();
+                let _ = crate::workflows::save_execution(&project, exec.clone());
+
+                let res = crate::workflows::run_shell_step(&project, &def.command_or_prompt).await;
+                let step_ok = res["ok"].as_bool().unwrap_or(false);
+                exec.steps[idx].status = if step_ok { "ok".into() } else { "failed".into() };
+                exec.steps[idx].exit_code = res["exit_code"].as_i64().map(|c| c as i32);
+                exec.steps[idx].error = if step_ok {
+                    None
+                } else {
+                    res["error"]
+                        .as_str()
+                        .or_else(|| res["stderr"].as_str().filter(|s| !s.trim().is_empty()))
+                        .map(str::to_string)
+                        .or_else(|| Some("shell step exited with non-zero status".into()))
+                };
+                exec.steps[idx].output = Some(res);
+                exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                exec.current_step = idx + 1;
+                let _ = crate::workflows::save_execution(&project, exec.clone());
+            }
+            "notify" => {
+                let msg = step_def
+                    .as_ref()
+                    .map(|d| d.command_or_prompt.as_str())
+                    .unwrap_or("");
+                exec.steps[idx].started_at = Some(crate::time::rfc3339_now());
+                crate::notify::push_inbox("workflow", &exec.workflow_name, msg, None);
+                exec.steps[idx].status = "ok".into();
+                exec.steps[idx].output = Some(json!({ "ok": true, "notified": true }));
+                exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                exec.current_step = idx + 1;
+                let _ = crate::workflows::save_execution(&project, exec.clone());
+            }
+            other => {
+                exec.steps[idx].status = "failed".into();
+                exec.steps[idx].error = Some(format!("unsupported step kind `{other}`"));
+                exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                exec.current_step = idx + 1;
+                let _ = crate::workflows::save_execution(&project, exec.clone());
+            }
         }
-        step_outputs.push(json!({
-            "step": step.id,
-            "name": step.name,
-            "kind": step.kind,
-            "result": step_res,
-        }));
     }
 
-    let finished_at = crate::time::rfc3339_now();
-    wf.run_count = wf.run_count.saturating_add(1);
-    wf.last_run_at = Some(finished_at.clone());
-    wf.last_status = Some(if overall_ok { "ok".into() } else { "failed".into() });
-    let _ = crate::workflows::upsert_workflow(&project, wf.clone(), None);
+    settle_execution_status(&mut exec);
+    exec.sync_legacy_step_outputs();
+    let _ = crate::workflows::save_execution(&project, exec.clone());
+    let _ = crate::workflows::record_workflow_outcome(
+        &project,
+        &exec.workflow_id,
+        &exec.status,
+        &exec.finished_at,
+    );
+    Ok(exec)
+}
 
-    let log = crate::workflows::WorkflowExecutionLog {
-        id: format!("wfr-{}", crate::secret::random_hex(4).unwrap_or_else(|_| "0".into())),
-        workflow_id: wf.id,
-        trigger: trigger.to_string(),
-        ok: overall_ok,
-        started_at,
-        finished_at,
-        step_outputs,
-    };
-    let _ = crate::workflows::record_workflow_log(&project, log.clone());
-    Ok(log)
+async fn start_and_advance_workflow(
+    app: &Arc<App>,
+    wf: crate::workflows::WorkflowDef,
+    trigger: &str,
+    payload: Value,
+    dedupe_key: Option<String>,
+) -> Result<(crate::workflows::WorkflowExecutionLog, bool), super::ApiError> {
+    let project = app.project();
+    let (exec, created) =
+        crate::workflows::begin_execution(&project, &wf, trigger, payload, dedupe_key)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !created {
+        return Ok((exec, false));
+    }
+    let updated = advance_workflow_execution(app, &exec.id).await?;
+    Ok((updated, true))
+}
+
+/// Called whenever a run settles (done, failed, cancelled, or awaiting_approval) so any waiting
+/// workflow advances immediately without waiting for the background poll tick.
+pub(crate) async fn on_child_run_settled(app: &Arc<App>, child_run_id: &str) {
+    let project = app.project();
+    let waiting: Vec<String> = crate::workflows::list_workflow_logs(&project)
+        .into_iter()
+        .filter(|e| {
+            matches!(e.status.as_str(), "waiting_child" | "waiting_approval")
+                && e.steps
+                    .iter()
+                    .any(|s| s.child_run_id.as_deref() == Some(child_run_id))
+        })
+        .map(|e| e.id)
+        .collect();
+    for exec_id in waiting {
+        let _ = advance_workflow_execution(app, &exec_id).await;
+    }
+}
+
+/// Trigger all enabled workflows matching `trigger_kind` (`run_done` | `pr_opened`), deduplicated
+/// by `dedupe_key` and guarded against self-recursion when a workflow spawned the run itself.
+pub(crate) async fn fire_event_workflows(
+    app: &Arc<App>,
+    trigger_kind: &str,
+    dedupe_key: &str,
+    payload: Value,
+) {
+    let project = app.project();
+    let source_run = payload["run_id"].as_str();
+    let existing_logs = crate::workflows::list_workflow_logs(&project);
+    let workflows: Vec<_> = crate::workflows::list_workflows(&project)
+        .into_iter()
+        .filter(|w| w.enabled && w.trigger == trigger_kind)
+        .collect();
+    for wf in workflows {
+        if trigger_kind == "run_done"
+            && let Some(rid) = source_run
+            && existing_logs.iter().any(|e| {
+                e.workflow_id == wf.id
+                    && e.steps.iter().any(|s| s.child_run_id.as_deref() == Some(rid))
+            })
+        {
+            // Never recursively re-trigger the same workflow from its own child run.
+            continue;
+        }
+        let _ = start_and_advance_workflow(
+            app,
+            wf,
+            trigger_kind,
+            payload.clone(),
+            Some(dedupe_key.to_string()),
+        )
+        .await;
+    }
+}
+
+/// Spawn the daemon's durable workflow recovery & continuation supervisor.
+pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
+    tokio::spawn(async move {
+        // Initial crash recovery pass on startup.
+        if let Some(app) = weak.upgrade() {
+            for ctx in app.all_ctxs() {
+                let resumable = crate::workflows::recover_interrupted_on_startup(&ctx.path);
+                for exec_id in resumable {
+                    let app_c = app.clone();
+                    let ctx_c = ctx.clone();
+                    tokio::spawn(super::SCOPED_PROJECT.scope(ctx_c, async move {
+                        let _ = advance_workflow_execution(&app_c, &exec_id).await;
+                    }));
+                }
+            }
+        }
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            interval.tick().await;
+            let Some(app) = weak.upgrade() else {
+                break;
+            };
+            for ctx in app.all_ctxs() {
+                let waiting: Vec<String> = crate::workflows::list_workflow_logs(&ctx.path)
+                    .into_iter()
+                    .filter(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"))
+                    .map(|e| e.id)
+                    .collect();
+                for exec_id in waiting {
+                    let app_c = app.clone();
+                    let ctx_c = ctx.clone();
+                    tokio::spawn(super::SCOPED_PROJECT.scope(ctx_c, async move {
+                        let _ = advance_workflow_execution(&app_c, &exec_id).await;
+                    }));
+                }
+            }
+        }
+    });
 }
 
 pub(super) async fn trigger_workflow(
@@ -4007,11 +4411,44 @@ pub(super) async fn trigger_workflow(
         return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow `{id}`")));
     };
     let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let log = run_workflow_steps(&app, wf, "manual", &payload).await?;
-    ok(json!({ "execution": log }))
+    let dedupe_key = payload
+        .get("dedupe_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let (log, created) = start_and_advance_workflow(&app, wf, "manual", payload, dedupe_key).await?;
+    ok(json!({ "execution": log, "deduplicated": !created }))
 }
 
-/// Public `POST /api/workflows/{id}/webhook` — HMAC-SHA256 verified trigger.
+#[derive(Deserialize)]
+pub(super) struct RecoverWorkflowBody {
+    action: String,
+}
+
+/// `POST /api/workflows/executions/{id}/recover` — explicitly retry, skip, or cancel a workflow
+/// paused in `needs_recovery` or `blocked` after a crash or uncertain step.
+pub(super) async fn recover_workflow_execution(
+    State(app): State<Arc<App>>,
+    UrlPath(exec_id): UrlPath<String>,
+    Json(body): Json<RecoverWorkflowBody>,
+) -> Reply {
+    let project = app.project();
+    let updated = crate::workflows::resolve_recovery(&project, &exec_id, body.action.trim())
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown workflow execution `{exec_id}`")))?;
+    if updated.is_terminal() {
+        let _ = crate::workflows::record_workflow_outcome(
+            &project,
+            &updated.workflow_id,
+            &updated.status,
+            &updated.finished_at,
+        );
+        return ok(json!({ "execution": updated }));
+    }
+    let advanced = advance_workflow_execution(&app, &updated.id).await?;
+    ok(json!({ "execution": advanced }))
+}
+
+/// Public `POST /api/workflows/{id}/webhook` — HMAC-SHA256 verified trigger with delivery deduplication.
 pub(super) async fn webhook_workflow(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
@@ -4035,9 +4472,15 @@ pub(super) async fn webhook_workflow(
     if secret.is_empty() || !crate::workflows::verify_webhook_hmac(&secret, &raw, sig_hdr) {
         return Err(fail(StatusCode::UNAUTHORIZED, "invalid or missing HMAC webhook signature"));
     }
+    let delivery_key = headers
+        .get("x-github-delivery")
+        .or_else(|| headers.get("x-taskmaster-delivery"))
+        .or_else(|| headers.get("x-idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| format!("webhook:{s}"));
     let payload: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    let log = run_workflow_steps(&app, wf, "webhook", &payload).await?;
-    ok(json!({ "execution": log }))
+    let (log, created) = start_and_advance_workflow(&app, wf, "webhook", payload, delivery_key).await?;
+    ok(json!({ "execution": log, "deduplicated": !created }))
 }
 
 // ---------------------------------------------------------------------------

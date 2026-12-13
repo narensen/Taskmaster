@@ -49,6 +49,16 @@ function useFit(term: React.MutableRefObject<Terminal | null>, fit: React.Mutabl
   }, [term, fit, host, onSize]);
 }
 
+/** Imperative handle for reading selected text, searching output, or reading recent terminal lines. */
+export interface TerminalSessionHandle {
+  getSelection(): string;
+  getRecentOutput(maxLines?: number): string;
+  findMatches(query: string): { line: number; text: string }[];
+  scrollToLine(line: number): void;
+  selectLine(line: number): void;
+  focus(): void;
+}
+
 /**
  * A live shell. It reconnects from the last byte it saw, so hiding the drawer or losing the
  * stream never repeats or drops output. `active` focuses it.
@@ -58,12 +68,14 @@ export function TerminalSession({
   active,
   onExit,
   onAltScreen,
+  handleRef,
 }: {
   id: string;
   active: boolean;
   onExit: (code: number | null) => void;
   /** A full-screen program (an editor, a pager) took the screen, or gave it back. */
   onAltScreen?: (on: boolean) => void;
+  handleRef?: React.MutableRefObject<TerminalSessionHandle | null>;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const term = useRef<Terminal | null>(null);
@@ -81,6 +93,65 @@ export function TerminalSession({
     t.open(host.current!);
     term.current = t;
     fit.current = f;
+    if (handleRef) {
+      handleRef.current = {
+        getSelection: () => t.getSelection(),
+        getRecentOutput: (maxLines = 40) => {
+          const buf = t.buffer.active;
+          const total = buf.length;
+          const lines: string[] = [];
+          for (let i = Math.max(0, total - maxLines); i < total; i++) {
+            const row = buf.getLine(i);
+            if (!row) continue;
+            const text = row.translateToString(true);
+            if (row.isWrapped && lines.length > 0) {
+              lines[lines.length - 1] += text;
+            } else {
+              lines.push(text);
+            }
+          }
+          while (lines.length > 0 && !lines[lines.length - 1]!.trim()) lines.pop();
+          while (lines.length > 0 && !lines[0]!.trim()) lines.shift();
+          return lines.join("\n");
+        },
+        findMatches: (query: string) => {
+          const needle = query.trim().toLowerCase();
+          if (!needle) return [];
+          const buf = t.buffer.active;
+          const total = buf.length;
+          const matches: { line: number; text: string }[] = [];
+          let logicalStart = 0;
+          let acc = "";
+          const flush = () => {
+            if (acc && acc.toLowerCase().includes(needle)) {
+              matches.push({ line: logicalStart, text: acc });
+            }
+          };
+          for (let i = 0; i < total; i++) {
+            const row = buf.getLine(i);
+            if (!row) continue;
+            const seg = row.translateToString(true);
+            if (row.isWrapped && acc.length > 0) {
+              acc += seg;
+            } else {
+              flush();
+              logicalStart = i;
+              acc = seg;
+            }
+          }
+          flush();
+          return matches;
+        },
+        scrollToLine: (line: number) => {
+          t.scrollToLine(Math.max(0, line));
+        },
+        selectLine: (line: number) => {
+          t.scrollToLine(Math.max(0, line));
+          t.selectLines(line, line);
+        },
+        focus: () => t.focus(),
+      };
+    }
     try {
       f.fit();
     } catch {
@@ -127,6 +198,7 @@ export function TerminalSession({
       if (timer) window.clearTimeout(timer);
       t.dispose();
       term.current = null;
+      if (handleRef) handleRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);

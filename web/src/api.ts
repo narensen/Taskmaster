@@ -776,6 +776,8 @@ export interface AgentEntry {
   mode?: RunMode;
   /** On a person's `turn`: the ids of the notes it took. */
   notes?: string[];
+  /** On a person's `turn`: structured feedback attachments delivered with the turn. */
+  context?: FeedbackContextItem[];
   command?: string;
   cwd?: string;
   typed?: boolean;
@@ -834,6 +836,92 @@ export interface CommandOutputFrame {
   truncated?: boolean;
 }
 
+export type FeedbackContextItem =
+  | {
+      kind: "diff";
+      path: string;
+      revision?: string | null;
+      side?: "new" | "old" | "context" | string;
+      start_line?: number;
+      end_line?: number;
+      excerpt?: string;
+      note?: string;
+      owner?: string;
+    }
+  | {
+      kind: "terminal";
+      terminal_id?: string;
+      run_id?: string;
+      worker_id?: string;
+      cwd?: string;
+      excerpt: string;
+      note?: string;
+      redacted?: boolean;
+    }
+  | {
+      kind: "preview";
+      route: string;
+      viewport?: string;
+      selector?: string;
+      note?: string;
+      owner?: string;
+      source_file?: string;
+    }
+  | {
+      kind: "subagent";
+      agent_id: string;
+      label?: string;
+      excerpt?: string;
+      link?: string;
+    };
+
+export interface FeedbackCheckItem {
+  index: number;
+  owner: string | null;
+  owners: string[];
+  ambiguous: boolean;
+  stale: boolean;
+  stale_reason?: string | null;
+  current_revision?: string | null;
+}
+
+export interface FeedbackCheckResponse {
+  current_revision?: string | null;
+  available_workers: string[];
+  items: FeedbackCheckItem[];
+}
+
+export interface TurnCheckpointInfo {
+  turn: number;
+  commit: string;
+  after?: string | null;
+  has_turn_diff?: boolean;
+}
+
+export interface DiffPayload {
+  scope: string;
+  base: string;
+  branch: string;
+  diff: string;
+  available?: boolean;
+  reason?: string | null;
+  turn?: number;
+  source?: string;
+  before?: string;
+  after?: string;
+  revision?: string;
+  turns?: TurnCheckpointInfo[];
+}
+
+export interface WorktreeMissingInfo {
+  code: "worktree_missing";
+  error: string;
+  run_id: string;
+  worker_id?: string | null;
+  expected_cwd: string;
+  project_root: string;
+}
+
 export interface Note {
   id: string;
   to: string;
@@ -842,6 +930,8 @@ export interface Note {
   delivered: boolean;
   mode?: RunMode;
   queued?: boolean;
+  context?: FeedbackContextItem[];
+  client_id?: string;
 }
 
 export interface DaemonSettings {
@@ -923,6 +1013,7 @@ export interface PreviewCapture {
   outer_html: string;
   styles: Record<string, string>;
   path: string;
+  viewport?: string | null;
   note?: string | null;
   region?: { x: number; y: number; width: number; height: number } | null;
   screenshot_data_url?: string | null;
@@ -1176,6 +1267,46 @@ export interface ProjectExtras {
   project_icon?: ProjectIcon | null;
 }
 
+export interface ResolvedRunAction {
+  id: string;
+  name: string;
+  command: string;
+  kind: "finite" | "long_lived" | string;
+  source: string;
+  hash: string;
+  trusted: boolean;
+  run_on_worktree_create: boolean;
+  run_on_settle: boolean;
+  stop_on_settle: boolean;
+  async_run: boolean;
+  preview_url?: string | null;
+  auto_open_preview: boolean;
+}
+
+export interface RunActionProcess extends TerminalInfo {
+  kind: "finite" | "long_lived" | string;
+  action_id?: string | null;
+  action_name?: string | null;
+  command?: string | null;
+  stop_on_settle?: boolean;
+  ready_url?: string | null;
+  auto_open_preview?: boolean;
+}
+
+export interface RunActionsPayload {
+  run_id: string;
+  target: {
+    cwd: string;
+    source: string;
+    fallback_used: boolean;
+    worker_id?: string | null;
+  } | null;
+  worktree_missing: WorktreeMissingInfo | null;
+  actions: ResolvedRunAction[];
+  processes: RunActionProcess[];
+  warnings: string[];
+}
+
 export interface IssueSummaryItem {
   key: string;
   host: "github" | "gitlab" | "linear" | "jira" | string;
@@ -1232,6 +1363,10 @@ export interface TerminalInfo {
   started: string;
   alive: boolean;
   code: number | null;
+  run_id?: string | null;
+  worker_id?: string | null;
+  source?: "project" | "run_worktree" | "worker_worktree" | "project_fallback" | string;
+  fallback_used?: boolean;
 }
 
 // Where the daemon is, and the token it gave this device. Kept in localStorage so a
@@ -1647,11 +1782,97 @@ export interface PrInfo {
   baseRefName?: string;
 }
 
+export interface MergeReadiness {
+  state: "ready" | "blocked" | "unknown" | string;
+  passing: number;
+  failing: number;
+  pending_or_unknown: number;
+  reasons?: string[];
+}
+
+export interface PrPreparation {
+  remote: string;
+  base_branch: string;
+  branch: string;
+  reviewed_head_sha: string;
+  pushed_head_sha?: string | null;
+  pushed_remote?: string | null;
+  pr_url?: string | null;
+  title: string;
+  body: string;
+  draft: boolean;
+  reviewed_at: string;
+}
+
+export interface PrPreparePayload {
+  run_id: string;
+  branch: string;
+  remotes: string[];
+  branches: string[];
+  current_head_sha: string;
+  suggested_remote?: string | null;
+  suggested_base?: string | null;
+  default_title: string;
+  default_body: string;
+  prep?: PrPreparation | null;
+  stale_head: boolean;
+}
+
+export interface PreviewControlState {
+  run_id: string;
+  mode: "agent" | "draining" | "user" | string;
+  epoch: number;
+  in_flight: number;
+  taken_at?: string | null;
+  rejected_stale_actions: number;
+}
+
+export interface PrHubItem {
+  run_id: string;
+  branch?: string | null;
+  pr_url?: string | null;
+  remote?: string | null;
+  base_branch?: string | null;
+  head_sha?: string | null;
+  reviewed_head_sha?: string | null;
+  stale_head: boolean;
+  watching: boolean;
+  failing_checks: number;
+  merge_readiness: MergeReadiness;
+  phase: string;
+  title: string;
+  updated_at?: string | null;
+}
+
+export interface MultiRepoEntry {
+  id: string;
+  name: string;
+  repo_path: string;
+  base_branch: string;
+  branch: string;
+  worktree_path: string;
+  remote?: string | null;
+  publish_target?: string | null;
+  status: "pending" | "ready" | "failed" | "cleaned" | string;
+  error?: string | null;
+  created_worktree: boolean;
+  created_branch: boolean;
+}
+
+export interface MultiRepoTask {
+  id: string;
+  title: string;
+  status: "ready" | "partial_failure" | "cleaned" | string;
+  created_at: string;
+  repos: MultiRepoEntry[];
+}
+
 export interface PrStatusReport {
   pr_url?: string | null;
   branch?: string | null;
   pr?: PrInfo | null;
   checks: CiCheck[];
+  merge_readiness?: MergeReadiness;
 }
 
 export interface RunBundle {
@@ -2088,6 +2309,8 @@ export interface PrSyncReport {
   failing_checks: number;
   comments_synced: number;
   queued_notes: { target: string; text: string }[];
+  deduplicated_notes?: number;
+  merge_readiness?: MergeReadiness;
 }
 
 export interface StratifiedSlice {
@@ -2250,7 +2473,7 @@ export const api = {
     call<{ ok: boolean; mode: "restarted" | "queued"; page: string }>("POST", `/api/runs/${enc(id)}/workers/${enc(page)}/restart`, {}),
   updatePlan: (id: string, plan: Plan) => call<RunDetail>("POST", `/api/runs/${enc(id)}/plan`, { plan }),
   checkpoints: (id: string) =>
-    call<{ checkpoints: Checkpoint[]; turn_checkpoints?: { turn: number; commit: string }[] }>("GET", `/api/runs/${enc(id)}/checkpoints`),
+    call<{ checkpoints: Checkpoint[]; turn_checkpoints?: TurnCheckpointInfo[] }>("GET", `/api/runs/${enc(id)}/checkpoints`),
   forkRun: (id: string, body?: ForkRunBody) =>
     call<{ id: string; forked_from: string }>("POST", `/api/runs/${enc(id)}/fork`, body ?? {}),
   bundle: (id: string) => call<RunBundle>("GET", `/api/runs/${enc(id)}/bundle`),
@@ -2610,25 +2833,38 @@ export const api = {
       `/api/runs/${enc(id)}/agents/${index}`,
     ),
   notes: (id: string) => call<{ notes: Note[] }>("GET", `/api/runs/${enc(id)}/notes`).then((r) => r.notes),
-  addNote: (id: string, to: string, text: string, mode?: RunMode, queued?: boolean) => {
+  addNote: (
+    id: string,
+    to: string,
+    text: string,
+    mode?: RunMode,
+    queued?: boolean,
+    opts?: { context?: FeedbackContextItem[]; client_id?: string },
+  ) => {
     const body: Record<string, unknown> = { to, text };
     if (mode) body.mode = mode;
     if (queued) body.queued = true;
+    if (opts?.context?.length) body.context = opts.context;
+    if (opts?.client_id) body.client_id = opts.client_id;
     return call<Note>("POST", `/api/runs/${enc(id)}/notes`, body);
   },
   addNotesBatch: (
     id: string,
     payload: {
-      notes?: { to: string; text: string }[];
+      notes?: { to: string; text: string; context?: FeedbackContextItem[]; client_id?: string }[];
       comments?: { file: string; line: number; text: string; to?: string }[];
       mode?: RunMode;
       queued?: boolean;
+      client_id?: string;
     },
-  ) => call<{ count: number; notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/batch`, payload),
-  editNote: (id: string, note: string, text?: string, queued?: boolean) => {
+  ) => call<{ count: number; notes: Note[]; deduplicated?: boolean }>("POST", `/api/runs/${enc(id)}/notes/batch`, payload),
+  checkFeedback: (id: string, context: FeedbackContextItem[]) =>
+    call<FeedbackCheckResponse>("POST", `/api/runs/${enc(id)}/feedback/check`, { context }),
+  editNote: (id: string, note: string, text?: string, queued?: boolean, context?: FeedbackContextItem[]) => {
     const body: Record<string, unknown> = {};
     if (text !== undefined) body.text = text;
     if (queued !== undefined) body.queued = queued;
+    if (context !== undefined) body.context = context;
     return call<{ notes: Note[] }>("POST", `/api/runs/${enc(id)}/notes/${enc(note)}`, body);
   },
   promoteNote: (id: string, note: string) =>
@@ -2668,17 +2904,47 @@ export const api = {
     ),
   terminal: (id: string, command: string) =>
     call<{ ok: boolean; code: number | null; output: string }>("POST", `/api/runs/${enc(id)}/terminal`, { command }),
-  diff: (id: string, scope: "run" | "page", page?: string) =>
-    call<{ scope: string; base: string; branch: string; diff: string }>(
-      "GET",
-      `/api/runs/${enc(id)}/diff?scope=${scope}${page ? `&page=${enc(page)}` : ""}`,
-    ),
+  diff: (
+    id: string,
+    scope: "run" | "page" | "worker" | "turn",
+    opts?: string | { page?: string; worker?: string; turn?: number },
+  ) => {
+    const qs = new URLSearchParams({ scope });
+    if (typeof opts === "string" && opts) {
+      qs.set(scope === "worker" ? "worker" : "page", opts);
+    } else if (opts && typeof opts === "object") {
+      if (opts.page) qs.set("page", opts.page);
+      if (opts.worker) qs.set("worker", opts.worker);
+      if (opts.turn !== undefined) qs.set("turn", String(opts.turn));
+    }
+    return call<DiffPayload>("GET", `/api/runs/${enc(id)}/diff?${qs.toString()}`);
+  },
   diffStats: (id: string) => call<DiffStats>("GET", `/api/runs/${enc(id)}/diff-stats`),
   reviewTour: (id: string) => call<ReviewTour>("GET", `/api/runs/${enc(id)}/tour`),
   applyRunHunk: (id: string, body: { patch: string; action: "accept" | "revert"; path?: string }) =>
     call<{ ok: boolean; action: string; target?: string; commit?: string }>("POST", `/api/runs/${enc(id)}/hunk`, body),
-  draftPr: (id: string, body?: { title?: string; body?: string; draft?: boolean }) =>
-    call<{ url: string }>("POST", `/api/runs/${enc(id)}/pr`, body ?? {}),
+  prPrepare: (id: string) => call<PrPreparePayload>("GET", `/api/runs/${enc(id)}/pr/prepare`),
+  savePrPrepare: (
+    id: string,
+    body: { remote: string; base_branch: string; title?: string; body?: string; draft?: boolean },
+  ) => call<{ prep: PrPreparation; stale_head: boolean }>("POST", `/api/runs/${enc(id)}/pr/prepare`, body),
+  draftPr: (
+    id: string,
+    body?: {
+      title?: string;
+      body?: string;
+      draft?: boolean;
+      remote?: string;
+      base_branch?: string;
+      expected_head_sha?: string;
+      re_reviewed?: boolean;
+    },
+  ) =>
+    call<{ url: string; reused?: boolean; remote?: string; base_branch?: string; head_sha?: string }>(
+      "POST",
+      `/api/runs/${enc(id)}/pr`,
+      body ?? {},
+    ),
   openStackedPrs: (id: string, body?: { draft?: boolean; dry_run?: boolean }) =>
     call<{ ok: boolean; dry_run: boolean; layers: StackLayerPlan[] }>("POST", `/api/runs/${enc(id)}/pr/stack`, body ?? {}),
   proposeContract: (id: string, path: string, proposed_content: string) =>
@@ -2714,6 +2980,28 @@ export const api = {
   startPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview`, {}, 30_000),
   restartPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/restart`, {}),
   stopPreview: (id: string) => call<PreviewView>("POST", `/api/runs/${enc(id)}/preview/stop`, {}),
+  previewControl: (id: string) => call<PreviewControlState>("GET", `/api/runs/${enc(id)}/preview/control`),
+  previewTakeover: (id: string) => call<PreviewControlState>("POST", `/api/runs/${enc(id)}/preview/takeover`, {}),
+  previewReturnControl: (id: string) => call<PreviewControlState>("POST", `/api/runs/${enc(id)}/preview/return`, {}),
+  prHub: () => call<{ items: PrHubItem[] }>("GET", "/api/prs/hub").then((r) => r.items),
+  multiRepoTasks: () => call<{ tasks: MultiRepoTask[] }>("GET", "/api/multi-repo/tasks").then((r) => r.tasks),
+  createMultiRepoTask: (body: {
+    title: string;
+    repos: { name?: string; repo_path: string; base_branch?: string; branch?: string; remote?: string; publish_target?: string }[];
+  }) => call<{ task: MultiRepoTask }>("POST", "/api/multi-repo/tasks", body).then((r) => r.task),
+  retryMultiRepoTask: (id: string) =>
+    call<{ task: MultiRepoTask }>("POST", `/api/multi-repo/tasks/${enc(id)}/retry`, {}).then((r) => r.task),
+  cleanupMultiRepoTask: (id: string) =>
+    call<{ task: MultiRepoTask; removed_worktrees: number; removed_branches: number }>(
+      "POST",
+      `/api/multi-repo/tasks/${enc(id)}/cleanup`,
+      {},
+    ),
+  multiRepoTaskDiff: (id: string, repoId: string) =>
+    call<{ repo_id: string; diff: string; stat: string }>(
+      "GET",
+      `/api/multi-repo/tasks/${enc(id)}/diff?repo=${enc(repoId)}`,
+    ),
   projectServer: () => call<ServerView>("GET", "/api/server"),
   startProjectServer: (body?: { command?: string; port?: number }) => call<ServerView>("POST", "/api/server/start", body ?? {}),
   restartProjectServer: (body?: { command?: string; port?: number }) => call<ServerView>("POST", "/api/server/restart", body ?? {}),
@@ -2799,15 +3087,61 @@ export const api = {
   generateProjectConfig: (overwrite = false) => call<ProjectConfigPayload>("POST", "/api/project-config/generate", { overwrite }),
   projectExtras: () => call<{ extras: ProjectExtras; t3_json_available: boolean }>("GET", "/api/project-config/extras"),
   saveProjectExtras: (extras: ProjectExtras) => call<{ extras: ProjectExtras }>("POST", "/api/project-config/extras", extras),
-  importT3Actions: () => call<{ extras: ProjectExtras }>("POST", "/api/project-config/import-t3", {}),
-  runProjectAction: (actionId: string) =>
-    call<{ ok: boolean; exit_code: number | null; action: string; stdout: string; stderr: string }>(
+  importT3Actions: () => call<{ extras: ProjectExtras; warnings?: string[] }>("POST", "/api/project-config/import-t3", {}),
+  runProjectAction: (
+    actionId: string,
+    opts?: { run_id?: string; worker_id?: string; fallback_project_root?: boolean; approved_hash?: string },
+  ) =>
+    call<{ ok: boolean; exit_code: number | null; action: string; cwd?: string; stdout: string; stderr: string }>(
       "POST",
       `/api/project-config/actions/${enc(actionId)}/run`,
+      opts ?? {},
+    ),
+  runActions: (runId: string, opts?: { worker_id?: string | null; fallback_project_root?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (opts?.worker_id) qs.set("worker_id", opts.worker_id);
+    if (opts?.fallback_project_root) qs.set("fallback_project_root", "true");
+    const tail = qs.toString() ? `?${qs.toString()}` : "";
+    return call<RunActionsPayload>("GET", `/api/runs/${enc(runId)}/actions${tail}`);
+  },
+  trustRunAction: (runId: string, actionId: string, hash: string, workerId?: string | null) =>
+    call<{ ok: boolean; action_id: string; hash: string; trusted: boolean }>(
+      "POST",
+      `/api/runs/${enc(runId)}/actions/${enc(actionId)}/trust`,
+      { hash, worker_id: workerId ?? undefined },
+    ),
+  startRunAction: (
+    runId: string,
+    actionId: string,
+    opts?: { worker_id?: string | null; fallback_project_root?: boolean; approved_hash?: string },
+  ) =>
+    call<{ process: RunActionProcess }>(
+      "POST",
+      `/api/runs/${enc(runId)}/actions/${enc(actionId)}/run`,
+      {
+        worker_id: opts?.worker_id ?? undefined,
+        fallback_project_root: opts?.fallback_project_root ?? false,
+        approved_hash: opts?.approved_hash ?? undefined,
+      },
+    ),
+  stopRunActionProcess: (runId: string, procId: string) =>
+    call<{ process: RunActionProcess }>(
+      "POST",
+      `/api/runs/${enc(runId)}/actions/processes/${enc(procId)}/stop`,
       {},
     ),
   terminals: () => call<{ terminals: TerminalInfo[] }>("GET", "/api/terminals").then((r) => r.terminals),
-  openTerminal: (cols: number, rows: number) => call<TerminalInfo>("POST", "/api/terminals", { cols, rows }),
+  openTerminal: (
+    cols: number,
+    rows: number,
+    opts?: { run_id?: string; worker_id?: string; fallback_project_root?: boolean },
+  ) => {
+    const body: Record<string, unknown> = { cols, rows };
+    if (opts?.run_id) body.run_id = opts.run_id;
+    if (opts?.worker_id) body.worker_id = opts.worker_id;
+    if (opts?.fallback_project_root) body.fallback_project_root = true;
+    return call<TerminalInfo>("POST", "/api/terminals", body);
+  },
   terminalInput: (id: string, data: string) => call("POST", `/api/terminals/${enc(id)}/input`, { data }),
   resizeTerminal: (id: string, cols: number, rows: number) => call("POST", `/api/terminals/${enc(id)}/resize`, { cols, rows }),
   closeTerminal: (id: string) => call("POST", `/api/terminals/${enc(id)}/close`, {}),
@@ -3300,12 +3634,18 @@ export const api = {
   stopPreviewForward: (id: string, fid: string) =>
     call<{ stopped: string }>("POST", `/api/runs/${enc(id)}/preview/forwards/${enc(fid)}/stop`, {}),
 
-  workflows: () => call<{ workflows: WorkflowDefView[]; logs: WorkflowExecutionView[] }>("GET", "/api/workflows"),
+  workflows: () =>
+    call<{ workflows: WorkflowDefView[]; logs: WorkflowExecutionView[]; supported_triggers?: string[] }>(
+      "GET",
+      "/api/workflows",
+    ),
   upsertWorkflow: (body: Partial<WorkflowDefView> & { name: string; webhook_secret?: string }) =>
     call<{ workflow: WorkflowDefView; workflows: WorkflowDefView[] }>("POST", "/api/workflows", body),
-  deleteWorkflow: (id: string) => call<{ ok: boolean }>("DELETE", `/api/workflows/${enc(id)}`),
+  deleteWorkflow: (id: string) => call<{ ok: boolean; deleted?: string }>("DELETE", `/api/workflows/${enc(id)}`),
   triggerWorkflow: (id: string, payload?: Record<string, unknown>) =>
-    call<{ execution: WorkflowExecutionView }>("POST", `/api/workflows/${enc(id)}/trigger`, payload ?? {}),
+    call<{ execution: WorkflowExecutionView; deduplicated?: boolean }>("POST", `/api/workflows/${enc(id)}/trigger`, payload ?? {}),
+  recoverWorkflowExecution: (execId: string, action: "retry" | "skip" | "cancel") =>
+    call<{ execution: WorkflowExecutionView }>("POST", `/api/workflows/executions/${enc(execId)}/recover`, { action }),
 
   credProxyRules: () => call<{ rules: CredRuleView[] }>("GET", "/api/ops/cred-proxy/rules").then((r) => r.rules),
   upsertCredProxyRule: (body: Partial<CredRuleView> & { host_pattern: string; secret_key: string }) =>
@@ -4187,13 +4527,53 @@ export interface WorkflowDefView {
   last_status?: string | null;
 }
 
+export interface WorkflowStepRecordView {
+  step_id: string;
+  name: string;
+  kind: "run" | "shell" | "notify" | string;
+  condition?: string | null;
+  status:
+    | "pending"
+    | "running"
+    | "waiting_child"
+    | "waiting_approval"
+    | "ok"
+    | "failed"
+    | "cancelled"
+    | "blocked"
+    | "skipped"
+    | "uncertain"
+    | string;
+  child_run_id?: string | null;
+  child_outcome?: string | null;
+  exit_code?: number | null;
+  error?: string | null;
+  output?: unknown;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
 export interface WorkflowExecutionView {
   id: string;
   workflow_id: string;
+  workflow_name?: string;
   trigger: string;
+  status?:
+    | "running"
+    | "waiting_child"
+    | "waiting_approval"
+    | "needs_recovery"
+    | "ok"
+    | "failed"
+    | "cancelled"
+    | "blocked"
+    | string;
   ok: boolean;
   started_at: string;
   finished_at: string;
+  dedupe_key?: string | null;
+  current_step?: number;
+  steps?: WorkflowStepRecordView[];
   step_outputs: unknown[];
 }
 

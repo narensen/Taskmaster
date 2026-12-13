@@ -5,13 +5,24 @@ import { useNarrow } from "../shell/useNarrow";
 // and accessed files. A toggleable side panel holds files, attempts, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, Crosshair, FileCode2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
-import { api, type DiffStats, type PendingElicitation, type PreviewCapture, type PreviewView, type ReviewJob, type RunDetail } from "../api";
+import {
+  api,
+  type DiffStats,
+  type FeedbackCheckItem,
+  type FeedbackContextItem,
+  type PendingElicitation,
+  type PreviewCapture,
+  type PreviewView,
+  type ReviewJob,
+  type RunDetail,
+} from "../api";
 import { takeAttachments } from "../App";
 import { setRunContext } from "../commands";
 import { CancelControl, type ActiveWorkerItem } from "../components/CancelControl";
 import { DictateButton } from "../components/DictateButton";
+import { SemanticLink } from "../components/SemanticLink";
 import { Composer, messageText, type ComposerHandle } from "../composer";
 import { phaseLabel, usd } from "../format";
 import { FilesPanel } from "../lazy";
@@ -24,17 +35,26 @@ import { setRunChrome } from "../shell/runChrome";
 import { Problem } from "../ui";
 import { ApprovalDock } from "../run/ApprovalDock";
 import { AttemptsTab } from "../run/Diff";
-import { Flow, FlowSkeleton, fileTarget, subagentRoute } from "../run/Flow";
+import { Flow, FlowSkeleton, SubagentInspectContext, fileTarget } from "../run/Flow";
 import { useRunInteractions } from "../run/InteractionCard";
 import { BudgetGuardNotice, LimitNotice } from "../run/LimitNotice";
 import { LivePreview } from "../run/LivePreview";
 import { ElicitationPanel } from "../run/McpAppFrame";
 import { MissionLens } from "../run/MissionLens";
-import { ReviewLens } from "../run/ReviewLens";
+import { ReviewLens, type ReviewDiffMode } from "../run/ReviewLens";
 import { RunMilestones } from "../run/RunMilestones";
+import { SubagentInspector } from "../run/SubagentInspector";
 import { SwarmLens, useWorkerBoard } from "../run/SwarmLens";
 import { TelemetryLens } from "../run/TelemetryLens";
-import { isAgentUnit, isComputerOrBrowserTool, useRun, useSurfaces, useTurns } from "../run/model";
+import { isAgentUnit, isComputerOrBrowserTool, turnSurfaces, useRun, useSurfaces, useTurns, type Surface } from "../run/model";
+import {
+  clearRunDraft,
+  feedbackChipSummary,
+  newFeedbackClientId,
+  readRunDraft,
+  resolvedOwnerForItem,
+  writeRunDraft,
+} from "../run/feedbackDraft";
 import { PastTurn } from "../run/Turns";
 import { SwitchProviders } from "../run/SwitchProviders";
 import { ModePicker, useRunMode, type PickMode } from "../components/ModePicker";
@@ -44,6 +64,8 @@ import { BrowserTab, TerminalTab } from "../run/Tabs";
 import { useToolApprovals } from "../run/ToolApprovals";
 import { WebSources } from "../run/WebSources";
 import { RunComputerPanel } from "../run/RunComputerPanel";
+import { RunTerminalPane } from "../terminal/RunTerminalPane";
+import { RunActionsPanel } from "../run/RunActionsPanel";
 import { morphName } from "./Gallery";
 
 // Preserve existing links, including links in saved reports.
@@ -55,20 +77,42 @@ type Lens = (typeof views)[number][0];
 type StreamFilter = "all" | "active" | "edits" | "issues";
 
 const HISTORY_BATCH = 20;
-const PANELS = ["files", "attempts", "preview", "computer", "terminal"] as const;
-const TAB_LABEL: Record<(typeof PANELS)[number], string> = {
+const PANELS = ["changes", "files", "preview", "terminal", "attempts", "computer", "subagent"] as const;
+type PanelTab = (typeof PANELS)[number];
+const TAB_LABEL: Record<PanelTab, string> = {
+  changes: "Changes",
   files: "Files",
   attempts: "Attempts",
   preview: "Preview",
   computer: "Computer",
   terminal: "Terminal",
+  subagent: "Subagent",
 };
 
-function panelTab(saved: string | undefined): (typeof PANELS)[number] {
-  if (saved === "diff") return "attempts";
+function panelTab(saved: string | undefined, fallback: PanelTab = "files"): PanelTab {
+  if (saved === "diff") return "changes";
   if (saved === "browser" || saved === "search") return "preview";
-  if (saved && (PANELS as readonly string[]).includes(saved)) return saved as (typeof PANELS)[number];
-  return "files";
+  if (saved && (PANELS as readonly string[]).includes(saved)) return saved as PanelTab;
+  return fallback;
+}
+
+function readPanelOpenPref(runId: string): boolean | null {
+  try {
+    const raw = window.localStorage.getItem(`tm:run-panel-open:${runId}`);
+    if (raw === "1") return true;
+    if (raw === "0") return false;
+  } catch {
+    // Ignore storage issues.
+  }
+  return null;
+}
+
+function writePanelOpenPref(runId: string, open: boolean) {
+  try {
+    window.localStorage.setItem(`tm:run-panel-open:${runId}`, open ? "1" : "0");
+  } catch {
+    // Ignore storage issues.
+  }
 }
 
 function typingTarget(target: EventTarget | null): boolean {
@@ -327,9 +371,15 @@ function EndLine({
       {files.length > 0 && (
         <div className="flow-files-strip">
           {visibleFiles.map((file) => (
-            <button key={file} type="button" className="flow-file-chip mono" onClick={onDiff} title={`Inspect ${file}`}>
-              <FileCode2 size={11} aria-hidden /> {file}
-            </button>
+            <SemanticLink
+              key={file}
+              kind="file"
+              variant="diff"
+              label={file}
+              className="flow-file-chip mono"
+              onClick={onDiff}
+              title={`Inspect ${file}`}
+            />
           ))}
           {files.length > 8 && !showAllFiles && (
             <button type="button" className="link small" onClick={() => setShowAllFiles(true)}>
@@ -434,9 +484,25 @@ export function RunView({ id }: { id: string }) {
   const [blown, setBlown] = useState<Set<string>>(() => new Set());
   const autoExpandedSoloRef = useRef<Set<string>>(new Set());
   const [sheet, setSheet] = useState(false);
+  const sheetReturnToComposerRef = useRef(false);
   const [cite, setCite] = useState<{ x: number; y: number; text: string; to: string } | null>(null);
   const [citeNote, setCiteNote] = useState("");
-  const [designCaptures, setDesignCaptures] = useState<PreviewCapture[]>([]);
+  const [feedbackItems, setFeedbackItems] = useState<FeedbackContextItem[]>(() => readRunDraft(id).feedback);
+  const [feedbackChecks, setFeedbackChecks] = useState<FeedbackCheckItem[]>([]);
+  const [availableFeedbackWorkers, setAvailableFeedbackWorkers] = useState<string[]>([]);
+  const [draftText, setDraftText] = useState<string>(() => readRunDraft(id).text);
+  const [draftClientId, setDraftClientId] = useState<string>(() => readRunDraft(id).clientId);
+  const [sendingNote, setSendingNote] = useState(false);
+  const [terminalWorker, setTerminalWorker] = useState<string | null>(null);
+  const [reviewDiffMode, setReviewDiffMode] = useState<ReviewDiffMode>("run");
+  const [reviewTurn, setReviewTurn] = useState<number | null>(null);
+  const [inspectedSubagentId, setInspectedSubagentId] = useState<string | null>(() => {
+    const raw = new URLSearchParams(window.location.search).get("agent");
+    return raw && !new URLSearchParams(window.location.search).has("entry") ? raw : null;
+  });
+  const dismissedSubagentsRef = useRef<Set<string>>(new Set());
+  const seenSubagentsRef = useRef<Set<string>>(new Set());
+  const [newAgentCount, setNewAgentCount] = useState(0);
   const [stagedFiles, setStagedFiles] = useState<StagedAttachment[]>([]);
   const followUpFileInput = useRef<HTMLInputElement>(null);
   const [editingNote, setEditingNote] = useState<{ id: string; text: string } | null>(null);
@@ -460,26 +526,124 @@ export function RunView({ id }: { id: string }) {
     const timer = window.setInterval(loadElicitations, 3000);
     return () => window.clearInterval(timer);
   }, [loadElicitations, detail?.phase, detail?.active, elicitations.length]);
+
+  // Restore persisted draft (text + feedback chips + idempotency clientId) on run switch/reload.
+  const restoredDraftRunRef = useRef<string | null>(null);
   useEffect(() => {
-    setDesignCaptures([]);
+    const saved = readRunDraft(id);
+    setFeedbackItems(saved.feedback);
+    setDraftText(saved.text);
+    setDraftClientId(saved.clientId);
+    setFeedbackChecks([]);
     setStagedFiles([]);
     setEditingNote(null);
+    setTerminalWorker(null);
+    dismissedSubagentsRef.current.clear();
+    seenSubagentsRef.current.clear();
+    setNewAgentCount(0);
+    restoredDraftRunRef.current = null;
+    const params = new URLSearchParams(window.location.search);
+    const agentParam = !params.has("entry") ? params.get("agent") : null;
+    setInspectedSubagentId(agentParam);
     try {
       setStashText(localStorage.getItem(`taskmaster.stash.${id}`));
     } catch {
       setStashText(null);
     }
   }, [id]);
-  const handleDesignCapture = useCallback((capture: PreviewCapture) => {
-    setDesignCaptures((prev) => {
-      const exists = prev.some((c) => c.selector === capture.selector && c.path === capture.path);
-      return exists ? prev : [...prev, capture];
+
+  useEffect(() => {
+    if (!detail || restoredDraftRunRef.current === id) return;
+    restoredDraftRunRef.current = id;
+    const saved = readRunDraft(id);
+    if (saved.text) {
+      window.setTimeout(() => {
+        if (composer.current && composer.current.isEmpty()) {
+          composer.current.setText(saved.text);
+        }
+      }, 0);
+    }
+  }, [id, detail]);
+
+  useEffect(() => {
+    writeRunDraft(id, { text: draftText, feedback: feedbackItems, clientId: draftClientId });
+  }, [id, draftText, feedbackItems, draftClientId]);
+
+  // Check owner routing, ambiguity, and stale diff anchors whenever attached feedback changes.
+  useEffect(() => {
+    if (!detail || feedbackItems.length === 0) {
+      setFeedbackChecks([]);
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      void api
+        .checkFeedback(id, feedbackItems)
+        .then((res) => {
+          if (!alive) return;
+          setFeedbackChecks(res.items);
+          setAvailableFeedbackWorkers(res.available_workers);
+        })
+        .catch(() => {
+          if (alive) setFeedbackChecks([]);
+        });
+    }, 80);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [id, detail, feedbackItems, detail?.phase, detail?.merge_commit]);
+
+  const attachFeedback = useCallback((item: FeedbackContextItem, focusComposer = false) => {
+    setFeedbackItems((prev) => {
+      const dup = prev.some((p) => JSON.stringify(p) === JSON.stringify(item));
+      return dup ? prev : [...prev, item];
     });
-    composer.current?.focus();
+    if (focusComposer) {
+      requestAnimationFrame(() => composer.current?.focus());
+    }
   }, []);
-  const [panelOpen, setPanelOpen] = useState(false);
+
+  const handleDesignCapture = useCallback(
+    (capture: PreviewCapture) => {
+      attachFeedback(
+        {
+          kind: "preview",
+          route: capture.path || "/",
+          viewport: capture.viewport ?? undefined,
+          selector: capture.selector || undefined,
+          note: capture.note ?? undefined,
+          owner: capture.owner || undefined,
+          source_file: capture.source_file ?? undefined,
+        },
+        true,
+      );
+    },
+    [attachFeedback],
+  );
+
+  const [panelOpen, setPanelOpenState] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("entry") && params.get("agent")) return true;
+    return false;
+  });
+  const isDirectAgent = detail?.mode === "agent";
+  const setPanelOpen = useCallback(
+    (next: boolean | ((v: boolean) => boolean)) => {
+      setPanelOpenState((prev) => {
+        const val = typeof next === "function" ? next(prev) : next;
+        if (isDirectAgent) writePanelOpenPref(id, val);
+        return val;
+      });
+    },
+    [id, isDirectAgent],
+  );
   const [removed, setRemoved] = useState<Set<string>>(() => new Set());
-  const [tab, setTabState] = useState<(typeof PANELS)[number]>(() => panelTab(prefs().panelTab[id]));
+  const [tab, setTabState] = useState<PanelTab>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.has("entry") && params.get("agent")) return "subagent";
+    return panelTab(prefs().panelTab[id], "files");
+  });
   const [fileOpen, setFileOpen] = useState<{ path: string; line?: number; n: number } | null>(null);
   const splitPanel = usePanelRef();
   const split = useDefaultLayout({ id: "taskmaster-run", storage: localStorage });
@@ -489,6 +653,24 @@ export function RunView({ id }: { id: string }) {
   // Keep tabs mounted once used so hiding the panel preserves local edits.
   const [panelReady, setPanelReady] = useState(false);
   const autoOpenedBuilderPreview = useRef<string | null>(null);
+  const autoOpenedDirectPanel = useRef<string | null>(null);
+
+  // In Direct Agent mode on desktop, restore saved open state (default open) beside the chat.
+  useEffect(() => {
+    if (!isDirectAgent || narrow) return;
+    if (autoOpenedDirectPanel.current === id) return;
+    autoOpenedDirectPanel.current = id;
+    const savedOpen = readPanelOpenPref(id);
+    if (savedOpen !== false) {
+      setPanelOpenState(true);
+      setPanelReady(true);
+    }
+    if (!prefs().panelTab[id] && !inspectedSubagentId) {
+      setTabState("changes");
+      setReviewDiffMode("turn");
+    }
+  }, [id, isDirectAgent, narrow, inspectedSubagentId]);
+
   useEffect(() => {
     if (narrow ? sheet : panelOpen) setPanelReady(true);
   }, [narrow, sheet, panelOpen]);
@@ -505,13 +687,59 @@ export function RunView({ id }: { id: string }) {
   }, [p.workspaceMode, id, detail?.plan, narrow, setPanelOpen]);
   const setTab = useCallback(
     (t: string) => {
-      const next = panelTab(t);
+      const next = panelTab(t, isDirectAgent ? "changes" : "files");
       setPanelReady(true);
       setTabState(next);
-      setPrefs((p) => ({ panelTab: { ...p.panelTab, [id]: next } }));
+      if (next !== "subagent") {
+        setPrefs((p) => ({ panelTab: { ...p.panelTab, [id]: next } }));
+      }
     },
-    [id],
+    [id, isDirectAgent],
   );
+
+  const closeNarrowSheet = useCallback(() => {
+    setSheet(false);
+    requestAnimationFrame(() => composer.current?.focus());
+  }, []);
+
+  const syncAgentUrlParam = useCallback((agentId: string | null) => {
+    const url = new URL(window.location.href);
+    if (agentId) url.searchParams.set("agent", agentId);
+    else url.searchParams.delete("agent");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }, []);
+
+  const inspectSubagent = useCallback(
+    (agentId: string) => {
+      dismissedSubagentsRef.current.delete(agentId);
+      setInspectedSubagentId(agentId);
+      syncAgentUrlParam(agentId);
+      setNewAgentCount(0);
+      setTabState("subagent");
+      setPanelReady(true);
+      if (narrow) {
+        sheetReturnToComposerRef.current = true;
+        setSheet(true);
+      } else {
+        setPanelOpen(true);
+      }
+    },
+    [narrow, setPanelOpen, syncAgentUrlParam],
+  );
+
+  const closeSubagentInspector = useCallback(() => {
+    if (inspectedSubagentId) {
+      dismissedSubagentsRef.current.add(inspectedSubagentId);
+    }
+    setInspectedSubagentId(null);
+    syncAgentUrlParam(null);
+    if (narrow) {
+      closeNarrowSheet();
+    } else {
+      const fallback = panelTab(prefs().panelTab[id], isDirectAgent ? "changes" : "files");
+      setTabState(fallback === "subagent" ? (isDirectAgent ? "changes" : "files") : fallback);
+    }
+  }, [inspectedSubagentId, syncAgentUrlParam, narrow, closeNarrowSheet, id, isDirectAgent]);
 
   const shown = entries;
   const ledgerEntries = useMemo(() => ledger?.entries ?? [], [ledger]);
@@ -520,6 +748,46 @@ export function RunView({ id }: { id: string }) {
   const current = turns[turns.length - 1]!;
   const turnLedger = useMemo(() => (current.at ? ledgerEntries.filter((e) => e.at >= current.at!) : ledgerEntries), [ledgerEntries, current.at]);
   const list = useSurfaces(detail, shown, turnLedger, data.entriesVersion, current.start);
+  const allSurfaces = useMemo(() => {
+    const byId = new Map<string, Surface>();
+    if (detail) {
+      for (let i = 0; i < turns.length - 1; i++) {
+        const t = turns[i]!;
+        const until = turns[i + 1]?.at ?? null;
+        for (const s of turnSurfaces(shown, t, detail, ledgerEntries, until)) {
+          byId.set(s.id, s);
+        }
+      }
+    }
+    for (const s of list) byId.set(s.id, s);
+    return [...byId.values()];
+  }, [detail, turns, shown, ledgerEntries, list]);
+
+  // Raise Agents badge when a new subagent appears; never reopen a dismissed inspector or steal focus.
+  useEffect(() => {
+    const subs = allSurfaces.filter((s) => s.role === "subagent");
+    if (seenSubagentsRef.current.size === 0) {
+      for (const s of subs) seenSubagentsRef.current.add(s.id);
+      return;
+    }
+    let added = 0;
+    for (const s of subs) {
+      if (!seenSubagentsRef.current.has(s.id)) {
+        seenSubagentsRef.current.add(s.id);
+        if (!dismissedSubagentsRef.current.has(s.id) && inspectedSubagentId !== s.id) {
+          added += 1;
+        }
+      }
+    }
+    if (added > 0 && lens !== "swarm") {
+      setNewAgentCount((c) => c + added);
+    }
+  }, [allSurfaces, inspectedSubagentId, lens]);
+
+  const inspectedSurface = useMemo(
+    () => (inspectedSubagentId ? allSurfaces.find((s) => s.id === inspectedSubagentId) ?? null : null),
+    [allSurfaces, inspectedSubagentId],
+  );
   useEffect(() => {
     const activeTurnWorkers = list.filter((s) => s.calls.length > 0 && s.role === "worker");
     const hasMaster = list.some((s) => s.id === "master" && s.calls.length > 0);
@@ -547,10 +815,14 @@ export function RunView({ id }: { id: string }) {
     () => list.some((s) => s.calls.some((c) => c.items.some((i) => i.t === "tool" && isComputerOrBrowserTool(i.name)))),
     [list],
   );
-  const visiblePanels = useMemo(
-    () => (Boolean(detail?.computer_use) || hasComputerTools ? PANELS : PANELS.filter((t) => t !== "computer")),
-    [detail?.computer_use, hasComputerTools],
-  );
+  const visiblePanels = useMemo<PanelTab[]>(() => {
+    const base: PanelTab[] = isDirectAgent
+      ? ["changes", "files", "preview", "terminal"]
+      : ["files", "changes", "attempts", "preview", "terminal"];
+    if (Boolean(detail?.computer_use) || hasComputerTools) base.push("computer");
+    if (inspectedSubagentId) base.push("subagent");
+    return base;
+  }, [isDirectAgent, detail?.computer_use, hasComputerTools, inspectedSubagentId]);
   const activeWorkers = useMemo<ActiveWorkerItem[]>(
     () =>
       list
@@ -622,10 +894,36 @@ export function RunView({ id }: { id: string }) {
     };
   }, [id, detail?.branch, phase, pageStatesKey]);
 
-  const openPageDiff = useCallback((page: string) => {
-    setReviewUnit(page);
-    setLens("review");
-  }, []);
+  const openPageDiff = useCallback(
+    (page: string) => {
+      setReviewUnit(page);
+      setReviewDiffMode("worker");
+      if (isDirectAgent) {
+        setTab("changes");
+        if (narrow) setSheet(true);
+        else setPanelOpen(true);
+      } else {
+        setLens("review");
+      }
+    },
+    [isDirectAgent, narrow, setPanelOpen, setTab],
+  );
+
+  const openTurnDiff = useCallback(
+    (turnNum?: number) => {
+      setReviewUnit(null);
+      setReviewTurn(turnNum ?? current.n);
+      setReviewDiffMode("turn");
+      if (isDirectAgent) {
+        setTab("changes");
+        if (narrow) setSheet(true);
+        else setPanelOpen(true);
+      } else {
+        setLens("review");
+      }
+    },
+    [current.n, isDirectAgent, narrow, setPanelOpen, setTab],
+  );
 
   const restartWorker = useCallback(
     async (page: string) => {
@@ -781,10 +1079,14 @@ export function RunView({ id }: { id: string }) {
   const openTab = useCallback(
     (t: string) => {
       setTab(t);
-      if (narrow) setSheet(true);
-      else setPanelOpen(true);
+      if (narrow) {
+        sheetReturnToComposerRef.current = isDirectAgent || t === "subagent";
+        setSheet(true);
+      } else {
+        setPanelOpen(true);
+      }
     },
-    [narrow, setTab],
+    [narrow, setTab, isDirectAgent, setPanelOpen],
   );
   const [previewLaunch, setPreviewLaunch] = useState(0);
   const [previewRoute, setPreviewRoute] = useState("/");
@@ -844,12 +1146,19 @@ export function RunView({ id }: { id: string }) {
     else if (chip.kind === "key") navigate(`/dictionary?q=${encodeURIComponent(chip.value)}`);
   });
 
+  const hasDetail = Boolean(detail);
   useEffect(() => {
     const panel = splitPanel.current;
-    if (narrow) return;
-    if (panelOpen) panel?.expand();
-    else panel?.collapse();
-  }, [panelOpen, narrow, splitPanel]);
+    if (narrow || !panel) return;
+    if (panelOpen) {
+      panel.expand();
+      if (panel.getSize().asPercentage < 15) {
+        panel.resize("44%");
+      }
+    } else {
+      panel.collapse();
+    }
+  }, [panelOpen, narrow, splitPanel, hasDetail]);
 
   const keyStateRef = useRef({
     cite,
@@ -1003,8 +1312,21 @@ export function RunView({ id }: { id: string }) {
   };
 
   const send = async (message: { text: string; chips: Chip[]; attachments: Chip[] }, opts?: { alt?: boolean }) => {
+    if (sendingNote) return;
     const text = messageText(message);
-    if (!text && designCaptures.length === 0 && stagedFiles.length === 0) return;
+    if (!text && feedbackItems.length === 0 && stagedFiles.length === 0) return;
+
+    // Never guess when ownership of an attached feedback item is ambiguous.
+    const hasAmbiguous = feedbackItems.some((item, idx) => {
+      const chk = feedbackChecks[idx];
+      const explicit = item.kind === "diff" || item.kind === "preview" ? item.owner : undefined;
+      return Boolean(chk?.ambiguous && !explicit);
+    });
+    if (hasAmbiguous) {
+      toast("Choose an owner", "Pick which worker should receive each ambiguous item before sending.");
+      return;
+    }
+
     const explicitChipTarget = message.chips.some((c) => c.kind === "agent" || c.kind === "page");
     const explicitTo = noteTarget(message.chips);
     // A note on a finished run starts a new turn below; on an active run Enter uses the
@@ -1014,6 +1336,7 @@ export function RunView({ id }: { id: string }) {
       try {
         await api.reviewRun(id, text);
         composer.current?.clear();
+        setDraftText("");
         setReviewStarted((n) => n + 1);
       } catch (err) {
         toast("The review did not start", err instanceof Error ? err.message : String(err));
@@ -1024,6 +1347,7 @@ export function RunView({ id }: { id: string }) {
     const defaultQueue = p.chatSendMode !== "steer";
     const queued = active ? (opts?.alt ? !defaultQueue : defaultQueue) : false;
     const mode = finished || queued ? runMode : undefined;
+    setSendingNote(true);
     try {
       const uploadedNames: string[] = [];
       for (const att of stagedFiles) {
@@ -1038,43 +1362,48 @@ export function RunView({ id }: { id: string }) {
         uploadedNames.length > 0
           ? `${text}${text ? "\n\n" : ""}Attached files: ${uploadedNames.join(", ")}`
           : text;
-      if (designCaptures.length > 0) {
-        const byOwner = new Map<string, PreviewCapture[]>();
-        for (const cap of designCaptures) {
-          const target = explicitChipTarget ? explicitTo : cap.owner || "master";
-          const listForOwner = byOwner.get(target) ?? [];
-          listForOwner.push(cap);
-          byOwner.set(target, listForOwner);
-        }
-        const notesBatch = [...byOwner.entries()].map(([owner, caps]) => {
-          const sections = caps.map((c) => {
-            const stylePairs = Object.entries(c.styles)
-              .slice(0, 8)
-              .map(([k, v]) => `${k}: ${v}`)
-              .join("; ");
-            const lines = [
-              `[Design capture] selector: \`${c.selector}\` (${c.path})`,
-              c.note ? `instruction: ${c.note}` : null,
-              c.region ? `region: x=${c.region.x}, y=${c.region.y}, ${c.region.width}x${c.region.height}` : null,
-              c.source_file ? `source: ${c.source_file}` : null,
-              stylePairs ? `styles: ${stylePairs}` : null,
-              c.outer_html ? `html: ${c.outer_html.slice(0, 400)}` : null,
-            ].filter(Boolean);
-            return lines.join("\n");
-          });
-          const body = [noteText, ...sections].filter(Boolean).join("\n\n");
-          return { to: owner, text: body };
+
+      if (feedbackItems.length > 0) {
+        const byOwner = new Map<string, FeedbackContextItem[]>();
+        feedbackItems.forEach((item, idx) => {
+          const target = explicitChipTarget
+            ? explicitTo
+            : isDirectAgent
+              ? "master"
+              : resolvedOwnerForItem(item, feedbackChecks[idx], explicitTo) ?? "master";
+          const bucket = byOwner.get(target) ?? [];
+          bucket.push(item);
+          byOwner.set(target, bucket);
         });
-        if (notesBatch.length === 1) {
-          await api.addNote(id, notesBatch[0]!.to, notesBatch[0]!.text, mode, queued);
+        const entriesByOwner = [...byOwner.entries()];
+        if (entriesByOwner.length === 1) {
+          const [owner, ctx] = entriesByOwner[0]!;
+          await api.addNote(id, owner, noteText, mode, queued, {
+            context: ctx,
+            client_id: draftClientId,
+          });
         } else {
-          await api.addNotesBatch(id, { notes: notesBatch, mode, queued });
+          await api.addNotesBatch(id, {
+            notes: entriesByOwner.map(([owner, ctx], idx) => ({
+              to: owner,
+              text: noteText,
+              context: ctx,
+              client_id: `${draftClientId}:${idx}:${owner}`,
+            })),
+            mode,
+            queued,
+            client_id: draftClientId,
+          });
         }
-        setDesignCaptures([]);
       } else if (noteText.trim()) {
-        await api.addNote(id, explicitTo, noteText, mode, queued);
+        await api.addNote(id, explicitTo, noteText, mode, queued, { client_id: draftClientId });
       }
+      setFeedbackItems([]);
+      setFeedbackChecks([]);
       setStagedFiles([]);
+      setDraftText("");
+      setDraftClientId(newFeedbackClientId());
+      clearRunDraft(id);
       composer.current?.clear();
       data.reloadNotes();
       if (finished) {
@@ -1084,13 +1413,64 @@ export function RunView({ id }: { id: string }) {
       }
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingNote(false);
     }
   };
+
+  const terminalWorkers = useMemo(() => {
+    const out: { id: string; label: string }[] = [];
+    for (const pg of detail?.pages ?? []) {
+      out.push({ id: `page:${pg.id}`, label: `Worker · ${pg.id}` });
+    }
+    for (const s of allSurfaces) {
+      if (s.role === "subagent" && s.isolation === "worktree") {
+        out.push({ id: s.id, label: `Subagent · ${s.title}` });
+      }
+    }
+    return out;
+  }, [detail?.pages, allSurfaces]);
 
   const opened = useMemo(() => new Set(turns.flatMap(t => t.notes)), [turns]);
   if (data.error && (!detail || !data.historyReady)) {
     return <div className="page"><Problem error="Couldn’t open the run activity." onRetry={data.retryHistory} /></div>;
   }
+  const panelBodyRef = useRef<HTMLDivElement>(null);
+  const panelScrollRef = useRef<Map<string, number>>(new Map());
+  const lensScrollRef = useRef<Map<string, number>>(new Map());
+  const prevTabRef = useRef<PanelTab>(tab);
+  const prevLensRef = useRef<Lens>(lens);
+
+  useEffect(() => {
+    const body = panelBodyRef.current;
+    if (body && prevTabRef.current !== tab) {
+      panelScrollRef.current.set(prevTabRef.current, body.scrollTop);
+      prevTabRef.current = tab;
+      const saved = panelScrollRef.current.get(tab) ?? 0;
+      requestAnimationFrame(() => {
+        if (panelBodyRef.current) panelBodyRef.current.scrollTop = saved;
+      });
+    } else {
+      prevTabRef.current = tab;
+    }
+  }, [tab]);
+
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (scroller && prevLensRef.current !== lens) {
+      lensScrollRef.current.set(prevLensRef.current, scroller.scrollTop);
+      prevLensRef.current = lens;
+      const saved = lensScrollRef.current.get(lens);
+      if (saved !== undefined) {
+        requestAnimationFrame(() => {
+          if (scrollRef.current) scrollRef.current.scrollTop = saved;
+        });
+      }
+    } else {
+      prevLensRef.current = lens;
+    }
+  }, [lens]);
+
   if (!detail) return <FlowSkeleton />;
 
   const pending = notes.filter((n) => !n.delivered && !removed.has(n.id));
@@ -1106,7 +1486,8 @@ export function RunView({ id }: { id: string }) {
     return <PastTurn key={turn.n} turn={turn} next={turns[index + 1]}
       reveal={revealTurn?.n === turn.n ? revealTurn.agent : null}
       entries={shown} detail={detail} ledger={ledgerEntries}
-      onEditFromHere={handleEditFromHere} onForkFromHere={handleForkFromHere} />;
+      onEditFromHere={handleEditFromHere} onForkFromHere={handleForkFromHere}
+      onOpenTurnDiff={(n) => openTurnDiff(n)} />;
   };
 
   const panel = (
@@ -1114,13 +1495,39 @@ export function RunView({ id }: { id: string }) {
       <div className="panel-tabs" role="tablist" aria-label="Run tools">
         {visiblePanels.map((t) => (
           <div key={t} className={`panel-tab ${t === tab ? "on" : ""}`} role="tab" aria-selected={t === tab}>
-            <button type="button" className="panel-tab-name" onClick={() => setTab(t)}>
-              {TAB_LABEL[t]}
+            <button
+              type="button"
+              className="panel-tab-name"
+              data-testid={`panel-tab-${t}`}
+              onClick={() => setTab(t)}
+            >
+              {t === "subagent" && inspectedSurface ? inspectedSurface.title : TAB_LABEL[t]}
             </button>
           </div>
         ))}
       </div>
-      <div className="panel-body">
+      <div className="panel-body" ref={panelBodyRef}>
+        {panelReady && tab === "changes" && (
+          <ReviewLens
+            id={id}
+            scope={reviewUnit}
+            setScope={setReviewUnit}
+            detail={detail}
+            diffStats={diffStats}
+            ghReady={!!gh}
+            defaultDiffMode={reviewDiffMode}
+            selectedTurn={reviewTurn}
+            previewRoute={previewRoute}
+            onPreviewRouteChange={setPreviewRoute}
+            onPreviewStatusChange={setPreviewView}
+            onCapture={handleDesignCapture}
+            onAttachFeedback={(item) => attachFeedback(item, false)}
+            onReload={() => {
+              void data.reload();
+              data.reloadNotes();
+            }}
+          />
+        )}
         {panelReady && tab === "files" && <FilesPanel run={id} open={fileOpen} layout="vertical" visible={sideVisible} />}
         {panelReady && tab === "attempts" && <AttemptsTab run={id} detail={detail} visible={sideVisible} />}
         {panelReady && tab === "preview" && (
@@ -1145,7 +1552,57 @@ export function RunView({ id }: { id: string }) {
           </div>
         )}
         {panelReady && tab === "computer" && <RunComputerPanel active={detail.active} surfaces={list} />}
-        {panelReady && tab === "terminal" && <TerminalTab run={id} entries={entries} project={settings.data?.project ?? ""} onRan={() => void data.catchUp()} />}
+        {panelReady && tab === "terminal" && (
+          <div className="run-term-stack">
+            <RunActionsPanel
+              runId={id}
+              workerId={terminalWorker}
+              onOpenPreviewUrl={(url) => {
+                setTab("preview");
+                if (url.startsWith("/")) openLivePreview(url);
+                else openLivePreview();
+              }}
+              onAttachFeedback={(item) => attachFeedback(item, false)}
+            />
+            <RunTerminalPane
+              runId={id}
+              workerId={terminalWorker}
+              availableWorkers={terminalWorkers}
+              onSelectWorker={setTerminalWorker}
+              onAttachFeedback={(item) => attachFeedback(item, false)}
+            />
+            <details className="run-term-log-fold">
+              <summary className="small muted">Agent command log</summary>
+              <TerminalTab run={id} entries={entries} project={settings.data?.project ?? ""} onRan={() => void data.catchUp()} />
+            </details>
+          </div>
+        )}
+        {panelReady && tab === "subagent" && (
+          inspectedSurface ? (
+            <SubagentInspector
+              runId={id}
+              detail={detail}
+              surface={inspectedSurface}
+              allSurfaces={allSurfaces}
+              onSelectAgent={(aid) => inspectSubagent(aid)}
+              onClose={closeSubagentInspector}
+              onUseResultInParent={(item, focusParent) => {
+                attachFeedback(item, focusParent);
+                if (focusParent && narrow) closeNarrowSheet();
+              }}
+              onSteered={() => {
+                data.reloadNotes();
+                void data.reload();
+              }}
+            />
+          ) : (
+            <div className="pad muted small" data-testid="subagent-inspector-empty">
+              {data.historyReady
+                ? "Select an agent link in the chat to inspect its activity here."
+                : "Loading subagent activity…"}
+            </div>
+          )
+        )}
       </div>
     </div>
   );
@@ -1303,28 +1760,48 @@ export function RunView({ id }: { id: string }) {
             aria-label={sideVisible ? "Hide side panel" : "Show side panel"}
             aria-pressed={sideVisible}
             title="Toggle side panel (⌘\)"
-            onClick={() => (narrow ? setSheet((v) => !v) : setPanelOpen(!panelOpen))}
+            onClick={() => {
+              if (narrow) {
+                sheetReturnToComposerRef.current = isDirectAgent || Boolean(inspectedSubagentId);
+                setSheet((v) => !v);
+              } else {
+                setPanelOpen(!panelOpen);
+              }
+            }}
           >
             <PanelRight size={14} strokeWidth={1.7} aria-hidden />
           </button>
         </div>
       </header>
 
-      <div className="run-navigation">
+      <div className={`run-navigation ${isDirectAgent ? "is-direct-agent" : ""}`}>
         <nav aria-label="Run views" data-testid="lens-bar">
-          {views.map(([key, label], index) => (
-            <button
-              key={key}
-              type="button"
-              aria-current={lens === key ? "page" : undefined}
-              aria-keyshortcuts={String(index + 1)}
-              title={`${label} (${index + 1})`}
-              onClick={() => setLens(key)}
-              data-testid={`lens-${key}`}
-            >
-              {label}
-            </button>
-          ))}
+          {views.map(([key, label], index) => {
+            const displayLabel = isDirectAgent && key === "stream" ? "Chat" : label;
+            const showAgentBadge = key === "swarm" && newAgentCount > 0;
+            return (
+              <button
+                key={key}
+                type="button"
+                className={isDirectAgent && key !== "stream" ? "run-nav-secondary" : undefined}
+                aria-current={lens === key ? "page" : undefined}
+                aria-keyshortcuts={String(index + 1)}
+                title={`${displayLabel} (${index + 1})`}
+                onClick={() => {
+                  if (key === "swarm") setNewAgentCount(0);
+                  setLens(key);
+                }}
+                data-testid={`lens-${key}`}
+              >
+                {displayLabel}
+                {showAgentBadge && (
+                  <span className="run-nav-count mono" data-testid="agents-new-count" aria-label={`${newAgentCount} new agents`}>
+                    ({newAgentCount})
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </nav>
         {lens === "stream" && list.length > 1 && (
           <div className="stream-filters" role="group" aria-label="Filter stream">
@@ -1398,10 +1875,13 @@ export function RunView({ id }: { id: string }) {
             detail={detail}
             diffStats={diffStats}
             ghReady={!!gh}
+            defaultDiffMode={reviewDiffMode}
+            selectedTurn={reviewTurn}
             previewRoute={previewRoute}
             onPreviewRouteChange={setPreviewRoute}
             onPreviewStatusChange={setPreviewView}
             onCapture={handleDesignCapture}
+            onAttachFeedback={(item) => attachFeedback(item, false)}
             onReload={() => {
               void data.reload();
               data.reloadNotes();
@@ -1494,7 +1974,7 @@ export function RunView({ id }: { id: string }) {
               <EndLine
                 detail={detail}
                 diffStats={diffStats}
-                onDiff={() => { setReviewUnit(null); setLens("review"); }}
+                onDiff={() => openTurnDiff(current.n)}
                 onPreview={() => openLivePreview()}
                 onRetry={() => {
                   void data.reload();
@@ -1594,14 +2074,77 @@ export function RunView({ id }: { id: string }) {
                       ) : (
                         <Rich text={n.text} />
                       )}
+                      {n.context && n.context.length > 0 && (
+                        <div className="note-context-strip" data-testid="note-context-chips">
+                          {n.context.map((ctx, cIdx) => {
+                            const info = feedbackChipSummary(ctx);
+                            return (
+                              <SemanticLink
+                                key={cIdx}
+                                kind={info.semKind}
+                                variant={info.variant}
+                                label={info.label}
+                                meta={info.meta}
+                                testId={`note-context-chip-${ctx.kind}`}
+                                onClick={() => {
+                                  if (ctx.kind === "diff") openTurnDiff();
+                                  else if (ctx.kind === "terminal") openTab("terminal");
+                                  else if (ctx.kind === "preview") openLivePreview(ctx.route);
+                                  else if (ctx.kind === "subagent") inspectSubagent(ctx.agent_id);
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 ))}
-                {delivered.map((n) => (
-                  <p key={n.id} className="flow-life">
-                    Note to {noteTargetLabel(n.to)}: <Rich text={n.text} />
-                  </p>
-                ))}
+                {delivered.map((n) => {
+                  const outcome = detail.active
+                    ? "in progress"
+                    : detail.phase === "done"
+                      ? "accepted"
+                      : detail.phase === "failed" || detail.cancelled
+                        ? "declined"
+                        : "delivered";
+                  return (
+                    <div key={n.id} className="flow-note is-delivered" data-testid="delivered-note">
+                      <header className="flow-role">
+                        <h2>You</h2>
+                        <span className="flow-state" data-testid="delivered-note-status">
+                          received by {noteTargetLabel(n.to)} · turn {current.n} · {outcome}
+                        </span>
+                      </header>
+                      <div className="flow-said">
+                        <Rich text={n.text} />
+                        {n.context && n.context.length > 0 && (
+                          <div className="note-context-strip" data-testid="delivered-note-context-chips">
+                            {n.context.map((ctx, cIdx) => {
+                              const info = feedbackChipSummary(ctx);
+                              return (
+                                <SemanticLink
+                                  key={cIdx}
+                                  kind={info.semKind}
+                                  variant={info.variant}
+                                  label={info.label}
+                                  meta={info.meta}
+                                  testId={`delivered-context-chip-${ctx.kind}`}
+                                  onClick={() => {
+                                    if (ctx.kind === "diff") openTurnDiff();
+                                    else if (ctx.kind === "terminal") openTab("terminal");
+                                    else if (ctx.kind === "preview") openLivePreview(ctx.route);
+                                    else if (ctx.kind === "subagent") inspectSubagent(ctx.agent_id);
+                                  }}
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </section>
             )}
           </div>
@@ -1644,7 +2187,7 @@ export function RunView({ id }: { id: string }) {
                 title={w.headline ?? w.label}
                 onClick={() => {
                   if (w.id.startsWith("delegate/") || w.id.startsWith("delegate:")) {
-                    navigate(subagentRoute(id, w.id));
+                    inspectSubagent(w.id);
                   } else {
                     showActivity(w.id);
                   }
@@ -1685,29 +2228,91 @@ export function RunView({ id }: { id: string }) {
             e.target.value = "";
           }}
         />
-        {designCaptures.length > 0 && (
-          <div className="design-capture-chips" data-testid="design-capture-chips">
-            {designCaptures.map((cap, idx) => (
-              <span
-                key={`${cap.path}:${cap.selector}:${idx}`}
-                className="design-capture-chip mono small"
-                data-testid="design-capture-chip"
-                data-owner={cap.owner}
-                title={cap.source_file ? `${cap.selector} (${cap.source_file}) → ${cap.owner}` : `${cap.selector} → ${cap.owner}`}
-              >
-                <Crosshair size={11} aria-hidden />
-                <span className="design-capture-selector">{cap.selector}</span>
-                <span className="muted">→ {cap.owner}</span>
-                <button
-                  type="button"
-                  className="ghost icon-btn"
-                  aria-label={`Remove captured element ${cap.selector}`}
-                  onClick={() => setDesignCaptures((prev) => prev.filter((_, i) => i !== idx))}
+        {feedbackItems.length > 0 && (
+          <div className="feedback-chips-tray" data-testid="feedback-chips-tray" aria-label="Attached feedback context">
+            {feedbackItems.map((item, idx) => {
+              const info = feedbackChipSummary(item);
+              const chk = feedbackChecks[idx];
+              const resolvedOwner = resolvedOwnerForItem(item, chk, "master");
+              const isAmbiguous = Boolean(chk?.ambiguous && !resolvedOwner);
+              return (
+                <div
+                  key={`${item.kind}:${idx}`}
+                  className={`feedback-chip ${chk?.stale ? "is-stale" : ""} ${isAmbiguous ? "is-ambiguous" : ""}`}
+                  data-testid={`feedback-chip-${item.kind}`}
+                  data-owner={resolvedOwner ?? ""}
                 >
-                  <X size={11} aria-hidden />
-                </button>
-              </span>
-            ))}
+                  <div className="feedback-chip-main">
+                    <SemanticLink
+                      kind={info.semKind}
+                      variant={info.variant}
+                      label={info.label}
+                      meta={info.meta}
+                      onClick={() => {
+                        if (item.kind === "diff") openTurnDiff();
+                        else if (item.kind === "terminal") openTab("terminal");
+                        else if (item.kind === "preview") openLivePreview(item.route);
+                        else if (item.kind === "subagent") inspectSubagent(item.agent_id);
+                      }}
+                    />
+                    {isAmbiguous && chk?.owners ? (
+                      <label className="feedback-owner-pick small">
+                        <span className="muted">Owner:</span>
+                        <select
+                          aria-label={`Choose worker for ${info.label}`}
+                          data-testid="feedback-owner-select"
+                          value=""
+                          onChange={(e) => {
+                            const picked = e.target.value;
+                            if (!picked) return;
+                            setFeedbackItems((prev) =>
+                              prev.map((it, i) =>
+                                i === idx && (it.kind === "diff" || it.kind === "preview")
+                                  ? { ...it, owner: picked }
+                                  : it,
+                              ),
+                            );
+                          }}
+                        >
+                          <option value="">Choose worker…</option>
+                          {chk.owners.map((o) => (
+                            <option key={o} value={o}>
+                              {o}
+                            </option>
+                          ))}
+                          {availableFeedbackWorkers
+                            .filter((w) => !chk.owners.includes(w))
+                            .map((w) => (
+                              <option key={w} value={w}>
+                                {w}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    ) : (
+                      <span className="feedback-chip-owner mono small muted" data-testid="feedback-chip-owner">
+                        → {resolvedOwner ?? "master"}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="ghost icon-btn"
+                      aria-label={`Remove ${info.label}`}
+                      data-testid={`feedback-chip-remove-${item.kind}`}
+                      onClick={() => setFeedbackItems((prev) => prev.filter((_, i) => i !== idx))}
+                    >
+                      <X size={11} aria-hidden />
+                    </button>
+                  </div>
+                  {chk?.stale && chk.stale_reason && (
+                    <div className="feedback-chip-warn small" role="status" data-testid="feedback-stale-warning">
+                      <AlertTriangle size={11} aria-hidden />
+                      <span>{chk.stale_reason}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
         <Composer
@@ -1716,6 +2321,7 @@ export function RunView({ id }: { id: string }) {
           pages={pages}
           agents={["master", "workers", "reviewer", "verifier", ...pages.map((p) => `worker:${p}`)]}
           suggestion={settled ? detail.suggestion?.text : undefined}
+          onChange={(m) => setDraftText(m.text)}
           placeholder={
             settled
               ? reviewPicked && detail.branch
@@ -1799,9 +2405,10 @@ export function RunView({ id }: { id: string }) {
                   type="button"
                   className="send-btn"
                   aria-label="Send message"
+                  disabled={sendingNote}
                   onClick={() => {
                     const msg = composer.current?.read();
-                    if (msg && (messageText(msg) || stagedFiles.length > 0 || designCaptures.length > 0)) void send(msg);
+                    if (msg && (messageText(msg) || stagedFiles.length > 0 || feedbackItems.length > 0)) void send(msg);
                   }}
                 >
                   <ArrowUp size={15} />
@@ -1815,70 +2422,81 @@ export function RunView({ id }: { id: string }) {
   );
 
   return (
-    <div ref={runRef} className={`run ${narrow ? "narrow" : ""} ${!narrow && !panelOpen ? "panel-shut" : ""}`}>
-      {narrow ? (
-        <>
-          {main}
-          {sheet && (
-            <Sheet open={sheet} onClose={() => setSheet(false)}>
-              {panel}
-            </Sheet>
-          )}
-        </>
-      ) : (
-        <Group orientation="horizontal" id="taskmaster-run" className="run-split" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
-          <Panel id="run-main" minSize="40%" className="run-split-main">
+    <SubagentInspectContext.Provider value={inspectSubagent}>
+      <div
+        ref={runRef}
+        className={`run ${isDirectAgent ? "is-direct-agent" : ""} ${narrow ? "narrow" : ""} ${!narrow && !panelOpen ? "panel-shut" : ""}`}
+      >
+        {narrow ? (
+          <>
             {main}
-          </Panel>
-          <Separator className={`split-handle ${panelOpen ? "" : "gone"}`} disabled={!panelOpen} />
-          <Panel id="run-panel" panelRef={splitPanel} defaultSize={0} minSize="24%" maxSize="60%" collapsible collapsedSize={0} className="run-split-panel">
-            <aside className="run-panel" hidden={!panelOpen}>
-              {panelReady && panel}
-            </aside>
-          </Panel>
-        </Group>
-      )}
-      {cite && (
-        <div className="cite-pop" style={{ left: cite.x, top: Math.max(8, cite.y - 76) }} onMouseUp={(e) => e.stopPropagation()} data-testid="cite-pop">
-          <input placeholder="Optional comment" value={citeNote} onChange={(e) => setCiteNote(e.target.value)} />
-          <div className="row gap">
-            <button
-              type="button"
-              className="primary small"
-              onClick={() => {
-                composer.current?.insert({
-                  kind: "cite",
-                  label: `“${cite.text.slice(0, 28)}${cite.text.length > 28 ? "…" : ""}”`,
-                  value: citeNote ? `${cite.text}\n${citeNote}` : cite.text,
-                  to: cite.to || "master",
-                  comment: citeNote || undefined,
-                });
-                setCite(null);
-                window.getSelection()?.removeAllRanges();
-              }}
+            <Sheet
+              open={sheet}
+              onClose={closeNarrowSheet}
+              onReturnFocus={
+                sheetReturnToComposerRef.current
+                  ? () => composer.current?.focus()
+                  : undefined
+              }
             >
-              Cite
-            </button>
-            <button
-              type="button"
-              className="small"
-              title="Open a separate run with this passage quoted (keeps your current draft intact)"
-              onClick={() => {
-                const quote = `> ${cite.text.split("\n").join("\n> ")}\n${citeNote ? `\n${citeNote}\n` : ""}`;
-                setCite(null);
-                window.getSelection()?.removeAllRanges();
-                navigate(`/runs/new?prompt=${encodeURIComponent(quote)}&mode=agent`);
-              }}
-            >
-              Ask in new run
-            </button>
-            <button type="button" className="ghost small" aria-label="Dismiss cite" onClick={() => setCite(null)}>
-              ×
-            </button>
+              {sheet ? panel : null}
+            </Sheet>
+          </>
+        ) : (
+          <Group orientation="horizontal" id="taskmaster-run" className="run-split" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
+            <Panel id="run-main" minSize="40%" className="run-split-main">
+              {main}
+            </Panel>
+            <Separator className={`split-handle ${panelOpen ? "" : "gone"}`} disabled={!panelOpen} />
+            <Panel id="run-panel" panelRef={splitPanel} defaultSize={0} minSize="24%" maxSize="60%" collapsible collapsedSize={0} className="run-split-panel">
+              <aside className="run-panel" hidden={!panelOpen}>
+                {panelReady && panel}
+              </aside>
+            </Panel>
+          </Group>
+        )}
+        {cite && (
+          <div className="cite-pop" style={{ left: cite.x, top: Math.max(8, cite.y - 76) }} onMouseUp={(e) => e.stopPropagation()} data-testid="cite-pop">
+            <input placeholder="Optional comment" value={citeNote} onChange={(e) => setCiteNote(e.target.value)} />
+            <div className="row gap">
+              <button
+                type="button"
+                className="primary small"
+                onClick={() => {
+                  composer.current?.insert({
+                    kind: "cite",
+                    label: `“${cite.text.slice(0, 28)}${cite.text.length > 28 ? "…" : ""}”`,
+                    value: citeNote ? `${cite.text}\n${citeNote}` : cite.text,
+                    to: cite.to || "master",
+                    comment: citeNote || undefined,
+                  });
+                  setCite(null);
+                  window.getSelection()?.removeAllRanges();
+                }}
+              >
+                Cite
+              </button>
+              <button
+                type="button"
+                className="small"
+                title="Open a separate run with this passage quoted (keeps your current draft intact)"
+                onClick={() => {
+                  const quote = `> ${cite.text.split("\n").join("\n> ")}\n${citeNote ? `\n${citeNote}\n` : ""}`;
+                  setCite(null);
+                  window.getSelection()?.removeAllRanges();
+                  navigate(`/runs/new?prompt=${encodeURIComponent(quote)}&mode=agent`);
+                }}
+              >
+                Ask in new run
+              </button>
+              <button type="button" className="ghost small" aria-label="Dismiss cite" onClick={() => setCite(null)}>
+                ×
+              </button>
+            </div>
           </div>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+    </SubagentInspectContext.Provider>
   );
 }
 

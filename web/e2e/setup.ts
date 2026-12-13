@@ -29,6 +29,7 @@ export default async function setup() {
   );
   mkdirSync(join(base, "home"), { recursive: true });
   const child = spawn(daemon, ["serve", project, "--bind", "127.0.0.1:0", "--web", dist, "--commons", join(base, "commons"), "--dictionary", join(base, "dictionary")], {
+    detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
     // Its own holder (H3), so a test run's builders never share the person's.
     env: { ...process.env, XDG_DATA_HOME: join(base, "data"), TASKMASTER_SKILLS: skills, TASKMASTER_HOLD: join(base, "hold/hold.sock"), ...(process.env.SHOTS ? {} : { HOME: join(base, "home") }) },
@@ -76,6 +77,7 @@ export default async function setup() {
     // starts unrelated model discovery and can stall the entire provider list.
     const fixturePath = [bins, dirname(process.execPath), "/usr/bin", "/bin"].join(delimiter);
     const f = spawn(fixtureBin, [fixtureProject, "0", dist], {
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, FIXTURE_DELAY_MS: "5", TASKMASTER_SKILLS: skills, HOME: join(base, "home"), PATH: fixturePath },
     });

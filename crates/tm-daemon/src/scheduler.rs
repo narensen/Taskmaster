@@ -1532,11 +1532,19 @@ async fn execute_claimed_routine_with_options(
             );
             (Vec::new(), Vec::new(), 0usize, 0usize, Vec::new(), held)
         } else {
+            struct WatchPollBatch {
+                items: Vec<crate::watch_engine::NormalizedFeedItem>,
+                sources: Vec<String>,
+                calls: usize,
+                first_err: Option<String>,
+                fallback_note: Option<String>,
+                next_sources: Vec<crate::watch_engine::WatchSourceSpec>,
+            }
             let proj_c = project.clone();
             let bot_c = bot_id_w.clone();
             let mut watch_poll = watch.clone();
-            let (fetched, used_sources, calls, first_err, fallback_note, next_sources) =
-                tokio::task::spawn_blocking(move || -> (Vec<crate::watch_engine::NormalizedFeedItem>, Vec<String>, usize, Option<String>, Option<String>, Vec<crate::watch_engine::WatchSourceSpec>) {
+            let batch =
+                tokio::task::spawn_blocking(move || -> WatchPollBatch {
                     let mut all_items = Vec::new();
                     let mut srcs = Vec::new();
                     let mut total_calls = 0usize;
@@ -1576,10 +1584,32 @@ async fn execute_claimed_routine_with_options(
                             }
                         }
                     }
-                    (all_items, srcs, total_calls, err_msg, fallback, watch_poll.sources)
+                    WatchPollBatch {
+                        items: all_items,
+                        sources: srcs,
+                        calls: total_calls,
+                        first_err: err_msg,
+                        fallback_note: fallback,
+                        next_sources: watch_poll.sources,
+                    }
                 })
                 .await
-                .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, Some("watch task panicked".into()), None, watch.sources.clone()));
+                .unwrap_or_else(|_| WatchPollBatch {
+                    items: Vec::new(),
+                    sources: Vec::new(),
+                    calls: 0,
+                    first_err: Some("watch task panicked".into()),
+                    fallback_note: None,
+                    next_sources: watch.sources.clone(),
+                });
+            let WatchPollBatch {
+                items: fetched,
+                sources: used_sources,
+                calls,
+                first_err,
+                fallback_note,
+                next_sources,
+            } = batch;
             watch.sources = next_sources;
 
             if fetched.is_empty()

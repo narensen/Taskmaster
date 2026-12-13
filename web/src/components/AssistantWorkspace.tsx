@@ -80,7 +80,7 @@ import { MuseCanvasPanel } from "./MuseCanvasPanel";
 import { UserMemoryPanel } from "./UserMemoryPanel";
 import { isDesktop, toggleOrbWindow } from "../desktop";
 import { VoiceController, type VoicePhase } from "../voice";
-import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
+import { classifySpokenTurn, formatVoiceStateLine, matchWakeWord } from "../voiceRouting";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
 import { ProviderLogo } from "../providers/logos";
 import { toast } from "../overlay";
@@ -706,8 +706,13 @@ export function AssistantWorkspace({
     if (meta?.cloudFallback) setVoiceCloudFallback(true);
 
     if (!voiceModeOn && activeSession?.status !== "running" && activeSession?.status !== "needs_human") {
-      setDraft((prev) => (prev.trim() ? `${prev.trim()} ${clean}` : clean));
-      textareaRef.current?.focus();
+      const wake = compSettings?.voice_wake_word?.trim() ?? "";
+      const stripped = wake ? matchWakeWord(clean, wake) : null;
+      const toInsert = stripped !== null ? stripped : clean;
+      if (toInsert) {
+        setDraft((prev) => (prev.trim() ? `${prev.trim()} ${toInsert}` : toInsert));
+        textareaRef.current?.focus();
+      }
       return;
     }
 
@@ -1763,7 +1768,7 @@ export function AssistantWorkspace({
           {installedProviders.length > 0 && (
             <>
               <SelectMenu
-                ariaLabel="Computer agent provider"
+                ariaLabel="Provider"
                 variant="pill"
                 value={selectedProvider}
                 icon={selectedProvider ? <ProviderLogo id={selectedProvider} size={13} /> : undefined}
@@ -1782,17 +1787,20 @@ export function AssistantWorkspace({
                 onChange={(val) => onProviderChange(val)}
               />
               {activeProvider && activeProvider.models.length > 0 && (
-                <SelectMenu
-                  ariaLabel="Computer agent model"
-                  variant="pill"
-                  value={selectedModel}
-                  options={activeProvider.models.map((m) => ({
-                    value: m.id,
-                    label: m.name || m.id,
-                    note: m.default ? "Default" : undefined,
-                  }))}
-                  onChange={(val) => setSelectedModel(val)}
-                />
+                <>
+                  <span className="muted small" aria-hidden>/</span>
+                  <SelectMenu
+                    ariaLabel="Model"
+                    variant="pill"
+                    value={selectedModel}
+                    options={activeProvider.models.map((m) => ({
+                      value: m.id,
+                      label: m.name || m.id,
+                      note: m.default ? "Default" : undefined,
+                    }))}
+                    onChange={(val) => setSelectedModel(val)}
+                  />
+                </>
               )}
             </>
           )}
@@ -2954,21 +2962,50 @@ export function AssistantWorkspace({
                 </div>
 
                 {caps && (
-                  <div className="comp-drawer-section comp-backends-mini mono">
-                    <div>screen: {caps.screenshot_backend ?? "missing"}</div>
-                    <div>
-                      cursor: {caps.pointer_backend ?? "missing"}
-                      {caps.pointer_backend === "wayland-portal"
-                        ? caps.wayland_remote_connected
-                          ? " (connected)"
-                          : " (grant needed)"
-                        : ""}
+                  <details className="comp-drawer-section routine-options">
+                    <summary>Desktop tools</summary>
+                    <div className="stack small" style={{ gap: 6, marginTop: 8 }}>
+                      <div className="row between gap">
+                        <span className="muted">Screen capture</span>
+                        <span className="mono">{caps.screenshot_backend ?? "not installed"}</span>
+                      </div>
+                      <div className="row between gap">
+                        <span className="muted">Pointer</span>
+                        <span className="mono">
+                          {caps.pointer_backend ?? "not installed"}
+                          {caps.pointer_backend === "wayland-portal"
+                            ? caps.wayland_remote_connected
+                              ? " · connected"
+                              : " · grant needed"
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="row between gap">
+                        <span className="muted">Keyboard</span>
+                        <span className="mono">{caps.keyboard_backend ?? "not installed"}</span>
+                      </div>
+                      <div className="row between gap">
+                        <span className="muted">Windows</span>
+                        <span className="mono">{caps.window_backend ?? "not installed"}</span>
+                      </div>
+                      <div className="row between gap">
+                        <span className="muted">Clipboard</span>
+                        <span className="mono">{caps.clipboard_backend ?? "not installed"}</span>
+                      </div>
+                      {caps.install_hint && (
+                        <div className="row between gap wrap" style={{ paddingTop: 4 }}>
+                          <span className="muted">Install missing desktop tools</span>
+                          <button
+                            type="button"
+                            className="ghost small"
+                            onClick={() => copyInstallCmd(caps.install_hint!)}
+                          >
+                            Copy install command
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <div>keyboard: {caps.keyboard_backend ?? "missing"}</div>
-                    <div>windows: {caps.window_backend ?? "missing"}</div>
-                    <div>clipboard: {caps.clipboard_backend ?? "missing"}</div>
-                    {caps.install_hint && <div>install: {caps.install_hint}</div>}
-                  </div>
+                  </details>
                 )}
               </>
             )}

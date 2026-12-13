@@ -62,6 +62,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [voicePhase, setVoicePhase] = useState<"idle" | "listening" | "processing" | "speaking">(
     "idle"
   );
+  const [wakeWord, setWakeWord] = useState("");
+  const [voiceSendEnabled, setVoiceSendEnabled] = useState(false);
   const [cloudFallback, setCloudFallback] = useState(false);
   const [steerInput, setSteerInput] = useState("");
   const [steeringOpen, setSteeringOpen] = useState(false);
@@ -125,7 +127,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const loadData = useCallback(async () => {
     const version = ++loadVersion.current;
     try {
-      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows, routineRows] = await Promise.all([
+      const [botsList, sessList, msgRows, caps, cardRows, pageRows, taskRows, routineRows, compSettings] = await Promise.all([
         client.listBots(),
         client.listComputerSessions(),
         client.listBotMessages(activeBot.id, 0),
@@ -134,6 +136,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
         client.listBotPages(activeBot.id).catch(() => []),
         client.listBotTasks(activeBot.id).catch(() => []),
         client.listRoutines(activeBot.id).catch(() => []),
+        client.getComputerSettings().catch(() => ({ voice_wake_word: "", voice_send_enabled: false })),
       ]);
       if (version !== loadVersion.current) return;
       setBots(botsList);
@@ -147,6 +150,8 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       setPages(pageRows);
       setTasks(taskRows);
       setRoutines(routineRows);
+      setWakeWord(compSettings.voice_wake_word?.trim() ?? "");
+      setVoiceSendEnabled(Boolean(compSettings.voice_send_enabled));
       if (msgRows.length > 0) {
         lastSeqRef.current = Math.max(...msgRows.map((m) => m.seq || 0));
       }
@@ -224,14 +229,24 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       secret_handoff:
         activeSession?.status === "needs_human" && activeSession?.handoff?.category === "secret",
       pending_cancel_confirm: pendingCancelRef.current,
+      voice_send_enabled: voiceSendEnabled,
       has_open_draft: Boolean(openDraft),
       multi_recipient_or_money: Boolean(openDraft?.payload?.multi_recipient_or_money),
       draft_changed_since_readback: lastDraftEditedRef.current,
       ms_since_readback:
         lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
       via_push_to_talk: fromVoice,
+      wake_word: wakeWord || undefined,
     });
     pendingCancelRef.current = route.action === "confirm_cancel";
+
+    if (route.action === "wake_ignored") {
+      return;
+    }
+    if (route.action === "wake_ack") {
+      if (fromVoice || autoSpeak) await speakLine(route.spoken_prompt || "Yes?");
+      return;
+    }
 
     if (route.action === "barge_in_only") {
       await stopMobileSpeech();

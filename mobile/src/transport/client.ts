@@ -606,6 +606,26 @@ export class TaskmasterClient {
     );
   }
 
+  async getComputerSettings(): Promise<{ voice_wake_word?: string; voice_send_enabled?: boolean }> {
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ settings?: { voice_wake_word?: string; voice_send_enabled?: boolean } }>("/api/computer/settings");
+        return res.settings ?? {};
+      },
+      async () => {
+        const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const id = encodeURIComponent(this.machine.supabaseMachineId!);
+        const res = await this.fetchImpl(
+          `${base}/rest/v1/tm_cloud_state?machine_id=eq.${id}&namespace=eq.computer_settings&select=state_json`,
+          { headers: this.supabaseRestHeaders() }
+        );
+        if (!res.ok) return {};
+        const rows = (await res.json()) as Array<{ state_json?: { settings?: { voice_wake_word?: string; voice_send_enabled?: boolean } } }>;
+        return rows[0]?.state_json?.settings ?? {};
+      }
+    );
+  }
+
   async listRoutines(botId?: string): Promise<MobileRoutineSummary[]> {
     const raw = await this.withAutoFallback<Array<Record<string, unknown>>>(
       async () => {

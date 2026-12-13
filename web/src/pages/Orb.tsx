@@ -1,17 +1,20 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Mic, MicOff, Square, X } from "lucide-react";
-import { api, type Bot, type BotCard, type ComputerSession } from "../api";
-import { BotAvatar, DEFAULT_MODEL_COLORS } from "../components/BotAvatar";
-import type { BotModel3D, BotMood } from "../components/BotScene3D";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowUpRight, Mic, MicOff, Send, Square, Volume2, X } from "lucide-react";
+import { api, type Bot, type BotCard, type ComputerSession, type ComputerSettings } from "../api";
 import { BotCardView } from "../components/BotCard";
 import { openMainRoute } from "../desktop";
+import { Problem } from "../ui";
 import { VoiceController, type VoicePhase } from "../voice";
 import { classifySpokenTurn, formatVoiceStateLine } from "../voiceRouting";
 import { applyComputerStreamEvent, subscribeComputerStream } from "../computerStream";
+import "./Orb.css";
 
-/** Floating transparent always-on-top Dots / Bot companion route (`/orb`). */
+/** Floating monochrome voice companion route (`/orb`). */
 export function OrbCompanion() {
   const [bot, setBot] = useState<Bot | null>(null);
+  const [settings, setSettings] = useState<ComputerSettings | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [sendError, setSendError] = useState("");
   const [session, setSession] = useState<ComputerSession | null>(null);
   const [cardError, setCardError] = useState("");
   const [cardBusy, setCardBusy] = useState(false);
@@ -19,14 +22,56 @@ export function OrbCompanion() {
   const [draft, setDraft] = useState("");
   const [interim, setInterim] = useState("");
   const [voicePhase, setVoicePhase] = useState<VoicePhase>("idle");
+  const [handsFree, setHandsFree] = useState(false);
   const [voiceCloudFallback, setVoiceCloudFallback] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const voiceRef = useRef<VoiceController | null>(null);
   const lastSpokenId = useRef<string | null>(null);
   const pendingCancelRef = useRef(false);
+  const lastReadbackAtRef = useRef<number | null>(null);
+  const lastDraftEditedRef = useRef(false);
   const botRef = useRef<Bot | null>(null);
+  const settingsRef = useRef<ComputerSettings | null>(null);
   const sessionRef = useRef<ComputerSession | null>(null);
   const voicePhaseRef = useRef<VoicePhase>("idle");
+  const openCardsRef = useRef<BotCard[]>([]);
+
+  botRef.current = bot;
+  settingsRef.current = settings;
+  sessionRef.current = session;
+  voicePhaseRef.current = voicePhase;
+  openCardsRef.current = openCards;
+
+  const loadInitial = useCallback(async () => {
+    setLoadError("");
+    try {
+      const [res, compSettings] = await Promise.all([
+        api.bots(),
+        api.computerSettings().catch(() => null),
+      ]);
+      if (compSettings) setSettings(compSettings);
+      const sp = new URLSearchParams(window.location.search).get("bot");
+      const picked =
+        res.bots.find((b) => b.id === (sp || res.default_bot_id)) ??
+        res.bots.find((b) => b.model_3d === "orb") ??
+        res.bots[0] ??
+        null;
+      setBot(picked);
+      if (picked) {
+        void api.botCards(picked.id).then(
+          (r) => setOpenCards(r.cards.filter((c) => c.status === "open" || c.kind === "result" || c.kind === "team").slice(0, 3)),
+          () => {},
+        );
+      }
+    } catch {
+      setLoadError("Couldn’t connect to Taskmaster.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadInitial();
+  }, [loadInitial]);
+
   async function updateCard(botId: string, submit: () => Promise<unknown>) {
     setCardBusy(true);
     setCardError("");
@@ -42,42 +87,20 @@ export function OrbCompanion() {
       setCardBusy(false);
     }
   }
-  const openCardsRef = useRef<BotCard[]>([]);
-  botRef.current = bot;
-  sessionRef.current = session;
-  voicePhaseRef.current = voicePhase;
-  openCardsRef.current = openCards;
-
-  useEffect(() => {
-    void api.bots().then((res) => {
-      const sp = new URLSearchParams(window.location.search).get("bot");
-      const picked =
-        res.bots.find((b) => b.id === (sp || res.default_bot_id)) ??
-        res.bots.find((b) => b.model_3d === "orb") ??
-        res.bots[0] ??
-        null;
-      setBot(picked);
-      if (picked) {
-        void api.botCards(picked.id).then(
-          (r) => setOpenCards(r.cards.filter((c) => c.status === "open" || c.kind === "result" || c.kind === "team").slice(0, 3)),
-          () => {},
-        );
-      }
-    }, () => {});
-  }, []);
 
   const speakShort = (text: string) => {
     const b = botRef.current;
     void voiceRef.current?.speak(text, { voice: b?.voice, botId: b?.id });
   };
 
-  const sendMessage = async (text: string, fromVoice = false) => {
+  const sendMessage = async (text: string, fromVoice = false, viaPushToTalk = true) => {
     const clean = text.trim();
     if (!clean) return;
-    setDraft("");
+    setSendError("");
     setInterim("");
     const curSession = sessionRef.current;
     const curBot = botRef.current;
+    const curSettings = settingsRef.current;
     try {
       const openDraft = openCardsRef.current.find((c) => c.kind === "draft" && c.status === "open") ?? null;
       const route = classifySpokenTurn({
@@ -86,18 +109,65 @@ export function OrbCompanion() {
         job_status: curSession?.status ?? "",
         secret_handoff: curSession?.status === "needs_human" && curSession?.handoff?.category === "secret",
         pending_cancel_confirm: pendingCancelRef.current,
+        voice_send_enabled: Boolean(curSettings?.voice_send_enabled),
         has_open_draft: Boolean(openDraft),
         multi_recipient_or_money: Boolean(openDraft?.payload?.multi_recipient_or_money),
-        via_push_to_talk: fromVoice,
+        draft_changed_since_readback: lastDraftEditedRef.current,
+        ms_since_readback:
+          lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : null,
+        via_push_to_talk: fromVoice ? viaPushToTalk : true,
+        wake_word: fromVoice ? curSettings?.voice_wake_word : undefined,
       });
       pendingCancelRef.current = route.action === "confirm_cancel";
 
+      if (route.action === "wake_ignored") {
+        return;
+      }
+      if (route.action === "wake_ack") {
+        speakShort(route.spoken_prompt || "Yes?");
+        return;
+      }
       if (route.action === "barge_in_only") {
         voiceRef.current?.stopSpeaking();
         return;
       }
       if (route.action === "block_secret" || route.action === "tap_required_to_send" || route.action === "confirm_cancel") {
         if (route.spoken_prompt) speakShort(route.spoken_prompt);
+        return;
+      }
+      if (route.action === "send_draft_now" && openDraft && curBot) {
+        await updateCard(curBot.id, () =>
+          api.sendBotDraftCard(curBot.id, openDraft.id, {
+            reviewed_payload: openDraft.payload,
+            via: "voice",
+            transcript: clean,
+            via_push_to_talk: viaPushToTalk,
+            ms_since_readback:
+              lastReadbackAtRef.current != null ? Date.now() - lastReadbackAtRef.current : undefined,
+            draft_changed_since_readback: lastDraftEditedRef.current,
+          }),
+        );
+        speakShort(route.spoken_prompt || "Sent.");
+        return;
+      }
+      if (route.action === "draft_action" && openDraft && curBot) {
+        const low = clean.toLowerCase();
+        if (low.includes("read")) {
+          lastReadbackAtRef.current = Date.now();
+          lastDraftEditedRef.current = false;
+          speakShort(String(openDraft.payload?.preview ?? openDraft.prompt));
+        } else if (low.includes("discard")) {
+          await updateCard(curBot.id, () =>
+            api.answerBotCard(curBot.id, openDraft.id, { action: "discard", via: "voice" }),
+          );
+          speakShort("Draft discarded.");
+        } else {
+          await updateCard(curBot.id, () =>
+            api.answerBotCard(curBot.id, openDraft.id, { action: "edit", text: route.payload, via: "voice" }),
+          );
+          lastDraftEditedRef.current = true;
+          speakShort("Updated the draft.");
+        }
         return;
       }
       if (route.action === "cancel_confirmed" && curSession?.id) {
@@ -116,6 +186,7 @@ export function OrbCompanion() {
         if (res.aside?.answer) speakShort(res.aside.answer);
         return;
       }
+      if (!fromVoice) setDraft("");
       const started = await api.startComputerSession({
         task: route.payload || clean,
         bot_id: curBot?.id || "taskmaster-pa",
@@ -128,7 +199,7 @@ export function OrbCompanion() {
         speakShort("On it.");
       }
     } catch {
-      // Ignore transient error in mini overlay
+      setSendError("Couldn’t send that message. Check the connection and try again.");
     }
   };
 
@@ -140,7 +211,7 @@ export function OrbCompanion() {
       onFallbackChange: setVoiceCloudFallback,
       onTranscript: (text, meta) => {
         if (meta?.cloudFallback) setVoiceCloudFallback(true);
-        void sendMessage(text, true);
+        void sendMessage(text, true, meta?.viaPushToTalk ?? true);
       },
     });
     voiceRef.current = vc;
@@ -198,67 +269,74 @@ export function OrbCompanion() {
     return () => closeStream?.();
   }, [session?.id, session?.status, bot?.voice, bot?.id]);
 
-  const mood: BotMood =
+  const statusText =
     voicePhase === "speaking"
-      ? "speaking"
-      : voicePhase === "listening"
-        ? "listening"
-        : voicePhase === "processing" || session?.status === "running"
-          ? "thinking"
-          : session?.status === "failed"
-            ? "error"
-            : session?.status === "done"
-              ? "done"
-              : "idle";
-
-  const moodLabel =
-    mood === "speaking"
       ? "Speaking"
-      : mood === "listening"
-        ? "Listening"
-        : mood === "thinking"
-          ? "Thinking"
-          : mood === "error"
-            ? "Check error"
-            : mood === "done"
-              ? "Done"
-              : "";
+      : voicePhase === "listening"
+        ? handsFree ? "Listening hands-free" : "Listening"
+        : voicePhase === "processing" || session?.status === "running"
+          ? "Working"
+          : session?.status === "needs_human"
+            ? "Waiting on you"
+            : session?.status === "failed"
+              ? "Check error"
+              : session?.status === "done"
+                ? "Done"
+                : "Ready";
 
-  const resolvedModel = (bot?.model_3d || "orb") as BotModel3D;
-  const activeColors = {
-    ...(bot?.colors ?? DEFAULT_MODEL_COLORS[resolvedModel] ?? DEFAULT_MODEL_COLORS.orb),
-    bg: "transparent",
-  };
+  const wakeWord = settings?.voice_wake_word?.trim() ?? "";
 
   const toggleMic = () => {
     const vc = voiceRef.current;
     if (!vc) return;
     if (voicePhase === "speaking") {
       vc.stopSpeaking();
-      void vc.startListening({ autoVad: true });
+      void vc.startListening({ autoVad: false });
     } else if (voicePhase === "listening") {
+      setHandsFree(false);
       void vc.stopListening();
     } else {
+      void vc.startListening({ autoVad: false });
+    }
+  };
+
+  const toggleHandsFree = () => {
+    const vc = voiceRef.current;
+    if (!vc) return;
+    const next = !handsFree;
+    setHandsFree(next);
+    if (next && voicePhase === "idle") {
       void vc.startListening({ autoVad: true });
+    } else if (!next && voicePhase === "listening") {
+      void vc.stopListening();
     }
   };
 
   const replyPreview =
-    session?.final_reply || session?.stream_text || session?.ack_line || (session?.status === "running" ? "Thinking…" : "");
+    session?.final_reply || session?.stream_text || session?.ack_line || (session?.status === "running" ? "Working…" : "");
+  const voiceStateLine =
+    formatVoiceStateLine(voicePhase, voiceCloudFallback) ||
+    (wakeWord
+      ? `Voice: ready · Say “${wakeWord}”`
+      : "Voice: ready · Press mic to speak");
 
   return (
-    <div
-      className={`orb-companion mood-${mood}`}
-      data-testid="orb-companion"
-      style={{ "--bot-glow": activeColors.primary } as React.CSSProperties}
-    >
-      <div className="orb-companion-top" data-tauri-drag-region>
-        <div className="row gap small" style={{ minWidth: 0 }}>
-          <span className={`studio-hero-dot mood-${mood}`} aria-hidden />
-          <span className="small strong clip">{bot?.name || "Taskmaster Orb"}</span>
+    <div className="orb-companion" data-testid="orb-companion">
+      <header className="orb-companion-top" data-tauri-drag-region>
+        <div className="orb-companion-identity">
+          <span className="orb-companion-title clip">{bot?.name || "Taskmaster"}</span>
+          <span className="orb-companion-status" data-testid="orb-status">{statusText}</span>
         </div>
-        <div className="row gap small">
-          {moodLabel && <span className="orb-mood-pill">{moodLabel}</span>}
+        <div className="orb-companion-actions">
+          <button
+            type="button"
+            className="orb-companion-handsfree"
+            aria-pressed={handsFree}
+            onClick={toggleHandsFree}
+            data-testid="orb-handsfree-btn"
+          >
+            {handsFree ? "Hands-free on" : "Hands-free"}
+          </button>
           <button
             type="button"
             className="orb-mini-btn"
@@ -268,7 +346,7 @@ export function OrbCompanion() {
             title="Open full workspace"
             aria-label="Open full workspace"
           >
-            <ArrowUpRight size={12} />
+            <ArrowUpRight size={15} aria-hidden />
           </button>
           <button
             type="button"
@@ -277,37 +355,43 @@ export function OrbCompanion() {
             title="Close companion"
             aria-label="Close companion"
           >
-            <X size={12} />
+            <X size={15} aria-hidden />
           </button>
         </div>
-      </div>
+      </header>
 
-      <div className="orb-companion-stage">
-        <div
-          className="orb-companion-aura"
+      <Problem error={loadError} onRetry={() => void loadInitial()} />
+      <Problem error={sendError} />
+
+      <main className="orb-companion-stage">
+        <button
+          type="button"
+          className={`orb-glyph-btn ${voicePhase === "listening" ? "is-live" : ""}`}
           style={{ transform: `scale(${1 + audioLevel * 0.08})` }}
+          onClick={toggleMic}
+          aria-label={voicePhase === "speaking" ? "Interrupt speech" : voicePhase === "listening" ? "Stop listening" : "Start speaking"}
+          data-testid="orb-stage-mic"
         >
-          <BotAvatar
-            avatar={bot?.avatar}
-            model3d={resolvedModel}
-            colors={activeColors}
-            name={bot?.name || "Dots Orb"}
-            size={132}
-            mood={mood}
-            audioLevel={audioLevel}
-            isMainPa={bot?.id === "taskmaster-pa"}
-          />
-        </div>
-      </div>
+          {voicePhase === "speaking" ? (
+            <Volume2 size={24} strokeWidth={1.6} aria-hidden />
+          ) : voicePhase === "listening" ? (
+            <MicOff size={24} strokeWidth={1.6} aria-hidden />
+          ) : (
+            <Mic size={24} strokeWidth={1.6} aria-hidden />
+          )}
+        </button>
 
-      {(interim || replyPreview || formatVoiceStateLine(voicePhase, voiceCloudFallback)) && (
-        <div className="orb-companion-caption small muted clip">
-          {interim || replyPreview || formatVoiceStateLine(voicePhase, voiceCloudFallback)}
-        </div>
-      )}
+        <p className="orb-companion-voice-line" role="status" data-testid="orb-voice-state">
+          {voiceStateLine}
+        </p>
 
-      {session?.status === "needs_human" && (
-        <div className="orb-companion-caption small">
+        {(interim || replyPreview) && (
+          <p className="orb-companion-caption">
+            {interim || replyPreview}
+          </p>
+        )}
+
+        {session?.status === "needs_human" && (
           <button
             type="button"
             className="ghost small"
@@ -315,10 +399,10 @@ export function OrbCompanion() {
               void openMainRoute(bot ? `/bots?bot=${encodeURIComponent(bot.id)}` : "/bots?bot=taskmaster-pa")
             }
           >
-            Needs your input — open workspace
+            Waiting on you — open workspace
           </button>
-        </div>
-      )}
+        )}
+      </main>
 
       {openCards.length > 0 && bot && (
         <div className="orb-companion-card">
@@ -328,8 +412,11 @@ export function OrbCompanion() {
             card={openCards[0]!}
             busy={cardBusy}
             onAnswer={(card, body) => updateCard(bot.id, () => api.answerBotCard(bot.id, card.id, body))}
-            onSendDraft={card => updateCard(bot.id, () =>
-              api.sendBotDraftCard(bot.id, card.id, { via: "tap", reviewed_payload: card.payload }))}
+            onSendDraft={(card) =>
+              updateCard(bot.id, () =>
+                api.sendBotDraftCard(bot.id, card.id, { via: "tap", reviewed_payload: card.payload }),
+              )
+            }
             onOpenPage={(pageId) =>
               void openMainRoute(`/bots?bot=${encodeURIComponent(bot.id)}&page=${encodeURIComponent(pageId)}`)
             }
@@ -341,7 +428,7 @@ export function OrbCompanion() {
         className="orb-companion-bar"
         onSubmit={(e) => {
           e.preventDefault();
-          void sendMessage(draft);
+          void sendMessage(draft, false, true);
         }}
       >
         <button
@@ -352,11 +439,11 @@ export function OrbCompanion() {
           aria-label="Toggle voice mic"
         >
           {voicePhase === "speaking" ? (
-            <Square size={12} />
+            <Square size={14} aria-hidden />
           ) : voicePhase === "listening" ? (
-            <MicOff size={13} />
+            <MicOff size={15} aria-hidden />
           ) : (
-            <Mic size={13} />
+            <Mic size={15} aria-hidden />
           )}
         </button>
         <input
@@ -366,6 +453,14 @@ export function OrbCompanion() {
           placeholder="Ask anything…"
           aria-label="Quick message"
         />
+        <button
+          type="submit"
+          className="orb-mic-btn"
+          disabled={!draft.trim()}
+          aria-label="Send message"
+        >
+          <Send size={14} aria-hidden />
+        </button>
       </form>
     </div>
   );

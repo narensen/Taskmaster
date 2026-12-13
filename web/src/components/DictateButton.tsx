@@ -1,9 +1,13 @@
-// Reusable inline voice dictation trigger for coding composers (NewRun, RunView, Gallery).
-// Reuses VoiceController (Web Speech API live interim captions + MediaRecorder -> /api/computer/voice/transcribe).
+// Reusable inline voice dictation trigger for coding composers (Home, RunView).
+// Reuses VoiceController (Web Speech API live interim captions + MediaRecorder -> /api/computer/voice/transcribe)
+// and respects the configured optional wake word from Computer settings.
 
 import { useEffect, useRef, useState, type RefObject } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Loader2, Mic, MicOff } from "lucide-react";
+import { api } from "../api";
 import { VoiceController, type VoicePhase } from "../voice";
+import { matchWakeWord } from "../voiceRouting";
 import type { ComposerHandle } from "../composer";
 import { toast } from "../overlay";
 
@@ -17,6 +21,15 @@ export function DictateButton({
   const [phase, setPhase] = useState<VoicePhase>("idle");
   const [interim, setInterim] = useState("");
   const controllerRef = useRef<VoiceController | null>(null);
+  const compSettings = useQuery({
+    queryKey: ["computer-settings-wake"],
+    queryFn: () => api.computerSettings().catch(() => null),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const wakeWord = compSettings.data?.voice_wake_word?.trim() ?? "";
+  const wakeRef = useRef(wakeWord);
+  wakeRef.current = wakeWord;
 
   useEffect(() => {
     const vc = new VoiceController({
@@ -25,8 +38,17 @@ export function DictateButton({
         if (next === "idle") setInterim("");
       },
       onInterim: (text) => setInterim(text),
-      onTranscript: (text) => {
-        const clean = text.trim();
+      onTranscript: (text, meta) => {
+        let clean = text.trim();
+        const wake = wakeRef.current;
+        if (wake && clean) {
+          const stripped = matchWakeWord(clean, wake);
+          if (!meta?.viaPushToTalk && stripped === null) {
+            setInterim("");
+            return;
+          }
+          if (stripped !== null) clean = stripped;
+        }
         if (clean) {
           composer.current?.insertText(clean);
         }
@@ -68,9 +90,10 @@ export function DictateButton({
         type="button"
         className={`comp-icon-btn ${live ? "is-live" : ""}`}
         data-testid={testId}
-        aria-label={live ? "Stop voice dictation" : "Dictate prompt with microphone"}
+        data-wake-word={wakeWord || undefined}
+        aria-label={live ? "Stop voice dictation" : wakeWord ? `Dictate prompt (wake word: ${wakeWord})` : "Dictate prompt with microphone"}
         aria-pressed={live}
-        title={live ? "Stop listening & insert transcript" : "Dictate with microphone"}
+        title={live ? "Stop listening & insert transcript" : wakeWord ? `Dictate (wake word: “${wakeWord}”)` : "Dictate with microphone"}
         disabled={processing}
         onClick={() => void toggle()}
       >

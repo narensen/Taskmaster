@@ -150,8 +150,6 @@ function useSignedIn(): boolean {
 // Every screen but the gallery loads when first opened, so the first load carries only what
 // the home screen draws. Once the app is idle the rest is fetched, so later switches do not wait.
 const loaders = {
-  dictionary: () => import("./pages/Dictionary"),
-  errorography: () => import("./pages/Errorography"),
   knowledge: () => import("./pages/Knowledge"),
   inbox: () => import("./pages/Inbox"),
   bots: () => import("./pages/Bots"),
@@ -160,15 +158,12 @@ const loaders = {
   run: () => import("./pages/RunView"),
   subagent: () => import("./pages/SubagentView"),
   providers: () => import("./pages/Providers"),
-  skills: () => import("./pages/Skills"),
   settings: () => import("./pages/Settings"),
   connectors: () => import("./pages/Connectors"),
   connect: () => import("./pages/Connect"),
   files: () => import("./pages/Files"),
   race: () => import("./pages/Race"),
 };
-const Dictionary = lazy(() => loaders.dictionary().then((m) => ({ default: m.Dictionary })));
-const Errorography = lazy(() => loaders.errorography().then((m) => ({ default: m.Errorography })));
 const Knowledge = lazy(() => loaders.knowledge().then((m) => ({ default: m.Knowledge })));
 const InboxPage = lazy(loaders.inbox);
 const BotsPage = lazy(() => loaders.bots().then((m) => ({ default: m.Bots })));
@@ -179,7 +174,6 @@ const RunView = lazy(() => loaders.run().then((m) => ({ default: m.RunView })));
 const RunSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.RunSubagentView })));
 const BotSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.BotSubagentView })));
 const Providers = lazy(() => loaders.providers().then((m) => ({ default: m.Providers })));
-const Skills = lazy(() => loaders.skills().then((m) => ({ default: m.Skills })));
 const SettingsPage = lazy(() => loaders.settings().then((m) => ({ default: m.Settings })));
 const ConnectorsPage = lazy(() => loaders.connectors().then(m => ({ default: m.Connectors })));
 const ConnectPage = lazy(() => loaders.connect().then((m) => ({ default: m.Connect })));
@@ -287,13 +281,13 @@ function Screen({ path }: { path: string }) {
   if ((params = match(path, "/runs/:id/subagents/:subId"))) return <RunSubagentView key={`${params.id}:${params.subId}`} runId={params.id!} subId={params.subId!} />;
   if ((params = match(path, "/bots/subagents/:sessionId/:agentId"))) return <BotSubagentView key={`${params.sessionId}:${params.agentId}`} sessionId={params.sessionId!} agentId={params.agentId!} />;
   if ((params = match(path, "/runs/:id"))) return <RunView key={params.id} id={params.id!} />;
-  if (path === "/dictionary") return <Dictionary />;
-  if (path === "/errorography") return <Errorography />;
+  if (path === "/dictionary") return <Knowledge initialTab="dictionary" />;
+  if (path === "/errorography") return <Knowledge initialTab="mistakes" />;
   if (path === "/reviews") return <Reviews />;
   if ((params = match(path, "/reviews/:id"))) return <ReviewView id={params.id!} />;
   if ((params = match(path, "/races/:id"))) return <RacePage key={params.id} id={params.id!} />;
   if (path === "/providers") return <Providers />;
-  if (path === "/skills") return <Skills />;
+  if (path === "/skills") return <Knowledge initialTab="skills" />;
   if (path === "/settings") return <SettingsPage />;
   if (path === "/connectors") return <ConnectorsPage />;
   if (path === "/connect") return <ConnectPage />;

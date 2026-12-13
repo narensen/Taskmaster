@@ -1,8 +1,7 @@
-// Unified Knowledge Hub (`/knowledge`):
-// Brings together the Living Codebase Atlas, Policy-as-Code visual editor,
-// Dictionary, Errorography, and Skills into one calm, richly visual workspace.
+// Unified Knowledge destination (`/knowledge`, plus deep links `/dictionary`, `/errorography`, `/skills`).
+// Combines Codebase Atlas, Policy-as-Code, Rules & Pack, Dictionary, Mistakes, and Skills.
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   BookOpen,
   Bug,
@@ -19,30 +18,42 @@ import {
 } from "lucide-react";
 import { api, type Atlas, type Policy, type RulesSyncStatus } from "../api";
 import { toast } from "../overlay";
+import { useSearch } from "../router";
+import { Empty, Loading, Problem } from "../ui";
 import { Dictionary } from "./Dictionary";
 import { Errorography } from "./Errorography";
 import { Skills } from "./Skills";
+import "./Knowledge.css";
 
-type Tab = "atlas" | "policy" | "rules" | "dictionary" | "errorography" | "skills";
+export type KnowledgeTab = "atlas" | "policy" | "rules" | "dictionary" | "mistakes" | "skills";
 
-const LANG_COLORS: Record<string, string> = {
-  Rust: "#d4d4d8",
-  TypeScript: "#a1a1aa",
-  JavaScript: "#71717a",
-  Python: "#e4e4e7",
-  CSS: "#52525b",
-  HTML: "#8b8b96",
-  Go: "#b4b4be",
-  JSON: "#3f3f46",
-  TOML: "#63636e",
-  Markdown: "#9ca3af",
-  Shell: "#c4c4cc",
+const TABS: { id: KnowledgeTab; label: string; icon: typeof MapIcon }[] = [
+  { id: "atlas", label: "Atlas", icon: MapIcon },
+  { id: "policy", label: "Policy", icon: Shield },
+  { id: "rules", label: "Rules & Pack", icon: Layers },
+  { id: "dictionary", label: "Dictionary", icon: BookOpen },
+  { id: "mistakes", label: "Mistakes", icon: Bug },
+  { id: "skills", label: "Skills", icon: Puzzle },
+];
+
+const LANG_SHADES: Record<string, string> = {
+  Rust: "#e5e5e5",
+  TypeScript: "#b8b8b8",
+  JavaScript: "#8f8f8f",
+  Python: "#d4d4d4",
+  CSS: "#666666",
+  HTML: "#9e9e9e",
+  Go: "#c2c2c2",
+  JSON: "#525252",
+  TOML: "#737373",
+  Markdown: "#a3a3a3",
+  Shell: "#cccccc",
 };
 
-function langColor(lang: string, i: number): string {
-  if (LANG_COLORS[lang]) return LANG_COLORS[lang]!;
-  const palette = ["#d4d4d8", "#a1a1aa", "#71717a", "#e4e4e7", "#52525b", "#8b8b96"];
-  return palette[i % palette.length]!;
+function langShade(lang: string, i: number): string {
+  if (LANG_SHADES[lang]) return LANG_SHADES[lang]!;
+  const shades = ["#e5e5e5", "#b8b8b8", "#8f8f8f", "#d4d4d4", "#666666", "#a3a3a3"];
+  return shades[i % shades.length]!;
 }
 
 function splitLines(raw: string): string[] {
@@ -52,98 +63,108 @@ function splitLines(raw: string): string[] {
     .filter(Boolean);
 }
 
+function parseTab(raw: string | null): KnowledgeTab | null {
+  if (!raw) return null;
+  if (raw === "errorography") return "mistakes";
+  if (TABS.some((t) => t.id === raw)) return raw as KnowledgeTab;
+  return null;
+}
+
 function AtlasPanel() {
   const [atlas, setAtlas] = useState<Atlas | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const load = async (refresh = false) => {
+  const load = useCallback(async (refresh = false) => {
     if (refresh) setRefreshing(true);
     else setLoading(true);
+    setError(null);
     try {
       const data = await api.atlas(refresh);
       setAtlas(data);
       if (refresh) toast("Atlas rebuilt", `Indexed ${data.total_files} files`, 2500);
-    } catch (err) {
-      toast("Could not load atlas", err instanceof Error ? err.message : String(err));
+    } catch {
+      setError("Couldn’t load the codebase atlas.");
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     void load(false);
-  }, []);
+  }, [load]);
 
   if (loading && !atlas) {
-    return <div className="muted small">Indexing repository architecture…</div>;
+    return <Loading rows={4} tall label="Indexing repository architecture" />;
+  }
+  if (error && !atlas) {
+    return <Problem error={error} onRetry={() => void load(false)} />;
   }
   if (!atlas) {
-    return <div className="muted small">Atlas unavailable for this project.</div>;
+    return (
+      <Empty title="Atlas unavailable" icon={<MapIcon size={18} strokeWidth={1.5} />}>
+        Open a project directory to build the architectural map.
+      </Empty>
+    );
   }
 
   const totalLangLines = atlas.languages.reduce((n, l) => n + l.lines, 0) || 1;
   const maxChurn = Math.max(1, ...atlas.hotspots.map((h) => h.touches));
 
   return (
-    <div className="atlas-view" data-testid="atlas-view">
-      {/* Top KPI + Rebuild Bar */}
-      <div className="atlas-header">
-        <div className="telemetry-kpi-grid">
-          <div className="kpi-card">
-            <div className="kpi-label"><FolderKanban size={13} aria-hidden /> Source Files</div>
-            <div className="kpi-value mono">{atlas.total_files.toLocaleString()}</div>
-            <div className="kpi-sub muted">{atlas.modules.length} module clusters</div>
-          </div>
-          <div className="kpi-card">
-            <div className="kpi-label"><Layers size={13} aria-hidden /> Lines of Code</div>
-            <div className="kpi-value mono">{atlas.total_lines.toLocaleString()}</div>
-            <div className="kpi-sub muted">{atlas.languages.length} languages</div>
-          </div>
-          <div className="kpi-card">
-            <div className="kpi-label"><Network size={13} aria-hidden /> Import Hubs</div>
-            <div className="kpi-value mono">{atlas.hubs.length}</div>
-            <div className="kpi-sub muted">High-fan-in core files</div>
-          </div>
-          <div className="kpi-card">
-            <div className="kpi-label"><GitBranch size={13} aria-hidden /> Indexed Commit</div>
-            <div className="kpi-value mono">{atlas.head ?? "uncommitted"}</div>
-            <div className="kpi-sub muted">Cached at .taskmaster/atlas.json</div>
-          </div>
+    <div className="stack" style={{ gap: 4 }} data-testid="atlas-view">
+      <Problem error={error} onRetry={() => void load(true)} />
+      <div className="knowledge-kpis">
+        <div className="knowledge-kpi">
+          <span className="knowledge-kpi-label"><FolderKanban size={13} aria-hidden /> Source files</span>
+          <span className="knowledge-kpi-value mono">{atlas.total_files.toLocaleString()}</span>
+          <span className="small muted">{atlas.modules.length} module clusters</span>
         </div>
-
-        <div className="row between wrap gap">
-          <div className="row gap wrap">
-            {atlas.conventions.map((c) => (
-              <span key={c} className="studio-pill">{c}</span>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="small"
-            disabled={refreshing}
-            onClick={() => void load(true)}
-            data-testid="atlas-refresh-btn"
-          >
-            <RefreshCw size={13} className={refreshing ? "spin-ico" : ""} aria-hidden />{" "}
-            {refreshing ? "Re-indexing…" : "Rebuild Atlas"}
-          </button>
+        <div className="knowledge-kpi">
+          <span className="knowledge-kpi-label"><Layers size={13} aria-hidden /> Lines of code</span>
+          <span className="knowledge-kpi-value mono">{atlas.total_lines.toLocaleString()}</span>
+          <span className="small muted">{atlas.languages.length} languages</span>
+        </div>
+        <div className="knowledge-kpi">
+          <span className="knowledge-kpi-label"><Network size={13} aria-hidden /> Import hubs</span>
+          <span className="knowledge-kpi-value mono">{atlas.hubs.length}</span>
+          <span className="small muted">High-fan-in files</span>
+        </div>
+        <div className="knowledge-kpi">
+          <span className="knowledge-kpi-label"><GitBranch size={13} aria-hidden /> Indexed commit</span>
+          <span className="knowledge-kpi-value mono">{atlas.head ?? "uncommitted"}</span>
+          <span className="small muted">.taskmaster/atlas.json</span>
         </div>
       </div>
 
-      {/* Language Composition Bar */}
+      <div className="row between wrap gap" style={{ paddingTop: 12 }}>
+        <div className="small muted">
+          {atlas.conventions.length > 0 ? atlas.conventions.join(" · ") : "No detected conventions"}
+        </div>
+        <button
+          type="button"
+          className="small"
+          disabled={refreshing}
+          onClick={() => void load(true)}
+          data-testid="atlas-refresh-btn"
+        >
+          <RefreshCw size={13} className={refreshing ? "spin-ico" : ""} aria-hidden />{" "}
+          {refreshing ? "Re-indexing…" : "Rebuild Atlas"}
+        </button>
+      </div>
+
       {atlas.languages.length > 0 && (
-        <section className="studio-card">
-          <h3>Language Composition</h3>
+        <section className="knowledge-section">
+          <h3>Language composition</h3>
           <div className="stacked-bar">
             {atlas.languages.map((l, i) => (
               <div
                 key={l.language}
-                className="seg"
                 style={{
                   width: `${Math.max(1.5, (l.lines / totalLangLines) * 100)}%`,
-                  backgroundColor: langColor(l.language, i),
+                  backgroundColor: langShade(l.language, i),
                 }}
                 title={`${l.language}: ${l.files} files, ${l.lines.toLocaleString()} lines`}
               />
@@ -152,7 +173,7 @@ function AtlasPanel() {
           <div className="stacked-legend mono small">
             {atlas.languages.slice(0, 8).map((l, i) => (
               <span key={l.language}>
-                <i className="dot" style={{ backgroundColor: langColor(l.language, i) }} />
+                <i className="dot" style={{ backgroundColor: langShade(l.language, i) }} />
                 {l.language} {((l.lines / totalLangLines) * 100).toFixed(1)}% ({l.files})
               </span>
             ))}
@@ -160,56 +181,55 @@ function AtlasPanel() {
         </section>
       )}
 
-      {/* Module Clusters Grid */}
-      <section className="studio-card">
-        <h3>Module Clusters</h3>
-        <div className="atlas-modules-grid">
-          {atlas.modules.slice(0, 12).map((m) => (
-            <div key={m.name} className="atlas-module-card">
-              <div className="row between">
-                <strong className="mono clip">{m.name}</strong>
-                <span className="studio-pill tone-indigo mono">{m.files} files</span>
+      <section className="knowledge-section">
+        <h3>Module clusters</h3>
+        {atlas.modules.length === 0 ? (
+          <p className="muted small">No module clusters indexed yet.</p>
+        ) : (
+          <div className="knowledge-modules">
+            {atlas.modules.slice(0, 12).map((m) => (
+              <div key={m.name} className="knowledge-module-row">
+                <div className="row between gap">
+                  <strong className="mono clip">{m.name}</strong>
+                  <span className="knowledge-meta mono">{m.files} files</span>
+                </div>
+                <div className="mono small muted">
+                  {m.lines.toLocaleString()} loc · {m.exports} exports · {m.tests} tests
+                </div>
               </div>
-              <div className="atlas-module-stats mono small muted">
-                <span>{m.lines.toLocaleString()} loc</span>
-                <span>{m.exports} exports</span>
-                <span>{m.tests} tests</span>
-              </div>
-            </div>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
       </section>
 
-      {/* Hubs & Hotspots Split */}
-      <div className="atlas-split">
-        <section className="studio-card">
-          <h3><Network size={14} aria-hidden /> Architectural Import Hubs</h3>
+      <div className="knowledge-split">
+        <section className="knowledge-section">
+          <h3><Network size={14} aria-hidden /> Import hubs</h3>
           {atlas.hubs.length === 0 ? (
             <p className="muted small">No internal relative import hubs detected.</p>
           ) : (
-            <div className="atlas-table">
+            <div>
               {atlas.hubs.slice(0, 10).map((h) => (
-                <div key={h.path} className="atlas-table-row">
-                  <code className="mono clip" title={h.path}>{h.path}</code>
-                  <span className="studio-pill tone-violet mono">{h.imports_in} refs</span>
-                  <span className="muted small mono">{h.exports} exp</span>
+                <div key={h.path} className="knowledge-row">
+                  <code className="mono small" title={h.path}>{h.path}</code>
+                  <span className="knowledge-meta mono">{h.imports_in} refs · {h.exports} exp</span>
                 </div>
               ))}
             </div>
           )}
         </section>
 
-        <section className="studio-card">
-          <h3><Flame size={14} aria-hidden /> Git Churn Hotspots</h3>
+        <section className="knowledge-section">
+          <h3><Flame size={14} aria-hidden /> Git churn hotspots</h3>
           {atlas.hotspots.length === 0 ? (
             <p className="muted small">No recent git history hotspots yet.</p>
           ) : (
-            <div className="atlas-table">
+            <div className="stack" style={{ gap: 10 }}>
               {atlas.hotspots.slice(0, 10).map((h) => (
-                <div key={h.path} className="atlas-hotspot-row">
+                <div key={h.path} className="stack" style={{ gap: 4 }}>
                   <div className="row between gap">
-                    <code className="mono clip" title={h.path}>{h.path}</code>
-                    <span className="mono small">{h.touches} touches</span>
+                    <code className="mono small" title={h.path}>{h.path}</code>
+                    <span className="knowledge-meta mono">{h.touches} touches</span>
                   </div>
                   <div className="heat-track">
                     <div className="heat-fill" style={{ width: `${(h.touches / maxChurn) * 100}%` }} />
@@ -229,7 +249,9 @@ function PolicyPanel() {
   const [source, setSource] = useState<string | null>(null);
   const [toml, setToml] = useState<string>("");
   const [repoFile, setRepoFile] = useState(true);
+  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const [deniedText, setDeniedText] = useState("");
   const [protectedText, setProtectedText] = useState("");
@@ -240,28 +262,37 @@ function PolicyPanel() {
   const [dailyUsd, setDailyUsd] = useState("");
   const [crossFamily, setCrossFamily] = useState(false);
 
-  useEffect(() => {
-    api
-      .policy()
-      .then((res) => {
-        setPolicy(res.policy);
-        setSource(res.source);
-        setToml(res.toml);
-        setRepoFile(res.source !== ".taskmaster/policy.json");
-        setDeniedText(res.policy.denied_globs.join("\n"));
-        setProtectedText(res.policy.protected_globs.join("\n"));
-        setAllowedHosts(res.policy.allowed_fetch_hosts.join("\n"));
-        setDeniedHosts(res.policy.denied_fetch_hosts.join("\n"));
-        setRedactText(res.policy.redact_patterns.join("\n"));
-        setMaxRunUsd(res.policy.max_run_cost_usd != null ? String(res.policy.max_run_cost_usd) : "");
-        setDailyUsd(res.policy.daily_budget_usd != null ? String(res.policy.daily_budget_usd) : "");
-        setCrossFamily(res.policy.require_cross_family_review);
-      })
-      .catch((err) => toast("Could not load policy", err instanceof Error ? err.message : String(err)));
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.policy();
+      setPolicy(res.policy);
+      setSource(res.source);
+      setToml(res.toml);
+      setRepoFile(res.source !== ".taskmaster/policy.json");
+      setDeniedText(res.policy.denied_globs.join("\n"));
+      setProtectedText(res.policy.protected_globs.join("\n"));
+      setAllowedHosts(res.policy.allowed_fetch_hosts.join("\n"));
+      setDeniedHosts(res.policy.denied_fetch_hosts.join("\n"));
+      setRedactText(res.policy.redact_patterns.join("\n"));
+      setMaxRunUsd(res.policy.max_run_cost_usd != null ? String(res.policy.max_run_cost_usd) : "");
+      setDailyUsd(res.policy.daily_budget_usd != null ? String(res.policy.daily_budget_usd) : "");
+      setCrossFamily(res.policy.require_cross_family_review);
+    } catch {
+      setError("Couldn’t load repository policy.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const save = async () => {
     setSaving(true);
+    setError(null);
     try {
       const next: Policy = {
         denied_globs: splitLines(deniedText),
@@ -278,29 +309,32 @@ function PolicyPanel() {
       setSource(res.source);
       setToml(res.toml);
       toast("Policy saved", `Written to ${res.source}`, 2500);
-    } catch (err) {
-      toast("Could not save policy", err instanceof Error ? err.message : String(err));
+    } catch {
+      setError("Couldn’t save policy. Your edits are still in the form.");
     } finally {
       setSaving(false);
     }
   };
 
-  if (!policy) return <div className="muted small">Loading Policy-as-Code…</div>;
+  if (loading && !policy) return <Loading rows={4} tall label="Loading repository policy" />;
+  if (error && !policy) return <Problem error={error} onRetry={() => void load()} />;
+  if (!policy) return null;
 
   return (
-    <div className="policy-view" data-testid="policy-view">
-      <div className="studio-card">
+    <div className="stack" style={{ gap: 16 }} data-testid="policy-view">
+      <Problem error={error} />
+      <section className="knowledge-section">
         <div className="row between wrap gap">
           <div>
-            <h3><Shield size={14} aria-hidden /> Policy-as-Code Guardrails</h3>
-            <p className="muted small">
-              Source: <code className="mono">{source ?? "built-in defaults"}</code>. Enforced across Code Mode, run spend caps, and Flight Recorder exports.
+            <h3><Shield size={14} aria-hidden /> Policy guardrails</h3>
+            <p className="muted small" style={{ margin: "4px 0 0" }}>
+              Source: <code className="mono">{source ?? "built-in defaults"}</code>. Enforced across Code Mode, spend caps, and exports.
             </p>
           </div>
-          <div className="row gap">
-            <label className={`toggle-chip small ${repoFile ? "on" : ""}`}>
+          <div className="row gap wrap">
+            <label className="knowledge-check">
               <input type="checkbox" checked={repoFile} onChange={(e) => setRepoFile(e.target.checked)} />
-              Commit to taskmaster.policy.toml
+              <span>Commit to taskmaster.policy.toml</span>
             </label>
             <button type="button" className="primary small" disabled={saving} onClick={() => void save()} data-testid="policy-save-btn">
               <Save size={13} aria-hidden /> {saving ? "Saving…" : "Save policy"}
@@ -310,43 +344,43 @@ function PolicyPanel() {
 
         <div className="policy-grid">
           <label className="workbench-field">
-            <span>Denied File Globs (blocked unconditionally)</span>
+            <span>Denied file globs</span>
             <textarea className="mono" rows={4} value={deniedText} onChange={(e) => setDeniedText(e.target.value)} />
           </label>
           <label className="workbench-field">
-            <span>Protected File Globs (require human review)</span>
+            <span>Protected file globs (require review)</span>
             <textarea className="mono" rows={4} value={protectedText} onChange={(e) => setProtectedText(e.target.value)} placeholder="src/auth/**&#10;migrations/**" />
           </label>
           <label className="workbench-field">
-            <span>Allowed Fetch Hosts (optional allowlist)</span>
+            <span>Allowed fetch hosts (optional allowlist)</span>
             <textarea className="mono" rows={3} value={allowedHosts} onChange={(e) => setAllowedHosts(e.target.value)} placeholder="docs.rs&#10;npmjs.org" />
           </label>
           <label className="workbench-field">
-            <span>Denied Fetch Hosts</span>
+            <span>Denied fetch hosts</span>
             <textarea className="mono" rows={3} value={deniedHosts} onChange={(e) => setDeniedHosts(e.target.value)} />
           </label>
           <label className="workbench-field">
-            <span>Max Run Cost Cap (USD)</span>
+            <span>Max run cost cap (USD)</span>
             <input className="mono" type="number" min="0.1" step="0.5" value={maxRunUsd} onChange={(e) => setMaxRunUsd(e.target.value)} placeholder="unlimited" />
           </label>
           <label className="workbench-field">
-            <span>Daily Budget Cap (USD)</span>
+            <span>Daily budget cap (USD)</span>
             <input className="mono" type="number" min="0.1" step="1" value={dailyUsd} onChange={(e) => setDailyUsd(e.target.value)} placeholder="unlimited" />
           </label>
           <label className="workbench-field policy-span-2">
-            <span>Custom Secret Redaction Literals (one per line, scrubbed from .tmrun.json exports)</span>
+            <span>Custom secret redaction literals (one per line)</span>
             <textarea className="mono" rows={2} value={redactText} onChange={(e) => setRedactText(e.target.value)} placeholder="INTERNAL_API_TOKEN_PREFIX" />
           </label>
         </div>
 
-        <label className={`toggle-chip ${crossFamily ? "on" : ""}`}>
+        <label className="knowledge-check">
           <input type="checkbox" checked={crossFamily} onChange={(e) => setCrossFamily(e.target.checked)} />
-          Require cross-family model provider for code review
+          <span>Require cross-family model provider for code review</span>
         </label>
-      </div>
+      </section>
 
-      <section className="studio-card">
-        <h3>Rendered TOML Preview</h3>
+      <section className="knowledge-section">
+        <h3>Rendered TOML</h3>
         <pre className="policy-toml mono">{toml}</pre>
       </section>
     </div>
@@ -356,16 +390,25 @@ function PolicyPanel() {
 function RulesPackPanel() {
   const [status, setStatus] = useState<RulesSyncStatus | null>(null);
   const [pack, setPack] = useState<{ content: string; bytes: number; estimated_tokens: number } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
 
-  const loadAll = () => {
-    api.rulesStatus().then(setStatus).catch(() => {});
-    api.contextPack().then(setPack).catch(() => {});
-  };
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    const [rStatus, rPack] = await Promise.allSettled([api.rulesStatus(), api.contextPack()]);
+    if (rStatus.status === "fulfilled") setStatus(rStatus.value);
+    if (rPack.status === "fulfilled") setPack(rPack.value);
+    if (rStatus.status === "rejected" && rPack.status === "rejected") {
+      setError("Couldn’t load agent rules or context pack.");
+    }
+    setLoading(false);
+  }, []);
 
   useEffect(() => {
-    loadAll();
-  }, []);
+    void loadAll();
+  }, [loadAll]);
 
   const syncFromPrimary = async () => {
     setSyncing(true);
@@ -373,8 +416,8 @@ function RulesPackPanel() {
       const res = await api.syncRules(status?.primary ?? undefined);
       setStatus(res.status);
       toast("Agent rules synced", `Updated: ${res.written.join(", ") || "already in sync"}`);
-    } catch (e) {
-      toast("Sync failed", e instanceof Error ? e.message : String(e));
+    } catch {
+      toast("Couldn’t sync agent rules.");
     } finally {
       setSyncing(false);
     }
@@ -384,24 +427,29 @@ function RulesPackPanel() {
     if (!pack) return;
     try {
       await navigator.clipboard.writeText(pack.content);
-      toast("Repo Context Pack copied", `~${pack.estimated_tokens} tokens ready to paste`);
+      toast("Context pack copied", `~${pack.estimated_tokens} tokens ready to paste`);
     } catch {
       toast("Copy failed");
     }
   };
 
+  if (loading && !status && !pack) {
+    return <Loading rows={3} tall label="Loading rules and context pack" />;
+  }
+
   return (
-    <div className="ops-stack" data-testid="rules-pack-panel">
-      <section className="studio-card">
+    <div className="stack" style={{ gap: 8 }} data-testid="rules-pack-panel">
+      <Problem error={error} onRetry={() => void loadAll()} />
+      <section className="knowledge-section">
         <div className="row between wrap gap">
           <div>
-            <h3>Unified Agent Instructions Sync</h3>
-            <p className="muted small">
-              Keep <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.cursorrules</code>, and Copilot instructions identical across coding CLIs.
+            <h3>Agent instructions sync</h3>
+            <p className="muted small" style={{ margin: "4px 0 0" }}>
+              Keep <code>AGENTS.md</code>, <code>CLAUDE.md</code>, <code>.cursorrules</code>, and Copilot instructions aligned.
             </p>
           </div>
-          <div className="row gap">
-            <span className="studio-pill">
+          <div className="row gap wrap">
+            <span className="small muted">
               {status?.in_sync ? "In sync" : status?.primary ? `Primary: ${status.primary}` : "No rule file yet"}
             </span>
             <button
@@ -416,30 +464,30 @@ function RulesPackPanel() {
           </div>
         </div>
         {status && (
-          <ul className="plain-list">
+          <div>
             {status.files.map((f) => (
-              <li key={f.path} className="ops-row">
-                <div className="row gap">
-                  <strong className="mono">{f.path}</strong>
-                  <span className="studio-pill">{f.present ? `${f.bytes} B` : "missing"}</span>
-                </div>
-                {f.hash && <span className="mono small muted">{f.hash}</span>}
-              </li>
+              <div key={f.path} className="knowledge-row">
+                <code className="mono small">{f.path}</code>
+                <span className="knowledge-meta mono">
+                  {f.present ? `${f.bytes} B` : "missing"}
+                  {f.hash ? ` · ${f.hash}` : ""}
+                </span>
+              </div>
             ))}
-          </ul>
+          </div>
         )}
       </section>
 
-      <section className="studio-card">
+      <section className="knowledge-section">
         <div className="row between wrap gap">
           <div>
-            <h3>Compact Repo Context Pack (.flow + AST Map)</h3>
-            <p className="muted small">
-              Deterministic token-budgeted codebase skeleton for sharing with any external model or MCP client.
+            <h3>Repo context pack (.flow + AST map)</h3>
+            <p className="muted small" style={{ margin: "4px 0 0" }}>
+              Compact codebase skeleton for sharing with any external model or MCP client.
             </p>
           </div>
-          <div className="row gap">
-            {pack && <span className="studio-pill mono">~{pack.estimated_tokens} tokens</span>}
+          <div className="row gap wrap">
+            {pack && <span className="small muted mono">~{pack.estimated_tokens} tokens</span>}
             <button type="button" className="small" disabled={!pack} onClick={() => void copyPack()} data-testid="copy-context-pack-btn">
               Copy Context Pack
             </button>
@@ -451,51 +499,62 @@ function RulesPackPanel() {
   );
 }
 
-export function Knowledge() {
-  const [tab, setTab] = useState<Tab>("atlas");
+export function Knowledge({ initialTab }: { initialTab?: KnowledgeTab } = {}) {
+  const search = useSearch();
+  const queryTab = parseTab(new URLSearchParams(search).get("tab"));
+  const [tab, setTab] = useState<KnowledgeTab>(queryTab ?? initialTab ?? "atlas");
 
-  const tabs: { id: Tab; label: string; icon: typeof MapIcon }[] = [
-    { id: "atlas", label: "Codebase Atlas", icon: MapIcon },
-    { id: "policy", label: "Policy-as-Code", icon: Shield },
-    { id: "rules", label: "Rules & Pack", icon: Layers },
-    { id: "dictionary", label: "Dictionary", icon: BookOpen },
-    { id: "errorography", label: "Errorography", icon: Bug },
-    { id: "skills", label: "Skills", icon: Puzzle },
-  ];
+  useEffect(() => {
+    if (queryTab) setTab(queryTab);
+    else if (initialTab) setTab(initialTab);
+  }, [queryTab, initialTab]);
+
+  const choose = (next: KnowledgeTab) => {
+    setTab(next);
+  };
 
   return (
     <div className="page knowledge-page" data-testid="knowledge-page">
-      <header className="knowledge-head">
+      <header className="page-head">
         <div>
-          <h1>Knowledge Hub</h1>
-          <p className="muted">Living architectural map, repository guardrails, shared specs, learned mistakes, and agent skills.</p>
+          <h1>Knowledge</h1>
+          <p className="page-lede">Architecture map, repository policy, synced rules, shared dictionary, recorded mistakes, and skills.</p>
         </div>
-        <nav className="studio-tabs" role="tablist" aria-label="Knowledge sections">
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === t.id}
-                className={`studio-tab ${tab === t.id ? "on" : ""}`}
-                onClick={() => setTab(t.id)}
-              >
-                <Icon size={14} aria-hidden /> {t.label}
-              </button>
-            );
-          })}
-        </nav>
       </header>
+
+      <nav className="knowledge-nav" role="tablist" aria-label="Knowledge sections">
+        {TABS.map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === t.id}
+              onClick={() => choose(t.id)}
+            >
+              <Icon size={14} aria-hidden /> {t.label}
+            </button>
+          );
+        })}
+        <select
+          aria-label="Knowledge section"
+          value={tab}
+          onChange={(e) => choose(e.target.value as KnowledgeTab)}
+        >
+          {TABS.map((t) => (
+            <option key={t.id} value={t.id}>{t.label}</option>
+          ))}
+        </select>
+      </nav>
 
       <div className="knowledge-body">
         {tab === "atlas" && <AtlasPanel />}
         {tab === "policy" && <PolicyPanel />}
         {tab === "rules" && <RulesPackPanel />}
-        {tab === "dictionary" && <Dictionary />}
-        {tab === "errorography" && <Errorography />}
-        {tab === "skills" && <Skills />}
+        {tab === "dictionary" && <Dictionary embedded />}
+        {tab === "mistakes" && <Errorography embedded />}
+        {tab === "skills" && <Skills embedded />}
       </div>
     </div>
   );

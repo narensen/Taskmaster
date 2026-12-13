@@ -50,7 +50,7 @@ const InstalledRow = memo(function InstalledRow({ skill, update, onChanged }: { 
           ) : (
             <span className="muted small">copied from this machine</span>
           )}
-          {update && <span className="small ask-text">Update available</span>}
+          {update && <span className="small muted"> · Update available</span>}
         </div>
         <p className="muted small skill-about">{skill.description || "No description in its SKILL.md."}</p>
       </div>
@@ -107,7 +107,7 @@ const HitRow = memo(function HitRow({ hit, onInstalled }: { hit: SkillHit; onIns
       </div>
       <div className="skill-actions">
         {done ? (
-          <span className="small good-text">Installed</span>
+          <span className="small muted">Installed</span>
         ) : (
           <button className="small" disabled={busy} onClick={() => void install()}>
             {busy ? <span className="spin" aria-hidden /> : <Download size={13} aria-hidden />} Install
@@ -147,7 +147,7 @@ const SkillsSearchForm = memo(function SkillsSearchForm({ initial, onSearch }: {
   );
 });
 
-export function Skills() {
+export function Skills({ embedded = false }: { embedded?: boolean } = {}) {
   const [searched, setSearched] = useState(() => (new URLSearchParams(window.location.search).get("q") ?? "").trim());
   const [scope, setScope] = useState<"all" | "store" | "home" | "project">("all");
   const [localFilter, setLocalFilter] = useState("");
@@ -218,19 +218,30 @@ export function Skills() {
   };
 
   return (
-    <div className="page">
-      <header className="page-head">
-        <div className="grow">
-          <h1>Skills</h1>
-          <p className="page-lede">
-            One store for every harness. The planner attaches a skill to the pages it fits, and those pages' agents read its SKILL.md
-            before they work. Type <kbd>$</kbd> in the composer to name one yourself.
+    <div className={embedded ? "knowledge-embedded" : "page"}>
+      {!embedded ? (
+        <header className="page-head">
+          <div className="grow">
+            <h1>Skills</h1>
+            <p className="page-lede">
+              One store for every harness. The planner attaches a skill to the pages it fits, and those pages’ agents read its SKILL.md
+              before they work. Type <kbd>$</kbd> in the composer to name one yourself.
+            </p>
+          </div>
+          <button onClick={() => void updates.reload()} disabled={updates.loading}>
+            <RefreshCw size={14} aria-hidden /> Check for updates
+          </button>
+        </header>
+      ) : (
+        <div className="row between gap wrap">
+          <p className="muted small" style={{ margin: 0 }}>
+            One store for every harness. Type <kbd>$</kbd> in a composer to attach a skill directly.
           </p>
+          <button type="button" className="small" onClick={() => void updates.reload()} disabled={updates.loading}>
+            <RefreshCw size={13} aria-hidden /> Check for updates
+          </button>
         </div>
-        <button onClick={() => void updates.reload()} disabled={updates.loading}>
-          <RefreshCw size={14} aria-hidden /> Check for updates
-        </button>
-      </header>
+      )}
 
       <SkillsSearchForm initial={searched} onSearch={handleSearch} />
 
@@ -329,7 +340,7 @@ export function Skills() {
       <section aria-labelledby="store-h" className="skills-section">
         <h2 id="store-h">
           Universal store {stored.length > 0 && <span className="muted">{stored.length}</span>}
-          {pending > 0 && <span className="small ask-text"> · {pending} with updates</span>}
+          {pending > 0 && <span className="small muted"> · {pending} with updates</span>}
         </h2>
         <Problem error={list.error} onRetry={list.reload} />
         {list.loading && !list.data && <Loading rows={3} tall label="Reading the store" />}
@@ -402,8 +413,8 @@ export function Skills() {
                     <span className="strong mono">{p.name}</span>
                     <span className="muted small mono">v{p.version}</span>
                     <span className="muted small">{p.skills.length} skill(s) · {p.commands.length} command(s)</span>
-                    {p.has_hooks && <span className="studio-pill">hooks</span>}
-                    {p.mcp_servers.length > 0 && <span className="studio-pill">{p.mcp_servers.length} MCP</span>}
+                    {p.has_hooks && <span className="muted small"> · hooks</span>}
+                    {p.mcp_servers.length > 0 && <span className="muted small"> · {p.mcp_servers.length} MCP</span>}
                   </div>
                   <p className="muted small skill-about">{p.description || p.root}</p>
                 </div>

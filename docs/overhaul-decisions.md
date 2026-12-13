@@ -19,6 +19,12 @@ The product is hardest to use where it asks people to manage its machinery befor
 - Models configures providers and their models. Connectors gives bots access to services. Devices pairs phones and hosts. Outside agents call Taskmaster in the opposite direction. Settings holds preferences, access, limits, maintenance and help.
 - Small screens keep the current location and one menu in the top bar. Use the same destination names across phone and desktop. Keep utilities reachable by touch and keyboard. No automatic workspace tabs.
 
+## Connection decisions
+
+Keep existing device URLs and route old MCP settings links to Connectors. Use Devices for access to this host and Connectors for services a bot can call. Pairing and revocation come before advanced remote access. The GitHub workflow shortcut was removed because the copied workflow lacked both an installed review binary and its required PR number.
+
+A connector is connected only after a successful tool check. Results expire after 15 minutes. A visible catalog refreshes the local list once per minute without launching external tools. A bot must have an active grant when using a tool or executing an approved draft. Grant changes compare the last observed list so a stale editor cannot restore access. Read-only decisions depend on the project, connector identity and schema. Earlier name-only decisions require explicit review again. Local child processes have independent queues and a 30-second exchange limit.
+
 ## Visual and interaction rules
 
 Use a neutral black canvas with thin separators, high-contrast text and restrained hover and focus states. Use Geist for interface text and Ubuntu Mono for code and paths. Use type size, weight, alignment and spacing for hierarchy. Bare glyphs have a generous hit area. Status is plain text. Keep the composer centred and prominent. Keep fields and full messages readable at 320px. Reserve horizontal scrolling for local code and data views. Sheets and dialogs must fit the dynamic viewport, scroll internally, support Escape and return focus. Give empty states a useful action. A failed request must settle with a specific recovery action and preserve unsent work.

@@ -67,7 +67,9 @@ A check mark in the index closes that specific issue. The descriptions and refer
 - §1.17 navigation fixed in a4c09e1. Removed the duplicate jump list because search now opens and focuses each section. Desktop uses one keyboard-operated category list. Phones use one selector with the first control in view at 320px. Preference categories moved up. Shared section widths and larger hints are in place. Tools, device and schedule consolidation remain open.
 - [Agents](ui-shots/05-settings/d-agents.png) · [Phone](ui-shots/05-settings/m-agents.png) · [Permissions](ui-shots/05-settings/d-permissions.png) · [Phone](ui-shots/05-settings/m-permissions.png) · [Computer](ui-shots/05-settings/d-computer.png) · [Phone](ui-shots/05-settings/m-computer.png)
 - §1.16 and §4.13 of the bots plan, partial in 722fbd0. Settings search opens Custom MCP directly. The form labels each field, separates OAuth overrides, rejects incomplete secrets and malformed headers, and preserves input on failure. All manually entered header values go through the vault. A test checks the server list and project file for a generated marker. Switching transports unmounts the old transport’s credentials. [Desktop](ui-shots/05-settings/d-custom.png) · [Phone](ui-shots/05-settings/m-custom.png)
-- Connector catalog, device navigation, grant management, live health and OAuth still need work. A saved configuration alone currently reports connected even before a successful tool check.
+- §1.16 navigation and layout fixed in a491ab1 and 679a840. Models, Connectors and Devices have separate destinations. Old MCP settings links redirect to Connectors. Outside agents use Devices because they access this host. Removed duplicate links to chat and webhooks and the unusable GitHub Actions snippet. It invoked an uninstalled CLI without a PR number. The review CLI remains available.
+- §4.13 partial. A saved connector starts as not checked. A local HTTP fixture verified unreachability, a sign-in challenge, a successful tool check, grants, read-only marking, schema pinning and reset. Older name-only permissions require review again. Stale edits cannot restore revoked grants. Mobile shows the observed state of granted connectors. Live OAuth, multiple service accounts, provider-specific presets and full phone management remain unverified.
+- [Catalog](ui-shots/05-settings/d-catalog.png) · [Phone](ui-shots/05-settings/m-catalog.png) · [Setup](ui-shots/05-settings/d-connector-setup.png) · [Phone](ui-shots/05-settings/m-connector-setup.png) · [Grants](ui-shots/05-settings/d-grants.png) · [Phone](ui-shots/05-settings/m-grants.png) · [Devices](ui-shots/05-settings/d-devices.png) · [Phone](ui-shots/05-settings/m-devices.png)
 
 ### 07 · Native, in progress
 
@@ -223,17 +225,17 @@ Shots: `d-dark-knowledge`, `-policy-as-code`, `-rules-pack`, `-dictionary`, `-er
 - **V.** The sidebar Knowledge group is clipped (`d-dark-knowledge`, left edge).
 - **V.** `studio-pill` token counts.
 
-### 1.16 Providers, Connect and MCP (today three places)
+### 1.16 Models, Devices and Connectors
 
 Shots: `d-dark-connect`, `d-dark-connect-full`, `d-dark-providers-loaded`, `d-dark-settings-tools-full`, `m-dark-connect`.
 
 - **Fixed · F4.** Original finding — Provider cards stay on "Checking…" and show raw strings such as "codex catalog is not JSON" and "opencode timed out after 20s"; the Runtimes skeleton persists (`d-dark-providers-loaded`).
 - **Partially fixed.** Models now lists providers in rows. The original profile layout still needs work at larger counts — "Multi-Instance & Local Provider Profiles" is a long monospaced block with 10+ rows.
-- **V.** Connect is a two-column card grid with uneven card heights; the page lede is a 28-word sentence.
-- **F. Personal-name placeholders (F11).** Two form placeholders contain a person's name (an owner username and a device name) (`d-dark-connect`).
-- **C. Four places for connections.** Models in Providers, devices and agents in Connect (7 cards), MCP servers inside Settings > Tools (`settings/OpsPanels.tsx:249-887`, about 640 lines), Supabase in Connect and in Settings.
-- **F. API/UI mismatch (F1).** `main` fails type-checking: the MCP upsert body type allows only stdio or http (`web/src/api.ts:2864`), while the UI already offers a legacy SSE transport (`OpsPanels.tsx:253,297,321`) and passes `transport` to `upsertMcp` (`OpsPanels.tsx:319`).
-- **C.** MCP is used in three directions under similar names: Connectors Taskmaster uses, "Outside agents (MCP)" where other tools drive Taskmaster, and integrations/bridges.
+- **Fixed · 679a840.** Replaced the uneven grid with ordered sections. Device pairing and revocation come first. Network failure preserves the pairing name and offers retry. The client format buttons wrap on narrow phones.
+- **Fixed · F11.** Removed personal names from the owner and device prompts.
+- **Fixed · navigation.** Devices manages phone relay and outside agents. Connectors owns the service catalog, custom servers and per-tool permissions. Models owns providers. Settings can still find these destinations.
+- **Fixed · F1.** The typed client accepts stdio, HTTP and legacy SSE. The two-endpoint SSE fixture covers discovery and invocation.
+- **Partial · service connections.** See §4.13 progress above for external account and native testing limits.
 
 ### 1.17 Settings (`pages/Settings.tsx` 2015, `settings/OpsPanels.tsx`, `ComputerSettingsPanel.tsx`, `UserMemoryPanel.tsx`)
 

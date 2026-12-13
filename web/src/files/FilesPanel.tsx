@@ -2,7 +2,7 @@
 // a line (⌘G), search every file (⌘⇧F), and for a run, show the run's change to the open
 // file as a diff (D). Open tabs, the active one and the split are remembered.
 
-import { ChevronDown, ChevronUp, FileDiff as DiffIcon, ExternalLink, Paperclip, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronUp, FileDiff as DiffIcon, ExternalLink, Paperclip, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { api, type GrepHit } from "../api";
@@ -12,6 +12,8 @@ import { emit, toast } from "../overlay";
 import { openPathMenu } from "../paths";
 import { setPrefs, prefs, usePrefs } from "../prefs";
 import { useFile, useProjectFiles, useRunDiff, useSettings, prefetchFile } from "../query";
+import { useNarrow } from "../shell/useNarrow";
+import { Problem } from "../ui";
 import { DiffStyleToggle, SingleFileDiff } from "../components/CodeDiff";
 import { Tip } from "../components/Tip";
 import { CodeView, findMatches } from "./CodeView";
@@ -65,6 +67,9 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
   const lastClickedTab = useRef<string | null>(null);
   const { comments, drafts, sending: sendingDrafts, addDraft, removeComment, sendDrafts } = useReviewComments(run ?? "__workspace__");
   const root = useRef<HTMLDivElement>(null);
+  const narrow = useNarrow();
+  const singlePane = narrow && layout === "horizontal";
+  const [mobileBrowse, setMobileBrowse] = useState(false);
   const layoutId = layout === "vertical" ? "taskmaster-files-run" : "taskmaster-files";
   const split = useDefaultLayout({ id: layoutId, storage: localStorage });
 
@@ -96,6 +101,7 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
         return next;
       });
       setActiveState(path);
+      setMobileBrowse(false);
       if (line) setTarget((t) => ({ ...t, [path]: { n: line, at: Date.now() } }));
     },
     [project, persist],
@@ -220,42 +226,57 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
 
   const crumbs = active ? active.split("/") : [];
 
+  const treeBody = (
+    <>
+      <div className="files-side-head">
+        <div className="seg mini" role="tablist" aria-label="Browse">
+          <button type="button" role="tab" aria-selected={mode === "tree"} className={`seg-item ${mode === "tree" ? "on" : ""}`} onClick={() => setMode("tree")}>
+            <span className="seg-text">Files</span>
+          </button>
+          <button type="button" role="tab" aria-selected={mode === "search"} className={`seg-item ${mode === "search" ? "on" : ""}`} onClick={() => setMode("search")}>
+            <span className="seg-text">Search</span>
+          </button>
+        </div>
+      </div>
+      {mode === "tree" ? (
+        <>
+          <div className="files-filter">
+            <Search size={12} aria-hidden />
+            <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter files" aria-label="Filter files" spellCheck={false} />
+          </div>
+          {files.error ? (
+            <div className="pad">
+              <Problem error="Couldn’t load project files." onRetry={() => void files.refetch()} />
+            </div>
+          ) : files.isLoading ? (
+            <div className="tree-skel" aria-label="Loading files" role="status">
+              {Array.from({ length: 9 }, (_, i) => (
+                <span key={i} className="skeleton" style={{ width: `${70 - ((i * 13) % 40)}%`, marginLeft: (i % 3) * 12 }} />
+              ))}
+            </div>
+          ) : (
+            <FileTree files={files.data ?? []} active={active} changed={changed} filter={filter} reveal={reveal} onOpen={(f) => openFile(f)} />
+          )}
+        </>
+      ) : (
+        <ProjectSearch onOpen={openFile} />
+      )}
+    </>
+  );
+
+  const showMobileTree = singlePane && (!active || mobileBrowse);
+
   return (
     <div className="files" ref={root}>
       <Group orientation={layout} id={layoutId} className={`files-split ${layout === "vertical" ? "stacked" : ""}`} defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
-        <Panel id="tree" defaultSize={layout === "vertical" ? "36%" : "36%"} minSize={layout === "vertical" ? "22%" : "28%"} maxSize={layout === "vertical" ? "70%" : "55%"} className="files-side">
-          <div className="files-side-head">
-            <div className="seg mini" role="tablist" aria-label="Browse">
-              <button type="button" role="tab" aria-selected={mode === "tree"} className={`seg-item ${mode === "tree" ? "on" : ""}`} onClick={() => setMode("tree")}>
-                <span className="seg-text">Files</span>
-              </button>
-              <button type="button" role="tab" aria-selected={mode === "search"} className={`seg-item ${mode === "search" ? "on" : ""}`} onClick={() => setMode("search")}>
-                <span className="seg-text">Search</span>
-              </button>
-            </div>
-          </div>
-          {mode === "tree" ? (
-            <>
-              <div className="files-filter">
-                <Search size={12} aria-hidden />
-                <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter files" aria-label="Filter files" spellCheck={false} />
-              </div>
-              {files.isLoading ? (
-                <div className="tree-skel" aria-label="Loading files" role="status">
-                  {Array.from({ length: 9 }, (_, i) => (
-                    <span key={i} className="skeleton" style={{ width: `${70 - ((i * 13) % 40)}%`, marginLeft: (i % 3) * 12 }} />
-                  ))}
-                </div>
-              ) : (
-                <FileTree files={files.data ?? []} active={active} changed={changed} filter={filter} reveal={reveal} onOpen={(f) => openFile(f)} />
-              )}
-            </>
-          ) : (
-            <ProjectSearch onOpen={openFile} />
-          )}
+        {(!singlePane || showMobileTree) && (
+        <Panel id="tree" defaultSize={singlePane ? "100%" : "36%"} minSize={singlePane ? "100%" : layout === "vertical" ? "22%" : "28%"} maxSize={singlePane ? "100%" : layout === "vertical" ? "70%" : "55%"} className="files-side">
+          {treeBody}
         </Panel>
-        <Separator className="split-handle" />
-        <Panel id="viewer" minSize={layout === "vertical" ? "30%" : "40%"} className="files-main">
+        )}
+        {!singlePane && <Separator className="split-handle" />}
+        {(!singlePane || !showMobileTree) && (
+        <Panel id="viewer" minSize={singlePane ? "100%" : layout === "vertical" ? "30%" : "40%"} className="files-main">
           {tabs.length > 0 && (
             <div className="ftabs" role="tablist" aria-label="Open files">
               {tabs.map((t) => {
@@ -307,6 +328,11 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
           {active ? (
             <>
               <div className="fbar">
+                {singlePane && (
+                  <button type="button" className="ghost small" onClick={() => setMobileBrowse(true)} aria-label="Back to file tree">
+                    <ArrowLeft size={13} aria-hidden /> Files
+                  </button>
+                )}
                 <nav className="fcrumbs" aria-label="File path">
                   {crumbs.map((part, i) => {
                     const sub = crumbs.slice(0, i + 1).join("/");
@@ -563,6 +589,7 @@ export function FilesPanel({ run, open: openRequest, layout = "horizontal", visi
             </div>
           )}
         </Panel>
+        )}
       </Group>
     </div>
   );

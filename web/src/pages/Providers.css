@@ -47,3 +47,30 @@
   .shell .models-page .provider > :is(.provider-status,.provider-more,p) { padding-inline-start: 0; }
   .shell .models-page button.small { min-height: 40px; }
 }
+.models-page .profile-filter { max-width: 360px; width: 100%; min-width: 0; }
+.models-page .profile-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.models-page .profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.models-page .profile-main { display: grid; gap: 4px; min-width: 0; flex: 1 1 260px; }
+.models-page .profile-meta { display: flex; flex-wrap: wrap; gap: 4px 8px; overflow-wrap: anywhere; }
+.models-page .profile-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 0 18px;
+  border-bottom: 1px solid var(--line);
+}
+.models-page .profile-form label { display: grid; gap: 6px; font-size: 13px; min-width: 0; }
+.models-page .profile-form :is(input, select) { width: 100%; min-width: 0; min-height: 38px; }
+.models-page .profile-form-wide { grid-column: 1 / -1; }
+@media (max-width: 620px) {
+  .models-page .profile-form { grid-template-columns: minmax(0, 1fr); }
+  .models-page .profile-form :is(input, select, button) { min-height: 42px; }
+}

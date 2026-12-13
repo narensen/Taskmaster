@@ -687,6 +687,8 @@ export function Providers() {
 function NativeProfilesSection() {
   const profileCheck = useQuery({ queryKey: ["model-profiles"], queryFn: () => api.nativeProviders(true), retry: false, gcTime: 0 });
   const profiles = profileCheck.data ?? [];
+  const [filter, setFilter] = useState("");
+  const [adding, setAdding] = useState(false);
   const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [kind, setKind] = useState<"open_ai_compat" | "anthropic" | "gemini">("open_ai_compat");
@@ -696,6 +698,10 @@ function NativeProfilesSection() {
   const [saving, setSaving] = useState(false);
 
   const load = () => void profileCheck.refetch();
+  const q = filter.trim().toLowerCase();
+  const visibleProfiles = q
+    ? profiles.filter((p) => `${p.name} ${p.id} ${p.base_url} ${p.default_model} ${p.kind}`.toLowerCase().includes(q))
+    : profiles;
 
   const addProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -717,6 +723,7 @@ function NativeProfilesSection() {
       setBaseUrl("");
       setModel("");
       setApiKey("");
+      setAdding(false);
       toast("Saved provider profile");
       load();
     } catch {
@@ -733,26 +740,94 @@ function NativeProfilesSection() {
           <h2 id="native-profiles-h">Provider profiles</h2>
           <p className="muted small">Use a local model server or add a compatible endpoint.</p>
         </div>
-        <button type="button" className="ghost small" disabled={profileCheck.isFetching} onClick={load}>
-          <RefreshCw size={12} aria-hidden /> Check profiles
-        </button>
+        <div className="row gap small wrap">
+          <button type="button" className="small" onClick={() => setAdding((v) => !v)}>
+            {adding ? "Cancel" : "Add profile"}
+          </button>
+          <button type="button" className="ghost small" disabled={profileCheck.isFetching} onClick={load}>
+            <RefreshCw size={12} aria-hidden /> Check profiles
+          </button>
+        </div>
       </div>
-      <div className="stack" style={{ gap: 10 }}>
+      <div className="stack" style={{ gap: 12 }}>
+        {adding && (
+          <form className="profile-form" onSubmit={(e) => void addProfile(e)}>
+            <label>
+              <span>Profile ID</span>
+              <input aria-label="Profile ID" placeholder="e.g. ollama-coder" value={id} onChange={(e) => setId(e.target.value)} />
+            </label>
+            <label>
+              <span>Display name</span>
+              <input aria-label="Display name" placeholder="Ollama Coder" value={name} onChange={(e) => setName(e.target.value)} />
+            </label>
+            <label>
+              <span>Protocol</span>
+              <select aria-label="Protocol" value={kind} onChange={(e) => setKind(e.target.value as "open_ai_compat" | "anthropic" | "gemini")}>
+                <option value="open_ai_compat">OpenAI-compatible</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="gemini">Gemini</option>
+              </select>
+            </label>
+            <label>
+              <span>Default model</span>
+              <input aria-label="Default model" placeholder="e.g. qwen2.5-coder:14b" value={model} onChange={(e) => setModel(e.target.value)} />
+            </label>
+            <label className="profile-form-wide">
+              <span>Base URL</span>
+              <input className="mono" aria-label="Base URL" placeholder="https://… or http://127.0.0.1:11434/v1" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
+            </label>
+            <label className="profile-form-wide">
+              <span>API key (optional, stored in keychain)</span>
+              <input type="password" aria-label="API key" placeholder="Stored in keychain" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+            </label>
+            <div className="row between gap wrap profile-form-wide">
+              <span className="small muted">Keys stay in this computer’s keychain.</span>
+              <button type="submit" className="primary small" disabled={saving || !id.trim() || !baseUrl.trim() || !model.trim()}>
+                {saving ? "Saving…" : "Save profile"}
+              </button>
+            </div>
+          </form>
+        )}
         {profileCheck.isPending && <p role="status">Checking profiles…</p>}
         {profileCheck.isError && <p role="alert">Couldn’t load profiles. Check the connection and try again.</p>}
         {profileCheck.isSuccess && !profiles.length && <p className="muted">No profiles saved.</p>}
-        {profiles.length > 0 && (
-          <ul className="runtimes card">
-            {profiles.map((p) => (
-              <li key={p.id} className="runtime-row">
-                <span className="strong">{p.name}</span>
-                <span className="small muted">{p.kind === "open_ai_compat" ? "OpenAI compatible" : p.kind}</span>
-                <span className="small muted mono clip">{p.base_url}</span>
-                <span className="small mono">{p.default_model}</span>
-                {p.local_models && p.local_models.length > 0 && (
-                  <span className="small muted">({p.local_models.length} local)</span>
-                )}
-                {p.has_key && <span className="good small">key saved</span>}
+        {profiles.length > 4 && (
+          <div className="row between gap wrap">
+            <input
+              type="search"
+              className="profile-filter"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder={`Filter ${profiles.length} profiles by name, endpoint, or model…`}
+              aria-label="Filter provider profiles"
+            />
+            <span className="small muted">
+              {visibleProfiles.length} of {profiles.length}
+            </span>
+          </div>
+        )}
+        {profiles.length > 0 && visibleProfiles.length === 0 && (
+          <p className="muted small">No profiles match “{filter}”.</p>
+        )}
+        {visibleProfiles.length > 0 && (
+          <ul className="profile-list">
+            {visibleProfiles.map((p) => (
+              <li key={p.id} className="profile-row">
+                <div className="profile-main">
+                  <div className="row gap wrap">
+                    <span className="strong">{p.name}</span>
+                    <span className="small muted">{p.kind === "open_ai_compat" ? "OpenAI compatible" : p.kind}</span>
+                    {p.has_key && <span className="small muted">· key saved</span>}
+                    {p.local_models && p.local_models.length > 0 && (
+                      <span className="small muted">· {p.local_models.length} local</span>
+                    )}
+                  </div>
+                  <div className="profile-meta mono small muted">
+                    <span>{p.default_model}</span>
+                    <span>·</span>
+                    <span>{p.base_url}</span>
+                  </div>
+                </div>
                 {!p.preset && (
                   <button
                     type="button"
@@ -774,21 +849,6 @@ function NativeProfilesSection() {
             ))}
           </ul>
         )}
-        <form className="card row gap wrap" onSubmit={(e) => void addProfile(e)}>
-          <input aria-label="Profile ID" placeholder="profile-id (e.g. ollama-coder)" value={id} onChange={(e) => setId(e.target.value)} style={{ width: 170 }} />
-          <input aria-label="Display name" placeholder="Display name" value={name} onChange={(e) => setName(e.target.value)} style={{ width: 140 }} />
-          <select aria-label="Protocol" value={kind} onChange={(e) => setKind(e.target.value as "open_ai_compat" | "anthropic" | "gemini")}>
-            <option value="open_ai_compat">OpenAI-compatible</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="gemini">Gemini</option>
-          </select>
-          <input aria-label="Base URL" placeholder="Base URL (https://…)" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} style={{ flex: 1, minWidth: 200 }} />
-          <input aria-label="Default model" placeholder="Default model" value={model} onChange={(e) => setModel(e.target.value)} style={{ width: 150 }} />
-          <input type="password" aria-label="API key" placeholder="API key (optional)" value={apiKey} onChange={(e) => setApiKey(e.target.value)} style={{ width: 150 }} />
-          <button type="submit" className="btn small" disabled={saving || !id.trim() || !baseUrl.trim() || !model.trim()}>
-            {saving ? "Saving…" : "Add profile"}
-          </button>
-        </form>
       </div>
     </section>
   );

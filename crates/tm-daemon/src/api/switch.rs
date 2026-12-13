@@ -166,6 +166,29 @@ pub(crate) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPa
             context: n.context,
         })
         .collect();
+    let multi_repo_context = request
+        .multi_repo_task_id
+        .as_deref()
+        .and_then(|tid| crate::multi_repo::get_task(&project, tid))
+        .map(|task| {
+            task.repos
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} (id={}): worktree={}, base={} ({}), branch={}, target={}/{}",
+                        r.name,
+                        r.id,
+                        if r.worktree_path.is_empty() { "<missing>" } else { r.worktree_path.as_str() },
+                        r.base_branch,
+                        if r.base_sha.is_empty() { "?" } else { &r.base_sha[..r.base_sha.len().min(8)] },
+                        r.branch,
+                        r.remote.as_deref().unwrap_or(""),
+                        r.publish_target.as_deref().unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let (text, packet) = crate::handoff::compile_packet(
         &Facts {
             plan: run.plan.as_ref(),
@@ -177,6 +200,7 @@ pub(crate) async fn switch_roles(State(app): State<Arc<App>>, UrlPath(id): UrlPa
             pending_feedback,
             original_prompt: request.prompt.as_deref(),
             worktree: Some(&active_worktree),
+            multi_repo_context,
             handoff_mode,
         },
         &from,

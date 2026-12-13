@@ -112,10 +112,9 @@ pub fn remove_leftover_worktrees(project: &Path, run: &str) -> usize {
     for path in listed.lines().filter_map(|line| line.strip_prefix("worktree ")) {
         if path.starts_with(&prefix) {
             let tree = Path::new(path);
-            if crate::git::remove_worktree(project, tree).is_ok() {
+            if matches!(crate::git::remove_worktree_safe(project, tree, false), Ok(true)) {
                 removed += 1;
             }
-            let _ = std::fs::remove_dir_all(tree);
         }
     }
     let _ = Command::new("git").args(["worktree", "prune"]).current_dir(project).output();

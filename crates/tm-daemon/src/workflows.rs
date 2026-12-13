@@ -15,7 +15,7 @@ use crate::secrets::SecretVault;
 
 static WORKFLOW_IO_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-pub const SUPPORTED_TRIGGERS: &[&str] = &["manual", "webhook", "run_done", "pr_opened"];
+pub const SUPPORTED_TRIGGERS: &[&str] = &["manual", "webhook", "run_done", "pr_opened", "schedule"];
 
 pub fn is_supported_trigger(trigger: &str) -> bool {
     SUPPORTED_TRIGGERS.contains(&trigger)
@@ -52,15 +52,27 @@ fn default_true() -> bool {
     true
 }
 
+fn default_version() -> u64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct WorkflowDef {
     pub id: String,
     pub name: String,
-    /// `manual` | `webhook` | `run_done` | `pr_opened`
+    /// `manual` | `webhook` | `run_done` | `pr_opened` | `schedule`
     pub trigger: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_version")]
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
     #[serde(default)]
     pub webhook_secret_hint: String,
     #[serde(default)]
@@ -80,6 +92,10 @@ impl Default for WorkflowDef {
             name: String::new(),
             trigger: "manual".into(),
             enabled: true,
+            version: 1,
+            max_concurrency: None,
+            schedule_interval_secs: None,
+            next_run_at: None,
             webhook_secret_hint: String::new(),
             steps: Vec::new(),
             run_count: 0,
@@ -109,6 +125,12 @@ pub struct WorkflowStepRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_decision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
@@ -124,8 +146,14 @@ pub struct WorkflowExecutionLog {
     pub workflow_id: String,
     #[serde(default)]
     pub workflow_name: String,
+    #[serde(default = "default_version")]
+    pub definition_version: u64,
+    #[serde(default)]
+    pub steps_snapshot: Vec<WorkflowStep>,
+    #[serde(default)]
+    pub checkpointed_steps: Vec<usize>,
     pub trigger: String,
-    /// `running` | `waiting_child` | `waiting_approval` | `needs_recovery` | `ok` | `failed` | `cancelled` | `blocked`
+    /// `running` | `waiting_child` | `waiting_approval` | `waiting_human_approval` | `needs_recovery` | `ok` | `failed` | `cancelled` | `blocked`
     #[serde(default = "default_exec_status")]
     pub status: String,
     pub ok: bool,
@@ -147,6 +175,13 @@ pub struct WorkflowExecutionLog {
 impl WorkflowExecutionLog {
     pub fn is_terminal(&self) -> bool {
         matches!(self.status.as_str(), "ok" | "failed" | "cancelled" | "blocked")
+    }
+
+    pub fn checkpoint_step(&mut self, idx: usize) {
+        if !self.checkpointed_steps.contains(&idx) {
+            self.checkpointed_steps.push(idx);
+            self.checkpointed_steps.sort_unstable();
+        }
     }
 
     pub fn sync_legacy_step_outputs(&mut self) {
@@ -241,15 +276,21 @@ pub fn get_execution(project: &Path, exec_id: &str) -> Option<WorkflowExecutionL
     read_logs_unlocked(project).into_iter().find(|e| e.id == exec_id)
 }
 
-/// Start a new durable workflow execution. If `dedupe_key` matches an already recorded execution
-/// for the same workflow, returns `(existing, false)` without launching a duplicate.
-pub fn begin_execution(
+pub enum BeginExecutionOutcome {
+    Started(WorkflowExecutionLog),
+    Deduplicated(WorkflowExecutionLog),
+    ConcurrencyLimit { active: usize, max_concurrency: usize },
+}
+
+/// Start a new durable workflow execution with deduplication, bounded concurrency checks,
+/// and definition version/step snapshotting.
+pub fn begin_execution_checked(
     project: &Path,
     wf: &WorkflowDef,
     trigger: &str,
     payload: Value,
     dedupe_key: Option<String>,
-) -> anyhow::Result<(WorkflowExecutionLog, bool)> {
+) -> anyhow::Result<BeginExecutionOutcome> {
     let _g = WORKFLOW_IO_LOCK.lock().unwrap();
     let mut logs = read_logs_unlocked(project);
     let clean_key = dedupe_key
@@ -260,7 +301,19 @@ pub fn begin_execution(
             .iter()
             .find(|e| e.workflow_id == wf.id && e.dedupe_key.as_deref() == Some(key.as_str()))
     {
-        return Ok((existing.clone(), false));
+        return Ok(BeginExecutionOutcome::Deduplicated(existing.clone()));
+    }
+    if let Some(limit) = wf.max_concurrency.filter(|&n| n > 0) {
+        let active = logs
+            .iter()
+            .filter(|e| e.workflow_id == wf.id && !e.is_terminal())
+            .count();
+        if active >= limit {
+            return Ok(BeginExecutionOutcome::ConcurrencyLimit {
+                active,
+                max_concurrency: limit,
+            });
+        }
     }
     let started_at = crate::time::rfc3339_now();
     let steps = wf
@@ -286,6 +339,9 @@ pub fn begin_execution(
             exit_code: None,
             error: None,
             output: None,
+            approval_decision: None,
+            approval_note: None,
+            approved_at: None,
             started_at: None,
             finished_at: None,
         })
@@ -294,6 +350,9 @@ pub fn begin_execution(
         id: format!("wfr-{}", random_hex(4)?),
         workflow_id: wf.id.clone(),
         workflow_name: wf.name.clone(),
+        definition_version: wf.version.max(1),
+        steps_snapshot: wf.steps.clone(),
+        checkpointed_steps: Vec::new(),
         trigger: trigger.to_string(),
         status: "running".into(),
         ok: false,
@@ -309,7 +368,29 @@ pub fn begin_execution(
     logs.insert(0, exec.clone());
     logs.truncate(150);
     write_logs_unlocked(project, &logs)?;
-    Ok((exec, true))
+    Ok(BeginExecutionOutcome::Started(exec))
+}
+
+/// Start a new durable workflow execution. If `dedupe_key` matches an already recorded execution
+/// for the same workflow, returns `(existing, false)` without launching a duplicate.
+pub fn begin_execution(
+    project: &Path,
+    wf: &WorkflowDef,
+    trigger: &str,
+    payload: Value,
+    dedupe_key: Option<String>,
+) -> anyhow::Result<(WorkflowExecutionLog, bool)> {
+    match begin_execution_checked(project, wf, trigger, payload, dedupe_key)? {
+        BeginExecutionOutcome::Started(exec) => Ok((exec, true)),
+        BeginExecutionOutcome::Deduplicated(exec) => Ok((exec, false)),
+        BeginExecutionOutcome::ConcurrencyLimit {
+            active,
+            max_concurrency,
+        } => anyhow::bail!(
+            "workflow `{}` reached concurrency limit ({active}/{max_concurrency})",
+            wf.id
+        ),
+    }
 }
 
 /// Persist an updated workflow execution record atomically (inserting if missing).
@@ -355,7 +436,10 @@ pub fn recover_interrupted_on_startup(project: &Path) -> Vec<String> {
     let mut changed = false;
     let mut resumable = Vec::new();
     for exec in logs.iter_mut() {
-        if exec.is_terminal() || exec.status == "needs_recovery" {
+        if exec.is_terminal()
+            || exec.status == "needs_recovery"
+            || exec.status == "waiting_human_approval"
+        {
             continue;
         }
         let mut uncertain = false;
@@ -446,6 +530,122 @@ pub fn resolve_recovery(
     Ok(Some(updated))
 }
 
+/// Persist an explicit human decision (`approve` | `reject`) for a workflow paused at an `approval` step.
+pub fn resolve_approval(
+    project: &Path,
+    exec_id: &str,
+    decision: &str,
+    note: Option<&str>,
+) -> anyhow::Result<Option<WorkflowExecutionLog>> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut logs = read_logs_unlocked(project);
+    let Some(exec) = logs.iter_mut().find(|e| e.id == exec_id) else {
+        return Ok(None);
+    };
+    if exec.status != "waiting_human_approval" {
+        anyhow::bail!(
+            "execution `{exec_id}` is `{}` and is not awaiting human approval",
+            exec.status
+        );
+    }
+    let idx = exec
+        .steps
+        .iter()
+        .position(|s| s.kind == "approval" && s.status == "waiting_approval")
+        .unwrap_or(exec.current_step.min(exec.steps.len().saturating_sub(1)));
+    let now = crate::time::rfc3339_now();
+    let clean_note = note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    match decision {
+        "approve" | "approved" => {
+            if let Some(step) = exec.steps.get_mut(idx) {
+                step.status = "ok".into();
+                step.approval_decision = Some("approved".into());
+                step.approval_note = clean_note.clone();
+                step.approved_at = Some(now.clone());
+                step.finished_at = Some(now.clone());
+                step.output = Some(json!({
+                    "ok": true,
+                    "decision": "approved",
+                    "note": clean_note,
+                    "approved_at": now,
+                }));
+            }
+            exec.checkpoint_step(idx);
+            exec.current_step = idx + 1;
+            exec.status = "running".into();
+            exec.finished_at.clear();
+        }
+        "reject" | "rejected" => {
+            let reason = clean_note
+                .clone()
+                .map(|n| format!("Approval rejected: {n}"))
+                .unwrap_or_else(|| "Approval rejected by user".into());
+            if let Some(step) = exec.steps.get_mut(idx) {
+                step.status = "failed".into();
+                step.approval_decision = Some("rejected".into());
+                step.approval_note = clean_note.clone();
+                step.approved_at = Some(now.clone());
+                step.error = Some(reason.clone());
+                step.finished_at = Some(now.clone());
+                step.output = Some(json!({
+                    "ok": false,
+                    "decision": "rejected",
+                    "note": clean_note,
+                    "approved_at": now,
+                }));
+            }
+            exec.checkpoint_step(idx);
+            exec.current_step = idx + 1;
+            exec.status = "running".into();
+            exec.finished_at.clear();
+        }
+        other => anyhow::bail!("unknown approval decision `{other}`: use approve or reject"),
+    }
+    exec.sync_legacy_step_outputs();
+    let updated = exec.clone();
+    write_logs_unlocked(project, &logs)?;
+    Ok(Some(updated))
+}
+
+/// Atomically claim scheduled workflows due at or before `now_secs`, advancing `next_run_at`
+/// and returning `(workflow, dedupe_key)` pairs so each scheduled slot runs at most once.
+pub fn claim_due_scheduled_workflows(project: &Path, now_secs: u64) -> Vec<(WorkflowDef, String)> {
+    let _g = WORKFLOW_IO_LOCK.lock().unwrap();
+    let mut list = read_workflows_unlocked(project);
+    let mut due = Vec::new();
+    let mut changed = false;
+    for wf in list.iter_mut() {
+        if !wf.enabled || wf.trigger != "schedule" {
+            continue;
+        }
+        let Some(interval) = wf.schedule_interval_secs.filter(|&s| s >= 1) else {
+            continue;
+        };
+        let next_secs = wf
+            .next_run_at
+            .as_deref()
+            .and_then(crate::time::parse_rfc3339);
+        let is_due = match next_secs {
+            Some(ts) => now_secs >= ts,
+            None => true,
+        };
+        if !is_due {
+            continue;
+        }
+        let slot = next_secs.unwrap_or(now_secs);
+        wf.next_run_at = Some(crate::time::rfc3339(now_secs.saturating_add(interval)));
+        changed = true;
+        due.push((wf.clone(), format!("schedule:{}:{}", wf.id, slot)));
+    }
+    if changed {
+        let _ = save_workflows_unlocked(project, &list);
+    }
+    due
+}
+
 pub fn record_workflow_log(project: &Path, entry: WorkflowExecutionLog) -> anyhow::Result<()> {
     save_execution(project, entry)
 }
@@ -461,10 +661,22 @@ pub fn upsert_workflow(
     let trigger = def.trigger.trim();
     if !is_supported_trigger(trigger) {
         anyhow::bail!(
-            "unsupported workflow trigger `{trigger}`: use manual, webhook, run_done, or pr_opened"
+            "unsupported workflow trigger `{trigger}`: use manual, webhook, run_done, pr_opened, or schedule"
         );
     }
     def.trigger = trigger.to_string();
+    if def.trigger == "schedule" {
+        let interval = def.schedule_interval_secs.unwrap_or(0);
+        if interval == 0 {
+            anyhow::bail!("scheduled workflow requires `schedule_interval_secs` >= 1");
+        }
+        if def.next_run_at.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            def.next_run_at = Some(crate::time::rfc3339_after(Duration::from_secs(interval)));
+        }
+    }
+    if let Some(0) = def.max_concurrency {
+        def.max_concurrency = None;
+    }
     if def.id.trim().is_empty() {
         def.id = format!("wf-{}", random_hex(4)?);
     } else {
@@ -482,8 +694,11 @@ pub fn upsert_workflow(
         if step.name.trim().is_empty() {
             step.name = format!("Step {}", idx + 1);
         }
-        if !matches!(step.kind.as_str(), "run" | "shell" | "notify") {
-            anyhow::bail!("unsupported step kind `{}`: use run, shell, or notify", step.kind);
+        if !matches!(step.kind.as_str(), "run" | "shell" | "notify" | "approval") {
+            anyhow::bail!(
+                "unsupported step kind `{}`: use run, shell, notify, or approval",
+                step.kind
+            );
         }
     }
     if let Some(sec) = webhook_secret.map(str::trim).filter(|s| !s.is_empty()) {
@@ -496,11 +711,13 @@ pub fn upsert_workflow(
         if def.webhook_secret_hint.is_empty() {
             def.webhook_secret_hint = existing.webhook_secret_hint.clone();
         }
+        def.version = existing.version.max(1).saturating_add(1);
         def.run_count = existing.run_count;
         def.last_run_at = existing.last_run_at.clone();
         def.last_status = existing.last_status.clone();
         *existing = def.clone();
     } else {
+        def.version = 1;
         list.push(def.clone());
     }
     save_workflows_unlocked(project, &list)?;

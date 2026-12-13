@@ -224,15 +224,74 @@ pub(super) struct DispatchRunnerJobBody {
     kind: String,
     prompt: String,
     #[serde(default)]
+    permission_mode: Option<String>,
+    #[serde(default)]
     payload: serde_json::Value,
 }
 
+fn permission_rank(mode: tm_harness::PermissionMode) -> u8 {
+    match mode {
+        tm_harness::PermissionMode::Supervised => 0,
+        tm_harness::PermissionMode::AutoEdits => 1,
+        tm_harness::PermissionMode::Auto => 2,
+        tm_harness::PermissionMode::FullAccess => 3,
+    }
+}
+
+fn parse_perm_str(raw: &str) -> Option<tm_harness::PermissionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "supervised" | "ask" => Some(tm_harness::PermissionMode::Supervised),
+        "auto_edits" | "auto-edits" => Some(tm_harness::PermissionMode::AutoEdits),
+        "auto" => Some(tm_harness::PermissionMode::Auto),
+        "full_access" | "full-access" => Some(tm_harness::PermissionMode::FullAccess),
+        _ => None,
+    }
+}
+
 /// `POST /api/runners/{id}/dispatch` — queue work for an enrolled remote runner.
+/// A delegated worker MUST NOT gain permissions beyond its parent run.
 pub(super) async fn dispatch_runner_job(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
-    Json(body): Json<DispatchRunnerJobBody>,
+    Json(mut body): Json<DispatchRunnerJobBody>,
 ) -> Reply {
+    if let Some(parent_run_id) = body.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parent_mode = app
+            .request_for(parent_run_id)
+            .ok()
+            .and_then(|r| r.permission_mode)
+            .unwrap_or(tm_harness::PermissionMode::Supervised);
+        if let Some(req_raw) = body.permission_mode.as_deref().filter(|s| !s.trim().is_empty()) {
+            let Some(req_mode) = parse_perm_str(req_raw) else {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown permission_mode `{req_raw}`"),
+                ));
+            };
+            if permission_rank(req_mode) > permission_rank(parent_mode) {
+                return Ok((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "code": "permission_escalation",
+                        "error": format!(
+                            "delegated worker permission `{req_raw}` exceeds parent run `{parent_run_id}` permission `{parent_mode:?}`"
+                        ),
+                        "parent_permission_mode": format!("{parent_mode:?}").to_ascii_lowercase(),
+                    })),
+                )
+                    .into_response());
+            }
+        }
+        if !body.payload.is_object() {
+            body.payload = json!({});
+        }
+        if let Some(obj) = body.payload.as_object_mut() {
+            obj.insert(
+                "effective_permission_mode".into(),
+                json!(format!("{parent_mode:?}").to_ascii_lowercase()),
+            );
+        }
+    }
     let job = crate::mesh::enqueue_job(
         &app.project(),
         &id,
@@ -4082,7 +4141,10 @@ pub(crate) async fn advance_workflow_execution(
     let Some(mut exec) = crate::workflows::get_execution(&project, exec_id) else {
         return Err(fail(StatusCode::NOT_FOUND, format!("unknown workflow execution `{exec_id}`")));
     };
-    if exec.is_terminal() || exec.status == "needs_recovery" {
+    if exec.is_terminal()
+        || exec.status == "needs_recovery"
+        || exec.status == "waiting_human_approval"
+    {
         return Ok(exec);
     }
     let wf = crate::workflows::list_workflows(&project)
@@ -4091,7 +4153,12 @@ pub(crate) async fn advance_workflow_execution(
 
     while exec.current_step < exec.steps.len() {
         let idx = exec.current_step;
-        let step_def = wf.as_ref().and_then(|w| w.steps.get(idx)).cloned();
+        // Pin in-flight executions to the definition snapshot captured when they started.
+        let step_def = exec
+            .steps_snapshot
+            .get(idx)
+            .cloned()
+            .or_else(|| wf.as_ref().and_then(|w| w.steps.get(idx)).cloned());
         let prev_ok = preceding_steps_ok(&exec.steps, idx);
         let cond = exec.steps[idx].condition.clone();
 
@@ -4101,6 +4168,7 @@ pub(crate) async fn advance_workflow_execution(
         {
             exec.steps[idx].status = "skipped".into();
             exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+            exec.checkpoint_step(idx);
             exec.current_step = idx + 1;
             let _ = crate::workflows::save_execution(&project, exec.clone());
             continue;
@@ -4174,6 +4242,7 @@ pub(crate) async fn advance_workflow_execution(
                         exec.steps[idx].error = None;
                         exec.steps[idx].output = Some(json!({ "ok": true, "run_id": child_id, "outcome": "done" }));
                         exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.checkpoint_step(idx);
                         exec.status = "running".into();
                         exec.current_step = idx + 1;
                         exec.sync_legacy_step_outputs();
@@ -4185,6 +4254,7 @@ pub(crate) async fn advance_workflow_execution(
                         exec.steps[idx].error = Some(format!("child run `{child_id}` was cancelled"));
                         exec.steps[idx].output = Some(json!({ "ok": false, "run_id": child_id, "outcome": "cancelled" }));
                         exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.checkpoint_step(idx);
                         exec.status = "running".into();
                         exec.current_step = idx + 1;
                         exec.sync_legacy_step_outputs();
@@ -4196,6 +4266,7 @@ pub(crate) async fn advance_workflow_execution(
                         exec.steps[idx].error = Some(err.clone());
                         exec.steps[idx].output = Some(json!({ "ok": false, "run_id": child_id, "outcome": "failed", "error": err }));
                         exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                        exec.checkpoint_step(idx);
                         exec.status = "running".into();
                         exec.current_step = idx + 1;
                         exec.sync_legacy_step_outputs();
@@ -4249,6 +4320,7 @@ pub(crate) async fn advance_workflow_execution(
                 };
                 exec.steps[idx].output = Some(res);
                 exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                exec.checkpoint_step(idx);
                 exec.current_step = idx + 1;
                 let _ = crate::workflows::save_execution(&project, exec.clone());
             }
@@ -4262,13 +4334,36 @@ pub(crate) async fn advance_workflow_execution(
                 exec.steps[idx].status = "ok".into();
                 exec.steps[idx].output = Some(json!({ "ok": true, "notified": true }));
                 exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                exec.checkpoint_step(idx);
                 exec.current_step = idx + 1;
                 let _ = crate::workflows::save_execution(&project, exec.clone());
+            }
+            "approval" => {
+                let prompt = step_def
+                    .as_ref()
+                    .map(|d| d.command_or_prompt.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Human approval required to continue workflow");
+                if exec.steps[idx].started_at.is_none() {
+                    exec.steps[idx].started_at = Some(crate::time::rfc3339_now());
+                    crate::notify::push_inbox("workflow", &exec.workflow_name, prompt, None);
+                }
+                exec.steps[idx].status = "waiting_approval".into();
+                exec.steps[idx].output = Some(json!({
+                    "ok": false,
+                    "status": "waiting_approval",
+                    "prompt": prompt,
+                }));
+                exec.status = "waiting_human_approval".into();
+                exec.sync_legacy_step_outputs();
+                let _ = crate::workflows::save_execution(&project, exec.clone());
+                return Ok(exec);
             }
             other => {
                 exec.steps[idx].status = "failed".into();
                 exec.steps[idx].error = Some(format!("unsupported step kind `{other}`"));
                 exec.steps[idx].finished_at = Some(crate::time::rfc3339_now());
+                exec.checkpoint_step(idx);
                 exec.current_step = idx + 1;
                 let _ = crate::workflows::save_execution(&project, exec.clone());
             }
@@ -4287,6 +4382,40 @@ pub(crate) async fn advance_workflow_execution(
     Ok(exec)
 }
 
+enum StartWorkflowOutcome {
+    Started(crate::workflows::WorkflowExecutionLog),
+    Deduplicated(crate::workflows::WorkflowExecutionLog),
+    ConcurrencyLimit { active: usize, max_concurrency: usize },
+}
+
+async fn start_and_advance_workflow_checked(
+    app: &Arc<App>,
+    wf: crate::workflows::WorkflowDef,
+    trigger: &str,
+    payload: Value,
+    dedupe_key: Option<String>,
+) -> Result<StartWorkflowOutcome, super::ApiError> {
+    let project = app.project();
+    match crate::workflows::begin_execution_checked(&project, &wf, trigger, payload, dedupe_key)
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
+    {
+        crate::workflows::BeginExecutionOutcome::Started(exec) => {
+            let updated = advance_workflow_execution(app, &exec.id).await?;
+            Ok(StartWorkflowOutcome::Started(updated))
+        }
+        crate::workflows::BeginExecutionOutcome::Deduplicated(exec) => {
+            Ok(StartWorkflowOutcome::Deduplicated(exec))
+        }
+        crate::workflows::BeginExecutionOutcome::ConcurrencyLimit {
+            active,
+            max_concurrency,
+        } => Ok(StartWorkflowOutcome::ConcurrencyLimit {
+            active,
+            max_concurrency,
+        }),
+    }
+}
+
 async fn start_and_advance_workflow(
     app: &Arc<App>,
     wf: crate::workflows::WorkflowDef,
@@ -4294,15 +4423,17 @@ async fn start_and_advance_workflow(
     payload: Value,
     dedupe_key: Option<String>,
 ) -> Result<(crate::workflows::WorkflowExecutionLog, bool), super::ApiError> {
-    let project = app.project();
-    let (exec, created) =
-        crate::workflows::begin_execution(&project, &wf, trigger, payload, dedupe_key)
-            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    if !created {
-        return Ok((exec, false));
+    match start_and_advance_workflow_checked(app, wf, trigger, payload, dedupe_key).await? {
+        StartWorkflowOutcome::Started(exec) => Ok((exec, true)),
+        StartWorkflowOutcome::Deduplicated(exec) => Ok((exec, false)),
+        StartWorkflowOutcome::ConcurrencyLimit {
+            active,
+            max_concurrency,
+        } => Err(fail(
+            StatusCode::CONFLICT,
+            format!("workflow reached concurrency limit ({active}/{max_concurrency})"),
+        )),
     }
-    let updated = advance_workflow_execution(app, &exec.id).await?;
-    Ok((updated, true))
 }
 
 /// Called whenever a run settles (done, failed, cancelled, or awaiting_approval) so any waiting
@@ -4383,7 +4514,26 @@ pub(crate) fn spawn_workflow_supervisor(weak: std::sync::Weak<App>) {
             let Some(app) = weak.upgrade() else {
                 break;
             };
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             for ctx in app.all_ctxs() {
+                let due = crate::workflows::claim_due_scheduled_workflows(&ctx.path, now_secs);
+                for (wf, dedupe_key) in due {
+                    let app_c = app.clone();
+                    let ctx_c = ctx.clone();
+                    tokio::spawn(super::SCOPED_PROJECT.scope(ctx_c, async move {
+                        let _ = start_and_advance_workflow_checked(
+                            &app_c,
+                            wf,
+                            "schedule",
+                            json!({ "scheduled_at": crate::time::rfc3339(now_secs) }),
+                            Some(dedupe_key),
+                        )
+                        .await;
+                    }));
+                }
                 let waiting: Vec<String> = crate::workflows::list_workflow_logs(&ctx.path)
                     .into_iter()
                     .filter(|e| matches!(e.status.as_str(), "waiting_child" | "waiting_approval" | "running"))
@@ -4415,8 +4565,52 @@ pub(super) async fn trigger_workflow(
         .get("dedupe_key")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let (log, created) = start_and_advance_workflow(&app, wf, "manual", payload, dedupe_key).await?;
-    ok(json!({ "execution": log, "deduplicated": !created }))
+    match start_and_advance_workflow_checked(&app, wf, "manual", payload, dedupe_key).await? {
+        StartWorkflowOutcome::Started(log) => ok(json!({ "execution": log, "deduplicated": false })),
+        StartWorkflowOutcome::Deduplicated(log) => {
+            ok(json!({ "execution": log, "deduplicated": true }))
+        }
+        StartWorkflowOutcome::ConcurrencyLimit {
+            active,
+            max_concurrency,
+        } => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "concurrency_limit",
+                "error": format!("workflow reached concurrency limit ({active}/{max_concurrency})"),
+                "active": active,
+                "max_concurrency": max_concurrency,
+            })),
+        )
+            .into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ApproveWorkflowBody {
+    decision: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// `POST /api/workflows/executions/{id}/approve` — persist an explicit human approval or rejection
+/// decision for a workflow execution paused at an `approval` step, then resume execution.
+pub(super) async fn approve_workflow_execution(
+    State(app): State<Arc<App>>,
+    UrlPath(exec_id): UrlPath<String>,
+    Json(body): Json<ApproveWorkflowBody>,
+) -> Reply {
+    let project = app.project();
+    let updated = crate::workflows::resolve_approval(
+        &project,
+        &exec_id,
+        body.decision.trim(),
+        body.note.as_deref(),
+    )
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?
+    .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("unknown workflow execution `{exec_id}`")))?;
+    let advanced = advance_workflow_execution(&app, &updated.id).await?;
+    ok(json!({ "execution": advanced }))
 }
 
 #[derive(Deserialize)]
@@ -4479,8 +4673,25 @@ pub(super) async fn webhook_workflow(
         .and_then(|v| v.to_str().ok())
         .map(|s| format!("webhook:{s}"));
     let payload: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
-    let (log, created) = start_and_advance_workflow(&app, wf, "webhook", payload, delivery_key).await?;
-    ok(json!({ "execution": log, "deduplicated": !created }))
+    match start_and_advance_workflow_checked(&app, wf, "webhook", payload, delivery_key).await? {
+        StartWorkflowOutcome::Started(log) => ok(json!({ "execution": log, "deduplicated": false })),
+        StartWorkflowOutcome::Deduplicated(log) => {
+            ok(json!({ "execution": log, "deduplicated": true }))
+        }
+        StartWorkflowOutcome::ConcurrencyLimit {
+            active,
+            max_concurrency,
+        } => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "concurrency_limit",
+                "error": format!("workflow reached concurrency limit ({active}/{max_concurrency})"),
+                "active": active,
+                "max_concurrency": max_concurrency,
+            })),
+        )
+            .into_response()),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1495,6 +1495,8 @@ mod tests {
         let ctx = vec![
             tm_core::FeedbackContext::Diff {
                 path: "app/page.tsx".into(),
+                repo_id: None,
+                repo_name: None,
                 revision: Some("abc123".into()),
                 side: Some("new".into()),
                 start_line: Some(12),
@@ -1507,6 +1509,8 @@ mod tests {
                 terminal_id: Some("term-1".into()),
                 run_id: Some("r1".into()),
                 worker_id: None,
+                repo_id: None,
+                repo_name: None,
                 cwd: Some("/tmp/wt".into()),
                 excerpt: "Authorization: Bearer super_secret_token_9999\nError: boom".into(),
                 note: None,

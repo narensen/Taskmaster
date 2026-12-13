@@ -82,6 +82,7 @@ pub fn compile_packet(
         pending_feedback: facts.pending_feedback.clone(),
         original_prompt: facts.original_prompt.map(|s| s.chars().take(2000).collect()),
         worktree: facts.worktree.map(str::to_string),
+        multi_repo_context: facts.multi_repo_context.clone(),
         handoff_mode: facts.handoff_mode.to_string(),
         token_estimate: tm_core::estimate_tokens(&text),
         created_at: crate::time::rfc3339_now(),
@@ -104,6 +105,8 @@ pub struct Facts<'a> {
     pub original_prompt: Option<&'a str>,
     /// Active run worktree (or project root) preserved in the handoff packet.
     pub worktree: Option<&'a str>,
+    /// Per-repo worktrees, pinned bases, branches, and publish targets when running a multi-repo task.
+    pub multi_repo_context: Vec<String>,
     /// `"context_handoff"` vs `"session_resume"`.
     pub handoff_mode: &'a str,
 }
@@ -128,6 +131,12 @@ pub fn compile(facts: &Facts, from: &BTreeMap<String, String>, to: &BTreeMap<Str
     }
     if let Some(wt) = facts.worktree.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("\nActive worktree: {wt}\n"));
+    }
+    if !facts.multi_repo_context.is_empty() {
+        out.push_str("\nMulti-repo task scope (keep edits and commands strictly inside each repo's worktree):\n");
+        for line in &facts.multi_repo_context {
+            out.push_str(&format!("- {line}\n"));
+        }
     }
 
     if let Some(plan) = facts.plan {
@@ -280,6 +289,7 @@ mod tests {
             said: vec!["I could not find the theme file.".into()],
             original_prompt: Some("Build landing page strictly in monochrome dark mode."),
             worktree: Some("/tmp/wt"),
+            multi_repo_context: Vec::new(),
             handoff_mode: "context_handoff",
             pending_feedback: vec![tm_core::PendingFeedback {
                 id: "n1".into(),
@@ -289,6 +299,8 @@ mod tests {
                 context: vec![
                     tm_core::FeedbackContext::Diff {
                         path: "app/a/page.tsx".into(),
+                        repo_id: None,
+                        repo_name: None,
                         revision: Some("abc12345".into()),
                         side: Some("new".into()),
                         start_line: Some(10),
@@ -301,6 +313,8 @@ mod tests {
                         terminal_id: Some("term-1".into()),
                         run_id: Some("r1".into()),
                         worker_id: None,
+                        repo_id: None,
+                        repo_name: None,
                         cwd: Some("/tmp/wt".into()),
                         excerpt: "Error: assertion failed".into(),
                         note: None,

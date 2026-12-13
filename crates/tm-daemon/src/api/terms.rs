@@ -60,6 +60,7 @@ pub struct Term {
     started: String,
     run_id: Option<String>,
     worker_id: Option<String>,
+    repo_id: Option<String>,
     source: &'static str,
     fallback_used: bool,
     /// `"shell"` | `"finite"` (test/action) | `"long_lived"` (preview/async service)
@@ -70,6 +71,7 @@ pub struct Term {
     stop_on_settle: bool,
     configured_preview_url: Option<String>,
     detected_url: Mutex<Option<String>>,
+    verified_ready_url: Mutex<Option<String>>,
     auto_open_preview: bool,
     writer: PtyWriter,
     output: Mutex<Output>,
@@ -93,20 +95,94 @@ fn detect_local_url(text: &str) -> Option<String> {
     None
 }
 
+fn parse_probe_target(url: &str) -> Option<(String, u16, String, bool)> {
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let (h, tail) = stripped.split_once(']')?;
+        let p = tail
+            .strip_prefix(':')
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(if is_https { 443 } else { 80 });
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        (h.to_string(), p_str.parse::<u16>().ok()?)
+    } else {
+        (authority.to_string(), if is_https { 443 } else { 80 })
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let connect_host = if host == "0.0.0.0" { "127.0.0.1".to_string() } else { host };
+    Some((connect_host, port, path.to_string(), is_https))
+}
+
+async fn probe_url_reachable(url: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some((host, port, path, is_https)) = parse_probe_target(url) else {
+        return false;
+    };
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    if is_https {
+        return true;
+    }
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        stream.write_all(req.as_bytes()),
+    )
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_millis(350), stream.read(&mut buf)).await,
+        Ok(Ok(n)) if n >= 5 && buf[..n].starts_with(b"HTTP/")
+    )
+}
+
 impl Term {
     pub(crate) fn view(&self) -> Value {
         let out = self.output.lock().unwrap();
+        let alive = out.exit.is_none();
         let detected = self.detected_url.lock().unwrap().clone();
-        let ready_url = detected.or_else(|| self.configured_preview_url.clone());
+        let target_url = detected.or_else(|| self.configured_preview_url.clone());
+        let verified_ready = if alive {
+            self.verified_ready_url.lock().unwrap().clone()
+        } else {
+            None
+        };
+        let url_ready = verified_ready.is_some();
         json!({
             "id": self.id,
             "cwd": self.cwd.display().to_string(),
             "shell": self.shell,
             "started": self.started,
-            "alive": out.exit.is_none(),
+            "alive": alive,
             "code": out.exit.flatten(),
             "run_id": self.run_id,
             "worker_id": self.worker_id,
+            "repo_id": self.repo_id,
             "source": self.source,
             "fallback_used": self.fallback_used,
             "kind": self.kind,
@@ -114,7 +190,9 @@ impl Term {
             "action_name": self.action_name,
             "command": self.command,
             "stop_on_settle": self.stop_on_settle,
-            "ready_url": ready_url,
+            "target_url": target_url,
+            "ready_url": verified_ready,
+            "url_ready": url_ready,
             "auto_open_preview": self.auto_open_preview,
         })
     }
@@ -242,6 +320,7 @@ pub struct OpenBody {
     rows: Option<u16>,
     run_id: Option<String>,
     worker_id: Option<String>,
+    repo_id: Option<String>,
     fallback_project_root: bool,
 }
 
@@ -250,6 +329,7 @@ pub(crate) struct ResolvedCwd {
     pub cwd: PathBuf,
     pub run_id: Option<String>,
     pub worker_id: Option<String>,
+    pub repo_id: Option<String>,
     pub source: &'static str,
     pub fallback_used: bool,
 }
@@ -332,6 +412,7 @@ fn resolve_cwd_for_run(
             cwd: expected,
             run_id: Some(run_id.to_string()),
             worker_id: worker_id.map(str::to_string),
+            repo_id: None,
             source,
             fallback_used: false,
         }));
@@ -342,6 +423,7 @@ fn resolve_cwd_for_run(
             cwd: project.to_path_buf(),
             run_id: Some(run_id.to_string()),
             worker_id: worker_id.map(str::to_string),
+            repo_id: None,
             source: "project_fallback",
             fallback_used: true,
         }));
@@ -364,22 +446,88 @@ pub(crate) fn resolve_terminal_cwd(
     worker_id: Option<&str>,
     fallback_project_root: bool,
 ) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
+    resolve_terminal_cwd_for_repo(app, run_id, worker_id, None, fallback_project_root)
+}
+
+pub(crate) fn resolve_terminal_cwd_for_repo(
+    app: &App,
+    run_id: Option<&str>,
+    worker_id: Option<&str>,
+    repo_id: Option<&str>,
+    fallback_project_root: bool,
+) -> Result<Result<ResolvedCwd, WorktreeMissing>, ApiError> {
     let project = app.project();
     let run_id = run_id.map(str::trim).filter(|s| !s.is_empty());
     let worker_id = worker_id.map(str::trim).filter(|s| !s.is_empty());
+    let repo_id = repo_id.map(str::trim).filter(|s| !s.is_empty());
     let Some(rid) = run_id else {
-        if worker_id.is_some() {
-            return Err(fail(StatusCode::BAD_REQUEST, "worker_id requires run_id"));
+        if worker_id.is_some() || repo_id.is_some() {
+            return Err(fail(StatusCode::BAD_REQUEST, "worker_id and repo_id require run_id"));
         }
         return Ok(Ok(ResolvedCwd {
             cwd: project,
             run_id: None,
             worker_id: None,
+            repo_id: None,
             source: "project",
             fallback_used: false,
         }));
     };
     let _run = app.known(rid)?;
+    if let Some(target_repo) = repo_id {
+        let task_id = app
+            .request_for(rid)
+            .ok()
+            .and_then(|r| r.multi_repo_task_id);
+        let Some(tid) = task_id else {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("run `{rid}` is not linked to a multi-repo task"),
+            ));
+        };
+        let Some(task) = crate::multi_repo::get_task(&project, &tid) else {
+            return Err(fail(
+                StatusCode::NOT_FOUND,
+                format!("multi-repo task `{tid}` not found"),
+            ));
+        };
+        let Some(entry) = task
+            .repos
+            .iter()
+            .find(|r| r.id == target_repo || r.name == target_repo)
+        else {
+            return Err(fail(
+                StatusCode::NOT_FOUND,
+                format!("repo `{target_repo}` not found in multi-repo task `{tid}`"),
+            ));
+        };
+        let expected = if !entry.worktree_path.is_empty() {
+            PathBuf::from(&entry.worktree_path)
+        } else {
+            PathBuf::from(&entry.repo_path)
+        };
+        if !entry.worktree_path.is_empty() && expected.is_dir() {
+            return Ok(Ok(ResolvedCwd {
+                cwd: expected,
+                run_id: Some(rid.to_string()),
+                worker_id: worker_id.map(str::to_string),
+                repo_id: Some(entry.id.clone()),
+                source: "multi_repo_worktree",
+                fallback_used: false,
+            }));
+        }
+        // Never silently fall back to the main project for a missing multi-repo worktree!
+        return Ok(Err(WorktreeMissing {
+            run_id: rid.to_string(),
+            worker_id: worker_id.map(str::to_string),
+            expected_cwd: expected,
+            project_root: PathBuf::from(&entry.repo_path),
+            reason: format!(
+                "The worktree for repo `{}` ({}) in multi-repo task `{tid}` is not on disk. Retry repo setup before running commands in it.",
+                entry.name, entry.id
+            ),
+        }));
+    }
     let has_branch = app
         .records()
         .meta(rid)
@@ -416,10 +564,11 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
     if app.terms.open.lock().unwrap().len() >= MAX_OPEN {
         return Err(fail(StatusCode::CONFLICT, format!("{MAX_OPEN} terminals are open; close one first")));
     }
-    let resolved = match resolve_terminal_cwd(
+    let resolved = match resolve_terminal_cwd_for_repo(
         &app,
         body.run_id.as_deref(),
         body.worker_id.as_deref(),
+        body.repo_id.as_deref(),
         body.fallback_project_root,
     )? {
         Ok(resolved) => resolved,
@@ -460,6 +609,7 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
         started: crate::time::rfc3339_now(),
         run_id: resolved.run_id,
         worker_id: resolved.worker_id,
+        repo_id: resolved.repo_id,
         source: resolved.source,
         fallback_used: resolved.fallback_used,
         kind: "shell",
@@ -469,6 +619,7 @@ pub async fn open(State(app): State<Arc<App>>, body: Option<Json<OpenBody>>) -> 
         stop_on_settle: false,
         configured_preview_url: None,
         detected_url: Mutex::new(None),
+        verified_ready_url: Mutex::new(None),
         auto_open_preview: false,
         writer,
         output: Mutex::new(Output { bytes: VecDeque::new(), end: 0, exit: None }),
@@ -560,6 +711,7 @@ impl Terminals {
             started: crate::time::rfc3339_now(),
             run_id: spec.resolved.run_id,
             worker_id: spec.resolved.worker_id,
+            repo_id: spec.resolved.repo_id,
             source: spec.resolved.source,
             fallback_used: spec.resolved.fallback_used,
             kind: spec.kind,
@@ -569,6 +721,7 @@ impl Terminals {
             stop_on_settle: spec.stop_on_settle,
             configured_preview_url: spec.preview_url,
             detected_url: Mutex::new(None),
+            verified_ready_url: Mutex::new(None),
             auto_open_preview: spec.auto_open_preview,
             writer,
             output: Mutex::new(Output { bytes: VecDeque::new(), end: 0, exit: None }),
@@ -588,10 +741,46 @@ impl Terminals {
                     out.exit = Some(code);
                 }
             }
+            *reading.verified_ready_url.lock().unwrap() = None;
             reading.guard.lock().unwrap().take();
             let end = reading.output.lock().unwrap().end;
             reading.changed.send_replace(end + 1);
         });
+        if spec.kind == "long_lived" {
+            let probing = term.clone();
+            tokio::spawn(async move {
+                loop {
+                    let alive = probing.output.lock().unwrap().exit.is_none();
+                    if !alive {
+                        *probing.verified_ready_url.lock().unwrap() = None;
+                        break;
+                    }
+                    let candidate = probing
+                        .detected_url
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .or_else(|| probing.configured_preview_url.clone());
+                    if let Some(url) = candidate {
+                        let reachable = probe_url_reachable(&url).await;
+                        let still_alive = probing.output.lock().unwrap().exit.is_none();
+                        if reachable && still_alive {
+                            let prev = probing.verified_ready_url.lock().unwrap().clone();
+                            if prev.as_deref() != Some(url.as_str()) {
+                                *probing.verified_ready_url.lock().unwrap() = Some(url);
+                                let end = probing.output.lock().unwrap().end;
+                                probing.changed.send_replace(end + 1);
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            continue;
+                        } else if !reachable {
+                            *probing.verified_ready_url.lock().unwrap() = None;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+            });
+        }
         Ok(term.view())
     }
 }

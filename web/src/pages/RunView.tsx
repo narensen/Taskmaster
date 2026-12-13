@@ -5,7 +5,7 @@ import { useNarrow } from "../shell/useNarrow";
 // and accessed files. A toggleable side panel holds files, attempts, preview, and terminal.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowUp, Bookmark, Check, ChevronDown, Code2, FolderGit2, GitBranch, GitMerge, Link2, Loader2, Monitor, MonitorPlay, PanelRight, Paperclip, ShieldCheck, SquareTerminal, X } from "lucide-react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef } from "react-resizable-panels";
 import {
   api,
@@ -491,9 +491,22 @@ export function RunView({ id }: { id: string }) {
   const [feedbackChecks, setFeedbackChecks] = useState<FeedbackCheckItem[]>([]);
   const [availableFeedbackWorkers, setAvailableFeedbackWorkers] = useState<string[]>([]);
   const [draftText, setDraftText] = useState<string>(() => readRunDraft(id).text);
+  const draftTextRef = useRef<string>(draftText);
+  draftTextRef.current = draftText;
+  const composerChipsRef = useRef<Chip[]>([]);
+  const composerAttachmentsRef = useRef<Chip[]>([]);
   const [draftClientId, setDraftClientId] = useState<string>(() => readRunDraft(id).clientId);
   const [sendingNote, setSendingNote] = useState(false);
   const [terminalWorker, setTerminalWorker] = useState<string | null>(null);
+  const [selectedRepoId, setSelectedRepoId] = useState<string | null>(null);
+  const [externalPreviewUrl, setExternalPreviewUrl] = useState<string | null>(null);
+  const [bottomTerminalOpen, setBottomTerminalOpen] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem(`taskmaster.run.${id}.bottomTerm`) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [reviewDiffMode, setReviewDiffMode] = useState<ReviewDiffMode>("run");
   const [reviewTurn, setReviewTurn] = useState<number | null>(null);
   const [inspectedSubagentId, setInspectedSubagentId] = useState<string | null>(() => {
@@ -533,11 +546,21 @@ export function RunView({ id }: { id: string }) {
     const saved = readRunDraft(id);
     setFeedbackItems(saved.feedback);
     setDraftText(saved.text);
+    draftTextRef.current = saved.text;
+    composerChipsRef.current = [];
+    composerAttachmentsRef.current = [];
     setDraftClientId(saved.clientId);
     setFeedbackChecks([]);
     setStagedFiles([]);
     setEditingNote(null);
     setTerminalWorker(null);
+    setSelectedRepoId(null);
+    setExternalPreviewUrl(null);
+    try {
+      setBottomTerminalOpen(sessionStorage.getItem(`taskmaster.run.${id}.bottomTerm`) === "1");
+    } catch {
+      setBottomTerminalOpen(false);
+    }
     dismissedSubagentsRef.current.clear();
     seenSubagentsRef.current.clear();
     setNewAgentCount(0);
@@ -553,17 +576,44 @@ export function RunView({ id }: { id: string }) {
   }, [id]);
 
   useEffect(() => {
-    if (!detail || restoredDraftRunRef.current === id) return;
-    restoredDraftRunRef.current = id;
-    const saved = readRunDraft(id);
-    if (saved.text) {
-      window.setTimeout(() => {
-        if (composer.current && composer.current.isEmpty()) {
-          composer.current.setText(saved.text);
-        }
-      }, 0);
+    try {
+      sessionStorage.setItem(`taskmaster.run.${id}.bottomTerm`, bottomTerminalOpen ? "1" : "0");
+    } catch {
+      /* ignore */
     }
-  }, [id, detail]);
+  }, [id, bottomTerminalOpen]);
+
+  useEffect(() => {
+    const repos = detail?.multi_repo_task?.repos;
+    if (!repos || repos.length === 0) {
+      setSelectedRepoId(null);
+      return;
+    }
+    setSelectedRepoId((cur) => (cur && repos.some((r) => r.id === cur) ? cur : repos[0]!.id));
+  }, [detail?.multi_repo_task]);
+
+  // Restore composer draft text, inline chips, and attachments on initial load AND across
+  // desktop <-> narrow (320 px) viewport switches where the layout tree changes.
+  useEffect(() => {
+    if (!detail) return;
+    const isInitial = restoredDraftRunRef.current !== id;
+    restoredDraftRunRef.current = id;
+    const savedText = isInitial ? readRunDraft(id).text || draftTextRef.current : draftTextRef.current;
+    const savedChips = composerChipsRef.current;
+    const savedAtts = composerAttachmentsRef.current;
+    if (!savedText && savedChips.length === 0 && savedAtts.length === 0) return;
+    const timer = window.setTimeout(() => {
+      if (!composer.current) return;
+      if (composer.current.isEmpty()) {
+        if (savedText) composer.current.setText(savedText);
+        if (savedAtts.length > 0) composer.current.attach(savedAtts);
+        for (const c of savedChips) {
+          composer.current.insert(c);
+        }
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [id, detail, narrow]);
 
   useEffect(() => {
     writeRunDraft(id, { text: draftText, feedback: feedbackItems, clientId: draftClientId });
@@ -1337,6 +1387,9 @@ export function RunView({ id }: { id: string }) {
         await api.reviewRun(id, text);
         composer.current?.clear();
         setDraftText("");
+        draftTextRef.current = "";
+        composerChipsRef.current = [];
+        composerAttachmentsRef.current = [];
         setReviewStarted((n) => n + 1);
       } catch (err) {
         toast("The review did not start", err instanceof Error ? err.message : String(err));
@@ -1402,6 +1455,9 @@ export function RunView({ id }: { id: string }) {
       setFeedbackChecks([]);
       setStagedFiles([]);
       setDraftText("");
+      draftTextRef.current = "";
+      composerChipsRef.current = [];
+      composerAttachmentsRef.current = [];
       setDraftClientId(newFeedbackClientId());
       clearRunDraft(id);
       composer.current?.clear();
@@ -1490,6 +1546,58 @@ export function RunView({ id }: { id: string }) {
       onOpenTurnDiff={(n) => openTurnDiff(n)} />;
   };
 
+  const selectedRepo = useMemo(
+    () => detail.multi_repo_task?.repos.find((r) => r.id === selectedRepoId) ?? null,
+    [detail.multi_repo_task, selectedRepoId],
+  );
+
+  const openActionPreviewUrl = useCallback(
+    (url: string) => {
+      if (url.startsWith("http://") || url.startsWith("https://")) {
+        // Open the exact verified ready URL (including port and path) without starting an unrelated daemon preview server.
+        setExternalPreviewUrl(url);
+        setTab("preview");
+        if (narrow) {
+          sheetReturnToComposerRef.current = isDirectAgent;
+          setSheet(true);
+        } else {
+          setPanelOpen(true);
+        }
+        return;
+      }
+      setExternalPreviewUrl(null);
+      if (url.startsWith("/")) openLivePreview(url);
+      else openLivePreview();
+    },
+    [narrow, isDirectAgent, setTab, setPanelOpen, openLivePreview],
+  );
+
+  const terminalStack = (
+    <div className="run-term-stack">
+      <RunActionsPanel
+        runId={id}
+        workerId={terminalWorker}
+        repoId={selectedRepoId}
+        repoName={selectedRepo?.name ?? null}
+        onOpenPreviewUrl={openActionPreviewUrl}
+        onAttachFeedback={(item) => attachFeedback(item, false)}
+      />
+      <RunTerminalPane
+        runId={id}
+        workerId={terminalWorker}
+        repoId={selectedRepoId}
+        repoName={selectedRepo?.name ?? null}
+        availableWorkers={terminalWorkers}
+        onSelectWorker={setTerminalWorker}
+        onAttachFeedback={(item) => attachFeedback(item, false)}
+      />
+      <details className="run-term-log-fold">
+        <summary className="small muted">Agent command log</summary>
+        <TerminalTab run={id} entries={entries} project={settings.data?.project ?? ""} onRan={() => void data.catchUp()} />
+      </details>
+    </div>
+  );
+
   const panel = (
     <div className="panel" data-testid="right-panel">
       <div className="panel-tabs" role="tablist" aria-label="Run tools">
@@ -1538,6 +1646,8 @@ export function RunView({ id }: { id: string }) {
               onCapture={handleDesignCapture}
               autoStartNonce={previewLaunch}
               route={previewRoute}
+              externalUrl={externalPreviewUrl}
+              onClearExternalUrl={() => setExternalPreviewUrl(null)}
               onRouteChange={setPreviewRoute}
               onStatusChange={setPreviewView}
             />
@@ -1547,35 +1657,30 @@ export function RunView({ id }: { id: string }) {
               entries={entries}
               liveRunning={previewView?.state === "running"}
               activeRoute={previewRoute}
-              onSelectRoute={(route) => openLivePreview(route)}
+              onSelectRoute={(route) => {
+                setExternalPreviewUrl(null);
+                openLivePreview(route);
+              }}
             />
           </div>
         )}
         {panelReady && tab === "computer" && <RunComputerPanel active={detail.active} surfaces={list} />}
         {panelReady && tab === "terminal" && (
-          <div className="run-term-stack">
-            <RunActionsPanel
-              runId={id}
-              workerId={terminalWorker}
-              onOpenPreviewUrl={(url) => {
-                setTab("preview");
-                if (url.startsWith("/")) openLivePreview(url);
-                else openLivePreview();
-              }}
-              onAttachFeedback={(item) => attachFeedback(item, false)}
-            />
-            <RunTerminalPane
-              runId={id}
-              workerId={terminalWorker}
-              availableWorkers={terminalWorkers}
-              onSelectWorker={setTerminalWorker}
-              onAttachFeedback={(item) => attachFeedback(item, false)}
-            />
-            <details className="run-term-log-fold">
-              <summary className="small muted">Agent command log</summary>
-              <TerminalTab run={id} entries={entries} project={settings.data?.project ?? ""} onRan={() => void data.catchUp()} />
-            </details>
-          </div>
+          !narrow && bottomTerminalOpen ? (
+            <div className="pad stack muted small" data-testid="terminal-in-bottom-drawer-notice">
+              <span>Terminal is open in the bottom drawer so you can keep Changes or Files open here.</span>
+              <div className="row gap">
+                <button type="button" className="ghost small" onClick={() => setTab("changes")}>
+                  Open Changes
+                </button>
+                <button type="button" className="ghost small" onClick={() => setTab("files")}>
+                  Open Files
+                </button>
+              </div>
+            </div>
+          ) : (
+            terminalStack
+          )
         )}
         {panelReady && tab === "subagent" && (
           inspectedSurface ? (
@@ -1738,11 +1843,33 @@ export function RunView({ id }: { id: string }) {
             className={`small preview-open-btn ${previewView?.state === "running" ? "is-live" : ""}`}
             data-testid="open-preview"
             title="Start and open live app preview"
-            onClick={() => openLivePreview()}
+            onClick={() => {
+              setExternalPreviewUrl(null);
+              openLivePreview();
+            }}
           >
             {previewView?.state === "running" && <span className="preview-live-dot" aria-hidden />}
             <MonitorPlay size={13} strokeWidth={1.8} aria-hidden />
             <span>Preview</span>
+          </button>
+          <button
+            type="button"
+            className={`small ghost ${narrow ? (sheet && tab === "terminal" ? "on" : "") : bottomTerminalOpen ? "on" : ""}`}
+            data-testid="toggle-bottom-terminal"
+            aria-pressed={narrow ? sheet && tab === "terminal" : bottomTerminalOpen}
+            title={narrow ? "Open terminal drawer" : "Toggle bottom terminal drawer while keeping Changes/Files open on the right"}
+            onClick={() => {
+              if (narrow) {
+                setTab("terminal");
+                sheetReturnToComposerRef.current = true;
+                setSheet((v) => !(v && tab === "terminal"));
+              } else {
+                setBottomTerminalOpen((v) => !v);
+              }
+            }}
+          >
+            <SquareTerminal size={13} strokeWidth={1.8} aria-hidden />
+            <span>Terminal</span>
           </button>
           <button
             type="button"
@@ -1773,6 +1900,25 @@ export function RunView({ id }: { id: string }) {
           </button>
         </div>
       </header>
+
+      {detail.multi_repo_task && detail.multi_repo_task.repos.length > 0 && (
+        <div className="run-multi-repo-bar row gap wrap" data-testid="multi-repo-switcher" role="region" aria-label="Multi-repo task repositories">
+          <span className="small muted">Repos:</span>
+          {detail.multi_repo_task.repos.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              className={`ghost small mono ${selectedRepoId === r.id ? "on" : ""}`}
+              data-testid={`multi-repo-btn-${r.id}`}
+              aria-pressed={selectedRepoId === r.id}
+              onClick={() => setSelectedRepoId(r.id)}
+              title={`${r.repo_path} (base ${r.base_branch}${r.base_sha ? ` @ ${r.base_sha.slice(0, 7)}` : ""})`}
+            >
+              <GitBranch size={12} aria-hidden /> {r.name} · {r.base_branch}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className={`run-navigation ${isDirectAgent ? "is-direct-agent" : ""}`}>
         <nav aria-label="Run views" data-testid="lens-bar">
@@ -2321,7 +2467,12 @@ export function RunView({ id }: { id: string }) {
           pages={pages}
           agents={["master", "workers", "reviewer", "verifier", ...pages.map((p) => `worker:${p}`)]}
           suggestion={settled ? detail.suggestion?.text : undefined}
-          onChange={(m) => setDraftText(m.text)}
+          onChange={(m) => {
+            setDraftText(m.text);
+            draftTextRef.current = m.text;
+            composerChipsRef.current = m.chips;
+            composerAttachmentsRef.current = m.attachments;
+          }}
           placeholder={
             settled
               ? reviewPicked && detail.branch
@@ -2443,17 +2594,46 @@ export function RunView({ id }: { id: string }) {
             </Sheet>
           </>
         ) : (
-          <Group orientation="horizontal" id="taskmaster-run" className="run-split" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
-            <Panel id="run-main" minSize="40%" className="run-split-main">
-              {main}
-            </Panel>
-            <Separator className={`split-handle ${panelOpen ? "" : "gone"}`} disabled={!panelOpen} />
-            <Panel id="run-panel" panelRef={splitPanel} defaultSize={0} minSize="24%" maxSize="60%" collapsible collapsedSize={0} className="run-split-panel">
-              <aside className="run-panel" hidden={!panelOpen}>
-                {panelReady && panel}
-              </aside>
-            </Panel>
-          </Group>
+          <div className="run-desktop-stack">
+            <Group orientation="horizontal" id="taskmaster-run" className="run-split" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
+              <Panel id="run-main" minSize="40%" className="run-split-main">
+                {main}
+              </Panel>
+              <Separator className={`split-handle ${panelOpen ? "" : "gone"}`} disabled={!panelOpen} />
+              <Panel id="run-panel" panelRef={splitPanel} defaultSize={0} minSize="24%" maxSize="60%" collapsible collapsedSize={0} className="run-split-panel">
+                <aside className="run-panel" hidden={!panelOpen}>
+                  {panelReady && panel}
+                </aside>
+              </Panel>
+            </Group>
+            {bottomTerminalOpen && (
+              <section
+                className="run-bottom-terminal"
+                data-testid="bottom-terminal-drawer"
+                aria-label="Bottom terminal drawer"
+              >
+                <div className="run-bottom-terminal-head row between gap">
+                  <div className="row gap small">
+                    <SquareTerminal size={13} aria-hidden />
+                    <strong>Terminal &amp; Actions</strong>
+                    {selectedRepo && <span className="mono muted">repo: {selectedRepo.name}</span>}
+                  </div>
+                  <button
+                    type="button"
+                    className="ghost icon-btn"
+                    data-testid="close-bottom-terminal"
+                    aria-label="Close bottom terminal drawer"
+                    onClick={() => setBottomTerminalOpen(false)}
+                  >
+                    <X size={14} aria-hidden />
+                  </button>
+                </div>
+                <div className="run-bottom-terminal-body">
+                  {terminalStack}
+                </div>
+              </section>
+            )}
+          </div>
         )}
         {cite && (
           <div className="cite-pop" style={{ left: cite.x, top: Math.max(8, cite.y - 76) }} onMouseUp={(e) => e.stopPropagation()} data-testid="cite-pop">

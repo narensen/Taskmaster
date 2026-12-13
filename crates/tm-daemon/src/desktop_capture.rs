@@ -551,12 +551,10 @@ pub fn cleanup_storage(project: &Path, active_runs: &BTreeSet<String>, actions: 
             }
             let p = entry.path();
             let sz = dir_size(&p);
-            let _ = crate::git::remove_worktree(project, &p);
-            if p.exists() {
-                let _ = std::fs::remove_dir_all(&p);
+            if matches!(crate::git::remove_worktree_safe(project, &p, false), Ok(true)) {
+                pruned_worktrees += 1;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
             }
-            pruned_worktrees += 1;
-            reclaimed_bytes = reclaimed_bytes.saturating_add(sz);
         }
     }
 
@@ -641,23 +639,44 @@ mod tests {
     fn audits_and_cleans_orphaned_worktrees_and_sqlite_dbs() {
         let dir = std::env::temp_dir().join(format!("tm-stor-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "t@example.com"]);
+        run_git(&["config", "user.name", "t"]);
+        std::fs::write(dir.join("seed.txt"), vec![b'y'; 1024]).unwrap();
+        run_git(&["add", "seed.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
         let wt_active = dir.join(".taskmaster/worktrees/run-live");
         let wt_orphan = dir.join(".taskmaster/worktrees/run-old");
-        std::fs::create_dir_all(&wt_active).unwrap();
-        std::fs::create_dir_all(&wt_orphan).unwrap();
-        std::fs::write(wt_active.join("a.txt"), vec![b'x'; 128]).unwrap();
-        std::fs::write(wt_orphan.join("b.txt"), vec![b'y'; 1024]).unwrap();
+        let wt_dirty = dir.join(".taskmaster/worktrees/run-dirty");
+        std::fs::create_dir_all(dir.join(".taskmaster/worktrees")).unwrap();
+        run_git(&["worktree", "add", "-b", "tm/live", wt_active.to_str().unwrap(), "HEAD"]);
+        run_git(&["worktree", "add", "-b", "tm/old", wt_orphan.to_str().unwrap(), "HEAD"]);
+        run_git(&["worktree", "add", "-b", "tm/dirty", wt_dirty.to_str().unwrap(), "HEAD"]);
+        std::fs::write(wt_dirty.join("unsaved.txt"), "keep me\n").unwrap();
 
         let active = BTreeSet::from(["run-live".to_string()]);
         let rep = inspect_storage(&dir, &active);
-        assert_eq!(rep.orphaned_worktrees, vec!["run-old"]);
-        assert!(rep.worktrees_bytes >= 1152);
+        assert!(rep.orphaned_worktrees.contains(&"run-old".to_string()));
+        assert!(rep.orphaned_worktrees.contains(&"run-dirty".to_string()));
+        assert!(rep.worktrees_bytes >= 1024);
 
         let clean = cleanup_storage(&dir, &active, &["prune_worktrees".into()]);
-        assert_eq!(clean.pruned_worktrees, 1);
+        assert_eq!(clean.pruned_worktrees, 1, "only clean orphan worktree should be pruned");
         assert!(clean.reclaimed_bytes >= 1024);
-        assert!(wt_active.exists());
-        assert!(!wt_orphan.exists());
+        assert!(wt_active.exists(), "active worktree must stay");
+        assert!(!wt_orphan.exists(), "clean orphan worktree should be removed");
+        assert!(wt_dirty.exists(), "dirty orphan worktree must be preserved");
+        assert_eq!(std::fs::read_to_string(wt_dirty.join("unsaved.txt")).unwrap(), "keep me\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1832,6 +1832,7 @@ async fn run_task(args: RunArgs) -> anyhow::Result<CliResult> {
         computer_use: None,
         workspace: None,
         base_ref: None,
+        multi_repo_task_id: None,
     };
     records.save_request(&run_id, &request)?;
 

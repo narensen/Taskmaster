@@ -98,6 +98,10 @@ pub enum FeedbackContext {
     Diff {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<String>,
         /// `"new"` | `"old"` | `"context"`
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,6 +124,10 @@ pub enum FeedbackContext {
         run_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worker_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         excerpt: String,
@@ -381,6 +389,8 @@ impl FeedbackContext {
                 terminal_id,
                 run_id,
                 worker_id,
+                repo_id,
+                repo_name,
                 cwd,
                 excerpt,
                 note,
@@ -395,6 +405,8 @@ impl FeedbackContext {
                     terminal_id,
                     run_id,
                     worker_id,
+                    repo_id,
+                    repo_name,
                     cwd,
                     excerpt: clean,
                     note,
@@ -403,6 +415,8 @@ impl FeedbackContext {
             }
             FeedbackContext::Diff {
                 path,
+                repo_id,
+                repo_name,
                 revision,
                 side,
                 start_line,
@@ -412,6 +426,8 @@ impl FeedbackContext {
                 owner,
             } => FeedbackContext::Diff {
                 path,
+                repo_id,
+                repo_name,
                 revision,
                 side,
                 start_line,
@@ -440,6 +456,8 @@ impl FeedbackContext {
         match self {
             FeedbackContext::Diff {
                 path,
+                repo_id,
+                repo_name,
                 revision,
                 side,
                 start_line,
@@ -454,6 +472,9 @@ impl FeedbackContext {
                     _ => String::new(),
                 };
                 let mut meta = Vec::new();
+                if let Some(rn) = repo_name.as_deref().or(repo_id.as_deref()).filter(|s| !s.is_empty()) {
+                    meta.push(format!("repo={rn}"));
+                }
                 if let Some(side) = side.as_deref().filter(|s| !s.is_empty()) {
                     meta.push(format!("side={side}"));
                 }
@@ -482,12 +503,17 @@ impl FeedbackContext {
                 terminal_id,
                 run_id,
                 worker_id,
+                repo_id,
+                repo_name,
                 cwd,
                 excerpt,
                 note,
                 redacted,
             } => {
                 let mut meta = Vec::new();
+                if let Some(rn) = repo_name.as_deref().or(repo_id.as_deref()).filter(|s| !s.is_empty()) {
+                    meta.push(format!("repo={rn}"));
+                }
                 if let Some(cwd) = cwd.as_deref().filter(|s| !s.is_empty()) {
                     meta.push(format!("cwd={cwd}"));
                 }
@@ -619,6 +645,9 @@ pub struct HandoffPacket {
     pub original_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
+    /// Multi-repo worktree/base/branch scopes preserved across provider switches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_repo_context: Vec<String>,
     /// `"context_handoff"` when switching provider/harness vs `"session_resume"` when resuming the same provider.
     #[serde(default = "default_handoff_mode")]
     pub handoff_mode: String,

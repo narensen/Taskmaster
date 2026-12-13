@@ -23,11 +23,15 @@ interface ApprovalPrompt {
 export function RunActionsPanel({
   runId,
   workerId,
+  repoId,
+  repoName,
   onOpenPreviewUrl,
   onAttachFeedback,
 }: {
   runId: string;
   workerId?: string | null;
+  repoId?: string | null;
+  repoName?: string | null;
   onOpenPreviewUrl?: (url: string) => void;
   onAttachFeedback?: (item: FeedbackContextItem) => void;
 }) {
@@ -44,6 +48,7 @@ export function RunActionsPanel({
     try {
       const next = await api.runActions(runId, {
         worker_id: workerId ?? undefined,
+        repo_id: repoId ?? undefined,
         fallback_project_root: fallbackRoot,
       });
       setData(next);
@@ -57,6 +62,7 @@ export function RunActionsPanel({
           proc.kind === "long_lived" &&
           proc.alive &&
           proc.auto_open_preview &&
+          proc.url_ready &&
           proc.ready_url &&
           !autoOpenedRef.current.has(proc.id)
         ) {
@@ -67,12 +73,12 @@ export function RunActionsPanel({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not load run actions.");
     }
-  }, [runId, workerId, fallbackRoot, onOpenPreviewUrl]);
+  }, [runId, workerId, repoId, fallbackRoot, onOpenPreviewUrl]);
 
   useEffect(() => {
     setFallbackRoot(false);
     setApproval(null);
-  }, [runId, workerId]);
+  }, [runId, workerId, repoId]);
 
   useEffect(() => {
     void load();
@@ -83,7 +89,7 @@ export function RunActionsPanel({
     if (!hasLive) return;
     const timer = window.setInterval(() => {
       void load();
-    }, 1500);
+    }, 600);
     return () => window.clearInterval(timer);
   }, [hasLive, load]);
 
@@ -93,13 +99,19 @@ export function RunActionsPanel({
     try {
       const res = await api.startRunAction(runId, action.id, {
         worker_id: workerId ?? undefined,
+        repo_id: repoId ?? undefined,
         fallback_project_root: fallbackRoot,
         approved_hash: approvedHash,
       });
       setApproval(null);
       setSelectedProcId(res.process.id);
       await load();
-      if (res.process.kind === "long_lived" && res.process.auto_open_preview && res.process.ready_url) {
+      if (
+        res.process.kind === "long_lived" &&
+        res.process.auto_open_preview &&
+        res.process.url_ready &&
+        res.process.ready_url
+      ) {
         autoOpenedRef.current.add(res.process.id);
         onOpenPreviewUrl?.(res.process.ready_url);
       }
@@ -153,6 +165,8 @@ export function RunActionsPanel({
       terminal_id: activeProc.id,
       run_id: runId,
       worker_id: workerId ?? undefined,
+      repo_id: repoId ?? undefined,
+      repo_name: repoName ?? undefined,
       cwd: activeProc.cwd,
       excerpt: text,
       note: activeProc.action_name
@@ -280,7 +294,7 @@ export function RunActionsPanel({
                 {proc.action_name ?? proc.action_id} · {proc.alive ? "running" : `exited${proc.code !== null && proc.code !== undefined ? ` (${proc.code})` : ""}`}
               </button>
               <div className="row gap">
-                {proc.ready_url && (
+                {proc.url_ready && proc.ready_url ? (
                   <button
                     type="button"
                     className="ghost small mono"
@@ -292,7 +306,11 @@ export function RunActionsPanel({
                   >
                     <ExternalLink size={12} aria-hidden /> {proc.ready_url}
                   </button>
-                )}
+                ) : proc.alive && proc.target_url ? (
+                  <span className="small muted mono" data-testid={`action-proc-waiting-${proc.id}`}>
+                    waiting for {proc.target_url}…
+                  </span>
+                ) : null}
                 {proc.alive && (
                   <button
                     type="button"

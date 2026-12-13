@@ -64,12 +64,16 @@ export function isWorktreeMissing(err: unknown): WorktreeMissingInfo | null {
 export function RunTerminalPane({
   runId,
   workerId,
+  repoId,
+  repoName,
   availableWorkers = [],
   onSelectWorker,
   onAttachFeedback,
 }: {
   runId: string;
   workerId?: string | null;
+  repoId?: string | null;
+  repoName?: string | null;
   availableWorkers?: { id: string; label: string }[];
   onSelectWorker?: (workerId: string | null) => void;
   onAttachFeedback?: (item: FeedbackContextItem) => void;
@@ -126,6 +130,7 @@ export function RunTerminalPane({
         const opened = await api.openTerminal(96, 22, {
           run_id: runId,
           worker_id: workerId ?? undefined,
+          repo_id: repoId ?? undefined,
           fallback_project_root: fallbackProjectRoot,
         });
         setTerm(opened);
@@ -141,10 +146,10 @@ export function RunTerminalPane({
         setLoading(false);
       }
     },
-    [runId, workerId],
+    [runId, workerId, repoId],
   );
 
-  // Reconnect to an already-open live terminal for this exact run/worker, or open a new one.
+  // Reconnect to an already-open live terminal for this exact run/worker/repo, or open a new one.
   useEffect(() => {
     let alive = true;
     setLoading(true);
@@ -155,11 +160,13 @@ export function RunTerminalPane({
       .then((list) => {
         if (!alive) return;
         const wantedWorker = workerId ?? null;
+        const wantedRepo = repoId ?? null;
         const match = list.find(
           (t) =>
             t.alive &&
             t.run_id === runId &&
-            (t.worker_id ?? null) === wantedWorker,
+            (t.worker_id ?? null) === wantedWorker &&
+            ((t as { repo_id?: string | null }).repo_id ?? null) === wantedRepo,
         );
         if (match) {
           setTerm(match);
@@ -174,7 +181,7 @@ export function RunTerminalPane({
     return () => {
       alive = false;
     };
-  }, [runId, workerId, openShell]);
+  }, [runId, workerId, repoId, openShell]);
 
   const closeShell = async () => {
     if (!term) return;
@@ -198,6 +205,8 @@ export function RunTerminalPane({
       terminal_id: term?.id,
       run_id: runId,
       worker_id: workerId ?? undefined,
+      repo_id: repoId ?? undefined,
+      repo_name: repoName ?? undefined,
       cwd: term?.cwd,
       excerpt: text,
       redacted,
@@ -212,13 +221,15 @@ export function RunTerminalPane({
   };
 
   const sourceLabel =
-    term?.source === "worker_worktree"
-      ? "worker worktree"
-      : term?.source === "run_worktree"
-        ? "run worktree"
-        : term?.source === "project_fallback"
-          ? "project root (explicit fallback)"
-          : "project root";
+    term?.source === "multi_repo_worktree"
+      ? `repo worktree${repoName ? ` (${repoName})` : ""}`
+      : term?.source === "worker_worktree"
+        ? "worker worktree"
+        : term?.source === "run_worktree"
+          ? "run worktree"
+          : term?.source === "project_fallback"
+            ? "project root (explicit fallback)"
+            : "project root";
 
   return (
     <div

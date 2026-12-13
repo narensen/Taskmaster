@@ -693,6 +693,8 @@ pub async fn add_notes_batch(
             if !c.file.trim().is_empty() {
                 entry.1.push(tm_core::FeedbackContext::Diff {
                     path: c.file.trim().to_string(),
+                    repo_id: None,
+                    repo_name: None,
                     revision: None,
                     side: Some("new".into()),
                     start_line: (c.line > 0).then_some(c.line),
@@ -1581,16 +1583,33 @@ pub fn pr_text(id: &str, prompt: Option<&str>, plan: &tm_core::Plan) -> (String,
 #[derive(Debug, Clone, serde::Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct PrPreparation {
+    /// Target repository identifier (resolved from `git remote get-url <remote>` or explicit override).
+    pub target_repo: String,
     pub remote: String,
     pub base_branch: String,
+    /// Local source branch name for the run/repo.
     pub branch: String,
+    /// Destination branch name on `remote` (defaults to `branch`).
+    pub destination_branch: String,
     pub reviewed_head_sha: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pushed_head_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pushed_remote: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_target_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pushed_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_base_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_target_repo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_destination_branch: Option<String>,
     pub title: String,
     pub body: String,
     pub draft: bool,
@@ -1601,19 +1620,66 @@ fn pr_prep_path(project: &Path, run_id: &str) -> std::path::PathBuf {
     project.join(".taskmaster").join("runs").join(run_id).join("pr_prep.json")
 }
 
-fn load_pr_prep(project: &Path, run_id: &str) -> Option<PrPreparation> {
-    std::fs::read_to_string(pr_prep_path(project, run_id))
+fn load_pr_prep_at(path: &Path) -> Option<PrPreparation> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
-fn save_pr_prep_file(project: &Path, run_id: &str, prep: &PrPreparation) -> Result<(), String> {
-    let path = pr_prep_path(project, run_id);
+fn save_pr_prep_at(path: &Path, prep: &PrPreparation) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create pr_prep dir: {e}"))?;
     }
     let data = serde_json::to_string_pretty(prep).map_err(|e| format!("cannot serialize pr_prep: {e}"))?;
-    std::fs::write(&path, data).map_err(|e| format!("cannot write pr_prep: {e}"))
+    std::fs::write(path, data).map_err(|e| format!("cannot write pr_prep: {e}"))
+}
+
+fn load_pr_prep(project: &Path, run_id: &str) -> Option<PrPreparation> {
+    load_pr_prep_at(&pr_prep_path(project, run_id))
+}
+
+fn remote_target_repo(repo_dir: &Path, remote: &str) -> String {
+    let url = git(repo_dir, &["remote", "get-url", remote]).unwrap_or_default();
+    let trimmed = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    if let Some(rest) = trimmed.strip_prefix("git@")
+        && let Some((_, path)) = rest.split_once(':')
+    {
+        return path.trim_start_matches('/').to_string();
+    }
+    if let Some((_, after_scheme)) = trimmed.split_once("://")
+        && let Some((_, path)) = after_scheme.split_once('/')
+        && !path.is_empty()
+    {
+        return path.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn is_host_repo_slug(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('/').filter(|p| !p.is_empty()).collect();
+    parts.len() == 2 && !s.starts_with('/') && !s.contains('\\') && !s.contains(':')
+}
+
+fn verify_remote_ref_sha(repo_dir: &Path, remote: &str, dest_branch: &str, expected_sha: &str) -> Result<(), String> {
+    let ref_name = format!("refs/heads/{dest_branch}");
+    let out = git(repo_dir, &["ls-remote", remote, &ref_name])?;
+    let remote_sha = out
+        .lines()
+        .find_map(|line| {
+            let mut cols = line.split_whitespace();
+            let sha = cols.next()?;
+            let r = cols.next()?;
+            (r == ref_name).then_some(sha.trim().to_string())
+        })
+        .ok_or_else(|| {
+            format!("remote `{remote}` does not show `{ref_name}` after push; refusing to report success")
+        })?;
+    if remote_sha != expected_sha {
+        return Err(format!(
+            "remote `{remote}` ref `{ref_name}` is at `{remote_sha}`, expected reviewed SHA `{expected_sha}`"
+        ));
+    }
+    Ok(())
 }
 
 fn list_git_remotes(project: &Path) -> Vec<String> {
@@ -1671,8 +1737,8 @@ fn default_base_branch(project: &Path, remote: &str, branches: &[String]) -> Opt
     branches.first().cloned()
 }
 
-/// `GET /api/runs/{id}/pr/prepare` — inspect git remotes, base branches, current vs reviewed head SHA,
-/// and saved PR preparation before publishing.
+/// `GET /api/runs/{id}/pr/prepare` — inspect git remotes, base branches, target repo,
+/// current vs reviewed head SHA, and saved PR preparation before publishing.
 pub async fn get_pr_prepare(State(app): State<Arc<App>>, UrlPath(id): UrlPath<String>) -> Reply {
     let run = app.known(&id)?;
     let plan = run.plan.clone().unwrap_or_default();
@@ -1701,6 +1767,11 @@ pub async fn get_pr_prepare(State(app): State<Arc<App>>, UrlPath(id): UrlPath<St
             .filter(|r| remotes.iter().any(|x| x == r))
             .or_else(|| if remotes.len() == 1 { remotes.first().cloned() } else { None })
             .or_else(|| remotes.iter().find(|r| r.as_str() == "origin").cloned());
+        let suggested_target_repo = prep
+            .as_ref()
+            .map(|p| p.target_repo.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| suggested_remote.as_deref().map(|r| remote_target_repo(&project, r)).filter(|s| !s.is_empty()));
         let suggested_base = prep
             .as_ref()
             .map(|p| p.base_branch.clone())
@@ -1716,6 +1787,7 @@ pub async fn get_pr_prepare(State(app): State<Arc<App>>, UrlPath(id): UrlPath<St
             "branches": branches,
             "current_head_sha": current_head_sha,
             "suggested_remote": suggested_remote,
+            "suggested_target_repo": suggested_target_repo,
             "suggested_base": suggested_base,
             "default_title": default_title,
             "default_body": default_body,
@@ -1732,13 +1804,97 @@ pub async fn get_pr_prepare(State(app): State<Arc<App>>, UrlPath(id): UrlPath<St
 #[serde(default)]
 pub struct SavePrPrepBody {
     remote: Option<String>,
+    target_repo: Option<String>,
     base_branch: Option<String>,
+    destination_branch: Option<String>,
     title: Option<String>,
     body: Option<String>,
     draft: Option<bool>,
 }
 
-/// `POST /api/runs/{id}/pr/prepare` — persist user-confirmed remote, base branch, and reviewed HEAD SHA.
+fn save_pr_prep_blocking(
+    repo_dir: &Path,
+    prep_file: &Path,
+    branch: &str,
+    head_ref: &str,
+    default_title: &str,
+    default_body: &str,
+    body: SavePrPrepBody,
+) -> Result<PrPreparation, String> {
+    let remotes = list_git_remotes(repo_dir);
+    let remote = body
+        .remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "choose a git remote before preparing a pull request".to_string())?;
+    if !remotes.iter().any(|r| r == &remote) {
+        return Err(format!("git remote `{remote}` is not configured on this repository"));
+    }
+    let base_branch = body
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "choose a target base branch before preparing a pull request".to_string())?;
+    let target_repo = body
+        .target_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| remote_target_repo(repo_dir, &remote));
+    let destination_branch = body
+        .destination_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| branch.to_string());
+    let current_head_sha = resolve_full_sha(repo_dir, head_ref)
+        .ok_or_else(|| format!("could not resolve HEAD commit for `{branch}`"))?;
+    let existing = load_pr_prep_at(prep_file);
+    let prep = PrPreparation {
+        target_repo,
+        remote,
+        base_branch,
+        branch: branch.to_string(),
+        destination_branch,
+        reviewed_head_sha: current_head_sha,
+        pushed_head_sha: existing.as_ref().and_then(|e| e.pushed_head_sha.clone()),
+        pushed_remote: existing.as_ref().and_then(|e| e.pushed_remote.clone()),
+        pushed_target_repo: existing.as_ref().and_then(|e| e.pushed_target_repo.clone()),
+        pushed_branch: existing.as_ref().and_then(|e| e.pushed_branch.clone()),
+        pr_url: existing.as_ref().and_then(|e| e.pr_url.clone()),
+        pr_base_branch: existing.as_ref().and_then(|e| e.pr_base_branch.clone()),
+        pr_target_repo: existing.as_ref().and_then(|e| e.pr_target_repo.clone()),
+        pr_remote: existing.as_ref().and_then(|e| e.pr_remote.clone()),
+        pr_destination_branch: existing.as_ref().and_then(|e| e.pr_destination_branch.clone()),
+        title: body
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_title)
+            .to_string(),
+        body: body
+            .body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_body)
+            .to_string(),
+        draft: body.draft.unwrap_or(true),
+        reviewed_at: crate::time::rfc3339_now(),
+    };
+    save_pr_prep_at(prep_file, &prep)?;
+    Ok(prep)
+}
+
+/// `POST /api/runs/{id}/pr/prepare` — persist user-confirmed target repo, remote, base branch,
+/// destination branch, and exact reviewed HEAD SHA.
 pub async fn save_pr_prepare(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
@@ -1756,56 +1912,9 @@ pub async fn save_pr_prepare(
     let prompt = app.request_for(&id).ok().and_then(|r| r.prompt);
     let (default_title, default_body) = pr_text(&id, prompt.as_deref(), &plan);
     let project = app.project();
-    let id_c = id.clone();
-    let saved = tokio::task::spawn_blocking(move || -> Result<PrPreparation, String> {
-        let remotes = list_git_remotes(&project);
-        let remote = body
-            .remote
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| "choose a git remote before preparing a pull request".to_string())?;
-        if !remotes.iter().any(|r| r == &remote) {
-            return Err(format!("git remote `{remote}` is not configured on this repository"));
-        }
-        let base_branch = body
-            .base_branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| "choose a target base branch before preparing a pull request".to_string())?;
-        let current_head_sha = resolve_full_sha(&project, &head_ref)
-            .ok_or_else(|| format!("could not resolve HEAD commit for `{branch}`"))?;
-        let existing = load_pr_prep(&project, &id_c);
-        let prep = PrPreparation {
-            remote,
-            base_branch,
-            branch,
-            reviewed_head_sha: current_head_sha,
-            pushed_head_sha: existing.as_ref().and_then(|e| e.pushed_head_sha.clone()),
-            pushed_remote: existing.as_ref().and_then(|e| e.pushed_remote.clone()),
-            pr_url: existing.as_ref().and_then(|e| e.pr_url.clone()),
-            title: body
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&default_title)
-                .to_string(),
-            body: body
-                .body
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&default_body)
-                .to_string(),
-            draft: body.draft.unwrap_or(true),
-            reviewed_at: crate::time::rfc3339_now(),
-        };
-        save_pr_prep_file(&project, &id_c, &prep)?;
-        Ok(prep)
+    let prep_file = pr_prep_path(&project, &id);
+    let saved = tokio::task::spawn_blocking(move || {
+        save_pr_prep_blocking(&project, &prep_file, &branch, &head_ref, &default_title, &default_body, body)
     })
     .await
     .unwrap_or_else(|_| Err("stopped".into()));
@@ -1822,9 +1931,307 @@ pub struct OpenPrBody {
     body: Option<String>,
     draft: Option<bool>,
     remote: Option<String>,
+    target_repo: Option<String>,
     base_branch: Option<String>,
+    destination_branch: Option<String>,
     expected_head_sha: Option<String>,
     re_reviewed: bool,
+}
+
+enum ExactPrOutcome {
+    Ok {
+        url: String,
+        reused: bool,
+        remote: String,
+        target_repo: String,
+        base_branch: String,
+        destination_branch: String,
+        head_sha: String,
+    },
+    StaleHead {
+        reviewed_head_sha: String,
+        current_head_sha: String,
+    },
+    Err(String),
+}
+
+fn publish_exact_pr_blocking(
+    repo_dir: &Path,
+    prep_file: &Path,
+    branch: &str,
+    head_ref: &str,
+    default_title: &str,
+    default_body: &str,
+    custom: OpenPrBody,
+) -> ExactPrOutcome {
+    let remotes = list_git_remotes(repo_dir);
+    let branches = list_git_branches(repo_dir);
+    let mut prep = load_pr_prep_at(prep_file);
+    let current_head_sha = match resolve_full_sha(repo_dir, head_ref) {
+        Some(sha) => sha,
+        None => return ExactPrOutcome::Err(format!("could not resolve commit for `{branch}`")),
+    };
+
+    // Refuse whenever HEAD changed after review!
+    let reviewed_sha = custom
+        .expected_head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prep.as_ref().map(|p| p.reviewed_head_sha.clone()).filter(|s| !s.is_empty()));
+    if let Some(ref rev_sha) = reviewed_sha
+        && rev_sha != &current_head_sha
+        && !custom.re_reviewed
+    {
+        return ExactPrOutcome::StaleHead {
+            reviewed_head_sha: rev_sha.clone(),
+            current_head_sha,
+        };
+    }
+
+    // Resolve remote without blindly assuming `origin`.
+    let remote = custom
+        .remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prep.as_ref().map(|p| p.remote.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| if remotes.len() == 1 { remotes.first().cloned() } else { None });
+    let Some(remote) = remote else {
+        return ExactPrOutcome::Err(if remotes.is_empty() {
+            "no git remote is configured on this repository".into()
+        } else {
+            format!(
+                "multiple git remotes exist ({}); confirm the target remote in PR preparation before publishing",
+                remotes.join(", ")
+            )
+        });
+    };
+    if !remotes.iter().any(|r| r == &remote) {
+        return ExactPrOutcome::Err(format!("git remote `{remote}` is not configured on this repository"));
+    }
+
+    // Resolve target repository identifier (explicit override or remote URL; never assume another remote's target).
+    let remote_changed = prep.as_ref().is_some_and(|p| !p.remote.is_empty() && p.remote != remote);
+    let target_repo = custom
+        .target_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!remote_changed).then(|| prep.as_ref().map(|p| p.target_repo.clone())).flatten().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| remote_target_repo(repo_dir, &remote));
+
+    // Resolve base branch explicitly (never silently assume host default).
+    let base_branch = custom
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prep.as_ref().map(|p| p.base_branch.clone()).filter(|s| !s.is_empty()))
+        .or_else(|| default_base_branch(repo_dir, &remote, &branches));
+    let Some(base_branch) = base_branch else {
+        return ExactPrOutcome::Err("choose a target base branch before publishing".into());
+    };
+
+    let destination_branch = custom
+        .destination_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| prep.as_ref().map(|p| p.destination_branch.clone()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| branch.to_string());
+
+    let title = custom
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prep.as_ref().map(|p| p.title.as_str()).filter(|s| !s.is_empty()))
+        .unwrap_or(default_title)
+        .to_string();
+    let body_text = custom
+        .body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prep.as_ref().map(|p| p.body.as_str()).filter(|s| !s.is_empty()))
+        .unwrap_or(default_body)
+        .to_string();
+    let draft = custom.draft.or_else(|| prep.as_ref().map(|p| p.draft)).unwrap_or(true);
+
+    if gh_account(repo_dir)["account"].is_null() {
+        return ExactPrOutcome::Err("gh is not signed in on this machine".into());
+    }
+
+    let mut active_prep = prep.take().unwrap_or_else(|| PrPreparation {
+        target_repo: target_repo.clone(),
+        remote: remote.clone(),
+        base_branch: base_branch.clone(),
+        branch: branch.to_string(),
+        destination_branch: destination_branch.clone(),
+        reviewed_head_sha: current_head_sha.clone(),
+        pushed_head_sha: None,
+        pushed_remote: None,
+        pushed_target_repo: None,
+        pushed_branch: None,
+        pr_url: None,
+        pr_base_branch: None,
+        pr_target_repo: None,
+        pr_remote: None,
+        pr_destination_branch: None,
+        title: title.clone(),
+        body: body_text.clone(),
+        draft,
+        reviewed_at: crate::time::rfc3339_now(),
+    });
+    active_prep.target_repo = target_repo.clone();
+    active_prep.remote = remote.clone();
+    active_prep.base_branch = base_branch.clone();
+    active_prep.destination_branch = destination_branch.clone();
+    active_prep.title = title.clone();
+    active_prep.body = body_text.clone();
+    active_prep.draft = draft;
+    if custom.re_reviewed || active_prep.reviewed_head_sha.is_empty() {
+        active_prep.reviewed_head_sha = current_head_sha.clone();
+        active_prep.reviewed_at = crate::time::rfc3339_now();
+    }
+    let publish_sha = active_prep.reviewed_head_sha.clone();
+
+    // Reuse existing PR ONLY when head SHA, remote, target_repo, base_branch, AND destination_branch ALL match!
+    if let Some(existing_url) = active_prep.pr_url.clone()
+        && active_prep.pushed_head_sha.as_deref() == Some(publish_sha.as_str())
+        && active_prep.pr_remote.as_deref().or(active_prep.pushed_remote.as_deref()) == Some(remote.as_str())
+        && active_prep.pr_target_repo.as_deref().unwrap_or("") == target_repo.as_str()
+        && active_prep.pr_base_branch.as_deref() == Some(base_branch.as_str())
+        && active_prep.pr_destination_branch.as_deref().unwrap_or(branch) == destination_branch.as_str()
+    {
+        if let Err(err) = verify_remote_ref_sha(repo_dir, &remote, &destination_branch, &publish_sha) {
+            return ExactPrOutcome::Err(err);
+        }
+        return ExactPrOutcome::Ok {
+            url: existing_url,
+            reused: true,
+            remote,
+            target_repo,
+            base_branch,
+            destination_branch,
+            head_sha: publish_sha,
+        };
+    }
+
+    // Re-check branch head right before push to ensure it has not moved during preparation.
+    let head_now = resolve_full_sha(repo_dir, head_ref).unwrap_or_default();
+    if head_now != publish_sha {
+        return ExactPrOutcome::StaleHead {
+            reviewed_head_sha: publish_sha,
+            current_head_sha: head_now,
+        };
+    }
+
+    // Skip redundant git push ONLY when this exact immutable SHA was already pushed to the same
+    // remote + target_repo + destination_branch AND the remote ref is confirmed to still match!
+    let recorded_push_matches = active_prep.pushed_head_sha.as_deref() == Some(publish_sha.as_str())
+        && active_prep.pushed_remote.as_deref() == Some(remote.as_str())
+        && active_prep.pushed_target_repo.as_deref().unwrap_or("") == target_repo.as_str()
+        && active_prep.pushed_branch.as_deref().unwrap_or(branch) == destination_branch.as_str();
+    let already_verified = recorded_push_matches
+        && verify_remote_ref_sha(repo_dir, &remote, &destination_branch, &publish_sha).is_ok();
+
+    if !already_verified {
+        // Push the EXACT immutable reviewed commit SHA to `refs/heads/<destination_branch>`, NEVER a movable branch name and NEVER force-push!
+        let immutable_refspec = format!("{publish_sha}:refs/heads/{destination_branch}");
+        if let Err(err) = git(repo_dir, &["push", &remote, &immutable_refspec]) {
+            return ExactPrOutcome::Err(format!(
+                "pushing exact reviewed SHA `{}` to `{remote}` (`refs/heads/{destination_branch}`) failed (force-push is disabled): {err}",
+                &publish_sha[..publish_sha.len().min(12)]
+            ));
+        }
+        if let Err(err) = verify_remote_ref_sha(repo_dir, &remote, &destination_branch, &publish_sha) {
+            return ExactPrOutcome::Err(err);
+        }
+        active_prep.pushed_head_sha = Some(publish_sha.clone());
+        active_prep.pushed_remote = Some(remote.clone());
+        active_prep.pushed_target_repo = Some(target_repo.clone());
+        active_prep.pushed_branch = Some(destination_branch.clone());
+        let _ = save_pr_prep_at(prep_file, &active_prep);
+    }
+
+    // Check host for an existing open PR matching BOTH `(destination_branch, base_branch, target_repo)`.
+    let mut list_args: Vec<&str> = vec!["pr", "list"];
+    if is_host_repo_slug(&target_repo) {
+        list_args.extend(["--repo", &target_repo]);
+    }
+    list_args.extend(["--head", &destination_branch, "--base", &base_branch, "--json", "url,state,baseRefName"]);
+    if let Ok(list_raw) = gh(repo_dir, &list_args)
+        && let Ok(items) = serde_json::from_str::<Vec<Value>>(&list_raw)
+        && let Some(existing_url) = items
+            .into_iter()
+            .find(|v| {
+                v["state"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("open"))
+                    && v["baseRefName"].as_str().is_none_or(|b| b == base_branch)
+            })
+            .and_then(|v| v["url"].as_str().map(str::to_string))
+            .filter(|u| !u.is_empty())
+    {
+        active_prep.pr_url = Some(existing_url.clone());
+        active_prep.pr_base_branch = Some(base_branch.clone());
+        active_prep.pr_target_repo = Some(target_repo.clone());
+        active_prep.pr_remote = Some(remote.clone());
+        active_prep.pr_destination_branch = Some(destination_branch.clone());
+        let _ = save_pr_prep_at(prep_file, &active_prep);
+        return ExactPrOutcome::Ok {
+            url: existing_url,
+            reused: true,
+            remote,
+            target_repo,
+            base_branch,
+            destination_branch,
+            head_sha: publish_sha,
+        };
+    }
+
+    let mut args = vec!["pr", "create"];
+    if is_host_repo_slug(&target_repo) {
+        args.extend(["--repo", &target_repo]);
+    }
+    if draft {
+        args.push("--draft");
+    }
+    args.extend(["--head", &destination_branch, "--base", &base_branch, "--title", &title, "--body", &body_text]);
+    match gh(repo_dir, &args) {
+        Ok(out) => {
+            let url = out
+                .lines()
+                .map(str::trim)
+                .rfind(|line| line.starts_with("http"))
+                .unwrap_or(out.trim())
+                .to_string();
+            active_prep.pr_url = Some(url.clone());
+            active_prep.pr_base_branch = Some(base_branch.clone());
+            active_prep.pr_target_repo = Some(target_repo.clone());
+            active_prep.pr_remote = Some(remote.clone());
+            active_prep.pr_destination_branch = Some(destination_branch.clone());
+            let _ = save_pr_prep_at(prep_file, &active_prep);
+            ExactPrOutcome::Ok {
+                url,
+                reused: false,
+                remote,
+                target_repo,
+                base_branch,
+                destination_branch,
+                head_sha: publish_sha,
+            }
+        }
+        Err(err) => ExactPrOutcome::Err(format!(
+            "Reviewed SHA `{}` was pushed to `{remote}` (`refs/heads/{destination_branch}`), but creating the PR failed (retry will reuse the verified push without duplicating push or PR): {err}",
+            &publish_sha[..publish_sha.len().min(12)]
+        )),
+    }
 }
 
 pub async fn open_pr(
@@ -1844,214 +2251,45 @@ pub async fn open_pr(
     let custom = body.map(|b| b.0).unwrap_or_default();
     let head = run_head(&app, &id, &branch).ok_or_else(|| fail(StatusCode::CONFLICT, format!("branch `{branch}` is gone and its last commit was not kept")))?;
     let project = app.project().clone();
+    let prep_file = pr_prep_path(&project, &id);
     let branch_for_wf = branch.clone();
-    let id_for_prep = id.clone();
 
-    enum OpenPrOutcome {
-        Ok { url: String, reused: bool, remote: String, base_branch: String, head_sha: String },
-        StaleHead { reviewed_head_sha: String, current_head_sha: String },
-        Err(String),
-    }
-
-    let made = tokio::task::spawn_blocking(move || -> OpenPrOutcome {
-        let remotes = list_git_remotes(&project);
-        let branches = list_git_branches(&project);
-        let mut prep = load_pr_prep(&project, &id_for_prep);
-        let current_head_sha = match resolve_full_sha(&project, &head) {
-            Some(sha) => sha,
-            None => return OpenPrOutcome::Err(format!("could not resolve commit for `{branch}`")),
-        };
-
-        // Detect stale head when the branch advanced after review!
-        let reviewed_sha = custom
-            .expected_head_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| prep.as_ref().map(|p| p.reviewed_head_sha.clone()).filter(|s| !s.is_empty()));
-        if let Some(ref rev_sha) = reviewed_sha
-            && rev_sha != &current_head_sha
-            && !custom.re_reviewed
-        {
-            return OpenPrOutcome::StaleHead {
-                reviewed_head_sha: rev_sha.clone(),
-                current_head_sha,
-            };
-        }
-
-        // Resolve remote without blindly assuming `origin`.
-        let remote = custom
-            .remote
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| prep.as_ref().map(|p| p.remote.clone()).filter(|s| !s.is_empty()))
-            .or_else(|| if remotes.len() == 1 { remotes.first().cloned() } else { None });
-        let Some(remote) = remote else {
-            return OpenPrOutcome::Err(if remotes.is_empty() {
-                "no git remote is configured on this repository".into()
-            } else {
-                format!(
-                    "multiple git remotes exist ({}); confirm the target remote in PR preparation before publishing",
-                    remotes.join(", ")
-                )
-            });
-        };
-        if !remotes.iter().any(|r| r == &remote) {
-            return OpenPrOutcome::Err(format!("git remote `{remote}` is not configured on this repository"));
-        }
-
-        // Resolve base branch explicitly (never silently assume host default).
-        let base_branch = custom
-            .base_branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| prep.as_ref().map(|p| p.base_branch.clone()).filter(|s| !s.is_empty()))
-            .or_else(|| default_base_branch(&project, &remote, &branches));
-        let Some(base_branch) = base_branch else {
-            return OpenPrOutcome::Err("choose a target base branch before publishing".into());
-        };
-
-        let title = custom
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| prep.as_ref().map(|p| p.title.as_str()).filter(|s| !s.is_empty()))
-            .unwrap_or(&default_title)
-            .to_string();
-        let body_text = custom
-            .body
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| prep.as_ref().map(|p| p.body.as_str()).filter(|s| !s.is_empty()))
-            .unwrap_or(&default_body)
-            .to_string();
-        let draft = custom.draft.or_else(|| prep.as_ref().map(|p| p.draft)).unwrap_or(true);
-
-        if gh_account(&project)["account"].is_null() {
-            return OpenPrOutcome::Err("gh is not signed in on this machine".into());
-        }
-
-        let mut active_prep = prep.take().unwrap_or_else(|| PrPreparation {
-            remote: remote.clone(),
-            base_branch: base_branch.clone(),
-            branch: branch.clone(),
-            reviewed_head_sha: current_head_sha.clone(),
-            pushed_head_sha: None,
-            pushed_remote: None,
-            pr_url: None,
-            title: title.clone(),
-            body: body_text.clone(),
-            draft,
-            reviewed_at: crate::time::rfc3339_now(),
-        });
-        active_prep.remote = remote.clone();
-        active_prep.base_branch = base_branch.clone();
-        active_prep.title = title.clone();
-        active_prep.body = body_text.clone();
-        active_prep.draft = draft;
-        if custom.re_reviewed || active_prep.reviewed_head_sha.is_empty() {
-            active_prep.reviewed_head_sha = current_head_sha.clone();
-            active_prep.reviewed_at = crate::time::rfc3339_now();
-        }
-
-        // Reuse existing PR URL if already created for this exact head & remote.
-        if let Some(existing_url) = active_prep.pr_url.clone()
-            && active_prep.pushed_head_sha.as_deref() == Some(current_head_sha.as_str())
-            && active_prep.pushed_remote.as_deref() == Some(remote.as_str())
-        {
-            return OpenPrOutcome::Ok {
-                url: existing_url,
-                reused: true,
-                remote,
-                base_branch,
-                head_sha: current_head_sha,
-            };
-        }
-
-        // Skip redundant git push if this exact SHA was already pushed to this remote (push succeeded, PR failed recovery).
-        let already_pushed = active_prep.pushed_head_sha.as_deref() == Some(current_head_sha.as_str())
-            && active_prep.pushed_remote.as_deref() == Some(remote.as_str());
-        if !already_pushed {
-            let refspec = if head == branch { branch.clone() } else { format!("{head}:refs/heads/{branch}") };
-            if let Err(err) = git(&project, &["push", "-u", &remote, &refspec]) {
-                return OpenPrOutcome::Err(err);
-            }
-            active_prep.pushed_head_sha = Some(current_head_sha.clone());
-            active_prep.pushed_remote = Some(remote.clone());
-            let _ = save_pr_prep_file(&project, &id_for_prep, &active_prep);
-        }
-
-        // Check host for an existing open PR for `(branch, base_branch)` before creating a duplicate.
-        if let Ok(list_raw) = gh(&project, &["pr", "list", "--head", &branch, "--base", &base_branch, "--json", "url,state"])
-            && let Ok(items) = serde_json::from_str::<Vec<Value>>(&list_raw)
-            && let Some(existing_url) = items
-                .into_iter()
-                .find(|v| v["state"].as_str().is_none_or(|s| s.eq_ignore_ascii_case("open")))
-                .and_then(|v| v["url"].as_str().map(str::to_string))
-                .filter(|u| !u.is_empty())
-        {
-            active_prep.pr_url = Some(existing_url.clone());
-            let _ = save_pr_prep_file(&project, &id_for_prep, &active_prep);
-            return OpenPrOutcome::Ok {
-                url: existing_url,
-                reused: true,
-                remote,
-                base_branch,
-                head_sha: current_head_sha,
-            };
-        }
-
-        let mut args = vec!["pr", "create"];
-        if draft {
-            args.push("--draft");
-        }
-        args.extend(["--head", &branch, "--base", &base_branch, "--title", &title, "--body", &body_text]);
-        match gh(&project, &args) {
-            Ok(out) => {
-                let url = out
-                    .lines()
-                    .map(str::trim)
-                    .rfind(|line| line.starts_with("http"))
-                    .unwrap_or(out.trim())
-                    .to_string();
-                active_prep.pr_url = Some(url.clone());
-                let _ = save_pr_prep_file(&project, &id_for_prep, &active_prep);
-                OpenPrOutcome::Ok {
-                    url,
-                    reused: false,
-                    remote,
-                    base_branch,
-                    head_sha: current_head_sha,
-                }
-            }
-            Err(err) => OpenPrOutcome::Err(format!(
-                "Branch `{branch}` was pushed to `{remote}`, but creating the PR failed (retry will reuse the push without opening a duplicate): {err}"
-            )),
-        }
+    let made = tokio::task::spawn_blocking(move || {
+        publish_exact_pr_blocking(&project, &prep_file, &branch, &head, &default_title, &default_body, custom)
     })
     .await
-    .unwrap_or_else(|_| OpenPrOutcome::Err("stopped".into()));
+    .unwrap_or_else(|_| ExactPrOutcome::Err("stopped".into()));
 
     match made {
-        OpenPrOutcome::Ok { url, reused, remote, base_branch, head_sha } => {
+        ExactPrOutcome::Ok { url, reused, remote, target_repo, base_branch, destination_branch, head_sha } => {
             app.remember_pr(&id, &url);
             super::ops::fire_event_workflows(
                 &app,
                 "pr_opened",
                 &format!("pr_opened:{id}:{url}"),
-                json!({ "run_id": id, "pr_url": url, "branch": branch_for_wf, "remote": remote, "base_branch": base_branch, "head_sha": head_sha }),
+                json!({
+                    "run_id": id,
+                    "pr_url": url,
+                    "branch": branch_for_wf,
+                    "destination_branch": destination_branch,
+                    "remote": remote,
+                    "target_repo": target_repo,
+                    "base_branch": base_branch,
+                    "head_sha": head_sha,
+                }),
             )
             .await;
-            ok(json!({ "url": url, "reused": reused, "remote": remote, "base_branch": base_branch, "head_sha": head_sha }))
+            ok(json!({
+                "url": url,
+                "reused": reused,
+                "remote": remote,
+                "target_repo": target_repo,
+                "base_branch": base_branch,
+                "destination_branch": destination_branch,
+                "head_sha": head_sha,
+            }))
         }
-        OpenPrOutcome::StaleHead { reviewed_head_sha, current_head_sha } => Ok((
+        ExactPrOutcome::StaleHead { reviewed_head_sha, current_head_sha } => Ok((
             StatusCode::CONFLICT,
             Json(json!({
                 "error": "The branch head changed after review. Re-review the updated diff before publishing.",
@@ -2061,7 +2299,7 @@ pub async fn open_pr(
             })),
         )
             .into_response()),
-        OpenPrOutcome::Err(err) => Err(fail(StatusCode::CONFLICT, err)),
+        ExactPrOutcome::Err(err) => Err(fail(StatusCode::CONFLICT, err)),
     }
 }
 
@@ -3906,11 +4144,79 @@ pub async fn run_project_action(
 #[serde(default)]
 pub struct RunActionsQuery {
     pub worker_id: Option<String>,
+    pub repo_id: Option<String>,
     pub fallback_project_root: bool,
 }
 
+fn append_multi_repo_actions(
+    project: &Path,
+    app: &App,
+    run_id: &str,
+    repo_id: Option<&str>,
+    actions: &mut Vec<crate::project_config::ResolvedAction>,
+) {
+    let Some(rid) = repo_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(tid) = app.request_for(run_id).ok().and_then(|r| r.multi_repo_task_id) else {
+        return;
+    };
+    let Some(task) = crate::multi_repo::get_task(project, &tid) else {
+        return;
+    };
+    let Some(entry) = task.repos.iter().find(|r| r.id == rid || r.name == rid) else {
+        return;
+    };
+    if let Some(cmd) = entry.test_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let aid = format!("repo-{}-test", entry.id);
+        let hash = crate::project_config::action_trust_hash(&aid, cmd);
+        let trusted = crate::project_config::is_action_trusted(project, &aid, cmd);
+        actions.insert(
+            0,
+            crate::project_config::ResolvedAction {
+                id: aid,
+                name: format!("{} test", entry.name),
+                command: cmd.to_string(),
+                kind: "finite".into(),
+                source: format!("multi_repo:{}", entry.name),
+                hash,
+                trusted,
+                run_on_worktree_create: false,
+                run_on_settle: false,
+                stop_on_settle: false,
+                async_run: false,
+                preview_url: None,
+                auto_open_preview: false,
+            },
+        );
+    }
+    if let Some(cmd) = entry.preview_command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let aid = format!("repo-{}-preview", entry.id);
+        let hash = crate::project_config::action_trust_hash(&aid, cmd);
+        let trusted = crate::project_config::is_action_trusted(project, &aid, cmd);
+        actions.insert(
+            0,
+            crate::project_config::ResolvedAction {
+                id: aid,
+                name: format!("{} preview", entry.name),
+                command: cmd.to_string(),
+                kind: "long_lived".into(),
+                source: format!("multi_repo:{}", entry.name),
+                hash,
+                trusted,
+                run_on_worktree_create: false,
+                run_on_settle: false,
+                stop_on_settle: true,
+                async_run: true,
+                preview_url: None,
+                auto_open_preview: false,
+            },
+        );
+    }
+}
+
 /// `GET /api/runs/{id}/actions` — list Test, Preview, and Project Actions resolved against
-/// the selected run/worker worktree, plus live & recent PTY action processes.
+/// the selected run/worker/repo worktree, plus live & recent PTY action processes.
 pub async fn list_run_actions(
     State(app): State<Arc<App>>,
     UrlPath(run_id): UrlPath<String>,
@@ -3918,10 +4224,11 @@ pub async fn list_run_actions(
 ) -> Reply {
     let _run = app.known(&run_id)?;
     let project = app.project();
-    let resolution = super::terms::resolve_terminal_cwd(
+    let resolution = super::terms::resolve_terminal_cwd_for_repo(
         &app,
         Some(&run_id),
         query.worker_id.as_deref(),
+        query.repo_id.as_deref(),
         query.fallback_project_root,
     )?;
     let (cwd_opt, cwd_info, worktree_missing) = match resolution {
@@ -3932,6 +4239,7 @@ pub async fn list_run_actions(
                 "source": r.source,
                 "fallback_used": r.fallback_used,
                 "worker_id": r.worker_id,
+                "repo_id": r.repo_id,
             }),
             Value::Null,
         ),
@@ -3948,7 +4256,8 @@ pub async fn list_run_actions(
             }),
         ),
     };
-    let (actions, warnings) = crate::project_config::resolved_actions(&project, cwd_opt.as_deref());
+    let (mut actions, warnings) = crate::project_config::resolved_actions(&project, cwd_opt.as_deref());
+    append_multi_repo_actions(&project, &app, &run_id, query.repo_id.as_deref(), &mut actions);
     let processes = app.terms.list_run_action_processes(&run_id);
     ok(json!({
         "run_id": run_id,
@@ -3965,6 +4274,7 @@ pub async fn list_run_actions(
 pub struct TrustRunActionBody {
     pub hash: Option<String>,
     pub worker_id: Option<String>,
+    pub repo_id: Option<String>,
 }
 
 /// `POST /api/runs/{id}/actions/{action_id}/trust` — approve a specific action command hash.
@@ -3976,11 +4286,18 @@ pub async fn trust_run_action(
     let _run = app.known(&run_id)?;
     let project = app.project();
     let body = body.map(|Json(b)| b).unwrap_or_default();
-    let cwd_opt = super::terms::resolve_terminal_cwd(&app, Some(&run_id), body.worker_id.as_deref(), true)
+    let cwd_opt = super::terms::resolve_terminal_cwd_for_repo(
+        &app,
+        Some(&run_id),
+        body.worker_id.as_deref(),
+        body.repo_id.as_deref(),
+        true,
+    )
         .ok()
         .and_then(Result::ok)
         .map(|r| r.cwd);
-    let (actions, _) = crate::project_config::resolved_actions(&project, cwd_opt.as_deref());
+    let (mut actions, _) = crate::project_config::resolved_actions(&project, cwd_opt.as_deref());
+    append_multi_repo_actions(&project, &app, &run_id, body.repo_id.as_deref(), &mut actions);
     let Some(action) = actions.into_iter().find(|a| a.id == action_id) else {
         return Err(fail(StatusCode::NOT_FOUND, format!("action `{action_id}` not found")));
     };
@@ -4001,6 +4318,7 @@ pub async fn trust_run_action(
 #[serde(default)]
 pub struct RunRunActionBody {
     pub worker_id: Option<String>,
+    pub repo_id: Option<String>,
     pub fallback_project_root: bool,
     pub approved_hash: Option<String>,
 }
@@ -4015,10 +4333,11 @@ pub async fn run_run_action(
     let _run = app.known(&run_id)?;
     let project = app.project();
     let body = body.map(|Json(b)| b).unwrap_or_default();
-    let resolved = match super::terms::resolve_terminal_cwd(
+    let resolved = match super::terms::resolve_terminal_cwd_for_repo(
         &app,
         Some(&run_id),
         body.worker_id.as_deref(),
+        body.repo_id.as_deref(),
         body.fallback_project_root,
     )? {
         Ok(r) => r,
@@ -4037,7 +4356,8 @@ pub async fn run_run_action(
                 .into_response());
         }
     };
-    let (actions, _) = crate::project_config::resolved_actions(&project, Some(&resolved.cwd));
+    let (mut actions, _) = crate::project_config::resolved_actions(&project, Some(&resolved.cwd));
+    append_multi_repo_actions(&project, &app, &run_id, body.repo_id.as_deref(), &mut actions);
     let Some(action) = actions.into_iter().find(|a| a.id == action_id) else {
         return Err(fail(StatusCode::NOT_FOUND, format!("action `{action_id}` not found")));
     };
@@ -4267,32 +4587,283 @@ pub async fn multi_repo_task_diff(
 ) -> Reply {
     let project = app.project();
     let repo_id = query.repo.clone();
-    let (diff, stat) = tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
         crate::multi_repo::repo_diff(&project, &id, &repo_id)
     })
     .await
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
     .map_err(|e| fail(StatusCode::NOT_FOUND, format!("{e:#}")))?;
-    ok(json!({ "repo_id": query.repo, "diff": diff, "stat": stat }))
+    let status_code = match res.status.as_str() {
+        "missing_worktree" => StatusCode::CONFLICT,
+        "git_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::OK,
+    };
+    Ok((status_code, Json(json!(res))).into_response())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct CleanupMultiRepoBody {
+    pub force: bool,
 }
 
 pub async fn cleanup_multi_repo_task(
     State(app): State<Arc<App>>,
     UrlPath(id): UrlPath<String>,
+    body: Option<Json<CleanupMultiRepoBody>>,
 ) -> Reply {
     let project = app.project();
-    let res = tokio::task::spawn_blocking(move || crate::multi_repo::cleanup_task(&project, &id))
+    let force = body.map(|Json(b)| b.force).unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || crate::multi_repo::cleanup_task(&project, &id, force))
         .await
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
         .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    let Some((task, removed_worktrees, removed_branches)) = res else {
+    let Some(result) = res else {
         return Err(fail(StatusCode::NOT_FOUND, "multi-repo task not found"));
     };
-    ok(json!({
-        "task": task,
-        "removed_worktrees": removed_worktrees,
-        "removed_branches": removed_branches,
-    }))
+    if !result.ok {
+        let code = if !result.blocked.is_empty() { "cleanup_blocked" } else { "cleanup_failed" };
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": code,
+                "error": result
+                    .blocked
+                    .first()
+                    .or_else(|| result.failed.first())
+                    .and_then(|r| r.reason.clone())
+                    .unwrap_or_else(|| "multi-repo cleanup could not remove all worktrees".into()),
+                "task": result.task,
+                "removed_worktrees": result.removed_worktrees,
+                "removed_branches": result.removed_branches,
+                "blocked": result.blocked,
+                "failed": result.failed,
+                "reports": result.reports,
+            })),
+        )
+            .into_response());
+    }
+    ok(json!(result))
+}
+
+fn multi_repo_pr_prep_path(project: &Path, task_id: &str, repo_id: &str) -> std::path::PathBuf {
+    project
+        .join(".taskmaster/multi-repo/pr-prep")
+        .join(format!("{task_id}-{repo_id}.json"))
+}
+
+fn resolve_multi_repo_entry(
+    project: &Path,
+    task_id: &str,
+    repo_id: &str,
+) -> Result<(crate::multi_repo::MultiRepoTask, crate::multi_repo::MultiRepoEntry), super::ApiError> {
+    let Some(task) = crate::multi_repo::get_task(project, task_id) else {
+        return Err(fail(StatusCode::NOT_FOUND, format!("multi-repo task `{task_id}` not found")));
+    };
+    let Some(entry) = task
+        .repos
+        .iter()
+        .find(|r| r.id == repo_id || r.name == repo_id)
+        .cloned()
+    else {
+        return Err(fail(
+            StatusCode::NOT_FOUND,
+            format!("repo `{repo_id}` not found in multi-repo task `{task_id}`"),
+        ));
+    };
+    Ok((task, entry))
+}
+
+/// `GET /api/multi-repo/tasks/{id}/repos/{repo_id}/pr/prepare` — inspect exact per-repo PR target & head SHA.
+pub async fn multi_repo_get_pr_prepare(
+    State(app): State<Arc<App>>,
+    UrlPath((task_id, repo_id)): UrlPath<(String, String)>,
+) -> Reply {
+    let project = app.project();
+    let (task, entry) = resolve_multi_repo_entry(&project, &task_id, &repo_id)?;
+    let prep_file = multi_repo_pr_prep_path(&project, &task.id, &entry.id);
+    let repo_dir = std::path::PathBuf::from(&entry.repo_path);
+    let branch = entry.branch.clone();
+    let suggested_remote = entry.remote.clone();
+    let suggested_base = entry.publish_target.clone();
+    let default_title = format!("{}: {}", entry.name, task.title);
+    let default_body = format!(
+        "Multi-repo task `{}` ({})\n- repo: `{}`\n- base: `{}` ({})\n- branch: `{}`\n",
+        task.id,
+        task.title,
+        entry.name,
+        entry.base_branch,
+        if entry.base_sha.is_empty() { "unknown" } else { entry.base_sha.as_str() },
+        entry.branch
+    );
+    let payload = tokio::task::spawn_blocking(move || {
+        let remotes = list_git_remotes(&repo_dir);
+        let branches = list_git_branches(&repo_dir);
+        let current_head_sha = resolve_full_sha(&repo_dir, &branch).unwrap_or_default();
+        let prep = load_pr_prep_at(&prep_file);
+        let stale_head = prep
+            .as_ref()
+            .is_some_and(|p| !current_head_sha.is_empty() && p.reviewed_head_sha != current_head_sha);
+        let remote_choice = prep
+            .as_ref()
+            .map(|p| p.remote.clone())
+            .filter(|r| !r.is_empty())
+            .or_else(|| suggested_remote.filter(|r| !r.trim().is_empty()))
+            .or_else(|| if remotes.len() == 1 { remotes.first().cloned() } else { None });
+        let suggested_target_repo = remote_choice
+            .as_deref()
+            .map(|r| remote_target_repo(&repo_dir, r))
+            .filter(|s| !s.is_empty());
+        json!({
+            "task_id": task.id,
+            "repo_id": entry.id,
+            "repo_name": entry.name,
+            "branch": branch,
+            "base_sha": entry.base_sha,
+            "remotes": remotes,
+            "branches": branches,
+            "current_head_sha": current_head_sha,
+            "suggested_remote": remote_choice,
+            "suggested_target_repo": suggested_target_repo,
+            "suggested_base": suggested_base,
+            "suggested_destination_branch": branch,
+            "default_title": default_title,
+            "default_body": default_body,
+            "prep": prep,
+            "stale_head": stale_head,
+        })
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?;
+    ok(payload)
+}
+
+/// `POST /api/multi-repo/tasks/{id}/repos/{repo_id}/pr/prepare` — persist exact reviewed SHA & publish target for one repo.
+pub async fn multi_repo_save_pr_prepare(
+    State(app): State<Arc<App>>,
+    UrlPath((task_id, repo_id)): UrlPath<(String, String)>,
+    Json(mut body): Json<SavePrPrepBody>,
+) -> Reply {
+    let project = app.project();
+    let (task, entry) = resolve_multi_repo_entry(&project, &task_id, &repo_id)?;
+    if body.remote.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && let Some(rem) = entry.remote.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        body.remote = Some(rem.to_string());
+    }
+    if body.base_branch.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && let Some(target) = entry.publish_target.as_deref().filter(|s| !s.trim().is_empty())
+    {
+        body.base_branch = Some(target.to_string());
+    }
+    let prep_file = multi_repo_pr_prep_path(&project, &task.id, &entry.id);
+    let repo_dir = std::path::PathBuf::from(&entry.repo_path);
+    let branch = entry.branch.clone();
+    let default_title = format!("{}: {}", entry.name, task.title);
+    let default_body = format!("Multi-repo task `{}` for repo `{}`", task.id, entry.name);
+    let saved = tokio::task::spawn_blocking(move || {
+        save_pr_prep_blocking(&repo_dir, &prep_file, &branch, &branch, &default_title, &default_body, body)
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
+    .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    ok(json!({ "prep": saved, "stale_head": false, "repo_id": entry.id, "repo_name": entry.name }))
+}
+
+/// `POST /api/multi-repo/tasks/{id}/repos/{repo_id}/pr` — explicitly publish one repo's exact reviewed SHA!
+pub async fn multi_repo_open_pr(
+    State(app): State<Arc<App>>,
+    UrlPath((task_id, repo_id)): UrlPath<(String, String)>,
+    body: Option<Json<OpenPrBody>>,
+) -> Reply {
+    let project = app.project();
+    let (task, entry) = resolve_multi_repo_entry(&project, &task_id, &repo_id)?;
+    let custom = body.map(|Json(b)| b).unwrap_or_default();
+    let prep_file = multi_repo_pr_prep_path(&project, &task.id, &entry.id);
+    let repo_dir = std::path::PathBuf::from(&entry.repo_path);
+    let branch = entry.branch.clone();
+    let default_title = format!("{}: {}", entry.name, task.title);
+    let default_body = format!("Multi-repo task `{}` for repo `{}`", task.id, entry.name);
+    let outcome = tokio::task::spawn_blocking(move || {
+        publish_exact_pr_blocking(
+            &repo_dir,
+            &prep_file,
+            &branch,
+            &branch,
+            &default_title,
+            &default_body,
+            custom,
+        )
+    })
+    .await
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?;
+    match outcome {
+        ExactPrOutcome::Ok {
+            url,
+            reused,
+            target_repo,
+            remote,
+            base_branch,
+            destination_branch,
+            head_sha,
+        } => {
+            if !reused {
+                let dedupe = format!("pr_opened:{}:{}:{url}", task.id, entry.id);
+                super::ops::fire_event_workflows(
+                    &app,
+                    "pr_opened",
+                    &dedupe,
+                    json!({
+                        "task_id": task.id,
+                        "repo_id": entry.id,
+                        "repo_name": entry.name,
+                        "url": url,
+                        "target_repo": target_repo,
+                        "remote": remote,
+                        "base_branch": base_branch,
+                        "destination_branch": destination_branch,
+                        "head_sha": head_sha,
+                    }),
+                )
+                .await;
+            }
+            ok(json!({
+                "task_id": task.id,
+                "repo_id": entry.id,
+                "repo_name": entry.name,
+                "url": url,
+                "reused": reused,
+                "target_repo": target_repo,
+                "remote": remote,
+                "base_branch": base_branch,
+                "destination_branch": destination_branch,
+                "head_sha": head_sha,
+            }))
+        }
+        ExactPrOutcome::StaleHead {
+            reviewed_head_sha,
+            current_head_sha,
+        } => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "stale_head",
+                "error": format!(
+                    "Head moved after review for `{}` ({} -> {}). Re-review the updated diff and re-confirm before publishing.",
+                    entry.name,
+                    &reviewed_head_sha[..reviewed_head_sha.len().min(8)],
+                    &current_head_sha[..current_head_sha.len().min(8)],
+                ),
+                "task_id": task.id,
+                "repo_id": entry.id,
+                "branch": entry.branch,
+                "reviewed_head_sha": reviewed_head_sha,
+                "current_head_sha": current_head_sha,
+            })),
+        )
+            .into_response()),
+        ExactPrOutcome::Err(msg) => Err(fail(StatusCode::CONFLICT, msg)),
+    }
 }
 
 #[derive(Deserialize, Default)]

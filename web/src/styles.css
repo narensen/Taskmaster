@@ -27242,3 +27242,175 @@ a,
   background-color: transparent !important;
   mix-blend-mode: multiply;
 }
+
+/* ==========================================================================
+   Slice 5: Flat sidebar navigation (no boxes, no filled selection tiles)
+   & independent desktop bottom terminal drawer
+   ========================================================================== */
+.shell:is(.theme-light, .theme-dark) .side {
+  padding: 10px 10px;
+  gap: 8px;
+}
+.shell .side > .side-search .palette-hint {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding-inline: 4px;
+}
+.shell .side > .side-search .palette-hint:hover {
+  background: transparent;
+  border-color: var(--line-strong);
+  color: var(--ink);
+}
+.shell .side > .side-search .side-new {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.shell .side > .side-search .side-new:hover {
+  background: transparent;
+  color: var(--ink);
+}
+.shell .side > .nav.destinations {
+  gap: 2px;
+  padding: 4px 0 10px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+}
+.shell .side > .nav.destinations a,
+.shell.theme-dark .side > .nav.destinations a {
+  border: 0;
+  border-radius: 0;
+  background: transparent !important;
+  box-shadow: none;
+  padding: 0 8px 0 10px;
+  color: var(--muted);
+  position: relative;
+}
+.shell .side > .nav.destinations a:hover,
+.shell.theme-dark .side > .nav.destinations a:hover {
+  background: transparent !important;
+  color: var(--ink);
+}
+.shell .side > .nav.destinations a.on,
+.shell.theme-dark .side > .nav.destinations a.on {
+  background: transparent !important;
+  color: var(--ink) !important;
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--ink);
+}
+.shell .side > .nav.destinations a:focus-visible,
+.shell .side .runlist .runrow-link:focus-visible,
+.shell .side .side-bot-row:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+  border-radius: 0;
+}
+.shell .side .group-head {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 10px 8px 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+.shell .side .runlist .runrow,
+.shell.theme-dark .side .runlist .runrow,
+.shell .side .side-bot-row,
+.shell.theme-dark .side .side-bot-row {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+.shell .side .runlist .runrow:hover,
+.shell.theme-dark .side .runlist .runrow:hover,
+.shell .side .side-bot-row:hover,
+.shell.theme-dark .side .side-bot-row:hover {
+  background: transparent !important;
+  color: var(--ink);
+}
+.shell .side .runlist .runrow:hover .run-title,
+.shell .side .side-bot-row:hover {
+  color: var(--ink);
+}
+.shell .side .runlist .runrow.on,
+.shell.theme-dark .side .runlist .runrow.on,
+.shell .side .runlist .runrow.on:hover,
+.shell.theme-dark .side .runlist .runrow.on:hover,
+.shell .side .side-bot-row.on,
+.shell.theme-dark .side .side-bot-row.on {
+  background: transparent !important;
+  color: var(--ink) !important;
+  box-shadow: inset 2px 0 0 var(--ink) !important;
+}
+.shell .side .runlist .runrow.on .run-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+.shell .side .runlist .runrow:hover:not(.on) .runrow-actions {
+  background: var(--bg-side);
+}
+.shell .side .side-bots {
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Desktop independent bottom terminal drawer & multi-repo scope bar */
+.run-desktop-stack {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+}
+.run-desktop-stack > .run-split {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.run-bottom-terminal {
+  flex: 0 0 260px;
+  min-height: 180px;
+  max-height: 46vh;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+  background: var(--bg);
+  min-width: 0;
+}
+.run-bottom-terminal-head {
+  flex: none;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-side);
+}
+.run-bottom-terminal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 12px;
+}
+.run-multi-repo-bar {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+  align-items: center;
+}
+.run-multi-repo-bar button.on {
+  color: var(--ink);
+  border-color: var(--ink);
+  font-weight: 600;
+}

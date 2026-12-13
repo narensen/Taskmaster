@@ -121,6 +121,8 @@ export function LivePreview({
   autoStart = false,
   autoStartNonce = 0,
   route,
+  externalUrl,
+  onClearExternalUrl,
   onRouteChange,
   onStatusChange,
 }: {
@@ -130,6 +132,8 @@ export function LivePreview({
   autoStart?: boolean;
   autoStartNonce?: number;
   route?: string;
+  externalUrl?: string | null;
+  onClearExternalUrl?: () => void;
   onRouteChange?: (route: string) => void;
   onStatusChange?: (view: PreviewView | null) => void;
 }) {
@@ -520,6 +524,60 @@ export function LivePreview({
     attachDesignListeners();
     return detachDesignListeners;
   }, [designMode, frame, attachDesignListeners, detachDesignListeners]);
+
+  if (externalUrl) {
+    return (
+      <section className="live-preview" data-testid="live-preview" data-state="external" data-external-url={externalUrl}>
+        <div className="row between gap wrap">
+          <div className="row gap wrap">
+            <span className="lp-ico" aria-hidden>
+              <MonitorPlay size={14} />
+            </span>
+            <span className="strong">Action preview</span>
+            <span className="small muted" data-testid="live-preview-state">ready</span>
+            <a
+              href={externalUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="small row gap lp-url mono"
+              data-testid="live-preview-url"
+              title="Open exact ready preview URL in a separate tab"
+            >
+              {externalUrl} <Out size={12} aria-hidden />
+            </a>
+          </div>
+          <div className="row gap wrap">
+            <button
+              type="button"
+              className="ghost small"
+              onClick={() => setReloadNonce((n) => n + 1)}
+              title="Reload preview iframe"
+            >
+              <RotateCw size={12} aria-hidden /> Reload
+            </button>
+            {onClearExternalUrl && (
+              <button
+                type="button"
+                className="ghost small"
+                onClick={onClearExternalUrl}
+              >
+                Close URL
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="lp-stage" data-viewport={viewport}>
+          <iframe
+            key={`${externalUrl}-${reloadNonce}`}
+            src={externalUrl}
+            title={`Preview ${externalUrl}`}
+            className="lp-frame"
+            data-testid="live-preview-iframe"
+          />
+        </div>
+      </section>
+    );
+  }
 
   if (!view) return null;
 

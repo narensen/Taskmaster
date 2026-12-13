@@ -18067,6 +18067,7 @@ async fn phase1_workflow_child_completion_approval_cancel_dedupe_recovery_and_ev
         run_count: 0,
         last_run_at: None,
         last_status: None,
+        ..Default::default()
     };
     crate::workflows::upsert_workflow(&tmp.0, crash_wf.clone(), None).unwrap();
     let (mut crash_exec, _) = crate::workflows::begin_execution(
@@ -18389,19 +18390,22 @@ async fn phase2_worktree_actions_trust_invalidation_conflicting_files_and_proces
     let id_a = pa["process"]["id"].as_str().unwrap().to_string();
     let id_b = pb["process"]["id"].as_str().unwrap().to_string();
 
-    // Wait for ready_url detection from PTY output.
-    let mut saw_url_a = None;
+    // Wait for target_url detection from PTY output; because Dev A never listens, ready_url stays null!
+    let mut saw_target_a = None;
+    let mut saw_ready_a = false;
     for _ in 0..40 {
         let (_, list) = call_http(&addr, Some(&tok), "GET", "/api/runs/p2-run/actions?worker_id=page:home", None).await;
         if let Some(p) = list["processes"].as_array().and_then(|a| a.iter().find(|p| p["id"] == id_a))
-            && let Some(u) = p["ready_url"].as_str()
+            && let Some(u) = p["target_url"].as_str()
         {
-            saw_url_a = Some(u.to_string());
+            saw_target_a = Some(u.to_string());
+            saw_ready_a = p["url_ready"].as_bool().unwrap_or(false);
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(saw_url_a.as_deref(), Some("http://127.0.0.1:41999"));
+    assert_eq!(saw_target_a.as_deref(), Some("http://127.0.0.1:41999"));
+    assert!(!saw_ready_a, "printed URL without a listening server must not be marked ready");
 
     // Stop ONLY Dev A -> Dev B remains alive!
     let (st, stopped_a) = call_http(
@@ -18814,7 +18818,8 @@ async fn phase4_provider_handoff_retry_and_git_pr_stale_head_recovery_and_readin
     .await;
     assert_eq!(st, 200);
 
-    // SAFETY: set TASKMASTER_GH only for this mock-host assertion block and restore immediately.
+    // SAFETY: serialize TASKMASTER_GH mutation across parallel async tests.
+    let _gh_lock = TASKMASTER_GH_TEST_LOCK.lock().await;
     unsafe { std::env::set_var("TASKMASTER_GH", &mock_gh); }
     let (st1, first_try) = call_http(&addr, Some(&tok), "POST", "/api/runs/r-pr-test/pr", Some(serde_json::json!({}))).await;
     assert_eq!(st1, 409, "first try must surface PR create failure after push: {first_try}");
@@ -18963,13 +18968,25 @@ async fn phase5_multi_repo_partial_failure_scoped_cleanup_browser_takeover_and_p
     assert_eq!(st, 200, "{diff_a}");
     assert!(diff_a["diff"].as_str().unwrap_or("").contains("updated in multi-repo worktree"), "{diff_a}");
 
-    // Cleanup removes ONLY resources created by this task; pre-existing branch stays intact!
+    // Default cleanup refuses dirty worktree wt_a (preserving README.md and branch_a), while removing clean wt_b!
+    let (st, blocked_clean) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/cleanup"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 409, "dirty wt_a must block default cleanup: {blocked_clean}");
+    assert_eq!(blocked_clean["code"], "cleanup_blocked");
+    assert_eq!(blocked_clean["removed_worktrees"], 1);
+    assert_eq!(blocked_clean["removed_branches"], 1);
+    assert!(wt_a.exists(), "dirty worktree MUST be preserved");
+    assert_eq!(std::fs::read_to_string(wt_a.join("README.md")).unwrap(), "updated in multi-repo worktree\n");
+    let branches_a_mid = git_out(&repo_a.0, &["branch", "--list"]);
+    assert!(branches_a_mid.contains(&branch_a), "branch MUST NOT be deleted while worktree is blocked: {branches_a_mid}");
+
+    // Clean wt_a and retry cleanup: now removes ONLY wt_a; pre-existing branch stays intact!
+    git_out(&wt_a, &["checkout", "--", "README.md"]);
     let (st, cleaned) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/cleanup"), Some(serde_json::json!({}))).await;
     assert_eq!(st, 200, "{cleaned}");
     assert_eq!(cleaned["task"]["status"], "cleaned");
-    assert_eq!(cleaned["removed_worktrees"], 2);
-    assert_eq!(cleaned["removed_branches"], 2);
-    assert!(!wt_a.exists(), "task-created worktree should be removed");
+    assert_eq!(cleaned["removed_worktrees"], 1);
+    assert_eq!(cleaned["removed_branches"], 1);
+    assert!(!wt_a.exists(), "task-created worktree should be removed after cleaning");
     let branches_a = git_out(&repo_a.0, &["branch", "--list"]);
     assert!(branches_a.contains("preexisting-keep"), "pre-existing branch MUST NOT be touched: {branches_a}");
     assert!(!branches_a.contains(&branch_a), "task-created branch should be cleaned up: {branches_a}");
@@ -19040,6 +19057,1428 @@ async fn phase5_multi_repo_partial_failure_scoped_cleanup_browser_takeover_and_p
     assert_eq!(row["branch"], "taskmaster/p5-run");
     assert_eq!(row["merge_readiness"]["state"], "unknown");
 
+    drop(server);
+}
+
+#[tokio::test]
+async fn slice1_safe_worktree_cleanup_blocks_dirty_preserves_preexisting_and_retries() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    let tmp = seeded("slice1-main");
+    let repo_dirty = seeded("slice1-dirty");
+    let repo_clean = seeded("slice1-clean");
+
+    // Pre-existing branch and pre-existing worktree in repo_dirty MUST NEVER be touched.
+    git_out(&repo_dirty.0, &["branch", "keep-preexisting"]);
+    let pre_wt = std::env::temp_dir().join(format!("tm-slice1-prewt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&pre_wt);
+    git_out(&repo_dirty.0, &["worktree", "add", pre_wt.to_str().unwrap(), "keep-preexisting"]);
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    let (st, created) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/multi-repo/tasks",
+        Some(serde_json::json!({
+            "title": "Slice 1 safe cleanup",
+            "repos": [
+                { "name": "dirty-repo", "repo_path": repo_dirty.0.display().to_string(), "publish_target": "main" },
+                { "name": "clean-repo", "repo_path": repo_clean.0.display().to_string(), "publish_target": "main" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{created}");
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    let wt_dirty = std::path::PathBuf::from(created["task"]["repos"][0]["worktree_path"].as_str().unwrap());
+    let branch_dirty = created["task"]["repos"][0]["branch"].as_str().unwrap().to_string();
+    let wt_clean = std::path::PathBuf::from(created["task"]["repos"][1]["worktree_path"].as_str().unwrap());
+    let branch_clean = created["task"]["repos"][1]["branch"].as_str().unwrap().to_string();
+
+    // Introduce ALL THREE kinds of dirty state in repo_dirty: staged, unstaged, and untracked!
+    std::fs::write(wt_dirty.join("staged.txt"), "staged content\n").unwrap();
+    git_out(&wt_dirty, &["add", "staged.txt"]);
+    std::fs::write(wt_dirty.join("README.md"), "unstaged edit\n").unwrap();
+    std::fs::write(wt_dirty.join("untracked.txt"), "brand new untracked\n").unwrap();
+
+    // 1. Default cleanup: removes clean-repo ONLY; blocks dirty-repo and reports staged/unstaged/untracked!
+    let (st, res1) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/cleanup"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 409, "{res1}");
+    assert_eq!(res1["code"], "cleanup_blocked");
+    assert_eq!(res1["removed_worktrees"], 1);
+    assert_eq!(res1["removed_branches"], 1);
+    assert_eq!(res1["blocked"].as_array().unwrap().len(), 1);
+    assert_eq!(res1["failed"].as_array().unwrap().len(), 0);
+    assert_eq!(res1["task"]["status"], "cleanup_blocked");
+
+    // Clean repo was removed, dirty repo + all 3 dirty files + task branch + pre-existing resources survive!
+    assert!(!wt_clean.exists(), "clean worktree should be removed");
+    assert!(!git_out(&repo_clean.0, &["branch", "--list"]).contains(&branch_clean));
+    assert!(wt_dirty.exists(), "dirty worktree MUST survive");
+    assert_eq!(std::fs::read_to_string(wt_dirty.join("staged.txt")).unwrap(), "staged content\n");
+    assert_eq!(std::fs::read_to_string(wt_dirty.join("README.md")).unwrap(), "unstaged edit\n");
+    assert_eq!(std::fs::read_to_string(wt_dirty.join("untracked.txt")).unwrap(), "brand new untracked\n");
+    let dirty_branches = git_out(&repo_dirty.0, &["branch", "--list"]);
+    assert!(dirty_branches.contains(&branch_dirty), "dirty repo branch MUST NOT be deleted: {dirty_branches}");
+    assert!(dirty_branches.contains("keep-preexisting"), "pre-existing branch MUST survive: {dirty_branches}");
+    assert!(pre_wt.exists(), "pre-existing worktree MUST survive");
+
+    let dirty_rep = &res1["reports"][0];
+    assert_eq!(dirty_rep["outcome"], "blocked");
+    let dirty_list: Vec<&str> = dirty_rep["dirty_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(dirty_list.iter().any(|f| f.contains("staged.txt")), "{dirty_rep}");
+    assert!(dirty_list.iter().any(|f| f.contains("README.md")), "{dirty_rep}");
+    assert!(dirty_list.iter().any(|f| f.contains("untracked.txt")), "{dirty_rep}");
+    assert_eq!(res1["reports"][1]["outcome"], "cleaned");
+
+    // 2. Retrying cleanup while still dirty keeps exact recovery state (reports 0 newly removed, still blocked).
+    let (st, res2) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/cleanup"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 409, "{res2}");
+    assert_eq!(res2["removed_worktrees"], 0, "already-cleaned repo must not be double-counted");
+    assert_eq!(res2["removed_branches"], 0);
+    assert_eq!(res2["blocked"].as_array().unwrap().len(), 1);
+    assert!(wt_dirty.exists());
+
+    // 3. Clean up the staged, unstaged, and untracked changes, then retry cleanup -> succeeds cleanly!
+    git_out(&wt_dirty, &["reset", "--hard", "HEAD"]);
+    std::fs::remove_file(wt_dirty.join("untracked.txt")).unwrap();
+    let (st, res3) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{task_id}/cleanup"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{res3}");
+    assert_eq!(res3["ok"], true);
+    assert_eq!(res3["task"]["status"], "cleaned");
+    assert_eq!(res3["removed_worktrees"], 1);
+    assert_eq!(res3["removed_branches"], 1);
+    assert!(!wt_dirty.exists(), "dirty worktree removed cleanly once clean");
+    let final_branches = git_out(&repo_dirty.0, &["branch", "--list"]);
+    assert!(!final_branches.contains(&branch_dirty), "task branch removed once worktree removed: {final_branches}");
+    assert!(final_branches.contains("keep-preexisting"), "pre-existing branch STILL intact: {final_branches}");
+    assert!(pre_wt.exists(), "pre-existing worktree STILL intact");
+
+    let _ = git_out(&repo_dirty.0, &["worktree", "remove", "--force", pre_wt.to_str().unwrap()]);
+    drop(server);
+}
+
+#[tokio::test]
+async fn slice2_exact_sha_pr_publish_refuses_moved_head_checks_target_base_and_resumes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    let tmp = seeded("slice2-exact-pr");
+    let pid = std::process::id();
+    let bare_up = std::env::temp_dir().join(format!("tm-s2-up-{pid}"));
+    let bare_fork = std::env::temp_dir().join(format!("tm-s2-fork-{pid}"));
+    let _ = std::fs::remove_dir_all(&bare_up);
+    let _ = std::fs::remove_dir_all(&bare_fork);
+    std::fs::create_dir_all(&bare_up).unwrap();
+    std::fs::create_dir_all(&bare_fork).unwrap();
+    git_out(&bare_up, &["init", "--bare"]);
+    git_out(&bare_fork, &["init", "--bare"]);
+    git_out(&tmp.0, &["remote", "add", "upstream", bare_up.to_str().unwrap()]);
+    git_out(&tmp.0, &["remote", "add", "fork", bare_fork.to_str().unwrap()]);
+    git_out(&tmp.0, &["branch", "release/v2"]);
+    git_out(&tmp.0, &["branch", "release/v3"]);
+
+    let base_sha = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["checkout", "-b", "taskmaster/s2-run"]);
+    std::fs::write(tmp.0.join("feature.txt"), "commit-1\n").unwrap();
+    git_out(&tmp.0, &["add", "feature.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "s2 commit 1"]);
+    let sha_v1 = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["checkout", "-"]);
+
+    let records = Records::files(&tmp.0);
+    records
+        .save_events(
+            "s2-run",
+            &[
+                tm_core::Event::PlanReady(plan(&[("a", &[])])),
+                tm_core::Event::PlanApproved,
+                tm_core::Event::WorkerFinished { page: "a".into(), outcome: tm_core::WorkerOutcome::Passed },
+                tm_core::Event::ReviewFinished { findings: vec![] },
+                tm_core::Event::VerifyFinished { ok: true, failing: std::collections::BTreeMap::new() },
+            ],
+        )
+        .unwrap();
+    records
+        .save_meta(
+            "s2-run",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: Some("taskmaster/s2-run".into()),
+                base: Some(base_sha),
+                template: None,
+                focused: false,
+                computer_use: None,
+            },
+        )
+        .unwrap();
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    // 1. Prepare PR for non-origin remote `upstream`, non-default base `release/v2`, custom destination branch & target_repo.
+    let (st, prep1) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s2-run/pr/prepare",
+        Some(serde_json::json!({
+            "target_repo": "acme/core",
+            "remote": "upstream",
+            "base_branch": "release/v2",
+            "destination_branch": "pub/s2-feature"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{prep1}");
+    assert_eq!(prep1["prep"]["reviewed_head_sha"], sha_v1);
+    assert_eq!(prep1["prep"]["target_repo"], "acme/core");
+    assert_eq!(prep1["prep"]["destination_branch"], "pub/s2-feature");
+
+    // 2. Branch moves AFTER review -> publish MUST refuse with 409 stale_head and push NOTHING!
+    git_out(&tmp.0, &["checkout", "taskmaster/s2-run"]);
+    std::fs::write(tmp.0.join("feature.txt"), "commit-2\n").unwrap();
+    git_out(&tmp.0, &["add", "feature.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "s2 commit 2"]);
+    let sha_v2 = git_out(&tmp.0, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&tmp.0, &["checkout", "-"]);
+
+    let (st, stale) = call_http(&addr, Some(&tok), "POST", "/api/runs/s2-run/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st, 409, "{stale}");
+    assert_eq!(stale["code"], "stale_head");
+    assert_eq!(stale["reviewed_head_sha"], sha_v1);
+    assert_eq!(stale["current_head_sha"], sha_v2);
+    let ls_empty = git_out(&bare_up, &["branch", "--list"]);
+    assert!(ls_empty.trim().is_empty(), "stale head must NOT push anything: {ls_empty}");
+
+    // 3. Re-prepare at sha_v2 and publish through fake `gh` that fails first create (after push!), then succeeds.
+    let (st, prep2) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s2-run/pr/prepare",
+        Some(serde_json::json!({
+            "target_repo": "acme/core",
+            "remote": "upstream",
+            "base_branch": "release/v2",
+            "destination_branch": "pub/s2-feature"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{prep2}");
+    assert_eq!(prep2["prep"]["reviewed_head_sha"], sha_v2);
+
+    let mock_gh = tmp.0.join("mock-gh-s2.sh");
+    let gh_log = tmp.0.join("gh-s2-log.txt");
+    std::fs::write(
+        &mock_gh,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then echo '{{\"login\":\"tester\"}}'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then echo '[]'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n  printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> {log}\n  n=$(wc -l < {log} | tr -d ' ')\n  if [ \"$n\" -eq 1 ]; then echo 'host 503 temporary failure' >&2; exit 1; fi\n  echo \"https://example.invalid/acme/core/pull/$n\"\n  exit 0\nfi\nexit 0\n",
+            log = gh_log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let _gh_lock = TASKMASTER_GH_TEST_LOCK.lock().await;
+    unsafe { std::env::set_var("TASKMASTER_GH", &mock_gh); }
+    // First attempt: exact SHA push succeeds & verified via ls-remote, PR create fails (409).
+    let (st1, r1) = call_http(&addr, Some(&tok), "POST", "/api/runs/s2-run/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st1, 409, "{r1}");
+    assert_eq!(
+        git_out(&bare_up, &["rev-parse", "refs/heads/pub/s2-feature"]).trim(),
+        sha_v2,
+        "exact reviewed SHA must be pushed to destination_branch"
+    );
+
+    // Retry: resumes from recorded push without re-pushing and creates PR #2.
+    let (st2, r2) = call_http(&addr, Some(&tok), "POST", "/api/runs/s2-run/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st2, 200, "{r2}");
+    assert_eq!(r2["url"], "https://example.invalid/acme/core/pull/2");
+    assert_eq!(r2["head_sha"], sha_v2);
+    assert_eq!(r2["base_branch"], "release/v2");
+    assert_eq!(r2["target_repo"], "acme/core");
+    assert_eq!(r2["destination_branch"], "pub/s2-feature");
+    assert_eq!(r2["reused"], false);
+
+    // Calling again with identical target+base+SHA reuses PR #2 without calling gh pr create.
+    let (st3, r3) = call_http(&addr, Some(&tok), "POST", "/api/runs/s2-run/pr", Some(serde_json::json!({}))).await;
+    assert_eq!(st3, 200, "{r3}");
+    assert_eq!(r3["url"], "https://example.invalid/acme/core/pull/2");
+    assert_eq!(r3["reused"], true);
+
+    // 4. Changing `base_branch` to `release/v3` MUST NOT return old PR #2 — opens a fresh PR for `release/v3`!
+    let (st4, r4) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s2-run/pr",
+        Some(serde_json::json!({
+            "target_repo": "acme/core",
+            "remote": "upstream",
+            "base_branch": "release/v3",
+            "destination_branch": "pub/s2-feature"
+        })),
+    )
+    .await;
+    assert_eq!(st4, 200, "{r4}");
+    assert_eq!(r4["reused"], false, "changing base_branch MUST NOT reuse old PR: {r4}");
+    assert_eq!(r4["url"], "https://example.invalid/acme/core/pull/3");
+    assert_eq!(r4["base_branch"], "release/v3");
+
+    // 5. Changing `remote` / `target_repo` to `fork` (`acme/fork`) MUST NOT reuse PR #3 and MUST push to `fork`!
+    let (st5, r5) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s2-run/pr",
+        Some(serde_json::json!({
+            "target_repo": "acme/fork",
+            "remote": "fork",
+            "base_branch": "release/v3",
+            "destination_branch": "pub/s2-feature"
+        })),
+    )
+    .await;
+    assert_eq!(st5, 200, "{r5}");
+    assert_eq!(r5["reused"], false, "changing target_repo/remote MUST NOT reuse old PR: {r5}");
+    assert_eq!(r5["url"], "https://example.invalid/acme/core/pull/4");
+    assert_eq!(
+        git_out(&bare_fork, &["rev-parse", "refs/heads/pub/s2-feature"]).trim(),
+        sha_v2,
+        "exact reviewed SHA must be pushed to fork remote"
+    );
+
+    // 6. Non-fast-forward rejection: advance `bare_fork` ref to an unrelated commit -> MUST fail cleanly, NEVER force-push!
+    let divergent_clone = std::env::temp_dir().join(format!("tm-s2-div-{pid}"));
+    let _ = std::fs::remove_dir_all(&divergent_clone);
+    git_out(&tmp.0, &["clone", bare_fork.to_str().unwrap(), divergent_clone.to_str().unwrap()]);
+    git_out(&divergent_clone, &["config", "user.email", "t@example.com"]);
+    git_out(&divergent_clone, &["config", "user.name", "t"]);
+    git_out(&divergent_clone, &["checkout", "pub/s2-feature"]);
+    std::fs::write(divergent_clone.join("remote-ahead.txt"), "ahead\n").unwrap();
+    git_out(&divergent_clone, &["add", "remote-ahead.txt"]);
+    git_out(&divergent_clone, &["commit", "-m", "remote ahead"]);
+    let remote_ahead_sha = git_out(&divergent_clone, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&divergent_clone, &["push", "origin", "pub/s2-feature"]);
+
+    // Make a divergent local commit on s2-run, re-prepare, and try to publish to `fork`: must fail cleanly without force-push!
+    git_out(&tmp.0, &["checkout", "taskmaster/s2-run"]);
+    std::fs::write(tmp.0.join("local-div.txt"), "diverged\n").unwrap();
+    git_out(&tmp.0, &["add", "local-div.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "local diverged"]);
+    git_out(&tmp.0, &["checkout", "-"]);
+    let (st_p3, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s2-run/pr/prepare",
+        Some(serde_json::json!({
+            "target_repo": "acme/fork",
+            "remote": "fork",
+            "base_branch": "release/v3",
+            "destination_branch": "pub/s2-feature"
+        })),
+    )
+    .await;
+    assert_eq!(st_p3, 200);
+    let (st_nff, nff) = call_http(&addr, Some(&tok), "POST", "/api/runs/s2-run/pr", Some(serde_json::json!({}))).await;
+    unsafe { std::env::remove_var("TASKMASTER_GH"); }
+    assert_eq!(st_nff, 409, "non-fast-forward must fail cleanly, never force-push: {nff}");
+    assert_eq!(
+        git_out(&bare_fork, &["rev-parse", "refs/heads/pub/s2-feature"]).trim(),
+        remote_ahead_sha,
+        "remote ref MUST NOT be overwritten by force-push"
+    );
+
+    let log_text = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(log_text.contains("--repo acme/core") && log_text.contains("--base release/v2"), "{log_text}");
+    assert!(log_text.contains("--base release/v3") && log_text.contains("--repo acme/fork"), "{log_text}");
+    assert!(log_text.contains("--head pub/s2-feature"), "{log_text}");
+
+    let _ = std::fs::remove_dir_all(&bare_up);
+    let _ = std::fs::remove_dir_all(&bare_fork);
+    let _ = std::fs::remove_dir_all(&divergent_clone);
+    drop(server);
+}
+
+static TASKMASTER_GH_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+#[tokio::test]
+async fn slice3_workflow_restart_mid_child_approval_schedule_concurrency_and_version_pinning() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Notify;
+    use tm_harness::{Harness, HarnessEvent, PermissionGate, RunSummary, Usage, WorkerTask};
+
+    async fn call_http_raw(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        payload: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        call_http_raw(addr, token, method, path, &[], &payload).await
+    }
+
+    struct DelayedPlanHarness {
+        hold: Arc<AtomicBool>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Harness for DelayedPlanHarness {
+        fn id(&self) -> &'static str {
+            "claude"
+        }
+        async fn run(
+            &self,
+            task: WorkerTask,
+            _gate: Arc<dyn PermissionGate>,
+            events: tokio::sync::mpsc::Sender<HarnessEvent>,
+        ) -> anyhow::Result<RunSummary> {
+            if self.hold.load(Ordering::SeqCst) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.release.notified(),
+                )
+                .await;
+            }
+            if task.brief.contains("Plan ") || task.brief.contains("output JSON") {
+                let p = serde_json::to_string(&plan(&[("a", &[])])).unwrap();
+                let _ = events.send(HarnessEvent::Text { text: p }).await;
+            } else {
+                let f = task.cwd.join("app/a/index.ts");
+                if let Some(parent) = f.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(f, "export const s3 = 1;\n")?;
+                let _ = events.send(HarnessEvent::Text { text: "done".into() }).await;
+            }
+            Ok(RunSummary {
+                ok: true,
+                usage: Usage::default(),
+                cost_usd: Some(0.0),
+                denied: 0,
+                freed: None,
+                requests: None,
+            })
+        }
+    }
+
+    let tmp = seeded("slice3-workflows");
+    let hold = Arc::new(AtomicBool::new(true));
+    let release = Arc::new(Notify::new());
+
+    let start_server = |project: &std::path::Path, hold: Arc<AtomicBool>, release: Arc<Notify>| {
+        let project = project.to_path_buf();
+        async move {
+            let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&project)).unwrap());
+            let code = auth.code().to_string();
+            let mut options = crate::api::ServerOptions::new(&project, "127.0.0.1:0".parse().unwrap(), auth);
+            options.harness = Arc::new(move |_| {
+                Ok(Arc::new(DelayedPlanHarness {
+                    hold: hold.clone(),
+                    release: release.clone(),
+                }) as Arc<dyn Harness>)
+            });
+            let server = crate::api::Server::serve(options).await.unwrap();
+            let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+            let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+            let tok = paired["token"].as_str().unwrap().to_string();
+            (server, addr, tok)
+        }
+    };
+
+    let (server1, addr1, tok1) = start_server(&tmp.0, hold.clone(), release.clone()).await;
+
+    let (st, set_res) = call_http(
+        &addr1,
+        Some(&tok1),
+        "POST",
+        "/api/settings",
+        Some(serde_json::json!({
+            "roles": {
+                "master": "claude",
+                "mid": "claude",
+                "worker": "claude",
+                "reviewer": "claude",
+                "verifier": "claude"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{set_res}");
+
+    // 1. Delayed child run + daemon restart while child is still active!
+    let restart_marker = tmp.0.join("s3_restart_after_child.txt");
+    let (st, wf_child) = call_http(
+        &addr1,
+        Some(&tok1),
+        "POST",
+        "/api/workflows",
+        Some(serde_json::json!({
+            "name": "Restart child test",
+            "trigger": "manual",
+            "steps": [
+                { "id": "run-step", "name": "Child", "kind": "run", "command_or_prompt": "Build s3", "auto_approve": true },
+                { "id": "after-step", "name": "After", "kind": "shell", "condition": "on_success", "command_or_prompt": format!("echo resumed >> {}", restart_marker.display()) }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{wf_child}");
+    let wf_child_id = wf_child["workflow"]["id"].as_str().unwrap().to_string();
+
+    let (st, trig) = call_http(&addr1, Some(&tok1), "POST", &format!("/api/workflows/{wf_child_id}/trigger"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{trig}");
+    let exec_child_id = trig["execution"]["id"].as_str().unwrap().to_string();
+    assert_eq!(trig["execution"]["status"], "waiting_child");
+    let child_run_id = trig["execution"]["steps"][0]["child_run_id"].as_str().unwrap().to_string();
+    assert!(!restart_marker.exists(), "on_success MUST NOT run while child is active");
+
+    // Simulate daemon crash/restart while child run was still active:
+    // stop server1, write the exact persisted pre-restart `waiting_child` execution state plus
+    // the child run's completed on-disk events/status, then boot server2 and confirm automatic resume!
+    drop(server1);
+    hold.store(false, Ordering::SeqCst);
+    release.notify_waiters();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let recs = Records::files(&tmp.0);
+    recs.save_events(
+        &child_run_id,
+        &[
+            tm_core::Event::PlanReady(plan(&[("a", &[])])),
+            tm_core::Event::PlanApproved,
+            tm_core::Event::WorkerFinished { page: "a".into(), outcome: tm_core::WorkerOutcome::Passed },
+            tm_core::Event::ReviewFinished { findings: vec![] },
+            tm_core::Event::VerifyFinished { ok: true, failing: std::collections::BTreeMap::new() },
+        ],
+    )
+    .unwrap();
+    recs.save_status(&child_run_id, &serde_json::json!({ "ok": true, "cancelled": false }))
+        .unwrap();
+    let mut persisted_exec = crate::workflows::get_execution(&tmp.0, &exec_child_id).unwrap();
+    persisted_exec.status = "waiting_child".into();
+    persisted_exec.ok = false;
+    persisted_exec.finished_at.clear();
+    persisted_exec.current_step = 0;
+    persisted_exec.steps[0].status = "waiting_child".into();
+    persisted_exec.steps[0].child_outcome = Some("active".into());
+    persisted_exec.steps[0].error = None;
+    persisted_exec.steps[1].status = "pending".into();
+    crate::workflows::save_execution(&tmp.0, persisted_exec).unwrap();
+
+    let (server2, addr2, tok2) = start_server(&tmp.0, hold.clone(), release.clone()).await;
+    let mut resumed_ok = false;
+    for _ in 0..40 {
+        if let Some(ex) = crate::workflows::get_execution(&tmp.0, &exec_child_id)
+            && ex.status == "ok"
+        {
+            resumed_ok = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(resumed_ok, "restarted daemon MUST resume waiting_child and complete workflow");
+    assert!(restart_marker.exists(), "on_success shell step must run after child completes");
+
+    // 2. HMAC Webhook verification + duplicate delivery deduplication!
+    let hook_marker = tmp.0.join("s3_webhook.txt");
+    let (st, wf_hook) = call_http(
+        &addr2,
+        Some(&tok2),
+        "POST",
+        "/api/workflows",
+        Some(serde_json::json!({
+            "name": "Signed webhook",
+            "trigger": "webhook",
+            "webhook_secret": "s3-top-secret",
+            "steps": [{ "id": "h1", "name": "Hook", "kind": "shell", "command_or_prompt": format!("echo hook >> {}", hook_marker.display()) }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{wf_hook}");
+    let wf_hook_id = wf_hook["workflow"]["id"].as_str().unwrap().to_string();
+    let hook_body = r#"{"event":"push","sha":"abc"}"#;
+    let bad_sig = crate::workflows::sign_webhook_hmac("wrong-secret", hook_body.as_bytes());
+    let (st_bad, _) = call_http_raw(
+        &addr2,
+        None,
+        "POST",
+        &format!("/api/workflows/{wf_hook_id}/webhook"),
+        &[("x-hub-signature-256", &bad_sig), ("x-taskmaster-delivery", "deliv-1")],
+        hook_body,
+    )
+    .await;
+    assert_eq!(st_bad, 401, "invalid HMAC signature must be rejected");
+
+    let good_sig = crate::workflows::sign_webhook_hmac("s3-top-secret", hook_body.as_bytes());
+    let (st_ok1, h1) = call_http_raw(
+        &addr2,
+        None,
+        "POST",
+        &format!("/api/workflows/{wf_hook_id}/webhook"),
+        &[("x-hub-signature-256", &good_sig), ("x-taskmaster-delivery", "deliv-1")],
+        hook_body,
+    )
+    .await;
+    assert_eq!(st_ok1, 200, "{h1}");
+    assert_eq!(h1["deduplicated"], false);
+    let (st_ok2, h2) = call_http_raw(
+        &addr2,
+        None,
+        "POST",
+        &format!("/api/workflows/{wf_hook_id}/webhook"),
+        &[("x-hub-signature-256", &good_sig), ("x-taskmaster-delivery", "deliv-1")],
+        hook_body,
+    )
+    .await;
+    assert_eq!(st_ok2, 200, "{h2}");
+    assert_eq!(h2["deduplicated"], true);
+    assert_eq!(h2["execution"]["id"], h1["execution"]["id"]);
+    assert_eq!(std::fs::read_to_string(&hook_marker).unwrap().lines().count(), 1);
+
+    // 3. Explicit human approval step + bounded concurrency (max_concurrency: 1) + definition version pinning + restart survival!
+    let v_marker = tmp.0.join("s3_versioned.txt");
+    let (st, wf_ap) = call_http(
+        &addr2,
+        Some(&tok2),
+        "POST",
+        "/api/workflows",
+        Some(serde_json::json!({
+            "name": "Gated deploy",
+            "trigger": "manual",
+            "max_concurrency": 1,
+            "steps": [
+                { "id": "pre", "name": "Prep", "kind": "shell", "command_or_prompt": format!("echo pre >> {}", v_marker.display()) },
+                { "id": "gate", "name": "Approve", "kind": "approval", "condition": "on_success", "command_or_prompt": "Approve deploy?" },
+                { "id": "ship", "name": "Ship", "kind": "shell", "condition": "on_success", "command_or_prompt": format!("echo v1_ship >> {}", v_marker.display()) }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{wf_ap}");
+    let wf_ap_id = wf_ap["workflow"]["id"].as_str().unwrap().to_string();
+    assert_eq!(wf_ap["workflow"]["version"], 1);
+
+    let (st, ex1) = call_http(&addr2, Some(&tok2), "POST", &format!("/api/workflows/{wf_ap_id}/trigger"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{ex1}");
+    let ex1_id = ex1["execution"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ex1["execution"]["status"], "waiting_human_approval");
+    assert_eq!(ex1["execution"]["definition_version"], 1);
+    assert_eq!(ex1["execution"]["checkpointed_steps"], serde_json::json!([0]));
+
+    // Bounded concurrency: 2nd concurrent run MUST be rejected with 409 concurrency_limit!
+    let (st_lim, lim) = call_http(&addr2, Some(&tok2), "POST", &format!("/api/workflows/{wf_ap_id}/trigger"), Some(serde_json::json!({}))).await;
+    assert_eq!(st_lim, 409, "{lim}");
+    assert_eq!(lim["code"], "concurrency_limit");
+    assert_eq!(lim["max_concurrency"], 1);
+
+    // Edit workflow to v2 while ex1 is still waiting for human approval!
+    let (st, wf_ap_v2) = call_http(
+        &addr2,
+        Some(&tok2),
+        "POST",
+        "/api/workflows",
+        Some(serde_json::json!({
+            "id": wf_ap_id,
+            "name": "Gated deploy",
+            "trigger": "manual",
+            "max_concurrency": 1,
+            "steps": [
+                { "id": "pre", "name": "Prep", "kind": "shell", "command_or_prompt": format!("echo pre >> {}", v_marker.display()) },
+                { "id": "gate", "name": "Approve", "kind": "approval", "condition": "on_success", "command_or_prompt": "Approve v2?" },
+                { "id": "ship", "name": "Ship", "kind": "shell", "condition": "on_success", "command_or_prompt": format!("echo v2_ship >> {}", v_marker.display()) }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{wf_ap_v2}");
+    assert_eq!(wf_ap_v2["workflow"]["version"], 2);
+
+    // Restart daemon while ex1 is awaiting human approval — MUST stay waiting_human_approval!
+    drop(server2);
+    let (server3, addr3, tok3) = start_server(&tmp.0, hold.clone(), release.clone()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let ex1_after_restart = crate::workflows::get_execution(&tmp.0, &ex1_id).unwrap();
+    assert_eq!(ex1_after_restart.status, "waiting_human_approval");
+
+    // Approve ex1: MUST run v1_ship (pinned to v1!) and persist approval decision + checkpoints!
+    let (st, approved1) = call_http(
+        &addr3,
+        Some(&tok3),
+        "POST",
+        &format!("/api/workflows/executions/{ex1_id}/approve"),
+        Some(serde_json::json!({ "decision": "approve", "note": "looks good" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{approved1}");
+    assert_eq!(approved1["execution"]["status"], "ok");
+    assert_eq!(approved1["execution"]["definition_version"], 1);
+    assert_eq!(approved1["execution"]["steps"][1]["approval_decision"], "approved");
+    assert_eq!(approved1["execution"]["steps"][1]["approval_note"], "looks good");
+    assert_eq!(approved1["execution"]["checkpointed_steps"], serde_json::json!([0, 1, 2]));
+    let v_text = std::fs::read_to_string(&v_marker).unwrap();
+    assert!(v_text.contains("v1_ship"), "in-flight v1 execution must use v1 snapshot: {v_text}");
+    assert!(!v_text.contains("v2_ship"), "in-flight v1 execution must NOT use v2: {v_text}");
+
+    // Trigger ex2 (now allowed since active == 0) -> uses v2 snapshot!
+    let (st, ex2) = call_http(&addr3, Some(&tok3), "POST", &format!("/api/workflows/{wf_ap_id}/trigger"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{ex2}");
+    let ex2_id = ex2["execution"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ex2["execution"]["definition_version"], 2);
+    let (st, approved2) = call_http(
+        &addr3,
+        Some(&tok3),
+        "POST",
+        &format!("/api/workflows/executions/{ex2_id}/approve"),
+        Some(serde_json::json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{approved2}");
+    assert_eq!(approved2["execution"]["status"], "ok");
+    let v_text2 = std::fs::read_to_string(&v_marker).unwrap();
+    assert!(v_text2.contains("v2_ship"), "new execution must run v2: {v_text2}");
+
+    // Test rejection branch: ex3 rejected -> step 2 skipped, execution failed, decision persisted!
+    let (st, ex3) = call_http(&addr3, Some(&tok3), "POST", &format!("/api/workflows/{wf_ap_id}/trigger"), Some(serde_json::json!({}))).await;
+    assert_eq!(st, 200, "{ex3}");
+    let ex3_id = ex3["execution"]["id"].as_str().unwrap().to_string();
+    let (st, rejected3) = call_http(
+        &addr3,
+        Some(&tok3),
+        "POST",
+        &format!("/api/workflows/executions/{ex3_id}/approve"),
+        Some(serde_json::json!({ "decision": "reject", "note": "hold release" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{rejected3}");
+    assert_eq!(rejected3["execution"]["status"], "failed");
+    assert_eq!(rejected3["execution"]["steps"][1]["approval_decision"], "rejected");
+    assert_eq!(rejected3["execution"]["steps"][2]["status"], "skipped");
+
+    // 4. Scheduled workflow (`trigger: "schedule"`): due immediately -> supervisor runs it once and advances `next_run_at`!
+    let sched_marker = tmp.0.join("s3_scheduled.txt");
+    let (st, wf_sched) = call_http(
+        &addr3,
+        Some(&tok3),
+        "POST",
+        "/api/workflows",
+        Some(serde_json::json!({
+            "name": "Scheduled ping",
+            "trigger": "schedule",
+            "schedule_interval_secs": 3600,
+            "next_run_at": "2020-01-01T00:00:00Z",
+            "steps": [{ "id": "s1", "name": "Ping", "kind": "shell", "command_or_prompt": format!("echo tick >> {}", sched_marker.display()) }]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{wf_sched}");
+    let wf_sched_id = wf_sched["workflow"]["id"].as_str().unwrap().to_string();
+    for _ in 0..30 {
+        if sched_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(sched_marker.exists(), "scheduled workflow did not fire when due");
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(
+        std::fs::read_to_string(&sched_marker).unwrap().lines().count(),
+        1,
+        "scheduled workflow must fire only once per due window"
+    );
+    let saved_sched = crate::workflows::list_workflows(&tmp.0)
+        .into_iter()
+        .find(|w| w.id == wf_sched_id)
+        .unwrap();
+    assert!(
+        saved_sched.next_run_at.as_deref().unwrap_or("") > "2020-01-01T00:00:00Z",
+        "next_run_at must advance after firing: {:?}",
+        saved_sched.next_run_at
+    );
+
+    drop(server3);
+}
+
+#[tokio::test]
+async fn slice4_multi_repo_conflicting_filenames_different_bases_commands_diffs_handoff_and_delegation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    let tmp = seeded("slice4-main");
+    let repo_a = seeded("slice4-repo-a");
+    let repo_b = seeded("slice4-repo-b");
+    let pid = std::process::id();
+
+    // Conflicting filename `config.txt` across main project, repo_a (base `main`), and repo_b (base `release/v2`).
+    std::fs::write(tmp.0.join("config.txt"), "MAIN_PROJECT_DO_NOT_USE\n").unwrap();
+    git_out(&tmp.0, &["add", "config.txt"]);
+    git_out(&tmp.0, &["commit", "-m", "main config"]);
+
+    std::fs::write(repo_a.0.join("config.txt"), "API_BASE\n").unwrap();
+    git_out(&repo_a.0, &["add", "config.txt"]);
+    git_out(&repo_a.0, &["commit", "-m", "api base config"]);
+    let base_a_branch = git_out(&repo_a.0, &["rev-parse", "--abbrev-ref", "HEAD"]).trim().to_string();
+    let base_a_sha = git_out(&repo_a.0, &["rev-parse", "HEAD"]).trim().to_string();
+
+    git_out(&repo_b.0, &["checkout", "-b", "release/v2"]);
+    std::fs::write(repo_b.0.join("config.txt"), "WEB_BASE\n").unwrap();
+    git_out(&repo_b.0, &["add", "config.txt"]);
+    git_out(&repo_b.0, &["commit", "-m", "web release/v2 config"]);
+    let base_b_sha = git_out(&repo_b.0, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Local bare remotes (no real Git host!).
+    let bare_a = std::env::temp_dir().join(format!("tm-s4-bare-a-{pid}"));
+    let bare_b = std::env::temp_dir().join(format!("tm-s4-bare-b-{pid}"));
+    let _ = std::fs::remove_dir_all(&bare_a);
+    let _ = std::fs::remove_dir_all(&bare_b);
+    std::fs::create_dir_all(&bare_a).unwrap();
+    std::fs::create_dir_all(&bare_b).unwrap();
+    git_out(&bare_a, &["init", "--bare"]);
+    git_out(&bare_b, &["init", "--bare"]);
+    git_out(&repo_a.0, &["remote", "add", "upstream_a", bare_a.to_str().unwrap()]);
+    git_out(&repo_b.0, &["remote", "add", "upstream_b", bare_b.to_str().unwrap()]);
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    // 1. Create multi-repo task with separate base branches, pinned SHAs, test commands, and publish targets!
+    let (st, mr) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/multi-repo/tasks",
+        Some(serde_json::json!({
+            "title": "Cross-repo config update",
+            "repos": [
+                {
+                    "name": "api",
+                    "repo_path": repo_a.0.display().to_string(),
+                    "base_branch": base_a_branch,
+                    "remote": "upstream_a",
+                    "publish_target": base_a_branch,
+                    "test_command": "cat config.txt > ../test_out_a.txt && cat config.txt"
+                },
+                {
+                    "name": "web",
+                    "repo_path": repo_b.0.display().to_string(),
+                    "base_branch": "release/v2",
+                    "remote": "upstream_b",
+                    "publish_target": "release/v2",
+                    "test_command": "cat config.txt > ../test_out_b.txt && cat config.txt"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200, "{mr}");
+    let tid = mr["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(mr["task"]["repos"][0]["base_sha"], base_a_sha);
+    assert_eq!(mr["task"]["repos"][1]["base_sha"], base_b_sha);
+    let wt_a = std::path::PathBuf::from(mr["task"]["repos"][0]["worktree_path"].as_str().unwrap());
+    let wt_b = std::path::PathBuf::from(mr["task"]["repos"][1]["worktree_path"].as_str().unwrap());
+
+    // Bind a seeded Direct Agent run to `tid` so we can test actions, terminals, handoffs, and delegation deterministically!
+    let records = Records::files(&tmp.0);
+    records
+        .save_events("s4-run", &[tm_core::Event::PlanReady(plan(&[("a", &[])]))])
+        .unwrap();
+    records
+        .save_meta(
+            "s4-run",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: None,
+                base: None,
+                template: None,
+                focused: false,
+                computer_use: None,
+            },
+        )
+        .unwrap();
+    records
+        .save_request(
+            "s4-run",
+            &crate::RunRequest {
+                prompt: Some("Update config.txt across api and web".into()),
+                roles: crate::Roles {
+                    worker: "claude".into(),
+                    mid: "claude".into(),
+                    master: "claude".into(),
+                    reviewer: "claude".into(),
+                    verifier: "claude".into(),
+                },
+                mode: crate::RunMode::Agent,
+                permission_mode: Some(tm_harness::PermissionMode::Supervised),
+                multi_repo_task_id: Some(tid.clone()),
+                ..crate::RunRequest::default()
+            },
+        )
+        .unwrap();
+
+    let (st, detail) = call_http(&addr, Some(&tok), "GET", "/api/runs/s4-run", None).await;
+    assert_eq!(st, 200, "{detail}");
+    assert_eq!(detail["multi_repo_task_id"], tid);
+    assert_eq!(detail["multi_repo_task"]["repos"].as_array().unwrap().len(), 2);
+
+    // 2. Clean diff status first, then conflicting edits + untracked file!
+    let (st, clean_diff) = call_http(&addr, Some(&tok), "GET", &format!("/api/multi-repo/tasks/{tid}/diff?repo=r1"), None).await;
+    assert_eq!(st, 200, "{clean_diff}");
+    assert_eq!(clean_diff["status"], "clean");
+
+    std::fs::write(wt_a.join("config.txt"), "API_UPDATED\n").unwrap();
+    std::fs::write(wt_a.join("untracked_api.txt"), "brand new\n").unwrap();
+    std::fs::write(wt_b.join("config.txt"), "WEB_UPDATED\n").unwrap();
+
+    let (st, diff_a) = call_http(&addr, Some(&tok), "GET", &format!("/api/multi-repo/tasks/{tid}/diff?repo=r1"), None).await;
+    assert_eq!(st, 200, "{diff_a}");
+    assert_eq!(diff_a["status"], "has_changes");
+    assert!(diff_a["diff"].as_str().unwrap_or("").contains("API_UPDATED"), "{diff_a}");
+    assert!(!diff_a["diff"].as_str().unwrap_or("").contains("WEB_UPDATED"), "{diff_a}");
+    assert!(diff_a["untracked_files"].as_array().unwrap().iter().any(|v| v == "untracked_api.txt"), "{diff_a}");
+
+    let (st, diff_b) = call_http(&addr, Some(&tok), "GET", &format!("/api/multi-repo/tasks/{tid}/diff?repo=r2"), None).await;
+    assert_eq!(st, 200, "{diff_b}");
+    assert_eq!(diff_b["status"], "has_changes");
+    assert!(diff_b["diff"].as_str().unwrap_or("").contains("WEB_UPDATED"), "{diff_b}");
+    assert!(!diff_b["diff"].as_str().unwrap_or("").contains("API_UPDATED"), "{diff_b}");
+    assert!(diff_b["untracked_files"].as_array().map(|a| a.is_empty()).unwrap_or(true));
+
+    // 3. Per-repo commands resolve STRICTLY to each repo's worktree (reading API_UPDATED vs WEB_UPDATED, NEVER MAIN_PROJECT!).
+    let (st, acts_a) = call_http(&addr, Some(&tok), "GET", "/api/runs/s4-run/actions?repo_id=r1", None).await;
+    assert_eq!(st, 200, "{acts_a}");
+    assert_eq!(acts_a["target"]["cwd"], wt_a.display().to_string());
+    assert_eq!(acts_a["target"]["source"], "multi_repo_worktree");
+    let hash_a = acts_a["actions"].as_array().unwrap().iter().find(|a| a["id"] == "repo-r1-test").unwrap()["hash"].as_str().unwrap().to_string();
+    let (st, run_a) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s4-run/actions/repo-r1-test/run",
+        Some(serde_json::json!({ "repo_id": "r1", "approved_hash": hash_a })),
+    )
+    .await;
+    assert_eq!(st, 200, "{run_a}");
+    assert_eq!(run_a["process"]["cwd"], wt_a.display().to_string());
+    let proc_a_id = run_a["process"]["id"].as_str().unwrap().to_string();
+
+    let (st, acts_b) = call_http(&addr, Some(&tok), "GET", "/api/runs/s4-run/actions?repo_id=r2", None).await;
+    assert_eq!(st, 200, "{acts_b}");
+    assert_eq!(acts_b["target"]["cwd"], wt_b.display().to_string());
+    let hash_b = acts_b["actions"].as_array().unwrap().iter().find(|a| a["id"] == "repo-r2-test").unwrap()["hash"].as_str().unwrap().to_string();
+    let (st, run_b) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s4-run/actions/repo-r2-test/run",
+        Some(serde_json::json!({ "repo_id": "r2", "approved_hash": hash_b })),
+    )
+    .await;
+    assert_eq!(st, 200, "{run_b}");
+    assert_eq!(run_b["process"]["cwd"], wt_b.display().to_string());
+    let proc_b_id = run_b["process"]["id"].as_str().unwrap().to_string();
+
+    let out_a_path = wt_a.parent().unwrap().join("test_out_a.txt");
+    let out_b_path = wt_b.parent().unwrap().join("test_out_b.txt");
+    let mut done_a = false;
+    let mut done_b = false;
+    for _ in 0..40 {
+        let (_, cur) = call_http(&addr, Some(&tok), "GET", "/api/runs/s4-run/actions?repo_id=r1", None).await;
+        if let Some(procs) = cur["processes"].as_array() {
+            done_a = procs.iter().any(|p| p["id"] == proc_a_id && p["alive"] == false && p["code"] == 0);
+            done_b = procs.iter().any(|p| p["id"] == proc_b_id && p["alive"] == false && p["code"] == 0);
+        }
+        if done_a && done_b && out_a_path.exists() && out_b_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    assert!(done_a && done_b, "both repo test commands must finish with exit 0");
+    let out_a = std::fs::read_to_string(&out_a_path).unwrap();
+    let out_b = std::fs::read_to_string(&out_b_path).unwrap();
+    assert!(out_a.contains("API_UPDATED") && !out_a.contains("MAIN_PROJECT"), "{out_a}");
+    assert!(out_b.contains("WEB_UPDATED") && !out_b.contains("MAIN_PROJECT"), "{out_b}");
+
+    // 4. Commit changes in each repo and prepare & publish PRs independently!
+    std::fs::remove_file(wt_a.join("untracked_api.txt")).unwrap();
+    git_out(&wt_a, &["add", "config.txt"]);
+    git_out(&wt_a, &["commit", "-m", "api update"]);
+    let head_a = git_out(&wt_a, &["rev-parse", "HEAD"]).trim().to_string();
+    git_out(&wt_b, &["add", "config.txt"]);
+    git_out(&wt_b, &["commit", "-m", "web update"]);
+    let head_b = git_out(&wt_b, &["rev-parse", "HEAD"]).trim().to_string();
+
+    let (st, prep_a) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/multi-repo/tasks/{tid}/repos/r1/pr/prepare"),
+        Some(serde_json::json!({ "target_repo": "acme/api", "remote": "upstream_a", "base_branch": base_a_branch })),
+    )
+    .await;
+    assert_eq!(st, 200, "{prep_a}");
+    assert_eq!(prep_a["prep"]["reviewed_head_sha"], head_a);
+
+    let (st, prep_b) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/multi-repo/tasks/{tid}/repos/r2/pr/prepare"),
+        Some(serde_json::json!({ "target_repo": "acme/web", "remote": "upstream_b", "base_branch": "release/v2" })),
+    )
+    .await;
+    assert_eq!(st, 200, "{prep_b}");
+    assert_eq!(prep_b["prep"]["reviewed_head_sha"], head_b);
+
+    let mock_gh = tmp.0.join("mock-gh-s4.sh");
+    let gh_log = tmp.0.join("gh-s4-log.txt");
+    std::fs::write(
+        &mock_gh,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then echo '{{\"login\":\"tester\"}}'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then echo '[]'; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n  printf '%s\\n' \"$(printf '%s ' \"$@\" | tr '\\n' ' ')\" >> {log}\n  n=$(wc -l < {log} | tr -d ' ')\n  echo \"https://example.invalid/pr/$n\"\n  exit 0\nfi\nexit 0\n",
+            log = gh_log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _gh_lock = TASKMASTER_GH_TEST_LOCK.lock().await;
+    unsafe { std::env::set_var("TASKMASTER_GH", &mock_gh); }
+    let (st, pub_a) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{tid}/repos/r1/pr"), Some(serde_json::json!({}))).await;
+    let (st2, pub_b) = call_http(&addr, Some(&tok), "POST", &format!("/api/multi-repo/tasks/{tid}/repos/r2/pr"), Some(serde_json::json!({}))).await;
+    unsafe { std::env::remove_var("TASKMASTER_GH"); }
+    drop(_gh_lock);
+    assert_eq!(st, 200, "{pub_a}");
+    assert_eq!(st2, 200, "{pub_b}");
+    assert_eq!(pub_a["head_sha"], head_a);
+    assert_eq!(pub_b["head_sha"], head_b);
+    let branch_a = mr["task"]["repos"][0]["branch"].as_str().unwrap();
+    let branch_b = mr["task"]["repos"][1]["branch"].as_str().unwrap();
+    assert_eq!(git_out(&bare_a, &["rev-parse", &format!("refs/heads/{branch_a}")]).trim(), head_a);
+    assert_eq!(git_out(&bare_b, &["rev-parse", &format!("refs/heads/{branch_b}")]).trim(), head_b);
+    let gh_text = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(gh_text.contains("--repo acme/api") && gh_text.contains(&format!("--base {base_a_branch}")), "{gh_text}");
+    assert!(gh_text.contains("--repo acme/web") && gh_text.contains("--base release/v2"), "{gh_text}");
+
+    // 5. Repo-scoped feedback + provider switch preserves `multi_repo_context` AND repo-scoped feedback!
+    let (st, _) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s4-run/notes",
+        Some(serde_json::json!({
+            "to": "master",
+            "text": "Check api config only",
+            "queued": true,
+            "context": [
+                { "kind": "diff", "path": "config.txt", "repo_id": "r1", "repo_name": "api", "start_line": 1 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, sw) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s4-run/roles",
+        Some(serde_json::json!({ "roles": { "master": "codex", "worker": "codex" } })),
+    )
+    .await;
+    assert_eq!(st, 200, "{sw}");
+    let mr_ctx = sw["handoff"]["packet"]["multi_repo_context"].as_array().unwrap();
+    assert_eq!(mr_ctx.len(), 2, "{sw}");
+    assert!(sw["handoff"]["text"].as_str().unwrap().contains("repo=api"), "{sw}");
+
+    // 6. Git error on diff MUST NOT return empty diff (`500 git_error`), and missing worktree returns `409`!
+    let mut bad_task = crate::multi_repo::get_task(&tmp.0, &tid).unwrap();
+    bad_task.repos[0].base_sha = "0000000000000000000000000000000000000000".into();
+    std::fs::write(
+        tmp.0.join(".taskmaster/multi_repo_tasks.json"),
+        serde_json::to_vec_pretty(&vec![bad_task]).unwrap(),
+    )
+    .unwrap();
+    let (st_err, diff_err) = call_http(&addr, Some(&tok), "GET", &format!("/api/multi-repo/tasks/{tid}/diff?repo=r1"), None).await;
+    assert_eq!(st_err, 500, "git failure must surface 500 git_error, never empty diff: {diff_err}");
+    assert_eq!(diff_err["status"], "git_error");
+
+    // 7. Linked-machine delegation MUST NOT gain permissions beyond its parent run!
+    let (st, enroll) = call_http(&addr, Some(&tok), "POST", "/api/runners/enroll", Some(serde_json::json!({ "label": "vps-1" }))).await;
+    assert_eq!(st, 200, "{enroll}");
+    let enroll_tok = enroll["enrollment"]["token"].as_str().unwrap().to_string();
+    let (st, reg) = call_http(&addr, None, "POST", "/api/runners/register", Some(serde_json::json!({ "enrollment_token": enroll_tok, "name": "vps-1" }))).await;
+    assert_eq!(st, 200, "{reg}");
+    let runner_id = reg["runner"]["id"].as_str().unwrap().to_string();
+
+    let (st_esc, esc) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/runners/{runner_id}/dispatch"),
+        Some(serde_json::json!({
+            "run_id": "s4-run",
+            "kind": "worker",
+            "prompt": "Try escalated run",
+            "permission_mode": "full_access"
+        })),
+    )
+    .await;
+    assert_eq!(st_esc, 403, "delegated worker must not exceed parent permission: {esc}");
+    assert_eq!(esc["code"], "permission_escalation");
+
+    let (st_ok, job_ok) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        &format!("/api/runners/{runner_id}/dispatch"),
+        Some(serde_json::json!({
+            "run_id": "s4-run",
+            "kind": "worker",
+            "prompt": "Scoped worker job",
+            "permission_mode": "supervised"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 200, "{job_ok}");
+    assert_eq!(job_ok["job"]["payload"]["effective_permission_mode"], "supervised");
+
+    let _ = std::fs::remove_dir_all(&bare_a);
+    let _ = std::fs::remove_dir_all(&bare_b);
+    drop(server);
+}
+
+#[tokio::test]
+async fn slice5_preview_url_readiness_waits_for_real_listener_and_never_marks_unlistening_ready() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn call_http(
+        addr: &str,
+        token: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+        if let Some(t) = token {
+            req.push_str(&format!("authorization: Bearer {t}\r\n"));
+        }
+        if !payload.is_empty() {
+            req.push_str("content-type: application/json\r\n");
+            req.push_str(&format!("content-length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).await.unwrap();
+        let (head, body_out) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let parsed = serde_json::from_str(body_out).unwrap_or(serde_json::Value::Null);
+        (code, parsed)
+    }
+
+    // Reserve two unused localhost ports and immediately release them.
+    let port_ready = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port_dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+    let tmp = seeded("slice5-preview-ready");
+    let delayed_url = format!("http://127.0.0.1:{port_ready}/app/ready");
+    let dead_url = format!("http://127.0.0.1:{port_dead}/never-listens");
+
+    // Configure two long-lived preview actions: one delayed real HTTP server, one that never listens.
+    let srv_script = tmp.0.join("delayed_preview_srv.py");
+    std::fs::write(
+        &srv_script,
+        format!(
+            "import time, http.server, socketserver\ntime.sleep(0.5)\nclass H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200)\n        self.end_headers()\n        self.wfile.write(b'ok')\n    def log_message(self, *a):\n        pass\nsocketserver.TCPServer.allow_reuse_address = True\nsocketserver.TCPServer(('127.0.0.1', {port_ready}), H).serve_forever()\n"
+        ),
+    )
+    .unwrap();
+    let delayed_cmd = format!("python3 {}", srv_script.display());
+    let dead_cmd = format!("echo 'pretending to listen on {dead_url}' && sleep 10");
+    crate::project_config::save_extras(
+        &tmp.0,
+        &crate::project_config::ProjectExtras {
+            actions: vec![
+                crate::project_config::ProjectAction {
+                    id: "delayed-preview".into(),
+                    name: "Delayed Preview".into(),
+                    command: delayed_cmd,
+                    async_run: true,
+                    stop_on_settle: true,
+                    preview_url: Some(delayed_url.clone()),
+                    auto_open_preview: true,
+                    ..Default::default()
+                },
+                crate::project_config::ProjectAction {
+                    id: "dead-preview".into(),
+                    name: "Dead Preview".into(),
+                    command: dead_cmd,
+                    async_run: true,
+                    stop_on_settle: true,
+                    preview_url: Some(dead_url.clone()),
+                    auto_open_preview: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let records = Records::files(&tmp.0);
+    records.save_events("s5-prev", &[tm_core::Event::PlanReady(plan(&[("a", &[])]))]).unwrap();
+    records
+        .save_meta(
+            "s5-prev",
+            &crate::store::Meta {
+                parallel: 1,
+                branch: None,
+                base: None,
+                template: None,
+                focused: false,
+                computer_use: None,
+            },
+        )
+        .unwrap();
+
+    let auth = Arc::new(crate::auth::PairingAuth::new(Records::files(&tmp.0)).unwrap());
+    let code = auth.code().to_string();
+    let options = crate::api::ServerOptions::new(&tmp.0, "127.0.0.1:0".parse().unwrap(), auth);
+    let server = crate::api::Server::serve(options).await.unwrap();
+    let addr = server.url.trim_start_matches("http://").trim_end_matches('/').to_string();
+    let (_, paired) = call_http(&addr, None, "POST", "/api/pair", Some(serde_json::json!({ "code": code }))).await;
+    let tok = paired["token"].as_str().unwrap().to_string();
+
+    let (st, list) = call_http(&addr, Some(&tok), "GET", "/api/runs/s5-prev/actions", None).await;
+    assert_eq!(st, 200, "{list}");
+    let delayed_hash = list["actions"].as_array().unwrap().iter().find(|a| a["id"] == "delayed-preview").unwrap()["hash"].as_str().unwrap().to_string();
+    let dead_hash = list["actions"].as_array().unwrap().iter().find(|a| a["id"] == "dead-preview").unwrap()["hash"].as_str().unwrap().to_string();
+
+    // 1. Start delayed server: MUST NOT be marked ready immediately before it binds!
+    let (st, p1) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s5-prev/actions/delayed-preview/run",
+        Some(serde_json::json!({ "approved_hash": delayed_hash })),
+    )
+    .await;
+    assert_eq!(st, 200, "{p1}");
+    let p1_id = p1["process"]["id"].as_str().unwrap().to_string();
+    assert_eq!(p1["process"]["url_ready"], false, "configured URL must NOT be marked ready before listening: {p1}");
+    assert!(p1["process"]["ready_url"].is_null(), "ready_url must be null before listening: {p1}");
+    assert_eq!(p1["process"]["target_url"], delayed_url);
+
+    // Wait until the delayed server actually binds and responds to HTTP probe -> exact URL + path becomes ready!
+    let mut became_ready = None;
+    for _ in 0..35 {
+        let (_, cur) = call_http(&addr, Some(&tok), "GET", "/api/runs/s5-prev/actions", None).await;
+        if let Some(proc_v) = cur["processes"].as_array().unwrap().iter().find(|p| p["id"] == p1_id)
+            && proc_v["url_ready"] == true
+        {
+            became_ready = proc_v["ready_url"].as_str().map(str::to_string);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(became_ready.as_deref(), Some(delayed_url.as_str()), "exact ready URL including port and path must become ready after server binds");
+
+    // 2. Start never-listening process: MUST NEVER become ready even after printing URL!
+    let (st, p2) = call_http(
+        &addr,
+        Some(&tok),
+        "POST",
+        "/api/runs/s5-prev/actions/dead-preview/run",
+        Some(serde_json::json!({ "approved_hash": dead_hash })),
+    )
+    .await;
+    assert_eq!(st, 200, "{p2}");
+    let p2_id = p2["process"]["id"].as_str().unwrap().to_string();
+    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+    let (_, cur2) = call_http(&addr, Some(&tok), "GET", "/api/runs/s5-prev/actions", None).await;
+    let dead_proc = cur2["processes"].as_array().unwrap().iter().find(|p| p["id"] == p2_id).unwrap();
+    assert_eq!(dead_proc["url_ready"], false, "unlistening process MUST NEVER be marked ready: {dead_proc}");
+    assert!(dead_proc["ready_url"].is_null(), "unlistening process MUST keep ready_url null: {dead_proc}");
+    assert_eq!(dead_proc["target_url"], dead_url);
+
+    // Stop both processes cleanly.
+    let _ = call_http(&addr, Some(&tok), "POST", &format!("/api/runs/s5-prev/actions/processes/{p1_id}/stop"), Some(serde_json::json!({}))).await;
+    let _ = call_http(&addr, Some(&tok), "POST", &format!("/api/runs/s5-prev/actions/processes/{p2_id}/stop"), Some(serde_json::json!({}))).await;
     drop(server);
 }
 

@@ -109,6 +109,7 @@ pub(super) async fn create_race(State(app): State<Arc<App>>, Json(body): Json<Ne
                 computer_use: body.computer_use,
                 workspace: None,
                 base_ref: None,
+                multi_repo_task_id: None,
             },
         ));
     }

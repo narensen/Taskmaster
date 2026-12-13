@@ -9,9 +9,9 @@ import { confirmDialog, toast } from "../overlay";
 import { Link, navigate, useSearch } from "../router";
 import { SchedulesSection } from "../settings/OpsPanels";
 
-type WorkflowTrigger = "manual" | "webhook" | "run_done" | "pr_opened";
+type WorkflowTrigger = "manual" | "webhook" | "run_done" | "pr_opened" | "schedule";
 
-function emptyStep(index: number, kind: "run" | "shell" | "notify" = "shell"): WorkflowStepView {
+function emptyStep(index: number, kind: "run" | "shell" | "notify" | "approval" = "shell"): WorkflowStepView {
   return {
     id: `step-${index + 1}`,
     name: `Step ${index + 1}`,
@@ -28,6 +28,8 @@ function executionStatusLabel(status: string | undefined, ok: boolean): string {
       return "waiting on child run";
     case "waiting_approval":
       return "waiting for plan approval";
+    case "waiting_human_approval":
+      return "waiting for human approval";
     case "needs_recovery":
       return "needs recovery (uncertain shell)";
     case "running":
@@ -76,6 +78,8 @@ export function Routines() {
   const [wfTrigger, setWfTrigger] = useState<WorkflowTrigger>("manual");
   const [wfSteps, setWfSteps] = useState<WorkflowStepView[]>(() => [emptyStep(0, "shell")]);
   const [wfSecret, setWfSecret] = useState("");
+  const [wfMaxConcurrency, setWfMaxConcurrency] = useState<string>("");
+  const [wfScheduleSecs, setWfScheduleSecs] = useState<string>("300");
 
   const resetWorkflowForm = () => {
     setEditingWfId(null);
@@ -83,17 +87,21 @@ export function Routines() {
     setWfTrigger("manual");
     setWfSteps([emptyStep(0, "shell")]);
     setWfSecret("");
+    setWfMaxConcurrency("");
+    setWfScheduleSecs("300");
   };
 
   const editWorkflow = (wf: WorkflowDefView) => {
     setEditingWfId(wf.id);
     setWfName(wf.name);
-    const trig = (["manual", "webhook", "run_done", "pr_opened"].includes(wf.trigger)
+    const trig = (["manual", "webhook", "run_done", "pr_opened", "schedule"].includes(wf.trigger)
       ? wf.trigger
       : "manual") as WorkflowTrigger;
     setWfTrigger(trig);
     setWfSteps(wf.steps.length > 0 ? wf.steps.map((s) => ({ ...s })) : [emptyStep(0, "shell")]);
     setWfSecret("");
+    setWfMaxConcurrency(wf.max_concurrency ? String(wf.max_concurrency) : "");
+    setWfScheduleSecs(wf.schedule_interval_secs ? String(wf.schedule_interval_secs) : "300");
   };
 
   const updateStep = (idx: number, patch: Partial<WorkflowStepView>) => {
@@ -182,6 +190,8 @@ export function Routines() {
                   name: wfName.trim(),
                   trigger: wfTrigger,
                   enabled: true,
+                  max_concurrency: wfMaxConcurrency.trim() ? Number(wfMaxConcurrency) || undefined : undefined,
+                  schedule_interval_secs: wfTrigger === "schedule" ? Number(wfScheduleSecs) || 300 : undefined,
                   webhook_secret: wfTrigger === "webhook" ? wfSecret.trim() || undefined : undefined,
                   steps: cleanSteps,
                 })
@@ -204,9 +214,31 @@ export function Routines() {
                   <option value="webhook">Signed webhook</option>
                   <option value="run_done">When a run finishes (run_done)</option>
                   <option value="pr_opened">When a PR opens (pr_opened)</option>
+                  <option value="schedule">On a schedule (interval)</option>
                 </select>
               </label>
+              <label>Max concurrency
+                <input
+                  type="number"
+                  min={1}
+                  aria-label="Max concurrent executions"
+                  placeholder="Unlimited"
+                  value={wfMaxConcurrency}
+                  onChange={e => setWfMaxConcurrency(e.target.value)}
+                />
+              </label>
             </div>
+            {wfTrigger === "schedule" && (
+              <label>Interval (seconds)
+                <input
+                  type="number"
+                  min={1}
+                  aria-label="Schedule interval seconds"
+                  value={wfScheduleSecs}
+                  onChange={e => setWfScheduleSecs(e.target.value)}
+                />
+              </label>
+            )}
             {wfTrigger === "webhook" && (
               <label>Webhook secret
                 <input type="password" placeholder="Saved in the keychain" value={wfSecret} onChange={e => setWfSecret(e.target.value)} />
@@ -273,10 +305,11 @@ export function Routines() {
                       <select
                         aria-label={`Step ${idx + 1} action`}
                         value={step.kind}
-                        onChange={(e) => updateStep(idx, { kind: e.target.value as "run" | "shell" | "notify" })}
+                        onChange={(e) => updateStep(idx, { kind: e.target.value as "run" | "shell" | "notify" | "approval" })}
                       >
                         <option value="shell">Shell command</option>
                         <option value="run">Start a run</option>
+                        <option value="approval">Human approval gate</option>
                         <option value="notify">Send a notification</option>
                       </select>
                     </label>
@@ -302,11 +335,11 @@ export function Routines() {
                       Auto-approve child plan (leave unchecked to pause in waiting_approval)
                     </label>
                   )}
-                  <label>{step.kind === "run" ? "Prompt" : step.kind === "shell" ? "Command" : "Message"}
+                  <label>{step.kind === "run" ? "Prompt" : step.kind === "shell" ? "Command" : step.kind === "approval" ? "Approval prompt" : "Message"}
                     <textarea
                       rows={2}
-                      aria-label={`Step ${idx + 1} ${step.kind === "run" ? "prompt" : step.kind === "shell" ? "command" : "message"}`}
-                      placeholder={step.kind === "run" ? "Prompt for launched run…" : "Command or notification message…"}
+                      aria-label={`Step ${idx + 1} ${step.kind === "run" ? "prompt" : step.kind === "shell" ? "command" : step.kind === "approval" ? "approval prompt" : "message"}`}
+                      placeholder={step.kind === "run" ? "Prompt for launched run…" : step.kind === "approval" ? "What should the reviewer verify before continuing?" : "Command or notification message…"}
                       value={step.command_or_prompt}
                       onChange={(e) => updateStep(idx, { command_or_prompt: e.target.value })}
                     />
@@ -340,7 +373,10 @@ export function Routines() {
                 <div className="row gap wrap">
                   <strong>{wf.name}</strong>
                   <span className="muted small">{wf.trigger}</span>
-                  <span className="small muted mono">{wf.run_count} runs{wf.last_status ? ` · ${wf.last_status}` : ""}</span>
+                  <span className="small muted mono">
+                    v{wf.version ?? 1} · {wf.run_count} runs{wf.last_status ? ` · ${wf.last_status}` : ""}
+                    {wf.max_concurrency ? ` · max ${wf.max_concurrency}` : ""}
+                  </span>
                 </div>
                 <div className="row gap">
                   <button
@@ -402,11 +438,12 @@ export function Routines() {
               {wfLogs.slice(0, 12).map((l) => {
                 const statusText = executionStatusLabel(l.status, l.ok);
                 const needsRecovery = l.status === "needs_recovery" || l.status === "blocked";
+                const needsApproval = l.status === "waiting_human_approval";
                 return (
                   <div key={l.id} className="comp-routine-card stack" style={{ gap: 4 }} data-testid={`workflow-exec-${l.id}`}>
                     <div className="row between gap wrap small">
                       <span className="mono">
-                        <strong>{l.workflow_name || l.workflow_id}</strong> · {l.trigger} · {statusText}
+                        <strong>{l.workflow_name || l.workflow_id}</strong> · v{l.definition_version ?? 1} · {l.trigger} · {statusText}
                       </span>
                       <span className="muted mono">{l.started_at}</span>
                     </div>
@@ -433,6 +470,48 @@ export function Routines() {
                         )}
                       </div>
                     ))}
+                    {needsApproval && (
+                      <div className="row gap wrap" data-testid={`workflow-approval-${l.id}`}>
+                        <button
+                          type="button"
+                          className="primary small"
+                          disabled={recovering === l.id}
+                          onClick={async () => {
+                            setRecovering(l.id);
+                            try {
+                              await api.approveWorkflowExecution(l.id, "approve");
+                              toast("Workflow approved");
+                              await workflowList.refetch();
+                            } catch {
+                              toast("Couldn’t submit workflow approval.");
+                            } finally {
+                              setRecovering(null);
+                            }
+                          }}
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost small"
+                          disabled={recovering === l.id}
+                          onClick={async () => {
+                            setRecovering(l.id);
+                            try {
+                              await api.approveWorkflowExecution(l.id, "reject");
+                              toast("Workflow rejected");
+                              await workflowList.refetch();
+                            } catch {
+                              toast("Couldn’t submit workflow rejection.");
+                            } finally {
+                              setRecovering(null);
+                            }
+                          }}
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    )}
                     {needsRecovery && (
                       <div className="row gap wrap" data-testid={`workflow-recovery-${l.id}`}>
                         {(["retry", "skip", "cancel"] as const).map((action) => (

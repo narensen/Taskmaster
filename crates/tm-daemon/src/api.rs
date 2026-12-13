@@ -722,6 +722,11 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/multi-repo/tasks/{id}/retry", post(desk::retry_multi_repo_task))
         .route("/api/multi-repo/tasks/{id}/diff", get(desk::multi_repo_task_diff))
         .route("/api/multi-repo/tasks/{id}/cleanup", post(desk::cleanup_multi_repo_task))
+        .route(
+            "/api/multi-repo/tasks/{id}/repos/{repo_id}/pr/prepare",
+            get(desk::multi_repo_get_pr_prepare).post(desk::multi_repo_save_pr_prepare),
+        )
+        .route("/api/multi-repo/tasks/{id}/repos/{repo_id}/pr", post(desk::multi_repo_open_pr))
         .route("/api/runs/{id}/preview/capture", post(desk::preview_capture))
         .route("/api/runs/{id}/preview/record", post(desk::preview_record))
         .route("/api/runs/{id}/preview/cookies", post(desk::preview_cookies))
@@ -947,6 +952,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/workflows/{id}", axum::routing::delete(ops::delete_workflow))
         .route("/api/workflows/{id}/trigger", post(ops::trigger_workflow))
         .route("/api/workflows/executions/{id}/recover", post(ops::recover_workflow_execution))
+        .route("/api/workflows/executions/{id}/approve", post(ops::approve_workflow_execution))
         .route("/api/ops/cred-proxy/rules", get(ops::list_cred_rules).post(ops::upsert_cred_rule))
         .route("/api/ops/cred-proxy/rules/{id}", axum::routing::delete(ops::delete_cred_rule))
         .route("/api/ops/cred-proxy/request", post(ops::cred_proxy_request))
@@ -2399,6 +2405,11 @@ pub(crate) struct NewRun {
     workspace: Option<String>,
     /// Optional git ref/commit SHA to branch the worktree from.
     base_ref: Option<String>,
+    /// Optional existing multi-repo task id to bind this Direct Agent / Swarm run to.
+    multi_repo_task_id: Option<String>,
+    /// Optional list of repositories to set up as a new multi-repo task up front.
+    #[serde(default)]
+    multi_repo: Vec<crate::multi_repo::MultiRepoSpec>,
     /// Optional staged attachments written before the agent starts.
     attachments: Vec<StagedAttachment>,
 }
@@ -2487,7 +2498,60 @@ impl App {
         if raw_prompt.is_some() == body.plan.is_some() {
             return Err(fail(StatusCode::BAD_REQUEST, "send a prompt or a plan, and not both"));
         }
-        let (prompt, goal) = prompt_and_goal(raw_prompt, body.goal.as_deref(), body.goal_max_turns);
+        let (mut prompt, goal) = prompt_and_goal(raw_prompt, body.goal.as_deref(), body.goal_max_turns);
+        let multi_repo_task_id = if let Some(tid) = body
+            .multi_repo_task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if crate::multi_repo::get_task(&app.project(), tid).is_none() {
+                return Err(fail(
+                    StatusCode::NOT_FOUND,
+                    format!("multi-repo task `{tid}` not found"),
+                ));
+            }
+            Some(tid.to_string())
+        } else if !body.multi_repo.is_empty() {
+            let title = prompt
+                .as_deref()
+                .map(|p| p.lines().next().unwrap_or("Multi-repo task").chars().take(80).collect::<String>())
+                .unwrap_or_else(|| format!("Run {id}"));
+            let proj = app.project();
+            let specs = body.multi_repo;
+            let created = tokio::task::spawn_blocking(move || {
+                crate::multi_repo::create_task(&proj, title, specs)
+            })
+            .await
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "stopped"))?
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            Some(created.id)
+        } else {
+            None
+        };
+        if let Some(ref tid) = multi_repo_task_id
+            && let Some(task) = crate::multi_repo::get_task(&app.project(), tid)
+            && let Some(ref mut p) = prompt
+        {
+            let mut scope_lines = Vec::new();
+            for r in &task.repos {
+                let wt = if r.worktree_path.is_empty() { "<unavailable>" } else { r.worktree_path.as_str() };
+                let base_sha = if r.base_sha.is_empty() { "?" } else { &r.base_sha[..r.base_sha.len().min(8)] };
+                scope_lines.push(format!(
+                    "- repo `{}` (id={}): worktree=`{wt}`, base=`{}` ({base_sha}), branch=`{}`, publish_target=`{}/{}`",
+                    r.name,
+                    r.id,
+                    r.base_branch,
+                    r.branch,
+                    r.remote.as_deref().unwrap_or(""),
+                    r.publish_target.as_deref().unwrap_or("")
+                ));
+            }
+            if !scope_lines.is_empty() {
+                p.push_str("\n\nMulti-repo task scope (strictly target each repo's own worktree path; never mix files across repos):\n");
+                p.push_str(&scope_lines.join("\n"));
+            }
+        }
         let saved = crate::settings::Settings::load(&app.project()).unwrap_or_default();
         let bad_request = |err: anyhow::Error| fail(StatusCode::BAD_REQUEST, format!("{err:#}"));
         // A request that names roles but no models does not inherit the saved models, which belong to the saved harnesses.
@@ -2533,6 +2597,7 @@ impl App {
             computer_use: body.computer_use,
             workspace,
             base_ref,
+            multi_repo_task_id,
         };
         let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
         let decision = if effective_yes { Decision::Approve } else { Decision::Continue };
@@ -2607,6 +2672,10 @@ pub(crate) async fn show_run(State(app): State<Arc<App>>, UrlPath(id): UrlPath<S
     view["race"] = json!(request.race);
     view["roles"] = json!(request.roles);
     view["models"] = json!(request.models);
+    view["multi_repo_task_id"] = json!(request.multi_repo_task_id);
+    if let Some(ref tid) = request.multi_repo_task_id {
+        view["multi_repo_task"] = json!(crate::multi_repo::get_task(&app.project(), tid));
+    }
     let meta_computer = app.records().meta(&id).ok().flatten().and_then(|m| m.computer_use);
     let saved_computer = crate::settings::Settings::load(&app.project())
         .map(|s| s.computer_use)
@@ -3542,6 +3611,7 @@ async fn create_project(State(app): State<Arc<App>>, Json(body): Json<NewProject
             computer_use: body.computer_use,
             workspace,
             base_ref: None,
+            multi_repo_task_id: None,
         };
         let effective_yes = body.yes || (mode == crate::RunMode::Agent && !has_custom_plan);
         let decision = if effective_yes { Decision::Approve } else { Decision::Continue };

@@ -159,6 +159,8 @@ export function ReviewLens({
   const [prPrep, setPrPrep] = useState<PrPreparePayload | null>(null);
   const [prRemote, setPrRemote] = useState("");
   const [prBase, setPrBase] = useState("");
+  const [prTargetRepo, setPrTargetRepo] = useState("");
+  const [prDestBranch, setPrDestBranch] = useState("");
   const [prStaleErr, setPrStaleErr] = useState<{ reviewed: string; current: string } | null>(null);
   const [prSyncReport, setPrSyncReport] = useState<PrSyncReport | null>(null);
   const [reviewJob, setReviewJob] = useState<ReviewJob | null>(null);
@@ -418,6 +420,8 @@ export function ReviewLens({
       setPrPrep(info);
       setPrRemote(info.prep?.remote || info.suggested_remote || info.remotes[0] || "");
       setPrBase(info.prep?.base_branch || info.suggested_base || info.branches[0] || "");
+      setPrTargetRepo(info.prep?.target_repo || info.suggested_target_repo || "");
+      setPrDestBranch(info.prep?.destination_branch || info.suggested_destination_branch || info.branch || "");
       if (info.stale_head && info.prep) {
         setPrStaleErr({ reviewed: info.prep.reviewed_head_sha, current: info.current_head_sha });
       }
@@ -433,7 +437,13 @@ export function ReviewLens({
     }
     setBusyAction("pr-prep");
     try {
-      const res = await api.savePrPrepare(id, { remote: prRemote, base_branch: prBase, draft: true });
+      const res = await api.savePrPrepare(id, {
+        target_repo: prTargetRepo.trim() || undefined,
+        remote: prRemote,
+        base_branch: prBase,
+        destination_branch: prDestBranch.trim() || undefined,
+        draft: true,
+      });
       setPrPrep((cur) => (cur ? { ...cur, prep: res.prep, stale_head: false } : cur));
       setPrStaleErr(null);
       toast("PR target confirmed", `${prRemote} → ${prBase} (${res.prep.reviewed_head_sha.slice(0, 7)})`, 2600);
@@ -448,8 +458,10 @@ export function ReviewLens({
     setBusyAction("pr");
     try {
       const res = await api.draftPr(id, {
+        target_repo: prTargetRepo.trim() || undefined,
         remote: prRemote || undefined,
         base_branch: prBase || undefined,
+        destination_branch: prDestBranch.trim() || undefined,
         expected_head_sha: prPrep?.prep?.reviewed_head_sha || prPrep?.current_head_sha || undefined,
         re_reviewed: reReviewed,
       });
@@ -820,6 +832,26 @@ export function ReviewLens({
                       <option key={b} value={b} />
                     ))}
                   </datalist>
+                </label>
+                <label className="small row gap">
+                  Target repo
+                  <input
+                    aria-label="PR target repository"
+                    data-testid="pr-prep-target-repo"
+                    value={prTargetRepo}
+                    onChange={(e) => setPrTargetRepo(e.target.value)}
+                    placeholder="owner/repo"
+                  />
+                </label>
+                <label className="small row gap">
+                  Destination branch
+                  <input
+                    aria-label="PR destination branch"
+                    data-testid="pr-prep-dest-branch"
+                    value={prDestBranch}
+                    onChange={(e) => setPrDestBranch(e.target.value)}
+                    placeholder={prPrep.branch}
+                  />
                 </label>
                 <button
                   type="button"

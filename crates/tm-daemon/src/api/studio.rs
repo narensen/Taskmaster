@@ -527,6 +527,7 @@ pub(crate) async fn fork_run(
             pending_feedback,
             original_prompt: req.prompt.as_deref(),
             worktree: Some(&project.display().to_string()),
+            multi_repo_context: Vec::new(),
             handoff_mode: "context_handoff",
         },
         &from_map,

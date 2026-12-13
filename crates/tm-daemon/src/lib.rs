@@ -395,6 +395,9 @@ pub struct RunRequest {
     /// Optional git ref/commit SHA to branch from (used for custom base branches and checkpoint forks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
+    /// Optional linked multi-repo task id so Direct Agent/Swarm, Terminal, Actions, Diffs, and PR prep stay repo-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multi_repo_task_id: Option<String>,
 }
 
 /// Optional model names passed through to the harness. The harness id is the default.

@@ -744,6 +744,144 @@ fn settle_generated(repo: &Path, generated: &[&str]) -> bool {
     git(repo, &take).is_ok() && git(repo, &add).is_ok() && git(repo, &["commit", "-q", "--no-edit"]).is_ok()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WorktreeDirtyStatus {
+    pub staged: Vec<String>,
+    pub unstaged: Vec<String>,
+    pub untracked: Vec<String>,
+}
+
+impl WorktreeDirtyStatus {
+    pub fn is_dirty(&self) -> bool {
+        !self.staged.is_empty() || !self.unstaged.is_empty() || !self.untracked.is_empty()
+    }
+
+    pub fn all_entries(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.staged {
+            out.push(format!("staged: {p}"));
+        }
+        for p in &self.unstaged {
+            out.push(format!("unstaged: {p}"));
+        }
+        for p in &self.untracked {
+            out.push(format!("untracked: {p}"));
+        }
+        out
+    }
+
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.staged.is_empty() {
+            parts.push(format!("{} staged", self.staged.len()));
+        }
+        if !self.unstaged.is_empty() {
+            parts.push(format!("{} unstaged", self.unstaged.len()));
+        }
+        if !self.untracked.is_empty() {
+            parts.push(format!("{} untracked", self.untracked.len()));
+        }
+        parts.join(", ")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum WorktreeRemoveError {
+    Dirty(WorktreeDirtyStatus),
+    GitError(String),
+    IoError(String),
+}
+
+impl std::fmt::Display for WorktreeRemoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorktreeRemoveError::Dirty(st) => {
+                write!(f, "worktree has uncommitted changes ({})", st.summary())
+            }
+            WorktreeRemoveError::GitError(msg) => write!(f, "git worktree removal failed: {msg}"),
+            WorktreeRemoveError::IoError(msg) => write!(f, "filesystem removal failed: {msg}"),
+        }
+    }
+}
+
+/// Inspect staged, unstaged, and untracked changes inside `worktree`.
+/// Never swallows git errors.
+pub fn worktree_dirty_status(worktree: &Path) -> Result<WorktreeDirtyStatus, String> {
+    let out = Command::new("git")
+        .args(["status", "--porcelain=v1", "-uall"])
+        .current_dir(worktree)
+        .output()
+        .map_err(|e| format!("failed to run git status in `{}`: {e}", worktree.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("git status failed in `{}`", worktree.display())
+        } else {
+            stderr
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut status = WorktreeDirtyStatus::default();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let path = line[3..].trim().to_string();
+        if path.is_empty() {
+            continue;
+        }
+        if x == '?' && y == '?' {
+            status.untracked.push(path);
+        } else {
+            if x != ' ' && x != '?' {
+                status.staged.push(path.clone());
+            }
+            if y != ' ' && y != '?' {
+                status.unstaged.push(path);
+            }
+        }
+    }
+    Ok(status)
+}
+
+/// Remove a git worktree safely: when `force` is false, refuses to remove a worktree with
+/// staged, unstaged, or untracked changes and never swallows git or filesystem errors.
+pub fn remove_worktree_safe(repo: &Path, path: &Path, force: bool) -> Result<bool, WorktreeRemoveError> {
+    if !path.exists() {
+        let _ = git(repo, &["worktree", "prune"]);
+        return Ok(false);
+    }
+    if !force {
+        let dirty = worktree_dirty_status(path).map_err(WorktreeRemoveError::GitError)?;
+        if dirty.is_dirty() {
+            return Err(WorktreeRemoveError::Dirty(dirty));
+        }
+    }
+    let Some(path_str) = path.to_str() else {
+        return Err(WorktreeRemoveError::IoError("non-UTF-8 worktree path".into()));
+    };
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(path_str);
+    git(repo, &args).map_err(|e| WorktreeRemoveError::GitError(format!("{e:#}")))?;
+    if path.exists() {
+        std::fs::remove_dir_all(path)
+            .map_err(|e| WorktreeRemoveError::IoError(format!("cannot remove `{}`: {e}", path.display())))?;
+    }
+    if path.exists() {
+        return Err(WorktreeRemoveError::IoError(format!(
+            "worktree directory `{}` still exists after removal",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
 pub fn remove_worktree(repo: &Path, path: &Path) -> anyhow::Result<()> {
     let Some(path) = path.to_str() else { return Ok(()) };
     git(repo, &["worktree", "remove", "--force", path]).map(|_| ())

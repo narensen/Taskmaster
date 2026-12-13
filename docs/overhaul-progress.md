@@ -55,16 +55,22 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Tool permissions and bot access | [Desktop](ui-shots/05-settings/d-grants.png) | [Phone](ui-shots/05-settings/m-grants.png) |
 | Devices | [Desktop](ui-shots/05-settings/d-devices.png) | [Phone](ui-shots/05-settings/m-devices.png) |
 | Pairing sign-in | [Desktop](ui-shots/05-settings/d-pairing.png) | [Phone](ui-shots/05-settings/m-pairing.png) |
+| Saved routines | [Desktop](ui-shots/06-routines/d-list.png) | [Phone](ui-shots/06-routines/m-list.png) |
+| Feed watch | [Desktop](ui-shots/06-routines/d-watch.png) | [Phone](ui-shots/06-routines/m-watch.png) |
+| Workflows | [Desktop](ui-shots/06-routines/d-workflows.png) | [Phone](ui-shots/06-routines/m-workflows.png) |
+| Saved macros | [Desktop](ui-shots/06-routines/d-macros.png) | [Phone](ui-shots/06-routines/m-macros.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Local verification through Connectors, Devices and feed scoring
+## Local verification through feed watch setup
 
-Workspace Clippy passed with warnings denied. All 1,028 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 20 logic tests and type checking. Android and iOS exports passed in an earlier milestone. Tauri passed an all-targets Cargo check using the local debug sidecar. All 151 enabled browser tests passed in the final run. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied. All 1,032 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 20 logic tests and type checking. Android and iOS exports passed in an earlier milestone. Tauri passed an all-targets Cargo check using the local debug sidecar. All 156 enabled browser tests passed in the final run. Six release screenshot tasks are opt-in and were skipped.
 
 Settings tests cover legacy anchors, keyboard focus, approval rollback, and first controls at 320px. Custom MCP tests cover a failed save, header vaulting, hidden credential removal, and legacy SSE persistence. Eleven focused daemon tests also passed, including a two-endpoint legacy SSE server.
 
 The connector fixture runs a local HTTP service. Tests cover unavailable and signed-out states, schema changes, stale grants, a silent local process, pairing a second browser, revocation and recovery after losing network settings. The mobile directory shows granted connector status. Previously saved name-only read permissions require review under the new project and connector scope. Live OAuth and provider-specific catalog entries still need verification.
+
+Routines was checked at 1440, 390 and 320 pixels. The browser created a two-source watch, retried a failed save, paused it, reopened it and changed filters and delivery without re-enabling it. A local Rust fixture verified that repeated previews leave history and seen items untouched. The browser used a scripted successful preview and a real blocked address. Workflow and macro error recovery used scripted responses. The final relay and mobile change was verified by Rust and mobile tests after the browser suite started. No live relay migration was run. Sustained delivery, live service adapters and native watch editing remain open.
 
 Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
 
@@ -1133,4 +1139,102 @@ Recorded the scoring rule, stale scan protection and remaining work on watch edi
 ```text
 docs/overhaul-decisions.md | +1 -1
 docs/ui-audit.md           | +6 -0
+```
+
+### `dc5e39e` Report connector, device and watch checks with per-file changes
+
+Recorded Connectors, Devices and feed scoring results with per-file statistics.
+
+```text
+docs/overhaul-progress.md | +192 -2
+```
+
+### `dab2120` Persist feed watch definitions and preview filtered matches without consuming items
+
+Accepted structured feed definitions, retained polling state by source, protected watches from accidental conversion and added read-only preview.
+
+```text
+crates/tm-daemon/src/api.rs          | +1 -0
+crates/tm-daemon/src/api/ops.rs      | +26 -10
+crates/tm-daemon/src/scheduler.rs    | +14 -6
+crates/tm-daemon/src/watch_engine.rs | +128 -1
+web/src/api.ts                       | +25 -2
+```
+
+### `d42ed14` Separate feed watches from file changes and preserve bot ownership on edit
+
+Introduced the watch editor, bot ownership, preview results and scan history with create and edit regressions.
+
+```text
+web/e2e/watches.spec.ts                      | +98 -0
+web/src/components/AssistantWorkspace.tsx    | +1 -0
+web/src/components/ComputerRoutinesPanel.tsx | +85 -29
+web/src/components/FeedWatchFields.tsx       | +102 -0
+web/src/components/Routines.css              | +21 -0
+web/src/pages/Routines.tsx                   | +6 -20
+```
+
+### `275e53d` Bound feed reads, reject unreadable responses and report partial previews
+
+Used bounded public feed reads for scans and previews, surfaced skipped sources and distinguished valid empty feeds from invalid responses.
+
+```text
+crates/tm-daemon/src/scheduler.rs      | +10 -2
+crates/tm-daemon/src/watch_engine.rs   | +38 -18
+crates/tm-daemon/src/web_access.rs     | +2 -2
+web/src/api.ts                         | +1 -1
+web/src/components/FeedWatchFields.tsx | +4 -3
+```
+
+### `c16a3b5` Open Routines on saved work, restore paused watches and route settings to Computer
+
+Opened Routines on saved work, gave triggers a compact picker, kept section URLs in history and cleared failure backoff on explicit resume.
+
+```text
+crates/tm-daemon/src/scheduler.rs            | +11 -1
+web/e2e/ops.spec.ts                          | +3 -1
+web/e2e/watches.spec.ts                      | +32 -3
+web/src/components/ComputerRoutinesPanel.tsx | +141 -156
+web/src/components/Routines.css              | +29 -1
+web/src/pages/Routines.tsx                   | +23 -61
+web/src/router.tsx                           | +5 -0
+```
+
+### `42a3cfc` Recover workflow and macro requests and label workflow controls at phone widths
+
+Separated failed workflow and macro requests from empty lists, added retry and confirmation, and labeled workflow controls at phone widths.
+
+```text
+web/e2e/watches.spec.ts         | +27 -0
+web/src/components/Routines.css | +8 -0
+web/src/pages/Routines.tsx      | +76 -83
+```
+
+### `5f0c482` Document feed watch setup, testing limits and responsive Routines evidence
+
+Recorded F13 and remaining watch work with eight desktop and phone captures.
+
+```text
+docs/overhaul-decisions.md                | +7 -1
+docs/ui-audit.md                          | +14 -13
+docs/ui-shots/06-routines/d-list.png      | binary · 70,928 bytes
+docs/ui-shots/06-routines/d-macros.png    | binary · 60,084 bytes
+docs/ui-shots/06-routines/d-watch.png     | binary · 95,202 bytes
+docs/ui-shots/06-routines/d-workflows.png | binary · 66,229 bytes
+docs/ui-shots/06-routines/m-list.png      | binary · 38,385 bytes
+docs/ui-shots/06-routines/m-macros.png    | binary · 29,496 bytes
+docs/ui-shots/06-routines/m-watch.png     | binary · 45,557 bytes
+docs/ui-shots/06-routines/m-workflows.png | binary · 34,201 bytes
+```
+
+### `bea0950` Keep private feed URLs and diagnostics out of synced watch summaries
+
+Limited relay scan data to fields consumed by the phone and filtered older responses in the mobile client.
+
+```text
+crates/tm-daemon/src/scheduler.rs    | +2 -4
+crates/tm-daemon/src/supabase.rs     | +1 -1
+crates/tm-daemon/src/watch_engine.rs | +31 -0
+mobile/scripts/mobile-logic.test.mjs | +6 -2
+mobile/src/transport/client.ts       | +8 -1
 ```

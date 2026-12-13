@@ -83,6 +83,8 @@ A check mark in the index closes that specific issue. The descriptions and refer
 
 ### 07 · Native, in progress
 
+- In bea0950, new relay snapshots include only watch scan IDs, completion time, outcome and counts. The phone also filters old direct and relay responses. No migration was run against existing cloud records. Native watch creation and editing remain open.
+
 - F19 remains open. The mobile app now has a single menu, Home, Inbox, a neutral palette, live activity, readable plans, budget recovery and provider switching. Logic tests, TypeScript checks and both Expo exports pass. Physical devices, relay scoping, full pairing and voice remain unverified. Tauri compiled locally with the debug sidecar. The phone screenshots in this record show the responsive web client.
 
 See the [milestone report](overhaul-progress.md) for local commits, file statistics, captures and verification limits.

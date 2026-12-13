@@ -333,6 +333,7 @@ test("Home has one recent runs list with review actions, appearance and run mile
 
 test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitation & OTel export work", async ({
   openFixture,
+  daemon,
   page,
 }) => {
   test.setTimeout(90_000);
@@ -419,6 +420,7 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
   await expect(page.getByTestId("copy-context-pack-btn")).toBeVisible();
 
   // RunView -> MCP Elicitation card + Telemetry OTel JSON export
+  await finishedRun(daemon.fixture!, "connector-run", planForPage("connector-report"));
   let answeredElicitation = false;
   await page.route("**/api/mcp/elicitations*", (route) =>
     route.fulfill({
@@ -429,7 +431,7 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
               {
                 id: "el-test-1",
                 server: "linear",
-                run_id: "recent-run",
+                run_id: "connector-run",
                 mode: "form",
                 message: "Select target Linear team key",
                 requestedSchema: {
@@ -448,14 +450,14 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
     return route.fulfill({ json: { elicitation: { id: "el-test-1", resolved: true, action: "accept" } } });
   });
 
-  await openFixture("/runs/recent-run");
+  await openFixture("/runs/connector-run");
   await expect(page.getByTestId("mcp-elicitation-panel")).toBeVisible();
   await page.getByTestId("elicit-el-test-1").getByPlaceholder("Team key").fill("ENG");
   await page.getByTestId("elicit-el-test-1").getByRole("button", { name: "Submit" }).click();
   await expect(page.getByTestId("mcp-elicitation-panel")).toHaveCount(0);
 
-  await openFixture("/runs/recent-run?lens=telemetry");
-  const otelReq = page.waitForResponse((r) => r.url().includes("/api/runs/recent-run/otel") && r.status() === 200);
+  await openFixture("/runs/connector-run?lens=telemetry");
+  const otelReq = page.waitForResponse((r) => r.url().includes("/api/runs/connector-run/otel") && r.status() === 200);
   await page.getByTestId("export-otel-btn").click();
   await otelReq;
 });

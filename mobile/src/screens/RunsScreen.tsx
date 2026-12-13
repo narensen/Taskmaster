@@ -8,7 +8,7 @@ import type { ThemePalette } from "../theme";
 import type { ApprovalItem, RunSummary } from "../types";
 import type { LidCloseFailover } from "../store/machines";
 import type { TaskmasterClient } from "../transport/client";
-import { runStatus, type Decision } from "../runState";
+import { isArchived, isSnoozed, runStatus, type Decision } from "../runState";
 import { messageOf, type Resource } from "../useResource";
 
 interface RunsScreenProps {
@@ -78,7 +78,8 @@ function RunRow({ run, props }: { run: RunSummary; props: RunsScreenProps }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pages = run.pages ?? [];
-  const snoozed = Boolean(run.flags?.snoozed_until);
+  const snoozed = isSnoozed(run);
+  const archived = isArchived(run);
   const spend = run.spent?.cost_usd;
 
   async function snooze() {
@@ -99,7 +100,7 @@ function RunRow({ run, props }: { run: RunSummary; props: RunsScreenProps }) {
       <Pressable onPress={() => onOpenRun(run.id)} style={{ gap: 6 }} accessibilityHint="Opens run details">
         <Text style={[ui.title, { color: theme.ink }]}>{run.prompt_head || run.id}</Text>
         <Text style={[ui.meta, { color: run.needs_you ? theme.ink : theme.muted }]}>
-          {snoozed ? "Snoozed · " : ""}{runStatus(run)}
+          {archived ? "Archived · " : ""}{snoozed ? "Snoozed · " : ""}{runStatus(run)}
         </Text>
         <Text style={[ui.mono, { color: theme.muted }]}>
           {[run.id, run.branch, typeof spend === "number" ? `$${spend.toFixed(2)}` : null,
@@ -121,15 +122,18 @@ export function RunsScreen(props: RunsScreenProps) {
   const { theme, client, screen, decisions, runs, approvals, failoverBanner, onAcceptFailover,
     onDismissFailover, onOpenRun, onNavigate, onRefresh } = props;
   const [refreshing, setRefreshing] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
   const [result, setResult] = useState("");
   const inbox = screen === "Inbox";
   const home = screen === "Home";
+  const archivedCount = runs.data.filter(isArchived).length;
+  const visibleRuns = showArchived ? runs.data : runs.data.filter((r) => !isArchived(r));
   const error = runs.error || (screen !== "Runs" && approvals.error);
   const loading = runs.loading || (inbox && approvals.loading);
 
   return (
     <FlatList<Decision | RunSummary>
-      data={inbox ? decisions : home ? runs.data.slice(0, 5) : runs.data}
+      data={inbox ? decisions : home ? visibleRuns.slice(0, 5) : visibleRuns}
       keyboardShouldPersistTaps="handled"
       keyExtractor={(item) => "approval" in item ? `approval:${item.approval.id}` : "run" in item ? item.run.id : item.id}
       contentContainerStyle={ui.list}
@@ -161,8 +165,17 @@ export function RunsScreen(props: RunsScreenProps) {
             <Text accessibilityRole="header" style={[ui.title, { color: theme.ink }]}>
               {home ? "Recent runs" : inbox ? "Run decisions" : "Project runs"}
             </Text>
-            {home ? <Action theme={theme} label="All runs" onPress={() => onNavigate("Runs")} />
-              : <Action theme={theme} label="Start a run" onPress={() => onNavigate("Home")} />}
+            <View style={ui.actions}>
+              {!inbox && archivedCount > 0 && (
+                <Action
+                  theme={theme}
+                  label={showArchived ? "Hide archived" : `Archived (${archivedCount})`}
+                  onPress={() => setShowArchived((v) => !v)}
+                />
+              )}
+              {home ? <Action theme={theme} label="All runs" onPress={() => onNavigate("Runs")} />
+                : <Action theme={theme} label="Start a run" onPress={() => onNavigate("Home")} />}
+            </View>
           </View>
         </View>
       }

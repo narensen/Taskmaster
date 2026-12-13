@@ -40,6 +40,8 @@ export function PreviewScreen({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const webRef = useRef<WebView>(null);
+  const pollAttempts = useRef(0);
+  const MAX_START_POLLS = 15;
 
   async function refreshStatus() {
     setError(null);
@@ -54,8 +56,37 @@ export function PreviewScreen({
   }
 
   useEffect(() => {
+    pollAttempts.current = 0;
     void refreshStatus();
-  }, [runId]);
+  }, [runId, client]);
+
+  // Bounded preview startup polling: at most 15 checks (~18s), cancelled on unmount or host/run switch.
+  useEffect(() => {
+    if (status?.state !== "starting") {
+      pollAttempts.current = 0;
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (cancelled) return;
+      if (pollAttempts.current >= MAX_START_POLLS) {
+        setError("Preview is taking longer than expected. Tap Start Preview or Retry to check again.");
+        setStatus((cur) => (cur?.state === "starting" ? { ...cur, state: "stopped" } : cur));
+        return;
+      }
+      pollAttempts.current += 1;
+      try {
+        const next = await client.getPreviewStatus(runId);
+        if (!cancelled) setStatus(next);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      }
+    }, 1200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [status, runId, client]);
 
   useEffect(() => {
     webRef.current?.injectJavaScript(toggleDesignModeScript(designMode));

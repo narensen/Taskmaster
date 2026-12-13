@@ -24,7 +24,7 @@ import { RunDetailScreen } from "./src/screens/RunDetailScreen";
 import { FilesScreen } from "./src/screens/FilesScreen";
 import { IssuesScreen } from "./src/screens/IssuesScreen";
 import { BotsScreen } from "./src/screens/BotsScreen";
-import { inboxItems, runAction } from "./src/runState";
+import { inboxItems, runAction, runProgressKey } from "./src/runState";
 import { messageOf, useResource } from "./src/useResource";
 
 const destinations = ["Home", "Inbox", "Runs", "Bots", "Issues", "Files", "Devices"] as const;
@@ -154,6 +154,10 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
   const files = useResource(useCallback(() => client.listFiles(), [client]), []);
   const decisions = useMemo(() => inboxItems(runs.data, approvals.data), [runs.data, approvals.data]);
   const seen = useRef(new Set<string>());
+  const progressKeys = useRef(new Map<string, string>());
+  const hostKey = `${active.id}:${active.activeProject ?? ""}`;
+  const activeHostRef = useRef(hostKey);
+  activeHostRef.current = hostKey;
 
   const refresh = useCallback(async () => {
     await Promise.all([runs.refresh(), approvals.refresh()]);
@@ -173,24 +177,32 @@ function Workspace({ theme, machines, active, probe, failover, dismissFailover, 
 
   useEffect(() => {
     for (const run of runs.data.slice(0, 3)) {
+      const id = `${hostKey}:${run.id}`;
+      const fp = runProgressKey(run);
+      if (progressKeys.current.get(id) === fp) continue;
+      progressKeys.current.set(id, fp);
       void syncRunProgressActivity(run).catch(() => {});
     }
-  }, [runs.data]);
+  }, [runs.data, hostKey]);
 
   useEffect(() => {
     for (const item of approvals.data) {
-      if (seen.current.has(item.id)) continue;
-      seen.current.add(item.id);
+      const key = `${hostKey}:${item.id}`;
+      if (seen.current.has(key)) continue;
+      seen.current.add(key);
       void notifyApprovalNeeded(item).catch(() => {});
     }
-  }, [approvals.data]);
+  }, [approvals.data, hostKey]);
 
   useEffect(() => {
+    const capturedHost = hostKey;
     async function act(send: () => Promise<void>) {
       try {
         await send();
+        if (activeHostRef.current !== capturedHost) return;
         await refresh();
       } catch (err) {
+        if (activeHostRef.current !== capturedHost) return;
         Alert.alert("Couldn’t complete the action", messageOf(err));
       }
     }

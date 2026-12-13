@@ -713,3 +713,49 @@ test("mobile routine management strips private feed URLs and supports direct and
   assert.equal(relayList.length, 1);
   assert.equal(JSON.stringify(relayList).includes("secret.xml"), false);
 });
+
+test("relay lists and approvals scope to activeProject, archived/snoozed runs stay out of Inbox, and progress keys dedupe", async () => {
+  const { inboxItems, isArchived, isSnoozed, runProgressKey } = await import("../src/runState.ts");
+  const seenUrls = [];
+  const relay = new TaskmasterClient(
+    { ...connection, tier: "relay", activeProject: "/home/naren/Documents/AppTwo" },
+    async (url) => {
+      seenUrls.push(String(url));
+      if (String(url).includes("/rest/v1/tm_runs")) {
+        return Response.json([{ summary_json: { id: "r-two", phase: "working", active: true } }]);
+      }
+      if (String(url).includes("/rest/v1/tm_interactions")) {
+        return Response.json([
+          { payload_json: { id: "ap-one", run: "r-one", tool: "shell", project: "/home/naren/Documents/AppOne" } },
+          { payload_json: { id: "ap-two", run: "r-two", tool: "shell", project: "/home/naren/Documents/AppTwo" } },
+        ]);
+      }
+      if (String(url).includes("namespace=eq.computer_settings")) {
+        return Response.json([{ state_json: { settings: { voice_wake_word: "hey taskmaster", voice_send_enabled: true } } }]);
+      }
+      return Response.json([]);
+    }
+  );
+  const runs = await relay.listRuns();
+  assert.equal(runs.length, 1);
+  assert.match(seenUrls[0], /project=eq\.AppTwo/);
+  const approvals = await relay.listApprovals();
+  assert.deepEqual(approvals.map((a) => a.id), ["ap-two"]);
+  const settings = await relay.getComputerSettings();
+  assert.equal(settings.voice_wake_word, "hey taskmaster");
+  assert.equal(settings.voice_send_enabled, true);
+
+  const now = Date.parse("2026-12-13T12:00:00Z");
+  const archived = { id: "r-arch", phase: "awaiting_approval", needs_you: true, flags: { archived: true } };
+  const snoozed = { id: "r-snz", phase: "awaiting_approval", needs_you: true, flags: { snoozed_until: "2026-12-13T13:00:00Z" } };
+  const woken = { id: "r-woke", phase: "awaiting_approval", needs_you: true, flags: { snoozed_until: "2026-12-13T11:00:00Z" } };
+  assert.equal(isArchived(archived), true);
+  assert.equal(isSnoozed(snoozed, now), true);
+  assert.equal(isSnoozed(woken, now), false);
+  const items = inboxItems([archived, snoozed, woken], [], now);
+  assert.deepEqual(items.map((d) => ("run" in d ? d.run.id : d.approval.id)), ["r-woke"]);
+
+  const r1 = { id: "r-1", phase: "working", active: true, pages: [{ state: "passed" }, { state: "pending" }], spent: { cost_usd: 0.42 } };
+  assert.equal(runProgressKey(r1), runProgressKey({ ...r1 }));
+  assert.notEqual(runProgressKey(r1), runProgressKey({ ...r1, spent: { cost_usd: 0.50 } }));
+});

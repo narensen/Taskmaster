@@ -101,6 +101,7 @@ export interface RunSummary {
   pages?: PageStateSummary[];
   spent?: SpendTotals;
   flags?: {
+    archived?: boolean;
     snoozed_until?: string | null;
     unread?: boolean;
   };

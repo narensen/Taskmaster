@@ -303,10 +303,14 @@ export class TaskmasterClient {
       },
       async () => {
         const base = normalizeBaseUrl(this.machine.supabaseUrl!);
+        const query = new URLSearchParams({
+          machine_id: `eq.${this.machine.supabaseMachineId!}`,
+          order: "updated_at.desc",
+        });
+        const project = this.machine.activeProject?.split(/[/\\]/).filter(Boolean).pop();
+        if (project) query.set("project", `eq.${project}`);
         const res = await this.fetchImpl(
-          `${base}/rest/v1/tm_runs?machine_id=eq.${encodeURIComponent(
-            this.machine.supabaseMachineId!
-          )}&order=updated_at.desc`,
+          `${base}/rest/v1/tm_runs?${query}`,
           {
             headers: {
               apikey: this.machine.supabaseAnonKey!,
@@ -461,8 +465,18 @@ export class TaskmasterClient {
           }
         );
         if (!res.ok) throw new Error(`Could not load approvals (${res.status}).`);
-        const rows = (await res.json()) as Array<{ payload_json?: ApprovalItem }>;
-        return rows.map((r) => r.payload_json).filter((a): a is ApprovalItem => Boolean(a));
+        const rows = (await res.json()) as Array<{ payload_json?: ApprovalItem & { project?: string; project_name?: string } }>;
+        const activeProj = this.machine.activeProject?.trim();
+        const activeBase = activeProj?.split(/[/\\]/).filter(Boolean).pop();
+        return rows
+          .map((r) => r.payload_json)
+          .filter((a): a is ApprovalItem & { project?: string; project_name?: string } => {
+            if (!a) return false;
+            if (!activeProj) return true;
+            if (a.project) return a.project === activeProj || a.project === activeBase;
+            if (a.project_name) return a.project_name === activeBase;
+            return true;
+          });
       }
     );
   }

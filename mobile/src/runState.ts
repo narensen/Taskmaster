@@ -1,5 +1,23 @@
 import type { ApprovalItem, RunSummary } from "./types";
 
+export function isArchived(run: RunSummary): boolean {
+  return Boolean(run.flags?.archived);
+}
+
+export function isSnoozed(run: RunSummary, nowMs = Date.now()): boolean {
+  const raw = run.flags?.snoozed_until;
+  if (!raw) return false;
+  const until = Date.parse(raw);
+  return Number.isFinite(until) ? until > nowMs : true;
+}
+
+export function runProgressKey(run: RunSummary): string {
+  const pages = run.pages ?? [];
+  const passed = pages.filter((p) => p.state === "passed").length;
+  const spend = typeof run.spent?.cost_usd === "number" ? run.spent.cost_usd.toFixed(2) : "";
+  return `${run.id}|${run.active ? 1 : 0}|${run.needs_you ? 1 : 0}|${run.phase}|${passed}/${pages.length}|${spend}`;
+}
+
 export function runAction(run: RunSummary) {
   if (run.active) return run.cancelling ? null : "stop";
   if (run.phase === "done" || (run.phase === "failed" && !run.cancelled)) return null;
@@ -34,10 +52,12 @@ export function switchRole(run: RunSummary): string {
 export type Decision = { approval: ApprovalItem } | { run: RunSummary };
 
 // One pass per new workspace snapshot. A tool approval already links to its run.
-export function inboxItems(runs: RunSummary[], approvals: ApprovalItem[]): Decision[] {
+// Archived and actively snoozed runs stay out of Inbox until woken.
+export function inboxItems(runs: RunSummary[], approvals: ApprovalItem[], nowMs = Date.now()): Decision[] {
   const linked = new Set(approvals.map((a) => a.run));
   const items: Decision[] = approvals.map((approval) => ({ approval }));
   for (const run of runs) {
+    if (isArchived(run) || isSnoozed(run, nowMs)) continue;
     if (!linked.has(run.id) && (run.needs_you || runAction(run) === "budget")) {
       items.push({ run });
     }

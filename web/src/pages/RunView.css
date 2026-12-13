@@ -293,3 +293,10 @@
 .shell .run .glob-file.edited {
   color: var(--ink-2);
 }
+
+/* Keep the Run prompt box centered at a comfortable reading width instead of spanning full width */
+.shell .run .run-main > .composer-bar > * {
+  width: min(100%, 640px);
+  max-width: 100%;
+  margin-inline: auto;
+}

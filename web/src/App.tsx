@@ -20,7 +20,6 @@ import {
   Inbox,
   LayoutGrid,
   Laptop,
-  Layers3,
   Pin,
   PinOff,
   Play,
@@ -1513,7 +1512,7 @@ export function App() {
             <aside ref={sidebar} inert={narrow && !drawer} className={`side ${drawer ? "open" : ""} ${botSurface ? "side-no-gallery" : ""}`} aria-label="Main">
               <div className="side-brand-row">
                 <Link to="/" className="brand side-brand" onClick={() => setDrawer(false)}>
-                  <Layers3 size={18} strokeWidth={1.8} aria-hidden />
+                  <img src="/icon.png" alt="" width={22} height={22} className="side-brand-mark" aria-hidden="true" />
                   <span>Taskmaster</span>
                 </Link>
                 {narrow && <button type="button" className="icon" aria-label="Close navigation" onClick={closeDrawer}><X size={18} /></button>}

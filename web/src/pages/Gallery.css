@@ -13,7 +13,7 @@
 .shell .start-page .ask-hero,
 .shell .start-page .start-recent {
   flex: none;
-  width: min(100%, 740px);
+  width: min(100%, 580px);
   max-width: 100%;
   min-width: 0;
   margin: 0 !important;

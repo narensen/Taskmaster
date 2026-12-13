@@ -27223,3 +27223,22 @@ a,
   gap: 8px;
   margin-top: 8px;
 }
+
+/* Render the real Taskmaster emblem cleanly in the top-left brand without a tile box */
+.shell .side > .side-brand-row .side-brand-mark {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  object-fit: contain;
+  display: block;
+  flex-shrink: 0;
+  mix-blend-mode: lighten;
+}
+.shell.theme-light .side > .side-brand-row .side-brand-mark {
+  filter: invert(1) !important;
+  background-color: transparent !important;
+  mix-blend-mode: multiply;
+}

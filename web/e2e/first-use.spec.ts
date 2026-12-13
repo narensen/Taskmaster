@@ -67,6 +67,10 @@ test("custom HTTP headers stay vaulted and a failed save keeps the form", async 
   await save.click();
   const row = page.getByTestId("ops-mcp").getByRole("listitem").filter({ hasText: "custom-http" });
   await expect(row).toContainText("HEADER_X_WORKSPACE");
+  await expect(form).toHaveCount(0);
+  await page.getByRole("link", { name: "Custom MCP" }).click();
+  await form.getByRole("button", { name: "MCP transport" }).click();
+  await page.getByRole("option", { name: "Streamable HTTP" }).click();
   await expect(header).toHaveValue("");
   const list = await fetch(daemon.url + "/api/mcp", { headers: { authorization: "Bearer " + daemon.token } });
   expect(list.ok).toBe(true);

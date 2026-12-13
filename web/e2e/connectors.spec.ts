@@ -46,11 +46,11 @@ test("connector status follows real HTTP checks, schema changes and bot grants",
     await expect(status).toHaveText("connected");
     const access = row.getByLabel("Notebook helper");
     await expect(access).not.toBeChecked();
-    await access.check();
+    await access.click();
     await expect(access).toBeChecked();
     const read = row.getByLabel("list_notes read-only");
     await expect(read).not.toBeChecked();
-    await read.check();
+    await read.click();
     await expect(read).toBeChecked();
     await row.getByRole("button", { name: "Pin schema" }).click();
     await expect(row).toContainText("schema pinned");

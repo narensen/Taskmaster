@@ -216,7 +216,7 @@ test("Launch renders monochrome pre-hydrate loader immediately without blank scr
   await expect(loader).toContainText("TASKMASTER");
   await expect(loader).toContainText("Starting workspace…");
   const bg = await page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
-  expect(bg).toBe("rgb(7, 7, 9)");
+  expect(bg).toBe("rgb(0, 0, 0)");
 
   await page.emulateMedia({ reducedMotion: "reduce" });
   const infiniteCount = await page.evaluate(() =>

@@ -16,6 +16,7 @@ import { Problem, Switch } from "../ui";
 import { keys, useCachedLoad } from "../query";
 import { toast } from "../overlay";
 import { SelectMenu } from "../components/SelectMenu";
+import { Link } from "../router";
 
 function OpsSection({ id, title, note, children }: { id: string; title: string; note?: string; children: ReactNode }) {
   return (
@@ -156,6 +157,12 @@ export function SchedulesSection() {
       note="Recurring runs on a preset (hourly, morning, weekdays, nightly, weekly, cron) or one-shot future tasks (20m, tomorrow 09:00), executed automatically by the daemon."
     >
       <div className="ops-stack" data-testid="ops-schedules">
+        <div className="row between gap wrap">
+          <span className="muted small">Routines is the main home for tasks, feed watches, workflows, and project schedules.</span>
+          <Link to="/routines?tab=schedules" className="small">
+            Open Routines →
+          </Link>
+        </div>
         {(loaded.data ?? []).length === 0 ? (
           <div className="muted small">No scheduled runs configured.</div>
         ) : (

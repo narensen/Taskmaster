@@ -97,7 +97,7 @@ const TABS: TabDef[] = [
       ["theme", "Theme"],
       ["dark-surface-tone", "Dark surface tone"],
       ["run-view", "Run view"],
-      ["theme-studio", "Theme Studio"],
+      ["theme-studio", "Theme & colors"],
       ["language", "Language"],
       ["text-size", "Text size"],
       ["diff-layout", "Diff layout"],
@@ -1209,7 +1209,7 @@ const AppearanceTab = memo(function AppearanceTab() {
         </div>
       </Section>
 
-      <Section title="Theme Studio" note="Customize CSS surface tokens and syntax highlighting presets (pitch-black monochrome by default).">
+      <Section title="Theme & colors" note="Customize CSS surface tokens and syntax highlighting presets (pitch-black monochrome by default).">
         <ThemeEditorPanel />
       </Section>
 

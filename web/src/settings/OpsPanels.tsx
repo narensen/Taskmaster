@@ -11,13 +11,13 @@ import {
   type GcReport,
   type McpStarterPack,
   type McpToolInfo,
-  type McpTransport,
   type NodeHealth,
   type NotificationConfig,
   type RegistryServerEntry,
   type RemoteRunnerJob,
   type ToolClassEntry,
 } from "../api";
+import { CustomConnector } from "./CustomConnector";
 import { McpAppFrame } from "../run/McpAppFrame";
 import { Problem, Switch } from "../ui";
 import { keys, useCachedLoad } from "../query";
@@ -250,22 +250,6 @@ export function SchedulesSection() {
 export function UserMcpSection() {
   const loaded = useCachedLoad(keys.mcpServers, api.mcpServers, 30_000);
   const discovered = useCachedLoad(keys.mcpDiscover, api.discoverMcp, 60_000);
-  const [name, setName] = useState("");
-  const [transport, setTransport] = useState<McpTransport>("stdio");
-  const [command, setCommand] = useState("");
-  const [argsText, setArgsText] = useState("");
-  const [httpUrl, setHttpUrl] = useState("");
-  const [oauthAuthUrl, setOauthAuthUrl] = useState("");
-  const [oauthTokenUrl, setOauthTokenUrl] = useState("");
-  const [oauthClientId, setOauthClientId] = useState("");
-  const [oauthClientSecret, setOauthClientSecret] = useState("");
-  const [rolesText, setRolesText] = useState("worker");
-  const [secretKey, setSecretKey] = useState("");
-  const [secretVal, setSecretVal] = useState("");
-  const [headerLine, setHeaderLine] = useState("");
-  const [requireApproval, setRequireApproval] = useState(true);
-  const [lazy, setLazy] = useState(false);
-  const [pooled, setPooled] = useState(false);
   const [probed, setProbed] = useState<
     Record<string, { tools: McpToolInfo[]; schema_hash?: string; rug_pull_changed?: boolean }>
   >({});
@@ -291,64 +275,6 @@ export function UserMcpSection() {
       })
       .catch(() => {});
   }, []);
-
-  const add = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) return;
-    const isRemote = transport === "http" || transport === "sse";
-    if (transport === "stdio" && !command.trim()) return;
-    if (isRemote && !httpUrl.trim()) return;
-    try {
-      const secret_env: Record<string, string> = {};
-      if (secretKey.trim() && secretVal) secret_env[secretKey.trim()] = secretVal;
-      const oauth =
-        isRemote && (oauthClientId.trim() || oauthAuthUrl.trim() || oauthTokenUrl.trim())
-          ? {
-              authorization_url: oauthAuthUrl.trim(),
-              token_url: oauthTokenUrl.trim(),
-              client_id: oauthClientId.trim(),
-              scopes: [],
-            }
-          : undefined;
-      const headers: Record<string, string> = {};
-      if (isRemote && headerLine.includes(":")) {
-        const idx = headerLine.indexOf(":");
-        const hk = headerLine.slice(0, idx).trim();
-        const hv = headerLine.slice(idx + 1).trim();
-        if (hk && hv) headers[hk] = hv;
-      }
-      await api.upsertMcp({
-        name: name.trim(),
-        transport,
-        command: transport === "stdio" ? command.trim() : "",
-        args: transport === "stdio" && argsText.trim() ? argsText.trim().split(/\s+/) : [],
-        url: isRemote ? httpUrl.trim() : undefined,
-        headers: Object.keys(headers).length ? headers : undefined,
-        oauth,
-        oauth_client_secret: oauthClientSecret.trim() || undefined,
-        roles: rolesText.split(",").map((r) => r.trim()).filter(Boolean),
-        secret_env,
-        require_approval: requireApproval,
-        lazy,
-        pooled: transport === "stdio" ? pooled : false,
-      });
-      setName("");
-      setCommand("");
-      setArgsText("");
-      setHttpUrl("");
-      setHeaderLine("");
-      setOauthAuthUrl("");
-      setOauthTokenUrl("");
-      setOauthClientId("");
-      setOauthClientSecret("");
-      setSecretKey("");
-      setSecretVal("");
-      await Promise.all([loaded.reload(), discovered.reload()]);
-      toast("MCP server saved");
-    } catch (err) {
-      toast("Could not save MCP server", err instanceof Error ? err.message : String(err));
-    }
-  };
 
   const installPreset = async (preset: CuratedMcpPreset) => {
     setBusyPreset(preset.id);
@@ -499,12 +425,15 @@ export function UserMcpSection() {
   return (
     <OpsSection
       id="mcp-servers"
-      title="User MCP servers & Streamable HTTP Hub"
-      note="1-click official MCP presets & Registry search, OAuth 2.1 DCR/CIMD, lazy Tool Search context diet, schema pinning, and MCP Apps (ui://) rendering."
+      title="Connectors"
+      note="Connect services using MCP. Choose which connectors each bot can use in its settings."
     >
       <div className="ops-stack" data-testid="ops-mcp">
-        {servers.length === 0 ? (
-          <div className="muted small">No custom MCP servers configured. Pick a starter stack or preset below.</div>
+        <CustomConnector servers={loaded.data} onSaved={() => Promise.all([loaded.reload(), discovered.reload()])} />
+        {loaded.loading ? <p role="status">Loading connectors…</p> : loaded.error && !loaded.data ? (
+          <Problem error="Couldn’t load connectors." onRetry={() => void loaded.reload()} />
+        ) : servers.length === 0 ? (
+          <div className="muted small">No connectors yet. Add a custom server or choose a preset below.</div>
         ) : (
           groupedServers.map((group) => (
             <div key={group.label || "all"} className="ops-stack">
@@ -794,7 +723,7 @@ export function UserMcpSection() {
                     <div className="grow">
                       <div className="row gap wrap">
                         <strong className="mono">{item.name}</strong>
-                        <span className="studio-pill">{item.source}</span>
+                        <span className="muted small">{item.source}</span>
                         <span className="mono small muted">
                           {item.url ?? `${item.command ?? ""} ${item.args.join(" ")}`.trim()}
                         </span>
@@ -817,70 +746,9 @@ export function UserMcpSection() {
             </ul>
           </div>
         )}
-        <form className="ops-form-grid" onSubmit={(e) => void add(e)}>
-          <input className="mono" placeholder="Server name (e.g. postgres)" value={name} onChange={(e) => setName(e.target.value)} />
-          <SelectMenu
-            ariaLabel="MCP transport"
-            value={transport}
-            options={[
-              { value: "stdio", label: "stdio command" },
-              { value: "http", label: "Streamable HTTP" },
-              { value: "sse", label: "HTTP + SSE (legacy)" },
-            ]}
-            onChange={setTransport}
-            testId="mcp-transport-select"
-          />
-          {transport === "stdio" ? (
-            <>
-              <input className="mono" placeholder="Command (e.g. npx)" value={command} onChange={(e) => setCommand(e.target.value)} />
-              <input className="mono" placeholder="Args (space-separated, ${VAR} ok)" value={argsText} onChange={(e) => setArgsText(e.target.value)} />
-            </>
-          ) : (
-            <>
-              <input
-                className="mono ops-span-full"
-                placeholder={transport === "sse" ? "Legacy SSE URL (https://.../sse)" : "Streamable HTTP URL (https://...)"}
-                value={httpUrl}
-                onChange={(e) => setHttpUrl(e.target.value)}
-                data-testid="mcp-http-url"
-              />
-              <input type="password" className="mono ops-span-full" placeholder="Optional vaulted HTTP header (e.g. Authorization: Bearer ...)" value={headerLine} onChange={(e) => setHeaderLine(e.target.value)} />
-              <input className="mono" placeholder="OAuth client_id (blank = auto DCR/CIMD)" value={oauthClientId} onChange={(e) => setOauthClientId(e.target.value)} />
-              <input type="password" placeholder="OAuth client_secret (optional, vaulted)" value={oauthClientSecret} onChange={(e) => setOauthClientSecret(e.target.value)} />
-              <input className="mono" placeholder="OAuth authorize URL (optional override)" value={oauthAuthUrl} onChange={(e) => setOauthAuthUrl(e.target.value)} />
-              <input className="mono" placeholder="OAuth token URL (optional override)" value={oauthTokenUrl} onChange={(e) => setOauthTokenUrl(e.target.value)} />
-            </>
-          )}
-          <input className="mono" placeholder="Roles (worker,mid)" value={rolesText} onChange={(e) => setRolesText(e.target.value)} />
-          <input className="mono" placeholder="Secret env key (optional)" value={secretKey} onChange={(e) => setSecretKey(e.target.value)} />
-          <input type="password" placeholder="Secret env value (vaulted)" value={secretVal} onChange={(e) => setSecretVal(e.target.value)} />
-          <div className="ops-span-full row between gap wrap">
-            <div className="row gap wrap">
-              <label className="check small">
-                <input type="checkbox" checked={requireApproval} onChange={(e) => setRequireApproval(e.target.checked)} />
-                Require approval before tool calls
-              </label>
-              <label className="check small">
-                <input type="checkbox" checked={lazy} onChange={(e) => setLazy(e.target.checked)} />
-                Lazy Tool Search (defer schemas)
-              </label>
-              {transport === "stdio" && (
-                <label className="check small">
-                  <input type="checkbox" checked={pooled} onChange={(e) => setPooled(e.target.checked)} />
-                  Pool process in daemon Hub
-                </label>
-              )}
-            </div>
-            <button
-              className="small"
-              disabled={!name.trim() || (transport === "stdio" ? !command.trim() : !httpUrl.trim())}
-            >
-              Add MCP server
-            </button>
-          </div>
-        </form>
+
       </div>
-      <Problem error={loaded.error} onRetry={() => void loaded.reload()} />
+      {loaded.data && loaded.error && <Problem error="Couldn’t refresh connectors." onRetry={() => void loaded.reload()} />}
     </OpsSection>
   );
 }

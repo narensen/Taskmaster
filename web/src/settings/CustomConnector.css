@@ -1,0 +1,19 @@
+#custom-mcp { scroll-margin-top: 16px; padding-block: 12px 24px; border-bottom: 1px solid var(--line); }
+#custom-mcp h3 { margin: 0 0 16px; font-size: 16px; }
+#custom-mcp fieldset, #custom-mcp .custom-fields {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 14px;
+}
+#custom-mcp :is(.custom-fields, details, .problem, .custom-options, button.primary) { grid-column: 1 / -1; }
+#custom-mcp label, #custom-mcp fieldset > div:not(.custom-fields, .problem) { display: grid; gap: 6px; align-content: start; font-size: 14px; }
+#custom-mcp :is(input:not([type=checkbox]), button) { width: 100%; min-width: 0; min-height: 40px; }
+#custom-mcp .custom-options label { display: flex; gap: 8px; align-items: center; min-height: 32px; }
+#custom-mcp button.primary { width: fit-content; }
+@media (max-width: 600px) {
+  #custom-mcp :is(input:not([type=checkbox]), button) { min-height: 44px; font-size: 16px; }
+}

@@ -1405,7 +1405,7 @@ pub(super) async fn run_schedule(State(app): State<Arc<App>>, UrlPath(id): UrlPa
 // --- Computer Team routines & self-scheduled future tasks ---
 
 #[derive(Deserialize)]
-pub(super) struct ComputerRoutineBody {
+pub(crate) struct ComputerRoutineBody {
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -1443,20 +1443,67 @@ pub(crate) async fn list_computer_routines() -> Reply {
     }))
 }
 
-pub(super) async fn preview_watch(State(app): State<Arc<App>>, Json(spec): Json<crate::watch_engine::WatchSpec>) -> Reply {
+pub(super) async fn preview_watch(
+    State(app): State<Arc<App>>,
+    Query(q): Query<HashMap<String, String>>,
+    Json(spec): Json<crate::watch_engine::WatchSpec>,
+) -> Reply {
     let project = app.project();
+    let bot_id = q
+        .get("bot_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.to_string());
     let preview = tokio::task::spawn_blocking(move || {
         crate::watch_engine::WatchEngineStore::global().preview(spec, |source| {
-            crate::watch_engine::poll_url_feed(&project, source).map(|(items, _)| items)
+            crate::watch_engine::poll_watch_source(&project, &bot_id, source).map(|(items, _)| items)
         })
     });
     match tokio::time::timeout(std::time::Duration::from_secs(20), preview).await {
         Ok(Ok(Ok(result))) => ok(result),
-        _ => Err(fail(StatusCode::BAD_GATEWAY, "Couldn’t preview the feeds. Check the addresses and try again.")),
+        _ => Err(fail(StatusCode::BAD_GATEWAY, "Couldn’t preview these sources. Check the addresses or connector access and try again.")),
     }
 }
 
-pub(super) async fn upsert_computer_routine(
+pub(super) async fn list_computer_routine_history(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let mut entries: Vec<serde_json::Value> = crate::scheduler::list_routine_history(80)
+        .into_iter()
+        .map(|e| {
+            json!({
+                "id": e.id,
+                "routine_id": e.routine_id,
+                "name": e.routine_name,
+                "kind": e.kind,
+                "bot_id": e.bot_id,
+                "outcome": e.outcome,
+                "ran_at": e.ran_at,
+                "session_id": e.session_id,
+                "summary": e.summary,
+            })
+        })
+        .collect();
+    // Merge recent workflow executions so all automated runs appear in one history view.
+    for wf in crate::workflows::list_workflow_logs(&project).into_iter().take(40) {
+        let ts = crate::time::parse_rfc3339(&wf.started_at).unwrap_or(0);
+        entries.push(json!({
+            "id": wf.id,
+            "routine_id": wf.workflow_id,
+            "name": wf.workflow_id,
+            "kind": "workflow",
+            "bot_id": null,
+            "outcome": if wf.ok { "done" } else { "failed" },
+            "ran_at": ts,
+            "session_id": null,
+            "summary": format!("Trigger: {}", wf.trigger),
+        }));
+    }
+    entries.sort_by(|a, b| b["ran_at"].as_u64().cmp(&a["ran_at"].as_u64()));
+    entries.truncate(100);
+    ok(json!({ "history": entries }))
+}
+
+pub(crate) async fn upsert_computer_routine(
     State(app): State<Arc<App>>,
     Json(body): Json<ComputerRoutineBody>,
 ) -> Reply {

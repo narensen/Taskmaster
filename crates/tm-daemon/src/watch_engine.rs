@@ -145,7 +145,7 @@ impl WatchSpec {
     pub fn validate(&self) -> Result<()> {
         use anyhow::ensure;
         ensure!((1..=12).contains(&self.sources.len()) && self.sources.len() <= self.caps.source_calls,
-            "Choose between one and twelve feeds within the source limit.");
+            "Choose between one and twelve sources within the source limit.");
         ensure!((1..=12).contains(&self.caps.source_calls) && (1..=1000).contains(&self.caps.items_fetched)
             && (1..=100).contains(&self.caps.model_items) && (1..=300).contains(&self.caps.wall_secs),
             "Check the watch limits.");
@@ -156,30 +156,54 @@ impl WatchSpec {
             "The digest threshold must not exceed the alert threshold.");
         ensure!(matches!(self.output.as_str(), "draft" | "summary" | "page"), "Choose a watch output.");
         ensure!(self.digest_times.iter().all(|t| parse_hhmm(t).is_some()), "Check the digest times.");
-        if let Some(hours) = &self.quiet_hours {
+        if let Some(hours) = self.quiet_hours.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             ensure!(hours.split_once('-').is_some_and(|(a,b)| parse_hhmm(a).is_some() && parse_hhmm(b).is_some()),
                 "Choose a start and end time for quiet hours.");
         }
-        let mut urls = HashSet::new();
+        let mut keys = HashSet::new();
         for source in &self.sources {
-            let url = source.url.as_deref().unwrap_or_default();
-            ensure!(matches!(source.kind.as_str(), "rss" | "url") && extract_url_host_port(url).is_ok()
-                && !url.contains(char::is_whitespace) && !url.contains('\\')
-                && !url.split_once("://").is_some_and(|(_,rest)| rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')),
-                "Use a public HTTP or HTTPS feed address without credentials.");
-            ensure!(urls.insert(url), "Remove the repeated feed address.");
+            match source.kind.as_str() {
+                "rss" | "url" => {
+                    let url = source.url.as_deref().unwrap_or_default().trim();
+                    ensure!(extract_url_host_port(url).is_ok()
+                        && !url.contains(char::is_whitespace) && !url.contains('\\')
+                        && !url.split_once("://").is_some_and(|(_,rest)| rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')),
+                        "Use a public HTTP or HTTPS feed address without credentials.");
+                    ensure!(keys.insert((source.kind.clone(), String::new(), String::new(), String::new(), url.to_string())),
+                        "Remove the repeated feed address.");
+                }
+                "mcp" => {
+                    let connector = source.connector.as_deref().unwrap_or_default().trim();
+                    ensure!(!connector.is_empty(), "Choose a connector for this watch source.");
+                    let fallback_url = source.url.as_deref().unwrap_or_default().trim();
+                    if !fallback_url.is_empty() {
+                        ensure!(extract_url_host_port(fallback_url).is_ok()
+                            && !fallback_url.contains(char::is_whitespace) && !fallback_url.contains('\\')
+                            && !fallback_url.split_once("://").is_some_and(|(_,rest)| rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')),
+                            "Use a public HTTP or HTTPS fallback address without credentials.");
+                    }
+                    ensure!(keys.insert((
+                        source.kind.clone(),
+                        connector.to_ascii_lowercase(),
+                        source.tool.as_deref().unwrap_or_default().trim().to_string(),
+                        source.query.as_deref().unwrap_or_default().trim().to_string(),
+                        fallback_url.to_string(),
+                    )), "Remove the repeated connector source.");
+                }
+                _ => anyhow::bail!("Choose a feed, web page, or connector source."),
+            }
         }
         Ok(())
     }
 
     /// Scans × bounded sources. Only the daemon supplies polling state. An edit
-    /// keeps validators for unchanged URLs even if a scan finished during editing.
+    /// keeps validators and cursors for unchanged sources even if a scan finished during editing.
     pub fn restore_progress(&mut self, previous: Option<&Self>) {
         let old: HashMap<_, _> = previous.into_iter().flat_map(|w| &w.sources)
-            .map(|s| ((s.kind.as_str(), s.url.as_deref()), s)).collect();
+            .map(|s| ((s.kind.as_str(), s.connector.as_deref(), s.tool.as_deref(), s.url.as_deref()), s)).collect();
         let mut unchanged = self.sources.len() == old.len();
         for source in &mut self.sources {
-            let prior = old.get(&(source.kind.as_str(), source.url.as_deref()));
+            let prior = old.get(&(source.kind.as_str(), source.connector.as_deref(), source.tool.as_deref(), source.url.as_deref()));
             unchanged &= prior.is_some();
             source.cursor = prior.and_then(|s| s.cursor.clone());
             source.etag = prior.and_then(|s| s.etag.clone());
@@ -669,6 +693,10 @@ impl WatchEngineStore {
         run
     }
 
+    pub fn has_pending_digest(&self, routine_id: &str) -> bool {
+        !self.load_disk(routine_id).pending_digest.is_empty()
+    }
+
     pub fn take_pending_digest(&self, routine_id: &str) -> Vec<SeenItem> {
         let mut disk = self.load_disk(routine_id);
         let held = std::mem::take(&mut disk.pending_digest);
@@ -676,6 +704,17 @@ impl WatchEngineStore {
             self.save_disk(routine_id, &disk);
         }
         held
+    }
+
+    pub fn restore_pending_digest(&self, routine_id: &str, items: Vec<SeenItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut disk = self.load_disk(routine_id);
+        let mut next = items;
+        next.extend(disk.pending_digest);
+        disk.pending_digest = next;
+        self.save_disk(routine_id, &disk);
     }
 
     pub fn list_runs(&self, routine_id: Option<&str>, bot_id: Option<&str>) -> Vec<WatchRun> {
@@ -932,7 +971,10 @@ pub fn poll_url_feed(
                 let modified = resp.header("last-modified").map(str::to_owned);
                 let raw = crate::web_access::read_capped(resp, 2 * 1024 * 1024)?;
                 let body = std::str::from_utf8(&raw.body)?;
-                let items = parse_feed_body(&initial_url, body);
+                let mut items = parse_feed_body(&initial_url, body);
+                if items.is_empty() && src.kind == "url" && looks_like_html_document(body) {
+                    items = parse_html_page(&current_url, body);
+                }
                 if items.is_empty() && !looks_like_empty_feed(body) {
                     anyhow::bail!("The address did not return a readable feed.");
                 }
@@ -965,6 +1007,467 @@ fn looks_like_empty_feed(body: &str) -> bool {
     }
     (find_xml_open_tag(body, "rss").is_some() && body.contains("</rss>"))
         || (find_xml_open_tag(body, "feed").is_some() && body.contains("</feed>"))
+}
+
+fn looks_like_html_document(body: &str) -> bool {
+    let head: String = body.trim_start().chars().take(512).collect::<String>().to_ascii_lowercase();
+    head.contains("<!doctype html") || head.contains("<html") || head.contains("<article") || head.contains("<main") || head.contains("<body")
+}
+
+fn strip_html_tag_blocks(input: &str, tag: &str) -> String {
+    let low = input.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < input.len() {
+        if let Some(pos) = low[i..].find(&open) {
+            let abs = i + pos;
+            let next = low.as_bytes().get(abs + open.len()).copied();
+            if matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                out.push_str(&input[i..abs]);
+                if let Some(end_rel) = low[abs..].find(&close) {
+                    i = abs + end_rel + close.len();
+                    continue;
+                }
+                break;
+            }
+            out.push_str(&input[i..abs + open.len()]);
+            i = abs + open.len();
+        } else {
+            out.push_str(&input[i..]);
+            break;
+        }
+    }
+    out
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    decode_xml_entities(&out)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_html_blocks<'a>(html: &'a str, tag: &str) -> Vec<&'a str> {
+    let low = html.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+    while let Some(pos) = low[offset..].find(&open) {
+        let abs = offset + pos;
+        let next = low.as_bytes().get(abs + open.len()).copied();
+        if !matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            offset = abs + open.len();
+            continue;
+        }
+        let Some(end_rel) = low[abs..].find(&close) else { break };
+        let end = abs + end_rel + close.len();
+        blocks.push(&html[abs..end]);
+        offset = end;
+        if blocks.len() >= 100 {
+            break;
+        }
+    }
+    blocks
+}
+
+fn extract_first_anchor(fragment: &str, base_url: &str) -> Option<(String, String)> {
+    let low = fragment.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(pos) = low[offset..].find("<a") {
+        let abs = offset + pos;
+        let next = low.as_bytes().get(abs + 2).copied();
+        if !matches!(next, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            offset = abs + 2;
+            continue;
+        }
+        let slice = &fragment[abs..];
+        let Some(gt) = slice.find('>') else { break };
+        let open_tag = &slice[..gt];
+        let close = low[abs + gt..].find("</a>").map(|c| abs + gt + c);
+        let href = ["\"", "'"].iter().find_map(|q| {
+            let needle = format!("href={q}");
+            let idx = open_tag.to_ascii_lowercase().find(&needle)?;
+            let rest = &open_tag[idx + needle.len()..];
+            let end = rest.find(q)?;
+            Some(decode_xml_entities(&rest[..end]))
+        });
+        let label = close
+            .map(|c| strip_html_tags(&fragment[abs + gt + 1..c]))
+            .unwrap_or_default();
+        if let Some(raw_href) = href
+            && !raw_href.starts_with('#')
+            && !raw_href.to_ascii_lowercase().starts_with("javascript:")
+            && let Some(resolved) = resolve_redirect_url(base_url, &raw_href)
+        {
+            return Some((resolved, label));
+        }
+        offset = abs + gt + 1;
+    }
+    None
+}
+
+/// Extract structured items from an ordinary HTML news/blog/changelog page (`kind == "url"`).
+pub fn parse_html_page(source_url: &str, body: &str) -> Vec<NormalizedFeedItem> {
+    let cleaned = strip_html_tag_blocks(
+        &strip_html_tag_blocks(&strip_html_tag_blocks(body, "script"), "style"),
+        "noscript",
+    );
+    let mut items = Vec::new();
+    let mut seen_urls = HashSet::new();
+
+    for block in extract_html_blocks(&cleaned, "article") {
+        let heading = ["h1", "h2", "h3", "h4"]
+            .iter()
+            .find_map(|tag| extract_html_blocks(block, tag).into_iter().next())
+            .map(strip_html_tags)
+            .filter(|s| !s.is_empty());
+        let anchor = extract_first_anchor(block, source_url);
+        let title = heading
+            .or_else(|| anchor.as_ref().map(|(_, t)| t.clone()).filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let url = anchor.map(|(u, _)| u).unwrap_or_else(|| source_url.to_string());
+        let text = strip_html_tags(block).chars().take(320).collect::<String>();
+        let published_at = extract_xml_attr(block, "time", "datetime")
+            .and_then(|s| parse_feed_timestamp(&s))
+            .unwrap_or(0);
+        if !title.is_empty() && seen_urls.insert(format!("{url}|{title}")) {
+            items.push(NormalizedFeedItem {
+                source: source_url.to_string(),
+                item_id: String::new(),
+                url,
+                author: String::new(),
+                title,
+                text,
+                published_at,
+                engagement: 0.0,
+                author_followers: 0.0,
+                source_weight: 1.0,
+                media: Vec::new(),
+            });
+        }
+    }
+
+    if items.is_empty() {
+        for tag in ["h1", "h2", "h3", "h4"] {
+            for heading in extract_html_blocks(&cleaned, tag) {
+                if let Some((url, label)) = extract_first_anchor(heading, source_url)
+                    && !label.is_empty()
+                    && seen_urls.insert(url.clone())
+                {
+                    items.push(NormalizedFeedItem {
+                        source: source_url.to_string(),
+                        item_id: String::new(),
+                        url,
+                        author: String::new(),
+                        title: label.clone(),
+                        text: label,
+                        published_at: 0,
+                        engagement: 0.0,
+                        author_followers: 0.0,
+                        source_weight: 1.0,
+                        media: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    if items.is_empty() {
+        let title = extract_html_blocks(&cleaned, "title")
+            .into_iter()
+            .next()
+            .map(strip_html_tags)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| source_url.to_string());
+        let text: String = strip_html_tags(&cleaned).chars().take(480).collect();
+        if !text.is_empty() {
+            items.push(NormalizedFeedItem {
+                source: source_url.to_string(),
+                item_id: String::new(),
+                url: String::new(),
+                author: String::new(),
+                title,
+                text,
+                published_at: 0,
+                engagement: 0.0,
+                author_followers: 0.0,
+                source_weight: 1.0,
+                media: Vec::new(),
+            });
+        }
+    }
+    items
+}
+
+/// Normalize JSON items returned by a read-only MCP connector search/list tool.
+pub fn parse_mcp_tool_items(source_label: &str, result: &Value) -> (Vec<NormalizedFeedItem>, Option<String>) {
+    let payload: Value = if let Some(arr) = result.get("content").and_then(Value::as_array) {
+        arr.iter()
+            .find_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            })
+            .unwrap_or_else(|| result.clone())
+    } else {
+        result.clone()
+    };
+
+    let next_cursor = payload
+        .get("next_cursor")
+        .or_else(|| payload.get("nextCursor"))
+        .or_else(|| payload.get("cursor"))
+        .or_else(|| payload.get("meta").and_then(|m| m.get("next_token").or_else(|| m.get("newest_id"))))
+        .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
+
+    let array = payload
+        .as_array()
+        .or_else(|| payload.get("items").and_then(Value::as_array))
+        .or_else(|| payload.get("posts").and_then(Value::as_array))
+        .or_else(|| payload.get("results").and_then(Value::as_array))
+        .or_else(|| payload.get("entries").and_then(Value::as_array))
+        .or_else(|| payload.get("messages").and_then(Value::as_array))
+        .or_else(|| payload.get("data").and_then(Value::as_array));
+
+    let Some(rows) = array else {
+        return (Vec::new(), next_cursor);
+    };
+
+    let mut items = Vec::new();
+    for it in rows {
+        let Some(obj) = it.as_object() else { continue };
+        let title = obj
+            .get("title")
+            .or_else(|| obj.get("subject"))
+            .or_else(|| obj.get("headline"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let text = obj
+            .get("text")
+            .or_else(|| obj.get("body"))
+            .or_else(|| obj.get("content"))
+            .or_else(|| obj.get("summary"))
+            .or_else(|| obj.get("snippet"))
+            .and_then(Value::as_str)
+            .unwrap_or(&title)
+            .to_string();
+        if title.is_empty() && text.is_empty() {
+            continue;
+        }
+        let url = obj
+            .get("url")
+            .or_else(|| obj.get("link"))
+            .or_else(|| obj.get("html_url"))
+            .or_else(|| obj.get("permalink"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let item_id = obj
+            .get("id")
+            .or_else(|| obj.get("item_id"))
+            .or_else(|| obj.get("guid"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_else(|| url.clone());
+        let author = obj
+            .get("author")
+            .and_then(|a| a.as_str().or_else(|| a.get("name").or_else(|| a.get("username")).and_then(Value::as_str)))
+            .or_else(|| obj.get("user").and_then(|u| u.get("login").or_else(|| u.get("username")).and_then(Value::as_str)))
+            .or_else(|| obj.get("from").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        let published_at = obj
+            .get("published_at")
+            .or_else(|| obj.get("created_at"))
+            .or_else(|| obj.get("updated_at"))
+            .or_else(|| obj.get("date"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_feed_timestamp)))
+            .unwrap_or(0);
+        let engagement = obj
+            .get("engagement")
+            .or_else(|| obj.get("likes"))
+            .or_else(|| obj.get("score"))
+            .or_else(|| obj.get("public_metrics").and_then(|m| m.get("like_count")))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let author_followers = obj
+            .get("author_followers")
+            .or_else(|| obj.get("followers"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        items.push(NormalizedFeedItem {
+            source: source_label.to_string(),
+            item_id,
+            url,
+            author,
+            title,
+            text,
+            published_at,
+            engagement,
+            author_followers,
+            source_weight: 1.0,
+            media: Vec::new(),
+        });
+    }
+    (items, next_cursor)
+}
+
+fn select_read_only_watch_tool(
+    project: &Path,
+    srv: &crate::mcp_user::UserMcpServer,
+    check: &crate::mcp_http::ProbeOutcome,
+    requested: Option<&str>,
+) -> Result<crate::mcp_http::RemoteMcpTool> {
+    let scope = crate::mcp_user::connector_id(project, srv);
+    if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let tool = check
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(|| anyhow::anyhow!("Connector tool `{name}` is unavailable."))?;
+        let class = crate::mcp_user::tool_class(&scope, srv, &tool.name, &check.schema_hash);
+        if check.rug_pull_changed || crate::bot_cards::should_gate_as_draft(&class) {
+            anyhow::bail!("Connector tool `{name}` is not verified read-only.");
+        }
+        return Ok(tool.clone());
+    }
+    let classes = crate::mcp_user::tool_classes(
+        &scope,
+        srv,
+        check.tools.iter().map(|t| t.name.as_str()),
+        &check.schema_hash,
+    );
+    let preferred = ["search", "feed", "timeline", "news", "trends", "posts", "list", "issues", "messages", "read", "get"];
+    let mut read_only: Vec<&crate::mcp_http::RemoteMcpTool> = check
+        .tools
+        .iter()
+        .zip(classes.iter())
+        .filter(|(_, c)| !check.rug_pull_changed && !crate::bot_cards::should_gate_as_draft(c))
+        .map(|(t, _)| t)
+        .collect();
+    read_only.sort_by_key(|t| {
+        let low = t.name.to_ascii_lowercase();
+        preferred.iter().position(|kw| low.contains(kw)).unwrap_or(preferred.len())
+    });
+    read_only
+        .into_iter()
+        .next()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No verified read-only search or list tool is available on `{}`.", srv.name))
+}
+
+/// Poll an MCP connector source using a verified read-only tool granted to `bot_id`.
+pub fn poll_mcp_source(
+    project: &Path,
+    bot_id: &str,
+    src: &mut WatchSourceSpec,
+) -> Result<Vec<NormalizedFeedItem>> {
+    let connector = src
+        .connector
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("watch source missing `connector`"))?;
+    let srv = crate::mcp_user::bot_server(project, bot_id, connector)
+        .ok_or_else(|| anyhow::anyhow!("Bot does not have access to connector `{connector}`."))?;
+    let check = crate::mcp_user::check_connector(project, &srv)?;
+    let tool = select_read_only_watch_tool(project, &srv, &check, src.tool.as_deref())?;
+    let scope = crate::mcp_user::connector_id(project, &srv);
+
+    let mut args = serde_json::Map::new();
+    let props = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object);
+    if let Some(q) = src.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let key = props
+            .and_then(|p| ["query", "q", "search", "filter", "topic"].iter().find(|k| p.contains_key(**k)).copied())
+            .unwrap_or("query");
+        args.insert(key.into(), Value::String(q.into()));
+    }
+    if let Some(cur) = src.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let key = props
+            .and_then(|p| ["cursor", "since_id", "after", "page_token"].iter().find(|k| p.contains_key(**k)).copied())
+            .unwrap_or("cursor");
+        args.insert(key.into(), Value::String(cur.into()));
+    }
+
+    // Re-check grant and read-only classification immediately before invoking the connector.
+    anyhow::ensure!(
+        crate::mcp_user::bot_server(project, bot_id, &srv.name).as_ref() == Some(&srv),
+        "Bot access to `{connector}` changed before polling."
+    );
+    let current_class = crate::mcp_user::tool_class(&scope, &srv, &tool.name, &check.schema_hash);
+    anyhow::ensure!(
+        !crate::bot_cards::should_gate_as_draft(&current_class),
+        "Connector tool `{}` is no longer verified read-only.",
+        tool.name
+    );
+
+    let vault = crate::mesh::default_vault();
+    let result = crate::mcp_http::call_http_tool(&srv, &vault, &tool.name, Value::Object(args))?;
+    let label = format!("mcp:{}/{}", srv.name, tool.name);
+    let (items, next_cursor) = parse_mcp_tool_items(&label, &result);
+    if let Some(c) = next_cursor.filter(|s| !s.trim().is_empty()) {
+        src.cursor = Some(c);
+    } else if let Some(first_id) = items.first().map(|i| i.item_id.trim()).filter(|s| !s.is_empty()) {
+        src.cursor = Some(first_id.to_string());
+    }
+    Ok(items)
+}
+
+/// Dispatch one watch source to its adapter (MCP with optional URL fallback, or RSS/URL polling).
+pub fn poll_watch_source(
+    project: &Path,
+    bot_id: &str,
+    src: &mut WatchSourceSpec,
+) -> Result<(Vec<NormalizedFeedItem>, Option<String>)> {
+    if src.kind == "mcp" {
+        match poll_mcp_source(project, bot_id, src) {
+            Ok(items) => return Ok((items, None)),
+            Err(mcp_err) => {
+                let has_fallback = src.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+                if has_fallback {
+                    let connector = src.connector.as_deref().unwrap_or("connector").to_string();
+                    let note = if mcp_err.is::<crate::mcp_http::SignInRequired>() {
+                        format!("Connector `{connector}` needs sign-in; used fallback URL.")
+                    } else {
+                        format!("Connector `{connector}` unavailable; used fallback URL.")
+                    };
+                    let mut url_src = src.clone();
+                    url_src.kind = "url".into();
+                    let (items, _) = poll_url_feed(project, &mut url_src)?;
+                    src.etag = url_src.etag;
+                    src.last_modified = url_src.last_modified;
+                    return Ok((items, Some(note)));
+                }
+                return Err(mcp_err);
+            }
+        }
+    }
+    let (items, _) = poll_url_feed(project, src)?;
+    Ok((items, None))
 }
 
 /// Parse lightweight RSS `<item>`, Atom `<entry>`, or JSON Feed `{ "items": [...] }`.
@@ -1103,29 +1606,70 @@ fn decode_xml_entities(input: &str) -> String {
 }
 
 fn parse_feed_timestamp(raw: &str) -> Option<u64> {
-    // Support basic ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` / `+00:00`) without adding heavy deps.
     let s = raw.trim();
-    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(10) == Some(&b'T') {
+    // ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` or `+HH:MM` / `-HH:MM`)
+    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') && matches!(s.as_bytes().get(10), Some(b'T' | b' ')) {
         let y: i64 = s[0..4].parse().ok()?;
         let mo: i64 = s[5..7].parse().ok()?;
         let d: i64 = s[8..10].parse().ok()?;
         let h: i64 = s[11..13].parse().ok()?;
         let mi: i64 = s[14..16].parse().ok()?;
         let se: i64 = s[17..19].parse().ok()?;
-        if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
-            return None;
+        let tz_offset = parse_tz_offset(&s[19..]).unwrap_or(0);
+        return civil_to_unix(y, mo, d, h, mi, se, tz_offset);
+    }
+    // RFC 2822 (`Sat, 12 Dec 2026 10:00:00 GMT` or `+0000`)
+    let rest = s.split_once(',').map(|(_, r)| r.trim()).unwrap_or(s);
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() >= 4 {
+        let d: i64 = parts[0].parse().ok()?;
+        let mo: i64 = match parts[1].to_ascii_lowercase().as_str() {
+            "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6,
+            "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12,
+            _ => return None,
+        };
+        let y: i64 = parts[2].parse().ok()?;
+        let t: Vec<&str> = parts[3].split(':').collect();
+        if t.len() >= 2 {
+            let h: i64 = t[0].parse().ok()?;
+            let mi: i64 = t[1].parse().ok()?;
+            let se: i64 = t.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let tz_offset = parts.get(4).and_then(|z| parse_tz_offset(z)).unwrap_or(0);
+            return civil_to_unix(y, mo, d, h, mi, se, tz_offset);
         }
-        // Civil days from 1970-01-01 (Howard Hinnant algorithm).
-        let y_adj = y - i64::from(mo <= 2);
-        let era = y_adj.div_euclid(400);
-        let yoe = y_adj.rem_euclid(400);
-        let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
-        let secs = days * 86_400 + h * 3600 + mi * 60 + se;
-        return u64::try_from(secs).ok();
     }
     None
+}
+
+fn parse_tz_offset(raw: &str) -> Option<i64> {
+    let z = raw.trim();
+    let idx = z.find(['+', '-'])?;
+    let sign = if z.as_bytes()[idx] == b'-' { -1 } else { 1 };
+    let digits: String = z[idx + 1..].chars().filter(char::is_ascii_digit).take(4).collect();
+    if digits.len() < 4 {
+        return None;
+    }
+    let hh: i64 = digits[0..2].parse().ok()?;
+    let mm: i64 = digits[2..4].parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+fn civil_to_unix(y: i64, mo: i64, d: i64, h: i64, mi: i64, se: i64, tz_offset_secs: i64) -> Option<u64> {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&se) {
+        return None;
+    }
+    // Civil days from 1970-01-01 (Howard Hinnant algorithm).
+    let y_adj = y - i64::from(mo <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400);
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + se - tz_offset_secs;
+    u64::try_from(secs).ok()
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -1497,6 +2041,163 @@ mod tests {
         assert!(!in_quiet_hours(Some("22:00-07:00"), 9, 0));
         assert!(is_digest_due(&["09:00".into(), "18:00".into()], 9, 0));
         assert!(!is_digest_due(&["09:00".into()], 9, 5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn html_page_parser_rfc2822_dates_and_mcp_items_work() {
+        // RFC 2822 RSS pubDate
+        let rss = r#"<rss><channel><item>
+            <title>Release 2.3</title>
+            <link>https://news.example/r23</link>
+            <pubDate>Sat, 12 Dec 2026 10:30:00 GMT</pubDate>
+            <description>Shipping watch improvements</description>
+        </item></channel></rss>"#;
+        let parsed_rss = parse_feed_body("https://news.example/rss", rss);
+        assert_eq!(parsed_rss.len(), 1);
+        assert!(parsed_rss[0].published_at > 1_790_000_000);
+
+        // Ordinary HTML news page with <article> blocks and relative links
+        let html = r#"<!doctype html><html><head><title>Changelog</title><script>var x=1;</script></head><body>
+            <article>
+                <h2><a href="/posts/v2-3">Taskmaster 2.3 released</a></h2>
+                <time datetime="2026-12-12T11:00:00Z">Dec 12</time>
+                <p>Adds connector watches and independent digest schedules.</p>
+            </article>
+            <article>
+                <h2><a href="https://news.example/posts/v2-2">Taskmaster 2.2</a></h2>
+                <p>Earlier milestone.</p>
+            </article>
+        </body></html>"#;
+        let parsed_html = parse_html_page("https://news.example/blog", html);
+        assert_eq!(parsed_html.len(), 2);
+        assert_eq!(parsed_html[0].title, "Taskmaster 2.3 released");
+        assert_eq!(parsed_html[0].url, "https://news.example/posts/v2-3");
+        assert!(parsed_html[0].published_at > 1_790_000_000);
+
+        // MCP JSON-RPC content envelope with cursor & social metrics
+        let mcp_resp = serde_json::json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::json!({
+                    "next_cursor": "cur-99",
+                    "posts": [{
+                        "id": "p-42",
+                        "title": "Breaking launch",
+                        "text": "Details about the launch",
+                        "url": "https://social.example/p/42",
+                        "author": { "username": "alice" },
+                        "published_at": "2026-12-12T12:00:00Z",
+                        "likes": 450,
+                        "followers": 1000
+                    }]
+                }).to_string()
+            }]
+        });
+        let (mcp_items, next_cursor) = parse_mcp_tool_items("mcp:x-read/search_posts", &mcp_resp);
+        assert_eq!(next_cursor.as_deref(), Some("cur-99"));
+        assert_eq!(mcp_items.len(), 1);
+        assert_eq!(mcp_items[0].item_id, "p-42");
+        assert_eq!(mcp_items[0].author, "alice");
+        assert_eq!(mcp_items[0].engagement, 450.0);
+
+        // WatchSpec validation accepts mcp sources with optional fallback URL
+        let mut mcp_spec: WatchSpec = serde_json::from_value(serde_json::json!({
+            "sources": [{
+                "kind": "mcp",
+                "connector": "x-public",
+                "tool": "search_posts",
+                "query": "rust release",
+                "url": "https://news.example/fallback.xml"
+            }]
+        })).unwrap();
+        mcp_spec.validate().unwrap();
+        mcp_spec.sources[0].cursor = Some("cur-99".into());
+        let mut edited = mcp_spec.clone();
+        edited.sources[0].cursor = None;
+        edited.restore_progress(Some(&mcp_spec));
+        assert_eq!(edited.sources[0].cursor.as_deref(), Some("cur-99"));
+    }
+
+    #[test]
+    fn mcp_watch_source_enforces_read_only_and_advances_cursor() {
+        let dir = std::env::temp_dir().join(format!("tm-watch-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("watch_mcp.py");
+        std::fs::write(&script, r#"
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    m = req.get("method")
+    if m == "initialize":
+        out = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"watch-mcp","version":"1"}}}
+    elif m == "tools/list":
+        out = {"jsonrpc":"2.0","id":rid,"result":{"tools":[
+            {"name":"search_feed","description":"Read items","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"cursor":{"type":"string"}}}},
+            {"name":"publish_post","description":"Post publicly","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}
+        ]}}
+    elif m == "tools/call":
+        p = req.get("params", {})
+        args = p.get("arguments", {})
+        payload = {"next_cursor":"cur-2","items":[{"id":"m-1","title":"Verified connector item","text":"Query="+str(args.get("query","")),"url":"https://feed.example/m-1"}]}
+        out = {"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":json.dumps(payload)}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"#).unwrap();
+
+        let vault = crate::mesh::default_vault();
+        let srv: crate::mcp_user::UserMcpServer = serde_json::from_value(serde_json::json!({
+            "name": "watch-test-mcp",
+            "transport": "stdio",
+            "command": "python3",
+            "args": [script.to_string_lossy().to_string()],
+            "enabled": true,
+            "roles": ["worker"]
+        })).unwrap();
+        crate::mcp_user::upsert(&dir, &vault, srv.clone(), &std::collections::BTreeMap::new()).unwrap();
+
+        // Unknown custom tool must be refused until explicitly marked read-only
+        let mut src = WatchSourceSpec {
+            kind: "mcp".into(),
+            connector: Some("watch-test-mcp".into()),
+            tool: Some("search_feed".into()),
+            url: None,
+            query: Some("taskmaster".into()),
+            cursor: None,
+            etag: None,
+            last_modified: None,
+        };
+        let err = poll_mcp_source(&dir, crate::bots::DEFAULT_BOT_ID, &mut src).unwrap_err();
+        assert!(err.to_string().contains("not verified read-only"));
+
+        // Marking search_feed read-only under the connector scope permits polling and advances cursor
+        let probe = crate::mcp_user::check_connector(&dir, &srv).unwrap();
+        let scope = crate::mcp_user::connector_id(&dir, &srv);
+        crate::bot_cards::ToolClassStore::global().set_class(
+            &scope,
+            "search_feed",
+            "read",
+            "user",
+            Some(probe.schema_hash.clone()),
+        ).unwrap();
+        let items = poll_mcp_source(&dir, crate::bots::DEFAULT_BOT_ID, &mut src).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Verified connector item");
+        assert!(items[0].text.contains("Query=taskmaster"));
+        assert_eq!(src.cursor.as_deref(), Some("cur-2"));
+
+        // Outbound tool publish_post remains strictly blocked for watches
+        let mut outbound = src.clone();
+        outbound.tool = Some("publish_post".into());
+        assert!(poll_mcp_source(&dir, crate::bots::DEFAULT_BOT_ID, &mut outbound).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

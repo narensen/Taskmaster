@@ -1448,9 +1448,11 @@ async fn collect_snapshot(
     let notifs_data = body_of(crate::api::ops::get_notifications_feed(State(app.clone())).await)
         .await
         .unwrap_or_else(|_| json!({}));
-    let routines_data = body_of(crate::api::ops::list_computer_routines().await)
-        .await
-        .unwrap_or_else(|_| json!({}));
+    let routines_data = sanitize_routines_for_relay(
+        body_of(crate::api::ops::list_computer_routines().await)
+            .await
+            .unwrap_or_else(|_| json!({})),
+    );
     let schedules_data = body_of(crate::api::ops::list_schedules(State(app.clone())).await)
         .await
         .unwrap_or_else(|_| json!({}));
@@ -1955,7 +1957,33 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             let updated = crate::scheduler::toggle_routine(&rid, enabled)
                 .map_err(|e| format!("{e:#}"))?
                 .ok_or_else(|| format!("routine `{rid}` not found"))?;
-            Ok(json!({ "ok": true, "routine": updated }))
+            Ok(json!({ "ok": true, "routine": sanitize_routine_for_relay(&serde_json::to_value(updated).unwrap_or_default()) }))
+        }
+        "routine.run" => {
+            let rid = payload["routine_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("routine_id is required")?.to_string();
+            let (routine, session_id) = crate::scheduler::trigger_computer_routine(
+                &app.computer_team,
+                &app.project(),
+                &app.live(),
+                &app.records(),
+                &rid,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(json!({
+                "ok": true,
+                "routine": sanitize_routine_for_relay(&serde_json::to_value(routine).unwrap_or_default()),
+                "session_id": session_id,
+            }))
+        }
+        "routine.upsert" => {
+            let body: crate::api::ops::ComputerRoutineBody =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            let resp = body_of(crate::api::ops::upsert_computer_routine(State(app.clone()), Json(body)).await).await?;
+            Ok(json!({
+                "ok": true,
+                "routine": sanitize_routine_for_relay(&resp["routine"]),
+            }))
         }
         "computer.screen" => {
             let body: crate::api::ops::ScreenPreviewBody =
@@ -2284,6 +2312,55 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
     }
 }
 
+/// Strip local-only paths, webhook tokens, private feed URLs and diagnostic errors
+/// before uploading routine summaries to Supabase cloud state.
+fn sanitize_routine_for_relay(routine: &Value) -> Value {
+    let watch = routine.get("watch").filter(|v| v.is_object()).map(|w| {
+        let source_count = w
+            .get("sources")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let paused = w
+            .get("backoff")
+            .and_then(|b| b.get("paused_reason"))
+            .and_then(Value::as_str)
+            .is_some();
+        json!({
+            "source_count": source_count,
+            "output": w.get("output").and_then(Value::as_str).unwrap_or("draft"),
+            "digest_times": w.get("digest_times").cloned().unwrap_or_else(|| json!([])),
+            "quiet_hours": w.get("quiet_hours").cloned().unwrap_or(Value::Null),
+            "paused": paused,
+        })
+    });
+    json!({
+        "id": routine.get("id").cloned().unwrap_or_else(|| json!("")),
+        "name": routine.get("name").cloned().unwrap_or_else(|| json!("")),
+        "kind": routine.get("kind").cloned().unwrap_or_else(|| json!("cron")),
+        "schedule": routine.get("schedule").cloned().unwrap_or_else(|| json!("")),
+        "bot_id": routine.get("bot_id").cloned().unwrap_or(Value::Null),
+        "enabled": routine.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "run_count": routine.get("run_count").and_then(Value::as_u64).unwrap_or(0),
+        "last_run_at": routine.get("last_run_at").cloned().unwrap_or(Value::Null),
+        "last_status": routine.get("last_status").cloned().unwrap_or(Value::Null),
+        "next_run_at": routine.get("next_run_at").cloned().unwrap_or(Value::Null),
+        "watch_summary": watch,
+    })
+}
+
+fn sanitize_routines_for_relay(raw: Value) -> Value {
+    let list = raw
+        .get("routines")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(sanitize_routine_for_relay).collect::<Vec<_>>())
+        .unwrap_or_default();
+    json!({
+        "now_local": raw.get("now_local").cloned().unwrap_or(Value::Null),
+        "routines": list,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2449,5 +2526,39 @@ mod tests {
                 "cs-voice-1:reply",
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_routines_for_relay_strips_private_urls_paths_and_tokens() {
+        let raw = json!({
+            "now_local": "2026-12-13 10:00",
+            "routines": [{
+                "id": "rt-1",
+                "name": "News watch",
+                "kind": "feed",
+                "schedule": "0 * * * *",
+                "bot_id": "taskmaster-pa",
+                "enabled": true,
+                "run_count": 3,
+                "last_status": "silent",
+                "webhook_token": "wh-secret-token",
+                "watch_path": "/home/user/private.txt",
+                "watch": {
+                    "sources": [{"kind": "rss", "url": "https://private.internal/secret-feed.xml"}],
+                    "output": "draft",
+                    "digest_times": ["09:00"],
+                    "quiet_hours": "22:00-07:00",
+                    "backoff": { "failures": 5, "paused_reason": "internal error detail" }
+                }
+            }]
+        });
+        let sanitized = sanitize_routines_for_relay(raw);
+        let serialized = sanitized.to_string();
+        assert!(!serialized.contains("secret-feed.xml"));
+        assert!(!serialized.contains("wh-secret-token"));
+        assert!(!serialized.contains("/home/user/private.txt"));
+        assert!(!serialized.contains("internal error detail"));
+        assert_eq!(sanitized["routines"][0]["watch_summary"]["source_count"], 1);
+        assert_eq!(sanitized["routines"][0]["watch_summary"]["paused"], true);
     }
 }

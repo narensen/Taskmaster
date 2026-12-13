@@ -1256,11 +1256,111 @@ fn update_routine_watch_state_at(
     Ok(true)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoutineHistoryEntry {
+    pub id: String,
+    pub routine_id: String,
+    pub routine_name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+    pub outcome: String,
+    pub ran_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+fn history_lock() -> &'static Mutex<Vec<RoutineHistoryEntry>> {
+    static LOCK: OnceLock<Mutex<Vec<RoutineHistoryEntry>>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn routine_history_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::settings::home_dir().map(|h| h.join(".taskmaster").join("routine-history.json"))
+}
+
+pub fn record_routine_history(
+    routine_id: &str,
+    routine_name: &str,
+    kind: &str,
+    bot_id: Option<&str>,
+    outcome: &str,
+    session_id: Option<&str>,
+    summary: Option<String>,
+) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let entry = RoutineHistoryEntry {
+        id: format!(
+            "rh-{}",
+            crate::secret::random_hex(4).unwrap_or_else(|_| format!("{now}"))
+        ),
+        routine_id: routine_id.to_string(),
+        routine_name: routine_name.to_string(),
+        kind: kind.to_string(),
+        bot_id: bot_id.map(str::to_string),
+        outcome: outcome.to_string(),
+        ran_at: now,
+        session_id: session_id.map(str::to_string),
+        summary,
+    };
+    let mut guard = history_lock().lock().unwrap();
+    if guard.is_empty()
+        && let Some(p) = routine_history_path()
+        && let Ok(bytes) = std::fs::read(&p)
+        && let Ok(saved) = serde_json::from_slice::<Vec<RoutineHistoryEntry>>(&bytes)
+    {
+        *guard = saved;
+    }
+    guard.push(entry);
+    if guard.len() > 200 {
+        let drain = guard.len() - 200;
+        guard.drain(..drain);
+    }
+    if let Some(p) = routine_history_path() {
+        let _ = write_json_atomic(&p, &*guard);
+    }
+}
+
+pub fn list_routine_history(limit: usize) -> Vec<RoutineHistoryEntry> {
+    let mut guard = history_lock().lock().unwrap();
+    if guard.is_empty()
+        && let Some(p) = routine_history_path()
+        && let Ok(bytes) = std::fs::read(&p)
+        && let Ok(saved) = serde_json::from_slice::<Vec<RoutineHistoryEntry>>(&bytes)
+    {
+        *guard = saved;
+    }
+    let mut out = guard.clone();
+    out.sort_by(|a, b| b.ran_at.cmp(&a.ran_at));
+    out.truncate(limit.max(1));
+    out
+}
+
 pub fn claim_due_routines_at(
     path: &Path,
     now: &WallClock,
     active_sessions: &HashMap<String, String>,
     host_busy: bool,
+) -> Vec<ComputerRoutine> {
+    claim_due_routines_with_digest_at(path, now, active_sessions, host_busy, |rid| {
+        crate::watch_engine::WatchEngineStore::global().has_pending_digest(rid)
+    })
+}
+
+pub fn claim_due_routines_with_digest_at(
+    path: &Path,
+    now: &WallClock,
+    active_sessions: &HashMap<String, String>,
+    host_busy: bool,
+    has_pending_digest: impl Fn(&str) -> bool,
 ) -> Vec<ComputerRoutine> {
     let _g = routine_lock().lock().unwrap();
     let Ok(bytes) = std::fs::read(path) else {
@@ -1313,6 +1413,23 @@ pub fn claim_due_routines_at(
             } else {
                 false
             }
+        } else if r.kind == "feed" {
+            if r.last_slot_minute == Some(slot_min) {
+                false
+            } else if matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow) {
+                true
+            } else if let Some(ref w) = r.watch {
+                let rid = if w.routine_id.trim().is_empty() {
+                    r.id.as_str()
+                } else {
+                    w.routine_id.as_str()
+                };
+                crate::watch_engine::is_digest_due(&w.digest_times, now.hour, now.min)
+                    && !crate::watch_engine::in_quiet_hours(w.quiet_hours.as_deref(), now.hour, now.min)
+                    && has_pending_digest(rid)
+            } else {
+                false
+            }
         } else {
             r.last_slot_minute != Some(slot_min)
                 && matches_cron(&r.schedule, now.min, now.hour, now.dom, now.month, now.dow)
@@ -1359,8 +1476,9 @@ async fn execute_claimed_routine_with_options(
     webhook_payload: Option<String>,
     manual_trigger: bool,
 ) -> Result<Option<String>> {
-    // Watch Engine (`kind == "feed"`): run HTTP URL/RSS pre-filter & seen-store BEFORE spinning up any model call.
+    // Watch Engine (`kind == "feed"`): run pre-filter & seen-store BEFORE spinning up any model call.
     let mut feed_watch_prompt_extra = String::new();
+    let mut held_digest_for_rollback: Option<(String, Vec<crate::watch_engine::SeenItem>)> = None;
     if routine.kind == "feed"
         && let Some(mut watch) = routine.watch.clone()
     {
@@ -1369,140 +1487,223 @@ async fn execute_claimed_routine_with_options(
         }
         let now_clock = local_clock_now();
         let now_unix = now_clock.unix_secs;
-        let proj_c = project.clone();
         let started_at = now_unix;
         let rid_w = routine.id.clone();
         let bot_id_w = routine
             .bot_id
             .clone()
             .unwrap_or_else(|| crate::bots::DEFAULT_BOT_ID.into());
-        let mut watch_poll = watch.clone();
-        let (fetched, used_sources, calls, first_err, next_sources) =
-            tokio::task::spawn_blocking(move || -> (Vec<crate::watch_engine::NormalizedFeedItem>, Vec<String>, usize, Option<String>, Vec<crate::watch_engine::WatchSourceSpec>) {
-                let mut all_items = Vec::new();
-                let mut srcs = Vec::new();
-                let mut total_calls = 0usize;
-                let mut err_msg = None;
-                let start = std::time::Instant::now();
-                // Scans × sources. Stop before fetching another batch once a budget is spent.
-                for s in &mut watch_poll.sources {
-                    if total_calls >= watch_poll.caps.source_calls.max(1)
-                        || start.elapsed().as_secs() >= watch_poll.caps.wall_secs.max(1)
-                        || all_items.len() >= watch_poll.caps.items_fetched.max(1)
-                    {
-                        break;
-                    }
-                    total_calls += 1;
-                    if let Some(ref u) = s.url {
-                        srcs.push(u.clone());
-                    }
-                    match crate::watch_engine::poll_url_feed(&proj_c, s) {
-                        Ok((items, _not_mod)) => {
-                            let left = watch_poll.caps.items_fetched.max(1) - all_items.len();
-                            all_items.extend(items.into_iter().take(left));
-                        }
-                        Err(_) => {
-                            err_msg = Some("Couldn’t read a feed. Check its address and network access.".to_owned());
-                        }
-                    }
-                }
-                (all_items, srcs, total_calls, err_msg, watch_poll.sources)
-            })
-            .await
-            .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, Some("watch task panicked".into()), watch.sources.clone()));
-        watch.sources = next_sources;
+        let digest_due = crate::watch_engine::is_digest_due(&watch.digest_times, now_clock.hour, now_clock.min);
+        let in_quiet = !manual_trigger
+            && crate::watch_engine::in_quiet_hours(watch.quiet_hours.as_deref(), now_clock.hour, now_clock.min);
+        let scan_due = manual_trigger
+            || matches_cron(&routine.schedule, now_clock.min, now_clock.hour, now_clock.dom, now_clock.month, now_clock.dow);
 
-        if fetched.is_empty()
-            && let Some(ref err) = first_err
-        {
-            let mut next_watch = watch;
-            next_watch.backoff = crate::watch_engine::next_backoff_state(
-                &next_watch.backoff,
-                true,
-                Some(err),
-                now_unix,
-            );
-            if !update_routine_watch_state_at(&routines_path()?, &routine, &next_watch)? {
+        let (fetched, scored_survivors, new_cnt, dropped, alert_items, digest_items) = if !scan_due && digest_due && !in_quiet {
+            // Digest-only tick outside scan minutes: deliver held digest items without re-polling sources.
+            let held = crate::watch_engine::WatchEngineStore::global().take_pending_digest(&watch.routine_id);
+            if held.is_empty() {
+                record_routine_status(&rid_w, None, "silent");
                 return Ok(None);
             }
-            let paused_reason = next_watch.backoff.paused_reason.clone();
-            let _ = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
-                &next_watch,
+            let _run = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
+                &watch,
                 &bot_id_w,
-                "feed",
+                "digest",
                 started_at,
-                used_sources,
-                calls,
+                Vec::new(),
+                0,
                 0,
                 0,
                 0,
                 &[],
                 Default::default(),
                 None,
-                Some(err.clone()),
+                None,
             );
-            record_routine_status(&rid_w, None, if paused_reason.is_some() { "paused" } else { "failed" });
-            if let Some(reason) = paused_reason {
-                crate::notify::push_inbox(
-                    "watch_paused",
-                    &format!("Watch paused: {}", routine.name),
-                    &reason,
-                    Some(&format!("/bots?bot={bot_id_w}")),
-                );
-            }
-            return Ok(None);
-        }
-
-        watch.backoff = crate::watch_engine::WatchBackoff::default();
-        if !update_routine_watch_state_at(&routines_path()?, &routine, &watch)? {
-            return Ok(None);
-        }
-        let (scored_survivors, new_cnt, dropped) =
-            crate::watch_engine::WatchEngineStore::global().filter_and_score_new_items(&watch, &fetched, now_unix);
-
-        let digest_due = crate::watch_engine::is_digest_due(&watch.digest_times, now_clock.hour, now_clock.min);
-        let in_quiet = !manual_trigger
-            && crate::watch_engine::in_quiet_hours(watch.quiet_hours.as_deref(), now_clock.hour, now_clock.min);
-        let mut eval_spec = watch.clone();
-        if in_quiet {
-            // Suppress immediate alerts during quiet hours so qualifying items queue into pending_digest.
-            eval_spec.thresholds.alert = f64::INFINITY;
-        }
-        let _run = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
-            &eval_spec,
-            &bot_id_w,
-            "feed",
-            started_at,
-            used_sources,
-            calls,
-            fetched.len(),
-            new_cnt,
-            dropped,
-            &scored_survivors,
-            Default::default(),
-            None,
-            None,
-        );
-
-        let alert_items: Vec<&crate::watch_engine::NormalizedFeedItem> = scored_survivors
-            .iter()
-            .filter_map(|(item, score)| {
-                if manual_trigger || (!in_quiet && *score >= watch.thresholds.alert) {
-                    Some(item)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let digest_items = if !in_quiet && (digest_due || manual_trigger) {
-            crate::watch_engine::WatchEngineStore::global().take_pending_digest(&watch.routine_id)
+            record_routine_history(
+                &rid_w,
+                &routine.name,
+                &routine.kind,
+                Some(&bot_id_w),
+                "digest",
+                None,
+                Some(format!("Delivering {} held digest items", held.len())),
+            );
+            (Vec::new(), Vec::new(), 0usize, 0usize, Vec::new(), held)
         } else {
-            Vec::new()
-        };
+            let proj_c = project.clone();
+            let bot_c = bot_id_w.clone();
+            let mut watch_poll = watch.clone();
+            let (fetched, used_sources, calls, first_err, fallback_note, next_sources) =
+                tokio::task::spawn_blocking(move || -> (Vec<crate::watch_engine::NormalizedFeedItem>, Vec<String>, usize, Option<String>, Option<String>, Vec<crate::watch_engine::WatchSourceSpec>) {
+                    let mut all_items = Vec::new();
+                    let mut srcs = Vec::new();
+                    let mut total_calls = 0usize;
+                    let mut err_msg = None;
+                    let mut fallback = None;
+                    let start = std::time::Instant::now();
+                    // Scans × sources. Stop before fetching another batch once a budget is spent.
+                    for s in &mut watch_poll.sources {
+                        if total_calls >= watch_poll.caps.source_calls.max(1)
+                            || start.elapsed().as_secs() >= watch_poll.caps.wall_secs.max(1)
+                            || all_items.len() >= watch_poll.caps.items_fetched.max(1)
+                        {
+                            break;
+                        }
+                        total_calls += 1;
+                        if s.kind == "mcp" {
+                            if let Some(ref c) = s.connector {
+                                srcs.push(format!("mcp:{c}"));
+                            }
+                        } else if let Some(ref u) = s.url {
+                            srcs.push(u.clone());
+                        }
+                        match crate::watch_engine::poll_watch_source(&proj_c, &bot_c, s) {
+                            Ok((items, fb)) => {
+                                if fallback.is_none() {
+                                    fallback = fb;
+                                }
+                                let left = watch_poll.caps.items_fetched.max(1) - all_items.len();
+                                all_items.extend(items.into_iter().take(left));
+                            }
+                            Err(err) => {
+                                err_msg = Some(if s.kind == "mcp" {
+                                    format!("Couldn’t read connector source: {err}")
+                                } else {
+                                    "Couldn’t read a feed. Check its address and network access.".to_owned()
+                                });
+                            }
+                        }
+                    }
+                    (all_items, srcs, total_calls, err_msg, fallback, watch_poll.sources)
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), Vec::new(), 0, Some("watch task panicked".into()), None, watch.sources.clone()));
+            watch.sources = next_sources;
 
-        if alert_items.is_empty() && digest_items.is_empty() {
-            record_routine_status(&rid_w, None, "silent");
-            return Ok(None);
+            if fetched.is_empty()
+                && let Some(ref err) = first_err
+            {
+                let mut next_watch = watch;
+                next_watch.backoff = crate::watch_engine::next_backoff_state(
+                    &next_watch.backoff,
+                    true,
+                    Some(err),
+                    now_unix,
+                );
+                if !update_routine_watch_state_at(&routines_path()?, &routine, &next_watch)? {
+                    return Ok(None);
+                }
+                let paused_reason = next_watch.backoff.paused_reason.clone();
+                let _ = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
+                    &next_watch,
+                    &bot_id_w,
+                    "feed",
+                    started_at,
+                    used_sources,
+                    calls,
+                    0,
+                    0,
+                    0,
+                    &[],
+                    Default::default(),
+                    fallback_note,
+                    Some(err.clone()),
+                );
+                let outcome = if paused_reason.is_some() { "paused" } else { "failed" };
+                record_routine_status(&rid_w, None, outcome);
+                record_routine_history(
+                    &rid_w,
+                    &routine.name,
+                    &routine.kind,
+                    Some(&bot_id_w),
+                    outcome,
+                    None,
+                    Some(err.clone()),
+                );
+                if let Some(reason) = paused_reason {
+                    crate::notify::push_inbox(
+                        "watch_paused",
+                        &format!("Watch paused: {}", routine.name),
+                        &reason,
+                        Some(&format!("/bots?bot={bot_id_w}")),
+                    );
+                }
+                return Ok(None);
+            }
+
+            watch.backoff = crate::watch_engine::WatchBackoff::default();
+            if !update_routine_watch_state_at(&routines_path()?, &routine, &watch)? {
+                return Ok(None);
+            }
+            let (scored_survivors, new_cnt, dropped) =
+                crate::watch_engine::WatchEngineStore::global().filter_and_score_new_items(&watch, &fetched, now_unix);
+
+            let mut eval_spec = watch.clone();
+            if in_quiet {
+                // Suppress immediate alerts during quiet hours so qualifying items queue into pending_digest.
+                eval_spec.thresholds.alert = f64::INFINITY;
+            }
+            let run = crate::watch_engine::WatchEngineStore::global().record_run_outcome(
+                &eval_spec,
+                &bot_id_w,
+                "feed",
+                started_at,
+                used_sources,
+                calls,
+                fetched.len(),
+                new_cnt,
+                dropped,
+                &scored_survivors,
+                Default::default(),
+                fallback_note,
+                None,
+            );
+
+            let alert_items: Vec<crate::watch_engine::NormalizedFeedItem> = scored_survivors
+                .iter()
+                .filter_map(|(item, score)| {
+                    if manual_trigger || (!in_quiet && *score >= watch.thresholds.alert) {
+                        Some(item.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let digest_items = if !in_quiet && (digest_due || manual_trigger) {
+                crate::watch_engine::WatchEngineStore::global().take_pending_digest(&watch.routine_id)
+            } else {
+                Vec::new()
+            };
+
+            if alert_items.is_empty() && digest_items.is_empty() {
+                record_routine_status(&rid_w, None, "silent");
+                record_routine_history(
+                    &rid_w,
+                    &routine.name,
+                    &routine.kind,
+                    Some(&bot_id_w),
+                    &run.outcome,
+                    None,
+                    Some(crate::watch_engine::format_watch_run_summary(&run)),
+                );
+                return Ok(None);
+            }
+            record_routine_history(
+                &rid_w,
+                &routine.name,
+                &routine.kind,
+                Some(&bot_id_w),
+                &run.outcome,
+                None,
+                Some(crate::watch_engine::format_watch_run_summary(&run)),
+            );
+            (fetched, scored_survivors, new_cnt, dropped, alert_items, digest_items)
+        };
+        let _ = &scored_survivors;
+        if !digest_items.is_empty() {
+            held_digest_for_rollback = Some((watch.routine_id.clone(), digest_items.clone()));
         }
 
         let mut lines: Vec<String> = alert_items
@@ -1630,7 +1831,7 @@ async fn execute_claimed_routine_with_options(
         routine.model.clone().or_else(|| crate::computer_team::resolve_default_model(None)),
     )
     .await;
-    let session = team.start_for_bot(
+    let session = match team.start_for_bot(
         full_prompt,
         harness_id,
         model,
@@ -1641,13 +1842,33 @@ async fn execute_claimed_routine_with_options(
         records,
         routine.chain_depth,
         routine.bot_id.clone(),
-    )?;
+    ) {
+        Ok(session) => session,
+        Err(err) => {
+            if let Some((rid_d, held)) = held_digest_for_rollback {
+                crate::watch_engine::WatchEngineStore::global().restore_pending_digest(&rid_d, held);
+            }
+            record_routine_status(&routine.id, None, "failed");
+            record_routine_history(
+                &routine.id,
+                &routine.name,
+                &routine.kind,
+                routine.bot_id.as_deref(),
+                "failed",
+                None,
+                Some(format!("{err:#}")),
+            );
+            return Err(err);
+        }
+    };
     let sid = session.id.clone();
     record_routine_status(&routine.id, Some(&sid), "running");
 
     // Lightweight completion/needs_human watcher so routine status & desktop notifications stay accurate.
     let rid = routine.id.clone();
     let rname = routine.name.clone();
+    let rkind = routine.kind.clone();
+    let rbot = routine.bot_id.clone();
     let notify_on = routine.notify;
     let sid_watch = sid.clone();
     tokio::spawn(async move {
@@ -1657,6 +1878,7 @@ async fn execute_claimed_routine_with_options(
             tokio::time::sleep(Duration::from_secs(2)).await;
             let Some(cur) = team.get(&sid_watch) else {
                 record_routine_status(&rid, Some(&sid_watch), "done");
+                record_routine_history(&rid, &rname, &rkind, rbot.as_deref(), "done", Some(&sid_watch), None);
                 break;
             };
             match cur.status.as_str() {
@@ -1677,12 +1899,21 @@ async fn execute_claimed_routine_with_options(
                 }
                 other => {
                     record_routine_status(&rid, Some(&sid_watch), other);
+                    let detail = if other == "done" {
+                        cur.final_reply.lines().next().unwrap_or("Completed cleanly.").chars().take(180).collect::<String>()
+                    } else {
+                        cur.error.clone().unwrap_or_else(|| format!("Ended with status `{other}`"))
+                    };
+                    record_routine_history(
+                        &rid,
+                        &rname,
+                        &rkind,
+                        rbot.as_deref(),
+                        other,
+                        Some(&sid_watch),
+                        Some(detail.clone()),
+                    );
                     if notify_on {
-                        let detail = if other == "done" {
-                            cur.final_reply.lines().next().unwrap_or("Completed cleanly.").chars().take(180).collect::<String>()
-                        } else {
-                            cur.error.clone().unwrap_or_else(|| format!("Ended with status `{other}`"))
-                        };
                         let cfg = crate::notify::load(&project);
                         if cfg.webhook_url.is_some() {
                             let _ = crate::notify::dispatch(
@@ -2692,6 +2923,67 @@ mod tests {
         assert!(update_routine_watch_state_at(&rpath, &current, &paused).unwrap());
         let resumed = toggle_routine_at(&rpath, &current.id, true, &now).unwrap().unwrap();
         assert_eq!(resumed.watch.unwrap().backoff, Default::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_watch_claims_independent_digest_slot_and_respects_quiet_hours() {
+        let dir = std::env::temp_dir().join(format!("tm-sched-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpath = dir.join("routines.json");
+        let now_0915 = WallClock::from_unix_offset(1_797_153_300, 0, "UTC");
+        assert_eq!((now_0915.hour, now_0915.min), (9, 15));
+        let feed = upsert_routine_at(
+            &rpath,
+            ComputerRoutine {
+                name: "Hourly Watch with 09:15 Digest".into(),
+                kind: "feed".into(),
+                schedule: "0 * * * *".into(),
+                prompt: "Summarize digest".into(),
+                watch: Some(crate::watch_engine::WatchSpec {
+                    routine_id: String::new(),
+                    sources: vec![],
+                    include: vec![],
+                    exclude: vec![],
+                    authors_allow: vec![],
+                    authors_block: vec![],
+                    max_age_hours: 24,
+                    caps: Default::default(),
+                    thresholds: Default::default(),
+                    digest_times: vec!["09:15".into(), "23:15".into()],
+                    quiet_hours: Some("22:00-07:00".into()),
+                    output: "draft".into(),
+                    retention_days: 14,
+                    backoff: Default::default(),
+                }),
+                ..Default::default()
+            },
+            &now_0915,
+        )
+        .unwrap();
+
+        let active = HashMap::new();
+        // No pending digest -> 09:15 (not on the hour) is NOT claimed
+        assert!(claim_due_routines_with_digest_at(&rpath, &now_0915, &active, false, |_| false).is_empty());
+
+        // Pending digest exists -> 09:15 IS claimed even outside hourly scan cron
+        let due = claim_due_routines_with_digest_at(&rpath, &now_0915, &active, false, |rid| rid == feed.id);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, feed.id);
+
+        // Same minute does not claim twice
+        assert!(claim_due_routines_with_digest_at(&rpath, &now_0915, &active, false, |_| true).is_empty());
+
+        // During quiet hours (23:15), independent digest is NOT claimed even with pending items
+        let now_2315 = WallClock {
+            hour: 23,
+            min: 15,
+            unix_secs: now_0915.unix_secs + 14 * 3600,
+            ..now_0915
+        };
+        assert!(claim_due_routines_with_digest_at(&rpath, &now_2315, &active, false, |_| true).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -220,6 +220,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
       setSubmitting(true);
       try {
         await client.sendBotDraftCard(activeBot.id, openDraft.id, {
+          reviewed_payload: openDraft.payload,
           via: "voice",
           transcript: clean,
           via_push_to_talk: fromVoice,
@@ -530,8 +531,9 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
                 try {
                   await client.answerBotCard(activeBot.id, c.id, body);
                   await loadData();
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : String(err));
+                } catch {
+                  setError("Couldn’t save this response. Try again.");
+                  return false;
                 } finally {
                   setCardBusy(false);
                 }
@@ -539,7 +541,7 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
               onSendDraft={async (c) => {
                 setCardBusy(true);
                 try {
-                  await client.sendBotDraftCard(activeBot.id, c.id, { via: "tap" });
+                  await client.sendBotDraftCard(activeBot.id, c.id, { via: "tap", reviewed_payload: c.payload });
                   await loadData();
                 } catch (err) {
                   setError(err instanceof Error ? err.message : String(err));

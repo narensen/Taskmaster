@@ -2424,6 +2424,7 @@ export const api = {
       via_push_to_talk?: boolean;
       ms_since_readback?: number;
       draft_changed_since_readback?: boolean;
+      reviewed_payload: BotCard["payload"];
     },
   ) =>
     call<{ ok: boolean; card: BotCard; result: unknown }>(

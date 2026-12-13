@@ -749,6 +749,7 @@ export function AssistantWorkspace({
     if (route.action === "send_draft_now" && activeOpenDraft) {
       try {
         await api.sendBotDraftCard(currentBotId, activeOpenDraft.id, {
+          reviewed_payload: activeOpenDraft.payload,
           via: "voice",
           transcript: text,
           via_push_to_talk: meta?.viaPushToTalk ?? true,
@@ -2525,8 +2526,9 @@ export function AssistantWorkspace({
                             }
                             loadBotWork(currentBotId);
                             loadBots();
-                          } catch (err) {
-                            toast("Card update failed", err instanceof Error ? err.message : String(err));
+                          } catch {
+                            toast("Couldn’t save this response. Try again.");
+                            return false;
                           } finally {
                             setCardBusy(false);
                           }
@@ -2534,11 +2536,11 @@ export function AssistantWorkspace({
                         onSendDraft={async (card) => {
                           setCardBusy(true);
                           try {
-                            await api.sendBotDraftCard(currentBotId, card.id, { via: "tap" });
+                            await api.sendBotDraftCard(currentBotId, card.id, { via: "tap", reviewed_payload: card.payload });
                             toast("Sent");
                             loadBotWork(currentBotId);
-                          } catch (err) {
-                            toast("Send failed", err instanceof Error ? err.message : String(err));
+                          } catch {
+                            toast("Couldn’t confirm delivery. Check the conversation before trying again.");
                           } finally {
                             setCardBusy(false);
                           }

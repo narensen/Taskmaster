@@ -8,8 +8,8 @@ export interface BotCardViewProps {
   onAnswer: (
     card: BotCard,
     body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string },
-  ) => Promise<void> | void;
-  onSendDraft: (card: BotCard) => Promise<void> | void;
+  ) => Promise<boolean | void> | void;
+  onSendDraft: (card: BotCard) => Promise<boolean | void> | void;
   onOpenPage?: (pageId: string) => void;
   onOpenConnectors?: () => void;
 }
@@ -95,7 +95,11 @@ export function BotCardView({
   if (card.kind === "draft") {
     const server = String(payload.server ?? "connector");
     const tool = String(payload.tool ?? "send");
-    const preview = String(payload.preview ?? card.prompt);
+    const args = Object.entries((payload.arguments ?? {}) as Record<string, unknown>);
+    const field = ["text", "body", "message", "content", "status", "title", "subject"]
+      .find(key => args.some(([name, value]) => name === key && typeof value === "string" && value.trim()));
+    const preview = String(args.find(([name]) => name === field)?.[1] ?? payload.preview ?? card.prompt);
+    const details = args.filter(([name]) => name !== field);
     const multiOrMoney = Boolean(payload.multi_recipient_or_money);
     return (
       <div className="bot-inline-card is-draft" data-testid={`bot-card-${card.id}`}>
@@ -108,6 +112,11 @@ export function BotCardView({
           </div>
           <span className="mono small muted">{card.status}</span>
         </div>
+        {details.map(([name, value]) => (
+          <div key={name} className="small" style={{ overflowWrap: "anywhere", whiteSpace: "pre-wrap" }}>
+            <strong>{name}</strong> · {typeof value === "string" ? value : JSON.stringify(value)}
+          </div>
+        ))}
         {!editing ? (
           <pre className="bot-card-draft-preview small">{preview}</pre>
         ) : (
@@ -116,6 +125,7 @@ export function BotCardView({
             rows={3}
             value={customText}
             onChange={(e) => setCustomText(e.target.value)}
+            aria-label="Draft message"
             placeholder="Edit draft message..."
           />
         )}
@@ -139,7 +149,7 @@ export function BotCardView({
                 <button
                   type="button"
                   className="ghost small"
-                  disabled={busy}
+                  disabled={busy || !field}
                   onClick={() => {
                     setCustomText(preview);
                     setEditing(true);
@@ -162,9 +172,9 @@ export function BotCardView({
                   type="button"
                   className="primary small"
                   disabled={busy || !customText.trim()}
-                  onClick={() => {
-                    setEditing(false);
-                    void onAnswer(card, { action: "edit", text: customText.trim(), via: "typed" });
+                  onClick={async () => {
+                    const saved = await onAnswer(card, { action: "edit", text: customText.trim(), via: "typed" });
+                    if (saved !== false) setEditing(false);
                   }}
                 >
                   Save edit
@@ -208,9 +218,9 @@ export function BotCardView({
               type="button"
               className="primary small"
               disabled={busy || !customText.trim()}
-              onClick={() => {
-                setEditing(false);
-                void onAnswer(card, { choice: ["Set it up"], text: customText.trim(), via: "tap" });
+              onClick={async () => {
+                const saved = await onAnswer(card, { choice: ["Set it up"], text: customText.trim(), via: "tap" });
+                if (saved !== false) setEditing(false);
               }}
             >
               Save

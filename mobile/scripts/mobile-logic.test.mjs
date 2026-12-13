@@ -367,8 +367,9 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
         );
       }
       if (s.includes("/cards/c1/send")) {
+        assert.deepEqual(JSON.parse(init.body).reviewed_payload, { arguments: { body: "Reviewed text" } });
         return new Response(
-          JSON.stringify({ ok: true, card: { id: "c1", status: "sent" }, result: { sent: true } }),
+          JSON.stringify({ ok: true, card: { id: "c1", status: "answered" }, result: { sent: true } }),
           { status: 200 }
         );
       }
@@ -412,8 +413,8 @@ test("TaskmasterClient supports bot converse, cards, draft send, pages, tasks, a
   assert.equal(cards.length, 1);
   const ans = await client.answerBotCard("b-watch", "c1", { choice: ["Morning"], via: "tap" });
   assert.equal(ans.card.status, "answered");
-  const sent = await client.sendBotDraftCard("b-watch", "c1", { via: "tap" });
-  assert.equal(sent.card.status, "sent");
+  const sent = await client.sendBotDraftCard("b-watch", "c1", { via: "tap", reviewed_payload: { arguments: { body: "Reviewed text" } } });
+  assert.equal(sent.card.status, "answered");
   const pages = await client.listBotPages("b-watch");
   assert.equal(pages[0].markdown, "Details");
   assert.deepEqual(pages[0].citations, ["https://example.com"]);

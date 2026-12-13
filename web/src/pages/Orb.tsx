@@ -13,6 +13,8 @@ import { applyComputerStreamEvent, subscribeComputerStream } from "../computerSt
 export function OrbCompanion() {
   const [bot, setBot] = useState<Bot | null>(null);
   const [session, setSession] = useState<ComputerSession | null>(null);
+  const [cardError, setCardError] = useState("");
+  const [cardBusy, setCardBusy] = useState(false);
   const [openCards, setOpenCards] = useState<BotCard[]>([]);
   const [draft, setDraft] = useState("");
   const [interim, setInterim] = useState("");
@@ -25,6 +27,21 @@ export function OrbCompanion() {
   const botRef = useRef<Bot | null>(null);
   const sessionRef = useRef<ComputerSession | null>(null);
   const voicePhaseRef = useRef<VoicePhase>("idle");
+  async function updateCard(botId: string, submit: () => Promise<unknown>) {
+    setCardBusy(true);
+    setCardError("");
+    try {
+      await submit();
+      const res = await api.botCards(botId, "open");
+      setOpenCards(res.cards);
+      return true;
+    } catch {
+      setCardError("Couldn’t confirm the change. Check your Inbox before trying again.");
+      return false;
+    } finally {
+      setCardBusy(false);
+    }
+  }
   const openCardsRef = useRef<BotCard[]>([]);
   botRef.current = bot;
   sessionRef.current = session;
@@ -305,18 +322,14 @@ export function OrbCompanion() {
 
       {openCards.length > 0 && bot && (
         <div className="orb-companion-card">
+          {cardError && <p role="alert">{cardError}</p>}
           <BotCardView
+            key={openCards[0]!.id}
             card={openCards[0]!}
-            onAnswer={async (card, body) => {
-              await api.answerBotCard(bot.id, card.id, body);
-              const res = await api.botCards(bot.id, "open");
-              setOpenCards(res.cards);
-            }}
-            onSendDraft={async (card) => {
-              await api.sendBotDraftCard(bot.id, card.id, { via: "tap" });
-              const res = await api.botCards(bot.id, "open");
-              setOpenCards(res.cards);
-            }}
+            busy={cardBusy}
+            onAnswer={(card, body) => updateCard(bot.id, () => api.answerBotCard(bot.id, card.id, body))}
+            onSendDraft={card => updateCard(bot.id, () =>
+              api.sendBotDraftCard(bot.id, card.id, { via: "tap", reviewed_payload: card.payload }))}
             onOpenPage={(pageId) =>
               void openMainRoute(`/bots?bot=${encodeURIComponent(bot.id)}&page=${encodeURIComponent(pageId)}`)
             }

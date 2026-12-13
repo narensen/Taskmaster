@@ -650,6 +650,7 @@ export class TaskmasterClient {
       via_push_to_talk?: boolean;
       ms_since_readback?: number;
       draft_changed_since_readback?: boolean;
+      reviewed_payload: BotCard["payload"];
     }
   ): Promise<{ ok: boolean; card: BotCard; result: unknown }> {
     return this.withAutoFallback(

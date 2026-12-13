@@ -118,6 +118,7 @@ pub struct DraftSendRequest {
     pub via_push_to_talk: bool,
     pub ms_since_readback: Option<u64>,
     pub draft_changed_since_readback: bool,
+    pub reviewed_payload: Option<Value>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -244,9 +245,17 @@ impl BotCardsStore {
         }
         let mut guard = self.cards.lock().unwrap();
         guard.push(card.clone());
+        // One insertion × the retained history. Never evict pending work
+        // because a later team update or result consumed a history slot.
         if guard.len() > 500 {
-            let drain = guard.len() - 500;
-            guard.drain(..drain);
+            let mut excess = guard.len() - 500;
+            guard.retain(|c| {
+                if excess == 0 || matches!(c.status.as_str(), "open" | "sending") {
+                    return true;
+                }
+                excess -= 1;
+                false
+            });
         }
         self.persist_locked(&guard);
         card
@@ -270,19 +279,15 @@ impl BotCardsStore {
                 if card.status != "open" {
                     bail!("draft card is no longer open ({})", card.status);
                 }
-                if let Some(obj) = card.payload.as_object_mut() {
-                    obj.insert("preview".into(), Value::String(next_text.to_string()));
-                    obj.insert("edited_at".into(), json!(unix_now()));
-                    // Also sync the first string field (`text`/`body`/`message`/`content`) inside stored arguments if present.
-                    if let Some(args) = obj.get_mut("arguments").and_then(Value::as_object_mut) {
-                        for key in ["text", "body", "message", "content", "status"] {
-                            if args.contains_key(key) {
-                                args.insert(key.into(), Value::String(next_text.to_string()));
-                                break;
-                            }
-                        }
-                    }
-                }
+                let args = card.payload.get_mut("arguments").and_then(Value::as_object_mut)
+                    .context("This draft has no editable message.")?;
+                let key = ["text", "body", "message", "content", "status", "title", "subject"]
+                    .into_iter()
+                    .find(|key| args.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+                    .context("This draft has no editable message.")?;
+                args.insert(key.into(), Value::String(next_text.to_string()));
+                card.payload["preview"] = json!(next_text);
+                card.payload["edited_at"] = json!(unix_now());
                 card.prompt = next_text.to_string();
                 card.audit_log.push(DraftAuditEntry {
                     at: unix_now(),
@@ -364,6 +369,11 @@ impl BotCardsStore {
         }
         if card.status != "open" {
             bail!("draft card cannot be sent in status `{}`", card.status);
+        }
+
+        // Compare while holding the same lock that claims the draft for delivery.
+        if req.reviewed_payload.as_ref() != Some(&card.payload) {
+            bail!("Review the current draft before sending.");
         }
 
         let channel = card.payload["server"].as_str().unwrap_or("mcp").to_string();
@@ -1118,7 +1128,7 @@ mod tests {
     #[test]
     fn inbox_keeps_older_decisions_across_bots_and_ignores_completed_activity() {
         let store = BotCardsStore::open(None);
-        for i in 0..170 {
+        for i in 0..590 {
             store.create(serde_json::from_value(json!({
                 "id": format!("c{i}"), "bot_id": format!("bot{}", i % 2),
                 "kind": "question", "prompt": "Continue?", "created_at": i + 1,
@@ -1190,6 +1200,17 @@ mod tests {
         });
         assert_eq!(created.audit_log.len(), 1);
 
+        let mut outdated = created.payload.clone();
+        outdated["arguments"]["text"] = json!("A different message");
+        let stale = DraftSendRequest {
+            via: "tap".into(),
+            reviewed_payload: Some(outdated),
+            ..Default::default()
+        };
+        let err = cards.authorize_draft_send("taskmaster-pa", "c1", &stale, false).unwrap_err();
+        assert_eq!(err.to_string(), "Review the current draft before sending.");
+        assert_eq!(cards.get("c1").unwrap().status, "open");
+
         // Model/answer path cannot send a draft directly
         assert!(cards
             .answer("taskmaster-pa", "c1", CardAnswerRequest::default())
@@ -1206,6 +1227,7 @@ mod tests {
                     via_push_to_talk: true,
                     ms_since_readback: Some(2000),
                     draft_changed_since_readback: false,
+                    reviewed_payload: Some(created.payload.clone()),
                 },
                 false,
             )
@@ -1222,6 +1244,7 @@ mod tests {
                     via_push_to_talk: true,
                     ms_since_readback: Some(2000),
                     draft_changed_since_readback: false,
+                    reviewed_payload: Some(created.payload.clone()),
                 },
                 true,
             )
@@ -1238,6 +1261,7 @@ mod tests {
                     via_push_to_talk: true,
                     ms_since_readback: Some(2000),
                     draft_changed_since_readback: false,
+                    reviewed_payload: Some(created.payload.clone()),
                 },
                 true,
             )

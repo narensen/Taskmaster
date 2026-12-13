@@ -17,8 +17,8 @@ export function BotCardMobile({
   onAnswer: (
     card: BotCard,
     body: { choice?: string[]; text?: string; skipped?: boolean; via?: string; action?: string }
-  ) => Promise<void> | void;
-  onSendDraft: (card: BotCard) => Promise<void> | void;
+  ) => Promise<boolean | void> | void;
+  onSendDraft: (card: BotCard) => Promise<boolean | void> | void;
   onOpenPage?: (pageId: string) => void;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
@@ -91,7 +91,11 @@ export function BotCardMobile({
   if (card.kind === "draft") {
     const server = String(payload.server ?? "connector");
     const tool = String(payload.tool ?? "send");
-    const preview = String(payload.preview ?? card.prompt);
+    const args = Object.entries((payload.arguments ?? {}) as Record<string, unknown>);
+    const field = ["text", "body", "message", "content", "status", "title", "subject"]
+      .find(key => args.some(([name, value]) => name === key && typeof value === "string" && value.trim()));
+    const preview = String(args.find(([name]) => name === field)?.[1] ?? payload.preview ?? card.prompt);
+    const details = args.filter(([name]) => name !== field);
     const multiOrMoney = Boolean(payload.multi_recipient_or_money);
     return (
       <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
@@ -103,6 +107,9 @@ export function BotCardMobile({
             {card.status}
           </Text>
         </View>
+        {details.map(([name, value]) => (
+          <Text key={name} selectable style={{ color: theme.ink }}>{name} · {typeof value === "string" ? value : JSON.stringify(value)}</Text>
+        ))}
         {!editing ? (
           <Text style={[styles.preview, { color: theme.ink, borderColor: theme.line }]}>
             {preview}
@@ -112,6 +119,7 @@ export function BotCardMobile({
             value={customText}
             onChangeText={setCustomText}
             multiline
+            accessibilityLabel="Draft message"
             placeholder="Edit draft..."
             placeholderTextColor={theme.muted}
             style={[styles.input, { color: theme.ink, borderColor: theme.line }]}
@@ -136,7 +144,7 @@ export function BotCardMobile({
                   </Text>
                 </Pressable>
                 <Pressable
-                  disabled={busy}
+                  disabled={busy || !field}
                   onPress={() => {
                     setCustomText(preview);
                     setEditing(true);
@@ -157,13 +165,9 @@ export function BotCardMobile({
               <>
                 <Pressable
                   disabled={busy || !customText.trim()}
-                  onPress={() => {
-                    setEditing(false);
-                    void onAnswer(card, {
-                      action: "edit",
-                      text: customText.trim(),
-                      via: "typed",
-                    });
+                  onPress={async () => {
+                    const saved = await onAnswer(card, { action: "edit", text: customText.trim(), via: "typed" });
+                    if (saved !== false) setEditing(false);
                   }}
                   style={[styles.primaryBtn, { backgroundColor: theme.accentBg }]}
                 >

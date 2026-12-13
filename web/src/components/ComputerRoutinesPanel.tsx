@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { ArrowUpRight, Check, Clock, Copy, Edit3, Eye, Play, Plus, RefreshCw, Repeat, Trash2, Webhook, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ArrowUpRight, Check, Copy, Edit3, Play, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api, type ComputerRoutine } from "../api";
-import { toast } from "../overlay";
+import { confirmDialog, toast } from "../overlay";
 import { navigate } from "../router";
 import { FeedWatchFields, WatchHistory, watchDraft, watchPayload } from "./FeedWatchFields";
 import "./Routines.css";
@@ -15,13 +16,19 @@ const ONCE_PRESETS = [
 ];
 
 const CRON_PRESETS = [
-  { label: "Morning 9am", expr: "morning" },
-  { label: "Weekdays 9am", expr: "weekdays" },
-  { label: "Hourly", expr: "hourly" },
-  { label: "Every 15m", expr: "every_15m" },
-  { label: "Nightly 2am", expr: "nightly" },
-  { label: "Weekly", expr: "weekly" },
+  { label: "Morning 9am", expr: "morning", cron: "0 9 * * *" },
+  { label: "Weekdays 9am", expr: "weekdays", cron: "0 9 * * 1-5" },
+  { label: "Hourly", expr: "hourly", cron: "0 * * * *" },
+  { label: "Every 15m", expr: "every_15m", cron: "*/15 * * * *" },
+  { label: "Nightly 2am", expr: "nightly", cron: "0 2 * * *" },
+  { label: "Weekly", expr: "weekly", cron: "0 3 * * 1" },
 ];
+
+const scheduleNames = new Map(CRON_PRESETS.map(p => [p.cron, p.label]));
+
+function isActive(routine: ComputerRoutine) {
+  return routine.enabled && !routine.watch?.backoff?.paused_reason;
+}
 
 function formatCountdownOrTime(iso?: string | null): string {
   if (!iso) return "";
@@ -65,12 +72,20 @@ export function ComputerRoutinesPanel({
   onCountChange?: (activeCount: number) => void;
 }) {
   const [routines, setRoutines] = useState<ComputerRoutine[]>([]);
+  // List refreshes × routines. Share the directory and index it only when bots change.
+  const directory = useQuery({
+    queryKey: ["bots", "directory"], queryFn: api.bots, retry: false,
+    enabled: routines.length > 0, staleTime: 30_000,
+  });
+  const owners = useMemo(() => new Map(directory.data?.bots.map(b => [b.id, b.name])), [directory.data]);
   const [nowLocal, setNowLocal] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"all" | "active" | "agent" | "done">("all");
   const [search, setSearch] = useState("");
 
   // Composer / editor state
+  const [open, setOpen] = useState(false);
+  const newButton = useRef<HTMLButtonElement>(null);
   const [editing, setEditing] = useState<ComputerRoutine>();
   const editingId = editing?.id;
   const [watch, setWatch] = useState(() => watchDraft(botId));
@@ -82,7 +97,7 @@ export function ComputerRoutinesPanel({
   const [when, setWhen] = useState("15m");
   const [schedule, setSchedule] = useState("morning");
   const [watchPath, setWatchPath] = useState("");
-  const [mode, setMode] = useState<"virtual" | "host">("virtual");
+  const [mode, setMode] = useState<"virtual" | "host" | "keep">("virtual");
   const [macroName, setMacroName] = useState("");
   const [notify, setNotify] = useState(true);
   const [prompt, setPrompt] = useState("");
@@ -100,7 +115,7 @@ export function ComputerRoutinesPanel({
       setRoutines(res.routines);
       setLoadError("");
       setNowLocal(res.now_local ?? null);
-      onCountChange?.(res.routines.filter((r) => r.enabled).length);
+      onCountChange?.(res.routines.filter(isActive).length);
     } catch {
       setLoadError("Couldn’t refresh routines.");
     } finally {
@@ -120,7 +135,10 @@ export function ComputerRoutinesPanel({
   }, [load]);
 
   const resetForm = () => {
+    setOpen(false);
     setEditing(undefined);
+    setKind("once");
+    requestAnimationFrame(() => newButton.current?.focus());
     setSaveError("");
     setWatch(watchDraft(botId));
     setMode("virtual");
@@ -128,17 +146,18 @@ export function ComputerRoutinesPanel({
     setPrompt("");
     setMacroName("");
     setWhen("15m");
-    setSchedule(kind === "feed" ? "every_15m" : "morning");
+    setSchedule("morning");
     setWatchPath("");
     setNotify(true);
     setLinkThread(false);
   };
 
   const startEdit = (r: ComputerRoutine) => {
+    setOpen(true);
     setEditing(r);
     setSaveError("");
     setWatch(watchDraft(r.bot_id ?? "taskmaster-pa", r.watch));
-    titleInput.current?.focus();
+    requestAnimationFrame(() => titleInput.current?.focus());
     if (r.kind === "once" || r.kind === "webhook" || r.kind === "watch" || r.kind === "feed") {
       setKind(r.kind);
     } else {
@@ -150,9 +169,9 @@ export function ComputerRoutinesPanel({
     } else if (r.kind === "watch") {
       setWatchPath(r.watch_path ?? r.schedule ?? "");
     } else {
-      setSchedule(r.schedule || "morning");
+      setSchedule(CRON_PRESETS.find(p => p.cron === r.schedule)?.expr ?? (r.schedule || "morning"));
     }
-    setMode(r.mode === "host" ? "host" : "virtual");
+    setMode(r.mode === "host" || r.mode === "keep" ? r.mode : "virtual");
     setMacroName(r.macro_name ?? "");
     setNotify(r.notify);
     setPrompt(r.prompt);
@@ -190,8 +209,8 @@ export function ComputerRoutinesPanel({
         enabled: editing ? routines.find(r => r.id === editing.id)?.enabled ?? editing.enabled : undefined,
         watch_path: kind === "watch" ? watchPath.trim() : undefined,
         prompt: prompt.trim(),
-        macro_name: macroName.trim() || undefined,
-        mode: editing?.mode === "keep" && mode === "virtual" ? "keep" : mode,
+        macro_name: kind === "feed" ? editing?.macro_name ?? undefined : macroName.trim() || undefined,
+        mode,
         harness: editing ? editing.harness ?? undefined : harness || undefined,
         model: editing ? editing.model ?? undefined : model || undefined,
         notify,
@@ -207,12 +226,14 @@ export function ComputerRoutinesPanel({
               : kind === "watch"
                 ? "File watch armed"
                 : "Routine saved",
-        created.webhook_token
-          ? `POST /api/computer/triggers/${created.webhook_token}`
+        created.kind === "webhook"
+          ? "Choose Webhook URL on the routine to copy its address."
           : created.next_run_at
             ? `Next: ${formatCountdownOrTime(created.next_run_at)}`
             : created.schedule,
       );
+      setFilter("all");
+      setSearch("");
       resetForm();
       await load();
     } catch {
@@ -226,13 +247,13 @@ export function ComputerRoutinesPanel({
     setRunningId(r.id);
     try {
       const res = await api.runComputerRoutine(r.id);
-      toast("Routine started", r.name);
+      toast(res.session_id ? "Routine started" : "Routine checked", r.name);
       await load();
       if (res.session_id && onOpenSession) {
         onOpenSession(res.session_id);
       }
-    } catch (err) {
-      toast("Could not start routine", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not start routine", "Check your connection and try again.");
     } finally {
       setRunningId(null);
     }
@@ -257,8 +278,8 @@ export function ComputerRoutinesPanel({
       if (!acknowledgeOnly && res.session_id && onOpenSession) {
         onOpenSession(res.session_id);
       }
-    } catch (err) {
-      toast("Could not relay update", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not relay update", "Check your connection and try again.");
     } finally {
       setRelayBusyId(null);
     }
@@ -269,14 +290,14 @@ export function ComputerRoutinesPanel({
       const res = await api.clearCompletedRoutines();
       toast("Cleared completed tasks", `${res.removed} removed`);
       await load();
-    } catch (err) {
-      toast("Could not clear", err instanceof Error ? err.message : String(err));
+    } catch {
+      toast("Could not clear", "Check your connection and try again.");
     }
   };
 
   const q = search.trim().toLowerCase();
   const filtered = routines.filter((r) => {
-    if (filter === "active" && !r.enabled) return false;
+    if (filter === "active" && !isActive(r)) return false;
     if (filter === "agent" && r.created_by !== "agent") return false;
     if (filter === "done" && r.enabled && r.run_count === 0) return false;
     if (q) {
@@ -286,15 +307,20 @@ export function ComputerRoutinesPanel({
     return true;
   });
 
-  const activeCount = routines.filter((r) => r.enabled).length;
+  const activeCount = routines.filter(isActive).length;
   const selfCount = routines.filter((r) => r.created_by === "agent").length;
   const completedOnceCount = routines.filter((r) => r.kind === "once" && !r.enabled).length;
 
   return (
     <div className="comp-routines-panel" data-testid="computer-routines-panel">
+      <Problem error={routines.length > 0 && directory.error && "Couldn’t load bot names."} onRetry={() => void directory.refetch()} />
       <Problem error={loadError} onRetry={() => void load()} />
-      <div className="comp-logs-bar">
-        <span className="small muted mono">{nowLocal ?? "Local clock"}</span>
+      {!open && <div className="comp-logs-bar">
+        <button ref={newButton} className="primary small" type="button" onClick={() => {
+          setWatch(watchDraft(botId));
+          setOpen(true);
+          requestAnimationFrame(() => titleInput.current?.focus());
+        }}><Plus size={14} aria-hidden />New routine</button>
         <div className="row gap small">
           {!fullPage && (
             <button
@@ -321,82 +347,29 @@ export function ComputerRoutinesPanel({
             <RefreshCw size={12} /> {loading ? "Loading…" : "Refresh"}
           </button>
         </div>
-      </div>
+      </div>}
 
-      <form className="comp-routine-form" onSubmit={(e) => void submit(e)}>
+      {open ? <form className="comp-routine-form" onSubmit={(e) => void submit(e)}>
         <div className="row between gap small">
-          <div className="comp-drawer-tabs" role="tablist" aria-label="Schedule type">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "once"}
-              className={`comp-drawer-tab ${kind === "once" ? "is-on" : ""}`}
-              disabled={editing?.kind === "feed"}
-              onClick={() => setKind("once")}
-            >
-              <Clock size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-              Future task
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "cron"}
-              className={`comp-drawer-tab ${kind === "cron" ? "is-on" : ""}`}
-              disabled={editing?.kind === "feed"}
-              onClick={() => setKind("cron")}
-            >
-              <Repeat size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-              Routine
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "webhook"}
-              className={`comp-drawer-tab ${kind === "webhook" ? "is-on" : ""}`}
-              disabled={editing?.kind === "feed"}
-              onClick={() => setKind("webhook")}
-              data-testid="routine-tab-webhook"
-            >
-              <Webhook size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-              Webhook
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "watch"}
-              className={`comp-drawer-tab ${kind === "watch" ? "is-on" : ""}`}
-              disabled={editing?.kind === "feed"}
-              onClick={() => setKind("watch")}
-              data-testid="routine-tab-watch"
-            >
-              <Eye size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-              File change
-            </button>
-            <button type="button" role="tab" aria-selected={kind === "feed"}
-              className={`comp-drawer-tab ${kind === "feed" ? "is-on" : ""}`}
-              onClick={() => {
-                if (!editing && kind !== "feed" && schedule === "morning") setSchedule("every_15m");
-                setKind("feed");
-                setSaveError("");
-              }}>
-              Feed watch
-            </button>
-          </div>
-          <div className="row gap small">
-            {editingId && (
-              <button type="button" className="ghost small" onClick={resetForm}>
-                <X size={11} /> Cancel edit
-              </button>
-            )}
-            <select
-              className="comp-routine-mode mono small"
-              value={mode}
-              onChange={(e) => setMode(e.target.value as "virtual" | "host")}
-              aria-label="Execution desktop mode"
-            >
-              <option value="virtual">Virtual desktop</option>
-              <option value="host">My Screen</option>
+          <label className="routine-type">Trigger
+            <select aria-label="Trigger type" value={kind} disabled={editing?.kind === "feed"} onChange={event => {
+              const next = event.target.value as typeof kind;
+              if (next === "feed" && schedule === "morning") setSchedule("every_15m");
+              setKind(next);
+              setSaveError("");
+            }}>
+              <option value="once">One-time task</option>
+              <option value="cron">Recurring schedule</option>
+              <option value="feed">Feed watch</option>
+              <option value="watch">File change</option>
+              <option value="webhook">Webhook</option>
             </select>
+          </label>
+          <div className="row gap small">
+            <button type="button" className="ghost small" disabled={saving} onClick={resetForm}>
+              <X size={13} aria-hidden /> Cancel
+            </button>
+
           </div>
         </div>
 
@@ -496,6 +469,7 @@ export function ComputerRoutinesPanel({
         </div>
 
         {kind === "feed" && <FeedWatchFields draft={watch} setDraft={setWatch} />}
+        <label className="comp-routine-field">Instructions
         <textarea
           aria-label="Instructions"
           rows={fullPage ? 3 : 2}
@@ -508,15 +482,34 @@ export function ComputerRoutinesPanel({
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
         />
+        </label>
 
-        {fullPage && kind !== "feed" && (
+        <details className="routine-options">
+          <summary>Execution settings</summary>
           <div className="comp-routine-inputs">
-            <input
+          <label className="comp-routine-field">Desktop
+            <select
+              className="comp-routine-mode mono small"
+              value={mode}
+              onChange={(e) => setMode(e.target.value as "virtual" | "host" | "keep")}
+              aria-label="Execution desktop mode"
+            >
+              <option value="keep">Keep current desktop</option>
+              <option value="virtual">Virtual desktop</option>
+              <option value="host">My Screen</option>
+            </select>
+          </label>
+          <div className="muted small">{nowLocal ? "Local time · " + nowLocal : "Schedules use this computer’s clock."}</div>
+          </div>
+        {fullPage && (
+          <div className="comp-routine-inputs">
+            {kind !== "feed" && <input
               className="mono"
+              aria-label="Saved macro name"
               placeholder="Optional saved macro name"
               value={macroName}
               onChange={(e) => setMacroName(e.target.value)}
-            />
+            />}
             <label className="comp-live-check small muted">
               <input
                 type="checkbox"
@@ -528,6 +521,7 @@ export function ComputerRoutinesPanel({
           </div>
         )}
 
+        </details>
         <div className="row between gap small">
           <Problem error={saveError} />
           {!editingId && activeSessionId && kind !== "feed" ? (
@@ -560,54 +554,30 @@ export function ComputerRoutinesPanel({
                   : kind === "feed" ? "Create watch" : "Save routine"}
           </button>
         </div>
-      </form>
+      </form> : <>
 
-      <div className="row between gap small wrap">
-        <div className="comp-logs-filters">
-          <button
-            type="button"
-            className={`comp-log-chip ${filter === "all" ? "is-on" : ""}`}
-            onClick={() => setFilter("all")}
-          >
-            All ({routines.length})
-          </button>
-          <button
-            type="button"
-            className={`comp-log-chip ${filter === "active" ? "is-on" : ""}`}
-            onClick={() => setFilter("active")}
-          >
-            Scheduled ({activeCount})
-          </button>
-          {selfCount > 0 && (
-            <button
-              type="button"
-              className={`comp-log-chip ${filter === "agent" ? "is-on" : ""}`}
-              onClick={() => setFilter("agent")}
-            >
-              Self-scheduled ({selfCount})
+      {routines.length > 0 && <div className="row between gap small wrap">
+        <div className="routine-filters" role="group" aria-label="Show routines">
+          {(["all", "active", "agent", "done"] as const).map(key =>
+            key === "agent" && !selfCount && filter !== key ? null :
+            <button key={key} type="button" className="ghost small" aria-pressed={filter === key} onClick={() => setFilter(key)}>
+              {{all: `All (${routines.length})`, active: `Scheduled (${activeCount})`, agent: `From bots (${selfCount})`, done: "History"}[key]}
             </button>
           )}
-          <button
-            type="button"
-            className={`comp-log-chip ${filter === "done" ? "is-on" : ""}`}
-            onClick={() => setFilter("done")}
-          >
-            History
-          </button>
         </div>
-        {routines.length > 2 && (
+        {(routines.length > 2 || search) && (
           <input
             className="comp-routine-search small"
-            placeholder="Filter routines…"
+            aria-label="Filter routines" placeholder="Filter routines…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         )}
-      </div>
+      </div>}
 
       {loadError && !routines.length ? null : filtered.length === 0 ? (
         <div className="comp-drawer-placeholder small muted">
-          {loading ? "Loading routines…" : routines.length ? "No routines match these filters." : "No routines yet. Use the form above to create one."}
+          {loading ? "Loading routines…" : routines.length ? "No routines match these filters." : "No routines yet. Choose New routine to schedule a task or watch a feed."}
         </div>
       ) : (
         <div className="comp-logs-list">
@@ -615,23 +585,29 @@ export function ComputerRoutinesPanel({
             <div key={r.id} className="comp-routine-card">
               <div className="row between gap small">
                 <div className="row gap small" style={{ minWidth: 0 }}>
-                  <strong className="clip">{r.name}</strong>
+                  <strong className="clip routine-name">{r.name}</strong>
                   <span className="comp-log-tag mono">{r.kind === "once" ? "Once" : r.kind === "feed" ? "Feed watch" : r.kind === "watch" ? "File change" : r.schedule}</span>
                   {r.created_by === "agent" && <span className="comp-log-tag">self-scheduled</span>}
                   {r.macro_name && <span className="comp-log-tag mono">macro:{r.macro_name}</span>}
-                  <span className="comp-log-tag mono muted">{r.mode}</span>
+
                 </div>
                 <Switch
-                  on={r.enabled}
+                  on={isActive(r)}
                   label={`Toggle ${r.name}`}
                   onChange={(enabled) =>
                     void api
                       .toggleComputerRoutine(r.id, enabled)
-                      .then(() => load(), (err) => toast("Cannot enable", err instanceof Error ? err.message : String(err)))
+                      .then(() => load(), () => toast("Couldn’t change routine status", "Check your connection and try again."))
                   }
                 />
               </div>
 
+              {r.kind === "feed" && <div className="muted small">
+                {owners.get(r.bot_id ?? "taskmaster-pa") ?? (directory.data ? "Bot unavailable" : "Loading bot…")}
+                {" · "}{scheduleNames.get(r.schedule) ?? r.schedule}
+                {" · "}{r.watch?.sources.length ?? 0} {r.watch?.sources.length === 1 ? "feed" : "feeds"}
+                {" · "}{r.watch?.output === "draft" ? "Draft replies" : r.watch?.output === "page" ? "Digest page" : "Chat summary"}
+              </div>}
               <div className="small muted comp-routine-desc">{r.prompt || `Macro: ${r.macro_name}`}</div>
 
               {r.kind === "feed" && <WatchHistory routine={r} />}
@@ -644,23 +620,28 @@ export function ComputerRoutinesPanel({
 
               <div className="row between gap small mono">
                 <span className="small muted">
-                  {r.enabled && r.next_run_at
-                    ? `Next: ${formatCountdownOrTime(r.next_run_at)}`
-                    : r.last_status
-                      ? `Last: ${r.last_status}${r.run_count ? ` (${r.run_count}×)` : ""}`
-                      : "Paused"}
+                  {r.watch?.backoff?.paused_reason ? "Paused after failed scans" : !r.enabled
+                    ? r.kind === "once" && r.run_count ? "Finished" : "Paused"
+                    : r.watch?.backoff?.next_retry_at ? "Retry after " + new Date(r.watch.backoff.next_retry_at * 1000).toLocaleString()
+                    : r.kind === "watch" ? "Waiting for a file change" : r.kind === "webhook" ? "Waiting for a webhook"
+                    : r.next_run_at ? "Next " + formatCountdownOrTime(r.next_run_at) : "Scheduled"}
+                  {r.last_status && <> · Last {r.last_status}</>}
                 </span>
                 <div className="row gap small">
                   {r.kind === "webhook" && r.webhook_token && (
                     <button
                       type="button"
                       className="ghost small"
-                      onClick={() => {
+                      onClick={async () => {
                         const url = `${window.location.origin}/api/computer/triggers/${r.webhook_token}`;
-                        void navigator.clipboard?.writeText(`curl -X POST ${url} -H 'content-type: application/json' -d '{"event":"manual"}'`);
-                        toast("Copied webhook curl", url);
+                        try {
+                          await navigator.clipboard.writeText(url);
+                          toast("Webhook URL copied");
+                        } catch {
+                          toast("Couldn’t copy the webhook URL. Allow clipboard access and try again.");
+                        }
                       }}
-                      title="Copy webhook POST curl command"
+                      title="Copy webhook URL"
                     >
                       <Copy size={11} /> Webhook URL
                     </button>
@@ -711,7 +692,10 @@ export function ComputerRoutinesPanel({
                   <button
                     type="button"
                     className="ghost small"
-                    onClick={() => void api.removeComputerRoutine(r.id).then(() => load())}
+                    onClick={async () => {
+                      if (!await confirmDialog({ title: "Delete " + r.name + "?", body: "This stops future runs and removes the routine.", confirmLabel: "Delete", danger: true })) return;
+                      await api.removeComputerRoutine(r.id).then(load, () => toast("Couldn’t delete this routine"));
+                    }}
                     title="Delete routine"
                     aria-label={`Delete ${r.name}`}
                   >
@@ -751,6 +735,7 @@ export function ComputerRoutinesPanel({
           ))}
         </div>
       )}
+      </>}
     </div>
   );
 }

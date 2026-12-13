@@ -12,10 +12,11 @@ test("feed watches keep the chosen bot, filters, delivery and paused state after
   const bot = (await (await call("bots", { name: "Release editor" })).json()).bot;
   try {
     await open("/routines");
+    await page.getByRole("button", {name:"New routine"}).click();
     const form = page.locator(".comp-routine-form");
-    await form.getByRole("tab", { name: "File change" }).click();
+    await form.getByLabel("Trigger type").selectOption("watch");
     await expect(form.getByLabel("Path to watch")).toBeVisible();
-    await form.getByRole("tab", { name: "Feed watch" }).click();
+    await form.getByLabel("Trigger type").selectOption("feed");
     await expect(form.getByLabel("Path to watch")).toHaveCount(0);
     await form.getByLabel("Title").fill("Release notes");
     await form.getByRole("combobox", { name: "Bot", exact: true }).selectOption(bot.id);
@@ -28,6 +29,9 @@ test("feed watches keep the chosen bot, filters, delivery and paused state after
     const create = form.getByRole("button", { name: "Create watch" });
     await create.click();
     await expect(form.getByRole("alert")).toContainText("public HTTP");
+    await urls.fill("http://127.0.0.1/feed");
+    await form.getByRole("button", { name: "Preview matches" }).click();
+    await expect(form.getByText(/Couldn’t preview/)).toBeVisible();
     await urls.fill("https://news.example.org/releases.xml");
     await page.route("**/api/computer/routines/preview", route => route.fulfill({ json: {
       scanned: 4, failed: 0, matches: [{ title: "Stable release", delivery: "alert" }],
@@ -56,8 +60,21 @@ test("feed watches keep the chosen bot, filters, delivery and paused state after
     await page.getByRole("switch", { name: "Toggle Release notes" }).click();
     await expect.poll(async () => (await find())?.enabled).toBe(false);
     await page.reload();
+    await expect(edit).toBeVisible();
+    await expect(form).toHaveCount(0);
+    await expect(page.getByText(/Release editor · Hourly · 2 feeds · Draft replies/)).toBeVisible();
+    for (const width of [1440, 390, 320]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 900 : 844 });
+      await expect(page.getByText("Paused", { exact: true })).toBeVisible();
+      expect(await page.getByTestId("routines-page").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+      if (process.env.WATCH_SHOTS && width !== 320) {
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: process.env.WATCH_SHOTS + (width === 390 ? "/m-list.png" : "/d-list.png"), animations:"disabled" });
+      }
+    }
     await edit.click();
     await expect(form.getByLabel("Feed addresses")).toHaveValue(/releases.xml/);
+    await expect(form.getByLabel("Check feeds")).toHaveValue("hourly");
     await expect(form.getByRole("combobox", { name: "Bot", exact: true })).toHaveValue(bot.id);
     await form.getByLabel("When items match").selectOption("summary");
     await form.getByLabel("Include any of").fill("security");
@@ -76,7 +93,8 @@ test("feed watches keep the chosen bot, filters, delivery and paused state after
 
 test("feed watch setup fits desktop and narrow phones", async ({ page, open }) => {
   await open("/routines");
-  await page.getByRole("tab", { name: "Feed watch" }).click();
+  await page.getByRole("button", {name:"New routine"}).click();
+  await page.getByLabel("Trigger type").selectOption("feed");
   await page.getByLabel("Title", { exact: true }).fill("Release notes");
   await page.getByLabel("Feed addresses").fill("https://news.example.org/releases.xml");
   await page.getByLabel("Include any of").fill("release, milestone");
@@ -95,4 +113,15 @@ test("feed watch setup fits desktop and narrow phones", async ({ page, open }) =
     await page.getByRole("button", { name: "Create watch" }).scrollIntoViewIfNeeded();
     await expect(page.getByRole("button", { name: "Create watch" })).toBeInViewport();
   }
+});
+
+test("routine sections preserve browser history and old settings links", async ({ page, open }) => {
+  await open("/routines");
+  await page.getByRole("link", { name: "Saved macros" }).click();
+  await expect(page).toHaveURL(/routines\?tab=macros$/);
+  await page.goBack();
+  await expect(page.getByRole("button", {name:"New routine"})).toBeVisible();
+  await open("/routines?tab=settings");
+  await expect(page).toHaveURL(/settings\?tab=computer$/);
+  await expect(page.getByTestId("computer-settings-panel")).toBeVisible();
 });

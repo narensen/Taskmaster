@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { Play, RefreshCw, Settings as SettingsIcon, Trash2 } from "lucide-react";
+import { Play, RefreshCw, Trash2 } from "lucide-react";
 import { api, type SavedMacro, type WorkflowDefView, type WorkflowExecutionView } from "../api";
 import { ComputerRoutinesPanel } from "../components/ComputerRoutinesPanel";
-import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { toast } from "../overlay";
-import { navigate } from "../router";
+import { Link, navigate, useSearch } from "../router";
 import { SchedulesSection } from "../settings/OpsPanels";
 
-type RoutinesTab = "computer" | "code" | "workflows" | "macros" | "settings";
+const SECTIONS = {
+  computer: "Tasks and watches",
+  code: "Project schedules",
+  workflows: "Workflows",
+  macros: "Saved macros",
+};
 
 export function Routines() {
-  const [tab, setTab] = useState<RoutinesTab>(() => {
-    const raw = new URLSearchParams(window.location.search).get("tab");
-    if (raw === "code" || raw === "workflows" || raw === "macros" || raw === "settings") return raw;
-    return "computer";
-  });
+  const requested = new URLSearchParams(useSearch()).get("tab");
+  const tab = requested && Object.hasOwn(SECTIONS, requested) ? requested : "computer";
   const [workflows, setWorkflows] = useState<WorkflowDefView[]>([]);
   const [wfLogs, setWfLogs] = useState<WorkflowExecutionView[]>([]);
   const [wfName, setWfName] = useState("");
@@ -69,54 +70,16 @@ export function Routines() {
         </div>
       </header>
 
-      <div className="comp-drawer-tabs" role="tablist" aria-label="Routines management sections">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "computer"}
-          className={`comp-drawer-tab ${tab === "computer" ? "is-on" : ""}`}
-          onClick={() => setTab("computer")}
-        >
-          Tasks and watches
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "code"}
-          className={`comp-drawer-tab ${tab === "code" ? "is-on" : ""}`}
-          onClick={() => setTab("code")}
-        >
-          Project schedules
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "workflows"}
-          className={`comp-drawer-tab ${tab === "workflows" ? "is-on" : ""}`}
-          onClick={() => setTab("workflows")}
-        >
-          Workflows &amp; Webhooks
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "macros"}
-          className={`comp-drawer-tab ${tab === "macros" ? "is-on" : ""}`}
-          onClick={() => setTab("macros")}
-        >
-          Saved macros
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "settings"}
-          className={`comp-drawer-tab ${tab === "settings" ? "is-on" : ""}`}
-          onClick={() => setTab("settings")}
-        >
-          <SettingsIcon size={11} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-          Computer settings
-        </button>
-      </div>
+      <nav aria-label="Routine sections" className="routine-sections">
+        {Object.entries(SECTIONS).map(([key, title]) => (
+          <Link key={key} to={key === "computer" ? "/routines" : "/routines?tab=" + key}
+            aria-current={tab === key ? "page" : undefined}>{title}</Link>
+        ))}
+        <select aria-label="Routine section" value={tab}
+          onChange={e => navigate(e.target.value === "computer" ? "/routines" : "/routines?tab=" + e.target.value)}>
+          {Object.entries(SECTIONS).map(([key, title]) => <option key={key} value={key}>{title}</option>)}
+        </select>
+      </nav>
 
       {tab === "computer" && (
         <ComputerRoutinesPanel
@@ -204,7 +167,7 @@ export function Routines() {
               <div className="row between gap wrap">
                 <div className="row gap">
                   <strong>{wf.name}</strong>
-                  <span className="badge quiet">{wf.trigger}</span>
+                  <span className="muted small">{wf.trigger}</span>
                   <span className="small muted mono">{wf.run_count} runs{wf.last_status ? ` · ${wf.last_status}` : ""}</span>
                 </div>
                 <div className="row gap">
@@ -261,14 +224,14 @@ export function Routines() {
       {tab === "macros" && (
         <div className="comp-routines-panel" data-testid="routines-macros-panel">
           <div className="comp-logs-bar">
-            <span className="small muted">Saved `computer_macro` automations usable standalone or attached to routines.</span>
+            <span className="small muted">Run a recorded sequence or use it in a routine.</span>
             <button type="button" className="ghost small" disabled={loadingMacros} onClick={() => void loadMacros()}>
               <RefreshCw size={12} /> {loadingMacros ? "Loading…" : "Refresh"}
             </button>
           </div>
           {macros.length === 0 ? (
             <div className="comp-drawer-placeholder small muted">
-              No saved macros yet. Ask Computer in chat to record a reusable workflow (`computer_macro`).
+              No macros yet. Ask a bot with computer access to record a sequence.
             </div>
           ) : (
             <div className="comp-logs-list">
@@ -307,7 +270,6 @@ export function Routines() {
         </div>
       )}
 
-      {tab === "settings" && <ComputerSettingsPanel />}
     </div>
   );
 }

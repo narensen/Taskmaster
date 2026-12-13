@@ -64,6 +64,11 @@ function readLocation() {
     url.hash = "";
     window.history.replaceState(window.history.state, "", url);
   }
+  if (url.pathname === "/routines" && url.searchParams.get("tab") === "settings") {
+    url.pathname = "/settings";
+    url.searchParams.set("tab", "computer");
+    window.history.replaceState(window.history.state, "", url);
+  }
   if (url.pathname === "/computer") {
     url.pathname = "/bots";
     url.searchParams.set("bot", url.searchParams.get("bot")?.trim() || "taskmaster-pa");

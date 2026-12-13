@@ -10,7 +10,7 @@
 .watch-results p { margin: 0; }
 .comp-routines-panel .comp-routine-card { padding: 16px 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; gap: 10px; }
 .comp-routines-panel .comp-routine-card .comp-log-tag { color: var(--muted); padding: 0; border: none; background: none; }
-.comp-routines-panel :is(.row,.comp-logs-bar,.comp-drawer-tabs,.comp-logs-filters),.routines-page > .comp-drawer-tabs { flex-wrap: wrap; height: auto; min-width: 0; }
+.comp-routines-panel :is(.row,.comp-logs-bar,.comp-logs-filters) { flex-wrap: wrap; height: auto; min-width: 0; }
 .comp-routines-panel .comp-routine-card summary { width: fit-content; cursor: pointer; }
 .comp-routines-panel .comp-routine-card { overflow-wrap: anywhere; }
 .comp-routines-panel .comp-routine-form .problem { flex-basis: 100%; }
@@ -19,3 +19,31 @@
   .comp-routines-panel .comp-routine-form :is(button,select,input:not([type="checkbox"])) { min-height: 42px; }
   .comp-routines-panel .comp-routine-form button[type="submit"] { width: 100%; }
 }
+.shell .page.routines-page { max-width: 1000px; }
+.routine-sections { display: flex; gap: 22px; border-bottom: 1px solid var(--line); }
+.routine-sections a { color: var(--muted); padding: 12px 0; text-decoration: none; border-bottom: 2px solid transparent; }
+.routine-sections a[aria-current], .routine-sections a:hover { color: var(--ink); border-color: currentColor; }
+.routine-sections select { display: none; }
+.routine-options summary { color: var(--muted); cursor: pointer; width: fit-content; font-size: 13px; }
+.routine-options > div { margin-top: 12px; align-items: center; }
+.comp-routines-panel .comp-routine-form > .row:first-child { gap: 10px; }
+@media (max-width: 700px) {
+  .routine-sections { border: 0; }
+  .routine-sections a { display: none; }
+  .routine-sections select { display: block; width: 100%; min-height: 44px; }
+}
+.routine-type { display: flex; gap: 12px; align-items: center; font-size: 14px; color: var(--ink); max-width: 100%; }
+.comp-routines-panel .comp-routine-form .routine-type select { width: auto; font-size: 14px; }
+.comp-routines-panel .comp-routine-card .clip { white-space: normal; overflow-wrap: anywhere; }
+.comp-routines-panel .comp-logs-list { max-height: none; }
+.comp-routines-panel .comp-logs-bar { gap: 10px; }
+@container (max-width: 540px) {
+  .comp-routines-panel .comp-logs-bar button, .comp-routine-card button:not([role="switch"]) { min-height: 42px; }
+  .comp-routines-panel .comp-routine-form .routine-type select { max-width: 140px; }
+}
+.routine-filters { display: flex; flex-wrap: wrap; gap: 14px; }
+.comp-routines-panel .routine-filters button { border-radius: 0; border: 0; border-bottom: 2px solid transparent; padding: 4px 0; min-height: 38px; color: var(--muted); }
+.comp-routines-panel .routine-filters button[aria-pressed="true"] { border-color: var(--ink); color: var(--ink); }
+.comp-routines-panel .comp-routine-card .routine-name { font-size: 16px; }
+.comp-routines-panel .comp-routine-card > .row:last-child { font: inherit; }
+.comp-routines-panel .comp-routine-card { border-radius: 0; }

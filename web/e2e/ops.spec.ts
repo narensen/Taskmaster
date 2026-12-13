@@ -54,6 +54,7 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await page.getByRole("combobox", { name: "Bot tool" }).selectOption("routines");
   const routines = page.getByTestId("computer-routines-panel");
   await expect(routines).toBeVisible();
+  await routines.getByRole("button", {name: "New routine"}).click();
   await routines.getByPlaceholder("Title (optional)").fill("Afternoon follow-up");
   await routines.getByPlaceholder(/What should Computer wake up/).fill("Check build logs and summarize");
   await routines.getByTestId("computer-routine-submit").click();
@@ -623,7 +624,8 @@ test("supports Dots orb 3D model, Muse Canvas, Memory drawer, smart composer pop
 
   // Routines Webhook tab
   await page.getByRole("combobox", { name: "Bot tool" }).selectOption("routines");
-  await page.getByTestId("routine-tab-webhook").click();
+  await page.getByRole("button", {name:"New routine"}).click();
+  await page.getByLabel("Trigger type").selectOption("webhook");
   await page.locator(".comp-routine-prompt").fill("Process inbound alert");
   await Promise.all([
     page.waitForResponse((r) => r.url().includes("/api/computer/routines") && r.request().method() === "POST"),

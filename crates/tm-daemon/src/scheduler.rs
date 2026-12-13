@@ -1163,6 +1163,9 @@ pub fn toggle_routine_at(
                 bail!("this one-shot task already passed; edit `when` or create a new schedule");
             }
             r.enabled = enabled;
+            if enabled && let Some(watch) = &mut r.watch {
+                watch.backoff = Default::default();
+            }
             refresh_routine_next_run(r, now);
             updated = Some(r.clone());
         }
@@ -2683,7 +2686,14 @@ mod tests {
         assert!(!update_routine_watch_state_at(&rpath, &claim, &progress).unwrap());
         assert!(claim_due_routines_at(&rpath, &now, &active, false).is_empty());
         let saved = list_routines_at(&rpath, &now).into_iter().find(|r| r.id == claim.id).unwrap();
-        assert_eq!(saved.watch.unwrap().include, ["release"]);
+        assert_eq!(saved.watch.as_ref().unwrap().include, ["release"]);
+        let mut paused = saved.watch.clone().unwrap();
+        paused.backoff.paused_reason = Some("Repeated failures".into());
+        let current = serde_json::from_slice::<Vec<ComputerRoutine>>(&std::fs::read(&rpath).unwrap()).unwrap()
+            .into_iter().find(|r| r.id == saved.id).unwrap();
+        assert!(update_routine_watch_state_at(&rpath, &current, &paused).unwrap());
+        let resumed = toggle_routine_at(&rpath, &current.id, true, &now).unwrap().unwrap();
+        assert_eq!(resumed.watch.unwrap().backoff, Default::default());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

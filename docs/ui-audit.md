@@ -50,7 +50,10 @@ A check mark in the index closes that specific issue. The descriptions and refer
 ### 04 · Bots, in progress
 
 - F3 and F17 fixed in 399fc15, d8c3040 and c9e0fb0. An interrupted directory request offers Retry without triggering a global reconnect cycle. Failed edits keep unsaved changes. Duplicate names are rejected at the form and store. Older collisions receive distinct names and retain their IDs.
-- §1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. The cross-bot Inbox is still open.
+- §1.12 now has a single roster with activity, a description field and secondary manual setup. Removed tinted avatar tiles, swatches and the built-in bot hero. Existing grants survive unrelated edits. Inbox now brings open requests together across bots.
+- F12 fixed in 6a8f071, cba717a, 78c8f65 and 57423e5. Inbox lists run decisions, questions, routine offers, drafts and recent watch scans, including quiet scans. The direct connection pages through 80 open requests at a time. Relay snapshots prioritize pending requests and indicate when older requests need a direct connection. The daemon retains open and sending requests when trimming completed activity.
+- Draft review shows the stored message and destination. Send compares the reviewed connector payload under the same lock used to claim delivery. Older clients must update before sending. The 320px browser checks cover an interrupted load, quiet scans, a failed edit and a successful retry. Delivery was intercepted in the test. Live delivery, native device interaction and voice readback still need verification.
+- [Inbox](ui-shots/04-bots/d-inbox.png) · [Phone Inbox](ui-shots/04-bots/m-inbox.png) · [Review draft](ui-shots/04-bots/d-draft.png) · [Phone review](ui-shots/04-bots/m-draft.png)
 - F14 fixed in 6d8a53e. Older Computer shortcuts replace their history entry with Bots. Session links resolve the owning bot, even if the requested turn predates the latest 20. The test opens the second of 25 requests and preserves a prefilled prompt.
 - F15 fixed in 467234a. One Tools button opens a selector with all eight destinations. Escape returns focus. At 320px the covered chat is inert and the panel fits. Choosing a suggested task preserves an existing draft. Removed chat artwork, the linked count and unused suggestion styles. The separate Routines and Computer settings editors still need consolidation.
 - [Chat](ui-shots/04-bots/d-chat.png) · [Phone chat](ui-shots/04-bots/m-chat.png) · [Tools](ui-shots/04-bots/d-bot-tools.png) · [Phone tools](ui-shots/04-bots/m-bot-tools.png)
@@ -191,7 +194,7 @@ Shots: `d-dark-bot-chat`, `d-dark-bot-inspector-screen`, `-canvas`, `-memory`, `
 - **Fixed · F14.** Original finding — `/computer` and `/bots?bot=taskmaster-pa` render the same workspace with different thread lists (`Computer.tsx`, `Bots.tsx`).
 - **C. Harness and model side by side.** The composer shows "Claude Code" next to "Sonnet 5.5" without saying which is which (`d-dark-bot-inspector-screen`).
 - **F. Wake word wired in one component (F2).** Present in `AssistantWorkspace.tsx` (`wake_word`, lines 748-756), `ComputerSettingsPanel.tsx:415-420` and `voiceRouting.ts`; absent from `Orb.tsx`, the Home and run composers, and the mobile app.
-- **F. Bot cards only in one bot's chat (F12).** Cards and watch runs are rendered inside the bot chat and drawer (`AssistantWorkspace.tsx:432-446`, `2636`, `2903`); no cross-bot view. Mobile `BotsScreen` not verified.
+- **Fixed · F12.** Original finding — Cards and watch runs are rendered inside the bot chat and drawer (`AssistantWorkspace.tsx:432-446`, `2636`, `2903`); no cross-bot view. Mobile `BotsScreen` not verified.
 - **F. Voice dropped mid-job.** `docs/voice-assistant-plan.md` records that `onTranscript` calls `sendPrompt`, which returns early while a job is running, so spoken turns are dropped mid-job; only the final reply is spoken. (Source-only, from the voice plan.)
 
 ### 1.14 Routines (`pages/Routines.tsx`, 327 lines; `ComputerRoutinesPanel.tsx`, 700)
@@ -277,7 +280,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F9 ✓ | Swarm lens is an empty form on normal runs | `d-dark-run-lens-swarm` |
 | F10 ✓ | Sidebar nav region clips rows when groups are expanded | `d-dark-knowledge`, `d-dark-providers-loaded` |
 | F11 ✓ | Two placeholders contain a person's name | `d-dark-connect` |
-| F12 | Bot cards and watch results exist only inside one bot's chat and drawer | `AssistantWorkspace.tsx:432-446`, `2636`, `2903` |
+| F12 | Fixed · Inbox brings decisions and watch scans together across bots | 78c8f65, 57423e5 |
 | F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
 | F14 | Fixed · Computer shortcuts resolve to Bots | 6d8a53e |
 | F15 | Fixed · One Tools selector for all bot panels | 467234a |

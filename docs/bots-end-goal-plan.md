@@ -128,9 +128,10 @@ Routes (**new**, under the existing bot and computer namespaces):
 
 | Route | Use |
 |---|---|
+| `GET /api/inbox/bots?offset=0` | Return bot names, up to 80 pending cards, the open count and the latest 40 watch scans on the first page. |
 | `GET /api/bots/{id}/cards?status=open` | List open cards |
 | `POST /api/bots/{id}/cards/{card}/answer` | Body: `{ choice[], text?, skipped?, via }`. `via` is `tap`, `voice` or `typed`. |
-| `POST /api/bots/{id}/cards/{card}/send` | Drafts only. See section 7 for the extra checks. |
+| `POST /api/bots/{id}/cards/{card}/send` | Drafts only. Include the full `reviewed_payload` from the displayed card. A missing or changed payload requires a fresh review. See section 7 for the extra checks. |
 
 ### 4.2 Onboarding
 

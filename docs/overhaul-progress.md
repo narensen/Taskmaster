@@ -59,20 +59,20 @@ The baseline is `163a1c1`. All commits are local. The numbered directories conta
 | Feed watch | [Desktop](ui-shots/06-routines/d-watch.png) | [Phone](ui-shots/06-routines/m-watch.png) |
 | Workflows | [Desktop](ui-shots/06-routines/d-workflows.png) | [Phone](ui-shots/06-routines/m-workflows.png) |
 | Saved macros | [Desktop](ui-shots/06-routines/d-macros.png) | [Phone](ui-shots/06-routines/m-macros.png) |
+| Knowledge | [Desktop](ui-shots/07-knowledge/d-knowledge.png) | [Phone](ui-shots/07-knowledge/m-knowledge.png) |
+| Files | [Desktop](ui-shots/07-knowledge/d-files.png) | [Phone](ui-shots/07-knowledge/m-files.png) |
+| Provider profiles | [Desktop](ui-shots/07-knowledge/d-profiles.png) | [Phone](ui-shots/07-knowledge/m-profiles.png) |
+| Orb | [Desktop](ui-shots/08-voice/d-orb.png) | [Phone](ui-shots/08-voice/m-orb.png) |
 
 [Phone navigation](ui-shots/02-start/m-drawer.png) · [Phone tools](ui-shots/02-start/m-tools.png) · [Issue register](ui-audit.md) · [Decisions](overhaul-decisions.md)
 
-## Local verification through feed watch setup
+## Local verification through full overhaul milestone
 
-Workspace Clippy passed with warnings denied. All 1,032 workspace tests passed with `TM_REQUIRE_PY_TESTS=1`. The web build, type check and lint passed. The public site passed eight offline checks and the earlier four browser tests. The Expo app passed 20 logic tests and type checking. Android and iOS exports passed in an earlier milestone. Tauri passed an all-targets Cargo check using the local debug sidecar. All 156 enabled browser tests passed in the final run. Six release screenshot tasks are opt-in and were skipped.
+Workspace Clippy passed with warnings denied (`cargo clippy --workspace --offline --all-targets -- -D warnings`). All **1,036** Rust workspace tests passed with `TM_REQUIRE_PY_TESTS=1` (0 failed, 0 ignored). Tauri passed an all-targets Cargo check (`desktop/src-tauri`). The web production build, TypeScript check and `oxlint` lint passed (0 warnings, 0 errors across 181 files). The Expo mobile app passed `tsc --noEmit` and **22** logic tests. The public site passed **8** unit tests and **4** Playwright browser checks. All **162** enabled Playwright browser tests passed in the final full-suite run (6 opt-in release screenshot tasks skipped).
 
-Settings tests cover legacy anchors, keyboard focus, approval rollback, and first controls at 320px. Custom MCP tests cover a failed save, header vaulting, hidden credential removal, and legacy SSE persistence. Eleven focused daemon tests also passed, including a two-endpoint legacy SSE server.
+Routines and watches (§4.12) now cover RSS, Atom, JSON Feed, ordinary HTML pages (`kind: "url"`), and read-only MCP connector sources with automatic URL fallback, independent `digest_times` scheduling outside scan cron, quiet-hours deferral, delivery rollback on failure, cross-kind execution history, stripped cloud relay snapshots, and native mobile watch/routine controls. Knowledge, Files, Provider profiles, Orb, and Project tools are unified in pure monochrome without boxed status pills or icon tiles, with `voice_wake_word` wired across Orb, Home/Run composers, bot chat, and mobile. Mobile relay lists and approvals scope to `activeProject`, exclude archived/snoozed runs from Inbox, deduplicate notifications across refreshes, guard callbacks against host switches, and bound preview startup polling. `web/e2e/taste-guard.spec.ts` verifies F20 across all 14 primary routes at 1440px, 390px, and 320px.
 
-The connector fixture runs a local HTTP service. Tests cover unavailable and signed-out states, schema changes, stale grants, a silent local process, pairing a second browser, revocation and recovery after losing network settings. The mobile directory shows granted connector status. Previously saved name-only read permissions require review under the new project and connector scope. Live OAuth and provider-specific catalog entries still need verification.
-
-Routines was checked at 1440, 390 and 320 pixels. The browser created a two-source watch, retried a failed save, paused it, reopened it and changed filters and delivery without re-enabling it. A local Rust fixture verified that repeated previews leave history and seen items untouched. The browser used a scripted successful preview and a real blocked address. Workflow and macro error recovery used scripted responses. The final relay and mobile change was verified by Rust and mobile tests after the browser suite started. No live relay migration was run. Sustained delivery, live service adapters and native watch editing remain open.
-
-Hosted CI, signed installers, live provider accounts and physical phones are unverified. Changes in later milestones are partial. Review the register for individual issue status.
+Hosted GitHub Actions CI, signed installers, live third-party OAuth/provider accounts, live cloud relay migrations, sustained multi-hour live watch soaks, and physical Android/iOS hardware remain unverified. Review the [issue register](ui-audit.md) for full details.
 
 ## Local commits
 
@@ -1237,4 +1237,171 @@ crates/tm-daemon/src/supabase.rs     | +1 -1
 crates/tm-daemon/src/watch_engine.rs | +31 -0
 mobile/scripts/mobile-logic.test.mjs | +6 -2
 mobile/src/transport/client.ts       | +8 -1
+```
+
+### `962dce5` Report watch setup, private relay summaries and full local checks
+
+Recorded the Routines and feed-watch milestone with commit statistics and screenshot checks.
+
+```text
+docs/overhaul-progress.md | +106 -2
+docs/ui-audit.md          | +2 -0
+```
+
+### `e696e8c` Add read-only MCP and HTML watch adapters, independent digests, and routine history
+
+Added read-only MCP connector and ordinary HTML watch adapters with URL fallback, independent digest claiming, cross-kind routine history, and private relay sanitization.
+
+```text
+crates/tm-daemon/src/api.rs          | +2 -0
+crates/tm-daemon/src/api/ops.rs      | +52 -5
+crates/tm-daemon/src/scheduler.rs    | +410 -118
+crates/tm-daemon/src/supabase.rs     | +115 -4
+crates/tm-daemon/src/watch_engine.rs | +727 -26
+```
+
+### `32a9c11` Expose connector sources, HTML pages, digest schedule and cross-kind history in Routines
+
+Exposed connector source selection, HTML page monitoring, expandable filters/digest/caps controls, and cross-kind execution history in Routines.
+
+```text
+docs/ui-shots/06-routines/d-watch.png        | binary · 103,127 bytes
+docs/ui-shots/06-routines/m-watch.png        | binary · 45,560 bytes
+web/e2e/watches.spec.ts                      | +20 -1
+web/src/api.ts                               | +20 -2
+web/src/components/ComputerRoutinesPanel.tsx | +70 -5
+web/src/components/FeedWatchFields.tsx       | +232 -23
+web/src/components/Routines.css              | +2 -1
+```
+
+### `af0ea2c` Add native mobile routine and feed watch controls with private field stripping
+
+Added routine toggling, run-now, and feed-watch creation in the mobile app while stripping private feed URLs and tokens.
+
+```text
+mobile/scripts/mobile-logic.test.mjs | +57 -0
+mobile/src/screens/BotsScreen.tsx    | +171 -1
+mobile/src/transport/client.ts       | +93 -0
+mobile/src/types.ts                  | +20 -0
+```
+
+### `c7de04d` Unify Knowledge sections in monochrome, rename Mistakes, and remove pills and hue leaks
+
+Unified Knowledge, Dictionary, Mistakes, and Skills in one monochrome hub with consistent loading/error/empty states and no pills or hue gradients.
+
+```text
+web/src/App.tsx                | +3 -9
+web/src/pages/Dictionary.tsx   | +41 -32
+web/src/pages/Errorography.tsx | +23 -18
+web/src/pages/Knowledge.css    | +257 -0
+web/src/pages/Knowledge.tsx    | +272 -213
+web/src/pages/Skills.tsx       | +28 -17
+```
+
+### `27b7709` Make Files single-pane on phones and scale Provider profiles with search and clean rows
+
+Switched Files to single-pane navigation on phones and scaled Provider profiles with filtering, clean rows, and an on-demand Add profile form.
+
+```text
+docs/ui-shots/07-knowledge/d-files.png     | binary · 47,551 bytes
+docs/ui-shots/07-knowledge/d-knowledge.png | binary · 93,493 bytes
+docs/ui-shots/07-knowledge/d-profiles.png  | binary · 108,064 bytes
+docs/ui-shots/07-knowledge/m-files.png     | binary · 14,966 bytes
+docs/ui-shots/07-knowledge/m-knowledge.png | binary · 50,989 bytes
+docs/ui-shots/07-knowledge/m-profiles.png  | binary · 67,108 bytes
+web/e2e/knowledge-files.spec.ts            | +125 -0
+web/src/files/FilesPanel.tsx               | +60 -33
+web/src/pages/Providers.css                | +27 -0
+web/src/pages/Providers.tsx                | +91 -31
+```
+
+### `7f41097` Rebuild monochrome Orb, wire wake word across all surfaces, and tidy bot tools
+
+Rebuilt Orb in monochrome with bare glyphs and plain status, wired `voice_wake_word` across Orb, composers, bot chat, and mobile, and tidied bot tools.
+
+```text
+docs/ui-shots/08-voice/d-orb.png          | binary · 17,782 bytes
+docs/ui-shots/08-voice/m-orb.png          | binary · 14,049 bytes
+mobile/src/screens/BotsScreen.tsx         | +16 -1
+mobile/src/transport/client.ts            | +20 -0
+web/e2e/orb-voice.spec.ts                 | +58 -0
+web/src/components/AssistantWorkspace.tsx | +66 -29
+web/src/components/DictateButton.tsx      | +29 -6
+web/src/pages/Orb.css                     | +192 -0
+web/src/pages/Orb.tsx                     | +198 -103
+```
+
+### `ee09ec9` Scope relayed approvals by project and remove unusable finance.local catalog preset
+
+Tagged relayed approval payloads with project scope and removed the unreachable `finance.local` catalog preset with a regression guard.
+
+```text
+crates/tm-daemon/src/mcp_registry.rs | +7 -19
+crates/tm-daemon/src/supabase.rs     | +13 -2
+```
+
+### `d72c488` Scope mobile relay lists, handle archived and snoozed runs, dedupe notifications, and bound preview polling
+
+Scoped mobile relay lists and approvals to `activeProject`, filtered archived and snoozed runs out of Inbox, deduplicated notifications, and bounded preview startup polling.
+
+```text
+mobile/App.tsx                       | +17 -5
+mobile/scripts/mobile-logic.test.mjs | +46 -0
+mobile/src/runState.ts               | +21 -1
+mobile/src/screens/PreviewScreen.tsx | +32 -1
+mobile/src/screens/RunsScreen.tsx    | +19 -6
+mobile/src/transport/client.ts       | +19 -5
+mobile/src/types.ts                  | +1 -0
+```
+
+### `544d997` Remove remaining status pills and dirty git hue leak and enforce F20 guard across 14 routes
+
+Replaced remaining status pills and dirty git hue accents and added the 14-route, 3-viewport F20 visual regression suite.
+
+```text
+web/e2e/taste-guard.spec.ts                | +95 -0
+web/src/App.tsx                            | +2 -2
+web/src/components/RunInteractionPopup.tsx | +2 -2
+web/src/run/ApprovalDock.tsx               | +1 -1
+web/src/run/InteractionCard.tsx            | +1 -1
+web/src/run/McpAppFrame.tsx                | +2 -2
+web/src/run/MissionLens.tsx                | +2 -2
+web/src/run/TelemetryLens.tsx              | +3 -3
+web/src/settings/OpsPanels.tsx             | +1 -1
+web/src/styles.css                         | +6 -0
+```
+
+### `fa3d84c` Extract WatchPollBatch struct to satisfy workspace clippy
+
+Refactored the watch poll result tuple in `scheduler.rs` into a named struct to pass `clippy::type_complexity`.
+
+```text
+crates/tm-daemon/src/scheduler.rs | +34 -4
+```
+
+### `67fd5de` Separate Project tools disclosures and replace status pills with plain text
+
+Separated Project tools into dev server, Network reach, and Release disclosures with monochrome plain-text status.
+
+```text
+web/src/components/ServerControl.tsx | +73 -66
+web/src/styles.css                   | +25 -0
+```
+
+### `4a44400` Keep boot splash monochrome, hydrate routes in F20 guard, and update parity profile test
+
+Unified pre-hydrate boot splash tokens to pure monochrome, waited for route hydration in `taste-guard.spec.ts`, and updated `parity.spec.ts` for the collapsible profile form.
+
+```text
+web/e2e/parity.spec.ts      | +4 -3
+web/e2e/taste-guard.spec.ts | +2 -0
+web/index.html              | +3 -3
+```
+
+### `96f9d2a` Expect pure black background in launch loader e2e test
+
+Aligned the launch loader background assertion in `fixes.spec.ts` with pure black `rgb(0, 0, 0)`.
+
+```text
+web/e2e/fixes.spec.ts | +1 -1
 ```

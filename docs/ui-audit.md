@@ -26,7 +26,7 @@ A check mark in the index closes that specific issue. The descriptions and refer
 
 ### 02 · Navigation and starting work
 
-- F5, F6 and F10 fixed in 77b09e6. Replaced history tabs, nested navigation groups and the Studio switch with one list, search and explicit split view. Kept the bot list in context. Removed the duplicate Usage control. Phone tools now open from the title bar. The drawer restores focus on Escape. Missing links offer a route home. The launch menu still needs separation of project, reach and release actions.
+- F5, F6 and F10 fixed in 77b09e6. Replaced history tabs, nested navigation groups and the Studio switch with one list, search and explicit split view. Kept the bot list in context. Removed the duplicate Usage control. Phone tools now open from the title bar. The drawer restores focus on Escape. Missing links offer a route home. Project tools (`67fd5de`) now separates dev server & scripts, collapsible Network reach, and Release disclosures with plain-text status.
 - F7 and ``1.4–1.5 fixed in 00f39c9. Both addresses use one centred composer. Drafts and attachments survive switching project modes. The options dialog scrolls between a fixed title and Done action, including at 320 × 520. Templates and advanced controls open on request. Replaced the board, strip, extra list dialog and separate Needs you rail with one recent list prioritising decisions. Search and the virtualized sidebar retain the full history.
 - Additional fixes in 24c19ba, 1df97e0, 33e84db and 1001997. Starting early waits for the selected provider. Model setup can recover from a failed check. Invalid requests do not create or switch projects. First-turn files are staged before launch, including across race entrants.
 - [Home](ui-shots/02-start/d-home.png) · [Phone Home](ui-shots/02-start/m-home.png) · [Options](ui-shots/02-start/d-home-Options.png) · [Phone options](ui-shots/02-start/m-home-Options.png) · [More captures](ui-shots/02-start/). At 320px the title bar, sidebar, form, options and directory passed computed tests for neutral colors and content width. F20 remains open for other views.
@@ -71,21 +71,31 @@ A check mark in the index closes that specific issue. The descriptions and refer
 - §4.13 partial. A saved connector starts as not checked. A local HTTP fixture verified unreachability, a sign-in challenge, a successful tool check, grants, read-only marking, schema pinning and reset. Older name-only permissions require review again. Stale edits cannot restore revoked grants. Mobile shows the observed state of granted connectors. Live OAuth, multiple service accounts, provider-specific presets and full phone management remain unverified.
 - [Catalog](ui-shots/05-settings/d-catalog.png) · [Phone](ui-shots/05-settings/m-catalog.png) · [Setup](ui-shots/05-settings/d-connector-setup.png) · [Phone](ui-shots/05-settings/m-connector-setup.png) · [Grants](ui-shots/05-settings/d-grants.png) · [Phone](ui-shots/05-settings/m-grants.png) · [Devices](ui-shots/05-settings/d-devices.png) · [Phone](ui-shots/05-settings/m-devices.png)
 
-### 06 · Routines and watches, in progress
+### 06 · Routines and watches, verified locally
 
 - In 54052b9, first-seen articles without social metrics can now reach the default alert threshold. The previous maximum for an unweighted feed was 0.6625 against a threshold of 0.78. Undated entries get a one-hour age estimate. Empty scans no longer switch the desktop.
 - A watch edit retains the last claimed minute. The scheduler checks the saved routine again after polling, before committing source progress. A changed or deleted routine discards the outdated result.
 - F13 fixed for naming and feed setup in dab2120, d42ed14 and c16a3b5. Choose New routine → Trigger → Feed watch for RSS, Atom and JSON feeds. File change monitors a path. The watch editor preserves the selected bot, schedule, filters, output, and paused state after reload. Old clients cannot silently convert a feed to a recurring task.
 - 275e53d applies the shared network resolver and a 2 MiB limit to feed responses. Preview ranks a copy of the sources without writing cursors, history or seen items. A local Rust fixture verifies repeated preview. Chromium uses a scripted positive response and the real daemon for a blocked address, create, pause, edit, reload and deletion.
 - 42a3cfc separates failed workflow and macro reads from empty states. A section link survives reload and browser Back. Computer settings links redirect to the existing Settings category.
+- `e696e8c` and `32a9c11` complete §4.12 engine and UI coverage: added read-only MCP connector source adapter (verifying bot grant, connector health, and read-only tool classification with automatic URL/RSS fallback when unavailable or signed out), ordinary HTML page monitoring (`kind: "url"`), RFC 2822 timestamps, independent `digest_times` scheduling outside scan cron with `quiet_hours` deferral and rollback on failed delivery, cross-kind routine execution history (`GET /api/computer/routines/history`), and expandable advanced filters/caps/digest UI. `af0ea2c` adds native mobile routine toggle, run-now, and feed-watch creation with private URL/token stripping across direct and relay paths.
 - [List](ui-shots/06-routines/d-list.png) · [Phone](ui-shots/06-routines/m-list.png) · [Watch](ui-shots/06-routines/d-watch.png) · [Phone](ui-shots/06-routines/m-watch.png) · [Workflows](ui-shots/06-routines/d-workflows.png) · [Phone](ui-shots/06-routines/m-workflows.png) · [Macros](ui-shots/06-routines/d-macros.png) · [Phone](ui-shots/06-routines/m-macros.png)
-- §4.12 remains partial. Connector sources and fallback, ordinary HTML pages, advanced filter and delivery controls, scheduled digests independent of scan minutes, cross-kind history, native editing and sustained draft delivery still need work. The draft output gives the bot instructions. Delivery of a real watch-generated draft has not been verified.
+- Remaining external limits: sustained multi-hour live watch soak and real third-party OAuth/outbound delivery cannot be verified without live accounts.
 
-### 07 · Native, in progress
+### 07 · Native, mobile parity & connectors cleanup
 
-- In bea0950, new relay snapshots include only watch scan IDs, completion time, outcome and counts. The phone also filters old direct and relay responses. No migration was run against existing cloud records. Native watch creation and editing remain open.
+- In `bea0950` and `e696e8c`, new relay snapshots exclude private feed URLs, `watch_path`, `webhook_token`, and raw backoff errors. The mobile client also strips those fields from older host snapshots (`af0ea2c`).
+- In `ee09ec9`, relayed `tm_interactions` approval payloads carry `project` and `project_name`, and the unusable `finance-reader` (`https://mcp.finance.local/readonly`) catalog preset was removed with a regression guard against `.local`/`.internal`/`localhost`/`example.*` presets.
+- In `d72c488`, mobile relay `listRuns()` and `listApprovals()` scope to `activeProject`, archived and active snoozed runs stay out of Inbox (with an `Archived (N)` toggle in Runs), run progress activity deduplicates via `runProgressKey`, approval notifications key by `hostKey` and guard against host switches, and preview startup polling is bounded (`MAX_START_POLLS = 15`).
+- F19 code parity is complete (shared monochrome palette, unified menu, Home/Inbox, routine/watch controls, wake-word preference, scoped relay lists/approvals, 22 mobile logic tests + `tsc --noEmit` passing, Tauri all-targets check passing). Physical Android/iOS device runs and live cloud relay migrations remain unverified.
 
-- F19 remains open. The mobile app now has a single menu, Home, Inbox, a neutral palette, live activity, readable plans, budget recovery and provider switching. Logic tests, TypeScript checks and both Expo exports pass. Physical devices, relay scoping, full pairing and voice remain unverified. Tauri compiled locally with the debug sidecar. The phone screenshots in this record show the responsive web client.
+### 08 · Knowledge, Files, Profiles, Voice & Visual Guard
+
+- `c7de04d` unifies Knowledge (`/knowledge`, `/dictionary`, `/errorography`, `/skills`) under one monochrome `"Knowledge"` hub with `"Mistakes"` naming, desktop underline tabs + mobile `<select>`, `<Loading>`/`<Problem onRetry>`/`<Empty>` states, and neutral `--ink` churn bars (removing all `.studio-pill`, `.count-pill`, `.tone-indigo`/`.tone-violet`, and gradient hue leaks).
+- `27b7709` makes `FilesPanel` single-pane on phones with a `← Files` back button and retryable list errors, and scales Provider profiles (`Providers.tsx`) with search (>4 profiles), clean two-line rows, neutral `"key saved"`, and a collapsible `Add profile` form.
+- `7f41097` fixes **F2**: rebuilds `/orb` on pure monochrome black with bare glyph controls, plain-text status, visible mic and hands-free controls, and wires `voice_wake_word` across Orb, Home/Run `DictateButton`, `AssistantWorkspace`, and mobile `BotsScreen`; tidies bot chat pickers and moves Desktop tools install hints into a collapsible details block.
+- `544d997`, `67fd5de`, `4a44400`, and `96f9d2a` fix **F20**: remove all remaining boxed status pills (`.studio-pill`, `.needs-pill`, `.comp-handoff-pill`, `.server-state-pill`, `.server-pill`), neutralize the dirty git icon and pre-hydrate boot splash (`#000000`, `#f5f5f5`, `#8a8a8a`), and enforce `web/e2e/taste-guard.spec.ts` across all 14 primary routes at 1440px, 390px, and 320px for zero horizontal overflow, zero boxed pills, zero decorative icon tiles, and zero dark-mode hue accents.
+- [Knowledge](ui-shots/07-knowledge/d-knowledge.png) · [Phone](ui-shots/07-knowledge/m-knowledge.png) · [Files](ui-shots/07-knowledge/d-files.png) · [Phone](ui-shots/07-knowledge/m-files.png) · [Profiles](ui-shots/07-knowledge/d-profiles.png) · [Phone](ui-shots/07-knowledge/m-profiles.png) · [Orb](ui-shots/08-voice/d-orb.png) · [Phone](ui-shots/08-voice/m-orb.png)
 
 See the [milestone report](overhaul-progress.md) for local commits, file statistics, captures and verification limits.
 
@@ -288,7 +298,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | # | Item | Evidence |
 |---|---|---|
 | F1 ✓ | `main` fails type-checking: MCP upsert body type allows only stdio or http, but the UI and daemon have a legacy SSE transport | `web/src/api.ts:2864`; `settings/OpsPanels.tsx:253,319` |
-| F2 | Wake word wired in `AssistantWorkspace` only | present in `AssistantWorkspace.tsx:748-756`, `ComputerSettingsPanel.tsx:415-420`, `voiceRouting.ts`; absent from `Orb.tsx`, Home and run composers, mobile |
+| F2 ✓ | Wake word wired across Orb, Home/Run composers, bot chat and mobile | `7f41097` (`Orb.tsx`, `DictateButton.tsx`, `AssistantWorkspace.tsx`, `mobile/src/screens/BotsScreen.tsx`) |
 | F3 ✓ | Failed bots request leaves a permanent skeleton | `d-dark-error-bots`; `pages/Bots.tsx` only toasts |
 | F4 | Fixed · Provider checks time out and recover independently | 5b13679 |
 | F5 ✓ | Workspace tabs accumulate without limit and show on phones | `d-dark-tab-pileup`, `m-dark-bots` |
@@ -305,8 +315,8 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F16 | Fixed · Agents, Permissions, Computer and Help each own their settings | a4c09e1 |
 | F17 ✓ | Bots can be created with a duplicate name; no uniqueness hint | seeding duplicates were accepted |
 | F18 ✓ | Race and Shared run pages could not be exercised; no screenshots, no fixture seeds | n/a |
-| F19 | Mobile app has different tokens, status colors and tab set from the web app | `mobile/src/theme.ts`, `mobile/App.tsx` |
-| F20 | No guard that the taste rules hold | pills, hue and bot colors shipped |
+| F19 ✓ | Mobile parity aligned in code (shared monochrome palette, Inbox, scoped relay lists/approvals, archived/snoozed, routines/watches, wake word, bounded preview polling); physical devices unverified | `af0ea2c`, `ee09ec9`, `d72c488`, `7f41097` |
+| F20 ✓ | Automated F20 taste guard enforces monochrome, pill-free, tile-free and zero-overflow across 14 routes at 1440px, 390px and 320px | `544d997`, `67fd5de`, `4a44400`, `web/e2e/taste-guard.spec.ts` |
 
 ---
 

@@ -200,7 +200,7 @@ export function ServerButton({ startOpen = false }: { startOpen?: boolean }) {
             <div className="server-pop-title">
               <Server size={13} strokeWidth={1.75} aria-hidden />
               <span>Project tools</span>
-              <span className={`server-state-pill st-${state}`}>
+              <span className={`server-state-text st-${state}`}>
                 {running && view?.port ? `:${view.port}` : starting ? "Starting" : state === "failed" ? "Failed" : "Stopped"}
               </span>
             </div>
@@ -398,11 +398,70 @@ export function ServerButton({ startOpen = false }: { startOpen?: boolean }) {
           )}
 
           {connect && (
-            <div className="server-section">
-              <div className="server-section-head">
+            <details className="server-section server-disclosure">
+              <summary className="server-section-head server-disclosure-summary">
                 <span className="small muted server-studio-label">
-                  <Wifi size={12} aria-hidden /> Taskmaster web server
+                  <Wifi size={12} aria-hidden /> Network reach
                 </span>
+                <span className="small muted">
+                  {connect.only_this_computer ? "Local only" : netMode === "tailscale" ? "Tailscale" : "LAN"}
+                </span>
+              </summary>
+              <div className="server-disclosure-body">
+                {primaryRoute && (
+                  <div className="server-url-row">
+                    <span className="server-url-text mono clip" title={primaryRoute.url}>
+                      {primaryRoute.address}
+                    </span>
+                    <div className="server-url-actions">
+                      <button
+                        type="button"
+                        className="ghost small"
+                        onClick={() => copyText("studio", primaryRoute.url)}
+                        aria-label="Copy Taskmaster URL"
+                        title="Copy URL"
+                      >
+                        {copiedKey === "studio" ? <Check size={12} /> : <Copy size={12} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="ghost small"
+                        onClick={() => window.open(primaryRoute.url, "_blank", "noopener")}
+                        title="Open in new browser tab"
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {netMode !== "all" && (
+                  <div className="server-net-row" role="group" aria-label="Network exposure">
+                    <button
+                      type="button"
+                      className={`small ${connect.only_this_computer ? "primary" : "ghost"}`}
+                      disabled={busy !== null || connect.can_disconnect === false}
+                      onClick={() => void switchNetwork("local")}
+                    >
+                      Local only
+                    </button>
+                    <button
+                      type="button"
+                      className={`small ${netMode === "lan" ? "primary" : "ghost"}`}
+                      disabled={busy !== null}
+                      onClick={() => void switchNetwork("lan")}
+                    >
+                      {busy === "lan" ? "Opening…" : "LAN"}
+                    </button>
+                    <button
+                      type="button"
+                      className={`small ${netMode === "tailscale" ? "primary" : "ghost"}`}
+                      disabled={busy !== null}
+                      onClick={() => void switchNetwork("tailscale")}
+                    >
+                      {busy === "tailscale" ? "Opening…" : "Tailscale"}
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   className="ghost small"
@@ -411,76 +470,23 @@ export function ServerButton({ startOpen = false }: { startOpen?: boolean }) {
                     navigate("/connect");
                   }}
                 >
-                  Connect &amp; QR →
+                  Open Devices &amp; QR →
                 </button>
               </div>
-              {primaryRoute && (
-                <div className="server-url-row">
-                  <span className="server-url-text mono clip" title={primaryRoute.url}>
-                    {primaryRoute.address}
-                  </span>
-                  <div className="server-url-actions">
-                    <button
-                      type="button"
-                      className="ghost small"
-                      onClick={() => copyText("studio", primaryRoute.url)}
-                      aria-label="Copy Taskmaster URL"
-                      title="Copy URL"
-                    >
-                      {copiedKey === "studio" ? <Check size={12} /> : <Copy size={12} />}
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost small"
-                      onClick={() => window.open(primaryRoute.url, "_blank", "noopener")}
-                      title="Open in new browser tab"
-                    >
-                      <ExternalLink size={12} />
-                    </button>
-                  </div>
-                </div>
-              )}
-              {netMode !== "all" && (
-                <div className="server-net-row" role="group" aria-label="Network exposure">
-                  <button
-                    type="button"
-                    className={`small ${connect.only_this_computer ? "primary" : "ghost"}`}
-                    disabled={busy !== null || connect.can_disconnect === false}
-                    onClick={() => void switchNetwork("local")}
-                  >
-                    Local only
-                  </button>
-                  <button
-                    type="button"
-                    className={`small ${netMode === "lan" ? "primary" : "ghost"}`}
-                    disabled={busy !== null}
-                    onClick={() => void switchNetwork("lan")}
-                  >
-                    {busy === "lan" ? "Opening…" : "LAN"}
-                  </button>
-                  <button
-                    type="button"
-                    className={`small ${netMode === "tailscale" ? "primary" : "ghost"}`}
-                    disabled={busy !== null}
-                    onClick={() => void switchNetwork("tailscale")}
-                  >
-                    {busy === "tailscale" ? "Opening…" : "Tailscale"}
-                  </button>
-                </div>
-              )}
-            </div>
+            </details>
           )}
 
           {ship && (
-            <div className="server-section" data-testid="ship-section">
-              <div className="server-section-head">
+            <details open className="server-section server-disclosure" data-testid="ship-section">
+              <summary className="server-section-head server-disclosure-summary">
                 <span className="small muted server-studio-label">
-                  <Package size={12} aria-hidden /> Ship &amp; release
+                  <Package size={12} aria-hidden /> Release
                 </span>
-                <span className={`server-pill ${ship.git.clean ? "st-running" : "st-stopped"}`}>
+                <span className="small muted mono">
                   {ship.git.clean ? `${ship.git.branch || "clean"} · clean` : `${ship.git.dirty_count} uncommitted`}
                 </span>
-              </div>
+              </summary>
+              <div className="server-disclosure-body">
               {ship.targets.length === 0 ? (
                 <div className="muted small">No npm, Cargo, PyPI, or Docker manifest detected in this project.</div>
               ) : (
@@ -582,7 +588,8 @@ export function ServerButton({ startOpen = false }: { startOpen?: boolean }) {
                   {`${shipOut.label}\n${shipOut.text}`}
                 </pre>
               )}
-            </div>
+              </div>
+            </details>
           )}
         </div>
       )}

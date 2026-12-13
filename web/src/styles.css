@@ -27198,3 +27198,28 @@ a,
 .shell.theme-dark .git-chip[data-dirty="true"] .git-chip-dirty {
   color: var(--ink) !important;
 }
+
+/* Monochrome plain-text status and separated disclosure sections in Project tools */
+.server-state-text {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.server-state-text.st-running { color: var(--ink); }
+.server-state-text.st-failed { color: var(--bad); }
+.shell.theme-dark .server-trigger-dot,
+.shell.theme-dark .server-trigger-dot.st-starting {
+  background: var(--ink);
+}
+.server-disclosure-summary {
+  list-style: none;
+  cursor: pointer;
+}
+.server-disclosure-summary::-webkit-details-marker { display: none; }
+.server-disclosure-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}

@@ -19,6 +19,7 @@ import {
   Hand,
   Inbox,
   LayoutGrid,
+  Laptop,
   Layers3,
   Pin,
   PinOff,
@@ -89,7 +90,8 @@ const DESTINATIONS: NavItem[] = [
   { to: "/files", label: "Files", icon: FolderTree },
   { to: "/knowledge", label: "Knowledge", icon: Compass, active: (p) => ["/knowledge", "/dictionary", "/errorography", "/skills"].includes(p) },
   { to: "/providers", label: "Models", icon: Cpu },
-  { to: "/connect", label: "Connect", icon: Plug },
+  { to: "/connectors", label: "Connectors", icon: Plug },
+  { to: "/connect", label: "Devices", icon: Laptop },
 ];
 
 function Navigation({ path, showBots, onPick }: { path: string; showBots: boolean; onPick: () => void }) {
@@ -160,6 +162,7 @@ const loaders = {
   providers: () => import("./pages/Providers"),
   skills: () => import("./pages/Skills"),
   settings: () => import("./pages/Settings"),
+  connectors: () => import("./pages/Connectors"),
   connect: () => import("./pages/Connect"),
   files: () => import("./pages/Files"),
   race: () => import("./pages/Race"),
@@ -178,6 +181,7 @@ const BotSubagentView = lazy(() => loaders.subagent().then((m) => ({ default: m.
 const Providers = lazy(() => loaders.providers().then((m) => ({ default: m.Providers })));
 const Skills = lazy(() => loaders.skills().then((m) => ({ default: m.Skills })));
 const SettingsPage = lazy(() => loaders.settings().then((m) => ({ default: m.Settings })));
+const ConnectorsPage = lazy(() => loaders.connectors().then(m => ({ default: m.Connectors })));
 const ConnectPage = lazy(() => loaders.connect().then((m) => ({ default: m.Connect })));
 const Files = lazy(() => loaders.files().then((m) => ({ default: m.Files })));
 const RacePage = lazy(() => loaders.race().then((m) => ({ default: m.Race })));
@@ -234,7 +238,7 @@ function PhonePairPage() {
           <p className="page-lede">
             {hasPayload
               ? "Open this link in the Taskmaster mobile app to pair with your laptop or Oracle ARM VM."
-              : "Scan a pairing QR code from Connect on your desktop or Oracle VM to link your phone."}
+              : "Scan a pairing QR code from Devices on your computer to link your phone."}
           </p>
         </div>
       </header>
@@ -259,7 +263,7 @@ function PhonePairPage() {
             </button>
           )}
           <Link to="/connect" className="btn ghost">
-            Manage connections
+            Manage devices
           </Link>
           <Link to="/" className="btn ghost">
             Continue in browser
@@ -291,6 +295,7 @@ function Screen({ path }: { path: string }) {
   if (path === "/providers") return <Providers />;
   if (path === "/skills") return <Skills />;
   if (path === "/settings") return <SettingsPage />;
+  if (path === "/connectors") return <ConnectorsPage />;
   if (path === "/connect") return <ConnectPage />;
   return (
     <div className="page missing-page">
@@ -320,7 +325,8 @@ const PAGE_NAMES: Record<string, string> = {
   "/providers": "Models",
   "/skills": "Skills",
   "/settings": "Settings",
-  "/connect": "Connect",
+  "/connect": "Devices",
+  "/connectors": "Connectors",
   "/phone": "Phone pairing",
 };
 

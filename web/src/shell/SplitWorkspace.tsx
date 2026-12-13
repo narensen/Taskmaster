@@ -44,7 +44,8 @@ export function SplitWorkspace({
                 <option value="/bots">Bots</option>
                 <option value="/routines">Routines</option>
                 <option value="/providers">Models</option>
-                <option value="/connect">Connect</option>
+                <option value="/connectors">Connectors</option>
+                <option value="/connect">Devices</option>
                 <option value="/settings">Settings</option>
                 {runs.slice(0, 20).map(({ id }) => (
                   <option key={id} value={`/runs/${encodeURIComponent(id)}`}>{id}</option>

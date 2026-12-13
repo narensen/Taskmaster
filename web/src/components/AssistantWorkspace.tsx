@@ -2556,7 +2556,7 @@ export function AssistantWorkspace({
                             );
                           }
                         }}
-                        onOpenConnectors={() => navigate("/settings?tab=tools#mcp-servers")}
+                        onOpenConnectors={() => navigate("/connectors")}
                       />
                     ))}
                   </div>

@@ -20,7 +20,7 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await expect(ops).toContainText("GC: removed");
 
   // 3. Add a user MCP server with a vaulted secret env value (Tools tab)
-  await page.getByTestId("settings-tab-tools").click();
+  await open("/connectors?add=custom");
   const mcp = page.getByTestId("ops-mcp");
   await mcp.getByPlaceholder("Server name (e.g. postgres)").fill("sentry");
   await mcp.getByPlaceholder("Command (e.g. npx)").fill("npx");
@@ -35,7 +35,7 @@ test("Settings ops panels save schedules, vault MCP secrets, run GC, and Home im
   await page.reload();
   await expect(page.getByTestId("ops-mcp")).toContainText("vaulted env: SENTRY_TOKEN");
   await expect(page.getByTestId("ops-mcp")).not.toContainText("sntrys-super-secret-value-999");
-  await page.getByTestId("settings-tab-operations").click();
+  await open("/settings?tab=operations");
   await expect(page.getByTestId("ops-schedules")).toContainText("Weekly sweep");
 
   // 5. New run launcher opens issue import bar and parses a GitHub issue URL

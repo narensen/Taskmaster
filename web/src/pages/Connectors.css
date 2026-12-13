@@ -1,0 +1,67 @@
+.shell .page.connectors {
+  width: 100%;
+  max-width: 1024px;
+  margin-inline: auto;
+  padding: 32px clamp(18px, 5vw, 68px) 72px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.connectors .page-head { align-items: center; flex-wrap: wrap; gap: 16px; margin-bottom: 26px; }
+.connectors h2 { font-size: 17px; letter-spacing: -.02em; margin: 0 0 14px; }
+.connectors h3 { font-size: 14px; margin: 16px 0 6px; }
+.connectors section, .connectors > .ops-stack { margin-bottom: 32px; }
+.connectors p, .connector-meta, .connector-name span, .connector-line [role=status] { color: var(--muted); line-height: 1.5; margin: 3px 0 0; }
+.connectors .catalog-filter, .connectors .catalog-filter label { display: flex; align-items: center; gap: 10px; }
+.connectors .catalog-filter label { flex: 1; min-width: 0; position: relative; }
+.connectors .catalog-filter svg { position: absolute; left: 12px; color: var(--muted); }
+.connectors .catalog-filter input { width: 100%; padding-inline-start: 38px; }
+.connectors .catalog-filter :is(input,select) { height: 40px; font-size: 14px; }
+.connectors .catalog-filter { margin-bottom: 8px; }
+.connectors :is(.catalog-item, .connector-tool) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 22px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--line);
+}
+.connectors .catalog-item p { max-width: 65ch; }
+.connectors .catalog-item label { display: grid; gap: 6px; margin-top: 10px; max-width: 360px; }
+.connectors .catalog-item button { min-width: 74px; }
+.shell .connectors .connector-row {
+  display: block;
+  padding: 14px 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+}
+.connector-line { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; }
+.shell .connector-line .connector-name {
+  justify-self: start; display: flex; align-items: center; flex-wrap: wrap; text-align: left;
+  font-size: 15px; gap: 8px; padding: 0; border: 0; box-shadow: none; background: transparent;
+}
+.connector-name[aria-expanded=false] svg { transform: rotate(-90deg); }
+.connector-line .connector-name span, .connector-meta { font-size: 13px; }
+.connector-details, .connector-meta { margin-inline-start: 23px; }
+.connector-details { margin-block: 12px; }
+.connector-grants, .connector-tool label, .connector-grants label { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.connector-grants label, .connector-tool label { min-height: 40px; }
+.connector-grants { gap: 4px 24px; }
+.connectors .ops-row, .connectors .mcp-pack-card > div { flex-wrap: wrap; }
+.connectors .ops-row .grow, .connectors .ops-stack, .connectors .mcp-pack-card, .connectors input { min-width: 0; max-width: 100%; }
+@media (max-width: 680px) {
+  .shell .page.connectors { padding: 16px 16px 48px; }
+  .connectors .catalog-filter { flex-wrap: wrap; }
+  .connectors .catalog-filter label { flex-basis: 100%; }
+  .connectors .catalog-filter select { width: 100%; }
+  .connectors .catalog-filter :is(input,select), .connectors input:not([type=checkbox]) { font-size: 16px; }
+  .connectors :is(button, .button, .connector-grants label, .catalog-filter input, .catalog-filter select) { min-height: 44px; }
+  .connector-line { grid-template-columns: 1fr auto; gap: 0 8px; }
+  .connector-line [role=status] { grid-area: 2 / 1; margin: 0; }
+  .connector-line > button:last-child { grid-area: 1 / 2 / 3; }
+  .connector-details, .connector-meta { margin-inline-start: 0; }
+  .connectors .connector-tool, .connectors .mcp-pack-grid { grid-template-columns: 1fr; }
+  .connectors .catalog-item { gap: 10px; }
+  .connectors .catalog-item button { min-width: 58px; }
+}

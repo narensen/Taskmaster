@@ -36,7 +36,6 @@ import {
   OperationsSection,
   RemoteMeshSection,
   SchedulesSection,
-  UserMcpSection,
   WebhookNotificationsSection,
 } from "../settings/OpsPanels";
 import { WebAccessSection } from "../settings/WebAccessSection";
@@ -44,6 +43,7 @@ import { ComputerSettingsPanel } from "../components/ComputerSettingsPanel";
 import { UserMemoryPanel } from "../components/UserMemoryPanel";
 import { Problem, Switch } from "../ui";
 import "./Settings.css";
+import { Link, navigate } from "../router";
 import { toast } from "../overlay";
 import { appVersion, checkForUpdate, installUpdate, isDesktop, type AvailableUpdate } from "../desktop";
 
@@ -1053,7 +1053,7 @@ const ToolsTab = memo(function ToolsTab({ onImported }: { onImported: (next: Dae
         <Hosts />
       </Section>
 
-      <UserMcpSection />
+      <Link to="/connectors">Manage connectors</Link>
       <Logs />
       <SettingsFile onImported={onImported} />
     </>
@@ -1741,7 +1741,6 @@ function prefetchTabData(id: TabId) {
   if (id === "tools") {
     void queryClient.prefetchQuery({ queryKey: qk.hosts, queryFn: api.hosts, staleTime: 30_000 });
     void queryClient.prefetchQuery({ queryKey: qk.logs, queryFn: api.logs, staleTime: 15_000 });
-    void queryClient.prefetchQuery({ queryKey: qk.mcpServers, queryFn: api.mcpServers, staleTime: 30_000 });
   } else if (id === "operations") {
     void queryClient.prefetchQuery({ queryKey: qk.scorecard, queryFn: api.scorecard, staleTime: 30_000 });
     void queryClient.prefetchQuery({ queryKey: qk.schedules, queryFn: api.schedules, staleTime: 30_000 });
@@ -1785,6 +1784,10 @@ export function Settings() {
   );
 
   const selectTab = (next: TabId, section = "") => {
+    if (section === "mcp-servers" || section === "custom-mcp") {
+      navigate(section === "custom-mcp" ? "/connectors?add=custom" : "/connectors");
+      return;
+    }
     const url = new URL(window.location.href);
     if (next === "agents") url.searchParams.delete("tab");
     else url.searchParams.set("tab", next);

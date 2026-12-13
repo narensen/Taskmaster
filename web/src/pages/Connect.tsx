@@ -1261,8 +1261,8 @@ export function Connect() {
     <div className="page connect-page">
       <header className="page-head">
         <div className="grow">
-          <h1>Connect</h1>
-          <p className="page-lede">Control Taskmaster remotely with direct password login over HTTPS, pair devices, enroll Self-Hosted Orb runners, or connect outside agents.</p>
+          <h1>Devices</h1>
+          <p className="page-lede">Pair a phone, manage remote access and connect outside agents.</p>
         </div>
       </header>
       <Problem error={view.error} onRetry={() => void view.reload()} />

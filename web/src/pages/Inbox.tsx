@@ -58,7 +58,7 @@ function Review({ id, bot }: { id: string; bot: string }) {
         : request.isError ? <p role="alert">Couldn’t check this request. <button onClick={() => void request.refetch()}>Try again</button></p>
         : result || !card ? <p role="status">{result || "This request is no longer waiting."}</p>
         : <BotCardView card={card} busy={busy}
-            onOpenConnectors={() => navigate("/settings?tab=tools#mcp-servers")}
+            onOpenConnectors={() => navigate("/connectors")}
             onAnswer={(c, body) => act(() => api.answerBotCard(bot, c.id, body), body.action === "edit" ? "" : "Response saved.")}
             onSendDraft={c => act(() => api.sendBotDraftCard(bot, c.id, { via: "tap", reviewed_payload: c.payload }), "Draft sent.")} />}
       {error && <p role="alert">{error} <button onClick={() => { setError(""); void request.refetch(); }}>Check request</button></p>}

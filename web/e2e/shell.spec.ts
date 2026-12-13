@@ -307,7 +307,7 @@ test("Main destinations, pending decisions and keyboard-accessible phone navigat
 
   await expect(page.locator(".shell")).toHaveClass(/theme-dark/);
   const side = page.getByRole("complementary", { name: "Main" });
-  for (const name of ["Home", "Inbox", "Bots", "Routines", "Knowledge", "Models", "Connect", "New run"]) {
+  for (const name of ["Home", "Inbox", "Bots", "Routines", "Knowledge", "Models", "Connectors", "Devices", "New run"]) {
     await expect(side.getByRole("link", { name, exact: true })).toBeVisible();
   }
   await expect(side.getByRole("link", { name: "Dictionary" })).toHaveCount(0);

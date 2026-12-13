@@ -57,6 +57,13 @@ export function navigate(to: string, replace = false, morph = false) {
 // Replace that history entry so Back returns to the page before the shortcut.
 function readLocation() {
   const url = new URL(window.location.href);
+  if (url.pathname === "/settings" && ["#mcp-servers", "#custom-mcp"].includes(url.hash)) {
+    url.pathname = "/connectors";
+    url.searchParams.delete("tab");
+    if (url.hash === "#custom-mcp") url.searchParams.set("add", "custom");
+    url.hash = "";
+    window.history.replaceState(window.history.state, "", url);
+  }
   if (url.pathname === "/computer") {
     url.pathname = "/bots";
     url.searchParams.set("bot", url.searchParams.get("bot")?.trim() || "taskmaster-pa");

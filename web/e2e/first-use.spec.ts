@@ -1,7 +1,7 @@
 import { expect, test } from "./fixtures";
 
 test("a legacy SSE connector keeps its URL and transport after reopening settings", async ({ open, page }) => {
-  await open("/settings?tab=tools");
+  await open("/connectors?add=custom");
   await page.getByRole("button", { name: "MCP transport" }).click();
   await page.getByRole("option", { name: /SSE/ }).click();
   await page.getByPlaceholder(/Server name/).fill("legacy-test");
@@ -11,7 +11,9 @@ test("a legacy SSE connector keeps its URL and transport after reopening setting
   await expect(row).toContainText("SSE");
   await page.reload();
   await expect(row).toContainText("https://example.invalid/sse");
-  await row.getByRole("button", { name: "remove" }).click();
+  await row.getByRole("button", { expanded: false }).click();
+  await row.getByRole("button", { name: "Remove" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
   await expect(row).toHaveCount(0);
 });
 
@@ -75,7 +77,9 @@ test("custom HTTP headers stay vaulted and a failed save keeps the form", async 
   const config = await readFile(daemon.project + "/.taskmaster/mcp_servers.json", "utf8");
   expect(config).toContain("HEADER_X_WORKSPACE");
   expect(config).not.toContain(marker);
-  await row.getByRole("button", { name: "remove" }).click();
+  await row.getByRole("button", { expanded: false }).click();
+  await row.getByRole("button", { name: "Remove" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
   await expect(row).toHaveCount(0);
 });
 

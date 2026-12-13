@@ -157,7 +157,7 @@ test("Settings Tools renders discovered agent MCPs without leaking secrets and C
     }),
   );
 
-  await open("/settings?tab=tools");
+  await open("/connectors");
   const banner = page.getByTestId("pressure-banner");
   await expect(banner).toBeVisible();
   await expect(banner).toContainText(/Host resource warning/i);
@@ -395,7 +395,7 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
   await expect(page.getByTestId("ops-mcp")).toContainText("context7");
 
   const ctxRow = page.getByTestId("ops-mcp").locator("li.ops-row", { hasText: "context7" });
-  await ctxRow.getByRole("button", { name: "Probe" }).click();
+  await ctxRow.getByRole("button", { name: "Check tools" }).click();
   await expect(ctxRow).toContainText("Schema changed");
   await ctxRow.getByRole("button", { name: /Pin/i }).click();
   await expect(ctxRow).toContainText(/schema pinned/i);
@@ -409,7 +409,8 @@ test("MCP presets, Registry search, MCP App widget iframe, Rules Pack, Elicitati
   await expect(page.getByTestId("ops-mcp-registry")).toContainText("Sentry MCP");
 
   // Clean up installed context7 server so fixture stays clean.
-  await ctxRow.getByRole("button", { name: "remove" }).click();
+  await ctxRow.getByRole("button", { name: "Remove" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
 
   // Knowledge -> Rules & Pack tab
   await openFixture("/knowledge");

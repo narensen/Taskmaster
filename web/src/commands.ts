@@ -69,6 +69,7 @@ export function commands(ctx: RunContext | null = runContext): Command[] {
     go("skills", "Skills", "/skills"),
     go("providers", "Models", "/providers"),
     go("settings", "Settings", "/settings"),
+    { id: "connectors", label: "Manage connectors", group: "Go", hint: "Services and custom MCP servers", run: () => navigate("/connectors") },
     { id: "pair-device", label: "Pair a phone or another computer", group: "Connect", hint: "A one-time link and QR code", run: () => navigate("/connect#pair") },
     { id: "connect-agent", label: "Use Taskmaster from Claude Code or Codex (MCP)", group: "Connect", hint: "A token and copy-paste setup", run: () => navigate("/connect#agents") },
     { id: "add-machine", label: "Add another machine", group: "Connect", hint: "Paste its pairing link", run: () => navigate("/connect#machines") },

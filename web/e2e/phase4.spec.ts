@@ -25,7 +25,7 @@ test("Phase 4: Direct Remote Login (no Tailscale), Runner Enrollment, Streamable
   await expect(page.getByTestId("direct-auth-card")).toBeVisible();
 
   // 2. Settings -> Tools: Streamable HTTP MCP transport selector.
-  await open("/settings?tab=tools");
+  await open("/connectors?add=custom");
   await expect(page.getByTestId("mcp-transport-select")).toBeVisible();
 
   // 3. Settings -> Operations: Self-Hosted Orb runner enrollment, Eval Runner, and Open Errorography sync.

@@ -1798,9 +1798,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fixture_request(stream: impl std::io::Read) -> (String, Vec<u8>) {
+        use std::io::{BufRead, BufReader, Read};
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).unwrap();
+            if header.trim().is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (first, body)
+    }
+
+    #[test]
+    fn sse_fixture_reads_fragmented_rpc_body() {
+        use std::io::Read;
+        let headers = b"POST /messages HTTP/1.1\r\ncontent-length: 8\r\n\r\n";
+        let (_, body) = fixture_request(headers.as_slice().chain(&b"{\"id\":"[..]).chain(&b"2}"[..]));
+        assert_eq!(body, br#"{"id":2}"#);
+    }
+
     #[test]
     fn legacy_http_sse_two_endpoint_mcp_server_works_end_to_end() {
-        use std::io::Read;
         use std::net::TcpListener;
 
         let dir = std::env::temp_dir().join(format!("tm-mcp-sse-{}", std::process::id()));
@@ -1818,10 +1848,7 @@ mod tests {
                 let Ok(mut conn) = stream else { break };
                 let sse_slot = Arc::clone(&sse_tx_clone);
                 std::thread::spawn(move || {
-                    let mut buf = [0u8; 8192];
-                    let n = conn.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first = req.lines().next().unwrap_or("");
+                    let (first, body) = fixture_request(&mut conn);
                     if first.starts_with("GET /sse ") {
                         let (tx, rx) = mpsc::sync_channel::<String>(8);
                         *sse_slot.lock().unwrap() = Some(tx);
@@ -1835,9 +1862,12 @@ mod tests {
                             let _ = conn.flush();
                         }
                     } else if first.starts_with("POST /messages") {
-                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("{}");
-                        let rpc: Value = serde_json::from_str(body.trim_matches('\0').trim()).unwrap_or(Value::Null);
-                        let id = rpc.get("id").cloned().unwrap_or(json!(1));
+                        let rpc: Value = serde_json::from_slice(&body).unwrap();
+                        let Some(id) = rpc.get("id") else {
+                            // JSON-RPC notifications have no corresponding SSE message.
+                            conn.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+                            return;
+                        };
                         let method = rpc["method"].as_str().unwrap_or("");
                         let result = match method {
                             "initialize" => json!({ "protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {} }),

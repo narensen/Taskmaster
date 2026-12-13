@@ -63,7 +63,9 @@ A check mark in the index closes that specific issue. The descriptions and refer
 
 - §1.17 and §1.19 in ad2d82b and 6f8a982. The settings form waits for saved data and offers retry. Speech engine status loads independently. Missing provider metadata no longer silently clears a saved model. The phone menu scrolls away from the form, selects use the available width and the Virtual Chrome action wraps. The regression checks the actual hit targets after scrolling at 320, 390 and 768px. [Computer settings](ui-shots/05-settings/d-computer-settings.png) · [Phone](ui-shots/05-settings/m-computer-settings.png)
 - F4 fixed in 5b13679. Models checks provider status, model catalogs and profiles independently. Failed checks settle with guidance. Provider and runtime information can recover in place without losing the rest of the list. The layout uses rows and bare status text. The 320px regression covers setup failure, catalog diagnostics and recovery. [Desktop](ui-shots/05-settings/d-models.png) · [Phone](ui-shots/05-settings/m-models.png)
-- F16 stays open. The Agents page still mixes updates, computer access and provider roles.
+- F16 fixed in a4c09e1. Agents starts with project providers. Permissions owns approvals, sandbox, web access and reporting. Computer owns desktop access. Help owns updates. Saved section links still resolve, including links with an obsolete category. Rejected approval saves restore the saved option.
+- §1.17 navigation fixed in a4c09e1. Removed the duplicate jump list because search now opens and focuses each section. Desktop uses one keyboard-operated category list. Phones use one selector with the first control in view at 320px. Preference categories moved up. Shared section widths and larger hints are in place. Tools, device and schedule consolidation remain open.
+- [Agents](ui-shots/05-settings/d-agents.png) · [Phone](ui-shots/05-settings/m-agents.png) · [Permissions](ui-shots/05-settings/d-permissions.png) · [Phone](ui-shots/05-settings/m-permissions.png) · [Computer](ui-shots/05-settings/d-computer.png) · [Phone](ui-shots/05-settings/m-computer.png)
 
 ### 07 · Native, in progress
 
@@ -235,11 +237,11 @@ Shots: `d-dark-connect`, `d-dark-connect-full`, `d-dark-providers-loaded`, `d-da
 
 Shots: `d-dark-settings`, `d-dark-settings-agents|computer|memory|connection|tools|operations|appearance|alerts|help`, `d-dark-settings-tools-full`, `d-dark-settings-agents-full`, `m-dark-settings`.
 
-- **V. Two stacked nav lists.** A left rail of nine categories (Agents, Computer, Memory, Connection, Tools, Operations, Appearance, Alerts, Keybindings; `Settings.tsx:59-165`) plus an "On this page" list under it, in a narrow column.
-- **F/C. Agents tab very long (F16).** 3,097px tall with 11 sections, starting with an unrelated "Updates" block and "Local computer use" (`d-dark-settings`).
+- Fixed in a4c09e1 · **V. Two stacked nav lists.** A left rail of nine categories (Agents, Computer, Memory, Connection, Tools, Operations, Appearance, Alerts, Keybindings; `Settings.tsx:59-165`) plus an "On this page" list under it, in a narrow column.
+- Fixed in a4c09e1 · **F/C. Agents tab very long (F16).** 3,097px tall with 11 sections, starting with an unrelated "Updates" block and "Local computer use" (`d-dark-settings`).
 - **V.** Content cards have inconsistent widths (280 to 530px). Muted 12px hints are hard to read. The tool-detection list is dense two-column text (`d-dark-settings-tools-full`).
 - **C.** Preference and system administration are mixed; "Appearance" is sixth of nine.
-- **F. Mobile.** The categories take a full screen before any setting appears (`m-dark-settings`).
+- Fixed in a4c09e1 · **F. Mobile.** The categories take a full screen before any setting appears (`m-dark-settings`).
 - **C.** Some topics also live elsewhere: Computer & Routines, MCP, Supabase, Scheduled runs (Settings > Operations).
 
 ### 1.18 Orb (`pages/Orb.tsx`, 359 lines)
@@ -285,7 +287,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F13 | Routines "Watch" is a file watcher; the planned feed watch has no UI | `ComputerRoutinesPanel.tsx:71,126,161`; bots plan 4.12 |
 | F14 | Fixed · Computer shortcuts resolve to Bots | 6d8a53e |
 | F15 | Fixed · One Tools selector for all bot panels | 467234a |
-| F16 | Settings > Agents mixes updates, computer use and provider roles in one 3,097px page | `d-dark-settings` |
+| F16 | Fixed · Agents, Permissions, Computer and Help each own their settings | a4c09e1 |
 | F17 ✓ | Bots can be created with a duplicate name; no uniqueness hint | seeding duplicates were accepted |
 | F18 ✓ | Race and Shared run pages could not be exercised; no screenshots, no fixture seeds | n/a |
 | F19 | Mobile app has different tokens, status colors and tab set from the web app | `mobile/src/theme.ts`, `mobile/App.tsx` |

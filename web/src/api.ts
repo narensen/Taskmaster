@@ -1960,16 +1960,34 @@ export interface ProviderUsageSnapshot {
   };
 }
 
+export interface FeedWatch {
+  routine_id?: string;
+  sources: { kind: "rss" | "url" | "mcp"; url?: string; connector?: string; tool?: string; query?: string }[];
+  include?: string[];
+  exclude?: string[];
+  authors_allow?: string[];
+  authors_block?: string[];
+  max_age_hours?: number;
+  thresholds?: { alert: number; digest: number };
+  caps?: { source_calls: number; items_fetched: number; model_items: number; wall_secs: number };
+  output: "draft" | "summary" | "page";
+  digest_times?: string[];
+  quiet_hours?: string;
+  retention_days?: number;
+  backoff?: { failures: number; paused_reason?: string; next_retry_at?: number };
+}
+
 export interface ComputerRoutine {
   id: string;
   name: string;
-  kind: "cron" | "once" | "webhook" | "watch" | string;
+  kind: "cron" | "once" | "webhook" | "watch" | "feed" | string;
   schedule: string;
   run_at?: string | null;
   prompt: string;
   macro_name?: string | null;
   bot_id?: string | null;
   watch_path?: string | null;
+  watch?: FeedWatch;
   webhook_token?: string | null;
   mode: "virtual" | "host" | "keep" | string;
   harness?: string | null;
@@ -2997,10 +3015,14 @@ export const api = {
   runSchedule: (id: string) => call<{ run_id: string }>("POST", `/api/schedules/${enc(id)}/run`, {}),
   computerRoutines: () =>
     call<{ now_local?: string | null; routines: ComputerRoutine[] }>("GET", "/api/computer/routines"),
+  previewWatch: (watch: FeedWatch) =>
+    call<{ scanned: number; failed: number; matches: { title: string; delivery: "alert" | "digest" }[] }>(
+      "POST", "/api/computer/routines/preview", watch,
+    ),
   upsertComputerRoutine: (body: {
     id?: string;
     name?: string;
-    kind?: "cron" | "once" | "webhook" | "watch";
+    kind?: "cron" | "once" | "webhook" | "watch" | "feed";
     schedule?: string;
     when?: string;
     delay_secs?: number;
@@ -3008,6 +3030,7 @@ export const api = {
     macro_name?: string;
     bot_id?: string;
     watch_path?: string;
+    watch?: FeedWatch;
     mode?: "virtual" | "host" | "keep";
     harness?: string;
     model?: string;

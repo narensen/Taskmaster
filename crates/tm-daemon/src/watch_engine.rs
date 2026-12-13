@@ -108,6 +108,7 @@ pub struct WatchBackoff {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WatchSpec {
+    #[serde(default)]
     pub routine_id: String,
     #[serde(default)]
     pub sources: Vec<WatchSourceSpec>,
@@ -136,6 +137,56 @@ pub struct WatchSpec {
     pub retention_days: u64,
     #[serde(default)]
     pub backoff: WatchBackoff,
+}
+
+impl WatchSpec {
+    /// Validate configuration without resolving hosts or contacting any feed.
+    /// Network policy is applied again by the poller immediately before each request.
+    pub fn validate(&self) -> Result<()> {
+        use anyhow::ensure;
+        ensure!((1..=12).contains(&self.sources.len()) && self.sources.len() <= self.caps.source_calls,
+            "Choose between one and twelve feeds within the source limit.");
+        ensure!((1..=12).contains(&self.caps.source_calls) && (1..=1000).contains(&self.caps.items_fetched)
+            && (1..=100).contains(&self.caps.model_items) && (1..=300).contains(&self.caps.wall_secs),
+            "Check the watch limits.");
+        ensure!((1..=8760).contains(&self.max_age_hours) && (1..=365).contains(&self.retention_days),
+            "Choose an age and retention period of at most one year.");
+        ensure!((0.0..=1.0).contains(&self.thresholds.alert)
+            && (0.0..=self.thresholds.alert).contains(&self.thresholds.digest),
+            "The digest threshold must not exceed the alert threshold.");
+        ensure!(matches!(self.output.as_str(), "draft" | "summary" | "page"), "Choose a watch output.");
+        ensure!(self.digest_times.iter().all(|t| parse_hhmm(t).is_some()), "Check the digest times.");
+        if let Some(hours) = &self.quiet_hours {
+            ensure!(hours.split_once('-').is_some_and(|(a,b)| parse_hhmm(a).is_some() && parse_hhmm(b).is_some()),
+                "Choose a start and end time for quiet hours.");
+        }
+        let mut urls = HashSet::new();
+        for source in &self.sources {
+            let url = source.url.as_deref().unwrap_or_default();
+            ensure!(matches!(source.kind.as_str(), "rss" | "url") && extract_url_host_port(url).is_ok()
+                && !url.contains(char::is_whitespace) && !url.contains('\\')
+                && !url.split_once("://").is_some_and(|(_,rest)| rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')),
+                "Use a public HTTP or HTTPS feed address without credentials.");
+            ensure!(urls.insert(url), "Remove the repeated feed address.");
+        }
+        Ok(())
+    }
+
+    /// Scans × bounded sources. Only the daemon supplies polling state. An edit
+    /// keeps validators for unchanged URLs even if a scan finished during editing.
+    pub fn restore_progress(&mut self, previous: Option<&Self>) {
+        let old: HashMap<_, _> = previous.into_iter().flat_map(|w| &w.sources)
+            .map(|s| ((s.kind.as_str(), s.url.as_deref()), s)).collect();
+        let mut unchanged = self.sources.len() == old.len();
+        for source in &mut self.sources {
+            let prior = old.get(&(source.kind.as_str(), source.url.as_deref()));
+            unchanged &= prior.is_some();
+            source.cursor = prior.and_then(|s| s.cursor.clone());
+            source.etag = prior.and_then(|s| s.etag.clone());
+            source.last_modified = prior.and_then(|s| s.last_modified.clone());
+        }
+        self.backoff = previous.filter(|_| unchanged).map(|p| p.backoff.clone()).unwrap_or_default();
+    }
 }
 
 fn default_output_kind() -> String {
@@ -371,6 +422,33 @@ impl WatchEngineStore {
         );
     }
 
+    /// Preview uses a copy of the sources and never advances a cursor or creates a run.
+    pub fn preview(&self, mut spec: WatchSpec, poll: impl Fn(&mut WatchSourceSpec) -> Result<Vec<NormalizedFeedItem>>) -> Result<Value> {
+        spec.validate()?;
+        let mut items = Vec::new();
+        let mut failures = 0;
+        let start = std::time::Instant::now();
+        for source in &mut spec.sources {
+            if start.elapsed().as_secs() >= spec.caps.wall_secs || items.len() >= spec.caps.items_fetched {
+                break;
+            }
+            source.etag = None;
+            source.last_modified = None;
+            match poll(source) {
+                Ok(batch) => items.extend(batch.into_iter().take(spec.caps.items_fetched - items.len())),
+                Err(_) => failures += 1,
+            }
+        }
+        anyhow::ensure!(failures < spec.sources.len(), "Could not read the feeds.");
+        let (ranked, _, _) = self.filter_and_score_new_items(&spec, &items, unix_now());
+        let matches: Vec<_> = ranked.into_iter().filter(|(_, score)| *score >= spec.thresholds.digest)
+            .map(|(item, score)| serde_json::json!({
+                "title": if item.title.is_empty() { item.text } else { item.title }.chars().take(180).collect::<String>(),
+                "delivery": if score >= spec.thresholds.alert { "alert" } else { "digest" }
+            })).collect();
+        Ok(serde_json::json!({"scanned":items.len(), "failed":failures, "matches":matches}))
+    }
+
     /// Cheap pre-model pipeline: filter seen/old/blocked, cluster stories, rank, cap to `model_items`.
     pub fn filter_new_items(
         &self,
@@ -470,7 +548,7 @@ impl WatchEngineStore {
             dropped += scored.len() - cap;
             scored.truncate(cap);
         }
-        self.save_disk(&spec.routine_id, &disk);
+        // record_run_outcome commits seen items. A preview must leave the store untouched.
         let survivors = scored.into_iter().map(|(s, i)| (i, s)).collect();
         (survivors, new_count, dropped)
     }
@@ -495,6 +573,8 @@ impl WatchEngineStore {
     ) -> WatchRun {
         let mut disk = self.load_disk(&spec.routine_id);
         let now = unix_now();
+        let retention = spec.retention_days.max(1).saturating_mul(86_400);
+        disk.seen.retain(|s| now.saturating_sub(s.first_seen_at) <= retention);
         let mut kept_alert = 0usize;
         let mut kept_digest = 0usize;
 
@@ -1095,6 +1175,53 @@ mod tests {
             retention_days: 14,
             backoff: WatchBackoff::default(),
         }
+    }
+
+    #[test]
+    fn preview_does_not_record_matches_or_advance_sources() {
+        let path = std::env::temp_dir().join(format!("tm-watch-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let store = WatchEngineStore::for_test(path.clone());
+        let spec: WatchSpec = serde_json::from_value(serde_json::json!({
+            "routine_id":"preview", "sources":[{"url":"https://news.example/feed","etag":"cached"}],
+            "include":["release"]
+        })).unwrap();
+        for _ in 0..2 {
+            let result = store.preview(spec.clone(), |src| {
+                assert!(src.etag.is_none());
+                Ok(parse_feed_body(src.url.as_deref().unwrap(),
+                    "<rss><item><title>New release</title></item><item><title>Other news</title></item></rss>"))
+            }).unwrap();
+            assert_eq!(result["scanned"], 2);
+            assert_eq!(result["matches"], serde_json::json!([{"title":"New release","delivery":"alert"}]));
+        }
+        assert!(!store.path_for("preview").unwrap().exists());
+        assert!(store.list_runs(Some("preview"), None).is_empty());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn feed_edits_keep_only_matching_server_progress() {
+        let mut spec: WatchSpec = serde_json::from_value(serde_json::json!({
+            "sources": [{"url":"https://news.example/rss","etag":"untrusted"}]
+        })).unwrap();
+        spec.validate().unwrap();
+        spec.restore_progress(None);
+        assert!(spec.sources[0].etag.is_none());
+        spec.sources[0].etag = Some("saved".into());
+        spec.backoff.failures = 3;
+        let mut edit = spec.clone();
+        edit.sources[0].etag = None;
+        edit.restore_progress(Some(&spec));
+        assert_eq!(edit, spec);
+        edit.sources[0].url = Some("https://other.example/rss".into());
+        edit.restore_progress(Some(&spec));
+        assert!(edit.sources[0].etag.is_none());
+        assert_eq!(edit.backoff.failures, 0);
+        edit.sources[0].url = Some("file:///tmp/feed".into());
+        assert!(edit.validate().is_err());
+        edit.sources.clear();
+        assert!(edit.validate().is_err());
     }
 
     #[test]

@@ -1421,6 +1421,7 @@ pub(super) struct ComputerRoutineBody {
     macro_name: Option<String>,
     bot_id: Option<String>,
     watch_path: Option<String>,
+    watch: Option<crate::watch_engine::WatchSpec>,
     webhook_token: Option<String>,
     #[serde(default)]
     mode: String,
@@ -1442,6 +1443,19 @@ pub(crate) async fn list_computer_routines() -> Reply {
     }))
 }
 
+pub(super) async fn preview_watch(State(app): State<Arc<App>>, Json(spec): Json<crate::watch_engine::WatchSpec>) -> Reply {
+    let project = app.project();
+    let preview = tokio::task::spawn_blocking(move || {
+        crate::watch_engine::WatchEngineStore::global().preview(spec, |source| {
+            crate::watch_engine::poll_url_feed(&project, source).map(|(items, _)| items)
+        })
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(20), preview).await {
+        Ok(Ok(Ok(result))) => ok(result),
+        _ => Err(fail(StatusCode::BAD_GATEWAY, "Couldn’t preview the feeds. Check the addresses and try again.")),
+    }
+}
+
 pub(super) async fn upsert_computer_routine(
     State(app): State<Arc<App>>,
     Json(body): Json<ComputerRoutineBody>,
@@ -1455,6 +1469,15 @@ pub(super) async fn upsert_computer_routine(
     } else {
         body.kind
     };
+    if kind == "feed" {
+        let watch = body.watch.as_ref().ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Add a feed to watch."))?;
+        watch.validate().map_err(|e| fail(StatusCode::BAD_REQUEST, e.to_string()))?;
+        if let Some(id) = &body.bot_id && crate::bots::BotStore::global().get(id).is_none() {
+            return Err(fail(StatusCode::BAD_REQUEST, "Choose an available bot."));
+        }
+    } else if body.watch.is_some() {
+        return Err(fail(StatusCode::BAD_REQUEST, "Choose Feed watch for these sources."));
+    }
     let mut run_at_unix = None;
     let mut run_at = None;
     let schedule = if kind == "once" {
@@ -1482,6 +1505,7 @@ pub(super) async fn upsert_computer_routine(
         prompt: body.prompt,
         macro_name: body.macro_name,
         bot_id: body.bot_id.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
+        watch: body.watch,
         watch_path: body.watch_path.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
         webhook_token: body.webhook_token.and_then(|s| (!s.trim().is_empty()).then_some(s.trim().to_string())),
         mode: if body.mode.trim().is_empty() { "virtual".into() } else { body.mode },
@@ -2718,7 +2742,7 @@ pub(crate) async fn answer_bot_card(
         } else {
             None
         };
-        let mut rt = crate::scheduler::ComputerRoutine {
+        let rt = crate::scheduler::ComputerRoutine {
             id: String::new(),
             name,
             kind: if watch.is_some() { "feed".into() } else { kind },
@@ -2731,16 +2755,8 @@ pub(crate) async fn answer_bot_card(
             watch,
             ..Default::default()
         };
-        let saved = crate::scheduler::upsert_routine(rt.clone())
+        let saved = crate::scheduler::upsert_routine(rt)
             .map_err(|err| fail(StatusCode::BAD_REQUEST, format!("{err:#}")))?;
-        if let Some(mut w) = saved.watch.clone()
-            && w.routine_id.is_empty()
-        {
-            w.routine_id = saved.id.clone();
-            rt = saved.clone();
-            rt.watch = Some(w);
-            let _ = crate::scheduler::upsert_routine(rt);
-        }
         created_routine = Some(saved);
     }
 

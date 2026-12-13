@@ -873,6 +873,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/schedules/{id}/remove", post(ops::remove_schedule))
         .route("/api/schedules/{id}/run", post(ops::run_schedule))
         .route("/api/computer/routines", get(ops::list_computer_routines).post(ops::upsert_computer_routine))
+        .route("/api/computer/routines/preview", post(ops::preview_watch))
         .route("/api/computer/routines/clear-completed", post(ops::clear_completed_computer_routines))
         .route("/api/computer/routines/{id}/toggle", post(ops::toggle_computer_routine))
         .route("/api/computer/routines/{id}/remove", post(ops::remove_computer_routine))

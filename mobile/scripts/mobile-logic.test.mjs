@@ -620,7 +620,8 @@ test("native streaming keeps project and authorization in headers and joins spli
 
 test("Inbox uses one feed for all bots and keeps closed cards out of relay decisions", async () => {
   const cards = [{ id: "q", bot_id: "scout", status: "open" }, { id: "d", bot_id: "editor", status: "answered" }];
-  const watch_runs = [{ id: "scan", outcome: "silent" }];
+  const scan = { id: "scan", bot_id: "scout", routine_id: "daily", ended_at: 42, outcome: "silent", scanned: 10, new_items: 2 };
+  const watch_runs = [{ ...scan, sources: ["private source"], error: "private details" }];
   const direct = new TaskmasterClient(connection, async url => {
     assert.equal(String(url), "http://host.test/api/inbox/bots?offset=80");
     return Response.json({ cards: [], bots: [], open_count: 80, watch_runs: [] });
@@ -633,7 +634,10 @@ test("Inbox uses one feed for all bots and keeps closed cards out of relay decis
   const feed = await relay.botInbox();
   assert.deepEqual(feed.cards, [cards[0]]);
   assert.equal(feed.open_count, 85);
-  assert.deepEqual(feed.watch_runs, watch_runs);
+  assert.deepEqual(feed.watch_runs, [scan]);
+  const legacy = new TaskmasterClient(connection, async () =>
+    Response.json({ cards: [], bots: [], open_count: 0, watch_runs }));
+  assert.deepEqual((await legacy.botInbox()).watch_runs, [scan]);
 });
 
 test("bot connectors expose only granted statuses on direct and relay connections", async () => {

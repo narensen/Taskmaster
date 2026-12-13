@@ -606,7 +606,7 @@ export class TaskmasterClient {
   }
 
   async botInbox(offset = 0): Promise<BotInbox> {
-    return this.withAutoFallback<BotInbox>(
+    const inbox = await this.withAutoFallback<BotInbox>(
       () => this.directJson<BotInbox>(`/api/inbox/bots?offset=${offset}`),
       async () => {
         const base = normalizeBaseUrl(this.machine.supabaseUrl!);
@@ -624,6 +624,13 @@ export class TaskmasterClient {
           watch_runs: data.watch_runs ?? [], relay: true };
       }
     );
+    // Inbox refreshes × 40 recent scans. Older hosts and relay snapshots can
+    // still include source addresses and diagnostics the phone never needs.
+    const scans = (inbox.watch_runs ?? []).slice(0, 40).map(
+      ({ id, bot_id, routine_id, ended_at, outcome, scanned, new_items }) =>
+        ({ id, bot_id, routine_id, ended_at, outcome, scanned, new_items })
+    );
+    return { ...inbox, watch_runs: scans };
   }
 
   async listBotCards(botId: string, status = ""): Promise<BotCard[]> {

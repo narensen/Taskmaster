@@ -330,6 +330,22 @@ pub struct WatchRun {
     pub fallback: Option<String>,
 }
 
+impl WatchRun {
+    /// Relay refreshes × at most 40 scans. Only include fields consumed by
+    /// mobile. Historical records can contain private URLs and server errors.
+    pub(crate) fn phone_summary(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "bot_id": self.bot_id,
+            "routine_id": self.routine_id,
+            "ended_at": self.ended_at,
+            "outcome": self.outcome,
+            "scanned": self.scanned,
+            "new_items": self.new_items,
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SeenStoreDisk {
     #[serde(default)]
@@ -1185,6 +1201,21 @@ mod tests {
             retention_days: 14,
             backoff: WatchBackoff::default(),
         }
+    }
+
+    #[test]
+    fn phone_summary_omits_private_fields_from_existing_watch_runs() {
+        let run: WatchRun = serde_json::from_value(serde_json::json!({
+            "id":"wr-1", "routine_id":"rt-1", "bot_id":"editor", "trigger":"feed",
+            "started_at":40, "ended_at":42, "sources":["https://feed.example/private-path"],
+            "calls":1, "scanned":5, "new_items":2, "cheap_dropped":3, "model_scored":0,
+            "kept_alert":0, "kept_digest":0, "outcome":"failed",
+            "error":"private server details", "fallback":"private fallback"
+        })).unwrap();
+        assert_eq!(run.phone_summary(), serde_json::json!({
+            "id":"wr-1", "routine_id":"rt-1", "bot_id":"editor", "ended_at":42,
+            "scanned":5, "new_items":2, "outcome":"failed"
+        }));
     }
 
     #[test]

@@ -1558,7 +1558,7 @@ async fn collect_snapshot(
                 "open_count": open_count,
                 "pages": redact_json_value(json!(crate::bot_cards::BotPagesStore::global().list_recent(40))),
                 "tasks": redact_json_value(json!(crate::bot_cards::BotTasksStore::global().list_recent(40))),
-                "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).into_iter().take(40).collect::<Vec<_>>(),
+                "watch_runs": crate::watch_engine::WatchEngineStore::global().list_runs(None, None).iter().take(40).map(crate::watch_engine::WatchRun::phone_summary).collect::<Vec<_>>(),
                 "connectors": crate::mcp_user::connector_summaries(&project_path),
             },
             "updated_at": now_ts,

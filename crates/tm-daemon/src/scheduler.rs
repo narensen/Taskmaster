@@ -1401,10 +1401,8 @@ async fn execute_claimed_routine_with_options(
                             let left = watch_poll.caps.items_fetched.max(1) - all_items.len();
                             all_items.extend(items.into_iter().take(left));
                         }
-                        Err(e) => {
-                            if err_msg.is_none() {
-                                err_msg = Some(format!("{e:#}"));
-                            }
+                        Err(_) => {
+                            err_msg = Some("Couldn’t read a feed. Check its address and network access.".to_owned());
                         }
                     }
                 }

@@ -61,7 +61,8 @@ A check mark in the index closes that specific issue. The descriptions and refer
 
 ### 05 · Settings, in progress
 
-- `1.17 and `1.19 in ad2d82b and 6f8a982. The settings form waits for saved data and offers retry. Speech engine status loads independently. Missing provider metadata no longer silently clears a saved model. The phone menu scrolls away from the form, selects use the available width and the Virtual Chrome action wraps. The regression checks the actual hit targets after scrolling at 320, 390 and 768px. [Computer settings](ui-shots/05-settings/d-computer-settings.png) · [Phone](ui-shots/05-settings/m-computer-settings.png)
+- §1.17 and §1.19 in ad2d82b and 6f8a982. The settings form waits for saved data and offers retry. Speech engine status loads independently. Missing provider metadata no longer silently clears a saved model. The phone menu scrolls away from the form, selects use the available width and the Virtual Chrome action wraps. The regression checks the actual hit targets after scrolling at 320, 390 and 768px. [Computer settings](ui-shots/05-settings/d-computer-settings.png) · [Phone](ui-shots/05-settings/m-computer-settings.png)
+- F4 fixed in 5b13679. Models checks provider status, model catalogs and profiles independently. Failed checks settle with guidance. Provider and runtime information can recover in place without losing the rest of the list. The layout uses rows and bare status text. The 320px regression covers setup failure, catalog diagnostics and recovery. [Desktop](ui-shots/05-settings/d-models.png) · [Phone](ui-shots/05-settings/m-models.png)
 - F16 stays open. The Agents page still mixes updates, computer access and provider roles.
 
 ### 07 · Native, in progress
@@ -222,8 +223,8 @@ Shots: `d-dark-knowledge`, `-policy-as-code`, `-rules-pack`, `-dictionary`, `-er
 
 Shots: `d-dark-connect`, `d-dark-connect-full`, `d-dark-providers-loaded`, `d-dark-settings-tools-full`, `m-dark-connect`.
 
-- **F. Raw provider errors and stuck checks (F4).** Provider cards stay on "Checking…" and show raw strings such as "codex catalog is not JSON" and "opencode timed out after 20s"; the Runtimes skeleton persists (`d-dark-providers-loaded`).
-- **V.** Providers is a card grid of six providers; "Multi-Instance & Local Provider Profiles" is a long monospaced block with 10+ rows.
+- **Fixed · F4.** Original finding — Provider cards stay on "Checking…" and show raw strings such as "codex catalog is not JSON" and "opencode timed out after 20s"; the Runtimes skeleton persists (`d-dark-providers-loaded`).
+- **Partially fixed.** Models now lists providers in rows. The original profile layout still needs work at larger counts — "Multi-Instance & Local Provider Profiles" is a long monospaced block with 10+ rows.
 - **V.** Connect is a two-column card grid with uneven card heights; the page lede is a 28-word sentence.
 - **F. Personal-name placeholders (F11).** Two form placeholders contain a person's name (an owner username and a device name) (`d-dark-connect`).
 - **C. Four places for connections.** Models in Providers, devices and agents in Connect (7 cards), MCP servers inside Settings > Tools (`settings/OpsPanels.tsx:249-887`, about 640 lines), Supabase in Connect and in Settings.
@@ -272,7 +273,7 @@ Source-only; not captured. Ubuntu Mono, black, same token names as the app. The 
 | F1 ✓ | `main` fails type-checking: MCP upsert body type allows only stdio or http, but the UI and daemon have a legacy SSE transport | `web/src/api.ts:2864`; `settings/OpsPanels.tsx:253,319` |
 | F2 | Wake word wired in `AssistantWorkspace` only | present in `AssistantWorkspace.tsx:748-756`, `ComputerSettingsPanel.tsx:415-420`, `voiceRouting.ts`; absent from `Orb.tsx`, Home and run composers, mobile |
 | F3 ✓ | Failed bots request leaves a permanent skeleton | `d-dark-error-bots`; `pages/Bots.tsx` only toasts |
-| F4 | Provider health shows raw errors and never settles | `d-dark-providers-loaded` |
+| F4 | Fixed · Provider checks time out and recover independently | 5b13679 |
 | F5 ✓ | Workspace tabs accumulate without limit and show on phones | `d-dark-tab-pileup`, `m-dark-bots` |
 | F6 ✓ | Title bar overflows 390px by 170 to 230px; breadcrumb collapses to one letter | measured; `m-dark-bots`, `m-dark-settings` |
 | F7 ✓ | "Models & options" popover clipped by the viewport and covers cards | `d-dark-home-options` |

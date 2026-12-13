@@ -27192,3 +27192,9 @@ a,
 @media (min-width: 901px) and (max-height: 820px) {
   .shell .side > .nav.destinations a { height: 28px; min-height: 28px; }
 }
+
+/* Enforce neutral monochrome on dirty git icon in dark mode (F20 visual constraint) */
+.shell.theme-dark .git-chip[data-dirty="true"] .git-chip-ico,
+.shell.theme-dark .git-chip[data-dirty="true"] .git-chip-dirty {
+  color: var(--ink) !important;
+}

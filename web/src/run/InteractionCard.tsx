@@ -87,7 +87,7 @@ export function InteractionCard({
           {isSecret ? <KeyRound size={14} /> : <HelpCircle size={14} />}
         </span>
         <strong>{isSecret ? `Secret needed${item.secret_name ? `: ${item.secret_name}` : ""}` : "Agent question"}</strong>
-        <span className="studio-pill">{isSecret ? "vault" : "input"}</span>
+        <span className="muted small">{isSecret ? "vault" : "input"}</span>
       </div>
       <p className="interaction-prompt">{item.prompt}</p>
       {!isSecret && item.options.length > 0 && (

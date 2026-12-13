@@ -112,9 +112,9 @@ export function RunInteractionPopup({
                 : "Agent question"}
           </span>
           {isSudo && item.secret_name && (
-            <span className="comp-handoff-pill mono">{item.secret_name}</span>
+            <span className="muted small mono">{item.secret_name}</span>
           )}
-          <span className="comp-handoff-pill mono">{isSudo ? "sudo" : isSecret ? "vault" : "input"}</span>
+          <span className="muted small mono">{isSudo ? "sudo" : isSecret ? "vault" : "input"}</span>
         </div>
         <button
           type="button"

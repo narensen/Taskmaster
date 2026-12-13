@@ -384,7 +384,7 @@ export function RemoteMeshSection() {
                   <div className="grow">
                     <div className="row gap wrap">
                       <strong>{r.name}</strong>
-                      <span className="studio-pill">{r.online ? "online" : "offline"}</span>
+                      <span className="small muted">{r.online ? "online" : "offline"}</span>
                       <span className="mono small muted">{r.os}/{r.arch} · {r.cpus} CPUs</span>
                     </div>
                   </div>

@@ -425,7 +425,7 @@ function Stamp({ run, group, clock }: { run: RunSummary; group: Group; clock?: {
   }, [working]);
   if (group === "Needs you") {
     return (
-      <span className="needs-pill" title={run.state_reason ?? "Needs your attention"}>
+      <span className="strong" title={run.state_reason ?? "Needs your attention"}>
         Needs you
       </span>
     );
@@ -1182,7 +1182,7 @@ function ComputerInterventionPopup({
         <div className="row gap small">
           <Hand size={14} aria-hidden />
           <span className="strong small">{session.bot_name || "Taskmaster"} asks</span>
-          <span className="comp-handoff-pill mono">{ho.category.replace(/_/g, " ")}</span>
+          <span className="muted small mono">{ho.category.replace(/_/g, " ")}</span>
         </div>
         <button
           type="button"

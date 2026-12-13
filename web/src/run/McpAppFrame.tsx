@@ -117,7 +117,7 @@ export function McpAppFrame({
         <div className="row gap">
           <AppWindow size={14} aria-hidden />
           <strong className="mono">{title || server}</strong>
-          <span className="studio-pill mono">{resourceUri}</span>
+          <span className="muted small mono">{resourceUri}</span>
         </div>
         {onClose && (
           <button type="button" className="icon" aria-label="Close MCP App widget" onClick={onClose}>
@@ -188,7 +188,7 @@ export function ElicitationPanel({
               <div className="row gap">
                 <ShieldAlert size={14} aria-hidden />
                 <strong className="mono">{item.server}</strong>
-                <span className="studio-pill">{item.mode === "url" ? "URL consent" : "Form input"}</span>
+                <span className="muted small">{item.mode === "url" ? "URL consent" : "Form input"}</span>
               </div>
             </div>
             <p className="small">{item.message}</p>

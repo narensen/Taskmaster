@@ -72,7 +72,7 @@ export function ApprovalDock({
               <ShieldAlert size={15} />
             </span>
             <strong className="approval-dock-title">{first.tool}</strong>
-            <span className={`studio-pill kind-${first.kind}`}>{first.kind}</span>
+            <span className="muted small">{first.kind}</span>
             <span className="muted small mono">{agentLabel(first.agent)}</span>
             {list.length > 1 && <span className="approval-dock-queue">+{list.length - 1} queued</span>}
             <span className="approval-dock-timer mono">

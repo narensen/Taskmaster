@@ -608,7 +608,7 @@ export function MissionLens({
                   <div className="mission-field-label">Modified files</div>
                   <div className="row gap wrap">
                     {selected.surface.summary.editedFiles.slice(0, 8).map((f) => (
-                      <code key={f} className="studio-pill tone-muted mono">{f}</code>
+                      <code key={f} className="small muted mono">{f}</code>
                     ))}
                   </div>
                 </div>
@@ -662,7 +662,7 @@ export function MissionLens({
                   {testingRfc ? "Checking…" : "Check Contract RFC"}
                 </button>
                 {rfcResult && (
-                  <span className={`studio-pill ${rfcResult.compatible ? "tone-emerald" : "tone-amber"}`}>
+                  <span className="small">
                     {rfcResult.compatible ? "Backwards-compatible" : "Breaking change"}
                     {rfcResult.summary ? ` · ${rfcResult.summary}` : ""}
                   </span>

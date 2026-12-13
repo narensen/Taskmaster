@@ -489,9 +489,9 @@ export function TelemetryLens({
                         {n.id}
                       </button>
                       <span className="muted small">{n.label}</span>
-                      {n.harness && <span className="studio-pill">{n.harness}{n.model ? ` · ${n.model}` : ""}</span>}
-                      <span className="studio-pill">{n.phase}</span>
-                      {n.has_handoff && <span className="studio-pill">handoff</span>}
+                      {n.harness && <span className="muted small mono">· {n.harness}{n.model ? ` / ${n.model}` : ""}</span>}
+                      <span className="muted small">· {n.phase}</span>
+                      {n.has_handoff && <span className="small">· handoff</span>}
                     </div>
                   </div>
                 </li>

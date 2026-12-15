@@ -3838,6 +3838,74 @@ pub(super) async fn dexter_stop() -> Reply {
     ok(json!({ "stopped": stopped, "dexter": dexter }))
 }
 
+/// `GET /api/t3-code/status` — report whether T3 Code is installed, MCP reachable, and local repos.
+pub(super) async fn t3_code_status(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let t3 = tokio::task::spawn_blocking(move || crate::t3_code::status(Some(&project)))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "t3_code": t3 }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct T3CodeConnectBody {
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    authorization: Option<String>,
+}
+
+/// `POST /api/t3-code/connect` — save T3 Code MCP endpoint / bearer token locally (0600 perms).
+pub(super) async fn t3_code_connect(Json(body): Json<T3CodeConnectBody>) -> Reply {
+    let res = tokio::task::spawn_blocking(move || {
+        crate::t3_code::save_config(body.endpoint.as_deref(), body.authorization.as_deref())
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(t3) => ok(json!({ "t3_code": t3 })),
+        Err(e) => Err(fail(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
+/// `POST /api/t3-code/sync` — re-probe T3 Code version & MCP tool schema (`initialize` + `tools/list`).
+pub(super) async fn t3_code_sync(State(app): State<Arc<App>>) -> Reply {
+    let project = app.project();
+    let res = tokio::task::spawn_blocking(move || {
+        let _ = crate::t3_code::sync_mcp_capabilities();
+        crate::t3_code::status(Some(&project))
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    ok(json!({ "t3_code": res }))
+}
+
+/// `POST /api/t3-code/prompt` — craft a structured prompt and launch a T3 Code thread (desktop/phone).
+pub(super) async fn t3_code_prompt(
+    State(app): State<Arc<App>>,
+    Json(req): Json<crate::t3_code::T3PromptRequest>,
+) -> Reply {
+    let project = app.project();
+    let res = tokio::task::spawn_blocking(move || crate::t3_code::dispatch_prompt(&req, Some(&project)))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(out) => ok(json!(out)),
+        Err(e) => Err(fail(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
+/// `GET /api/t3-code/environments` — list linked T3 Code environments (local + Oracle/VMware/VPS).
+pub(super) async fn t3_code_environments() -> Reply {
+    let res = tokio::task::spawn_blocking(crate::t3_code::list_environments)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    match res {
+        Ok(envs) => ok(json!({ "environments": envs })),
+        Err(e) => Err(fail(StatusCode::BAD_REQUEST, format!("{e:#}"))),
+    }
+}
+
 /// `POST /api/voice/route` — shared spoken-turn router (ask / steer / cancel / barge-in / send guard).
 pub(super) async fn voice_route(Json(input): Json<crate::voice::SpokenTurnInput>) -> Reply {
     ok(json!(crate::voice::classify_spoken_turn(&input)))

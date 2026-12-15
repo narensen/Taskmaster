@@ -1980,6 +1980,25 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
                 serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
             body_of(crate::api::ops::create_bot_converse(State(app.clone()), Json(body)).await).await
         }
+        "t3_code.status" => {
+            let project = app.project();
+            let t3 = tokio::task::spawn_blocking(move || crate::t3_code::status(Some(&project)))
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(json!({ "t3_code": t3 }))
+        }
+        "t3_code.prompt" => {
+            let req: crate::t3_code::T3PromptRequest =
+                serde_json::from_value(payload.clone()).map_err(|e| format!("{e}"))?;
+            let project = app.project();
+            let out = tokio::task::spawn_blocking(move || {
+                crate::t3_code::dispatch_prompt(&req, Some(&project))
+            })
+            .await
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+            serde_json::to_value(out).map_err(|e| format!("{e}"))
+        }
         "card.answer" => {
             let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
             let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();

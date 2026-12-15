@@ -2385,6 +2385,9 @@ impl ComputerTeamManager {
         // Always include team_tools (`render_ui_preview`, `request_secret`, `request_human_intervention` work on every bot;
         // `spawn_agent`/`spawn_agents`/`handoff_to_bot`/`compare_models` expose only when `allow_team` is true).
         extensions.push(team_tools);
+        if crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable() {
+            extensions.push(Arc::new(crate::t3_code::T3CodeTools::new(project.clone())));
+        }
         if bot.has_capability("code") && (project.join(".flow").is_dir() || project.join(".git").is_dir()) {
             extensions.push(crate::flow_tools::FlowTools::new(project.clone(), live.clone()));
         }
@@ -2616,6 +2619,13 @@ impl ComputerTeamManager {
             "Use connector_tools to discover granted services and their tools. Use connector_call to read or prepare an action. A draft requires the user's review in Inbox. Never claim it was sent.\n"
         };
         let dexter_available = crate::dexter::is_installed() || crate::dexter::is_server_running();
+        let t3_code_doc = if crate::t3_code::is_installed() || crate::t3_code::is_mcp_reachable() {
+            "             - **T3 Code Coding Workspace (`t3_code_prompt`, `t3_code_status`, `t3_code_read`, `t3_code_environments`):**\n\
+               • T3 Code is installed on this machine as the user's primary coding workspace (and supports linked remote environments such as Oracle/VMware/VPS hosts).\n\
+               • Whenever the user asks to code, fix a bug, add a feature, or refactor a repository — especially from their phone or voice — craft a crisp, specific engineering prompt (clear goal, target `project_path`, relevant files, verification) and call `t3_code_prompt` directly instead of clicking around an IDE.\n"
+        } else {
+            ""
+        };
         let desktop_gui_doc = if computer_desktop_enabled {
             let cdp_act = if has_virtual || cdp_up { "`open_chrome_cdp`, " } else { "" };
             let dexter_act = if dexter_available { "`dexter(instruction)`, " } else { "" };
@@ -2625,16 +2635,18 @@ impl ComputerTeamManager {
                 ""
             };
             format!(
-                "             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
+                "{t3_code_doc}             - **Desktop GUI Automation (`computer_screen`, `computer_act` — ONLY use when desktop GUI interaction is actually needed, NEVER on pure chat/doc/web/MCP tasks):**\n\
                • `computer_act(action, ...)`: {dexter_act}`list_apps`, `ui_tree`, `windows`, `focus_window`, {cdp_act}`switch_app`, `open_app`, `open_url`, `click_text`, `click(x, y | box)`, `type(text, press_enter?)`, `press(key)`, `scroll`, `drag`, `wait`, `batch(steps)` (up to 12).\n\
 {dexter_line}\
                • `computer_screen(region?)`: fallback screenshot with `0–1000` grid + `Visible UI elements` (use only when Dexter is stuck or you need to read screen text).\n\
                • `request_human_intervention(category, reason, instructions, options?)`: pause and ask the user for clarification/confirmation/login.\n"
             )
         } else if bot.has_capability("computer") {
-            "             - **Desktop GUI Status**: Host Computer control is currently paused (`Computer: Off` in header). Do NOT try to call `computer_screen`/`computer_act`; answer using your enabled MCP tools, and only if the user explicitly asks you to click/capture their desktop screen, tell them to toggle **Computer On** in the top bar.\n".to_string()
+            format!(
+                "{t3_code_doc}             - **Desktop GUI Status**: Host Computer control is currently paused (`Computer: Off` in header). Do NOT try to call `computer_screen`/`computer_act`; answer using your enabled MCP tools, and only if the user explicitly asks you to click/capture their desktop screen, tell them to toggle **Computer On** in the top bar.\n"
+            )
         } else {
-            String::new()
+            t3_code_doc.to_string()
         };
         let docx_pptx_rule = if bot.has_capability("docs") {
             format!(

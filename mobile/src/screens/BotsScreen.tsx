@@ -20,6 +20,8 @@ import type {
   BotTask,
   ComputerSessionSummary,
   MobileRoutineSummary,
+  T3CodeStatusSummary,
+  T3PromptResult,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
 import { BotCardMobile } from "../components/BotCardMobile";
@@ -74,6 +76,12 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
   const [openPage, setOpenPage] = useState<BotPage | null>(null);
   const [newBotOpen, setNewBotOpen] = useState(false);
   const [newBotPrompt, setNewBotPrompt] = useState("");
+  const [t3Open, setT3Open] = useState(false);
+  const [t3Status, setT3Status] = useState<T3CodeStatusSummary | null>(null);
+  const [t3Project, setT3Project] = useState<string>("");
+  const [t3Goal, setT3Goal] = useState("");
+  const [t3Busy, setT3Busy] = useState(false);
+  const [t3Result, setT3Result] = useState<T3PromptResult | null>(null);
   const [cardBusy, setCardBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -449,7 +457,124 @@ export function BotsScreen({ theme, client, repoFiles }: BotsScreenProps) {
             >
               <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>+ New</Text>
             </Pressable>
+            <Pressable
+              onPress={() => {
+                setT3Open((prev) => {
+                  const next = !prev;
+                  if (next && !t3Status) {
+                    void client.getT3CodeStatus().then((st) => {
+                      setT3Status(st);
+                      const first = st.projects[0];
+                      if (!t3Project && first) setT3Project(first);
+                    }).catch(() => {});
+                  }
+                  return next;
+                });
+              }}
+              style={[
+                styles.botTab,
+                {
+                  borderColor: t3Open ? theme.ink : theme.line,
+                  backgroundColor: t3Open ? theme.surfaceElevated : theme.surface,
+                },
+              ]}
+            >
+              <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>T3 Code</Text>
+            </Pressable>
           </ScrollView>
+          {t3Open ? (
+            <View style={{ paddingHorizontal: 16, paddingBottom: 10, gap: 8, borderBottomWidth: 1, borderBottomColor: theme.line }}>
+              <Text style={{ color: theme.ink, fontSize: 13, fontWeight: "600" }}>
+                Send coding task to T3 Code
+              </Text>
+              <Text style={{ color: theme.muted, fontSize: 12 }}>
+                {t3Status
+                  ? t3Status.mcp_reachable
+                    ? `T3 Code${t3Status.t3_app_version ? ` v${t3Status.t3_app_version}` : ""} · MCP live${t3Status.connector_version ? ` · connector v${t3Status.connector_version}` : ""}`
+                    : t3Status.installed
+                      ? `T3 Code${t3Status.t3_app_version ? ` v${t3Status.t3_app_version}` : ""} · clipboard handoff ready`
+                      : "T3 Code not detected on this host"
+                  : "Checking T3 Code…"}
+              </Text>
+              {t3Status && t3Status.projects.length > 0 ? (
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                  {t3Status.projects.slice(0, 6).map((p) => {
+                    const name = p.split("/").filter(Boolean).pop() || p;
+                    const selected = t3Project === p;
+                    return (
+                      <Pressable
+                        key={p}
+                        onPress={() => setT3Project(p)}
+                        style={[
+                          styles.botTab,
+                          {
+                            borderColor: selected ? theme.ink : theme.line,
+                            backgroundColor: selected ? theme.surfaceElevated : theme.surface,
+                          },
+                        ]}
+                      >
+                        <Text style={{ color: selected ? theme.ink : theme.muted, fontSize: 11 }}>{name}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              ) : null}
+              <TextInput
+                value={t3Goal}
+                onChangeText={setT3Goal}
+                placeholder="Describe what T3 Code should build, fix, or refactor…"
+                placeholderTextColor={theme.muted}
+                multiline
+                style={[styles.input, { color: theme.ink, borderColor: theme.line, minHeight: 54 }]}
+              />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Pressable
+                  disabled={t3Busy || !t3Goal.trim()}
+                  onPress={async () => {
+                    const goal = t3Goal.trim();
+                    if (!goal || t3Busy) return;
+                    setT3Busy(true);
+                    setError(null);
+                    try {
+                      const res = await client.promptT3Code({
+                        goal,
+                        project_path: t3Project || undefined,
+                        context: "Sent from Taskmaster Mobile",
+                      });
+                      setT3Result(res);
+                      setT3Goal("");
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : "Could not send to T3 Code.");
+                    } finally {
+                      setT3Busy(false);
+                    }
+                  }}
+                  style={[
+                    styles.botTab,
+                    {
+                      borderColor: theme.ink,
+                      backgroundColor: theme.surfaceElevated,
+                      opacity: t3Busy || !t3Goal.trim() ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={{ color: theme.ink, fontSize: 12, fontWeight: "600" }}>
+                    {t3Busy ? "Sending…" : "Launch in T3 Code"}
+                  </Text>
+                </Pressable>
+                <Pressable onPress={() => setT3Open(false)} style={{ paddingHorizontal: 8, paddingVertical: 6 }}>
+                  <Text style={{ color: theme.muted, fontSize: 12 }}>Close</Text>
+                </Pressable>
+              </View>
+              {t3Result ? (
+                <Text style={{ color: theme.muted, fontSize: 12 }}>
+                  {t3Result.mode === "mcp"
+                    ? `Launched in T3 Code${t3Result.link ? ` · ${t3Result.link}` : t3Result.thread_id ? ` · ${t3Result.thread_id}` : ""}`
+                    : t3Result.note || "Crafted prompt copied to desktop clipboard for T3 Code."}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
           <View style={{ paddingHorizontal: 16 }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <Pressable

@@ -406,3 +406,35 @@ export interface ComputerScreenSnapshot {
   unchanged?: boolean;
   stale?: boolean;
 }
+
+export interface DexterStatusSummary {
+  installed: boolean;
+  running: boolean;
+  server_url: string;
+  model: string;
+  install_dir: string;
+}
+
+export interface T3CodeStatusSummary {
+  installed: boolean;
+  mcp_reachable: boolean;
+  configured: boolean;
+  endpoint: string;
+  connector_version?: string;
+  t3_app_version?: string | null;
+  mcp_server_version?: string | null;
+  protocol_version?: string | null;
+  version_synced?: boolean;
+  discovered_tools?: string[];
+  binary_path?: string | null;
+  projects: string[];
+}
+
+export interface T3PromptResult {
+  ok: boolean;
+  mode: "mcp" | "clipboard_handoff" | string;
+  crafted_prompt: string;
+  thread_id?: string | null;
+  link?: string | null;
+  note?: string | null;
+}

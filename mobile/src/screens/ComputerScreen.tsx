@@ -13,6 +13,8 @@ import type {
   ComputerScreenSnapshot,
   ComputerSessionSummary,
   ComputerStatusSummary,
+  DexterStatusSummary,
+  T3CodeStatusSummary,
 } from "../types";
 import type { TaskmasterClient } from "../transport/client";
 import { Action, Pressable, Text, ui } from "../components/UI";
@@ -25,6 +27,8 @@ interface ComputerScreenProps {
 
 export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProps) {
   const [status, setStatus] = useState<ComputerStatusSummary | null>(null);
+  const [dexter, setDexter] = useState<DexterStatusSummary | null>(null);
+  const [t3Code, setT3Code] = useState<T3CodeStatusSummary | null>(null);
   const [sessions, setSessions] = useState<ComputerSessionSummary[]>([]);
   const [source, setSource] = useState<"desktop" | "chrome">("desktop");
   const [screenShot, setScreenShot] = useState<ComputerScreenSnapshot | null>(null);
@@ -38,12 +42,16 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
 
   const loadStatus = useCallback(async () => {
     try {
-      const [st, sess] = await Promise.all([
+      const [st, sess, dex, t3] = await Promise.all([
         client.getComputerStatus(),
         client.listComputerSessions().catch(() => []),
+        client.getDexterStatus().catch(() => null),
+        client.getT3CodeStatus().catch(() => null),
       ]);
       setStatus(st);
       setSessions(sess);
+      setDexter(dex);
+      setT3Code(t3);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not reach computer status.");
@@ -153,6 +161,16 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
             ? `Chrome extension: ${extPaused ? "Paused" : "Connected"} · ${extTabs} ${extTabs === 1 ? "tab" : "tabs"}`
             : "Chrome extension: Not connected"}
         </Text>
+        {dexter && (
+          <Text style={[ui.meta, { color: theme.muted }]}>
+            {`Dexter-1 motor: ${dexter.running ? "Running" : dexter.installed ? "Ready (auto-starts)" : "Not installed"}`}
+          </Text>
+        )}
+        {t3Code && (
+          <Text style={[ui.meta, { color: theme.muted }]}>
+            {`T3 Code: ${t3Code.mcp_reachable ? "MCP live" : t3Code.installed ? "Installed" : "Not detected"}`}
+          </Text>
+        )}
 
         <View style={styles.actionsRow}>
           <Action
@@ -177,6 +195,22 @@ export function ComputerScreen({ theme, client, onOpenBots }: ComputerScreenProp
               label={extPaused ? "Resume Chrome" : "Pause Chrome"}
               disabled={busyAction !== null}
               onPress={() => void runControl("ext", () => client.setExtensionPaused(!extPaused))}
+            />
+          )}
+          {dexter?.installed && (
+            <Action
+              theme={theme}
+              label={dexter.running ? "Stop Dexter" : "Start Dexter"}
+              disabled={busyAction !== null}
+              onPress={() =>
+                void runControl("dexter", async () => {
+                  if (dexter.running) {
+                    await client.stopDexter();
+                  } else {
+                    await client.startDexter();
+                  }
+                })
+              }
             />
           )}
         </View>

@@ -72,6 +72,24 @@ pub struct RegistrySearchResult {
 pub fn curated_presets() -> Vec<CuratedMcpPreset> {
     vec![
         CuratedMcpPreset {
+            id: "t3-code",
+            title: "T3 Code",
+            category: "Code & PRs",
+            description: "Native T3 Code MCP bridge: craft engineering prompts, launch coding threads, read progress, and target linked Oracle/VMware/remote environments.",
+            transport: "http",
+            url: Some("http://127.0.0.1:3773/mcp"),
+            command: None,
+            args: &[],
+            oauth_supported: false,
+            oauth_scopes: &[],
+            secret_env_keys: &["T3_ACP_MCP_AUTHORIZATION"],
+            default_roles: &["planner", "master", "worker"],
+            lazy_recommended: false,
+            pooled_recommended: false,
+            official: true,
+            docs_url: Some("https://t3.codes"),
+        },
+        CuratedMcpPreset {
             id: "context7",
             title: "Context7 Docs",
             category: "Docs",
@@ -761,7 +779,11 @@ mod tests {
             assert!(matches!(p.transport, "http" | "stdio"));
             if p.transport == "http" {
                 let url = p.url.unwrap_or_default();
-                assert!(url.starts_with("https://"), "{}", p.id);
+                assert!(
+                    url.starts_with("https://") || url.starts_with("http://127.0.0.1:"),
+                    "{}",
+                    p.id
+                );
                 assert!(
                     !url.contains(".local") && !url.contains(".internal") && !url.contains("localhost") && !url.contains("example."),
                     "unusable placeholder URL on preset {}: {url}",

@@ -40,6 +40,7 @@ pub mod preview_codec;
 pub mod desktop_capture;
 pub mod desktop_overlay;
 pub mod dexter;
+pub mod t3_code;
 pub mod dev_tools;
 pub mod doc_tools;
 mod checker;

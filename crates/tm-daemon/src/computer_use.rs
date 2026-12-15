@@ -3255,7 +3255,7 @@ fn wait_and_activate_virtual_window(terms: &[String], maximize: bool, timeout_ms
     None
 }
 
-fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
+pub(crate) fn run_computer_action(action: &str, args: &Value) -> anyhow::Result<String> {
     let mut space = last_coord_space();
     if let (Some(iw), Some(ih)) = (
         args.get("image_w").and_then(Value::as_u64),

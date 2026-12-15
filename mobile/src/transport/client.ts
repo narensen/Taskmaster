@@ -13,6 +13,7 @@ import type {
   ComputerSessionSummary,
   ComputerStatusSummary,
   ConnectorStatus,
+  DexterStatusSummary,
   BotTask,
   IssueSummary,
   MachineProfile,
@@ -22,6 +23,8 @@ import type {
   ProjectSummary,
   RunDetail,
   RunSummary,
+  T3CodeStatusSummary,
+  T3PromptResult,
   TransportTier,
 } from "../types";
 import { normalizeBaseUrl, probeMachineTier } from "../store/machineLogic";
@@ -621,6 +624,69 @@ export class TaskmasterClient {
       () => this.directJson("/api/bots/converse", { method: "POST", body: { prompt } }),
       () => this.sendRelayCommand("bot.converse", { prompt })
     );
+  }
+
+  async getT3CodeStatus(): Promise<T3CodeStatusSummary> {
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ t3_code?: T3CodeStatusSummary }>("/api/t3-code/status");
+        return res.t3_code ?? {
+          installed: false,
+          mcp_reachable: false,
+          configured: false,
+          endpoint: "http://127.0.0.1:3773/mcp",
+          projects: [],
+        };
+      },
+      async () => {
+        const res = await this.sendRelayCommand<{ t3_code?: T3CodeStatusSummary }>("t3_code.status", {});
+        return res.t3_code ?? {
+          installed: false,
+          mcp_reachable: false,
+          configured: false,
+          endpoint: "http://127.0.0.1:3773/mcp",
+          projects: [],
+        };
+      }
+    );
+  }
+
+  async promptT3Code(req: {
+    goal: string;
+    project_path?: string;
+    context?: string;
+    files?: string[];
+    environment_id?: string;
+  }): Promise<T3PromptResult> {
+    return this.withAutoFallback(
+      () => this.directJson<T3PromptResult>("/api/t3-code/prompt", { method: "POST", body: req }),
+      () => this.sendRelayCommand<T3PromptResult>("t3_code.prompt", req)
+    );
+  }
+
+  async getDexterStatus(): Promise<DexterStatusSummary | null> {
+    try {
+      const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/status");
+      return res.dexter ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async startDexter(): Promise<DexterStatusSummary | null> {
+    const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/start", {
+      method: "POST",
+      body: {},
+    });
+    return res.dexter ?? null;
+  }
+
+  async stopDexter(): Promise<DexterStatusSummary | null> {
+    const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/stop", {
+      method: "POST",
+      body: {},
+    });
+    return res.dexter ?? null;
   }
 
   async getComputerSettings(): Promise<{ voice_wake_word?: string; voice_send_enabled?: boolean }> {

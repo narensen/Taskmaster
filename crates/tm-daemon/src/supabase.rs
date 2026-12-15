@@ -1999,6 +1999,31 @@ async fn execute_command_inner(app: &Arc<App>, kind: &str, payload: &Value) -> R
             .map_err(|e| format!("{e:#}"))?;
             serde_json::to_value(out).map_err(|e| format!("{e}"))
         }
+        "dexter.status" => {
+            let dexter = tokio::task::spawn_blocking(crate::dexter::status)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(json!({ "dexter": dexter }))
+        }
+        "dexter.start" => {
+            let dexter = tokio::task::spawn_blocking(|| {
+                crate::dexter::ensure_server_running()?;
+                Ok::<_, anyhow::Error>(crate::dexter::status())
+            })
+            .await
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| format!("{e:#}"))?;
+            Ok(json!({ "dexter": dexter }))
+        }
+        "dexter.stop" => {
+            let stopped = tokio::task::spawn_blocking(crate::dexter::stop_server)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            let dexter = tokio::task::spawn_blocking(crate::dexter::status)
+                .await
+                .map_err(|e| format!("{e}"))?;
+            Ok(json!({ "stopped": stopped, "dexter": dexter }))
+        }
         "card.answer" => {
             let bot_id = payload["bot_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("bot_id is required")?.to_string();
             let card_id = payload["card_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("card_id is required")?.to_string();

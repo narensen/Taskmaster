@@ -666,27 +666,51 @@ export class TaskmasterClient {
 
   async getDexterStatus(): Promise<DexterStatusSummary | null> {
     try {
-      const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/status");
-      return res.dexter ?? null;
+      return await this.withAutoFallback(
+        async () => {
+          const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/status");
+          return res.dexter ?? null;
+        },
+        async () => {
+          const res = await this.sendRelayCommand<{ dexter?: DexterStatusSummary }>("dexter.status", {});
+          return res.dexter ?? null;
+        }
+      );
     } catch {
       return null;
     }
   }
 
   async startDexter(): Promise<DexterStatusSummary | null> {
-    const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/start", {
-      method: "POST",
-      body: {},
-    });
-    return res.dexter ?? null;
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/start", {
+          method: "POST",
+          body: {},
+        });
+        return res.dexter ?? null;
+      },
+      async () => {
+        const res = await this.sendRelayCommand<{ dexter?: DexterStatusSummary }>("dexter.start", {}, 45000);
+        return res.dexter ?? null;
+      }
+    );
   }
 
   async stopDexter(): Promise<DexterStatusSummary | null> {
-    const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/stop", {
-      method: "POST",
-      body: {},
-    });
-    return res.dexter ?? null;
+    return this.withAutoFallback(
+      async () => {
+        const res = await this.directJson<{ dexter?: DexterStatusSummary }>("/api/dexter/stop", {
+          method: "POST",
+          body: {},
+        });
+        return res.dexter ?? null;
+      },
+      async () => {
+        const res = await this.sendRelayCommand<{ dexter?: DexterStatusSummary }>("dexter.stop", {});
+        return res.dexter ?? null;
+      }
+    );
   }
 
   async getComputerSettings(): Promise<{ voice_wake_word?: string; voice_send_enabled?: boolean }> {

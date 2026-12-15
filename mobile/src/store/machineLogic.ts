@@ -160,28 +160,7 @@ export async function probeMachineTier(
   machine: MachineProfile,
   fetchImpl: typeof fetch = fetch
 ): Promise<ProbeResult> {
-  const candidates = [machine.directUrl, machine.tailscaleUrl]
-    .filter((u): u is string => Boolean(u && u.trim()))
-    .map(normalizeBaseUrl);
-
-  if (candidates.length > 0) {
-    const results = await Promise.all(
-      candidates.map((url) => probeDirectEndpoint(url, 1800, fetchImpl))
-    );
-    const reachable = results
-      .filter((r): r is { endpoint: string; latencyMs: number } => r !== null)
-      .sort((a, b) => a.latencyMs - b.latencyMs);
-    const fastest = reachable[0];
-    if (fastest) {
-      return {
-        tier: "direct",
-        activeEndpoint: fastest.endpoint,
-        latencyMs: fastest.latencyMs,
-        online: true,
-      };
-    }
-  }
-
+  // Supabase Cloud Relay is the default standard transport whenever configured.
   if (machine.supabaseUrl && machine.supabaseAnonKey && machine.supabaseMachineId) {
     try {
       const controller = new AbortController();
@@ -210,18 +189,39 @@ export async function probeMachineTier(
           online: isOnline,
         };
       }
-      return {
-        tier: "relay",
-        activeEndpoint: normalizeBaseUrl(machine.supabaseUrl),
-        online: false,
-      };
     } catch {
+      // Fall through to direct LAN/Tailscale if configured, else report relay offline.
+    }
+  }
+
+  const candidates = [machine.directUrl, machine.tailscaleUrl]
+    .filter((u): u is string => Boolean(u && u.trim()))
+    .map(normalizeBaseUrl);
+
+  if (candidates.length > 0) {
+    const results = await Promise.all(
+      candidates.map((url) => probeDirectEndpoint(url, 1800, fetchImpl))
+    );
+    const reachable = results
+      .filter((r): r is { endpoint: string; latencyMs: number } => r !== null)
+      .sort((a, b) => a.latencyMs - b.latencyMs);
+    const fastest = reachable[0];
+    if (fastest) {
       return {
-        tier: "relay",
-        activeEndpoint: normalizeBaseUrl(machine.supabaseUrl),
-        online: false,
+        tier: "direct",
+        activeEndpoint: fastest.endpoint,
+        latencyMs: fastest.latencyMs,
+        online: true,
       };
     }
+  }
+
+  if (machine.supabaseUrl && machine.supabaseAnonKey && machine.supabaseMachineId) {
+    return {
+      tier: "relay",
+      activeEndpoint: normalizeBaseUrl(machine.supabaseUrl),
+      online: false,
+    };
   }
 
   return { tier: "offline", online: false };
